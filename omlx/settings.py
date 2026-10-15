@@ -1072,6 +1072,20 @@ class IntegrationSettings:
     splash_exact_cached_states: bool = False
     transformers_engine_enabled: bool = False
     latest_transformers_enabled: bool = False
+    # Sushi (omlx/engine/sushi.py). Defaults are the recommended
+    # Sushi-4bpw launch for a 96 GB+ Mac. None/"" leaves Sushi's own default.
+    sushi_path: str | None = None
+    sushi_ctx_size: int | None = 500000
+    sushi_kv_quant: str = "8"  # "8" | "4" | "16" | "off"
+    sushi_mtp: bool = True
+    sushi_mtp_head_kv_quant: bool = True
+    sushi_prefill_chunk: int | None = 2048
+    sushi_max_tokens: int | None = 64000
+    sushi_temperature: float | None = 1.0
+    sushi_prefix_cache_disk: str | None = "20GB"
+    sushi_prefix_cache_entries: int | None = 1
+    sushi_prefix_cache_mem: str | None = None
+    sushi_extra_args: str = ""  # appended to `sushi serve`, shell-quoted
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -1112,6 +1126,18 @@ class IntegrationSettings:
             "splash_exact_cached_states": self.splash_exact_cached_states,
             "transformers_engine_enabled": self.transformers_engine_enabled,
             "latest_transformers_enabled": self.latest_transformers_enabled,
+            "sushi_path": self.sushi_path,
+            "sushi_ctx_size": self.sushi_ctx_size,
+            "sushi_kv_quant": self.sushi_kv_quant,
+            "sushi_mtp": self.sushi_mtp,
+            "sushi_mtp_head_kv_quant": self.sushi_mtp_head_kv_quant,
+            "sushi_prefill_chunk": self.sushi_prefill_chunk,
+            "sushi_max_tokens": self.sushi_max_tokens,
+            "sushi_temperature": self.sushi_temperature,
+            "sushi_prefix_cache_disk": self.sushi_prefix_cache_disk,
+            "sushi_prefix_cache_entries": self.sushi_prefix_cache_entries,
+            "sushi_prefix_cache_mem": self.sushi_prefix_cache_mem,
+            "sushi_extra_args": self.sushi_extra_args,
         }
 
     @classmethod
@@ -1162,6 +1188,18 @@ class IntegrationSettings:
             splash_exact_cached_states=data.get("splash_exact_cached_states", False),
             transformers_engine_enabled=data.get("transformers_engine_enabled", False),
             latest_transformers_enabled=data.get("latest_transformers_enabled", False),
+            sushi_path=data.get("sushi_path") or None,
+            sushi_ctx_size=data.get("sushi_ctx_size", 500000),
+            sushi_kv_quant=str(data.get("sushi_kv_quant", "8")),
+            sushi_mtp=data.get("sushi_mtp", True),
+            sushi_mtp_head_kv_quant=data.get("sushi_mtp_head_kv_quant", True),
+            sushi_prefill_chunk=data.get("sushi_prefill_chunk", 2048),
+            sushi_max_tokens=data.get("sushi_max_tokens", 64000),
+            sushi_temperature=data.get("sushi_temperature", 1.0),
+            sushi_prefix_cache_disk=data.get("sushi_prefix_cache_disk", "20GB"),
+            sushi_prefix_cache_entries=data.get("sushi_prefix_cache_entries", 1),
+            sushi_prefix_cache_mem=data.get("sushi_prefix_cache_mem") or None,
+            sushi_extra_args=data.get("sushi_extra_args", "") or "",
         )
 
 
@@ -2095,6 +2133,12 @@ class GlobalSettings:
                 "splash_max_concurrent_requests must be between 1 and "
                 f"{SPLASH_MAX_CONCURRENT_REQUESTS}"
             )
+        if self.integrations.sushi_kv_quant not in ("8", "4", "16", "off"):
+            errors.append("sushi_kv_quant must be one of 8, 4, 16, off")
+        if self.integrations.sushi_ctx_size is not None and (
+            self.integrations.sushi_ctx_size <= 0
+        ):
+            errors.append("sushi_ctx_size must be > 0")
 
         # HuggingFace validation
         if self.huggingface.endpoint:
