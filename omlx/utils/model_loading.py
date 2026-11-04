@@ -356,6 +356,36 @@ def expand_glm_moe_dsa_fused_quant_keys(cfg: dict) -> dict:
     return cfg
 
 
+def normalize_encoder_quantization_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Translate legacy encoder quantization metadata for mlx-vlm."""
+    if "quantization" in cfg:
+        return cfg
+
+    quantization_config = cfg.get("quantization_config")
+    if quantization_config is None:
+        quantization_config = (cfg.get("text_config") or {}).get("quantization_config")
+        if quantization_config is not None:
+            cfg["quantization_config"] = quantization_config
+    if quantization_config is None:
+        return cfg
+
+    method = quantization_config.get("quant_method")
+    formats = {
+        "compressed-tensors": (32, 4, "affine"),
+        "mxfp4": (32, 4, "mxfp4"),
+        "nvfp4": (16, 4, "nvfp4"),
+        "mxfp8": (32, 8, "mxfp8"),
+    }
+    if method in formats:
+        group_size, bits, mode = formats[method]
+        quantization = {"group_size": group_size, "bits": bits, "mode": mode}
+        cfg["quantization"] = quantization
+        cfg["quantization_config"] = quantization
+    elif method in ("awq", "gptq", "bitnet"):
+        logger.warning("Quantization method %s is not supported for encoders", method)
+    return cfg
+
+
 def normalize_qwen35_text_config(cfg: dict) -> dict:
     """Use mlx-lm's Qwen3.5 names for text-only Hugging Face checkpoints."""
     model_type = cfg.get("model_type")
@@ -747,6 +777,13 @@ def maybe_apply_pre_load_patches(
     apply_qwen35_yarn_patch()
     set_context_window(model_name, getattr(model_settings, "max_context_window", None))
 
+    # Model-independent: mlx-lm hybrid caches must combine left- and
+    # right-padding constraints, and filtering an empty BatchKVCache must not
+    # move its logical offset below zero.
+    from ..patches.hybrid_batch_cache import apply_hybrid_batch_cache_fixes
+
+    apply_hybrid_batch_cache_fixes()
+
     config_path = Path(model_name) / "config.json"
     if not config_path.exists():
         return
@@ -957,6 +994,17 @@ def maybe_apply_pre_load_patches(
                 model_name,
             )
 
+    if for_vlm and model_type == "bailing_moe_v3_vl":
+        from ..patches.mlx_vlm_bailing_moe_v3_vl_compat import (
+            apply_mlx_vlm_bailing_moe_v3_vl_compat_patch,
+        )
+
+        if apply_mlx_vlm_bailing_moe_v3_vl_compat_patch():
+            logger.info(
+                "Ling 3.0 Flash VL mlx-vlm compatibility patch applied for %s",
+                model_name,
+            )
+
     if for_vlm and model_type == "muse_glimmer":
         from ..patches.mlx_vlm_muse_glimmer_compat import (
             apply_mlx_vlm_muse_glimmer_compat_patch,
@@ -967,6 +1015,15 @@ def maybe_apply_pre_load_patches(
                 "Muse Glimmer mlx-vlm compatibility patch applied for %s",
                 model_name,
             )
+
+    if for_vlm and model_type == "minicpmv4_7":
+        from ..patches.minicpm47 import (
+            apply_minicpm47_serving_patch,
+            validate_target_config,
+        )
+
+        validate_target_config(config)
+        apply_minicpm47_serving_patch()
 
     if for_vlm and model_type == "qwen4_exp":
         from ..patches.mlx_vlm_qwen4_exp_compat import (
@@ -982,9 +1039,9 @@ def maybe_apply_pre_load_patches(
         mtp_requested = bool(
             model_settings is not None and getattr(model_settings, "mtp_enabled", False)
         )
-        has_mtp_weights = _checkpoint_has_mtp_weights(model_name)
-        mtp_active = mtp_requested and has_mtp_weights
-        if mtp_requested and not has_mtp_weights:
+        mtp_checkpoint_prefix = _checkpoint_qwen4_mtp_weight_prefix(model_name)
+        mtp_active = mtp_requested and mtp_checkpoint_prefix is not None
+        if mtp_requested and mtp_checkpoint_prefix is None:
             logger.warning(
                 "Qwen4-Exp Lightning MTP was requested for %s, but no embedded "
                 "MTP tensors were found",
@@ -1004,13 +1061,14 @@ def maybe_apply_pre_load_patches(
             else None
         )
         fixed = getattr(model_settings, "mtp_fixed_depth", None)
-        # Qwen4-Exp uses the same adaptive draft-depth controller as the
-        # general Lightning MTP path.  A single MTP hidden layer can be
-        # chained autoregressively, so default to the validated max depth 3.
         if fixed:
             set_mtp_depth(int(fixed), fixed=True)
         else:
-            set_mtp_depth(int(depth) if depth else 3)
+            sidecar_depth = _qwen4_mtp_sidecar_draft_depth(model_name)
+            set_mtp_depth(
+                int(depth) if depth is not None
+                else sidecar_depth if sidecar_depth is not None else 3
+            )
         if mtp_active and not apply_mlx_lm_mtp_patch():
             logger.warning(
                 "Qwen4-Exp Lightning MTP dispatch patch failed for %s; "
@@ -1049,13 +1107,6 @@ def maybe_apply_pre_load_patches(
     # corrupts the output (garbage tokens). PR 990's sanitize gates the
     # shift on "unsanitized conv1d" instead.
     #
-    # Whether the model actually attaches an MTP head — and therefore
-    # whether BatchGenerator runs the MTP draft+verify cycle — is gated
-    # by a process-wide flag set just before mlx_lm.load() runs. With
-    # mtp_enabled=False the patch is still active so sanitize behaves
-    # correctly, but Model.__init__ skips ``self.mtp = MTPModule(args)``;
-    # the resulting model is indistinguishable from a stock model that
-    # never had MTP heads.
     # The batched DFlash drafter rides the Lightning MTP verify path, so its
     # patches are installed even when the checkpoint declares no MTP heads.
     dflash_batched = dflash_batched_supported(
@@ -1074,8 +1125,26 @@ def maybe_apply_pre_load_patches(
         # Inkling 2 bundles its DSpark draft as mtp.safetensors.
         minimax_dspark = bundled_inkling2_dspark_path(model_name)
     if _is_mtp_compatible(config, model_type) or dflash_batched or minimax_dspark:
-        mtp_enabled = bool(
+        mtp_requested = bool(
             model_settings is not None and getattr(model_settings, "mtp_enabled", False)
+        )
+        # A VLM config can retain mtp_num_hidden_layers after conversion
+        # stripped the actual head tensors. Keep the construction-time decode
+        # flag off unless both the user toggle and persisted native head agree;
+        # the independent attach flag below still binds real heads when decode
+        # is disabled so strict mlx-vlm loading remains lossless.
+        mtp_enabled = (
+            (
+                bool(mtp_requested and minimax_dspark)
+                or _native_vlm_mtp_eligible(
+                    config,
+                    model_type,
+                    model_settings,
+                    has_mtp_weights=bool(has_mtp_weights),
+                )
+            )
+            if for_vlm
+            else mtp_requested
         )
         from ..patches.mlx_lm_mtp import (
             apply_mlx_lm_mtp_patch,
@@ -1104,8 +1173,14 @@ def maybe_apply_pre_load_patches(
             ):
                 # Qwen 27B keeps an adaptive ceiling of at least four tokens.
                 set_mtp_depth(max(4, int(depth or 4)))
-            elif depth:
+            elif depth is not None:
                 set_mtp_depth(int(depth))
+            elif model_type.startswith(("qwen3_5", "qwen3_6")):
+                sidecar_depth = _qwen35_mtp_sidecar_draft_depth(model_name)
+                set_mtp_depth(
+                    sidecar_depth if sidecar_depth is not None
+                    else 4 if model_type == "qwen3_5" and _nax_available() else 3
+                )
             elif model_type.startswith("nemotron_h"):
                 # The stock nemotron_h head is depth-1 trained; the adaptive
                 # controller's exploration costs ~10% throughput vs fixed
@@ -1161,10 +1236,16 @@ def maybe_apply_pre_load_patches(
                         backend,
                         model_type,
                     )
+            elif for_vlm and mtp_requested and not has_mtp_weights:
+                logger.warning(
+                    "Native VLM MTP requested for %s but no persisted MTP "
+                    "weights were found; standard decode remains active",
+                    model_name,
+                )
             else:
                 logger.debug(
                     "Native MTP patch applied for %s for sanitize correctness "
-                    "(model has MTP heads but mtp_enabled=False; head not attached)",
+                    "(model has MTP heads but native decode is disabled)",
                     model_name,
                 )
 
@@ -1330,7 +1411,7 @@ def _has_mtp_heads(config: dict) -> bool:
         return True
     if int(config.get("num_nextn_predict_layers", 0) or 0) > 0:
         return True
-    text_cfg = config.get("text_config") or {}
+    text_cfg = config.get("text_config") or config.get("llm_config") or {}
     if int(text_cfg.get("mtp_num_hidden_layers", 0) or 0) > 0:
         return True
     if int(text_cfg.get("num_nextn_predict_layers", 0) or 0) > 0:
@@ -1435,8 +1516,114 @@ def _checkpoint_weight_prefix(
 
 
 def _checkpoint_qwen4_mtp_weight_prefix(model_path: str | Path) -> str | None:
-    """Return the embedded MTP prefix supported by the Qwen4 runtime."""
-    return _checkpoint_weight_prefix(model_path, _MTP_WEIGHT_PREFIXES)
+    """Return the Qwen4 MTP checkpoint layout supported by the runtime."""
+    embedded_prefix = _checkpoint_weight_prefix(model_path, _MTP_WEIGHT_PREFIXES)
+    if embedded_prefix is not None:
+        return embedded_prefix
+
+    sidecar_path = _qwen4_mtp_sidecar_path(model_path)
+    if sidecar_path is None:
+        return None
+    sidecar_prefix = _checkpoint_weight_prefix(
+        sidecar_path,
+        ("fc_embedding.", "fc_hidden.", "layers."),
+    )
+    return "mtp/" if sidecar_prefix is not None else None
+
+
+def _qwen4_mtp_sidecar_config(
+    model_path: str | Path,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Return the validated standalone Qwen4 Lightning MTP sidecar config."""
+    return _qwen_mtp_sidecar_config(
+        model_path,
+        family="Qwen4",
+        expected_model_type="qwen4_exp_mtp",
+    )
+
+
+def _qwen_mtp_sidecar_config(
+    model_path: str | Path,
+    *,
+    family: str,
+    expected_model_type: str,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Return a validated standalone Qwen MTP sidecar config."""
+    model_path = Path(model_path)
+    sidecar_path = model_path / "mtp"
+    config_path = sidecar_path / "config.json"
+    if not config_path.is_file():
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        logger.debug(
+            "Failed to read %s MTP sidecar config %s: %s",
+            family,
+            config_path,
+            e,
+        )
+        return None
+    if not isinstance(config, dict):
+        logger.warning(
+            "%s MTP sidecar config %s must contain an object",
+            family,
+            config_path,
+        )
+        return None
+    if config.get("model_type") != expected_model_type:
+        return None
+    return sidecar_path, config
+
+
+def _qwen4_mtp_sidecar_path(model_path: str | Path) -> Path | None:
+    """Resolve a standalone Qwen4 Lightning MTP checkpoint directory."""
+    sidecar = _qwen4_mtp_sidecar_config(model_path)
+    return sidecar[0] if sidecar is not None else None
+
+
+def _qwen4_mtp_sidecar_draft_depth(model_path: str | Path) -> int | None:
+    """Map a Qwen4 MTP sidecar's verify block size to native draft depth."""
+    sidecar = _qwen4_mtp_sidecar_config(model_path)
+    return _qwen_mtp_sidecar_draft_depth(sidecar, family="Qwen4")
+
+
+def _qwen35_mtp_sidecar_draft_depth(model_path: str | Path) -> int | None:
+    """Map a Qwen3.5/3.6 MTP sidecar block size to native draft depth."""
+    sidecar = _qwen_mtp_sidecar_config(
+        model_path,
+        family="Qwen3",
+        expected_model_type="qwen3_5_mtp",
+    )
+    return _qwen_mtp_sidecar_draft_depth(sidecar, family="Qwen3")
+
+
+def _qwen_mtp_sidecar_draft_depth(
+    sidecar: tuple[Path, dict[str, Any]] | None,
+    *,
+    family: str,
+) -> int | None:
+    """Map a Qwen sidecar's verify block size to native draft depth."""
+    if sidecar is None:
+        return None
+
+    sidecar_path, config = sidecar
+    config_path = sidecar_path / "config.json"
+    block_size = config.get("block_size")
+    if (
+        isinstance(block_size, bool)
+        or not isinstance(block_size, int)
+        or block_size < 2
+    ):
+        logger.warning(
+            "%s MTP sidecar config %s has invalid block_size=%r; "
+            "using the native default draft depth",
+            family,
+            config_path,
+            block_size,
+        )
+        return None
+    return block_size - 1
 
 
 def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
@@ -1459,6 +1646,17 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
     ``mtp/model_mtp.safetensors`` sidecar. If neither contains MTP weights,
     callers skip attaching the MTP module.
     """
+    from ..model_classification import is_nemotron_omni
+
+    config_path = Path(model_path) / "config.json"
+    if is_nemotron_omni(_config_model_type(model_path)):
+        config = json.loads(config_path.read_text())
+        if config.get("omlx_mtp") is not None:
+            from ..patches.nemotron_omni_quantization import native_mtp_sidecar
+
+            return native_mtp_sidecar(model_path, config) is not None
+    if _checkpoint_qwen4_mtp_weight_prefix(model_path) is not None:
+        return True
     prefixes = _MTP_WEIGHT_PREFIXES + _nextn_weight_prefixes(model_path)
     if _checkpoint_weight_prefix(model_path, prefixes) is not None:
         return True
@@ -1543,6 +1741,27 @@ def _nax_available() -> bool:
     return bool(is_nax_available())
 
 
+def _native_vlm_mtp_eligible(
+    config: dict,
+    model_type: str | None,
+    model_settings: Any | None,
+    *,
+    has_mtp_weights: bool,
+) -> bool:
+    """True iff a VLM load may enable native-head MTP decode.
+
+    Head attachment is intentionally a separate decision: mlx-vlm must bind
+    persisted ``mtp.*`` tensors even when decode is disabled. This predicate
+    controls only BatchGenerator draft+verify activation.
+    """
+    return bool(
+        model_settings is not None
+        and getattr(model_settings, "mtp_enabled", False)
+        and has_mtp_weights
+        and _is_mtp_compatible(config, model_type)
+    )
+
+
 def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
     """Decide whether the Lightning MTP patch can be applied to this model.
 
@@ -1556,6 +1775,10 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         return False
     if not model_type:
         return False
+    from ..model_classification import is_nemotron_omni
+
+    if is_nemotron_omni(model_type):
+        return True
     return (
         model_type.startswith("qwen3_5")
         or model_type.startswith("qwen3_6")

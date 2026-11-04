@@ -13,39 +13,87 @@ Supports:
 - Audio STT models: Use STTEngine for speech-to-text (Whisper, Qwen3-ASR, ...)
 - Audio TTS models: Use TTSEngine for text-to-speech (Qwen3-TTS, Kokoro, ...)
 - Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1)
+- Image models: Use ImageEngine for mlx-vlm-backed image generation/editing
 """
 
+import ast
 import contextlib
+import importlib
 import json
 import logging
+import math
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
+from .image_registry import (
+    IMAGE_DEFAULT_ESTIMATED_SIZES,
+    IMAGE_UNKNOWN_FALLBACK_SIZE,
+    get_image_model_spec,
+    infer_image_model_spec_from_name,
+    normalize_image_alias,
+)
+from .model_classification import (
+    EMBEDDING_MODEL_TYPES,
+    TEXT_ONLY_CHAT_MODEL_TYPES,
+    is_helper_config_model_type,
+)
+from .utils.safetensors_shards import select_safetensors_weight_files
 
 logger = logging.getLogger(__name__)
 
 ModelType = Literal[
-    "llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
+    "llm",
+    "vlm",
+    "embedding",
+    "reranker",
+    "audio_stt",
+    "audio_tts",
+    "audio_sts",
+    "image",
+    "decision",
 ]
 EngineType = Literal[
-    "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
+    "batched",
+    "vlm",
+    "embedding",
+    "reranker",
+    "audio_stt",
+    "audio_tts",
+    "audio_sts",
+    "image",
+    "decision",
 ]
 DecisionKind = Literal["clef", "openjev", "d3", "d1"]
 
+IMAGE_MANIFEST_NAME = "omlx-image-model.json"
+
+QWEN4_EXP_MODEL_TYPE = "qwen4_exp"
+QWEN4_EXP_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
+
+
+def model_unavailable_reason(config_model_type: str | None) -> str | None:
+    """Return a stable serving-policy reason for a known unavailable family."""
+    return None
+
+
 # Known VLM (Vision-Language Model) types from mlx-vlm
 VLM_MODEL_TYPES = {
+    "nemotron_h_nano_omni",
+    "nemotronh_nano_omni_reasoning_v3",
+    "nemotron_h_omni",
     "deepseek_v41",
     "qwen2_vl",
     "qwen2_5_vl",
     "qwen3_vl",
     "qwen3_vl_moe",
     "qwen3_5_moe",
+    QWEN4_EXP_MODEL_TYPE,
     "gemma3",
     "gemma4",
     "gemma4_unified",
@@ -81,6 +129,7 @@ VLM_MODEL_TYPES = {
     # mlx-lm's Inkling 2 module served through the VLM engine adapter.
     "inkling2",
     "inkling2_loop",
+    "bailing_moe_v3_vl",
     "muse_glimmer",
     "muse_spark",
     "glm5_next",
@@ -139,31 +188,8 @@ DECISION_SIDECAR_FILES = (
     D3_DECISION_CONFIG,
 )
 
-# Speculative-decoding "helper" checkpoints (dFlash / MTP / assistant drafters)
-# are never meant to be served as standalone chat models. Some declare a
-# distinctive top-level model_type — an ``*_assistant`` (e.g. gemma4_assistant)
-# or ``*_mtp`` (e.g. qwen3_5_mtp) marker — but DFlash draft checkpoints declare
-# a plain model_type (e.g. ``qwen3``) and are only distinguishable by their
-# architecture name (``DFlashDraftModel``) or a drafter-only config block
-# (``dflash_config``). Keep these in sync with the drafter resolution in
-# engine_pool.py when new drafter families are added.
-HELPER_CONFIG_MODEL_TYPE_SUFFIXES = ("_assistant", "_mtp")
 _HELPER_ARCH_TOKENS = ("draft", "assistant", "mtp")
 _HELPER_CONFIG_KEYS = ("dflash_config",)
-
-
-def is_helper_config_model_type(config_model_type: str | None) -> bool:
-    """True when ``config_model_type`` marks a speculative-decoding drafter.
-
-    These are the raw top-level ``model_type`` values from a checkpoint's
-    config.json (e.g. ``gemma4_assistant``, ``qwen3_5_mtp``). Note this misses
-    DFlash drafts, whose model_type is a plain ``qwen3`` — use
-    :func:`is_helper_model_config` when the full config dict is available.
-    """
-    if not isinstance(config_model_type, str) or not config_model_type:
-        return False
-    mt = config_model_type.lower()
-    return mt.endswith(HELPER_CONFIG_MODEL_TYPE_SUFFIXES)
 
 
 def is_helper_model_config(config: dict) -> bool:
@@ -195,10 +221,12 @@ def is_helper_model_config(config: dict) -> bool:
 
 # Known VLM architectures
 VLM_ARCHITECTURES = {
+    "MiniCPMV4_7ForConditionalGeneration",
     "LlavaForConditionalGeneration",
     "LlavaNextForConditionalGeneration",
     "Qwen2VLForConditionalGeneration",
     "Qwen2_5_VLForConditionalGeneration",
+    QWEN4_EXP_ARCHITECTURE,
     "MllamaForConditionalGeneration",
     "Gemma3ForConditionalGeneration",
     "Gemma4ForConditionalGeneration",
@@ -212,22 +240,12 @@ VLM_ARCHITECTURES = {
     "LlavaQwen2ForCausalLM",  # apple/FastVLM (all sizes)
     "UnlimitedOCRForCausalLM",  # baidu/Unlimited-OCR
     "InklingForConditionalGeneration",  # thinkingmachines/Inkling-Small
+    "BailingMoeV3VLForConditionalGeneration",  # Ling 3.0 Flash VL
     "MuseGlimmerForConditionalGeneration",  # meta-models/Muse-Glimmer-30B
     "MuseSparkForConditionalGeneration",  # meta-models/Muse-Spark-Open-816B-A42B
     "Glm5NextForConditionalGeneration",  # zai-org/GLM-5.3-Flash
     "HfMoondream",  # vikhyatk/moondream2 (2025 revisions), moondream/moondream3-preview
     "Moondream",  # vikhyatk/moondream2 (2024 revisions)
-}
-
-# Known embedding model types from mlx-embeddings
-EMBEDDING_MODEL_TYPES = {
-    "bert",
-    "xlm-roberta",
-    "xlm_roberta",
-    "modernbert",
-    "siglip",
-    "colqwen2_5",
-    "colqwen2-5",
 }
 
 # Model types that have both embedding and LLM variants.
@@ -249,15 +267,14 @@ EMBEDDING_ARCHITECTURES = {
     "ModernBertForMaskedLM",
     "Qwen3ForTextEmbedding",
     "SiglipModel",
-    "SiglipVisionModel",
     "SiglipTextModel",
     "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
 }
 
 # Supported reranker architectures
 SUPPORTED_RERANKER_ARCHITECTURES = {
-    "ModernBertForSequenceClassification",  # via mlx-embeddings
-    "XLMRobertaForSequenceClassification",  # omlx native implementation
+    "ModernBertForSequenceClassification",  # via mlx-vlm
+    "XLMRobertaForSequenceClassification",  # via mlx-vlm
     "JinaForRanking",  # Jina v3 listwise reranker
 }
 
@@ -280,7 +297,7 @@ CAUSAL_LM_EMBEDDING_ARCHITECTURES = {
 
 # Multimodal (VLM-based) reranker architectures.
 # These share an architecture with VLM chat models but are fine-tuned for
-# reranking. Loaded via mlx-embeddings' model.process() API. Distinguished
+# reranking. Scored via mlx-vlm's reranking helpers. Distinguished
 # from VLM chat by directory name heuristic.
 MULTIMODAL_RERANKER_ARCHITECTURES = {
     "Qwen3VLForConditionalGeneration",  # Qwen3-VL-Reranker
@@ -299,13 +316,14 @@ UNSUPPORTED_RERANKER_ARCHITECTURES = {
 }
 
 # All known reranker architectures (for model type detection)
-RERANKER_ARCHITECTURES = SUPPORTED_RERANKER_ARCHITECTURES | UNSUPPORTED_RERANKER_ARCHITECTURES
+RERANKER_ARCHITECTURES = (
+    SUPPORTED_RERANKER_ARCHITECTURES | UNSUPPORTED_RERANKER_ARCHITECTURES
+)
 
 # Unsupported model types — detected and skipped during discovery.
-# Only top-level config fields are checked; nested audio_config/tts_config in
-# multimodal models (e.g., MiniCPM-o) won't trigger this.
-# Note: "whisper" and "qwen3_tts" were previously listed here but are now
-# handled as audio types (audio_stt / audio_tts) — see AUDIO_* sets below.
+# Speculative drafters are intentionally not included here: they must be
+# discoverable as helpers so status endpoints and drafter selectors can expose
+# them, even though a parent model consumes them instead of serving them alone.
 
 # Florence-2 is an encoder-decoder; its decoder cache cannot join a batch.
 UNSUPPORTED_ARCHITECTURES: set[str] = {"Florence2ForConditionalGeneration"}
@@ -336,26 +354,27 @@ def _build_audio_detection_sets():
     model_type strings that should trigger audio detection.
     """
     try:
-        from pathlib import Path as _P
-
         import mlx_audio as _mla
 
-        _base = _P(_mla.__file__).parent
+        _base = Path(_mla.__file__).parent
 
         def _dir_names(subdir: str) -> set:
             d = _base / subdir / "models"
             if d.is_dir():
-                return {p.name for p in d.iterdir()
-                        if p.is_dir() and not p.name.startswith("__")}
+                return {
+                    p.name
+                    for p in d.iterdir()
+                    if p.is_dir() and not p.name.startswith("__")
+                }
             return set()
 
         # TTS: MODEL_REMAPPING keys + model dir names
-        from mlx_audio.tts.utils import MODEL_REMAPPING as _tts_remap
-        tts = set(_tts_remap.keys()) | _dir_names("tts")
+        tts_utils = importlib.import_module("mlx_audio.tts.utils")
+        tts = set(tts_utils.MODEL_REMAPPING.keys()) | _dir_names("tts")
 
         # STT: MODEL_REMAPPING keys + model dir names
-        from mlx_audio.stt.utils import MODEL_REMAPPING as _stt_remap
-        stt = set(_stt_remap.keys()) | _dir_names("stt")
+        stt_utils = importlib.import_module("mlx_audio.stt.utils")
+        stt = set(stt_utils.MODEL_REMAPPING.keys()) | _dir_names("stt")
 
         # STS: model dir names only (no unified utils/remapping)
         sts = _dir_names("sts")
@@ -365,8 +384,10 @@ def _build_audio_detection_sets():
         stt -= _LLM_TYPE_COLLISIONS
 
         logger.debug(
-            "Audio detection sets loaded from mlx-audio: "
-            "STT=%d, TTS=%d, STS=%d", len(stt), len(tts), len(sts),
+            "Audio detection sets loaded from mlx-audio: STT=%d, TTS=%d, STS=%d",
+            len(stt),
+            len(tts),
+            len(sts),
         )
         return stt, tts, sts
 
@@ -374,7 +395,15 @@ def _build_audio_detection_sets():
         logger.debug("mlx-audio not available — using static audio detection sets")
         # Static fallback so model discovery still works without mlx-audio
         _stt = {"whisper", "qwen3_asr", "parakeet", "qwen2_audio"}
-        _tts = {"qwen3_tts", "kokoro", "chatterbox", "vibevoice", "vibevoice_streaming", "kugelaudio", "audiodit"}
+        _tts = {
+            "qwen3_tts",
+            "kokoro",
+            "chatterbox",
+            "vibevoice",
+            "vibevoice_streaming",
+            "kugelaudio",
+            "audiodit",
+        }
         _sts = {"deepfilternet", "mossformer2_se", "sam_audio", "lfm_audio"}
         return _stt, _tts, _sts
 
@@ -433,18 +462,34 @@ class DiscoveredModel:
 
     model_id: str  # Directory name (e.g., "llama-3b")
     model_path: str  # Full path to model directory
-    model_type: ModelType  # "llm", "vlm", "embedding", or "reranker"
-    engine_type: EngineType  # "batched", "vlm", "embedding", or "reranker"
+    # "llm", "vlm", "embedding", "reranker", "audio_*", or "image"
+    model_type: ModelType
+    # "batched", "vlm", "embedding", "reranker", "audio_*", or "image"
+    engine_type: EngineType
     estimated_size: int  # Estimated memory usage in bytes
     text_only_size: int = 0  # Language-only estimate for VLM checkpoints (0 = n/a)
-    config_model_type: str = ""  # Raw model_type from config.json (e.g., "deepseekocr_2")
     realtime_voice: bool = False  # Its model type and config allow /v1/realtime
-    thinking_default: bool | None = None  # True if model thinks by default, False if not, None if unknown
-    preserve_thinking_default: bool | None = None  # True when template supports preserve_thinking (Qwen 3.6+)
+    supports_audio_input: bool | None = None
+    config_model_type: str = (
+        ""  # Raw model_type from config.json (e.g., "deepseekocr_2")
+    )
+    thinking_default: bool | None = (
+        None  # True if model thinks by default, False if not, None if unknown
+    )
+    preserve_thinking_default: bool | None = (
+        None  # True when template supports preserve_thinking (Qwen 3.6+)
+    )
     reasoning_efforts: list[str] | None = None  # Template effort levels (None = no effort)
-    model_context_length: int | None = None  # Declared context length from config.json (None if unknown)
+    model_context_length: int | None = (
+        None  # Declared context length from config.json (None if unknown)
+    )
+    reasoning_effort_options: list[str] = field(default_factory=list)
+    reasoning_effort_default: str | None = None
     source_type: str = "local"  # "local" or "hf_cache"
     source_repo_id: str | None = None  # HuggingFace repo id for cache-backed models
+    capabilities: list[str] = field(default_factory=list)
+    tasks: list[str] = field(default_factory=list)
+    image_metadata: dict[str, object] | None = None
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
     model_format: str | None = None  # "gguf": served by an external engine only
     source_path: str | None = None  # The GGUF file a generated folder links to
@@ -457,6 +502,312 @@ class HfCacheEntry:
     snapshot_path: Path
     model_id: str
     source_repo_id: str
+
+
+@dataclass
+class ImageModelManifest:
+    """Validated mlx-vlm image model manifest."""
+
+    backend: str
+    base_model: str
+    tasks: list[str]
+    metadata: dict[str, object]
+    model_path: str | None = None
+    estimated_size: int | None = None
+
+
+def _normalize_image_tasks(raw_task: object) -> list[str] | None:
+    """Normalize manifest task values to supported image capabilities."""
+    if raw_task is None:
+        return ["generation"]
+
+    raw_tasks: list[object]
+    if isinstance(raw_task, str):
+        raw_tasks = [raw_task]
+    elif isinstance(raw_task, list):
+        raw_tasks = raw_task
+    else:
+        return None
+
+    aliases = {
+        "generation": "generation",
+        "generate": "generation",
+        "text-to-image": "generation",
+        "txt2img": "generation",
+        "edit": "edit",
+        "editing": "edit",
+        "image-to-image": "edit",
+        "img2img": "edit",
+        "inpaint": "edit",
+        "inpainting": "edit",
+    }
+    normalized: set[str] = set()
+    for task in raw_tasks:
+        if not isinstance(task, str):
+            return None
+        key = task.strip().lower().replace("_", "-")
+        capability = aliases.get(key)
+        if capability is None:
+            return None
+        normalized.add(capability)
+
+    order = {"generation": 0, "edit": 1}
+    return sorted(normalized, key=lambda task: order[task])
+
+
+def _normalize_image_base_model(value: object) -> str:
+    return normalize_image_alias(value)
+
+
+def _validate_positive_int(value: object, field_name: str) -> int | None:
+    """Validate a positive integer-ish manifest value."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        logger.warning(f"Invalid image manifest {field_name}: {value!r}")
+        return None
+    return int(value)
+
+
+def detect_image_tasks(model_path: Path) -> list[str]:
+    if _infer_qwen_image_metadata(model_path) is not None:
+        from .patches.mlx_vlm_qwen_image_compat import apply_qwen_image_compat_patch
+
+        apply_qwen_image_compat_patch()
+    try:
+        from mlx_vlm.generate.edit_image import is_image_edit_model
+        from mlx_vlm.generate.image import is_image_generation_model
+    except ImportError:
+        return []
+    path = str(model_path)
+    try:
+        tasks = []
+        if is_image_generation_model(path):
+            tasks.append("generation")
+        if is_image_edit_model(path):
+            tasks.append("edit")
+        return tasks
+    except Exception as exc:
+        logger.warning("Could not inspect image model at %s: %s", model_path, exc)
+        return []
+
+
+def _infer_image_manifest(model_path: Path) -> ImageModelManifest | None:
+    tasks = detect_image_tasks(model_path)
+    if not tasks:
+        return None
+    qwen_metadata = _infer_qwen_image_metadata(model_path)
+    spec = (
+        get_image_model_spec(str(qwen_metadata["base_model"]))
+        if qwen_metadata is not None
+        else infer_image_model_spec_from_name(model_path.name)
+    )
+    base_model = spec.base_model if spec is not None else model_path.name
+    if qwen_metadata is None:
+        try:
+            with (model_path / "model_index.json").open() as file:
+                index = json.load(file)
+        except (OSError, json.JSONDecodeError):
+            index = {}
+        qwen_pipeline = isinstance(index, dict) and (
+            str(index.get("_class_name", "")).startswith("QwenImage")
+            or index.get("transformer")
+            == ["diffusers", "QwenImage21Transformer2DModel"]
+        )
+        if qwen_pipeline:
+            return None
+        if spec and spec.base_model.startswith("qwen-image-"):
+            base_model = (
+                str(index.get("_class_name") or "mlx-vlm")
+                if isinstance(index, dict)
+                else "mlx-vlm"
+            )
+
+    metadata: dict[str, object] = {
+        "backend": "mlx-vlm",
+        "base_model": base_model,
+        "model_path": ".",
+        "tasks": tasks,
+        "capabilities": tasks,
+        "inferred": True,
+    }
+    if qwen_metadata is not None:
+        metadata.update(qwen_metadata)
+    return ImageModelManifest(
+        backend="mlx-vlm",
+        base_model=base_model,
+        tasks=tasks,
+        metadata=metadata,
+        model_path=".",
+    )
+
+
+def _infer_qwen_image_metadata(model_path: Path) -> dict[str, object] | None:
+    """Recognize Qwen 2.1 from component identity, including renamed folders."""
+    index_path = model_path / "model_index.json"
+    if not index_path.is_file():
+        return None
+    try:
+        with index_path.open() as file:
+            index = json.load(file)
+        if not isinstance(index, dict) or index.get("_class_name") != "QwenImage21Pipeline":
+            return None
+        with (model_path / "transformer" / "config.json").open() as file:
+            transformer = json.load(file)
+        if (
+            not isinstance(transformer, dict)
+            or transformer.get("_class_name") != "QwenImage21Transformer2DModel"
+            or index.get("transformer") != ["diffusers", "QwenImage21Transformer2DModel"]
+            or index.get("vae") != ["diffusers", "AutoencoderKLQwenImage21"]
+        ):
+            logger.warning("Invalid Qwen Image 2.1 component identity at %s", model_path)
+            return None
+        sigmas = index.get("sample_sigmas")
+        if sigmas is not None and (
+            not isinstance(sigmas, list)
+            or not sigmas
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or not 0 < value <= 1
+                for value in sigmas
+            )
+            or any(left <= right for left, right in zip(sigmas, sigmas[1:]))
+        ):
+            logger.warning("Invalid Qwen Image 2.1 sample_sigmas at %s", index_path)
+            return None
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Cannot read Qwen Image 2.1 config at %s: %s", model_path, exc)
+        return None
+
+    # Distinguish the official Turbo recipe without relying on a folder name.
+    turbo_sigmas = [1, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568]
+    metadata: dict[str, object] = {
+        "base_model": (
+            "qwen-image-2-1-turbo" if sigmas == turbo_sigmas else "qwen-image-2-1"
+        ),
+        "default_guidance": 1.0,
+        "uses_checkpoint_sigmas": sigmas is not None,
+    }
+    if sigmas is not None:
+        metadata["default_steps"] = len(sigmas)
+        metadata["checkpoint_steps"] = len(sigmas)
+    return metadata
+
+
+def _load_image_manifest(model_path: Path) -> ImageModelManifest | None:
+    """Load and validate an mlx-vlm image manifest, or infer one if absent."""
+    manifest_path = model_path / IMAGE_MANIFEST_NAME
+    if not manifest_path.exists():
+        return _infer_image_manifest(model_path)
+
+    try:
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning(f"Invalid image manifest at {manifest_path}: {e}")
+        return None
+
+    if not isinstance(manifest, dict):
+        logger.warning(f"Invalid image manifest at {manifest_path}: expected object")
+        return None
+
+    backend = manifest.get("backend")
+    if not isinstance(backend, str) or backend.strip().lower() != "mlx-vlm":
+        logger.warning(
+            f"Invalid image manifest at {manifest_path}: backend must be 'mlx-vlm'"
+        )
+        return None
+
+    base_model = manifest.get("base_model")
+    if not isinstance(base_model, str) or not base_model.strip():
+        logger.warning(
+            f"Invalid image manifest at {manifest_path}: base_model must be a string"
+        )
+        return None
+
+    tasks = _normalize_image_tasks(manifest.get("task"))
+    if tasks is None:
+        logger.warning(f"Invalid image manifest at {manifest_path}: unsupported task")
+        return None
+
+    model_path_value = manifest.get("model_path")
+    if model_path_value is not None and (
+        not isinstance(model_path_value, str) or not model_path_value.strip()
+    ):
+        logger.warning(
+            f"Invalid image manifest at {manifest_path}: model_path must be a string"
+        )
+        return None
+
+    estimated_size = None
+    if "estimated_size" in manifest:
+        estimated_size = _validate_positive_int(
+            manifest["estimated_size"], "estimated_size"
+        )
+        if estimated_size is None:
+            return None
+
+    default_steps = manifest.get("default_steps")
+    if (
+        default_steps is not None
+        and _validate_positive_int(default_steps, "default_steps") is None
+    ):
+        return None
+
+    default_guidance = manifest.get("default_guidance")
+    if default_guidance is not None and (
+        isinstance(default_guidance, bool)
+        or not isinstance(default_guidance, (int, float))
+    ):
+        logger.warning(f"Invalid image manifest default_guidance: {default_guidance!r}")
+        return None
+
+    default_image_strength = manifest.get("default_image_strength")
+    if default_image_strength is not None and (
+        isinstance(default_image_strength, bool)
+        or not isinstance(default_image_strength, (int, float))
+    ):
+        logger.warning(
+            f"Invalid image manifest default_image_strength: {default_image_strength!r}"
+        )
+        return None
+
+    metadata_keys = (
+        "backend",
+        "base_model",
+        "model_path",
+        "quantize",
+        "default_steps",
+        "default_guidance",
+        "default_image_strength",
+        "estimated_size",
+    )
+    metadata = {key: manifest[key] for key in metadata_keys if key in manifest}
+    metadata["tasks"] = list(tasks)
+    metadata["capabilities"] = list(tasks)
+    metadata["manifest_path"] = str(manifest_path)
+    spec = get_image_model_spec(base_model)
+    if spec is not None and spec.base_model.startswith("qwen-image-2-1"):
+        local_path = Path(model_path_value).expanduser() if model_path_value else model_path
+        if model_path_value and not local_path.is_absolute():
+            local_path = model_path / local_path
+        qwen_metadata = _infer_qwen_image_metadata(local_path)
+        if qwen_metadata is not None:
+            metadata["uses_checkpoint_sigmas"] = qwen_metadata["uses_checkpoint_sigmas"]
+            if "checkpoint_steps" in qwen_metadata:
+                metadata["checkpoint_steps"] = qwen_metadata["checkpoint_steps"]
+                metadata.setdefault("default_steps", qwen_metadata["default_steps"])
+
+    return ImageModelManifest(
+        backend="mlx-vlm",
+        base_model=base_model.strip(),
+        tasks=tasks,
+        metadata=metadata,
+        model_path=(
+            model_path_value.strip() if isinstance(model_path_value, str) else None
+        ),
+        estimated_size=estimated_size,
+    )
 
 
 def _is_unsupported_model(model_path: Path) -> bool:
@@ -477,17 +828,23 @@ def _is_unsupported_model(model_path: Path) -> bool:
     try:
         with open(config_path) as f:
             config = json.load(f)
-    except (json.JSONDecodeError, IOError):
+    except (json.JSONDecodeError, OSError):
         return False
 
-    architectures = config.get("architectures", [])
+    architectures = config.get("architectures") or []
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    elif not isinstance(architectures, list | tuple | set):
+        architectures = []
     for arch in architectures:
         if arch in UNSUPPORTED_ARCHITECTURES:
             return True
 
     model_type = config.get("model_type", "")
     normalized = model_type.lower().replace("-", "_")
-    return normalized in UNSUPPORTED_MODEL_TYPES or model_type in UNSUPPORTED_MODEL_TYPES
+    return (
+        normalized in UNSUPPORTED_MODEL_TYPES or model_type in UNSUPPORTED_MODEL_TYPES
+    )
 
 
 def _model_name_hint(model_path: Path) -> str:
@@ -508,7 +865,7 @@ def _model_name_hint(model_path: Path) -> str:
 def _is_d3_decision_config(path: Path) -> bool:
     try:
         with open(path) as f:
-            return json.load(f).get("format_id") == D3_FORMAT_ID
+            return bool(json.load(f).get("format_id") == D3_FORMAT_ID)
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -592,16 +949,14 @@ def _has_sentence_transformers_embedding_pipeline(model_path: Path) -> bool:
     try:
         with open(modules_path) as f:
             modules = json.load(f)
-    except (json.JSONDecodeError, IOError):
+    except (json.JSONDecodeError, OSError):
         return False
 
     if not isinstance(modules, list):
         return False
 
     module_types = {
-        module.get("type", "")
-        for module in modules
-        if isinstance(module, dict)
+        module.get("type", "") for module in modules if isinstance(module, dict)
     }
     if "sentence_transformers.models.Transformer" not in module_types:
         return False
@@ -704,7 +1059,6 @@ def _has_vision_subconfig(config: dict) -> bool:
         or bool(config.get("mm_vision_tower"))
     )
 
-
 def _architecture_indicates_causal_lm(architectures: list[str]) -> bool:
     """True when ``architectures`` describe a text causal LM (not mlx-audio STS).
 
@@ -720,15 +1074,16 @@ def detect_model_type(model_path: Path) -> ModelType:
     Detect model type from config.json.
 
     Checks:
-    1. architectures field for reranker-specific classes (SequenceClassification)
-    2. CausalLM-based reranker/embedding detection (architecture + directory name)
-    3. sentence-transformers pipeline detection via modules.json
-    4. architectures field for embedding-specific classes
-    5. model_type field against known embedding types (unambiguous only)
-    6. VLM detection via architectures, model_type, or vision sub-config
+    1. mlx-vlm image manifest (omlx-image-model.json)
+    2. architectures field for reranker-specific classes (SequenceClassification)
+    3. CausalLM-based reranker/embedding detection (architecture + directory name)
+    4. sentence-transformers pipeline detection via modules.json
+    5. architectures field for embedding-specific classes
+    6. model_type field against known embedding types (unambiguous only)
+    7. VLM detection via architectures, model_type, or vision sub-config
        presence (``vision_config`` / ``vit_config`` / non-empty
        ``mm_vision_tower`` — see :func:`_has_vision_subconfig`)
-    7. Audio model detection (STT/TTS/STS)
+    8. Audio model detection (STT/TTS/STS)
 
     Decision models (see :func:`decision_kind`) are checked first because
     their backbones look like ordinary VLM checkpoints.
@@ -738,8 +1093,11 @@ def detect_model_type(model_path: Path) -> ModelType:
 
     Returns:
         Model type: "llm", "vlm", "embedding", "reranker", "audio_stt",
-        "audio_tts", "audio_sts", or "decision"
+        "audio_tts", "audio_sts", "decision", or "image"
     """
+    if _load_image_manifest(model_path) is not None:
+        return "image"
+
     config_path = model_path / "config.json"
     if not config_path.exists():
         return "llm"
@@ -747,14 +1105,18 @@ def detect_model_type(model_path: Path) -> ModelType:
     try:
         with open(config_path) as f:
             config = json.load(f)
-    except (json.JSONDecodeError, IOError):
+    except (json.JSONDecodeError, OSError):
         return "llm"
 
     if decision_kind(model_path, config) is not None:
         return "decision"
 
     # Check architectures field for reranker first (more specific)
-    architectures = config.get("architectures", [])
+    architectures = config.get("architectures") or []
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    elif not isinstance(architectures, list | tuple | set):
+        architectures = []
     for arch in architectures:
         if arch in RERANKER_ARCHITECTURES:
             return "reranker"
@@ -763,26 +1125,32 @@ def detect_model_type(model_path: Path) -> ModelType:
     # These use a standard CausalLM architecture but are fine-tuned for reranking
     # via yes/no logit scoring. Detected by architecture + model directory name hint.
     for arch in architectures:
-        if arch in CAUSAL_LM_RERANKER_ARCHITECTURES:
-            if _is_causal_lm_reranker(model_path):
-                return "reranker"
+        if arch in CAUSAL_LM_RERANKER_ARCHITECTURES and _is_causal_lm_reranker(
+            model_path
+        ):
+            return "reranker"
 
     # Check for CausalLM-based embeddings (e.g., Qwen3-Embedding).
     # These use a standard CausalLM architecture but are fine-tuned for embeddings
     # and ship without lm_head weights. Detected by architecture + directory name hint.
     for arch in architectures:
-        if arch in CAUSAL_LM_EMBEDDING_ARCHITECTURES:
-            if _is_causal_lm_embedding(model_path):
-                return "embedding"
+        if arch in CAUSAL_LM_EMBEDDING_ARCHITECTURES and _is_causal_lm_embedding(
+            model_path
+        ):
+            return "embedding"
 
     # Check for multimodal (VLM-based) rerankers and embeddings.
     # Same architecture string as VLM chat models; distinguished by the
     # directory name heuristic. Must come before VLM detection below so
     # the reranker/embedding hint wins over default VLM classification.
     for arch in architectures:
-        if arch in MULTIMODAL_RERANKER_ARCHITECTURES and _is_causal_lm_reranker(model_path):
+        if arch in MULTIMODAL_RERANKER_ARCHITECTURES and _is_causal_lm_reranker(
+            model_path
+        ):
             return "reranker"
-        if arch in MULTIMODAL_EMBEDDING_ARCHITECTURES and _is_causal_lm_embedding(model_path):
+        if arch in MULTIMODAL_EMBEDDING_ARCHITECTURES and _is_causal_lm_embedding(
+            model_path
+        ):
             return "embedding"
 
     if _has_sentence_transformers_embedding_pipeline(model_path):
@@ -832,10 +1200,8 @@ def detect_model_type(model_path: Path) -> ModelType:
         return "llm"
 
     if normalized_type in VLM_NATIVE_TEXT_MODEL_TYPES:
-        logger.info(
-            f"{model_type} detected as mlx-vlm native text model"
-        )
-        return "vlm"
+        logger.info(f"{model_type} detected as mlx-vlm native text model")
+        return "llm" if normalized_type in TEXT_ONLY_CHAT_MODEL_TYPES else "vlm"
 
     # Check for VLM: architectures field
     # Some text-only quants (e.g., unsloth/gemma-4-31b-it-MLX-8bit) keep the VLM
@@ -920,7 +1286,10 @@ def detect_model_type(model_path: Path) -> ModelType:
     # mlx-audio LFM STS may use an "lfm*" model_type without a known architecture
     # string yet. Liquid LFM *text* checkpoints share that prefix — disambiguate
     # with CausalLM architecture names (LFM2 / LFM2.5 MoE, future lfm* LMs).
-    if normalized_type.startswith("lfm") and normalized_type not in EMBEDDING_MODEL_TYPES:
+    if (
+        normalized_type.startswith("lfm")
+        and normalized_type not in EMBEDDING_MODEL_TYPES
+    ):
         if _architecture_indicates_causal_lm(architectures):
             return "llm"
         return "audio_sts"
@@ -945,6 +1314,52 @@ def _read_chat_template_text(model_path: Path) -> str | None:
         if isinstance(template, str):
             return template
     return None
+
+
+def detect_reasoning_effort_options(model_path: Path) -> tuple[list[str], str | None]:
+    """Read explicit effort enums from Qwen-style template validation guards.
+
+    Thinking alone does not imply adjustable effort. Only advertise literals
+    from a guard on the variable assigned from ``reasoning_effort|default``;
+    templates without this contract retain the conservative thinking control.
+    """
+    try:
+        template = (model_path / "chat_template.jinja").read_text(encoding="utf-8")
+    except OSError:
+        try:
+            config = json.loads(
+                (model_path / "tokenizer_config.json").read_text(encoding="utf-8")
+            )
+            template = config.get("chat_template") if isinstance(config, dict) else None
+        except (OSError, ValueError):
+            return [], None
+    if not isinstance(template, str):
+        return [], None
+    assignment = re.search(
+        r"set\s+(\w+)\s*=\s*reasoning_effort\s*\|\s*default\(\s*(['\"])(\w+)\2\s*\)",
+        template,
+    )
+    if assignment is None:
+        return [], None
+    variable, _, default = assignment.groups()
+    guard = re.search(
+        rf"if\s+{re.escape(variable)}\s+not\s+in\s+(\([^()]+\))",
+        template,
+    )
+    if guard is None:
+        return [], None
+    try:
+        options = ast.literal_eval(guard.group(1))
+    except (SyntaxError, ValueError):
+        return [], None
+    if (
+        not isinstance(options, tuple)
+        or not options
+        or not all(isinstance(option, str) for option in options)
+        or default not in options
+    ):
+        return [], None
+    return list(dict.fromkeys(options)), default
 
 
 def detect_thinking_default(
@@ -1156,7 +1571,7 @@ def estimate_model_size(model_path: Path) -> int:
     total_size = 0
 
     # Primary: safetensors files
-    safetensors_files = list(model_path.glob("*.safetensors"))
+    safetensors_files = select_safetensors_weight_files(model_path)
     for f in safetensors_files:
         total_size += f.stat().st_size
 
@@ -1181,6 +1596,63 @@ def estimate_model_size(model_path: Path) -> int:
     overhead_factor = 1.05
 
     return int(total_size * overhead_factor)
+
+
+def _resolve_image_model_path(
+    model_dir: Path, manifest: ImageModelManifest
+) -> Path | None:
+    """Resolve a manifest model_path relative to the image model directory."""
+    if manifest.model_path is None:
+        return None
+
+    local_path = Path(manifest.model_path).expanduser()
+    if not local_path.is_absolute():
+        local_path = model_dir / local_path
+    if local_path.exists():
+        return local_path
+    return None
+
+
+def _sum_file_tree_size(path: Path) -> int:
+    """Best-effort size estimate for a file or directory tree."""
+    if path.is_file():
+        return path.stat().st_size
+
+    total = 0
+    for child in path.rglob("*"):
+        if not child.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            total += child.stat().st_size
+    return total
+
+
+def estimate_image_model_size(model_dir: Path, manifest: ImageModelManifest) -> int:
+    """Estimate image model size without importing or loading mlx-vlm."""
+    if manifest.estimated_size is not None:
+        return manifest.estimated_size
+
+    local_path = _resolve_image_model_path(model_dir, manifest)
+    if local_path is not None:
+        if local_path.is_dir():
+            with contextlib.suppress(ValueError, OSError):
+                return estimate_model_size(local_path)
+
+        with contextlib.suppress(OSError):
+            total_size = _sum_file_tree_size(local_path)
+            if total_size > 0:
+                return int(total_size * 1.05)
+
+    base_model = _normalize_image_base_model(manifest.base_model)
+    fallback_size = IMAGE_DEFAULT_ESTIMATED_SIZES.get(
+        base_model, IMAGE_UNKNOWN_FALLBACK_SIZE
+    )
+    if base_model not in IMAGE_DEFAULT_ESTIMATED_SIZES:
+        logger.warning(
+            "Using conservative image model size fallback for unknown base_model %r",
+            manifest.base_model,
+        )
+    return fallback_size
 
 
 # Weight-name prefixes that the text-only (mlx-lm) loaders drop when serving a
@@ -1281,8 +1753,11 @@ def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> 
 
 
 def _is_model_dir(path: Path) -> bool:
-    """Check if a directory contains a valid model (has config.json)."""
-    return (path / "config.json").exists() and not _is_adapter_dir(path)
+    """Check if a directory contains a valid model manifest or config.json."""
+    return (
+        _load_image_manifest(path) is not None
+        or (path / "config.json").exists()
+    ) and not _is_adapter_dir(path)
 
 
 _SHARD_FILE_RE = re.compile(r"-(\d+)-of-(\d+)\.safetensors$")
@@ -1430,10 +1905,7 @@ def model_directory_access_error(path: Path) -> str | None:
             return f"Model directory is not a directory: {path}"
         next(path.iterdir(), None)
     except OSError as e:
-        return (
-            f"Model directory is not readable: {path} "
-            f"({type(e).__name__}: {e})"
-        )
+        return f"Model directory is not readable: {path} " f"({type(e).__name__}: {e})"
     return None
 
 
@@ -1448,10 +1920,7 @@ def model_directory_write_error(path: Path, *, create: bool = False) -> str | No
         if not path.is_dir():
             return f"Model directory is not a directory: {path}"
     except OSError as e:
-        return (
-            f"Model directory is not writable: {path} "
-            f"({type(e).__name__}: {e})"
-        )
+        return f"Model directory is not writable: {path} " f"({type(e).__name__}: {e})"
 
     access_error = model_directory_access_error(path)
     if access_error is not None:
@@ -1466,10 +1935,7 @@ def model_directory_write_error(path: Path, *, create: bool = False) -> str | No
             f.write(b"")
             f.flush()
     except OSError as e:
-        return (
-            f"Model directory is not writable: {path} "
-            f"({type(e).__name__}: {e})"
-        )
+        return f"Model directory is not writable: {path} " f"({type(e).__name__}: {e})"
 
     return None
 
@@ -1509,7 +1975,7 @@ def _decode_hf_cache_model_id(path: Path) -> tuple[str, str] | None:
     if not name.startswith("models--"):
         return None
 
-    encoded = name[len("models--"):]
+    encoded = name[len("models--") :]
     if not encoded:
         return None
 
@@ -1578,7 +2044,9 @@ def _safetensors_has_mlx_metadata(path: Path) -> bool:
         logger.debug(f"safetensors import failed while checking {path}: {e}")
         return False
 
-    for shard in sorted(path.glob("model*.safetensors")):
+    for shard in select_safetensors_weight_files(path):
+        if not shard.name.startswith("model"):
+            continue
         try:
             with safe_open(str(shard), framework="numpy") as f:
                 metadata = f.metadata() or {}
@@ -1658,6 +2126,8 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
         return False
+    if _load_image_manifest(model_dir) is not None:
+        return True
     try:
         config = json.loads((model_dir / "config.json").read_text())
     except (OSError, ValueError):
@@ -1675,8 +2145,14 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         except (OSError, ValueError, TypeError, KeyError) as error:
             logger.debug("Invalid K2 cache checkpoint %s: %s", source_repo_id, error)
             return False
-    if not list(model_dir.glob("model*.safetensors")):
-        logger.debug(f"Skipping HF cache model without model*.safetensors: {source_repo_id}")
+    if not [
+        path
+        for path in select_safetensors_weight_files(model_dir)
+        if path.name.startswith("model")
+    ]:
+        logger.debug(
+            f"Skipping HF cache model without model*.safetensors: {source_repo_id}"
+        )
         return False
     if _is_deepseek_v41_loadable_config(config):
         logger.info(
@@ -1732,6 +2208,79 @@ def _gemma4_text_only_prefers_llm_engine(config: dict) -> bool:
     return not _has_merged_mtp_head(config)
 
 
+def _detect_audio_input(
+    model_dir: Path, config: dict, model_type: ModelType
+) -> bool | None:
+    """Inspect known audio-input weight layouts without loading tensors."""
+    if model_type != "vlm":
+        return False if model_type == "llm" else None
+
+    import safetensors
+
+    family = config.get("model_type")
+    if family == "gemma4" and config.get("audio_config") is None:
+        return False
+    if family == "gemma4_unified" and config.get("audio_config", {}) is None:
+        return False
+    prefixes: tuple[str, ...] = (
+        "audio_tower.", "embed_audio.", "audio_encoder.", "thinker.audio_tower."
+    )
+    if family in ("inkling", "inkling_mm_model"):
+        prefixes += ("audio.",)
+    elif family == "lfm3_audio":
+        prefixes += ("encoder.",)
+    elif family == "minicpmo":
+        if config.get("init_audio") is False:
+            return False
+        prefixes += ("apm.",)
+
+    files = select_safetensors_weight_files(model_dir)
+    sidecar = model_dir / "omnimodal" / "audio_encoder.safetensors"
+    if sidecar.is_file():
+        files.append(sidecar)
+    optiq = config.get("optiq_vision")
+    if (
+        isinstance(optiq, dict)
+        and isinstance(optiq.get("sidecar"), str)
+        and optiq["sidecar"]
+    ):
+        try:
+            sidecar = (model_dir / optiq["sidecar"]).resolve()
+            valid = (
+                sidecar.is_relative_to(model_dir.resolve())
+                and sidecar.suffix == ".safetensors"
+            )
+        except (OSError, RuntimeError) as exc:
+            logger.warning("Cannot resolve audio input sidecar in %s: %s", model_dir, exc)
+            return None
+        if not valid:
+            logger.warning(
+                "Cannot inspect audio input: invalid OptiQ sidecar in %s", model_dir
+            )
+            return None
+        if sidecar not in files:
+            files.append(sidecar)
+    if not files:
+        return None
+
+    incomplete = False
+    for path in files:
+        try:
+            with safetensors.safe_open(str(path), framework="np") as weights:
+                if any(
+                    key.removeprefix("model.").startswith(prefixes)
+                    for key in weights.keys()  # noqa: SIM118
+                ):
+                    return True
+        except (OSError, safetensors.SafetensorError) as exc:
+            logger.warning("Cannot inspect audio input weights in %s: %s", path, exc)
+            incomplete = True
+    # These Gemma loaders strip orphaned audio config when its weights are absent.
+    if not incomplete and family in ("gemma4", "gemma4_unified"):
+        return False
+    return None
+
+
 def _register_model(
     models: dict[str, DiscoveredModel],
     model_dir: Path,
@@ -1748,7 +2297,9 @@ def _register_model(
         )
         return
     try:
-        if _is_unsupported_model(model_dir):
+        payload_dir = model_dir
+        engine_type: EngineType
+        if _is_unsupported_model(payload_dir):
             logger.info(f"Skipping unsupported model: {model_id}")
             return
 
@@ -1764,9 +2315,54 @@ def _register_model(
             )
             return
 
-        model_type = detect_model_type(model_dir)
+        _config: dict = {}
+        image_manifest = _load_image_manifest(model_dir)
+        if image_manifest is not None:
+            model_type: ModelType = "image"
+            engine_type = "image"
+            estimated_size = estimate_image_model_size(model_dir, image_manifest)
+            config_model_type = image_manifest.backend
+            reasoning_effort_options, reasoning_effort_default = [], None
+            reasoning_efforts = None
+            thinking_default = None
+            preserve_thinking_default = None
+            capabilities = list(image_manifest.tasks)
+            tasks = list(image_manifest.tasks)
+            image_metadata = dict(image_manifest.metadata)
+            model_context_length = None
+            is_helper = False
+        else:
+            model_type = detect_model_type(model_dir)
+            estimated_size = estimate_model_size(model_dir)
+
+            # Read raw config model_type for sub-type detection (e.g., OCR models)
+            # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
+            config_model_type = ""
+            is_helper = False
+            try:
+                with open(payload_dir / "config.json") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    _config = loaded
+                config_model_type = _config.get("model_type", "")
+                is_helper = is_helper_model_config(_config)
+            except (OSError, ValueError):
+                pass
+
+            reasoning_effort_options, reasoning_effort_default = (
+                detect_reasoning_effort_options(payload_dir)
+            )
+            template_text = _read_chat_template_text(payload_dir)
+            thinking_default = detect_thinking_default(payload_dir, template_text)
+            preserve_thinking_default = detect_preserve_thinking(payload_dir, template_text)
+            reasoning_efforts = detect_reasoning_effort(payload_dir, template_text)
+            model_context_length = _read_model_context_length(payload_dir)
+            capabilities = []
+            tasks = []
+            image_metadata = None
+
         if model_type == "embedding":
-            engine_type: EngineType = "embedding"
+            engine_type = "embedding"
         elif model_type == "reranker":
             engine_type = "reranker"
         elif model_type == "vlm":
@@ -1779,32 +2375,22 @@ def _register_model(
             engine_type = "audio_sts"
         elif model_type == "decision":
             engine_type = "decision"
+        elif model_type == "image":
+            engine_type = "image"
         else:
             engine_type = "batched"
-        estimated_size = estimate_model_size(model_dir)
         text_only_size = (
             estimate_text_only_model_size(model_dir) if model_type == "vlm" else 0
         )
 
-        # Read raw config model_type for sub-type detection (e.g., OCR models)
-        # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
-        config_model_type = ""
-        is_helper = False
-        # The routing below reads this even when config.json does not parse.
-        _config: dict = {}
-        try:
-            import json
-            with open(model_dir / "config.json") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                _config = loaded
-            config_model_type = _config.get("model_type", "")
-            is_helper = is_helper_model_config(_config)
-        except Exception:
-            pass
-
+        if (
+            model_type == "llm"
+            and config_model_type.lower().replace("-", "_")
+            in VLM_NATIVE_TEXT_MODEL_TYPES
+        ):
+            engine_type = "vlm"
         # Keep text-only capability metadata when selecting the VLM MTP engine.
-        if model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
+        elif model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
             engine_type = "vlm"
             logger.info(
                 "%s is text-only Gemma 4 with a merged MTP head; serving it "
@@ -1822,12 +2408,6 @@ def _register_model(
                 model_id,
             )
 
-        template_text = _read_chat_template_text(model_dir)
-        thinking_default = detect_thinking_default(model_dir, template_text)
-        preserve_thinking_default = detect_preserve_thinking(model_dir, template_text)
-        reasoning_efforts = detect_reasoning_effort(model_dir, template_text)
-        model_context_length = _read_model_context_length(model_dir)
-
         models[model_id] = DiscoveredModel(
             model_id=model_id,
             model_path=str(model_dir),
@@ -1837,12 +2417,18 @@ def _register_model(
             text_only_size=text_only_size,
             config_model_type=config_model_type,
             realtime_voice=is_realtime_voice_model(config_model_type, _config),
+            supports_audio_input=_detect_audio_input(model_dir, _config, model_type),
+            reasoning_effort_options=reasoning_effort_options,
+            reasoning_effort_default=reasoning_effort_default,
             thinking_default=thinking_default,
             preserve_thinking_default=preserve_thinking_default,
             reasoning_efforts=reasoning_efforts,
             model_context_length=model_context_length,
             source_type=source_type,
             source_repo_id=source_repo_id,
+            capabilities=capabilities,
+            tasks=tasks,
+            image_metadata=image_metadata,
             is_helper=is_helper,
         )
 
@@ -2122,10 +2708,9 @@ def discover_models(
             # Level 2: organization folder — scan children
             has_children = False
             for child in _iter_readable_entries(subdir, "model group"):
-                if (
-                    not _is_readable_dir(child, "model group entry")
-                    or child.name.startswith(".")
-                ):
+                if not _is_readable_dir(
+                    child, "model group entry"
+                ) or child.name.startswith("."):
                     continue
                 if _is_adapter_dir(child):
                     has_children = True
@@ -2201,8 +2786,9 @@ def discover_models_from_dirs(
 
 def format_size(size_bytes: int) -> str:
     """Format byte size as human-readable string."""
+    size = float(size_bytes)
     for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if abs(size_bytes) < 1024.0:
-            return f"{size_bytes:.2f}{unit}"
-        size_bytes /= 1024.0
-    return f"{size_bytes:.2f}PB"
+        if abs(size) < 1024.0:
+            return f"{size:.2f}{unit}"
+        size /= 1024.0
+    return f"{size:.2f}PB"
