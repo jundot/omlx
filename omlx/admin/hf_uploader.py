@@ -22,7 +22,12 @@ from typing import Optional
 
 from huggingface_hub.errors import LocalTokenNotFoundError
 
-from ..model_discovery import CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS
+from ..model_discovery import (
+    AUTOTRUST_JEV_HEAD_WEIGHTS,
+    CLEF_HEAD_WEIGHTS,
+    D3_READOUT_WEIGHTS,
+    autotrust_jev_adapter_subfolder,
+)
 from ..oq import (
     _is_audio_tensor,
     _is_mtp_tensor,
@@ -107,6 +112,7 @@ _COMPONENT_ORDER = (
     "MTP head",
     "Joint schema head",
     "Decision readout",
+    "Decision head",
 )
 _REDOWNLOAD_NOTICE = (
     "> [!NOTE]\n"
@@ -210,6 +216,9 @@ def _storage_summary(
             start, end = info["data_offsets"]
             tensors[key] = {**info, "bytes": end - start, "shard": shard.name}
     default, modules = _quantization_specs(config)
+    # head.safetensors is a generic name; it is a decision head only in an
+    # autotrust JEV bundle.
+    autotrust_jev = autotrust_jev_adapter_subfolder(model_path) is not None
     formats: dict[str, list] = {}  # label -> [weights, bytes, bits]
     components: dict[str, list] = {}  # component -> [weights, bytes]
     for key, info in tensors.items():
@@ -218,7 +227,10 @@ def _storage_summary(
             continue
         if key.endswith(_TRELLIS_PARTS[1:]) and module + ".tq_words" in tensors:
             continue
-        component = _card_component(key, info["shard"], config)
+        if autotrust_jev and info["shard"] == AUTOTRUST_JEV_HEAD_WEIGHTS:
+            component = "Decision head"
+        else:
+            component = _card_component(key, info["shard"], config)
         scales = tensors.get(module + ".scales")
         if key.endswith(".tq_words"):
             label, bits, weights, stored = _trellis_format(module, info, tensors)
