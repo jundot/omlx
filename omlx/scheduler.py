@@ -3041,6 +3041,8 @@ class Scheduler:
         threading.RLock so concurrent access from main and worker is safe.
         """
         self._store_cache_thread_id = threading.get_ident()
+        block_table = None
+        primary_error: BaseException | None = None
         try:
             # Hold _mx_buffer_access_lock across the worker's mx-buffer
             # access. store_cache eventually drives _extract_tensor_bytes,
@@ -3076,14 +3078,43 @@ class Scheduler:
                         extra_key_ranges,
                         hot_cache_write_back,
                     )
+        except BaseException as exc:
+            primary_error = exc
+            logger.exception("Async store_cache failed for %s", request_id)
+            raise
+        finally:
+            cleanup_error: BaseException | None = None
             if block_table is None and self.paged_cache_manager is not None:
-                block_table = self.paged_cache_manager.get_block_table(request_id)
+                try:
+                    block_table = self.paged_cache_manager.get_block_table(request_id)
+                except BaseException as exc:
+                    cleanup_error = exc
+                    logger.exception(
+                        "Async store_cache table lookup cleanup failed for %s",
+                        request_id,
+                    )
             if block_table and self.paged_cache_manager is not None:
-                self.paged_cache_manager.release_for_eviction(block_table.block_ids)
+                try:
+                    self.paged_cache_manager.release_for_eviction(block_table.block_ids)
+                except BaseException as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+                    logger.exception(
+                        "Async store_cache block release cleanup failed for %s",
+                        request_id,
+                    )
             if self.block_aware_cache is not None:
-                self.block_aware_cache.clear_request_entry(request_id)
-        except Exception as e:
-            logger.warning("Async store_cache failed for %s: %s", request_id, e)
+                try:
+                    self.block_aware_cache.clear_request_entry(request_id)
+                except BaseException as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+                    logger.exception(
+                        "Async store_cache request-entry cleanup failed for %s",
+                        request_id,
+                    )
+            if primary_error is None and cleanup_error is not None:
+                raise cleanup_error
 
     def _prepare_system_prefix_store(
         self, request: "Request", full_cache: list[Any]
