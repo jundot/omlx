@@ -676,7 +676,10 @@ def _maybe_clear_multirow_marker(gen_batch: Any) -> None:
         if left_padding is None:
             continue
         try:
-            if max(int(v) for v in left_padding.tolist()) > 0:
+            # mlx-vlm's BatchPoolingCache keeps left_padding as a plain list.
+            if not isinstance(left_padding, list):
+                left_padding = left_padding.tolist()
+            if max(int(v) for v in left_padding) > 0:
                 return
         except Exception:
             return

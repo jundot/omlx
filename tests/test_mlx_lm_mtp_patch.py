@@ -20,6 +20,7 @@ from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
 from mlx_lm.models.cache import KVCache, make_prompt_cache
+from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
@@ -1921,6 +1922,23 @@ class TestBatchGeneratorDispatch:
         )
         batch_generator._maybe_clear_multirow_marker(compact)
         assert compact._omlx_mtp_saw_standard_multirow_decode is False
+
+    def test_singleton_recovery_reads_list_left_padding(self):
+        compact = SimpleNamespace(
+            uids=[1],
+            _omlx_mtp_saw_standard_multirow_decode=True,
+            prompt_cache=[BatchPoolingCache(4, [0])],
+        )
+        bg._maybe_clear_multirow_marker(compact)
+        assert compact._omlx_mtp_saw_standard_multirow_decode is False
+
+        padded = SimpleNamespace(
+            uids=[1],
+            _omlx_mtp_saw_standard_multirow_decode=True,
+            prompt_cache=[BatchPoolingCache(4, [3])],
+        )
+        bg._maybe_clear_multirow_marker(padded)
+        assert padded._omlx_mtp_saw_standard_multirow_decode is True
 
     def test_mtp_state_valid_requires_single_matching_uid(self):
         from omlx.patches.mlx_lm_mtp.batch_generator import (
