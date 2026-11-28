@@ -111,11 +111,10 @@ _GATE_UP_SIMDGROUPS = 2
 _DOWN_ROWS = 4  # down rows per simdgroup unless tuned by window width
 _DISABLED = False
 _PROVEN = False
-# Every gate+up simdgroup recomputes its row's selection, so the folded
-# routing's ALU grows with the rows while the launch it saves does not: from
-# four rows on the gate+up launch runs out of ALU headroom and the separate
-# routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
+# Folded routing repeats selection per gate+up simdgroup. Q5 crosses over after
+# three rows, while Q4 remains faster through a four-row Lightning MTP verify.
 _TOPK_FOLD_MAX_ROWS = 3
+_Q4_TOPK_FOLD_MAX_ROWS = 4
 # Row-exact verify windows up to the hyper-connection and GDN verify
 # kernels' 16-row ceiling; the kernels index rows from the grid.
 WINDOW_MAX_ROWS = 16
@@ -641,6 +640,7 @@ class _Plan(NamedTuple):
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
+    topk_fold_max_rows: int = _TOPK_FOLD_MAX_ROWS
 
 
 def _shared_formats(block, hidden: int, dtype: mx.Dtype):
@@ -758,6 +758,9 @@ def _build_plan(block) -> _Plan | None:
             topk_kernel=_gate_up_topk_kernel(gu_fmt, None, None),
             topk_blocks=1 + top_k * inter // rows,
             topk_width=top_k * inter,
+            topk_fold_max_rows=(
+                _Q4_TOPK_FOLD_MAX_ROWS if gu_fmt.bits == 4 else _TOPK_FOLD_MAX_ROWS
+            ),
         )
     width, sgu_fmt, sd_fmt, g_fmt, shared_gate_up, shared_down = shared
     return _Plan(
@@ -786,6 +789,9 @@ def _build_plan(block) -> _Plan | None:
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
+        topk_fold_max_rows=(
+            _Q4_TOPK_FOLD_MAX_ROWS if gu_fmt.bits == 4 else _TOPK_FOLD_MAX_ROWS
+        ),
     )
 
 
@@ -845,7 +851,7 @@ def routed_decode(plan: _Plan, x, indices, scores, shared=None, gate=None):
 def _topk_folds(plan: _Plan, logits) -> bool:
     return (
         plan.topk_kernel is not None
-        and logits.size // logits.shape[-1] <= _TOPK_FOLD_MAX_ROWS
+        and logits.size // logits.shape[-1] <= plan.topk_fold_max_rows
         and softmax_topk_eligible(logits)
     )
 

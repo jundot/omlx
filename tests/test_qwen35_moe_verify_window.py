@@ -234,6 +234,16 @@ def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     _check(block, _inputs(4, 1, batch=2), engaged)
 
 
+def test_q4_folds_four_row_topk_without_widening_q5_boundary():
+    x = _inputs(4, 1)
+    for bits, expected in ((4, True), (5, False)):
+        block = _block(90 + bits, bits=bits)
+        plan = routed.routed_decode_plan(block, x[:, :1])
+        assert plan is not None
+        logits = plan.router_logits(x.reshape(4, HIDDEN))
+        assert routed._topk_folds(plan, logits) is expected
+
+
 @pytest.mark.parametrize("rows", [3, 8])
 def test_batched_decode_rows_equal_one_token_decode(rows, engaged):
     """Several requests' one-token decode ([B, 1, hidden], not a verify
