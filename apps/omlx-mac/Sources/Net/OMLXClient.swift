@@ -115,6 +115,13 @@ final class OMLXClient: ObservableObject {
         try await post("/admin/api/web-search/test", body: settings, timeout: 60)
     }
 
+    func createAutoLoginToken() async throws -> String {
+        let response: AutoLoginTokenResponse = try await postEmpty(
+            "/admin/api/auto-login-token"
+        )
+        return response.token
+    }
+
     func getServerInfo() async throws -> ServerInfoDTO {
         try await get("/admin/api/server-info")
     }
@@ -747,6 +754,10 @@ final class OMLXClient: ObservableObject {
             throw OMLXClientError.http(status: http.statusCode, body: bodyStr)
         }
     }
+}
+
+private struct AutoLoginTokenResponse: Decodable {
+    let token: String
 }
 
 struct EmptyResponse: Decodable {}
