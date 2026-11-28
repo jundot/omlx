@@ -72,6 +72,7 @@ from .exceptions import (
 )
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
+from .patches import moe_offload_timeline as _moe_offload_timeline
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -12377,6 +12378,9 @@ class Scheduler:
             request.num_prompt_tokens,
             request.num_output_tokens,
         )
+        timeline = _moe_offload_timeline.flush()
+        if timeline:
+            logger.info("MoE offload timeline: %s", timeline)
 
     def _log_vlm_mtp_stats(
         self, state: "_VLMMTPDecodeState", finish_reason: str
