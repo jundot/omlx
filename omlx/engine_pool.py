@@ -1482,6 +1482,10 @@ class EnginePool:
                 "moe_expert_offload_resident_fraction",
                 data.get("moe_expert_offload_resident_fraction", 0.25),
             )
+            add(
+                "moe_expert_offload_mirrors",
+                data.get("moe_expert_offload_mirrors") or None,
+            )
 
         dflash_enabled = bool(data.get("dflash_enabled", False)) and not is_diffusion
         dflash_draft = data.get("dflash_draft_model")
