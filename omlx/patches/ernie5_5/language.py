@@ -69,7 +69,9 @@ def _fields(cache):
         k: (
             list(v)
             if isinstance(v, list)
-            else mx.array(v) if isinstance(v, mx.array) else v
+            else mx.array(v)
+            if isinstance(v, mx.array)
+            else v
         )
         for k, v in vars(cache).items()
         if k != "_ernie_verify_undo"
@@ -607,9 +609,7 @@ class HCAAttention(GatedAttention):
 
 @partial(mx.compile, shapeless=True)
 def _index_scores(dots, weights):
-    return (mx.maximum(dots, 0).astype(mx.float32) * weights).sum(
-        axis=1, keepdims=True
-    )
+    return (mx.maximum(dots, 0).astype(mx.float32) * weights).sum(axis=1, keepdims=True)
 
 
 class Indexer(nn.Module):
@@ -721,7 +721,7 @@ class Indexer(nn.Module):
         B, L, _ = x.shape
         q, k, weights = self._project(x, qr, cache)
         S = k.shape[2]
-        if S <= self.topk + self.window:
+        if self.topk + self.window >= S:
             return mask, None
         # Invariant: cache columns include batch left padding.
         # - The causal diagonal of query row j stays at column S-L+j.

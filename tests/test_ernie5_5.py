@@ -857,8 +857,9 @@ def _logits(model, tokens):
 def _kl(reference, actual):
     total = 0.0
     for p, q in zip(reference, actual):
-        log_p, log_q = p - mx.logsumexp(p, -1, keepdims=True), q - mx.logsumexp(
-            q, -1, keepdims=True
+        log_p, log_q = (
+            p - mx.logsumexp(p, -1, keepdims=True),
+            q - mx.logsumexp(q, -1, keepdims=True),
         )
         total += (mx.exp(log_p) * (log_p - log_q)).sum(-1).mean().item()
     return total / len(reference)

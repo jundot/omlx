@@ -120,7 +120,10 @@ def format_supported(fmt, n, k):
     return False
 
 
-_HEADER = NAX_TILE_HEADER + ACT_QUANT_HEADER + r"""
+_HEADER = (
+    NAX_TILE_HEADER
+    + ACT_QUANT_HEADER
+    + r"""
 inline void nax_fp8_decode4(uint p, thread bfloat16_t* out) {
     float v[4];
     fp8_decode4(p, v);
@@ -507,6 +510,7 @@ __attribute__((always_inline)) inline void nax_reduce_tile(
     }
 }
 """
+)
 
 
 def _nax_role_macros(roles):
@@ -856,18 +860,28 @@ def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
     dummy = (_dummy(mx.uint32), _dummy(a.scales.dtype), _dummy(_biases(a).dtype))
     inputs = [
         x.astype(mx.bfloat16),
-        a.weight, a.scales, _biases(a),
+        a.weight,
+        a.scales,
+        _biases(a),
         *((b.weight, b.scales, _biases(b)) if b is not None else dummy),
     ]
     ya, yb = _pair_kernel(formats)(
         inputs=inputs,
-        template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("NB", nb_vecs), ("S", s)],
+        template=[
+            ("NA", na),
+            ("NB_ROWS", nb_rows),
+            ("K", k),
+            ("NB", nb_vecs),
+            ("S", s),
+        ],
         grid=((na + nb_rows) // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * na,), (nb_vecs * nb_rows if b is not None else 1,)],
         output_dtypes=[out_dtype, out_dtype],
     )
-    return ya.reshape(nb_vecs, na), (yb.reshape(nb_vecs, nb_rows) if b is not None else None)
+    return ya.reshape(nb_vecs, na), (
+        yb.reshape(nb_vecs, nb_rows) if b is not None else None
+    )
 
 
 def wqb_rope_nax(att, qrq, cos, sin, c):
@@ -877,8 +891,22 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     fmt = raw_weight_format(att.wq_b)
     s = _k_split(nq, k // fmt[2])
     return _wqb_kernel(fmt)(
-        inputs=[qrq.astype(mx.bfloat16), att.wq_b.weight, att.wq_b.scales, _biases(att.wq_b), cos, sin],
-        template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],
+        inputs=[
+            qrq.astype(mx.bfloat16),
+            att.wq_b.weight,
+            att.wq_b.scales,
+            _biases(att.wq_b),
+            cos,
+            sin,
+        ],
+        template=[
+            ("N", nq),
+            ("K", k),
+            ("HD", c.head_dim),
+            ("RD", c.rope_head_dim),
+            ("NB", nb_vecs),
+            ("S", s),
+        ],
         grid=(nq // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * nq,)],
@@ -894,7 +922,13 @@ def woa_nax(oq, wq, ws, c):
     s = _k_split(rows, k // 32)
     return _woa_kernel()(
         inputs=[oq.astype(mx.bfloat16), wq, ws],
-        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", nb_vecs), ("S", s)],
+        template=[
+            ("R", c.o_lora_rank),
+            ("K", k),
+            ("G", c.o_groups),
+            ("NB", nb_vecs),
+            ("S", s),
+        ],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * rows,)],
@@ -924,7 +958,13 @@ def shared_down_nax(hqs, partial, shared, c):
     fmt = raw_weight_format(shared.w2)
     s = _k_split(dim, inter // fmt[2])
     return _shared_down_kernel(fmt)(
-        inputs=[hqs.astype(mx.bfloat16), partial, shared.w2.weight, shared.w2.scales, _biases(shared.w2)],
+        inputs=[
+            hqs.astype(mx.bfloat16),
+            partial,
+            shared.w2.weight,
+            shared.w2.scales,
+            _biases(shared.w2),
+        ],
         template=[("DIM", dim), ("INTER", inter), ("NB", nb_vecs), ("S", s)],
         grid=(dim // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
@@ -1229,7 +1269,15 @@ _O_MERGE_LOCAL_SOURCE = r"""
 def _attn_block_kernel():
     return mx.fast.metal_kernel(
         name="v41_decode_attn_block_nax",
-        input_names=["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
+        input_names=[
+            "q_all",
+            "window_all",
+            "pooled_all",
+            "wi_all",
+            "ci_all",
+            "meta_all",
+            "scalep",
+        ],
         output_names=["PV_all", "DEN_all", "BMAX_all"],
         source=_ATTN_BLOCK_NAX_SOURCE,
         header=NAX_TILE_HEADER + _READ + ACT_QUANT_HEADER + _ATTN_BLOCK_KV_HELPER,
@@ -1240,7 +1288,15 @@ def _attn_block_kernel():
 def _o_merge_local_kernel():
     return mx.fast.metal_kernel(
         name="v41_decode_o_merge_local_nax",
-        input_names=["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
+        input_names=[
+            "PV_all",
+            "DEN_all",
+            "BMAX_all",
+            "sink",
+            "meta_all",
+            "cosv_all",
+            "sinv_all",
+        ],
         output_names=["oq_all"],
         source=_O_MERGE_LOCAL_SOURCE,
         header=ACT_QUANT_HEADER,
@@ -1252,7 +1308,9 @@ def sparse_attention_supported(h, d):
     return nax_enabled() and h % 32 == 0 and d == 512
 
 
-def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, rd, nbmax, scalep):
+def sparse_attention_nax(
+    q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, rd, nbmax, scalep
+):
     """Fused 1-pass NAX sparse attention + local-max FlashDecoding merge for B >= 1 queries."""
     b_n = int(meta.shape[0])
     pv, den, bmax = _attn_block_kernel()(
