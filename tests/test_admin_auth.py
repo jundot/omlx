@@ -225,6 +225,27 @@ class TestSkipAdminAuth:
         finally:
             _restore_getter(original)
 
+    def test_load_auth_rejects_explicit_bad_bearer_even_with_valid_session(self):
+        gs = self._mock_gs(skip=False, host="127.0.0.1")
+        gs.auth.api_key = "main-key"
+        gs.auth.sub_keys = []
+        original = _patch_getter(gs)
+        try:
+            mock_request = MagicMock()
+            mock_request.headers.get.side_effect = lambda name, default="": (
+                "Bearer revoked-key" if name.lower() == "authorization" else default
+            )
+            with (
+                patch.object(admin_routes, "verify_session", return_value=True),
+                patch.object(admin_routes, "check_api_key", return_value=False),
+                pytest.raises(HTTPException) as exc_info,
+            ):
+                asyncio.run(admin_routes._require_admin_or_bearer(mock_request))
+
+            assert exc_info.value.status_code == 401
+        finally:
+            _restore_getter(original)
+
 
 class TestInitAuth:
     """Tests for init_auth() persistent secret key initialization."""

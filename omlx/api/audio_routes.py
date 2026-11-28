@@ -734,21 +734,31 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
 
     if allows_unauthenticated_inference():
         return True
-    if _server_state.api_key is None:
+    main_key = _server_state.api_key
+    if main_key is None:
         return True
     gs = _server_state.global_settings
     if gs is not None and gs.auth.skip_api_key_verification:
         return True
-    if not api_key or not isinstance(api_key, str):
-        return False
+    # An explicit in-band key takes precedence over the browser session so a
+    # revoked user sub-key is rejected and can be removed by the chat UI.
+    if api_key is not None:
+        if not isinstance(api_key, str):
+            return False
+        from omlx.admin.auth import check_api_key, verify_any_api_key
 
-    from omlx.admin.auth import check_api_key, verify_any_api_key
+        sub_keys = getattr(getattr(gs, "auth", None), "sub_keys", [])
+        return check_api_key(
+            websocket,
+            lambda: verify_any_api_key(api_key, main_key, sub_keys),
+        )
 
-    sub_keys = gs.auth.sub_keys if gs is not None else []
-    return check_api_key(
-        websocket,
-        lambda: verify_any_api_key(api_key, _server_state.api_key, sub_keys),
-    )
+    # The admin chat page connects with its session cookie and no in-band key
+    # (same-origin WebSocket requests carry cookies) — same rule as
+    # verify_inference_api_key.
+    from omlx.admin.auth import verify_session
+
+    return verify_session(websocket)
 
 
 @realtime_router.websocket("/v1/audio/transcriptions/realtime")

@@ -789,6 +789,14 @@ class TestUnauthenticatedInference:
         settings.auth.allow_unauthenticated_inference = False
         assert _verify_ws_api_key(_LOOPBACK_CLIENT, None) is False
         assert _verify_ws_api_key(_LOOPBACK_CLIENT, "management-key") is True
+        session_ws = MagicMock()
+        session_ws.client = SimpleNamespace(host="127.0.0.1")
+        session_ws.cookies = {
+            auth.SESSION_COOKIE_NAME: auth.create_session_token()
+        }
+        assert _verify_ws_api_key(session_ws, None) is True
+        assert _verify_ws_api_key(session_ws, "revoked-sub-key") is False
+        assert _verify_ws_api_key(session_ws, "") is False
 
 
 class TestApiKeyLockout:

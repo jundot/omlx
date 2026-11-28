@@ -2932,21 +2932,28 @@ async def _require_admin_or_bearer(request: Request) -> bool:
         if is_loopback_bind(_active_bind_host(gs)):
             return True
 
-    # Valid admin session cookie
+    # An explicit Bearer token takes precedence over the ambient session. A
+    # revoked key must not be masked by a still-valid browser cookie.
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header:
+        if auth_header.startswith("Bearer ") and gs is not None:
+            token = auth_header[7:]
+            if check_api_key(
+                request,
+                lambda: verify_any_api_key(
+                    token, gs.auth.api_key or "", gs.auth.sub_keys or []
+                ),
+            ):
+                return True
+        raise HTTPException(
+            status_code=401,
+            detail="Admin authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # No explicit credential: a valid admin session cookie is sufficient.
     if verify_session(request):
         return True
-
-    # Bearer token matching the configured API key
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer ") and gs is not None:
-        token = auth_header[7:]
-        if check_api_key(
-            request,
-            lambda: verify_any_api_key(
-                token, gs.auth.api_key or "", gs.auth.sub_keys or []
-            ),
-        ):
-            return True
 
     raise HTTPException(
         status_code=401,
