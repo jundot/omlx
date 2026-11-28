@@ -575,24 +575,25 @@ def _validated_marker(payload: Any) -> dict[str, Any]:
                 "active": active,
                 "reason": reason[:500],
             }
-        optional = capabilities.get("pipeline_prefill_overlap")
-        if optional is not None:
-            if not isinstance(optional, dict):
-                raise ValueError("runtime optimization capability is invalid")
-            enabled = optional.get("enabled")
-            active = optional.get("active")
-            reason = optional.get("reason")
-            if (
-                not isinstance(enabled, bool)
-                or not isinstance(active, bool)
-                or not isinstance(reason, str)
-            ):
-                raise ValueError("runtime optimization capability is invalid")
-            safe_capabilities["pipeline_prefill_overlap"] = {
-                "enabled": enabled,
-                "active": active,
-                "reason": reason[:500],
-            }
+        for optional_key in ("pipeline_prefill_overlap", "pipeline_decode_pingpong"):
+            optional = capabilities.get(optional_key)
+            if optional is not None:
+                if not isinstance(optional, dict):
+                    raise ValueError("runtime optimization capability is invalid")
+                enabled = optional.get("enabled")
+                active = optional.get("active")
+                reason = optional.get("reason")
+                if (
+                    not isinstance(enabled, bool)
+                    or not isinstance(active, bool)
+                    or not isinstance(reason, str)
+                ):
+                    raise ValueError("runtime optimization capability is invalid")
+                safe_capabilities[optional_key] = {
+                    "enabled": enabled,
+                    "active": active,
+                    "reason": reason[:500],
+                }
         marker["optimizations"] = safe_capabilities
     return marker
 
