@@ -4677,6 +4677,58 @@ class PagedSSDCacheManager(CacheManager):
                 )
             return None, None
 
+    def prefetch_candidates(self, block_hashes: list[bytes]) -> list[tuple[Path, int]]:
+        """Return (file, size) for the leading blocks that only the SSD holds.
+
+        Blocks in the hot cache or the pending-write buffer are skipped. The
+        walk stops at the first block the index does not know, as the restore
+        does. LRU order is not changed.
+        """
+        if self._hot_cache_only:
+            return []
+        files: list[tuple[Path, int]] = []
+        for block_hash in block_hashes:
+            if block_hash is None:
+                break
+            with self._hot_cache_lock:
+                if block_hash in self._hot_cache:
+                    continue
+            with self._pending_write_hashes_lock:
+                if block_hash in self._pending_write_buffers:
+                    continue
+            metadata = self._index.get(block_hash)
+            if metadata is None:
+                break
+            files.append((metadata.file_path, metadata.file_size))
+        return files
+
+    @staticmethod
+    def warm_files(
+        files: list[tuple[Path, int]],
+        stop: threading.Event,
+        chunk_bytes: int = 8 * 1024**2,
+    ) -> tuple[int, int]:
+        """Read ``files`` once so that the OS page cache holds them.
+
+        Plain file I/O without MLX, so it can run beside inference. Returns
+        the number of files and bytes read. Stops early once ``stop`` is set.
+        """
+        view = memoryview(bytearray(chunk_bytes))
+        n_files = 0
+        n_bytes = 0
+        for path, _size in files:
+            try:
+                with open(path, "rb", buffering=0) as f:
+                    while got := f.readinto(view):
+                        n_bytes += got
+                        if stop.is_set():
+                            return n_files, n_bytes
+            except OSError as exc:
+                logger.debug("SSD prefetch skipped %s: %s", path, exc)
+                continue
+            n_files += 1
+        return n_files, n_bytes
+
     def get_block_metadata(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
         """
         Get metadata for a block without loading the data.

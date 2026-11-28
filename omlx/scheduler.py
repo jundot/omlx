@@ -717,6 +717,13 @@ class _CacheFreshnessWait:
     deadline_s: float
 
 
+@dataclass
+class _SsdPrefetch:
+    future: concurrent.futures.Future
+    started_s: float
+    blocks: int
+
+
 # ---------------------------------------------------------------------------
 # Monkey-patch GenerationBatch._step to feed grammar processors the token
 # that was sampled from their bitmask.  In the pipelined _step(), logits
@@ -2662,6 +2669,9 @@ class Scheduler:
         # the front of the queue for a relevant in-flight store without
         # blocking the scheduler step that continues existing decode/prefill.
         self._cache_freshness_waits: dict[str, _CacheFreshnessWait] = {}
+        self._ssd_prefetches: dict[str, _SsdPrefetch | None] = {}
+        self._ssd_prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._ssd_prefetch_stop = threading.Event()
         self._prefix_cache_prepared: set[str] = set()
 
         # Mapping between our request IDs and BatchGenerator UIDs
@@ -6099,6 +6109,9 @@ class Scheduler:
         if drafter is not None:
             drafter.release_request(request_id)
         self._cache_freshness_waits.pop(request_id, None)
+        prefetch = self._ssd_prefetches.pop(request_id, None)
+        if prefetch is not None:
+            prefetch.future.cancel()
         self._prefix_cache_prepared.discard(request_id)
         self._throttle_notified_requests.discard(request_id)
         self._clear_memory_admission_blocker(request_id)
@@ -11125,6 +11138,7 @@ class Scheduler:
     _CACHE_FRESHNESS_WAIT_MIN_COMMON_TOKENS = 8192
     _CACHE_FRESHNESS_WAIT_MIN_PROMPT_RATIO = 0.30
     _CACHE_FRESHNESS_WAIT_TIMEOUT_S = 4.0
+    _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
 
     @staticmethod
     def _store_extra_keys_match(
@@ -11207,6 +11221,77 @@ class Scheduler:
             return None
 
         return best_rid, best_future, best_common
+
+    def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
+        # mx.load() maps block files lazily, so a cold SSD prefix is read
+        # inside the restore's first Metal command buffer on this thread.
+        if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
+            return False
+        rid = request.request_id
+        if rid in self._prefix_cache_prepared:
+            return False
+        if rid in self._ssd_prefetches:
+            prefetch = self._ssd_prefetches[rid]
+            if prefetch is None:
+                return False
+            if not prefetch.future.done():
+                return True
+            self._ssd_prefetches[rid] = None
+            read_files, read_bytes = prefetch.future.result()
+            elapsed = max(1e-6, time.monotonic() - prefetch.started_s)
+            logger.info(
+                "SSD prefetch for %s done: %d/%d blocks, %.2f GB in %.1fs "
+                "(%.0f MB/s)",
+                rid,
+                read_files,
+                prefetch.blocks,
+                read_bytes / 1024**3,
+                elapsed,
+                read_bytes / 1024**2 / elapsed,
+            )
+            return False
+        self._ssd_prefetches[rid] = None
+        if self._model_has_unreconstructible_cache():
+            return False
+        files = self.block_aware_cache.ssd_prefetch_candidates(
+            request.prompt_token_ids,
+            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+        )
+        n_bytes = sum(size for _path, size in files)
+        if n_bytes < self._SSD_PREFETCH_MIN_BYTES:
+            return False
+        if self._ssd_prefetch_executor is None:
+            self._ssd_prefetch_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="omlx-ssd-prefetch"
+            )
+        self._ssd_prefetches[rid] = _SsdPrefetch(
+            future=self._ssd_prefetch_executor.submit(
+                PagedSSDCacheManager.warm_files, files, self._ssd_prefetch_stop
+            ),
+            started_s=time.monotonic(),
+            blocks=len(files),
+        )
+        logger.info(
+            "SSD prefetch for %s started: %d blocks, %.2f GB",
+            rid,
+            len(files),
+            n_bytes / 1024**3,
+        )
+        return True
+
+    def _promote_past_ssd_prefetch(self) -> bool:
+        for index in range(1, len(self.waiting)):
+            request = self.waiting[index]
+            if self._should_defer_for_cache_freshness(request):
+                continue
+            if self._should_defer_for_ssd_prefetch(request):
+                continue
+            del self.waiting[index]
+            self.waiting.appendleft(request)
+            return True
+        return False
 
     def _should_defer_for_cache_freshness(self, request: Request) -> bool:
         """Defer only this waiting request until a relevant store is visible.
@@ -13732,6 +13817,11 @@ class Scheduler:
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
             if self._should_defer_for_cache_freshness(request):
+                break
+            if (
+                self._should_defer_for_ssd_prefetch(request)
+                and not self._promote_past_ssd_prefetch()
+            ):
                 break
 
             request = self.waiting.popleft()
@@ -16569,6 +16659,7 @@ class Scheduler:
         self._inflight_store_futures.clear()
         self._inflight_store_info.clear()
         self._cache_freshness_waits.clear()
+        self._ssd_prefetches.clear()
         self._prefix_cache_prepared.clear()
         self.batch_generator = None
         self._current_sampler_params = None
@@ -16740,6 +16831,11 @@ class Scheduler:
             self._inflight_store_info.clear()
             self._cache_freshness_waits.clear()
             self._prefix_cache_prepared.clear()
+        if self._ssd_prefetch_executor is not None:
+            self._ssd_prefetch_stop.set()
+            self._ssd_prefetch_executor.shutdown(wait=False, cancel_futures=True)
+            self._ssd_prefetch_executor = None
+            self._ssd_prefetches.clear()
         if self._boundary_snapshot_store is not None:
             try:
                 self._boundary_snapshot_store.cleanup_all()

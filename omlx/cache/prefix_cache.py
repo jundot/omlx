@@ -13,6 +13,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..utils.fatal import is_command_buffer_error
@@ -932,6 +933,34 @@ class BlockAwarePrefixCache(CacheManager):
             self.record_cache_result(len(tokens), 0)
         logger.debug(f"Cache miss for {request_id}")
         return None, tokens
+
+    def ssd_prefetch_candidates(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+    ) -> list[tuple[Path, int]]:
+        """Return the SSD block files that fetch_cache() would read for ``tokens``.
+
+        Uses the same two lookups as fetch_cache(), but acquires no block and
+        creates no block table.
+        """
+        if self.paged_ssd_cache is None or not tokens:
+            return []
+        _ids, hashes, _ = self.paged_cache.find_shared_prefix(
+            tokens,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+        )
+        if not hashes:
+            best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+            if best_match is None:
+                return []
+            _prefix_len, _block_ids, num_blocks, chain_hashes = best_match
+            hashes = chain_hashes[:num_blocks]
+        return self.paged_ssd_cache.prefetch_candidates(list(hashes))
 
     def record_cache_result(self, num_tokens: int, cached_tokens: int) -> None:
         """Record one lookup using the tokens the caller can actually reuse."""
