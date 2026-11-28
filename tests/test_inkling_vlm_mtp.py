@@ -1627,6 +1627,71 @@ def test_inkling2_full_attention_prefill_takes_nax_banded(monkeypatch):
             assert diff.item() < 1e-2
 
 
+@pytest.mark.parametrize("batch, pad", [(1, None), (2, [0, 130])])
+def test_inkling2_affine8_prefill_scores_run_in_int8(batch, pad, monkeypatch):
+    """Prefill blocks over an 8-bit cache take the int8 Q.K^T kernel and stay
+    as close to an FP32 reference as the dequantized BF16 route; decode and
+    verify blocks keep reading the codes in place."""
+    from types import SimpleNamespace
+
+    from omlx.affine4 import Affine8KVCache
+
+    nax_attention = _nax_banded_or_skip()
+    attn = SimpleNamespace(
+        scale=128**-0.5, window=0, _long_attention=lambda *args: None
+    )
+    q, k, v, rel, sink = _decode_attention_case(
+        batch, 6, 2, 70, 300, 32, mx.bfloat16, 128
+    )
+    rows = []
+    for row in range(batch):
+        cache = Affine8KVCache(bits=8)
+        start = 0 if pad is None else pad[row]
+        cache.update_and_fetch(k[row : row + 1, :, start:], v[row : row + 1, :, start:])
+        rows.append(cache)
+    cache = rows[0] if batch == 1 else type(rows[0]).merge(rows)
+    ks, vs = cache.state
+    rotated = cache.key_codec.prepare_queries(q)
+    kd = cache.key_codec.dequantize_rotated(ks, mx.bfloat16)
+    vd = cache.value_codec.dequantize_rotated(vs, mx.bfloat16)
+    lp = None if pad is None else mx.array(pad, dtype=mx.int32)
+    args = (rotated.astype(mx.bfloat16), kd, vd, rel, sink)
+    got = kernels.banded_sink_attention(
+        *args,
+        scale=attn.scale,
+        left_padding=lp,
+        int8_keys=(rotated, ks.indices.view(mx.int8), ks.norms),
+    )
+    bf16 = kernels.banded_sink_attention(*args, scale=attn.scale, left_padding=lp)
+    ref = kernels._masked_attention(
+        rotated,
+        kd.astype(mx.float32),
+        vd.astype(mx.float32),
+        rel.astype(mx.float32),
+        sink.astype(mx.float32),
+        attn.scale,
+        0,
+        lp,
+    )
+    peak = mx.abs(ref).max().item()
+    err = mx.abs(got.astype(mx.float32) - ref).max().item()
+    assert not mx.array_equal(got, bf16).item()
+    assert err < 1e-2 * peak
+    assert err <= 1.5 * mx.abs(bf16.astype(mx.float32) - ref).max().item() + 1e-3
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a decode-sized block took the int8 prefill kernel")
+
+    monkeypatch.setattr(nax_attention, "nax_banded_int8_key_attention", refuse)
+    for length in (1, 8):
+        step = (x[:, :, :length] for x in (q, k, v))
+        mx.eval(
+            inkling2_model.Inkling2Attention.attend(
+                attn, *step, rel[:, :length], sink[:, :length], cache
+            )
+        )
+
+
 def test_inkling2_masked_attention_holds_one_mask_block(monkeypatch):
     # NAX hosts run full-attention prefill through the masked path; at 64K
     # keys the masks of all query blocks once took 12 GiB together.

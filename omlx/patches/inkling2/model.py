@@ -876,7 +876,7 @@ class Inkling2Attention(nn.Module):
         )
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
-        left_padding = tails = value_codec = None
+        left_padding = tails = value_codec = int8_keys = None
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
                 deferred.realign(kv)
@@ -892,7 +892,8 @@ class Inkling2Attention(nn.Module):
                 # vector. The query takes the key rotation and the output the
                 # value rotation back; the bias band and sinks do not change.
                 dtype = q.dtype
-                q = kv.key_codec.prepare_queries(q).astype(dtype)
+                rotated = kv.key_codec.prepare_queries(q)
+                q = rotated.astype(dtype)
                 if kernels.q8_decode_ok(q, kv):
                     out = kernels.gqa_flash_decode_attention_q8(
                         q,
@@ -906,6 +907,8 @@ class Inkling2Attention(nn.Module):
                         tails=_affine_tails(kv),
                     )
                     return kv.value_codec._rotate_inverse(out).astype(dtype)
+                if kv.bits == 8:
+                    int8_keys = (rotated, k.indices.view(mx.int8), k.norms)
                 k = kv.key_codec.dequantize_rotated(k, dtype)
                 v = kv.value_codec.dequantize_rotated(v, dtype)
                 value_codec = kv.value_codec
@@ -926,6 +929,7 @@ class Inkling2Attention(nn.Module):
                 window=self.window,
                 left_padding=left_padding,
                 tails=tails,
+                int8_keys=int8_keys,
             )
         if value_codec is not None:
             out = value_codec._rotate_inverse(out).astype(q.dtype)
