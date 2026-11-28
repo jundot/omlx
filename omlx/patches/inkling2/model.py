@@ -697,6 +697,11 @@ def _kv_tails(kv):
     return deferred.tails(kv) if deferred else None
 
 
+def _affine_tails(kv):
+    ends = getattr(kv, "_row_ends", None)
+    return None if ends is None else [kv._phys_end - end for end in ends]
+
+
 def _trim_kv_rows(kv, extra) -> None:
     ends = [t + e for t, e in zip(_kv_tails(kv) or [0] * len(extra), extra)]
     common = min(ends)
@@ -871,32 +876,60 @@ class Inkling2Attention(nn.Module):
         )
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
-        left_padding = tails = None
+        left_padding = tails = value_codec = None
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
                 deferred.realign(kv)
+            if getattr(kv, "_row_ends", None) is not None and not kernels.q8_decode_ok(
+                q, kv
+            ):
+                kv._align_row_ends()
             k, v = kv.update_and_fetch(k, v)
             left_padding = getattr(kv, "left_padding", None)
             tails = _kv_tails(kv)
+            if not isinstance(k, mx.array):
+                # An affine cache returns rotated codes with one scale per
+                # vector. The query takes the key rotation and the output the
+                # value rotation back; the bias band and sinks do not change.
+                dtype = q.dtype
+                q = kv.key_codec.prepare_queries(q).astype(dtype)
+                if kernels.q8_decode_ok(q, kv):
+                    out = kernels.gqa_flash_decode_attention_q8(
+                        q,
+                        k,
+                        v,
+                        rel,
+                        sink,
+                        scale=self.scale,
+                        window=self.window,
+                        left_padding=left_padding,
+                        tails=_affine_tails(kv),
+                    )
+                    return kv.value_codec._rotate_inverse(out).astype(dtype)
+                k = kv.key_codec.dequantize_rotated(k, dtype)
+                v = kv.value_codec.dequantize_rotated(v, dtype)
+                value_codec = kv.value_codec
         elif state is not None:
             if windows.tails(state) is not None and not kernels.flash_decode_ok(q, k):
                 windows.realign(state)
             k, v, left_padding = windows.append(state, k, v)
             tails = windows.tails(state)
         out = self._long_attention(q, k, v, rel, sink, left_padding)
-        if out is not None:
-            return out
-        return kernels.banded_sink_attention(
-            q,
-            k,
-            v,
-            rel,
-            sink,
-            scale=self.scale,
-            window=self.window,
-            left_padding=left_padding,
-            tails=tails,
-        )
+        if out is None:
+            out = kernels.banded_sink_attention(
+                q,
+                k,
+                v,
+                rel,
+                sink,
+                scale=self.scale,
+                window=self.window,
+                left_padding=left_padding,
+                tails=tails,
+            )
+        if value_codec is not None:
+            out = value_codec._rotate_inverse(out).astype(q.dtype)
+        return out
 
     def _long_attention(self, q, k, v, rel, sink, left_padding):
         length, s = q.shape[2], k.shape[2]
@@ -1375,9 +1408,9 @@ class Inkling2TextModel(nn.Module):
 
 
 class Model(nn.Module):
-    # ``attend`` reads the keys and values a cache returns as dense arrays; a
-    # packed (TurboQuant or affine) cache hands back codes it cannot use.
-    dense_kv_attention = True
+    # ``attend`` reads dense keys and values or the rotated codes of an affine
+    # cache, not TurboQuant codes.
+    affine_kv_attention = True
     # Verify windows up to the compiled width keep the compiled forward, and
     # mtp_partial_rollback recuts the conv tails for any rejected count.
     _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS
@@ -1566,6 +1599,9 @@ class Model(nn.Module):
             if kv is None:
                 if not windows.trim(conv, rejected):
                     return False
+            elif kv.__dict__.get("is_speculating", False):
+                # fused_batch._ragged_trim_rows already trimmed each row.
+                pass
             elif kv.trim(common) != common:
                 return False
             elif any(extra):

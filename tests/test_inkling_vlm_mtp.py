@@ -916,8 +916,24 @@ def test_inkling2_rows_with_different_windows_decode_together():
     assert diff[..., :300].max().item() < 1e-3
 
 
-def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count():
+def _inkling2_affine8_cache(model):
+    from mlx_lm.models.cache import KVCache
+
+    from omlx.affine4 import Affine8KVCache
+
+    return [
+        Affine8KVCache(bits=8) if type(c) is KVCache else c for c in model.make_cache()
+    ]
+
+
+@pytest.mark.parametrize("affine8", [False, True], ids=["dense", "affine8"])
+def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count(affine8):
+    from omlx.patches.mlx_lm_mtp.fused_batch import _ragged_trim_rows
+
     model = _inkling2_tiny(sliding_window_size=16, rel_extent=16, **_TINY_LOOPCD)
+    make_cache = (
+        (lambda: _inkling2_affine8_cache(model)) if affine8 else model.make_cache
+    )
     ids = mx.random.randint(0, 300, (2, 70))
     lengths, rounds, block = (41, 9), ([1, 5], [6, 0]), 7
     ends = list(lengths)
@@ -925,10 +941,10 @@ def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count():
         ends = [end + a + 1 for end, a in zip(ends, accepted)]
     alone, expected = [], []
     for row, (n, end) in enumerate(zip(lengths, ends)):
-        cache = model.make_cache()
+        cache = make_cache()
         model(ids[row : row + 1, :n], cache=cache)
         alone.append(cache)
-        reference = model.make_cache()
+        reference = make_cache()
         model(ids[row : row + 1, :end], cache=reference)
         expected.append(model(ids[row : row + 1, end : end + 1], cache=reference))
     joined = []
@@ -943,7 +959,8 @@ def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count():
         tokens = mx.stack([ids[row, s : s + block] for row, s in enumerate(starts)])
         out = model(tokens, cache=joined, return_hidden=True, capture_layer_ids=[5])
         assert out.gdn_states == []
-        model.rollback_speculative_cache(joined, out.gdn_states, accepted, block)
+        with _ragged_trim_rows(joined, accepted, block - 1):
+            model.rollback_speculative_cache(joined, out.gdn_states, accepted, block)
         starts = [s + a + 1 for s, a in zip(starts, accepted)]
     full = next(c for c in joined if hasattr(c, "offset"))
     assert full.offset.tolist() == ends
@@ -1764,8 +1781,10 @@ def test_inkling2_thinking_switch_reaches_the_template_effort(kwargs, effort):
 
 
 @pytest.mark.parametrize("engine", ["text", "vlm"])
-def test_inkling2_keeps_dense_kv_when_kv_quantization_is_on(mock_tokenizer, engine):
-    """Its attention reads dense keys: a packed cache fails on the first forward."""
+@pytest.mark.parametrize("scheme, eligible", [("affine8", True), ("turboquant", False)])
+def test_inkling2_kv_quantization_takes_affine_caches_only(
+    mock_tokenizer, engine, scheme, eligible
+):
     from types import SimpleNamespace
 
     from omlx.models.vlm import VLMModelAdapter
@@ -1776,8 +1795,8 @@ def test_inkling2_keeps_dense_kv_when_kv_quantization_is_on(mock_tokenizer, engi
         model = VLMModelAdapter(SimpleNamespace(language_model=model))
     scheduler = Scheduler(model=model, tokenizer=mock_tokenizer)
     scheduler._turboquant_kv_bits = 8.0
-    scheduler._turboquant_kv_scheme = "affine8"
-    assert not scheduler._turboquant_eligible(model.make_cache())
+    scheduler._turboquant_kv_scheme = scheme
+    assert scheduler._turboquant_eligible(model.make_cache()) is eligible
 
 
 def test_inkling2_varloop_single_pass_and_dspark_visit_guard(tmp_path):
@@ -1927,6 +1946,48 @@ def test_inkling2_flash_decode_rows_have_the_bits_of_one_row_calls(
             )
             assert mx.array_equal(block[row : row + 1, :, pos : pos + 1], step)
 
+
+@pytest.mark.parametrize("length", [1, 4])
+def test_inkling2_affine8_rows_attend_over_the_codes_in_place(length, monkeypatch):
+    """Ragged rows of a batched 8-bit cache read the codes in place, each with
+    the bits of the row alone and close to attention over the dequantized keys."""
+    from types import SimpleNamespace
+
+    from omlx.affine4 import Affine8Codec, Affine8KVCache
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    _small_decode_chunks(monkeypatch, kernels)
+    attn = SimpleNamespace(scale=64**-0.5, window=0, _long_attention=lambda *args: None)
+    rows = []
+    for keys in (300, 170):
+        cache = Affine8KVCache(bits=8)
+        _, k, v, _, _ = _decode_attention_case(1, 6, 2, 1, keys, 32, mx.bfloat16)
+        cache.update_and_fetch(k, v)
+        rows.append(cache)
+    batch = type(rows[0]).merge(rows)
+    batch.trim_rows([0, 3])
+    q, k, v, rel, sink = _decode_attention_case(
+        2, 6, 2, length, length, 32, mx.bfloat16
+    )
+    alone = [batch.extract(i) for i in range(2)]
+    aligned = type(rows[0]).merge([batch.extract(i) for i in range(2)])
+
+    def no_copy(*args):
+        raise AssertionError("decode-sized blocks dequantized the cache")
+
+    monkeypatch.setattr(Affine8Codec, "dequantize_rotated", no_copy)
+    got = inkling2_model.Inkling2Attention.attend(attn, q, k, v, rel, sink, batch)
+    monkeypatch.undo()
+    _small_decode_chunks(monkeypatch, kernels)
+    for i, cache in enumerate(alone):
+        rest = (x[i : i + 1] for x in (q, k, v, rel, sink))
+        one = inkling2_model.Inkling2Attention.attend(attn, *rest, cache)
+        assert mx.array_equal(got[i : i + 1], one)
+    monkeypatch.setattr(kernels, "q8_decode_ok", lambda *args: False)
+    copied = inkling2_model.Inkling2Attention.attend(attn, q, k, v, rel, sink, aligned)
+    err = mx.abs(got.astype(mx.float32) - copied.astype(mx.float32)).max()
+    assert err.item() < 1e-2 * mx.abs(copied.astype(mx.float32)).max().item()
 
 
 @pytest.mark.parametrize("length", [1, 4])
