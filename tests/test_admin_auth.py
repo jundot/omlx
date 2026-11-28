@@ -2,7 +2,7 @@
 """Tests for admin authentication."""
 
 import asyncio
-import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -39,123 +39,101 @@ def _restore_getter(original):
 
 
 class TestAutoLogin:
-    """Tests for GET /admin/auto-login endpoint."""
+    """Tests for fragment-to-POST, short-lived browser login tokens."""
 
     @pytest.fixture(autouse=True)
     def _web_ui_served(self, monkeypatch):
-        # Headless servers answer 404 here; the redirects apply with the pages.
         monkeypatch.setattr(admin_auth, "_web_ui_enabled", True)
+        with admin_auth._auto_login_tokens_lock:
+            admin_auth._auto_login_tokens.clear()
 
-    def test_auto_login_success_redirects_to_dashboard(self):
-        """Valid API key should redirect to the specified path with session cookie."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(
-                    _LOOPBACK_REQUEST, key="test-key", redirect="/admin/dashboard"
-                )
+    def _token(self):
+        return admin_auth.create_auto_login_token()
+
+    def _consume(self, token, redirect="/admin/dashboard"):
+        from fastapi import Response
+
+        response = Response()
+        result = asyncio.run(
+            admin_routes.consume_auto_login(
+                admin_routes.AutoLoginConsumeRequest(
+                    token=token, redirect=redirect
+                ),
+                response,
+                _LOOPBACK_REQUEST,
             )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin/dashboard"
-            # Check that session cookie is set
-            cookie_header = result.headers.get("set-cookie", "")
-            assert "omlx_admin_session" in cookie_header
-        finally:
-            _restore_getter(original)
+        )
+        return result, response
 
-    def test_auto_login_success_redirects_to_chat(self):
-        """Valid API key should redirect to chat page."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(
-                    _LOOPBACK_REQUEST, key="test-key", redirect="/admin/chat"
-                )
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin/chat"
-        finally:
-            _restore_getter(original)
+    def test_auto_login_page_moves_fragment_token_into_post_body(self):
+        response = asyncio.run(admin_routes.auto_login())
+        assert response.status_code == 200
+        assert "location.hash" in response.body.decode()
+        assert "/admin/api/auto-login-consume" in response.body.decode()
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["referrer-policy"] == "no-referrer"
 
-    def test_auto_login_invalid_key_redirects_to_login(self):
-        """Invalid API key should redirect to login page without session cookie."""
-        mock_settings = _mock_global_settings(api_key="correct-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(
-                    _LOOPBACK_REQUEST, key="wrong-key", redirect="/admin/dashboard"
-                )
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin"
-            cookie_header = result.headers.get("set-cookie", "")
-            assert "omlx_admin_session" not in cookie_header
-        finally:
-            _restore_getter(original)
+    def test_auto_login_token_sets_cookie(self):
+        result, response = self._consume(self._token(), "/admin/chat")
+        assert result == {"success": True, "redirect": "/admin/chat"}
+        assert "omlx_admin_session" in response.headers.get("set-cookie", "")
+        assert response.headers["cache-control"] == "no-store"
 
-    def test_auto_login_empty_key_redirects_to_login(self):
-        """Empty API key should redirect to login page."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(
-                    _LOOPBACK_REQUEST, key="", redirect="/admin/dashboard"
-                )
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin"
-        finally:
-            _restore_getter(original)
+    def test_auto_login_token_is_single_use(self):
+        token = self._token()
+        self._consume(token)
+        with pytest.raises(HTTPException) as exc_info:
+            self._consume(token)
+        assert exc_info.value.status_code == 401
 
-    def test_auto_login_no_server_key_redirects_to_login(self):
-        """No server API key configured should redirect to login page."""
-        mock_settings = _mock_global_settings(api_key=None)
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(
-                    _LOOPBACK_REQUEST, key="any-key", redirect="/admin/dashboard"
-                )
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin"
-        finally:
-            _restore_getter(original)
+    def test_auto_login_token_has_one_concurrent_winner(self):
+        token = self._token()
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            results = list(pool.map(admin_auth.consume_auto_login_token, [token] * 16))
+        assert results.count(True) == 1
+        assert results.count(False) == 15
 
-    def test_auto_login_invalid_redirect_returns_400(self):
-        """Redirect path not starting with /admin should return 400."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(
-                    admin_routes.auto_login(
-                        _LOOPBACK_REQUEST, key="test-key", redirect="https://evil.com"
-                    )
-                )
-            assert exc_info.value.status_code == 400
-            assert "Invalid redirect path" in exc_info.value.detail
-        finally:
-            _restore_getter(original)
+    def test_auto_login_token_expires(self):
+        token = admin_auth.create_auto_login_token(now=100.0)
+        assert admin_auth.consume_auto_login_token(token, now=159.9) is True
+        expired = admin_auth.create_auto_login_token(now=200.0)
+        assert admin_auth.consume_auto_login_token(expired, now=260.0) is False
 
-    def test_auto_login_redirect_to_admin_root(self):
-        """Redirect to /admin (exact match) should be allowed."""
-        mock_settings = _mock_global_settings(api_key="test-key")
-        original = _patch_getter(mock_settings)
-        try:
-            result = asyncio.run(
-                admin_routes.auto_login(
-                    _LOOPBACK_REQUEST, key="test-key", redirect="/admin"
-                )
-            )
-            assert result.status_code == 302
-            assert result.headers["location"] == "/admin"
-        finally:
-            _restore_getter(original)
+    def test_auth_reinitialization_revokes_outstanding_browser_tokens(self):
+        token = self._token()
+        admin_auth.init_auth("rotated-secret")
+        assert admin_auth.consume_auto_login_token(token) is False
+
+    def test_old_key_query_parameter_never_authenticates(self):
+        from fastapi.testclient import TestClient
+
+        client = TestClient(omlx.server.app)
+        response = client.get(
+            "/admin/auto-login", params={"key": "main-key-must-not-work"}
+        )
+        assert response.status_code == 200
+        assert "set-cookie" not in response.headers
+
+    @pytest.mark.parametrize(
+        "redirect",
+        ["https://evil.example/admin", "//evil.example/admin", "/administrator"],
+    )
+    def test_auto_login_rejects_foreign_redirect(self, redirect):
+        with pytest.raises(HTTPException) as exc_info:
+            self._consume(self._token(), redirect)
+        assert exc_info.value.status_code == 400
+
+    def test_issue_token_requires_admin_dependency_at_route_boundary(self):
+        from fastapi import Response
+
+        response = Response()
+        result = asyncio.run(
+            admin_routes.issue_auto_login_token(response=response, is_admin=True)
+        )
+        assert set(result) == {"token", "expires_in"}
+        assert result["expires_in"] == admin_auth.AUTO_LOGIN_TOKEN_MAX_AGE
+        assert response.headers["cache-control"] == "no-store"
+        assert admin_auth.consume_auto_login_token(result["token"]) is True
 
 
 class TestSkipAdminAuth:
