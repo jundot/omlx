@@ -1197,7 +1197,7 @@ def test_requests_verified_together_match_their_own_decode(overrides):
 def test_mla_verify_rows_match_their_decode_at_real_shape():
     mx.random.seed(4)
     attn = _real_shape_layer(MLAAttention(ModelConfig()))
-    lengths = (4300, 2100)
+    lengths = (4300, attn.indexer.topk + attn.indexer.window - 2)
     x = [mx.random.normal((1, n + 4, 4096)).astype(mx.bfloat16) for n in lengths]
 
     def prefill(i):
