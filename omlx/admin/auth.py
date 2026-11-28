@@ -17,8 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Optional
 
-from fastapi import HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi import HTTPException, Request, WebSocket
+from fastapi.responses import Response
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from starlette.requests import HTTPConnection
 
@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "omlx_admin_session"
 SESSION_MAX_AGE = 86400  # 24 hours in seconds
 REMEMBER_ME_MAX_AGE = 2592000  # 30 days in seconds
+AUTO_LOGIN_TOKEN_MAX_AGE = 60  # Short-lived, single-use browser handoff
+_AUTO_LOGIN_TOKEN_LIMIT = 128
+_auto_login_tokens: dict[str, float] = {}
+_auto_login_tokens_lock = threading.Lock()
 
 # Secret key for signing session tokens
 # Use environment variable if set, otherwise generate a random key
@@ -58,6 +62,9 @@ def init_auth(secret_key: str, global_settings_getter=None) -> None:
         global_settings_getter: Optional callable that returns GlobalSettings.
     """
     global _serializer, SECRET_KEY, _get_global_settings
+    # Rotating/reinitializing auth must revoke outstanding browser handoffs.
+    with _auto_login_tokens_lock:
+        _auto_login_tokens.clear()
     # Environment variable takes priority over settings
     key = os.environ.get("OMLX_SECRET_KEY") or secret_key
     SECRET_KEY = key
@@ -94,6 +101,42 @@ def create_session_token(remember: bool = False) -> str:
     """
     payload = {"admin": True, "remember": remember}
     return _serializer.dumps(payload)
+
+
+def create_auto_login_token(now: float | None = None) -> str:
+    """Create a short-lived, single-use token for handing a session to a browser.
+
+    The main API key never enters the URL. Only a SHA-256 digest of the random
+    token is retained, and the bounded store opportunistically drops expired
+    entries on every issue.
+    """
+    issued_at = time.monotonic() if now is None else now
+    token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+    with _auto_login_tokens_lock:
+        expired = [
+            key
+            for key, expires_at in _auto_login_tokens.items()
+            if expires_at <= issued_at
+        ]
+        for key in expired:
+            _auto_login_tokens.pop(key, None)
+        if len(_auto_login_tokens) >= _AUTO_LOGIN_TOKEN_LIMIT:
+            oldest = min(_auto_login_tokens, key=lambda key: _auto_login_tokens[key])
+            _auto_login_tokens.pop(oldest, None)
+        _auto_login_tokens[digest] = issued_at + AUTO_LOGIN_TOKEN_MAX_AGE
+    return token
+
+
+def consume_auto_login_token(token: str, now: float | None = None) -> bool:
+    """Atomically consume a browser handoff token; replay and expiry fail closed."""
+    if not token:
+        return False
+    checked_at = time.monotonic() if now is None else now
+    digest = hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
+    with _auto_login_tokens_lock:
+        expires_at = _auto_login_tokens.pop(digest, None)
+    return expires_at is not None and expires_at > checked_at
 
 
 def verify_session_token(token: str, max_age: int = SESSION_MAX_AGE) -> bool:
@@ -358,21 +401,58 @@ def validate_api_key(api_key: str) -> tuple[bool, str]:
     return True, ""
 
 
-def verify_session(request: Request) -> bool:
+def verify_session(request: Request | WebSocket) -> bool:
     """Verify if the request has a valid admin session.
 
-    Checks for a valid session cookie in the request.
+    Checks for a valid session cookie in the request (HTTP or WebSocket:
+    same-origin browser WebSocket handshakes carry the cookie too).
 
     Args:
-        request: The FastAPI request object.
+        request: The FastAPI request or websocket object.
 
     Returns:
         True if the session is valid, False otherwise.
     """
-    token = request.cookies.get(SESSION_COOKIE_NAME)
+    cookies = getattr(request, "cookies", None)
+    if not cookies:
+        return False
+    token = cookies.get(SESSION_COOKIE_NAME)
     if not token:
         return False
     return verify_session_token(token)
+
+
+def session_cookie_secure(request: Request) -> bool:
+    """Whether the admin session cookie should carry the Secure attribute.
+
+    Follows ``auth.session_cookie_secure``: ``always``/``never`` are literal;
+    ``auto`` sets it only when the ASGI request scheme is HTTPS. Deployments
+    behind a TLS tunnel or reverse proxy whose upstream hop is HTTP must set
+    ``always`` explicitly; client-controlled forwarded headers are not trusted.
+    """
+    mode = "auto"
+    if _get_global_settings is not None:
+        gs = _get_global_settings()
+        if gs is not None:
+            mode = (getattr(gs.auth, "session_cookie_secure", None) or "auto").lower()
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    scheme = getattr(getattr(request, "url", None), "scheme", None)
+    return scheme == "https"
+
+
+def set_session_cookie(response: Response, request: Request, token: str, max_age: int) -> None:
+    """Set the admin session cookie with the right flags for this request."""
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=session_cookie_secure(request),
+        max_age=max_age,
+    )
 
 
 def _bearer_token(request: Request) -> Optional[str]:
@@ -420,24 +500,32 @@ async def require_admin(request: Request) -> bool:
             if is_loopback_bind(active_host):
                 return True
 
-    if verify_session(request):
-        return True
-
-    token = _bearer_token(request)
-    if token is not None:
+    # Explicit credentials take precedence over the browser session. A revoked
+    # or malformed key must not be masked by a still-valid admin cookie.
+    has_authorization = "authorization" in request.headers
+    has_x_api_key = "x-api-key" in request.headers
+    if has_authorization or has_x_api_key:
+        token = _bearer_token(request)
+        if token is None and has_x_api_key:
+            token = request.headers.get("x-api-key")
         gs = _get_global_settings() if _get_global_settings is not None else None
         main_key = gs.auth.api_key if gs is not None else None
-        # Main key only: sub keys are for the inference API.
-        if main_key and check_api_key(request, lambda: verify_api_key(token, main_key)):
+        if token and main_key and check_api_key(
+            request, lambda: verify_api_key(token, main_key)
+        ):
             return True
-        logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(token))
+        if token:
+            logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(token))
         raise HTTPException(
             status_code=401,
             detail="Invalid API key",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Browser requests (Accept: text/html) get redirected to login page
+    if verify_session(request):
+        return True
+
+    # Browser requests (Accept: text/html) get redirected to login page.
     accept = request.headers.get("accept", "")
     if "text/html" in accept and _web_ui_enabled:
         raise _RedirectToLogin()

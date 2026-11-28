@@ -789,6 +789,13 @@ class TestUnauthenticatedInference:
         settings.auth.allow_unauthenticated_inference = False
         assert _verify_ws_api_key(_LOOPBACK_CLIENT, None) is False
         assert _verify_ws_api_key(_LOOPBACK_CLIENT, "management-key") is True
+        session_ws = SimpleNamespace(
+            client=SimpleNamespace(host="127.0.0.1"),
+            cookies={auth.SESSION_COOKIE_NAME: auth.create_session_token()},
+        )
+        assert _verify_ws_api_key(session_ws, None) is True
+        assert _verify_ws_api_key(session_ws, "revoked-sub-key") is False
+        assert _verify_ws_api_key(session_ws, "") is False
 
 
 class TestApiKeyLockout:
@@ -811,10 +818,10 @@ class TestApiKeyLockout:
 
         login = client.post("/admin/api/login", json={"api_key": "wrong-key"})
         assert login.status_code == 401
-        auto_login = client.get(
-            "/admin/auto-login?key=wrong-key", follow_redirects=False
+        auto_login = client.post(
+            "/admin/api/auto-login-token", headers=wrong
         )
-        assert auto_login.status_code == 302
+        assert auto_login.status_code == 401
         admin = client.get("/admin/api/grammar/parsers", headers=wrong)
         assert admin.status_code == 401
         cli = client.post("/admin/api/models/m/load", headers=wrong)

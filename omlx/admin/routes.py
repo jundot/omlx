@@ -28,10 +28,11 @@ from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Optional
+from urllib.parse import urlsplit
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -111,6 +112,7 @@ from ..settings import (
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
+    normalize_session_cookie_secure,
 )
 from ..utils import gpu_power
 from ..utils.fatal import is_command_buffer_error
@@ -134,13 +136,16 @@ from ..websearch import (
 from ..websearch import SUPPORTED_PROVIDERS as SUPPORTED_WEB_SEARCH_PROVIDERS
 from . import model_recommender
 from .auth import (
+    AUTO_LOGIN_TOKEN_MAX_AGE,
     REMEMBER_ME_MAX_AGE,
     SESSION_MAX_AGE,
-    KeyLockout,
     check_api_key,
     compare_keys,
+    consume_auto_login_token,
+    create_auto_login_token,
     create_session_token,
     require_admin,
+    set_session_cookie,
     validate_api_key,
     verify_any_api_key,
     verify_api_key,
@@ -327,6 +332,13 @@ class SetupApiKeyRequest(BaseModel):
 
     api_key: str
     api_key_confirm: str
+
+
+class AutoLoginConsumeRequest(BaseModel):
+    """Browser handoff payload; token arrives in a POST body, never the URL."""
+
+    token: str
+    redirect: str = "/admin/dashboard"
 
 
 class CreateSubKeyRequest(BaseModel):
@@ -931,6 +943,14 @@ class GlobalSettingsRequest(BaseModel):
     api_key: str | None = None
     skip_api_key_verification: bool | None = None
     allow_unauthenticated_inference: bool | None = None
+    session_cookie_secure: str | None = None
+
+    @field_validator("session_cookie_secure", mode="before")
+    @classmethod
+    def _normalize_session_cookie_secure(cls, v):
+        if v is None:
+            return None
+        return normalize_session_cookie_secure(v)
 
     @field_validator("idle_timeout_seconds", mode="before")
     @classmethod
@@ -2075,13 +2095,7 @@ async def login(request: LoginRequest, response: Response, http_request: Request
     # Create session token and set cookie
     token = create_session_token(remember=request.remember)
     cookie_max_age = REMEMBER_ME_MAX_AGE if request.remember else SESSION_MAX_AGE
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=cookie_max_age,
-    )
+    set_session_cookie(response, http_request, token, cookie_max_age)
 
     return {"success": True}
 
@@ -2159,13 +2173,7 @@ async def setup_api_key(
 
     # Create session token and set cookie (auto-login after setup)
     token = create_session_token()
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=86400,  # 24 hours
-    )
+    set_session_cookie(response, http_request, token, 86400)
 
     return {"success": True, "message": "API key configured successfully"}
 
@@ -2194,54 +2202,71 @@ async def logout(response: Response):
     return {"success": True}
 
 
-@router.get("/auto-login")
-async def auto_login(
-    http_request: Request, key: str = "", redirect: str = "/admin/dashboard"
+@router.post("/api/auto-login-token")
+async def issue_auto_login_token(
+    response: Response, is_admin: bool = Depends(require_admin)
 ):
-    """
-    Auto-login using API key and redirect to the target admin page.
+    """Issue a short-lived, single-use browser handoff token."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return {"token": create_auto_login_token(), "expires_in": AUTO_LOGIN_TOKEN_MAX_AGE}
 
-    Used by the macOS menubar app to open admin pages with automatic
-    authentication, bypassing the manual login form.
 
-    Args:
-        http_request: Incoming request, used for the client's key budget.
-        key: The API key for authentication.
-        redirect: The path to redirect to after login. Must start with /admin.
+def _valid_auto_login_redirect(redirect: str) -> bool:
+    target = urlsplit(redirect)
+    return not target.scheme and not target.netloc and (
+        target.path == "/admin" or target.path.startswith("/admin/")
+    )
 
-    Returns:
-        HTTP 302 redirect with session cookie set.
-    """
+
+@router.post("/api/auto-login-consume")
+async def consume_auto_login(
+    request: AutoLoginConsumeRequest, response: Response, http_request: Request
+):
+    """Exchange a one-time browser handoff token for an admin session."""
     if not web_ui_enabled():
         raise HTTPException(status_code=404, detail="Not Found")
-    if not redirect.startswith("/admin"):
+    if not _valid_auto_login_redirect(request.redirect):
         raise HTTPException(status_code=400, detail="Invalid redirect path")
+    if not consume_auto_login_token(request.token):
+        raise HTTPException(status_code=401, detail="Invalid or expired login token")
 
-    global_settings = _get_global_settings()
-    server_api_key = global_settings.auth.api_key if global_settings else None
+    set_session_cookie(response, http_request, create_session_token(), 86400)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return {"success": True, "redirect": request.redirect}
 
-    # Main key only — sub keys must not grant admin login
-    try:
-        key_ok = (
-            bool(key)
-            and bool(server_api_key)
-            and check_api_key(http_request, lambda: verify_api_key(key, server_api_key))
-        )
-    except KeyLockout:
-        key_ok = False
-    if not key_ok:
-        return RedirectResponse(url="/admin", status_code=302)
 
-    token = create_session_token()
-    response = RedirectResponse(url=redirect, status_code=302)
-    response.set_cookie(
-        key="omlx_admin_session",
-        value=token,
-        httponly=True,
-        samesite="lax",
-        max_age=86400,
-    )
-    return response
+@router.get("/auto-login", response_class=HTMLResponse)
+async def auto_login():
+    """Consume the URL fragment through a same-origin POST, never a key query."""
+    if not web_ui_enabled():
+        raise HTTPException(status_code=404, detail="Not Found")
+    html = """<!doctype html><meta charset=\"utf-8\"><title>Signing in…</title>
+<script>(async () => {
+  const fragment = location.hash.startsWith('#') ? location.hash.slice(1) : '';
+  history.replaceState(null, '', location.pathname);
+  const params = new URLSearchParams(fragment);
+  const token = params.get('token') || '';
+  const redirect = params.get('redirect') || '/admin/dashboard';
+  if (!token) { location.replace('/admin'); return; }
+  try {
+    const response = await fetch('/admin/api/auto-login-consume', {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token, redirect})
+    });
+    if (!response.ok) throw new Error('handoff rejected');
+    location.replace((await response.json()).redirect || '/admin');
+  } catch (_) { location.replace('/admin'); }
+})();</script>"""
+    return HTMLResponse(html, headers={
+        "Cache-Control": "no-store",
+        "Pragma": "no-cache",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'",
+    })
 
 
 # =============================================================================
@@ -2932,21 +2957,28 @@ async def _require_admin_or_bearer(request: Request) -> bool:
         if is_loopback_bind(_active_bind_host(gs)):
             return True
 
-    # Valid admin session cookie
+    # An explicit Bearer token takes precedence over the ambient session. A
+    # revoked key must not be masked by a still-valid browser cookie.
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header:
+        if auth_header.startswith("Bearer ") and gs is not None:
+            token = auth_header[7:]
+            if check_api_key(
+                request,
+                lambda: verify_any_api_key(
+                    token, gs.auth.api_key or "", gs.auth.sub_keys or []
+                ),
+            ):
+                return True
+        raise HTTPException(
+            status_code=401,
+            detail="Admin authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # No explicit credential: a valid admin session cookie is sufficient.
     if verify_session(request):
         return True
-
-    # Bearer token matching the configured API key
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer ") and gs is not None:
-        token = auth_header[7:]
-        if check_api_key(
-            request,
-            lambda: verify_any_api_key(
-                token, gs.auth.api_key or "", gs.auth.sub_keys or []
-            ),
-        ):
-            return True
 
     raise HTTPException(
         status_code=401,
@@ -5102,6 +5134,7 @@ def _global_settings_response(global_settings):
         "auth": {
             "api_key_set": bool(global_settings.auth.api_key),
             "skip_api_key_verification": global_settings.auth.skip_api_key_verification,
+            "session_cookie_secure": global_settings.auth.session_cookie_secure,
             "allow_unauthenticated_inference": (
                 global_settings.auth.allow_unauthenticated_inference
             ),
@@ -6312,6 +6345,10 @@ async def update_global_settings(
             request.skip_api_key_verification
         )
         runtime_applied.append("skip_api_key_verification")
+
+    if request.session_cookie_secure is not None:
+        global_settings.auth.session_cookie_secure = request.session_cookie_secure
+        runtime_applied.append("session_cookie_secure")
 
     if request.allow_unauthenticated_inference is not None:
         if (
