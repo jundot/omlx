@@ -6787,3 +6787,47 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     actual, _ = generate(model, prompts, limits)
     assert fired
     assert actual == expected
+
+
+def test_replacing_a_row_holds_one_layer_of_the_batch_at_a_time():
+    from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
+
+    def layer(seed):
+        rows = []
+        for row in range(3):
+            cache = Affine8KVCache()
+            kv = mx.random.normal((1, 2, 2048, 64), key=mx.random.key(seed + row))
+            cache.update_and_fetch(kv.astype(mx.bfloat16), kv.astype(mx.bfloat16))
+            rows.append(cache)
+        return BatchAffine8KVCache.merge(rows)
+
+    def batch(layers):
+        out = SimpleNamespace(prompt_cache=[layer(10 * i) for i in range(layers)])
+        out.uids = [0, 1, 2]
+        out.extract_cache = lambda i: [c.extract(i) for c in out.prompt_cache]
+        mx.eval([c.state for c in out.prompt_cache])
+        return out
+
+    def replaced(gen_batch):
+        row = gen_batch.extract_cache(1)
+        step = mx.ones((1, 2, 1, 64), dtype=mx.bfloat16)
+        for cache in row:
+            cache.update_and_fetch(step, step)
+        mx.eval([c.state for c in row])
+        return {1: row}
+
+    expected = batch(4)
+    rows = [replaced(expected)[1] if i == 1 else expected.extract_cache(i) for i in range(3)]
+    expected = bg._merge_row_caches(rows)
+    gen_batch = batch(4)
+    bank = sum(c.nbytes for c in gen_batch.prompt_cache)
+    replacement = replaced(gen_batch)
+    mx.synchronize()
+    active = mx.get_active_memory()
+    mx.reset_peak_memory()
+    bg._replace_cache_rows(gen_batch, replacement)
+    peak = mx.get_peak_memory() - active
+    assert peak < bank // 2
+    for got, want in zip(gen_batch.prompt_cache, expected):
+        for g, w in zip(tree_flatten(got.state), tree_flatten(want.state)):
+            assert mx.array_equal(g[1], w[1]).item()
