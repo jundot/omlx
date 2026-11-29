@@ -100,7 +100,7 @@ def test_routes_only_while_the_verify_flag_is_armed(patched, state):
 @pytest.mark.parametrize("T,hq", [(3, 24), (4, 24), (8, 16)])  # gqa * T <= 32
 def test_head_dim_256_routes_to_kernel_and_matches_stock(patched, T, hq):
     d, hkv = 256, 4
-    cache = _filled_cache(prefix=2100, hkv=hkv, d=d)
+    cache = _filled_cache(prefix=12300, hkv=hkv, d=d)
     q, bk, bv = _verify_block(cache, T, hq=hq, hkv=hkv, d=d)
     got = mlx_base.scaled_dot_product_attention(q, bk, bv, cache, d**-0.5, "causal")
     want = mx.fast.scaled_dot_product_attention(q, bk, bv, scale=d**-0.5, mask="causal")
@@ -110,7 +110,7 @@ def test_head_dim_256_routes_to_kernel_and_matches_stock(patched, T, hq):
 
 
 def test_head_dim_256_short_context_stays_on_stock(patched):
-    # Below 2048 keys the width-256 kernel did not beat stock on 0.32.4.
+    # Below 12288 keys the width-256 kernel did not beat stock on 0.32.4.
     d, hq, hkv = 256, 24, 4
     cache = _filled_cache(prefix=1000, hkv=hkv, d=d)
     q, bk, bv = _verify_block(cache, 4, hq=hq, hkv=hkv, d=d)

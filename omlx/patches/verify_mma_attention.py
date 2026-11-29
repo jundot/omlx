@@ -25,9 +25,9 @@ logger = logging.getLogger(__name__)
 _MIN_ROWS = 3
 _MAX_ROWS = 8
 _HEAD_DIMS = (128, 256)
-# Width 256 pays from 2048 keys on (mlx 0.32.4 stock got faster there; measured
-# 0.68-0.52 of stock time at 4 rows from 2k keys, about 1.0 below 1k).
-_MIN_KEYS = {128: 0, 256: 2048}
+# Width 256 pays from 12288 keys on (M1 Ultra, mlx 0.32.4: below it the kernel
+# loses or washes at 1.02-1.10 of stock; at 12288 every measured cell is <=0.96).
+_MIN_KEYS = {128: 0, 256: 12288}
 _DTYPES = (mx.bfloat16, mx.float16)
 _engaged = 0
 _probe_result = None  # None: not probed yet; a failed probe is not re-run
