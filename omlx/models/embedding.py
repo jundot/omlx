@@ -223,27 +223,42 @@ class MLXEmbeddingModel:
 
     # (hidden_size, num_hidden_layers) of Qwen3-Embedding-0.6B and -8B.
     _FP16_PROMOTE_SHAPES = {(1024, 28), (4096, 36)}
+    # text_config (hidden_size, num_hidden_layers) of Qwen3-VL-Embedding-2B.
+    _VL_FP16_PROMOTE_SHAPES = {(2048, 28)}
 
     def _should_promote_to_fp16(self) -> bool:
-        """Match an unquantized Qwen3-Embedding 0.6B or 8B checkpoint.
+        """Match validated unquantized Qwen3(-VL)-Embedding checkpoints.
 
-        bf16 matmuls miss the 1e-3 fp32 conformance gate on these models
-        (max |delta| 0.0037 vs 0.0006 in fp16). Other sizes are not validated.
+        bf16 matmuls miss fp32/fp16 conformance on these models (Qwen3-Embedding
+        max |delta| 0.0037 vs 0.0006 in fp16; Qwen3-VL-Embedding-2B 512px image
+        min_cos 0.99822 / max |delta| 0.00687 in bf16 vs min_cos 0.99992 /
+        max |delta| 0.00164 in fp16). Other sizes are not validated.
         """
         try:
             with open(Path(self.model_name) / "config.json") as fh:
                 cfg = json.load(fh)
         except (OSError, ValueError):
             return False
-        if not isinstance(cfg, dict) or cfg.get("model_type") != "qwen3":
+        if not isinstance(cfg, dict):
             return False
         if cfg.get("quantization") or cfg.get("quantization_config"):
             return False
         name = f"{self.model_name} {cfg.get('_name_or_path') or ''}".lower()
-        if "qwen3-embedding" not in name:
-            return False
-        shape = (cfg.get("hidden_size"), cfg.get("num_hidden_layers"))
-        return shape in self._FP16_PROMOTE_SHAPES
+        model_type = cfg.get("model_type")
+        if model_type == "qwen3":
+            if "qwen3-embedding" not in name:
+                return False
+            shape = (cfg.get("hidden_size"), cfg.get("num_hidden_layers"))
+            return shape in self._FP16_PROMOTE_SHAPES
+        if model_type == "qwen3_vl":
+            if "qwen3-vl-embedding" not in name:
+                return False
+            text_cfg = cfg.get("text_config")
+            if not isinstance(text_cfg, dict):
+                return False
+            shape = (text_cfg.get("hidden_size"), text_cfg.get("num_hidden_layers"))
+            return shape in self._VL_FP16_PROMOTE_SHAPES
+        return False
 
     def _promote_bf16_to_fp16(self, module: Any) -> None:
         if not self._should_promote_to_fp16():

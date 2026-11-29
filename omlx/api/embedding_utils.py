@@ -273,6 +273,7 @@ def normalize_embedding_items(
         text = payload.get("text")
         image = payload.get("image")
         audio = payload.get("audio")
+        instruction = payload.get("instruction")
 
         normalized_item: Dict[str, str] = {}
         if text is not None:
@@ -281,6 +282,8 @@ def normalize_embedding_items(
             normalized_item["image"] = image
         if audio is not None:
             normalized_item["audio"] = audio
+        if instruction is not None:
+            normalized_item["instruction"] = instruction
 
         normalized.append(normalized_item)
 

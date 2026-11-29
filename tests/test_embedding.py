@@ -158,6 +158,17 @@ class TestEmbeddingModels:
         assert item.text == ""
         assert item.image is None
 
+    def test_embedding_input_item_accepts_instruction(self):
+        """Test EmbeddingInputItem accepts an optional instruction with content."""
+        item = EmbeddingInputItem(text="hello", instruction="Represent query.")
+        assert item.text == "hello"
+        assert item.instruction == "Represent query."
+
+    def test_embedding_input_item_rejects_instruction_only(self):
+        """Test EmbeddingInputItem still requires text, image, or audio."""
+        with pytest.raises(ValueError, match="text, image, or audio"):
+            EmbeddingInputItem(instruction="Represent query.")
+
     def test_embedding_data(self):
         """Test EmbeddingData model."""
         data = EmbeddingData(
@@ -386,6 +397,19 @@ class TestEmbeddingUtils:
                 "text": "hello",
                 "image": IMAGE_DATA_URI,
             },
+        ]
+
+    def test_normalize_embedding_items_preserves_instruction(self):
+        """Test per-item instruction passes through normalization."""
+        result = normalize_embedding_items(
+            [
+                EmbeddingInputItem(text="hello", instruction="Represent query."),
+                {"image": IMAGE_DATA_URI, "instruction": "Represent cover."},
+            ]
+        )
+        assert result == [
+            {"text": "hello", "instruction": "Represent query."},
+            {"image": IMAGE_DATA_URI, "instruction": "Represent cover."},
         ]
 
     def test_count_tokens_with_encode(self):
@@ -2284,6 +2308,37 @@ class TestDeclaredPoolingMode:
         out = np.array(m.embed(["ab", "abc"]).embeddings)
         assert np.allclose(out, self._E2E_EXPECTED, atol=1e-5)
 
+    def test_custom_processor_receives_item_instruction(self, tmp_path):
+        """Per-item instruction passes through MLXEmbeddingModel.embed to custom processors."""
+        seen = []
+
+        class CustomProcessor:
+            def prepare_embedding_inputs(self, items, return_tensors="mlx"):
+                del return_tensors
+                seen.extend(items)
+                return {
+                    "input_ids": mx.array([[1, 2, 0], [1, 2, 3]]),
+                    "attention_mask": mx.array(
+                        TestDeclaredPoolingMode._E2E_MASK, dtype=mx.int32
+                    ),
+                }
+
+        m = self._eager_model(tmp_path / "custom-inst", CustomProcessor())
+        m.model = self._batch_model_fn()
+
+        items = normalize_embedding_items(
+            [
+                EmbeddingInputItem(text="ab", instruction="Represent query."),
+                EmbeddingInputItem(text="abc", instruction="Represent profile."),
+            ]
+        )
+        out = np.array(m.embed(items).embeddings)
+        assert np.allclose(out, self._E2E_EXPECTED, atol=1e-5)
+        assert seen == [
+            {"text": "ab", "instruction": "Represent query."},
+            {"text": "abc", "instruction": "Represent profile."},
+        ]
+
 
 
 class TestEmbeddingDtype:
@@ -2333,11 +2388,40 @@ class TestEmbeddingDtype:
         [
             ("Qwen3-Embedding-8B-4bit", {"quantization": {"bits": 4}}),
             ("Qwen3-VL-Embedding-8B", {"model_type": "qwen3_vl"}),
+            (
+                "Qwen3-VL-Embedding-8B-with-text-config",
+                {
+                    "model_type": "qwen3_vl",
+                    "text_config": {"hidden_size": 4096, "num_hidden_layers": 36},
+                },
+            ),
+            (
+                "Qwen3-VL-Embedding-2B-4bit",
+                {
+                    "model_type": "qwen3_vl",
+                    "quantization": {"bits": 4},
+                    "text_config": {"hidden_size": 2048, "num_hidden_layers": 28},
+                },
+            ),
+            (
+                "Qwen3-VL-2B-Instruct",
+                {
+                    "model_type": "qwen3_vl",
+                    "text_config": {"hidden_size": 2048, "num_hidden_layers": 28},
+                },
+            ),
             ("Qwen3-8B", {}),
         ],
     )
     def test_leaves_other_models_untouched(self, tmp_path, name, config):
         assert not self._promoted(tmp_path / name, **config)
+
+    def test_promotes_qwen3_vl_embedding_2b(self, tmp_path):
+        assert self._promoted(
+            tmp_path / "Qwen3-VL-Embedding-2B",
+            model_type="qwen3_vl",
+            text_config={"hidden_size": 2048, "num_hidden_layers": 28},
+        )
 
 
 class TestMlxVlmEmbeddingGemma2:

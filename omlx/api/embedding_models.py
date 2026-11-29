@@ -23,6 +23,9 @@ class EmbeddingInputItem(BaseModel):
     # Audio values follow the chat input_audio rule: a base64 data URI or bare
     # base64, never a URL or filesystem path.
     audio: Optional[str] = None
+    # Optional per-item task instruction (consumed by instruction-conditioned
+    # processors such as Qwen3-VL-Embedding's prepare_embedding_inputs).
+    instruction: Optional[str] = None
 
     model_config = {"extra": "forbid"}
 
