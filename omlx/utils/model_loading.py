@@ -1129,7 +1129,7 @@ def maybe_apply_pre_load_patches(
                 # The M5 packed verify kernels keep a 5-row verify close to
                 # a 4-row one on dense Qwen, so depth 4 pays there.
                 set_mtp_depth(4)
-            elif model_type == "deepseek_v41":
+            elif model_type in ("deepseek_v41", "ernie5_5_moe"):
                 # DSpark drafts a whole dspark_block_size block per cycle.
                 block = (text_config or config).get("dspark_block_size")
                 set_mtp_depth(int(block) if block else 3)
