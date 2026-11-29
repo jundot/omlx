@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "hooks": {
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "uv --version >/dev/null 2>&1 && uv run --no-sync --python 3.12 python .github/hooks/stop_check.py || printf '%s\\n' '{\"decision\":\"block\",\"reason\":\"Stop validation could not start. Check the hook stderr, ensure uv and Python 3.12 are available, and prepare the development environment using uv sync --dev --python 3.12. Use uv sync --only-group lint --no-install-project --python 3.12 only for an intended lint-only environment. Obtain any required installation or network approval before proceeding, then rerun validation.\"}'",
+        "cwd": ".",
+        "env": {
+          "UV_OFFLINE": "1",
+          "UV_PYTHON_DOWNLOADS": "never"
+        },
+        "timeoutSec": 200
+      }
+    ]
+  }
+}
