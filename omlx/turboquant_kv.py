@@ -705,8 +705,6 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             raise ValueError("Cannot extend caches with mixed quantization configs")
         self._ensure_array_offset()
         other._ensure_array_offset()
-        self._align_row_ends()
-        other._align_row_ends()
         # Align on the WRITTEN ends: _state_length is step-allocated capacity,
         # and padding a joining row by capacity difference would bury its
         # content behind unwritten columns.
@@ -752,11 +750,11 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             self.keys = o_ks
             self.values = o_vs
 
+        ends = [end + max_idx - s_idx for end in self._ends()]
+        ends += [end + max_idx - o_idx for end in other._ends()]
         self.offset = mx.concatenate([s_off, o_off])
         self.left_padding = mx.concatenate([s_lp, o_lp])
-        self._phys_end = max_idx
-        self._cached_state = None
-        self._cached_state_offset = -1
+        self._set_ends(ends)
 
         if self.key_codec is None:
             self.key_codec = other.key_codec

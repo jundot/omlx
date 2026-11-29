@@ -805,5 +805,28 @@ def test_trim_rows_keeps_each_row_through_filter_and_extend():
     joiner = Affine8KVCache()
     joiner.update_and_fetch(*kv(1, 6, 7))
     batch.extend(Affine8KVCache.merge([joiner]))
-    assert batch._row_ends is None
+    assert batch._row_ends == [19, 17, 19]
     assert same(0, references[2]) and same(1, references[0]) and same(2, joiner)
+
+
+def test_joining_rows_that_end_apart_takes_no_more_memory_than_aligned_rows():
+    def joined_peak(drops):
+        shape = (3, 4, 4096, 128)
+        batch = BatchAffine8KVCache([0, 0, 0])
+        batch.update_and_fetch(random(shape, mx.bfloat16, 0), random(shape, mx.bfloat16, 1))
+        batch.trim_rows(drops)
+        joiner = Affine8KVCache()
+        joiner.update_and_fetch(
+            random((1, 4, 1000, 128), mx.bfloat16, 2),
+            random((1, 4, 1000, 128), mx.bfloat16, 3),
+        )
+        joiner = BatchAffine8KVCache.merge([joiner])
+        mx.eval(batch.keys, batch.values, joiner.keys, joiner.values)
+        active = mx.get_active_memory()
+        mx.reset_peak_memory()
+        batch.extend(joiner)
+        mx.eval(batch.keys, batch.values)
+        return mx.get_peak_memory() - active
+
+    row_codes = 4 * 4096 * 128
+    assert joined_peak([0, 7, 3]) <= joined_peak([3, 3, 3]) + row_codes // 8
