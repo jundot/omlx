@@ -16,10 +16,8 @@ from ..mlx_lm_mtp.deepseek_v4_dspark import (
 from ..mlx_lm_mtp.prompt_priming import owned_capture
 
 _VERIFY_ROWS = 6
-# Reach a depth needs before it is drafted; the first three cost little next to
-# a round. Measured on ERNIE 5.5 Flash Preview (M5 Ultra).
 _SHALLOW_DEPTHS, _SHALLOW_REACH, _DEEP_REACH = 3, 0.10, 0.22
-_REACH_PRIOR = (0.75, 0.5, 0.3, 0.2, 0.13, 0.09, 0.06)
+_REACH_PRIOR = (0.75, 0.5, 0.3, 0.2, 0.13, 0.09, 0.06, 0.042)
 _REACH_STEP, _REACH_RETRY = 0.15, 0.015
 
 
@@ -42,15 +40,10 @@ class ReachDepthController(AcceptanceDepthController):
 
     def __init__(self, depth):
         super().__init__(depth)
-        prior = list(_REACH_PRIOR)
-        while len(prior) < self.max_depth:
-            prior.append(prior[-1] * 0.7)
-        self.reach = [1.0, *prior[: self.max_depth]]
+        self.reach = [1.0, *_REACH_PRIOR[: self.max_depth]]
         self.cur = self._depth()
 
     def observe(self, used, accepted, cycle_ms, time_sample=True):
-        used = min(int(used), self.max_depth)
-        accepted = max(0, min(int(accepted), used))
         reach = self.reach
         for d in range(1, used + 1):
             reach[d] += _REACH_STEP * ((accepted >= d) - reach[d])

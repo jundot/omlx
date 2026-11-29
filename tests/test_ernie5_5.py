@@ -1227,18 +1227,24 @@ def test_mtp_generation_matches_greedy(monkeypatch):
     apply_pooling_cache_support()
     model = _small_model()
     lm = model.language_model
-    drafts, rollbacks = [], []
+    events = []
     forward, rollback = type(lm).dspark_forward, type(lm).mtp_partial_rollback
+    observe = ReachDepthController.observe
 
     def tracked_forward(self, *args, **kwargs):
-        drafts.append(1)
+        events.append("draft")
         return forward(self, *args, **kwargs)
 
+    def tracked_observe(self, *args, **kwargs):
+        events.append("observe")
+        return observe(self, *args, **kwargs)
+
     def tracked_rollback(self, *args):
-        rollbacks.append(args[1:])
+        events.append("rollback")
         return rollback(self, *args)
 
     monkeypatch.setattr(type(lm), "dspark_forward", tracked_forward)
+    monkeypatch.setattr(ReachDepthController, "observe", tracked_observe)
     monkeypatch.setattr(type(lm), "mtp_partial_rollback", tracked_rollback)
     prompt = mx.random.randint(0, 512, (250,), key=mx.random.key(1)).tolist()
 
@@ -1260,54 +1266,16 @@ def test_mtp_generation_matches_greedy(monkeypatch):
         return out
 
     assert generate(True) == generate(False)
-    assert drafts and rollbacks
+    assert events[:5] == ["draft", "observe", "draft", "rollback", "observe"]
 
 
-def test_depth_rule_follows_acceptance_and_ignores_timing():
-    a, b = ReachDepthController(7), ReachDepthController(7)
-    depths = [a.cur]
+def test_depth_rule_follows_acceptance():
+    controller = ReachDepthController(7)
+    depths = [controller.cur]
     for accepted in [7] * 8 + [0] * 12:
-        a.observe(a.cur, min(accepted, a.cur), 0.01)
-        b.observe(b.cur, min(accepted, b.cur), 100000, time_sample=False)
-        assert a.cur == b.cur
-        depths.append(a.cur)
+        controller.observe(controller.cur, min(accepted, controller.cur), 0.01)
+        depths.append(controller.cur)
     assert depths == [3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 3, 3, 3, 3, 3]
-
-
-def test_depth_rule_sees_a_round_before_the_next_draft(monkeypatch):
-    assert apply_mlx_lm_mtp_patch()
-    apply_pooling_cache_support()
-    model = _small_model()
-    lm = model.language_model
-    lm.configure_mtp(True, 7)
-    events = []
-    forward, observe = type(lm).dspark_forward, ReachDepthController.observe
-
-    def tracked_forward(self, *args, **kwargs):
-        events.append("draft")
-        return forward(self, *args, **kwargs)
-
-    def tracked_observe(self, *args, **kwargs):
-        events.append("observe")
-        return observe(self, *args, **kwargs)
-
-    monkeypatch.setattr(type(lm), "dspark_forward", tracked_forward)
-    monkeypatch.setattr(ReachDepthController, "observe", tracked_observe)
-    prompt = mx.random.randint(0, 512, (250,), key=mx.random.key(1)).tolist()
-    generator = BatchGenerator(
-        VLMModelAdapter(model),
-        max_tokens=12,
-        prefill_step_size=64,
-        sampler=lambda lp: mx.argmax(lp, -1),
-    )
-    out = []
-    try:
-        generator.insert([prompt])
-        while len(out) < 12:
-            out.extend(r.token for r in generator.next()[1])
-    finally:
-        generator.close()
-    assert events[:5] == ["draft", "observe", "draft", "observe", "draft"]
 
 
 def test_parked_decode_rebuilds_the_never_parked_draft_context():

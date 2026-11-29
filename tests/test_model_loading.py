@@ -638,9 +638,12 @@ class TestVlmMtpPreLoadDispatch:
         stub = sys.modules["omlx.patches.mlx_lm_mtp"]
         stub.set_mtp_depth.assert_called_once_with(expected)
 
-    @pytest.mark.parametrize(("depth", "expected"), [(None, 5), (3, 3)])
-    def test_deepseek_v41_default_depth_is_the_dspark_block(
-        self, tmp_path, monkeypatch, depth, expected
+    @pytest.mark.parametrize(
+        ("model_type", "depth", "expected"),
+        [("deepseek_v41", None, 5), ("deepseek_v41", 3, 3), ("ernie5_5_moe", None, 5)],
+    )
+    def test_dspark_default_depth_is_the_dspark_block(
+        self, tmp_path, monkeypatch, model_type, depth, expected
     ):
         self._stub_patches(monkeypatch)
         monkeypatch.setitem(
@@ -649,27 +652,8 @@ class TestVlmMtpPreLoadDispatch:
         text = {"num_nextn_predict_layers": 3, "dspark_block_size": 5}
         path = _write_config(
             tmp_path,
-            json.dumps({"model_type": "deepseek_v41", "vision_config": {}, "text_config": text}),
+            json.dumps({"model_type": model_type, "vision_config": {}, "text_config": text}),
         )
-        _write_mtp_index(tmp_path, has_mtp=True)
-        settings = types.SimpleNamespace(mtp_enabled=True, mtp_adaptive_max_depth=depth)
-
-        maybe_apply_pre_load_patches(path, model_settings=settings, for_vlm=True)
-
-        stub = sys.modules["omlx.patches.mlx_lm_mtp"]
-        stub.set_mtp_depth.assert_called_once_with(expected)
-
-    @pytest.mark.parametrize(("depth", "expected"), [(None, 7), (3, 3)])
-    def test_ernie5_5_default_depth_is_the_dspark_block(
-        self, tmp_path, monkeypatch, depth, expected
-    ):
-        self._stub_patches(monkeypatch)
-        config = {
-            "model_type": "ernie5_5_moe",
-            "dspark_block_size": 7,
-            "dspark_target_layer_ids": [40, 41, 42],
-        }
-        path = _write_config(tmp_path, json.dumps(config))
         _write_mtp_index(tmp_path, has_mtp=True)
         settings = types.SimpleNamespace(mtp_enabled=True, mtp_adaptive_max_depth=depth)
 
