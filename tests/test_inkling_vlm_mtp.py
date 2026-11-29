@@ -20,6 +20,7 @@ except ImportError:
     HAS_MLX = False
 
 from omlx.affine4 import Affine8Codec, Affine8KVCache
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches.inkling2 import cache as windows
 from omlx.patches.inkling2 import fused, kernels, loopcd
@@ -997,6 +998,216 @@ def test_inkling2_an_extracted_window_row_holds_only_its_own_keys():
     del rows
     mx.synchronize()
     assert held - mx.get_active_memory() < own + (batch - own) // 2
+
+
+def _inkling2_affine8_prefilled(model, ids, lengths):
+    rows = []
+    for row, n in enumerate(lengths):
+        cache = _inkling2_affine8_cache(model)
+        model(ids[row : row + 1, :n], cache=cache)
+        mx.eval([c.state for c in cache])
+        rows.append(cache)
+    joined = []
+    for parts in zip(*rows):
+        if hasattr(parts[0], "offset"):
+            joined.append(type(parts[0]).merge(list(parts)))
+        else:
+            for part in parts[1:]:
+                parts[0].extend(part)
+            joined.append(parts[0])
+    return joined
+
+
+# Accepted drafts per row and cycle (7 drafts a cycle).
+_ROW_ACCEPTS = [
+    (5, 1, 3),
+    (0, 7, 2),
+    (7, 0, 4),
+    (2, 6, 7),
+    (3, 3, 0),
+    (6, 2, 5),
+    (1, 4, 7),
+]
+
+
+def _inkling2_verify_cycles(model, ids, lengths, tokens):
+    """Logits of each row's kept verify positions, cycle by cycle, then of one
+    decode step; rejected drafts open thinking."""
+    drafts, vocab = 7, 300
+    cache = _inkling2_affine8_prefilled(model, ids, lengths)
+    done, kept = [0, 0, 0], []
+    for want in _ROW_ACCEPTS:
+        block = [
+            tokens[r][done[r] : done[r] + 1 + want[r]]
+            + [_OPEN_THINKING] * (drafts - want[r])
+            for r in range(3)
+        ]
+        set_verify_qmm_armed(True)
+        try:
+            logits = model(mx.array(block), cache=cache)[..., :vocab]
+        finally:
+            set_verify_qmm_armed(False)
+        kept.append([logits[r, : want[r] + 1] for r in range(3)])
+        accepted = list(want)
+        with _ragged_trim_rows(cache, accepted, drafts):
+            rolled = model.rollback_speculative_cache(cache, None, accepted, drafts + 1)
+        assert rolled == accepted
+        done = [d + a + 1 for d, a in zip(done, accepted)]
+        if model.model._caches_thinking_flags:
+            history = [
+                ids[r, :n].tolist() + tokens[r][: done[r]]
+                for r, n in enumerate(lengths)
+            ]
+            last = [[t for t in h if t >= _FIRST_CONTROL][-1:] for h in history]
+            assert cache[-1][0][:, 0].tolist() == [c == [_OPEN_THINKING] for c in last]
+    assert min(n + d for n, d in zip(lengths, done)) > 1024
+    step = model(mx.array([[tokens[r][done[r]]] for r in range(3)]), cache=cache)
+    kept.append([step[r, :, :vocab] for r in range(3)])
+    return kept
+
+
+@pytest.mark.parametrize("head_dim", [32, 128])
+@pytest.mark.parametrize(
+    "dims", [_TINY_PLAIN, _TINY_LOOP, _TINY_LOOPCD], ids=["plain", "looped", "loopcd"]
+)
+def test_inkling2_batched_verify_rows_keep_their_own_drafts_bit_for_bit(
+    dims, head_dim, monkeypatch
+):
+    # Batched verify over the 8-bit cache, each row keeping its own accepted
+    # drafts across window recuts and the first 1024-key chunk boundary: every
+    # kept verify row has the bits of the batch's greedy decode step for its
+    # token, loop controllers included.
+    if mx.default_device() != mx.gpu:
+        pytest.skip("q8 attention kernels")
+    monkeypatch.setattr(loopcd, "FIRST_CONTROL_TOKEN", _FIRST_CONTROL)
+    monkeypatch.setattr(loopcd, "THINKING_TOKEN", _OPEN_THINKING)
+    model = _bf16(
+        _inkling2_tiny(sliding_window_size=16, rel_extent=16, head_dim=head_dim, **dims)
+    )
+    nn.quantize(
+        model,
+        group_size=64,
+        bits=8,
+        class_predicate=lambda _, m: isinstance(m, nn.Linear),
+    )
+    lengths = (1003, 998, 1012)
+    ids = mx.random.randint(0, _FIRST_CONTROL, (3, max(lengths)))
+    steps = sum(max(a) + 1 for a in _ROW_ACCEPTS) + 8
+
+    cache = _inkling2_affine8_prefilled(model, ids, lengths)
+    first = mx.stack(
+        [
+            model(ids[r : r + 1, :n], cache=_inkling2_affine8_cache(model))[0, -1]
+            for r, n in enumerate(lengths)
+        ]
+    )
+    tokens = [mx.argmax(first[:, :300], axis=-1)]
+    reference = []
+    for _ in range(steps):
+        logits = model(tokens[-1][:, None], cache=cache)[:, -1, :300]
+        reference.append(logits)
+        tokens.append(mx.argmax(logits, axis=-1))
+    reference = mx.stack(reference, axis=1)
+    tokens = mx.stack(tokens, axis=1).tolist()
+
+    got = _inkling2_verify_cycles(model, ids, lengths, tokens)
+    done, expected = [0, 0, 0], []
+    for want in _ROW_ACCEPTS + [(0, 0, 0)]:
+        expected.append(
+            [reference[r, done[r] : done[r] + want[r] + 1] for r in range(3)]
+        )
+        done = [d + a + 1 for d, a in zip(done, want)]
+    for cycle, (rows, refs) in enumerate(zip(got, expected)):
+        for r, (a, b) in enumerate(zip(rows, refs)):
+            assert mx.array_equal(a, b).item(), (cycle, r)
+
+
+@pytest.mark.parametrize("dims", [_TINY_PLAIN, _TINY_LOOP], ids=["plain", "looped"])
+def test_inkling2_rows_have_one_set_of_bits_at_every_batch_size_and_block_length(dims):
+    # A row's logits do not depend on how many rows share its forward: a B=3
+    # verify block equals the B=3 decode steps, each B=3 decode row equals the
+    # row decoded alone, and a lone verify block equals its decode steps.
+    if not is_nax_available():
+        pytest.skip("tensor-unit projections")
+    apply_verify_qmm_patch()
+    model = _bf16(
+        _inkling2_tiny(
+            sliding_window_size=16,
+            rel_extent=16,
+            hidden_size=1024,
+            head_dim=128,
+            swa_head_dim=128,
+            **dims,
+        )
+    )
+    nn.quantize(
+        model,
+        group_size=64,
+        bits=8,
+        class_predicate=lambda _, m: isinstance(m, nn.Linear),
+    )
+    lengths = (40, 33, 47)
+    ids = mx.random.randint(0, _FIRST_CONTROL, (3, 60))
+    block = mx.stack([ids[r, n : n + 8] for r, n in enumerate(lengths)])
+
+    def decode(cache, tokens):
+        return mx.concatenate(
+            [model(tokens[:, t : t + 1], cache=cache) for t in range(8)], axis=1
+        )
+
+    def verify(cache, tokens, row_exact):
+        set_verify_qmm_armed(True, row_exact=row_exact)
+        try:
+            return model(tokens, cache=cache)
+        finally:
+            set_verify_qmm_armed(False)
+
+    batch_decode = decode(_inkling2_affine8_prefilled(model, ids, lengths), block)
+    assert mx.array_equal(
+        verify(_inkling2_affine8_prefilled(model, ids, lengths), block, False),
+        batch_decode,
+    ).item()
+    for r, n in enumerate(lengths):
+        alone = _inkling2_affine8_cache(model)
+        model(ids[r : r + 1, :n], cache=alone)
+        steps = decode(alone, block[r : r + 1])
+        assert mx.array_equal(steps[0], batch_decode[r]).item(), r
+    alone = _inkling2_affine8_cache(model)
+    model(ids[:1, : lengths[0]], cache=alone)
+    assert mx.array_equal(verify(alone, block[:1], True)[0], batch_decode[0]).item()
+
+
+def test_inkling2_decode_projection_rows_have_the_same_bits_at_every_row_count():
+    # The tensor-unit projection of decode and verify rows, a partial last
+    # 32-column tile included: row r of an M-row call equals the one-row call.
+    if not is_nax_available():
+        pytest.skip("tensor-unit projections")
+    from omlx.patches.inkling2.model import _rows_linear
+
+    proj = nn.QuantizedLinear(1024, 1048, bias=False, group_size=64, bits=8)
+    codes = mx.random.randint(0, 2**32 - 1, proj.weight.shape)
+    scales = mx.random.uniform(shape=proj.scales.shape) * 1e-2
+    biases = mx.random.normal(proj.biases.shape) * 1e-2
+    proj.update(
+        {
+            "weight": codes.astype(mx.uint32),
+            "scales": scales.astype(mx.bfloat16),
+            "biases": biases.astype(mx.bfloat16),
+        }
+    )
+    x = mx.random.normal((60, 1024)).astype(mx.bfloat16)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        alone = mx.concatenate([_rows_linear(proj, x[r : r + 1]) for r in range(60)])
+        for rows in (3, 24, 60):
+            got = _rows_linear(proj, x[:rows])
+            assert mx.array_equal(got, alone[:rows]).item(), rows
+    finally:
+        set_verify_qmm_armed(False)
+    stock = mx.quantized_matmul(
+        x, proj.weight, proj.scales, proj.biases, group_size=64, bits=8
+    )
+    assert mx.abs(alone - stock).max().item() <= 2e-2 * mx.abs(stock).max().item()
 
 
 def test_inkling2_restored_state_decodes_and_joins_like_the_live_one():
