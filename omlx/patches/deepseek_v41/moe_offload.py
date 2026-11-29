@@ -17,6 +17,7 @@ import math
 import os
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -878,67 +879,46 @@ class OffloadedExpert(nn.Module):
             outputs.append(out)
         return outputs
 
-    def _groups(self, ids):
-        """Expert groups of one sorted call: the resident experts first, then the misses.
-
-        The resident group reads nothing, so it runs while the first miss group
-        is read ahead. Misses follow in ascending id order, at most ``capacity``
-        distinct experts per group. Running the resident experts before any miss
-        evicts them is what lets a prefill keep them: a sweep over more experts
-        than slots used to evict every resident before reaching it, so each
-        chunk of a prefill read all of its experts.
-        """
-        resident = self.slots.slot_of
-        experts = [int(e) for e in np.unique(np.asarray(ids, dtype=np.int64))]
-        hits = [e for e in experts if e in resident]
-        misses = [e for e in experts if e not in resident]
-        capacity = self.slots.capacity
-        groups = [hits] if hits else []
-        groups += [misses[i : i + capacity] for i in range(0, len(misses), capacity)]
-        return groups
-
     def _sorted(self, x, indices, weights, input_quantized):
-        """Routes sorted by expert, run in expert groups, resident experts first.
-
-        A group holds every route of up to ``capacity`` distinct experts, so a
-        prefill reads each expert at most once per layer and runs one kernel per
-        group. The next group's reads are issued before this group's eval, so
-        the drive works through the GPU wait instead of queueing behind it. A
-        group's routes keep their ascending order; the outputs go back to the
-        routes' sorted order, which the caller's combine expects.
-        """
-        ids = indices.reshape(-1).tolist()
-        flat = np.asarray(ids, dtype=np.int64)
+        cache = self.slots
+        ids = np.asarray(indices.reshape(-1).tolist(), dtype=np.int64)
         rows = x.reshape(-1, 1, x.shape[-1])
         scores = None if weights is None else weights.reshape(-1)
-        groups = self._groups(ids)
-        outputs, positions = [], []
+        experts, starts = np.unique(ids, return_index=True)
+        floor = cache.floor
+        specs = cache.plan.layers[cache.prefix]
+        cuts = starts[::floor].tolist() + [len(ids)]
+        outputs = []
         try:
-            for k, group in enumerate(groups):
-                pos_np = np.flatnonzero(np.isin(flat, group))
-                pos = mx.array(pos_np.astype(np.int32))
-                slots = mx.array(self.slots.ensure_ids(flat[pos_np].tolist()), dtype=mx.int32)
-                order = mx.argsort(slots)
-                inverse = mx.argsort(order)
-                out = self.slots.expert(
-                    rows[pos][order],
-                    slots[order],
-                    None if scores is None else scores[pos][order],
+            for i, (start, end) in enumerate(zip(cuts, cuts[1:])):
+                group = experts[i * floor : (i + 1) * floor]
+                bank_slots = mx.array(cache.ensure_ids(group.tolist()), dtype=mx.int32)
+                slots = mx.array(np.searchsorted(group, ids[start:end]), dtype=mx.int32)
+                # Gather selects kernels using the bank's expert dimension.
+                expert = copy(cache.expert)
+                for proj in _PROJECTIONS:
+                    projection = copy(expert[proj])
+                    for field in _fields(specs[proj]):
+                        projection[field] = mx.take(
+                            projection[field], bank_slots, axis=0
+                        )
+                    setattr(expert, proj, projection)
+                out = expert(
+                    rows[start:end],
+                    slots,
+                    None if scores is None else scores[start:end],
                     sorted_indices=True,
                     input_quantized=input_quantized,
-                )[inverse]
-                if k + 1 < len(groups):
-                    self.slots.read_ahead(groups[k + 1])
+                )
+                if i + 2 < len(cuts):
+                    next_group = experts[(i + 1) * floor : (i + 2) * floor]
+                    cache.read_ahead(next_group.tolist())
                 mx.eval(out)
                 outputs.append(out)
-                positions.append(pos_np)
         finally:
             # A read-ahead the loop never consumed must not outlive the call.
-            self.slots.release_read_ahead()
-        if len(outputs) == 1:
-            return outputs
-        back = np.argsort(np.concatenate(positions), kind="stable").astype(np.int32)
-        return [mx.concatenate(outputs, axis=0)[mx.array(back)]]
+            cache.release_read_ahead()
+        return outputs
 
 
 def _plan(path, fraction, mtp_resident=False):
