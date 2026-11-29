@@ -24,9 +24,10 @@ from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
 from omlx.oqh import quantize as oqh_quantize
 from omlx.oqh.modules import OqhSwitchLinear
-from omlx.patches.deepseek_v41 import decode_fused
+from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_nax, head
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
-from omlx.patches.deepseek_v41.language import Block, Indexer, LanguageModel
+from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
 from tests.test_deepseek_v41 import run_two_ranks
@@ -409,10 +410,9 @@ def test_batched_fp8_mma_projection_within_fp32_summation_of_exact(
     Every product is exact (fp8 weight x act_quant activation), so each output must equal
     the float64 dot product up to fp32 summation rounding (K * 2^-24 * sum|w x|) plus the
     bf16 rounding."""
-    from omlx.patches.deepseek_v41 import decode_layer
-
     names = []
     real_kernel = decode_layer.kernel
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: False)
     monkeypatch.setattr(decode_layer, "kernel", lambda name, *f: (names.append(name), real_kernel(name, *f))[1])
     att = shared_build().layers[0].attn
     k = att.wq_a.weight.shape[1] * 4
@@ -1081,3 +1081,233 @@ def test_cluster_decode_matches_single_process(tmp_path):
     # Ranks sum their partial outputs, and pipeline stages agree on batched
     # decode even when only one stage's layers support it.
     run_two_ranks(tmp_path, _CLUSTER_DECODE_RANK, Path(__file__).parent)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("gs", [32, 64])
+def test_nax_affine_exactness_and_row_invariance(bits, gs):
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(bits * 1000 + gs)
+    n, k = 128, 256
+    w_raw = mx.array(rng.normal(0, 0.05, (n, k)).astype(np.float32)).astype(mx.bfloat16)
+    wq, sc, bi = mx.quantize(w_raw, group_size=gs, bits=bits)
+    proj = QuantizedProjection(wq, sc, bits, "affine", biases=bi, group_size=gs)
+    x = _aq(rng, 16, k).astype(mx.bfloat16)
+    wide, _ = decode_nax.gemv_pair_nax(x, proj)
+    for sl in (slice(0, 1), slice(0, 6), slice(8, 16)):
+        sub, _ = decode_nax.gemv_pair_nax(x[sl], proj)
+        assert mx.array_equal(wide[sl], sub).item()
+    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj, tiles=False)[0] for r in range(16)])
+    np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
+
+
+def test_nax_head_bf16_matches_reference_and_is_row_invariant():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(77)
+    n, k = 4096, 256
+    w = mx.array(rng.normal(0, 0.05, (n, k)).astype(np.float32)).astype(mx.bfloat16)
+    x = mx.array(rng.normal(0, 1.0, (16, k)).astype(np.float32)).astype(mx.bfloat16)
+    wide = head.project_logits(x, w)
+    assert wide.dtype == mx.float32
+    ref = x.astype(mx.float32) @ w.astype(mx.float32).T
+    np.testing.assert_allclose(wide, ref, rtol=1e-4, atol=1e-4)
+    for n_sub in (1, 4, 8):
+        sub = head.project_logits(x[:n_sub], w)
+        assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
+
+
+def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch):
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    h, d, rd, w, cc = 64, 512, 64, 128, 256
+    c = SimpleNamespace(n_heads=h, head_dim=d, rope_head_dim=rd, window_size=w)
+    rng = np.random.default_rng(1234)
+    q16 = mx.array(rng.normal(0, 0.3, (16, h * d)).astype(np.float32)).astype(mx.bfloat16)
+    win = pack_activation(mx.array(rng.normal(0, 0.3, (4, w + 4, d)).astype(np.float32)).astype(mx.bfloat16))
+    pool = pack_activation(
+        mx.array(rng.normal(0, 0.3, (4, cc, d)).astype(np.float32)).astype(mx.bfloat16),
+        bits=4, group_size=16, e4m3_scale=True,
+    )
+    sink = mx.array(rng.normal(-1.0, 0.5, (h,)).astype(np.float32))
+    cos = mx.array(rng.normal(0, 1.0, (16, rd // 2)).astype(np.float32))
+    sin = mx.array(rng.normal(0, 1.0, (16, rd // 2)).astype(np.float32))
+    att = SimpleNamespace(attn_sink=sink)
+    ci = [mx.array(rng.integers(0, cc, (1, 1, cc), dtype=np.int32)) for _ in range(16)]
+    parts = [(pool[r // 4 : r // 4 + 1], ci[r]) for r in range(16)]
+    win_offs = [(r // 4) * (w + 4) + (r % 4) + 1 for r in range(16)]
+
+    y_nax16 = decode_fused.window_attention_bq(att, q16, win, parts, {}, cos, sin, c, win_offs=win_offs)
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: False)
+    y_ref16 = decode_fused.window_attention_bq(att, q16, win, parts, {}, cos, sin, c, win_offs=win_offs)
+    mx.eval(y_nax16, y_ref16)
+    monkeypatch.undo()
+    diff = mx.abs(y_nax16.astype(mx.float32) - y_ref16.astype(mx.float32))
+    mx.eval(diff)
+    assert float(mx.mean(diff).item()) < 5e-4
+
+    y_nax4 = decode_fused.window_attention_bq(att, q16[:4], win[:1], parts[:4], {}, cos[:4], sin[:4], c, win_offs=[1, 2, 3, 4])
+    y_split0 = decode_fused.split_attention(
+        q16[0], win[0:1, 1 : 1 + w], pool[0:1], mx.arange(w, dtype=mx.int32)[None, None], ci[0], sink, cos[0], sin[0], c
+    )
+    mx.eval(y_nax4, y_split0)
+    assert mx.array_equal(y_nax16[:4], y_nax4).item()
+    assert mx.array_equal(y_nax16[0], y_split0).item()
+
+    wi_part = mx.array(([-1] * 110 + list(range(18))), mx.int32)[None, None]
+    win_part = win[0:1, :18]
+    empty_pool = mx.zeros((1, 0, d // 2 + d // 16), mx.uint8)
+    empty_ci = mx.zeros((1, 1, 0), mx.int32)
+    y_part_nax = decode_fused.split_attention(q16[0], win_part, empty_pool, wi_part, empty_ci, sink, cos[0], sin[0], c)
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: False)
+    y_part_ref = decode_fused.split_attention(q16[0], win_part, empty_pool, wi_part, empty_ci, sink, cos[0], sin[0], c)
+    mx.eval(y_part_nax, y_part_ref)
+    assert float(mx.mean(mx.abs(y_part_nax.astype(mx.float32) - y_part_ref.astype(mx.float32))).item()) < 5e-4
+
+
+@pytest.mark.parametrize(
+    "index_topk,prefill_len",
+    [
+        pytest.param(16, 8, id="below-block-index-ok"),
+        pytest.param(3, 12, id="above-block-index-ok"),
+    ],
+)
+def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
+    model = verify_exact(
+        build(
+            fmt="affine",
+            vocab_size=4096,
+            index_n_heads=32,
+            index_topk=index_topk,
+            dspark_target_layer_ids=(2, 3, 4),
+        )
+    )
+    c = model._config
+    for layer in model.layers:
+        att = layer.attn
+        if hasattr(att, "compressor"):
+            for name in ("wkv", "wgate"):
+                if hasattr(att.compressor, name):
+                    w = getattr(att.compressor, name).weight.astype(mx.bfloat16)
+                    packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+                    setattr(
+                        att.compressor,
+                        name,
+                        QuantizedProjection(packed, scales, 8, "affine", biases=biases, group_size=64, quantize_input=False),
+                    )
+        if hasattr(att, "indexer"):
+            for name, qin in (("wq_b", True), ("wk", False), ("weights_proj", False)):
+                if hasattr(att.indexer, name):
+                    w = getattr(att.indexer, name).weight.astype(mx.bfloat16)
+                    packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+                    setattr(
+                        att.indexer,
+                        name,
+                        QuantizedProjection(packed, scales, 8, "affine", biases=biases, group_size=64, quantize_input=qin),
+                    )
+    mx.eval(model.parameters())
+
+    rng = np.random.default_rng(2026 + index_topk)
+    b_n, r_n = 8, 3
+    prompts = [rng.integers(3, 60, prefill_len).tolist() for _ in range(b_n)]
+    steps = [rng.integers(3, 60, r_n).tolist() for _ in range(b_n)]
+
+    def make_prefilled(p):
+        cache = model.make_cache()
+        mx.eval(model(mx.array([p]), cache=cache))
+        return cache
+
+    solo_caches = [make_prefilled(prompts[r]) for r in range(2)]
+    solo_logits = [[] for _ in range(2)]
+    for r in range(2):
+        for j in range(r_n):
+            lg = model(mx.array([[steps[r][j]]]), cache=solo_caches[r])[0, -1]
+            mx.eval(lg)
+            solo_logits[r].append(lg)
+
+    batch_rows = [make_prefilled(prompts[r]) for r in range(b_n)]
+    batch_cache = [DeepseekV41Cache.merge([batch_rows[r][li] for r in range(b_n)]) for li in range(c.n_layers)]
+    for item in batch_cache:
+        item.prepare(lengths=[16] * b_n)
+    for j in range(r_n):
+        lg_b = model(mx.array([[steps[r][j]] for r in range(b_n)]), cache=batch_cache)[:, -1]
+        mx.eval(lg_b)
+        for r in range(2):
+            assert mx.array_equal(lg_b[r], solo_logits[r][j]).item(), f"batch8 vs solo step {j} req {r}"
+    for r in range(2):
+        for li in range(c.n_layers):
+            rb = batch_cache[li].extract(r)
+            for slot in (1, 2, 3, 4, 5):
+                a, b = solo_caches[r][li][slot], rb[slot]
+                if a is not None or b is not None:
+                    assert mx.array_equal(a, b).item(), f"cache slot {slot} layer {li} req {r}"
+
+    ver_solo = make_prefilled(prompts[0])
+    lg_vs = model(mx.array([steps[0]]), cache=ver_solo, n_confirmed=1)[0]
+    mx.eval(lg_vs)
+    for j in range(r_n):
+        assert mx.array_equal(lg_vs[j], solo_logits[0][j]).item(), f"verify solo vs decode_block step {j}"
+
+    ver_bat = [make_prefilled(prompts[r]) for r in range(2)]
+    lg_vb, _, _ = model.mtp_verify_rows(mx.array([steps[0], steps[1]]), ver_bat)
+    mx.eval(lg_vb)
+    for r in range(2):
+        for j in range(r_n):
+            assert mx.array_equal(lg_vb[r, j], solo_logits[r][j]).item(), f"verify_nb vs solo step {j} req {r}"
+
+
+def test_nax_compress_and_index_wk_respect_quantize_input():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+
+    rng = np.random.default_rng(99)
+
+    def make_qproj(n_out, k_in, qin):
+        w = mx.array(rng.normal(0, 0.05, (n_out, k_in)).astype(np.float32)).astype(mx.bfloat16)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+        return QuantizedProjection(packed, scales, 8, "affine", biases=biases, group_size=64, quantize_input=qin)
+
+    x = mx.array(rng.normal(0, 1.0, (1, 4, 512)).astype(np.float32)).astype(mx.bfloat16)
+    x_np = np.asarray(x.astype(mx.float32)).copy()
+    x_np[:, :, 0] = 400.0
+    x = mx.array(x_np).astype(mx.bfloat16)
+
+    c = replace(config(), dim=512, head_dim=128, index_head_dim=128)
+    for ratio in (1, 2):
+        comp = Compressor(c, ratio)
+        comp.wkv = make_qproj(128, 512, True)
+        if ratio > 1:
+            comp.wgate = make_qproj(128, 512, False)
+        proj = decode_fused._compress_proj_nax(comp, x)
+        assert proj is not None
+        ref_kv = comp.wkv(x if ratio == 1 else x.astype(mx.float32))
+        mx.eval(proj[0], ref_kv)
+        np.testing.assert_allclose(
+            np.asarray(proj[0].astype(mx.float32)),
+            np.asarray(ref_kv.astype(mx.float32)),
+            rtol=2e-2,
+            atol=1e-2,
+        )
+        if ratio > 1:
+            ref_g = comp.wgate(x.astype(mx.float32))
+            mx.eval(proj[1], ref_g)
+            np.testing.assert_allclose(
+                np.asarray(proj[1].astype(mx.float32)),
+                np.asarray(ref_g.astype(mx.float32)),
+                rtol=2e-2,
+                atol=1e-2,
+            )
+
+    idx = Indexer(replace(c, kv_source_layers=(0,)), 0)
+    idx.wk = make_qproj(128, 128, True)
+    lat = mx.array(x_np[:, :, :128]).astype(mx.bfloat16)
+    got_wk = decode_fused._index_wk(idx, lat)
+    ref_wk = idx.wk(lat)
+    mx.eval(got_wk, ref_wk)
+    np.testing.assert_allclose(
+        np.asarray(got_wk.astype(mx.float32)),
+        np.asarray(ref_wk.astype(mx.float32)),
+        rtol=2e-2,
+        atol=1e-2,
+    )
