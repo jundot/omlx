@@ -3118,7 +3118,6 @@ def _dspark_host(model: Any) -> Optional[Any]:
 
 
 def _dspark_draft_depth(host, state, depth=None):
-    block = int(getattr(host.args, "dspark_block_size", 0))
     if depth is None:
         controller = state.controller
         depth = controller.cur if controller is not None else state.depth
@@ -3126,7 +3125,7 @@ def _dspark_draft_depth(host, state, depth=None):
             # A single request drafts its whole block; the host's keep rule
             # then picks the verify width from the drafts themselves.
             depth = controller.max_depth if controller is not None else state.depth
-    return min(int(depth), block) if block else int(depth)
+    return min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
 
 
 def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, greedy):
