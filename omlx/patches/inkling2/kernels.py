@@ -2529,46 +2529,78 @@ _ROUTER_SOURCE = """
         float norm = route_scale[0] / (total + 1e-20f);
         for (uint k = 0; k < K; ++k) {
             inds[row * K + k] = chosen[k];
-            weights[row * K + k] = picked[k] * norm;
+            const float w = picked[k] * norm;
+{store}
         }
     }
 """
-_router_kernel = None
+_ROUTER_STORE = "            weights[row * K + k] = w;"
+# The NVFP4 tensor scales of the chosen experts, multiplied in the order of
+# ``ExpertProj.post_scale`` and the weight product that follows it.
+_ROUTER_SCALED_STORE = """            const float s2 = scale_w2[chosen[k]] * inv_denom[0];
+            weights[row * K + k] = w * s2;
+            s13[row * K + k] = scale_w13[chosen[k]] * inv_denom[0];"""
+_router_kernels: dict = {}
 
 
-def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float):
+def route_topk(
+    logits: mx.array,
+    bias: mx.array,
+    top_k: int,
+    route_scale: float,
+    tensor_scales: tuple | None = None,
+):
     """Sigmoid scores, top-k by ``score + bias``, renormalized unbiased weights.
 
     ``logits``: [N, E] FP32. Returns ([N, K] uint32 indices, [N, K] FP32).
+    ``tensor_scales`` = (w13 [E], w2 [E], denominator inverse) NVFP4 tensor
+    scales: the weights then carry the w2 scale, and the w13 scale of each
+    route [N, K] FP32 is returned third.
     """
-    global _router_kernel
     rows, experts = logits.shape
     if mx.default_device() != mx.gpu or experts % 32:
         scores = mx.sigmoid(logits)
         inds = mx.argpartition(-(scores + bias), kth=top_k - 1, axis=-1)[..., :top_k]
         w = mx.take_along_axis(scores, inds, axis=-1)
         w = w / (mx.sum(w, axis=-1, keepdims=True) + 1e-20) * route_scale
-        return inds, w
-    if _router_kernel is None:
-        _router_kernel = mx.fast.metal_kernel(
-            name="omlx_inkling2_route_topk",
-            input_names=["logits", "bias", "route_scale"],
-            output_names=["inds", "weights"],
-            source=_ROUTER_SOURCE,
+        if tensor_scales is None:
+            return inds, w
+        w13, w2, inv = tensor_scales
+        return inds, w * (w2[inds] * inv), w13[inds] * inv
+    scaled = tensor_scales is not None
+    kernel = _router_kernels.get(scaled)
+    if kernel is None:
+        names = ["logits", "bias", "route_scale"]
+        outs = ["inds", "weights"]
+        store = _ROUTER_STORE
+        if scaled:
+            names += ["scale_w13", "scale_w2", "inv_denom"]
+            outs.append("s13")
+            store = _ROUTER_SCALED_STORE
+        kernel = _router_kernels[scaled] = mx.fast.metal_kernel(
+            name=f"omlx_inkling2_route_topk{int(scaled)}",
+            input_names=names,
+            output_names=outs,
+            source=_ROUTER_SOURCE.replace("{store}", store),
         )
-    inds, weights = _router_kernel(
-        inputs=[
-            logits.astype(mx.float32),
-            bias.astype(mx.float32),
-            mx.array([route_scale], dtype=mx.float32),
-        ],
-        template=[("E", experts), ("K", top_k)],
-        grid=(rows * 32, 1, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(rows, top_k), (rows, top_k)],
-        output_dtypes=[mx.uint32, mx.float32],
+    inputs = [
+        logits.astype(mx.float32),
+        bias.astype(mx.float32),
+        mx.array([route_scale], dtype=mx.float32),
+    ]
+    if scaled:
+        w13, w2, inv = tensor_scales
+        inputs += [w13, w2, mx.array([inv], dtype=mx.float32)]
+    return tuple(
+        kernel(
+            inputs=inputs,
+            template=[("E", experts), ("K", top_k)],
+            grid=(rows * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(rows, top_k)] * (3 if scaled else 2),
+            output_dtypes=[mx.uint32, mx.float32] + [mx.float32] * scaled,
+        )
     )
-    return inds, weights
 
 
 _SHORT_CONV_HEADER = """
