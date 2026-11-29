@@ -31,6 +31,7 @@ from omlx.api.anthropic_models import (
     MessageStopEvent,
     MessagesRequest,
     MessagesResponse,
+    OutputConfig,
     PingEvent,
     SystemContent,
     TextDelta,
@@ -517,6 +518,12 @@ class TestMessagesRequest:
         )
 
         assert len(req.tools) == 1
+
+    @pytest.mark.parametrize("effort", [False, "", "   ", float("nan"), float("inf")])
+    def test_output_config_rejects_unusable_effort(self, effort):
+        """Test that a bool or blank effort is refused at the API."""
+        with pytest.raises(ValidationError):
+            OutputConfig(effort=effort)
 
     def test_request_with_all_parameters(self):
         """Test request with all parameters."""
