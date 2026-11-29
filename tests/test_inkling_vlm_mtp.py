@@ -972,6 +972,36 @@ def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count(affine8):
         assert diff < 1e-3
 
 
+def test_inkling2_an_extracted_window_row_holds_only_its_own_keys():
+    # A finished row's store payload must not keep the batch's window buffers.
+    model = _inkling2_tiny(sliding_window_size=256, rel_extent=16)
+    ids = mx.random.randint(0, 300, (3, 470))
+    alone = []
+    for row, n in enumerate((400, 330, 470)):
+        cache = model.make_cache()
+        model(ids[row : row + 1, :n], cache=cache)
+        alone.append(cache)
+    joined = []
+    for layer in zip(*alone):
+        if hasattr(layer[0], "offset"):
+            joined.append(type(layer[0]).merge(list(layer)))
+        else:
+            for other in layer[1:]:
+                layer[0].extend(other)
+            joined.append(layer[0])
+    states = [e for e in joined if isinstance(e, windows.ArraysCache)]
+    batch = sum(c.nbytes for state in states for c in state.cache if c is not None)
+    rows = [state.extract(1) for state in states]
+    mx.eval([row.cache for row in rows])
+    own = sum(c.nbytes for row in rows for c in row.cache if c is not None)
+    del joined, states, alone, cache, layer
+    mx.synchronize()
+    held = mx.get_active_memory()
+    del rows
+    mx.synchronize()
+    assert held - mx.get_active_memory() < own + (batch - own) // 2
+
+
 def test_inkling2_restored_state_decodes_and_joins_like_the_live_one():
     # The prefix cache rebuilds a sliding state as a plain ArraysCache inside
     # oMLX's size wrapper, without the growth buffers.
