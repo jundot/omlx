@@ -69,6 +69,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_cache_corruption_error,
 )
+from .patches import moe_offload_timeline as _moe_offload_timeline
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -12143,6 +12144,16 @@ class Scheduler:
             request.num_prompt_tokens,
             request.num_output_tokens,
         )
+        if "copy_bytes" in now:
+            served = zip(now["copy_bytes"], start["copy_bytes"])
+            logger.info(
+                "MoE offload copies: request=%s served_mb=%s",
+                request.request_id,
+                [round((after - before) / 1e6, 1) for after, before in served],
+            )
+        timeline = _moe_offload_timeline.flush()
+        if timeline:
+            logger.info("MoE offload timeline: %s", timeline)
 
     def _log_vlm_mtp_stats(
         self, state: "_VLMMTPDecodeState", finish_reason: str
