@@ -336,9 +336,15 @@ class LatentMoE(nn.Module):
                 scale_group_size=down.group_size,
                 activation=kernels.SITU,
                 extra=(self._situ,),
+                rps=2,
             )
             out = fp4_expert_rows.down(
-                act, ids, down.weight, down.scales, scale_group_size=down.group_size
+                act,
+                ids,
+                down.weight,
+                down.scales,
+                scale_group_size=down.group_size,
+                rps=2,
             )
         else:
             pairs = mx.expand_dims(latent, (-2, -3))
