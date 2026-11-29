@@ -203,11 +203,20 @@ def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
     _O_MERGE). q: [H*D] bf16; window / pooled: packed rows; wi / ci: [1, 1, W] / [1, 1, C]."""
     h, d = c.n_heads, c.head_dim
     nw, nc, w, cc = window.shape[1], pooled.shape[1], wi.shape[-1], ci.shape[-1]
-    nb = max(1, (w + cc + 63) // 64)
     wi = wi.reshape(-1).astype(mx.int32) if wi.size else _dummy(mx.int32)
     ci = ci.reshape(-1).astype(mx.int32) if ci.size else _dummy(mx.int32)
     window = window.reshape(-1) if window.size else _dummy(mx.uint8)
     pooled = pooled.reshape(-1) if pooled.size else _dummy(mx.uint8)
+    if DN.sparse_attention_supported(h, d):
+        bk = DN.ATTN_BLOCK_KEYS
+        nb = max(1, (w + cc + bk - 1) // bk)
+        cmax = max(cc, 1)
+        meta = mx.array([[w, cc, nw, nc, nb, 0, cmax, nb, 0]], mx.int32)
+        return DN.sparse_attention_nax(
+            q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, c.rope_head_dim,
+            nb, _const((d**-0.5,)), _aq_dtype(), wis=0,
+        ).reshape(h * d)
+    nb = max(1, (w + cc + 63) // 64)
     meta = mx.array([w, cc, nw, nc, nb], mx.int32)
     grid = (h // 8 * 1024, nb, 1)
     s, bmax = DL.kernel("attn_scores")(
@@ -856,10 +865,19 @@ def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None):
         _, pooled, ncs, cs_, offs, ci, cmax = cat
     else:
         pooled, ncs, cs_, offs, ci, cmax = _dummy(mx.uint8), [0] * b_n, [0] * b_n, [0] * b_n, _dummy(mx.int32), 1
-    nbs = [max(1, (w + cr + 63) // 64) for cr in cs_]
-    nbmax = max(nbs)
     if win_offs is None:
         win_offs = [r * w for r in range(b_n)]
+    if DN.sparse_attention_supported(h, d):
+        bk = DN.ATTN_BLOCK_KEYS
+        nbs = [max(1, (w + cr + bk - 1) // bk) for cr in cs_]
+        nbmax = max(nbs)
+        meta = mx.array([[w, cs_[r], w, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
+        return DN.sparse_attention_nax(
+            q, win, pooled, _arange_i32(w), ci, att.attn_sink, cos, sin, meta, d, h,
+            c.rope_head_dim, nbmax, _const((d**-0.5,)), _aq_dtype(), wis=0,
+        )
+    nbs = [max(1, (w + cr + 63) // 64) for cr in cs_]
+    nbmax = max(nbs)
     # Slots 6, 7, 8 are the kernels' slice strides and window row offset.
     meta = mx.array([[w, cs_[r], w, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
     tmpl = [("D", d), ("H", h), ("WIS", 0)]

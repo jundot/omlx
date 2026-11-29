@@ -1130,16 +1130,22 @@ def test_nax_head_bf16_matches_reference_and_is_row_invariant():
         assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
 
 
-def test_batched_verify_full_window_matches_single_request_over_16_rows():
-    """Batched full-window verify (B=5, R=4 -> 20 rows) spans both the 16-row NAX tile
-    boundary and the 16-row index-scorer chunk boundary, matching per-request verify bit for bit."""
+@pytest.mark.parametrize("b_n", [4, 5])
+def test_batched_verify_full_window_matches_single_request(b_n):
+    """Batched full-window verify (B*R = 16 on all GPUs; B*R = 20 on NAX GPUs spanning
+    both the 16-row NAX tile and 16-row index-scorer chunk boundaries) matches per-request
+    verify bit for bit."""
+    from omlx.patches.deepseek_v41 import decode_nax
+
+    r_n = 4
+    if b_n * r_n > decode_fused.MAX_BATCH and not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required for >16-row verify")
     model = build(fmt="affine", vocab_size=4096)
     c = model._config
     for blk in model.layers:
         object.__setattr__(blk, "_omlx_verify_exact", True)
     # Prefill past window_size so every request has a full window and compressed keys.
     prefill_len = c.window_size + 16
-    b_n, r_n = 5, 4
     prompts = [[3 + (r * 7 + j) % 200 for j in range(prefill_len)] for r in range(b_n)]
     blocks = [[10 + (r * 11 + j) % 200 for j in range(r_n)] for r in range(b_n)]
 
@@ -1182,3 +1188,61 @@ def test_batched_verify_full_window_matches_single_request_over_16_rows():
     mx.eval(h)
     for r in range(b_n):
         assert mx.array_equal(h[r : r + 1], ref_outs[r]).item(), f"mismatch on request {r}"
+
+
+def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch):
+    """Fused 1-pass NAX sparse attention (H=64, D=512) matches decode_layer's split
+    scores/pv/o_merge kernels and produces bit-identical rows across B=1, 4, 16, including
+    partial-window -1 indices and zero compressed keys."""
+    from types import SimpleNamespace
+    from omlx.patches.deepseek_v41 import decode_nax
+    from omlx.patches.deepseek_v41.quantization import pack_activation
+
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    h, d, rd, w, cc = 64, 512, 64, 128, 256
+    c = SimpleNamespace(n_heads=h, head_dim=d, rope_head_dim=rd, window_size=w)
+    rng = np.random.default_rng(1234)
+    q16 = mx.array(rng.normal(0, 0.3, (16, h * d)).astype(np.float32)).astype(mx.bfloat16)
+    win = pack_activation(mx.array(rng.normal(0, 0.3, (4, w + 4, d)).astype(np.float32)).astype(mx.bfloat16))
+    pool = pack_activation(
+        mx.array(rng.normal(0, 0.3, (4, cc, d)).astype(np.float32)).astype(mx.bfloat16),
+        bits=4, group_size=16, e4m3_scale=True,
+    )
+    sink = mx.array(rng.normal(-1.0, 0.5, (h,)).astype(np.float32))
+    cos = mx.array(rng.normal(0, 1.0, (16, rd // 2)).astype(np.float32))
+    sin = mx.array(rng.normal(0, 1.0, (16, rd // 2)).astype(np.float32))
+    att = SimpleNamespace(attn_sink=sink)
+    ci = [mx.array(rng.integers(0, cc, (1, 1, cc), dtype=np.int32)) for _ in range(16)]
+    parts = [(pool[r // 4 : r // 4 + 1], ci[r]) for r in range(16)]
+    win_offs = [(r // 4) * (w + 4) + (r % 4) + 1 for r in range(16)]
+
+    # 1. Batched NAX vs non-NAX reference (full window + compressed)
+    y_nax16 = decode_fused.window_attention_bq(att, q16, win, parts, {}, cos, sin, c, win_offs=win_offs)
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: False)
+    y_ref16 = decode_fused.window_attention_bq(att, q16, win, parts, {}, cos, sin, c, win_offs=win_offs)
+    mx.eval(y_nax16, y_ref16)
+    monkeypatch.undo()
+    diff = mx.abs(y_nax16.astype(mx.float32) - y_ref16.astype(mx.float32))
+    mx.eval(diff)
+    assert float(mx.mean(diff).item()) < 5e-4
+
+    # 2. Bit-exact row invariance: B=16 == B=4 == single-query split_attention!
+    y_nax4 = decode_fused.window_attention_bq(att, q16[:4], win[:1], parts[:4], {}, cos[:4], sin[:4], c, win_offs=[1, 2, 3, 4])
+    y_split0 = decode_fused.split_attention(
+        q16[0], win[0:1, 1 : 1 + w], pool[0:1], mx.arange(w, dtype=mx.int32)[None, None], ci[0], sink, cos[0], sin[0], c
+    )
+    mx.eval(y_nax4, y_split0)
+    assert mx.array_equal(y_nax16[:4], y_nax4).item()
+    assert mx.array_equal(y_nax16[0], y_split0).item()
+
+    # 3. Partial window with leading -1s and empty compressed keys (C=0)
+    wi_part = mx.array(([-1] * 110 + list(range(18))), mx.int32)[None, None]
+    win_part = win[0:1, :18]
+    empty_pool = mx.zeros((1, 0, d // 2 + d // 16), mx.uint8)
+    empty_ci = mx.zeros((1, 1, 0), mx.int32)
+    y_part_nax = decode_fused.split_attention(q16[0], win_part, empty_pool, wi_part, empty_ci, sink, cos[0], sin[0], c)
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: False)
+    y_part_ref = decode_fused.split_attention(q16[0], win_part, empty_pool, wi_part, empty_ci, sink, cos[0], sin[0], c)
+    mx.eval(y_part_nax, y_part_ref)
+    assert float(mx.mean(mx.abs(y_part_nax.astype(mx.float32) - y_part_ref.astype(mx.float32))).item()) < 5e-4

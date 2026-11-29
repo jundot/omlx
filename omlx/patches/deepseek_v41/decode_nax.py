@@ -1005,3 +1005,331 @@ def head_bf16_nax(x, weight):
         output_shapes=[(*x.shape[:-1], rows)],
         output_dtypes=[mx.float32],
     )[0]
+
+
+# ---- Fused 1-pass M5 NAX sparse attention (scores + online softmax + PV) ------------------
+# DeepSeek V4.1 is MQA (1 KV head shared across 64 Q heads, D=512). The classic split
+# kernels in decode_layer.py decode every KV row 8 times in scores and 8 more times in PV
+# (16x total) and materialize S [B, H, NB, 64] in device memory. Below, each threadgroup owns
+# 32 Q heads and one 128-key block (8 sub-blocks of 16 keys): all 256 threads decode 16 KV
+# rows ONCE into 16 KB of threadgroup bfloat16 (exact for FP8*e8m0 window rows and FP4*FP8
+# compressed rows), run Q @ K^T and bf16(P) @ V on NAX 16x32x16 tiles with online softmax,
+# and emit per-block (PV, DEN, BMAX) for a local-max FlashDecoding merge. Every query runs
+# identically at B = 1 and inside any batched decode or verify step.
+
+_ATTN_BLOCK_KV_HELPER = r"""
+template <typename W_PTR, typename P_PTR>
+inline void nax_read_kv_run32_bf16(
+    W_PTR window, P_PTR pooled, int row, int d0, int dim, bool compressed,
+    threadgroup bfloat16_t* dst)
+{
+    if (compressed) {
+        const size_t base = size_t(row) * (dim / 2 + dim / 16);
+        const device uint* c = (const device uint*)(pooled + base + d0 / 2);
+        for (int g = 0; g < 4; ++g) {
+            const float sc = rounded_fp8(pooled[base + dim / 2 + (d0 + 8 * g) / 16]) * 0x1p14f;
+            float v[8];
+            fp4_decode8(c[g], v);
+            for (int j = 0; j < 8; ++j) dst[8 * g + j] = bfloat16_t(v[j] * sc);
+        }
+    } else {
+        const size_t base = size_t(row) * (dim + dim / 32);
+        const float sc = as_type<float>(uint(window[base + dim + d0 / 32] + 8) << 23);
+        const device uint* c = (const device uint*)(window + base + d0);
+        for (int g = 0; g < 8; ++g) {
+            float v[4];
+            fp8_decode4(c[g], v);
+            for (int j = 0; j < 4; ++j) dst[4 * g + j] = bfloat16_t(v[j] * sc);
+        }
+    }
+}
+"""
+
+_ATTN_BLOCK_NAX_SOURCE = r"""
+    using namespace omlx_nax;
+    using Frag = BaseNAXFrag;
+    constexpr int BK = SUBS * 16;
+
+    const uint REQ = threadgroup_position_in_grid.z;
+    const device int* meta = meta_all + REQ * 9;
+    const uint b = threadgroup_position_in_grid.y;
+    if (int(b) >= meta[4]) return;
+    const uint hg = threadgroup_position_in_grid.x;
+
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const short2 coord = Frag::get_coord();
+    const int fm = coord.y, fn = coord.x;
+
+    const int W_LEN = meta[0], C_LEN = meta[1], NW = meta[2], NC = meta[3];
+    const int count = W_LEN + C_LEN;
+    const size_t cmax = size_t(meta[6]), nbmax = size_t(meta[7]);
+
+    auto q = q_all + (size_t(REQ) * size_t(H) + size_t(hg) * 32) * size_t(D);
+    auto window = window_all + size_t(meta[8]) * size_t(D + D / 32);
+    auto pooled = pooled_all + size_t(meta[5]) * size_t(D / 2 + D / 16);
+    auto wi = wi_all + size_t(REQ) * size_t(WIS);
+    auto ci = ci_all + size_t(REQ) * cmax;
+    auto PV = PV_all + (size_t(REQ) * size_t(H) + size_t(hg) * 32) * nbmax * size_t(D);
+    auto DEN = DEN_all + (size_t(REQ) * size_t(H) + size_t(hg) * 32) * nbmax;
+    auto BMAX = BMAX_all + (size_t(REQ) * size_t(H) + size_t(hg) * 32) * nbmax;
+
+    threadgroup int rowidx[BK];
+    threadgroup uchar iscomp[BK];
+    threadgroup bfloat16_t KV[16][D];      // 16 KB for D = 512
+    threadgroup float s_red[4][32][16];    // 8 KB
+    threadgroup bfloat16_t P[32][16];      // 1 KB
+    threadgroup float m_cur[32];
+    threadgroup float den_cur[32];
+    threadgroup float corr_tg[32];
+
+    if (tid < uint(BK)) {
+        const int j = int(b) * BK + int(tid);
+        const bool compressed = j >= W_LEN;
+        const int row = j >= count ? -1 : compressed ? ci[j - W_LEN] : wi[j];
+        const bool ok = row >= 0 && row < (compressed ? NC : NW);
+        rowidx[tid] = ok ? row : -1;
+        iscomp[tid] = compressed ? 1 : 0;
+    }
+    if (tid < 32) {
+        m_cur[tid] = -1e30f;
+        den_cur[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    Frag::dtype_frag_t<float> pv_acc[2][2][2];
+    OMLX_NAX_UNROLL
+    for (int hh = 0; hh < 2; ++hh)
+        for (int cp = 0; cp < 2; ++cp) {
+            pv_acc[hh][cp][0] = Frag::dtype_frag_t<float>(0);
+            pv_acc[hh][cp][1] = Frag::dtype_frag_t<float>(0);
+        }
+
+    const int d_base = int(sg) * 64;
+    const float sc_val = scalep[0];
+
+    for (int sub = 0; sub < SUBS; ++sub) {
+        if (int(b) * BK + sub * 16 >= count) break;
+        const int k_local = int(tid >> 4);
+        const int d0 = int(tid & 15u) * 32;
+        const int r = rowidx[sub * 16 + k_local];
+        if (r >= 0) {
+            nax_read_kv_run32_bf16(window, pooled, r, d0, D, iscomp[sub * 16 + k_local] != 0, KV[k_local] + d0);
+        } else {
+            for (int j = 0; j < 32; ++j) KV[k_local][d0 + j] = bfloat16_t(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        Frag::dtype_frag_t<float> s_acc[2];
+        s_acc[0] = Frag::dtype_frag_t<float>(0);
+        s_acc[1] = Frag::dtype_frag_t<float>(0);
+        OMLX_NAX_UNROLL
+        for (int kk = 0; kk < 64; kk += 16) {
+            Frag::dtype_frag_t<bfloat16_t> A;
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i)
+                for (int c = 0; c < 4; ++c)
+                    A[4 * i + c] = KV[fm + 8 * i][d_base + kk + fn + c];
+            Frag::dtype_frag_t<bfloat16_t> B[2];
+            OMLX_NAX_UNROLL
+            for (int f = 0; f < 2; ++f)
+                for (int i = 0; i < 2; ++i) {
+                    const device bfloat16_t* qp = q + (16 * f + fm + 8 * i) * D + d_base + kk + fn;
+                    const vec<bfloat16_t, 4> qv = *(const device vec<bfloat16_t, 4>*)qp;
+                    for (int c = 0; c < 4; ++c) B[f][4 * i + c] = qv[c];
+                }
+            Frag::mma(s_acc[0], s_acc[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
+        }
+        if (sg >= 4) {
+            OMLX_NAX_UNROLL
+            for (int f = 0; f < 2; ++f)
+                for (int i = 0; i < 2; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        s_red[sg - 4][16 * f + fn + c][fm + 8 * i] = s_acc[f][4 * i + c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 4) {
+            OMLX_NAX_UNROLL
+            for (int f = 0; f < 2; ++f)
+                for (int i = 0; i < 2; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        s_red[sg][16 * f + fn + c][fm + 8 * i] += s_acc[f][4 * i + c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint k16 = lane & 15u;
+        const bool k_valid = rowidx[sub * 16 + k16] >= 0;
+        OMLX_NAX_UNROLL
+        for (int hp = 0; hp < 2; ++hp) {
+            const uint head = sg * 4 + hp * 2 + (lane >> 4);
+            const float dot = (s_red[0][head][k16] + s_red[1][head][k16]) + (s_red[2][head][k16] + s_red[3][head][k16]);
+            const float sv = k_valid ? dot * sc_val : -INFINITY;
+            float m_sub = sv;
+            m_sub = max(m_sub, simd_shuffle_xor(m_sub, 8u));
+            m_sub = max(m_sub, simd_shuffle_xor(m_sub, 4u));
+            m_sub = max(m_sub, simd_shuffle_xor(m_sub, 2u));
+            m_sub = max(m_sub, simd_shuffle_xor(m_sub, 1u));
+            const float m_old = m_cur[head];
+            const float m_new = max(m_old, m_sub);
+            const float corr = (m_old > -1e29f && m_new > -1e29f) ? exp(m_old - m_new) : 0.0f;
+            const float p = (k_valid && m_new > -1e29f) ? exp(sv - m_new) : 0.0f;
+            float psum = p;
+            psum += simd_shuffle_xor(psum, 8u);
+            psum += simd_shuffle_xor(psum, 4u);
+            psum += simd_shuffle_xor(psum, 2u);
+            psum += simd_shuffle_xor(psum, 1u);
+            P[head][k16] = bfloat16_t(p);
+            if (k16 == 0) {
+                m_cur[head] = m_new;
+                den_cur[head] = den_cur[head] * corr + psum;
+                corr_tg[head] = corr;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        OMLX_NAX_UNROLL
+        for (int hh = 0; hh < 2; ++hh) {
+            if (sub > 0) {
+                const float c0 = corr_tg[16 * hh + fm];
+                const float c1 = corr_tg[16 * hh + fm + 8];
+                OMLX_NAX_UNROLL
+                for (int cp = 0; cp < 2; ++cp)
+                    for (int f = 0; f < 2; ++f)
+                        for (int c = 0; c < 4; ++c) {
+                            pv_acc[hh][cp][f][c] *= c0;
+                            pv_acc[hh][cp][f][4 + c] *= c1;
+                        }
+            }
+            Frag::dtype_frag_t<bfloat16_t> A;
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i)
+                for (int c = 0; c < 4; ++c)
+                    A[4 * i + c] = P[16 * hh + fm + 8 * i][fn + c];
+            OMLX_NAX_UNROLL
+            for (int cp = 0; cp < 2; ++cp) {
+                const int d_cp = d_base + cp * 32;
+                Frag::dtype_frag_t<bfloat16_t> B[2];
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f)
+                    for (int i = 0; i < 2; ++i)
+                        for (int c = 0; c < 4; ++c)
+                            B[f][4 * i + c] = KV[fm + 8 * i][d_cp + 16 * f + fn + c];
+                Frag::mma(pv_acc[hh][cp][0], pv_acc[hh][cp][1], A, metal::false_type{}, B[0], B[1], metal::false_type{});
+            }
+        }
+        if (sub + 1 < SUBS) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    OMLX_NAX_UNROLL
+    for (int hh = 0; hh < 2; ++hh)
+        for (int i = 0; i < 2; ++i) {
+            const uint head = uint(16 * hh + fm + 8 * i);
+            const size_t base = (size_t(head) * nbmax + b) * D + d_base;
+            OMLX_NAX_UNROLL
+            for (int cp = 0; cp < 2; ++cp)
+                for (int f = 0; f < 2; ++f)
+                    for (int c = 0; c < 4; ++c)
+                        PV[base + cp * 32 + 16 * f + fn + c] = pv_acc[hh][cp][f][4 * i + c];
+        }
+    if (tid < 32) {
+        const float mm = m_cur[tid];
+        BMAX[tid * nbmax + b] = mm > -1e29f ? mm : -INFINITY;
+        DEN[tid * nbmax + b] = den_cur[tid];
+    }
+"""
+
+_O_MERGE_LOCAL_SOURCE = r"""
+    const uint REQ = threadgroup_position_in_grid.y;
+    const device int* meta = meta_all + REQ * 9;
+    const size_t nbmax = size_t(meta[7]);
+    auto PV = PV_all + size_t(REQ) * size_t(NH) * nbmax * size_t(HD);
+    auto DEN = DEN_all + size_t(REQ) * size_t(NH) * nbmax;
+    auto BMAX = BMAX_all + size_t(REQ) * size_t(NH) * nbmax;
+    auto cosv = cosv_all + size_t(REQ) * size_t(RD / 2);
+    auto sinv = sinv_all + size_t(REQ) * size_t(RD / 2);
+    auto oq = oq_all + size_t(REQ) * size_t(NH) * size_t(HD);
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint grp = threadgroup_position_in_grid.x * (TPG / 32) + simdgroup_index_in_threadgroup;
+    if (grp * 32 >= uint(NH * HD)) return;
+    const int NB_L = meta[4];
+    const uint idx = grp * 32 + lane, head = idx / HD, d = idx % HD;
+    float m = -1e30f, den = 0.0f, acc = 0.0f;
+    for (int b = 0; b < NB_L; ++b) {
+        const float bm = BMAX[head * nbmax + b];
+        if (bm <= -1e29f) continue;
+        const float mb = max(m, bm);
+        const float c_old = m > -1e29f ? exp(m - mb) : 0.0f;
+        const float c_new = exp(bm - mb);
+        den = den * c_old + DEN[head * nbmax + b] * c_new;
+        acc = acc * c_old + PV[(size_t(head) * nbmax + b) * HD + d] * c_new;
+        m = mb;
+    }
+    den += exp(float(sink[head]) - m);
+    float v = float(bfloat16_t(acc / den));
+    const float partner = simd_shuffle_xor(v, 1u);
+    if (d >= uint(HD - RD)) {
+        const uint p = (d - (HD - RD)) / 2;
+        const float cs = cosv[p], sn = -sinv[p];
+        const float a = (lane & 1u) ? partner : v, bv = (lane & 1u) ? v : partner;
+        v = float(bfloat16_t((lane & 1u) ? a * sn + bv * cs : a * cs - bv * sn));
+    }
+    const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
+    store_aq(oq[idx], act_quant_value(v, s));
+"""
+
+
+@cache
+def _attn_block_kernel():
+    from . import decode_layer as DL
+    from .packed_attention import _READ
+
+    return mx.fast.metal_kernel(
+        name="v41_decode_attn_block_nax",
+        input_names=["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
+        output_names=["PV_all", "DEN_all", "BMAX_all"],
+        source=_ATTN_BLOCK_NAX_SOURCE,
+        header=NAX_TILE_HEADER + _READ + DL._HEADER + _ATTN_BLOCK_KV_HELPER,
+    )
+
+
+@cache
+def _o_merge_local_kernel():
+    from . import decode_layer as DL
+
+    return mx.fast.metal_kernel(
+        name="v41_decode_o_merge_local_nax",
+        input_names=["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
+        output_names=["oq_all"],
+        source=_O_MERGE_LOCAL_SOURCE,
+        header=DL._HEADER,
+    )
+
+
+ATTN_BLOCK_KEYS = 128
+
+
+def sparse_attention_supported(h, d):
+    return nax_enabled() and h % 32 == 0 and d == 512
+
+
+def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, rd, nbmax, scalep, out_dtype, wis=0):
+    """Fused 1-pass NAX sparse attention + local-max FlashDecoding merge for B >= 1 queries."""
+    b_n = int(meta.shape[0])
+    pv, den, bmax = _attn_block_kernel()(
+        inputs=[q, window, pooled, wi, ci, meta, scalep],
+        template=[("D", d), ("H", h), ("WIS", wis), ("SUBS", ATTN_BLOCK_KEYS // 16)],
+        grid=((h // 32) * 256, nbmax, b_n),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b_n * h * nbmax * d,), (b_n * h * nbmax,), (b_n * h * nbmax,)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    return _o_merge_local_kernel()(
+        inputs=[pv, den, bmax, sink, meta, cos, sin],
+        template=[("NH", h), ("HD", d), ("RD", rd), ("TPG", 1024)],
+        grid=((h * d // 32 + 31) // 32 * 1024, b_n, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(b_n * h * d,)],
+        output_dtypes=[out_dtype],
+    )[0].reshape(b_n, h * d)
