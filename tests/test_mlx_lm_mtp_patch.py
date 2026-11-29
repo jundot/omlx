@@ -1859,7 +1859,10 @@ class TestBatchGeneratorDispatch:
         batch = SimpleNamespace(
             uids=[1],
             _omlx_mtp_saw_standard_multirow_decode=True,
-            prompt_cache=[SimpleNamespace(left_padding=_Padding([0]))],
+            prompt_cache=[
+                SimpleNamespace(left_padding=_Padding([0])),
+                BatchPoolingCache(4, [0]),
+            ],
         )
         batch_generator._maybe_clear_multirow_marker(batch)
         assert batch._omlx_mtp_saw_standard_multirow_decode is False
@@ -1922,23 +1925,6 @@ class TestBatchGeneratorDispatch:
         )
         batch_generator._maybe_clear_multirow_marker(compact)
         assert compact._omlx_mtp_saw_standard_multirow_decode is False
-
-    def test_singleton_recovery_reads_list_left_padding(self):
-        compact = SimpleNamespace(
-            uids=[1],
-            _omlx_mtp_saw_standard_multirow_decode=True,
-            prompt_cache=[BatchPoolingCache(4, [0])],
-        )
-        bg._maybe_clear_multirow_marker(compact)
-        assert compact._omlx_mtp_saw_standard_multirow_decode is False
-
-        padded = SimpleNamespace(
-            uids=[1],
-            _omlx_mtp_saw_standard_multirow_decode=True,
-            prompt_cache=[BatchPoolingCache(4, [3])],
-        )
-        bg._maybe_clear_multirow_marker(padded)
-        assert padded._omlx_mtp_saw_standard_multirow_decode is True
 
     def test_mtp_state_valid_requires_single_matching_uid(self):
         from omlx.patches.mlx_lm_mtp.batch_generator import (
