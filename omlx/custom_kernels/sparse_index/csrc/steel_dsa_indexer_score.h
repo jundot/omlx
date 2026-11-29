@@ -211,6 +211,398 @@ template <typename T, typename O, int TOPK, int THREADS>
   }
 }
 
+
+template <int THREADS>
+[[kernel, max_total_threads_per_threadgroup(THREADS)]] void dsa_topk_rp_clear(
+    device uint* hist_hi [[buffer(0)]],
+    const constant DSATopKParams* params [[buffer(1)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]) {
+  if (row >= uint(params->rows)) {
+    return;
+  }
+  device uint* row_hi = hist_hi + size_t(row) * 256;
+  for (uint i = tid; i < 256; i += THREADS) {
+    row_hi[i] = 0;
+  }
+}
+
+template <typename T, int TOPK, int THREADS>
+[[kernel, max_total_threads_per_threadgroup(THREADS)]] void dsa_topk_rp_hist_hi(
+    const device T* scores [[buffer(0)]],
+    device atomic_uint* hist_hi [[buffer(1)]],
+    const constant DSATopKParams* params [[buffer(2)]],
+    const constant int& nb [[buffer(3)]],
+    uint2 tid_vec [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid_vec.x;
+  const uint block = gid.x;
+  const uint row = gid.y;
+  if (row >= uint(params->rows) || int(block) >= nb) {
+    return;
+  }
+
+  int scan_limit = params->K;
+  if (params->causal_valid_prefix) {
+    const int q = int(row % uint(params->L));
+    const int valid_length =
+        metal::min(params->K, metal::max(0, params->K - params->L + q + 1));
+    if (valid_length <= TOPK) {
+      return;
+    }
+    scan_limit = valid_length;
+  }
+
+  const int block_size = (scan_limit + nb - 1) / nb;
+  const int start = int(block) * block_size;
+  const int end = metal::min(start + block_size, scan_limit);
+  if (start >= end) {
+    return;
+  }
+
+  threadgroup atomic_uint local_hist[256];
+  if (tid < 256) {
+    atomic_store_explicit(&local_hist[tid], 0, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const device T* row_scores = scores + size_t(row) * params->K;
+  for (int i = start + int(tid); i < end; i += THREADS) {
+    const uint key = dsa_ordered_key_16(row_scores[i]);
+    atomic_fetch_add_explicit(&local_hist[key >> 8], 1, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device atomic_uint* row_hist = hist_hi + size_t(row) * 256;
+  if (tid < 256) {
+    const uint count = atomic_load_explicit(&local_hist[tid], memory_order_relaxed);
+    if (count != 0) {
+      atomic_fetch_add_explicit(&row_hist[tid], count, memory_order_relaxed);
+    }
+  }
+}
+
+template <int THREADS>
+[[kernel, max_total_threads_per_threadgroup(THREADS)]] void dsa_topk_rp_reduce_hi(
+    device uint* hist_hi [[buffer(0)]],
+    device uint* hist_lo [[buffer(1)]],
+    device uint* state [[buffer(2)]],
+    const constant DSATopKParams* params [[buffer(3)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]) {
+  if (row >= uint(params->rows)) {
+    return;
+  }
+
+  if (params->causal_valid_prefix) {
+    const int q = int(row % uint(params->L));
+    const int valid_length =
+        metal::min(params->K, metal::max(0, params->K - params->L + q + 1));
+    if (valid_length <= params->topk) {
+      return;
+    }
+  }
+
+  device uint* row_hi = hist_hi + size_t(row) * 256;
+  device uint* row_lo = hist_lo + size_t(row) * 256;
+  device uint* row_state = state + size_t(row) * 4;
+
+  for (uint i = tid; i < 256; i += THREADS) {
+    row_lo[i] = 0;
+  }
+
+  if (tid == 0) {
+    uint greater = 0;
+    uint threshold_hi = 0;
+    for (int h = 255; h >= 0; --h) {
+      const uint count = row_hi[h];
+      if (greater + count >= uint(params->topk)) {
+        threshold_hi = uint(h);
+        break;
+      }
+      greater += count;
+    }
+    row_state[0] = threshold_hi;
+    row_state[1] = greater;
+  }
+}
+
+template <typename T, int TOPK, int THREADS>
+[[kernel, max_total_threads_per_threadgroup(THREADS)]] void dsa_topk_rp_hist_lo(
+    const device T* scores [[buffer(0)]],
+    device atomic_uint* hist_lo [[buffer(1)]],
+    const device uint* state [[buffer(2)]],
+    const constant DSATopKParams* params [[buffer(3)]],
+    const constant int& nb [[buffer(4)]],
+    uint2 tid_vec [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid_vec.x;
+  const uint block = gid.x;
+  const uint row = gid.y;
+  if (row >= uint(params->rows) || int(block) >= nb) {
+    return;
+  }
+
+  int scan_limit = params->K;
+  if (params->causal_valid_prefix) {
+    const int q = int(row % uint(params->L));
+    const int valid_length =
+        metal::min(params->K, metal::max(0, params->K - params->L + q + 1));
+    if (valid_length <= TOPK) {
+      return;
+    }
+    scan_limit = valid_length;
+  }
+
+  const int block_size = (scan_limit + nb - 1) / nb;
+  const int start = int(block) * block_size;
+  const int end = metal::min(start + block_size, scan_limit);
+  if (start >= end) {
+    return;
+  }
+
+  threadgroup atomic_uint local_hist[256];
+  if (tid < 256) {
+    atomic_store_explicit(&local_hist[tid], 0, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint threshold_hi = state[size_t(row) * 4 + 0];
+  const device T* row_scores = scores + size_t(row) * params->K;
+  for (int i = start + int(tid); i < end; i += THREADS) {
+    const uint key = dsa_ordered_key_16(row_scores[i]);
+    if ((key >> 8) == threshold_hi) {
+      atomic_fetch_add_explicit(&local_hist[key & 0xff], 1, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device atomic_uint* row_hist = hist_lo + size_t(row) * 256;
+  if (tid < 256) {
+    const uint count = atomic_load_explicit(&local_hist[tid], memory_order_relaxed);
+    if (count != 0) {
+      atomic_fetch_add_explicit(&row_hist[tid], count, memory_order_relaxed);
+    }
+  }
+}
+
+template <int THREADS>
+[[kernel, max_total_threads_per_threadgroup(THREADS)]] void dsa_topk_rp_reduce_lo(
+    device uint* hist_lo [[buffer(0)]],
+    device uint* state [[buffer(1)]],
+    const constant DSATopKParams* params [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]) {
+  if (row >= uint(params->rows)) {
+    return;
+  }
+
+  if (params->causal_valid_prefix) {
+    const int q = int(row % uint(params->L));
+    const int valid_length =
+        metal::min(params->K, metal::max(0, params->K - params->L + q + 1));
+    if (valid_length <= params->topk) {
+      return;
+    }
+  }
+
+  device uint* row_lo = hist_lo + size_t(row) * 256;
+  device uint* row_state = state + size_t(row) * 4;
+  if (tid == 0) {
+    uint greater = row_state[1];
+    const uint threshold_hi = row_state[0];
+    uint threshold_lo = 0;
+    for (int l = 255; l >= 0; --l) {
+      const uint count = row_lo[l];
+      if (greater + count >= uint(params->topk)) {
+        threshold_lo = uint(l);
+        break;
+      }
+      greater += count;
+    }
+    row_state[2] = (threshold_hi << 8) | threshold_lo;
+    row_state[3] = greater;
+  }
+}
+
+template <typename T, int TOPK, int THREADS>
+[[kernel, max_total_threads_per_threadgroup(THREADS)]] void dsa_topk_rp_count(
+    const device T* scores [[buffer(0)]],
+    const device uint* state [[buffer(1)]],
+    device uint* block_counts [[buffer(2)]],
+    device uint* thread_counts [[buffer(3)]],
+    const constant DSATopKParams* params [[buffer(4)]],
+    const constant int& nb [[buffer(5)]],
+    uint2 tid_vec [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid_vec.x;
+  const uint block = gid.x;
+  const uint row = gid.y;
+  if (row >= uint(params->rows) || int(block) >= nb) {
+    return;
+  }
+
+  int scan_limit = params->K;
+  if (params->causal_valid_prefix) {
+    const int q = int(row % uint(params->L));
+    const int valid_length =
+        metal::min(params->K, metal::max(0, params->K - params->L + q + 1));
+    if (valid_length <= TOPK) {
+      return;
+    }
+    scan_limit = valid_length;
+  }
+
+  const int block_size = (scan_limit + nb - 1) / nb;
+  const int start = int(block) * block_size;
+  const int end = metal::min(start + block_size, scan_limit);
+  const uint threshold_key = state[size_t(row) * 4 + 2];
+  const device T* row_scores = scores + size_t(row) * params->K;
+
+  const int local_n = metal::max(0, end - start);
+  const int seg = (local_n + THREADS - 1) / THREADS;
+  const int s0 = start + int(tid) * seg;
+  const int s1 = metal::min(s0 + seg, end);
+
+  uint local_g = 0;
+  uint local_t = 0;
+  for (int i = s0; i < s1; ++i) {
+    const uint key = dsa_ordered_key_16(row_scores[i]);
+    local_g += key > threshold_key ? 1u : 0u;
+    local_t += key == threshold_key ? 1u : 0u;
+  }
+
+  const size_t tc_base = ((size_t(row) * nb + block) * THREADS + tid) * 2;
+  thread_counts[tc_base + 0] = local_g;
+  thread_counts[tc_base + 1] = local_t;
+
+  threadgroup uint tg_g[THREADS / 32];
+  threadgroup uint tg_t[THREADS / 32];
+  const uint simd_id = tid / 32;
+  const uint lane_id = tid % 32;
+  const uint sg = metal::simd_sum(local_g);
+  const uint st = metal::simd_sum(local_t);
+  if (lane_id == 0) {
+    tg_g[simd_id] = sg;
+    tg_t[simd_id] = st;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_id == 0) {
+    const uint v_g = lane_id < (THREADS / 32) ? tg_g[lane_id] : 0u;
+    const uint v_t = lane_id < (THREADS / 32) ? tg_t[lane_id] : 0u;
+    const uint sum_g = metal::simd_sum(v_g);
+    const uint sum_t = metal::simd_sum(v_t);
+    if (lane_id == 0) {
+      const size_t base = (size_t(row) * nb + block) * 2;
+      block_counts[base + 0] = sum_g;
+      block_counts[base + 1] = sum_t;
+    }
+  }
+}
+
+template <typename T, typename O, int TOPK, int THREADS>
+[[kernel, max_total_threads_per_threadgroup(THREADS)]] void dsa_topk_rp_emit(
+    const device T* scores [[buffer(0)]],
+    device O* out [[buffer(1)]],
+    const device uint* state [[buffer(2)]],
+    const device uint* thread_counts [[buffer(3)]],
+    const device uint* block_counts [[buffer(4)]],
+    const constant DSATopKParams* params [[buffer(5)]],
+    const constant int& nb [[buffer(6)]],
+    uint2 tid_vec [[thread_position_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint tid = tid_vec.x;
+  const uint block = gid.x;
+  const uint row = gid.y;
+  if (row >= uint(params->rows) || int(block) >= nb) {
+    return;
+  }
+
+  const device T* row_scores = scores + size_t(row) * params->K;
+  device O* row_out = out + size_t(row) * TOPK;
+
+  int scan_limit = params->K;
+  if (params->causal_valid_prefix) {
+    const int q = int(row % uint(params->L));
+    const int valid_length =
+        metal::min(params->K, metal::max(0, params->K - params->L + q + 1));
+    if (valid_length <= TOPK) {
+      if (block == 0) {
+        for (int i = int(tid); i < TOPK; i += THREADS) {
+          row_out[i] = O(i < valid_length ? i : 0);
+        }
+      }
+      return;
+    }
+    scan_limit = valid_length;
+  }
+
+  const int block_size = (scan_limit + nb - 1) / nb;
+  const int start = int(block) * block_size;
+  const int end = metal::min(start + block_size, scan_limit);
+  if (start >= end) {
+    return;
+  }
+
+  const uint threshold_key = state[size_t(row) * 4 + 2];
+  const uint greater_total = state[size_t(row) * 4 + 3];
+  uint block_g_base = 0;
+  uint block_t_base = 0;
+  for (int b = 0; b < int(block); ++b) {
+    const size_t base = (size_t(row) * nb + b) * 2;
+    block_g_base += block_counts[base + 0];
+    block_t_base += block_counts[base + 1];
+  }
+
+  constexpr uint kSimdgroups = THREADS / 32;
+  threadgroup uint tg_partials_g[kSimdgroups];
+  threadgroup uint tg_partials_t[kSimdgroups];
+  const uint simd_id = tid / 32;
+  const uint lane_id = tid % 32;
+  const int local_n = end - start;
+  const int seg = (local_n + THREADS - 1) / THREADS;
+  const int s0 = start + int(tid) * seg;
+  const int s1 = metal::min(s0 + seg, end);
+
+  const size_t tc_base = ((size_t(row) * nb + block) * THREADS + tid) * 2;
+  const uint local_g = thread_counts[tc_base + 0];
+  const uint local_t = thread_counts[tc_base + 1];
+
+  uint pre_g = metal::simd_prefix_exclusive_sum(local_g);
+  uint pre_t = metal::simd_prefix_exclusive_sum(local_t);
+  if (lane_id == 31) {
+    tg_partials_g[simd_id] = pre_g + local_g;
+    tg_partials_t[simd_id] = pre_t + local_t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_id == 0) {
+    const uint pg = lane_id < kSimdgroups ? tg_partials_g[lane_id] : 0u;
+    const uint pt = lane_id < kSimdgroups ? tg_partials_t[lane_id] : 0u;
+    const uint sg = metal::simd_prefix_exclusive_sum(pg);
+    const uint st = metal::simd_prefix_exclusive_sum(pt);
+    if (lane_id < kSimdgroups) {
+      tg_partials_g[lane_id] = sg;
+      tg_partials_t[lane_id] = st;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint pos_g = block_g_base + tg_partials_g[simd_id] + pre_g;
+  uint pos_t = greater_total + block_t_base + tg_partials_t[simd_id] + pre_t;
+  if (local_g > 0 || (local_t > 0 && pos_t < uint(TOPK))) {
+    for (int j = s0; j < s1; ++j) {
+      const uint key = dsa_ordered_key_16(row_scores[j]);
+      if (key > threshold_key) {
+        row_out[pos_g++] = O(j);
+      } else if (key == threshold_key) {
+        if (pos_t < uint(TOPK)) {
+          row_out[pos_t++] = O(j);
+        }
+      }
+    }
+  }
+}
+
 // Qwen4 QSA's indexer has only four heads, but its portable score expression
 // casts both operands to fp32 and materializes [B,M,H,N] before the ReLU/head
 // reduction. This kernel keeps the same fp32 accumulation and final score
