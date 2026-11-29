@@ -1228,6 +1228,12 @@ class Inkling2Layer(nn.Module):
                 # Speculative verify rollback re-cuts the states from these.
                 conv._omlx_verify_xp = dict(enumerate(padded))
             keep = self._conv_k - 1
+            at = conv.__dict__.pop("_omlx_capture_at", None)
+            if at is not None:
+                conv._omlx_captured = (
+                    length - at,
+                    [w[:, at : at + keep] * 1.0 for w in padded],
+                )
             for slot, window in enumerate(padded):
                 tail = window[:, -keep:]
                 # A prefill chunk's tail is copied, so the state does not pin
@@ -1608,6 +1614,29 @@ class Model(nn.Module):
         """Prefix-cache hook: restored sliding states become joinable again."""
         self.model.visit_caches(cache)
         return cache
+
+    def arm_tail_capture(self, cache: list, offset: int) -> bool:
+        """Prefix-cache hook: the next forward also keeps the state after its
+        first ``offset`` tokens, for ``take_tail_capture``."""
+        if self.model._caches_thinking_flags:
+            return False
+        for _, state in self.model.visit_caches(cache):
+            state._omlx_capture_at = offset
+        return True
+
+    def take_tail_capture(self, cache: list) -> list:
+        """``cache`` as a prefill stopping at the armed offset leaves it. The
+        full-attention ``KVCache`` entries are the live ones, past the offset."""
+        out = []
+        for kv, state in self.model.visit_caches(cache):
+            back, conv = state.__dict__.pop("_omlx_captured")
+            if kv is None:
+                out.append(windows.rewound(state, back, conv))
+                continue
+            snapshot = ArraysCache(len(conv))
+            snapshot.cache = conv
+            out += [kv, snapshot]
+        return out
 
     def sanitize(self, weights: dict) -> dict:
         out, formats = sanitize_weights(self, weights)

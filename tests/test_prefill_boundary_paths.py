@@ -19,6 +19,8 @@ def boundary_scheduler():
     model.layers = []
     # Use the normal forward instead of an auto-created prefill mock.
     del model._omlx_prefill
+    # Tails stop the prefill unless a test gives the model a capture hook.
+    del model.arm_tail_capture
     tokenizer = MagicMock()
     tokenizer.eos_token_id = 2
     scheduler = Scheduler(
@@ -394,3 +396,64 @@ def test_prefill_stops_at_the_branch_point(
     assert context.snapshots == expected_snapshots
     assert tails == expected_tails
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
+
+
+@pytest.mark.parametrize(
+    "guard_limit,expected_chunks,expected_armed",
+    [
+        (None, [4, 3, 1, 1], [(4, 1)]),
+        (2, [2, 2, 2, 1, 1, 1], [(4, 1)]),
+        # The guard ends a chunk on the tail: the stop path's snapshot.
+        (1, [1] * 9, []),
+    ],
+)
+def test_shared_tail_taken_inside_the_chunk(
+    boundary_scheduler, guard_limit, expected_chunks, expected_armed
+):
+    """A model that keeps the state at an armed offset gets no extra stop at the
+    shared tail: the chunks are those of a prompt without one, and the tail
+    snapshot is the model's state at the tail. A guard that ends a chunk on
+    the tail takes the stop path's snapshot there instead."""
+    context = boundary_scheduler
+    scheduler = context.scheduler
+    context.limit.tokens = guard_limit
+    model = scheduler.model
+    armed = []
+
+    def arm(cache, offset):
+        armed.append((cache[0].offset, offset))
+        return True
+
+    def take(cache):
+        base, offset = armed[-1]
+        return [SimpleNamespace(offset=base + offset)]
+
+    model.arm_tail_capture = MagicMock(side_effect=arm)
+    model.take_tail_capture = MagicMock(side_effect=take)
+    tails = []
+
+    def tail(request, cache, total_tokens):
+        assert cache[0].offset == total_tokens
+        tails.append(total_tokens)
+
+    tokens = list(range(10))
+    request = Request(
+        request_id="capture",
+        prompt=tokens,
+        sampling_params=SamplingParams(max_tokens=8),
+    )
+    request.prompt_token_ids = tokens
+    request.num_prompt_tokens = len(tokens)
+    request.cached_tokens = 0
+    request.remaining_tokens = tokens
+    request.generation_prompt_start = 7
+    request.junction_end = 5
+    cache = [KVCache()]
+
+    with patch.object(scheduler, "_emit_prefill_tail_snapshot", side_effect=tail):
+        scheduler._do_external_prefill(request, request.remaining_tokens, cache)
+
+    assert tails == [5, 7]
+    assert context.snapshots == [4, 8]
+    assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
+    assert armed == expected_armed
