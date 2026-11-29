@@ -4623,6 +4623,12 @@ def _run_verify_cycle_chain(
     sync = _cluster_mtp(gen_batch.model)
     follower = sync is not None and not sync.is_leader
     seed = None
+    keep = state.draft_keep
+    state.draft_keep = None
+    if keep is not None and not state.copy_drafts and verify_result is None:
+        # Before the cluster shares this cycle's tokens: every rank verifies the
+        # kept drafts. The drafts are awaited on the host anyway, so this adds no sync.
+        _clip_block_drafts(state, int(keep.item()))
     if sync is not None and not state.cluster_inputs_shared:
         _share_cycle_inputs(sync, state)
     state.cluster_inputs_shared = False
@@ -4644,11 +4650,6 @@ def _run_verify_cycle_chain(
             state,
             state.controller.cur if state.controller is not None else state.depth,
         )
-    keep = state.draft_keep
-    state.draft_keep = None
-    if keep is not None and not state.copy_drafts and verify_result is None:
-        # The drafts are already awaited on the host, so this adds no sync.
-        _clip_block_drafts(state, int(keep.item()))
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
