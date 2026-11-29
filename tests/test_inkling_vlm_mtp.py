@@ -1454,6 +1454,32 @@ def test_inkling2_row_exact_matmul_keeps_one_row_products():
         set_verify_qmm_armed(False)
 
 
+def test_inkling2_router_rows_keep_their_decode_bits():
+    # Release router shape (128 experts over 2304), one launch for the block.
+    from omlx.patches.inkling2 import model as inkling2
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("GPU matmul kernels")
+    args = inkling2.TextArgs(
+        hidden_size=2304, intermediate_size=64, n_routed_experts=128
+    )
+    spec = inkling2.expert_quant_spec("nvfp4")
+    moe = inkling2.Inkling2MoE(args, spec, spec)
+    moe.router_weight = mx.random.normal((128, 2304)) * 0.05
+    moe.router_bias = mx.random.normal((128,)) * 0.01
+    x = mx.random.normal((24, 2304))
+    serial = [moe.route(x[r : r + 1]) for r in range(24)]
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        block = moe.route(x)
+    finally:
+        set_verify_qmm_armed(False)
+    for r, row in enumerate(serial):
+        for got, expected in zip(block, row):
+            assert mx.array_equal(got[r : r + 1], expected)
+
+
 def test_inkling2_fp32_norm_weights_stay_out_of_the_parameters():
     from mlx.utils import tree_flatten
 

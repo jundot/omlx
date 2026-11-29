@@ -547,7 +547,13 @@ class Inkling2MoE(nn.Module):
     def route(self, x: mx.array, x32: mx.array | None = None):
         if x32 is None:
             x32 = x.astype(mx.float32)
-        logits = _row_matmul(x32, self.router_weight.T)
+        if x32.shape[0] > 1 and is_row_exact_armed():
+            # A batch of one-row products over the broadcast weight runs the
+            # decode gemv for every row in one launch; MLX folds a row batch
+            # with a broadcast right operand into one GEMM.
+            logits = (self.router_weight @ x32[:, :, None])[..., 0]
+        else:
+            logits = x32 @ self.router_weight.T
         return kernels.route_topk(
             logits, self.router_bias, self.top_k, self.route_scale
         )
