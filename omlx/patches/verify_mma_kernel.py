@@ -246,7 +246,7 @@ def mma_verify_sdpa(queries, k_buf, v_buf, n_keys: int, scale: float):
 
     queries [B, Hq, T, D]; k_buf/v_buf [B, Hkv, capacity, D] (D 128 or 256) with the
     first ``n_keys`` positions valid (the last T are the block's own keys).
-    Row j attends keys [0 .. n_keys - T + j]. Returns [B, Hq, T, 128].
+    Row j attends keys [0 .. n_keys - T + j]. Returns [B, Hq, T, D].
     """
     B, hq, T, head_dim = queries.shape
     hkv = k_buf.shape[1]
