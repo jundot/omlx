@@ -1222,6 +1222,8 @@
   "settings.advanced.burst_decode_aggressive": "Aggressiv (am schnellsten)",
   "settings.advanced.preserve_mid_system_cache": "Präfix-Cache bei Systemhinweisen im Gesprächsverlauf erhalten",
   "settings.advanced.preserve_mid_system_cache_hint": "Wenn die Chatvorlage eines Modells System- oder Entwicklernachrichten nach der ersten Gesprächsrunde nicht darstellen kann, integriert oMLX unbedenkliche nachfolgende Hinweise in die nächstgelegene Benutzernachricht. So bleibt ein langer Gesprächsverlauf im Präfix-Cache nutzbar. Abfolgen von Werkzeugaufrufen und Werkzeugergebnissen bleiben unverändert.",
+  "settings.advanced.batched_decode_small_rows": "Small-Batch Decode Kernels",
+  "settings.advanced.batched_decode_small_rows_hint": "On supported Apple GPUs, decode batches of 3 to 5 requests run through kernels that read each weight once for the whole batch instead of once per request. With this on, the requests sharing a decode step affect each other's output, so identical requests may not produce identical text. Off by default. Applies on the next model load.",
   "settings.advanced.gpu_keep_warm_idle_window": "GPU nach Anfragen wach halten",
   "settings.advanced.gpu_keep_warm_idle_window_hint": "Nach der letzten Anfrage verhindert oMLX so lange, dass die GPU in den Leerlauf geht, damit die nächste Anfrage ohne Aufwachverzögerung startet. Längere Zeiten verbrauchen im Leerlauf etwas mehr Strom. Wirkt sofort, ohne Neustart.",
   "settings.advanced.gpu_keep_warm_idle_window_off": "Aus",

@@ -812,6 +812,7 @@ class GlobalSettingsRequest(BaseModel):
     preserve_mid_system_cache: bool | None = None
     gpu_keep_warm_interval: float | None = None
     gpu_keep_warm_idle_window: float | None = None
+    batched_decode_small_rows_enabled: bool | None = None
     distributed_inference_enabled: bool | None = None
     max_audio_upload_size: str | None = None
 
@@ -5192,6 +5193,11 @@ def _global_settings_response(global_settings):
                 "gpu_keep_warm_idle_window",
                 300.0,
             ),
+            "batched_decode_small_rows_enabled": getattr(
+                global_settings.server,
+                "batched_decode_small_rows_enabled",
+                False,
+            ),
             "distributed_inference_enabled": getattr(
                 global_settings.server,
                 "distributed_inference_enabled",
@@ -5522,6 +5528,11 @@ async def update_global_settings(
             request.preserve_mid_system_cache
         )
         runtime_applied.append("preserve_mid_system_cache")
+    if request.batched_decode_small_rows_enabled is not None:
+        global_settings.server.batched_decode_small_rows_enabled = (
+            request.batched_decode_small_rows_enabled
+        )
+        runtime_applied.append("batched_decode_small_rows_enabled")
     if request.gpu_keep_warm_interval is not None:
         from ..server import _server_state
 

@@ -62,6 +62,7 @@ def _has_cli_overrides(args) -> bool:
         "max_audio_upload_size",
         "max_image_upload_size",
         "max_image_side_length",
+        "batched_decode_small_rows",
         "max_concurrent_requests",
         "embedding_batch_size",
         "memory_guard",
@@ -1274,6 +1275,17 @@ Example directory structure:
         help="Maximum side length in pixels for VLM input images. Images exceeding "
         "this limit are downscaled preserving aspect ratio (built-in default: 2048, "
         "0 to disable).",
+    )
+
+    serve_parser.add_argument(
+        "--batched-decode-small-rows",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Route decode batches of 3-5 rows through the small-batch "
+        "affine kernels on supported Apple GPUs (default: off, also under "
+        "server settings). With the flag on, the rows "
+        "sharing a decode step affect each other's output, so even "
+        "identical requests sent the same way may not give identical text.",
     )
 
     # Scheduler options (for BatchedEngine)

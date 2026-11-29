@@ -23,6 +23,7 @@ K, N = 2048, 4096
 def m1_batched_decode(monkeypatch):
     monkeypatch.setattr(m1_verify_qmv, "enabled", lambda: True)
     monkeypatch.setattr(m1_verify_mma, "enabled", lambda: True)
+    monkeypatch.setattr(batched_decode_qmm, "_small_rows_opted_in", lambda: True)
     batched_decode_qmm._route.cache_clear()
     batched_decode_qmm._CHECKED.clear()
     assert batched_decode_qmm.apply_batched_decode_qmm_patch()
@@ -100,6 +101,44 @@ def test_two_rows_keep_the_stock_path(monkeypatch, m1_batched_decode):
     assert taken == []
 
 
+def test_small_rows_flag_reads_the_server_setting(monkeypatch):
+    from types import SimpleNamespace
+
+    import omlx.settings as settings_module
+
+    monkeypatch.setattr(
+        settings_module,
+        "_global_settings",
+        SimpleNamespace(server=SimpleNamespace(batched_decode_small_rows_enabled=True)),
+    )
+    assert batched_decode_qmm._small_rows_opted_in()
+    monkeypatch.setattr(settings_module, "_global_settings", None)
+    assert not batched_decode_qmm._small_rows_opted_in()
+
+
+@pytest.mark.parametrize("rows", [3, 4, 5])
+def test_small_rows_need_the_opt_in_flag(monkeypatch, rows):
+    # Flag off: the M1 kernels never serve below MIN_ROWS, even on a GPU that
+    # supports them. The batched-decode behavior is then upstream's.
+    monkeypatch.setattr(m1_verify_qmv, "enabled", lambda: True)
+    monkeypatch.setattr(m1_verify_mma, "enabled", lambda: True)
+    monkeypatch.setattr(batched_decode_qmm, "_small_rows_opted_in", lambda: False)
+    batched_decode_qmm._route.cache_clear()
+    batched_decode_qmm._CHECKED.clear()
+    assert batched_decode_qmm.apply_batched_decode_qmm_patch()
+    try:
+        taken, _ = _routes_taken(
+            monkeypatch,
+            _linear(4, mx.float16),
+            mx.ones((rows, 1, K), dtype=mx.float16),
+        )
+    finally:
+        batched_decode_qmm.remove_batched_decode_qmm_patch()
+        batched_decode_qmm._route.cache_clear()
+        batched_decode_qmm._CHECKED.clear()
+    assert taken == []
+
+
 @pytest.mark.parametrize("rows", [2, 3, 4, 5])
 def test_small_projections_keep_the_stock_path(m1_batched_decode, rows):
     # 512x2048 is eligible for the M1 kernels but measured slower than stock.
@@ -123,6 +162,7 @@ def test_other_routes_stay_off_below_six_rows(monkeypatch, m1_batched_decode):
 def test_other_gpus_stay_on_the_stock_path(monkeypatch, bits, rows):
     monkeypatch.setattr(m1_verify_qmv, "enabled", lambda: False)
     monkeypatch.setattr(m1_verify_mma, "enabled", lambda: False)
+    monkeypatch.setattr(batched_decode_qmm, "_small_rows_opted_in", lambda: True)
     batched_decode_qmm._route.cache_clear()
     assert batched_decode_qmm.apply_batched_decode_qmm_patch()
     try:

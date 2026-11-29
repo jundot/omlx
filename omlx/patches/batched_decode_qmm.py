@@ -12,8 +12,13 @@ Only (rows, 1, K) inputs with at least ``MIN_ROWS`` rows are routed, and only
 while no speculative verify or one-row exactness mode is armed. Those modes
 own their (rows, 1, K) calls. Prefill chunks and single-request decode keep
 their paths. On applegpu_g13 the M1-class kernels also serve 3 to 5 rows of
-the larger projections. On GPUs with the NAX tensor unit, stock takes the
-shapes its own few-row kernel serves.
+the larger projections, but only when the opt-in
+``--batched-decode-small-rows`` server flag
+(``server.batched_decode_small_rows_enabled`` in settings.json) is on: the
+rows sharing a decode step then affect each other's output, so identical
+requests may not give identical text. With the flag off, calls below
+``MIN_ROWS`` keep the stock path on every GPU. On GPUs with the NAX tensor
+unit, stock takes the shapes its own few-row kernel serves.
 """
 
 from __future__ import annotations
@@ -85,6 +90,16 @@ def _on_m1_gpu() -> bool:
     return m1_verify_qmv.enabled() or m1_verify_mma.enabled()
 
 
+def _small_rows_opted_in() -> bool:
+    """The opt-in ``--batched-decode-small-rows`` server setting."""
+    from ..settings import _global_settings
+
+    return bool(
+        _global_settings is not None
+        and _global_settings.server.batched_decode_small_rows_enabled
+    )
+
+
 def _exactness_armed() -> bool:
     return (
         qwen35_verify_qmm._is_armed()
@@ -96,7 +111,7 @@ def _exactness_armed() -> bool:
 def apply_batched_decode_qmm_patch() -> bool:
     global _PATCHED, _ENABLED, _min_rows
     _ENABLED = True
-    _min_rows = _M1_MIN_ROWS if _on_m1_gpu() else MIN_ROWS
+    _min_rows = _M1_MIN_ROWS if _on_m1_gpu() and _small_rows_opted_in() else MIN_ROWS
     if _PATCHED:
         return True
 
