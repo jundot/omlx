@@ -3249,6 +3249,8 @@ def _dspark_next_drafts(
     state.draft_lps = draft_lps
     state.draft_accept_lps = draft_accept_lps
     if keep_rule is not None:
+        # One request keeps the greedy reading of each position's likeliest draft also when
+        # it samples: over 24 runs per build the sampling fit made no measurable difference.
         state.draft_keep = keep_rule(mx.stack([mx.max(lp) for lp in draft_lps]))
         mx.async_eval(state.drafts, state.draft_keep)
         return
@@ -3367,8 +3369,19 @@ def _dspark_draft_jobs(jobs: List[tuple], room: Optional[int] = None) -> None:
         # Groups of different depths are rare (a request that just joined); each gets its
         # share of the rows.
         states = [job[1] for job in group]
-        tops = mx.stack([mx.stack([mx.max(lp) for lp in state.draft_lps]) for state in states])
-        keeps = keep_rule(tops, room=max(0, room) * len(group) // len(shared))
+        drafted = mx.stack(
+            [
+                mx.take_along_axis(
+                    mx.stack(state.draft_lps), state.drafts.astype(mx.int32)[:, None], axis=-1
+                ).squeeze(-1)
+                for state in states
+            ]
+        )
+        keeps = keep_rule(
+            drafted,
+            room=max(0, room) * len(group) // len(shared),
+            sampled=[not _is_greedy(job[0]) for job in group],
+        )
         for r, state in enumerate(states):
             state.draft_keep = keeps[r]
         mx.async_eval(keeps)

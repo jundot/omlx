@@ -7,9 +7,14 @@ from . import decode_fused, growth
 from .head import project_logits
 
 # P(draft accepted | earlier drafts accepted) = sigmoid(b0 + b1*lp + b2*log(1 - e^lp)),
-# lp being the draft's top log-probability. Fitted on 40k verified drafts of
-# DeepSeek-V4.1-Flash oQ2e (single request, greedy, thinking on).
+# lp being the drafted token's draft log-probability. Fitted on verified drafts of
+# DeepSeek-V4.1-Flash oQ2e, one request with thinking on: 40k greedy drafts, where the
+# drafted token is the likeliest one, and 58k sampled drafts (the server's default
+# sampling and temperature 1.0 pooled; one fit serves both to within 0.001 log-loss).
+# A sampled draft is accepted with probability min(1, p/q), which its own draft
+# probability predicts less sharply than it predicts a greedy match.
 _DRAFT_KEEP_FIT = (0.5819, 1.1944, -0.6339)
+_DRAFT_KEEP_FIT_SAMPLED = (0.4166, 0.2465, -0.5113)
 # A verify row costs about a tenth of a cycle that yields about three tokens,
 # so a draft pays for its row when it survives with probability near 0.25.
 _DRAFT_KEEP_MIN = 0.25
@@ -121,21 +126,29 @@ class DSparkMixin:
             stage.attn.append_context_rows(parts, items)
         return proposal_hidden(self, mx.concatenate(anchor_ids, axis=0), by_stage, draft_length)
 
-    def dspark_draft_keep(self, top_logprobs, room=None):
+    def dspark_draft_keep(self, logprobs, room=None, sampled=False):
         """How many leading drafts of each block are worth a verify row.
 
-        ``top_logprobs`` holds each draft position's highest log-probability,
+        ``logprobs`` holds the draft log-probability of each drafted token,
         ``[W]`` for one request or ``[B, W]`` for requests that verify in one
-        forward. A logistic fit maps it to the chance that the draft is accepted
-        given the ones before it were; a position is kept while the chance that
-        the block survives up to it stays above the cost of its verify row
-        relative to a cycle. With ``room``, the requests share that many draft
-        rows and the likeliest drafts of the batch take them. The counts depend
-        only on the drafts, never on timing.
+        forward; ``sampled`` says whether the request samples (one flag, or one
+        per request). A logistic fit maps the log-probability to the chance that
+        the draft is accepted given the ones before it were; a position is kept
+        while the chance that the block survives up to it stays above the cost
+        of its verify row relative to a cycle. With ``room``, the requests share
+        that many draft rows and the likeliest drafts of the batch take them.
+        The counts depend only on the drafts, never on timing.
         """
-        b0, b1, b2 = _DRAFT_KEEP_FIT
-        lp = mx.minimum(top_logprobs, -1e-6)
-        accept = mx.sigmoid(b0 + b1 * lp + b2 * mx.log1p(-mx.exp(lp)))
+        lp = mx.minimum(logprobs, -1e-6)
+        tail = mx.log1p(-mx.exp(lp))
+
+        def accepted(fit):
+            return mx.sigmoid(fit[0] + fit[1] * lp + fit[2] * tail)
+
+        flag = mx.array(sampled)
+        if flag.ndim:
+            flag = flag[..., None]
+        accept = mx.where(flag, accepted(_DRAFT_KEEP_FIT_SAMPLED), accepted(_DRAFT_KEEP_FIT))
         survive = mx.cumprod(accept, axis=-1)
         if room is None:
             return (survive >= _DRAFT_KEEP_MIN).sum(axis=-1)

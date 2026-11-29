@@ -397,6 +397,19 @@ def test_draft_keep_counts_the_drafts_likely_to_survive():
     assert keep(0.5, 0.5, 0.5) < 3
 
 
+def test_draft_keep_reads_a_sampled_draft_differently_from_a_greedy_one():
+    model = LanguageModel(mtp_config())
+    # A greedy draft the drafter gives 0.2 rarely matches. A sampled token at 0.2 is accepted
+    # with probability min(1, p/q), about half the time, so it is not written off.
+    unlikely = mx.log(mx.array((0.2, 0.999, 0.999)))
+    assert int(model.dspark_draft_keep(unlikely).item()) == 0
+    assert int(model.dspark_draft_keep(unlikely, sampled=True).item()) >= 1
+    # A confident sampled draft survives a little less often than a confident greedy one, so
+    # requests sharing a forward give the greedy request more of the rows. One flag per request.
+    sure = mx.log(mx.array((0.97,) * 5))
+    assert model.dspark_draft_keep(mx.stack([sure, sure]), room=5, sampled=[False, True]).tolist() == [3, 2]
+
+
 def test_draft_keep_shares_the_rows_of_a_forward_among_requests():
     model = LanguageModel(mtp_config())
 
@@ -438,9 +451,9 @@ def test_single_request_verifies_only_the_kept_drafts(kept, monkeypatch):
     drafted, verified = [], []
     rule = type(model).dspark_draft_keep
 
-    def keep(self, top_logprobs):
-        drafted.append(int(top_logprobs.shape[0]))
-        return rule(self, top_logprobs) if kept is None else mx.array(kept)
+    def keep(self, logprobs):
+        drafted.append(int(logprobs.shape[0]))
+        return rule(self, logprobs) if kept is None else mx.array(kept)
 
     monkeypatch.setattr(type(model), "dspark_draft_keep", keep)
     clip = batch_generator._clip_block_drafts
