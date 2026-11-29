@@ -251,6 +251,31 @@ def test_oqh_row_scales_match_fp32_reference(bits, plan):
 
 
 @needs_nax
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_oqh_slot_map_matches_materialized_bank_bitwise(bits):
+    import inspect
+
+    assert "slot_map" in inspect.signature(nax.sorted_gather_qmm).parameters
+    E, N, K = 11, 128, 256
+    wq, _, _, _ = _quantized(E, N, K, "affine", bits, 64, mx.bfloat16, seed=19)
+    rscale = mx.random.uniform(0.01, 0.05, (E, N), key=mx.random.key(23))
+    rscale = rscale.astype(mx.bfloat16)
+    x, idx = _rows((70, 0, 5, 33, 64), K, mx.bfloat16)
+    slot_map = mx.array([10, 2, 8, 0, 6], dtype=mx.int32)
+    out = nax.sorted_gather_qmm(
+        x, wq, rscale, None, idx, group_size=64, bits=bits, mode="oqh",
+        slot_map=slot_map,
+    )
+    assert out is not None
+    ref = _nax(
+        x, mx.take(wq, slot_map, axis=0), mx.take(rscale, slot_map, axis=0),
+        None, idx, "oqh", bits, 64,
+    )
+    assert out.shape == ref.shape and out.dtype == ref.dtype
+    assert mx.array_equal(out.view(mx.uint8), ref.view(mx.uint8)).item()
+
+
+@needs_nax
 @pytest.mark.parametrize("mode,gs", [("affine", 64), ("mxfp4", 32), ("nvfp4", 16)])
 @pytest.mark.parametrize("skew", [0.0, 1.2])
 def test_routed_rows_match_stock(mode, gs, skew):

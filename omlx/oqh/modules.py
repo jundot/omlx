@@ -214,6 +214,8 @@ class OqhLinear(_Rotating):
 class OqhSwitchLinear(_Rotating):
     """Routed experts: weight [E, N, K * bits / 32], rscale [E, N]."""
 
+    _slot_map = None
+
     def __init__(
         self, input_dims: int, output_dims: int, num_experts: int, bits: int, block: int
     ):
@@ -231,7 +233,11 @@ class OqhSwitchLinear(_Rotating):
         """Whether x runs the native gather GEMV; callers sort large route sets."""
         rows = x.size // self.input_dims
         return x.shape[-2] == 1 and (
-            not sorted_indices or not m5_gather_qmm._nax_rows_ok(rows, self["weight"])
+            not sorted_indices
+            or not m5_gather_qmm._nax_rows_ok(
+                rows, self["weight"],
+                None if self._slot_map is None else self._slot_map.shape[0],
+            )
         )
 
     def _gemv(self, x: mx.array, indices: mx.array, *pair) -> mx.array:
@@ -258,10 +264,18 @@ class OqhSwitchLinear(_Rotating):
             return self._gemv(x, indices)
         if sorted_indices:
             y = m5_gather_qmm.oqh_sorted_gather_qmm(
-                x, self["weight"], self["rscale"], indices, self.bits
+                x, self["weight"], self["rscale"], indices, self.bits,
+                slot_map=self._slot_map,
             )
             if y is not None:
                 return y
+            if self._slot_map is not None:
+                slots = self._slot_map
+                return fast.gather_qmm(
+                    x, mx.take(self["weight"], slots, axis=0),
+                    mx.take(self["rscale"], slots, axis=0),
+                    indices, self.bits, sorted_indices,
+                )
         return fast.gather_qmm(
             x, self["weight"], self["rscale"], indices, self.bits, sorted_indices
         )

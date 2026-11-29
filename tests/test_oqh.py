@@ -160,6 +160,39 @@ def test_sorted_small_route_sets_use_the_gather_gemv():
     assert mx.get_peak_memory() - base < 4 * out.nbytes
 
 
+def test_sorted_switch_slot_map_uses_logical_experts_and_falls_back(monkeypatch):
+    from omlx.oqh import modules
+    from omlx.patches import m5_gather_qmm
+
+    m = _switch(11, 64, 512, "s", 2)
+    slot_map = mx.array([10, 2, 8, 0, 6], dtype=mx.int32)
+    object.__setattr__(m, "_slot_map", slot_map)
+    x = mx.random.normal((24, 1, 512)).astype(mx.bfloat16)
+    idx = mx.sort(mx.random.randint(0, 5, (24,))).astype(mx.uint32)
+    calls = []
+    expected = mx.ones((24, 1, 64), dtype=mx.bfloat16)
+
+    def mapped(x, w, rscale, indices, bits, slot_map):
+        calls.append(slot_map)
+        return expected
+
+    monkeypatch.setattr(m5_gather_qmm, "oqh_sorted_gather_qmm", mapped)
+    assert not m.gemv_rows(x, sorted_indices=True)
+    assert m.matmul_rotated(x, idx, sorted_indices=True) is expected
+    assert calls == [slot_map]
+
+    monkeypatch.setattr(m5_gather_qmm, "oqh_sorted_gather_qmm", lambda *a, **k: None)
+    gathered = []
+
+    def fallback(x, w, rscale, indices, bits, sorted_indices):
+        gathered.append((w.shape[0], rscale.shape[0], indices.tolist(), sorted_indices))
+        return expected
+
+    monkeypatch.setattr(modules.fast, "gather_qmm", fallback)
+    assert m.matmul_rotated(x, idx, sorted_indices=True) is expected
+    assert gathered == [(5, 5, idx.tolist(), True)]
+
+
 def test_fused_switch_glu_serves_mlx_vlm_and_weighted_sum_callers():
     from mlx_vlm.models.switch_layers import SwitchGLU
 

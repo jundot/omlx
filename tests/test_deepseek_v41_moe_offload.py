@@ -10,10 +10,15 @@ import numpy as np
 import pytest
 from test_deepseek_v41 import write_checkpoint
 
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.engine.vlm import wire_moe_offload_slot_hooks
 from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.moe_offload import OffloadedExpert
+
+_NEEDS_OQH = pytest.mark.skipif(
+    not oqh_fast.has_native(), reason="oQh kernels not built"
+)
 
 
 @pytest.mark.parametrize("converted", [False, True])
@@ -779,7 +784,7 @@ def test_sorted_routes_chunk_on_expert_boundaries(tmp_path, monkeypatch):
     original = Expert.__call__
 
     def counted(self, x, indices=None, *args, **kwargs):
-        if self is disk.slots.expert and kwargs.get("sorted_indices"):
+        if kwargs.get("sorted_indices") and self is not reference:
             calls.append(indices.size)
         return original(self, x, indices, *args, **kwargs)
 
@@ -804,13 +809,12 @@ def test_sorted_routes_chunk_on_expert_boundaries(tmp_path, monkeypatch):
         assert disk.slots.misses == 8 and disk.slots.hits == 0
         # Read-ahead must not outlive the call that started it.
         assert disk.slots._ahead == {}
-        # A second sweep runs the resident pair (6, 7) first, before any miss
-        # evicts it: six reads instead of eight, same outputs.
+        # A second sweep keeps the same order, even with (6, 7) resident.
         calls.clear()
         again = disk(x, idx, weights, sorted_indices=True)
         mx.eval(again)
-        assert calls == [3, 4, 3, 5]
-        assert disk.slots.misses == 14 and disk.slots.hits == 2
+        assert calls == [4, 3, 5, 3]
+        assert disk.slots.misses == 16 and disk.slots.hits == 0
         assert disk.slots._ahead == {}
         np.testing.assert_allclose(
             again.astype(mx.float32),
@@ -820,6 +824,87 @@ def test_sorted_routes_chunk_on_expert_boundaries(tmp_path, monkeypatch):
         )
     finally:
         plan.close()
+
+
+def test_sorted_gather_is_independent_of_expert_residency(tmp_path, monkeypatch):
+    ids = [0] * 21 + [1] * 12 + [2] * 17 + [3] * 14
+    indices = mx.array(ids)
+    x = mx.broadcast_to(mx.arange(len(ids)).reshape(-1, 1, 1), (len(ids), 1, 64))
+    x = (x / 64).astype(mx.bfloat16)
+    scores = mx.ones(indices.shape) / 2
+    calls = []
+    gather = mx.gather_qmm
+
+    def record(x, weight, *args, **kwargs):
+        calls.append(
+            (x.shape, weight.shape, x[:, 0, 0].tolist(), kwargs["rhs_indices"].tolist())
+        )
+        return gather(x, weight, *args, **kwargs)
+
+    traces, outputs = [], []
+    for capacity, resident in ((4, [3, 2]), (4, [0, 3]), (2, [1, 3])):
+        _, disk, plan = _synthetic_affine_experts(tmp_path, 0.5)
+        try:
+            disk.slots.release_slots(capacity)
+            disk.slots.ensure_ids(resident)
+            assert disk.slots.capacity == capacity
+            assert set(disk.slots.slot_of) == set(resident)
+            with monkeypatch.context() as patch:
+                patch.setattr(mx, "gather_qmm", record)
+                out = disk(
+                    x, indices, scores, sorted_indices=True, input_quantized=True
+                )
+                mx.eval(out)
+            traces.append(calls[:])
+            calls.clear()
+            outputs.append(out)
+        finally:
+            plan.close()
+
+    for trace in traces:
+        assert len(trace) == 6
+        for chunk, (begin, end) in enumerate(((0, 33), (33, 64))):
+            expected = (
+                (end - begin, 1, 64),
+                (2, 64, 8),
+                [i / 64 for i in range(begin, end)],
+                [expert - 2 * chunk for expert in ids[begin:end]],
+            )
+            assert trace[3 * chunk : 3 * chunk + 2] == [expected, expected]
+            assert trace[3 * chunk + 2][:2] == expected[:2]
+            assert trace[3 * chunk + 2][3] == expected[3]
+    assert all(
+        mx.array_equal(outputs[0].view(mx.uint8), out.view(mx.uint8)).item()
+        for out in outputs[1:]
+    )
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_sorted_prefill_reuses_experts_needed_by_later_groups(tmp_path, in_place):
+    cold_path = tmp_path / "cold"
+    warm_path = tmp_path / "warm"
+    cold_path.mkdir()
+    warm_path.mkdir()
+    _, cold, cold_plan = _synthetic_affine_experts(cold_path, 0.5)
+    _, warm, warm_plan = _synthetic_affine_experts(warm_path, 0.5)
+    try:
+        if in_place:
+            assert cold.slots._views is not None and warm.slots._views is not None
+        else:
+            cold.slots._views = warm.slots._views = None
+        warm.slots.ensure_ids([6, 7])
+        misses = warm.slots.misses
+        indices = mx.repeat(mx.arange(8), 9)
+        x = mx.random.normal((indices.size, 1, 64)).astype(mx.bfloat16)
+        expected = cold(x, indices, sorted_indices=True)
+        actual = warm(x, indices, sorted_indices=True)
+        mx.eval(expected, actual)
+
+        assert mx.array_equal(expected.view(mx.uint8), actual.view(mx.uint8)).item()
+        assert (warm.slots.hits, warm.slots.misses - misses) == (2, 6)
+    finally:
+        cold_plan.close()
+        warm_plan.close()
 
 
 def test_read_ahead_folds_into_the_inflight_window(tmp_path, monkeypatch):
@@ -839,9 +924,185 @@ def test_read_ahead_folds_into_the_inflight_window(tmp_path, monkeypatch):
         assert len(disk.slots.ensure_ids([0, 1])) == 2
         assert disk.slots.misses == 2
         assert disk.slots._ahead == {}
+        assert disk.slots._ahead_bytes == 0
     finally:
         disk.slots.release_read_ahead()
         plan.close()
+
+
+def test_read_ahead_uses_slab_bytes_not_the_expert_average(tmp_path, monkeypatch):
+    from omlx.patches.deepseek_v41 import moe_offload
+
+    _, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
+    expert_bytes = sum(
+        slab.nbytes
+        for proj in ("w1", "w3", "w2")
+        for slab in plan.slabs(disk.slots.prefix, proj, 0)
+    )
+    budget = expert_bytes * 2 + expert_bytes // 2
+    monkeypatch.setattr(moe_offload, "INFLIGHT_BYTES", budget)
+    monkeypatch.setattr(plan, "expert_bytes", 1)
+    try:
+        assert disk.slots.read_ahead(list(range(plan.count))) == 2
+        assert set(disk.slots._ahead) == {0, 1}
+        assert disk.slots._ahead_bytes == 2 * expert_bytes
+        assert (
+            sum(
+                slab.nbytes
+                for projections in disk.slots._ahead.values()
+                for _, slabs, _ in projections
+                for slab in slabs
+            )
+            == 2 * expert_bytes
+        )
+        assert disk.slots.misses == 0 and disk.slots.hits == 0
+    finally:
+        disk.slots.release_read_ahead()
+        plan.close()
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_sorted_prefill_reads_multiple_future_groups_without_changing_results(
+    tmp_path, monkeypatch, in_place
+):
+    reference, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
+    (tmp_path / "serial").mkdir()
+    _, serial, serial_plan = _synthetic_affine_experts(tmp_path / "serial", 0.25)
+    if not in_place:
+        disk.slots._views = None
+    serial.slots._views = None
+    monkeypatch.setattr(serial.slots, "read_ahead", lambda _ids: 0)
+    seen = []
+    original_ensure = disk.slots.ensure_ids
+
+    def ensure(ids, **kwargs):
+        seen.append(set(disk.slots._ahead))
+        return original_ensure(ids, **kwargs)
+
+    monkeypatch.setattr(disk.slots, "ensure_ids", ensure)
+    try:
+        ids = [0, 0, 1, 2, 2, 3, 4, 4, 5, 6, 7, 7]
+        idx = mx.array(ids)
+        x = mx.random.normal((len(ids), 1, 64)).astype(mx.bfloat16)
+        weights = mx.ones(idx.shape) / 2
+        expected = serial(x, idx, weights, sorted_indices=True)
+        actual = disk(x, idx, weights, sorted_indices=True)
+        mx.eval(expected, actual)
+        np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+        assert set(seen[1]) == {2, 3, 4, 5, 6, 7}
+        assert set(seen[2]) == {4, 5, 6, 7}
+        assert disk.slots._ahead == {}
+        assert disk.slots._ahead_bytes == 0
+        assert list(disk.slots.slot_of.items()) == list(serial.slots.slot_of.items())
+        assert disk.slots.misses == serial.slots.misses == 8
+        assert disk.slots.fetched_bytes == serial.slots.fetched_bytes
+        for expert in disk.slots.slot_of:
+            for proj in ("w1", "w3", "w2"):
+                a = getattr(disk.slots.expert, proj)["weight"][
+                    disk.slots.slot_of[expert]
+                ]
+                b = getattr(serial.slots.expert, proj)["weight"][
+                    serial.slots.slot_of[expert]
+                ]
+                np.testing.assert_array_equal(a, b)
+        reads = []
+        original_read = plan.read
+
+        def read(slab):
+            reads.append(slab.expert)
+            return original_read(slab)
+
+        monkeypatch.setattr(plan, "read", read)
+        disk.slots.release_read_ahead()
+        assert disk.slots.read_ahead([0, 1, 2, 3, 4, 5, 6, 7]) > 2
+        disk.slots.ensure_ids([0, 1])
+        assert reads.count(0) == 9 and reads.count(1) == 9
+        for _, _, futures in disk.slots._ahead[2]:
+            for future in futures:
+                future.result()
+        assert reads.count(2) == 9
+    finally:
+        disk.slots.release_read_ahead()
+        serial.slots.release_read_ahead()
+        plan.close()
+        serial_plan.close()
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_sorted_prefill_failure_drains_unconsumed_read_ahead(
+    tmp_path, monkeypatch, in_place
+):
+    _, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
+    if not in_place:
+        disk.slots._views = None
+    original = plan.read
+    original_into = plan.read_into
+
+    def read(slab):
+        if slab.expert == 0 and slab.key.endswith("w3.scales"):
+            raise OSError("simulated EIO")
+        return original(slab)
+
+    def read_into(slab, dst):
+        if slab.expert == 0 and slab.key.endswith("w3.scales"):
+            raise OSError("simulated EIO")
+        return original_into(slab, dst)
+
+    monkeypatch.setattr(plan, "read", read)
+    monkeypatch.setattr(plan, "read_into", read_into)
+    idx = mx.array([0, 1, 2, 3, 4, 5, 6, 7])
+    x = mx.random.normal((len(idx), 1, 64)).astype(mx.bfloat16)
+    try:
+        with pytest.raises(OSError, match="EIO"):
+            disk(x, idx, sorted_indices=True)
+        assert disk.slots._ahead == {}
+        assert disk.slots._ahead_bytes == 0
+        assert len(disk.slots.free) + len(disk.slots.slot_of) == plan.capacity
+    finally:
+        plan.close()
+
+
+def test_current_reads_take_budget_from_farther_read_ahead(tmp_path, monkeypatch):
+    from omlx.patches.deepseek_v41 import moe_offload
+
+    _, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
+    disk.slots._views = None
+    budget = 2 * plan.expert_bytes
+    monkeypatch.setattr(moe_offload, "INFLIGHT_BYTES", budget)
+    refs, samples = [], []
+    original_decode = plan.decode
+
+    class TrackedBuffer(bytearray):
+        pass
+
+    def allocate(size):
+        buffer = TrackedBuffer(size)
+        refs.append((weakref.ref(buffer), size))
+        return buffer
+
+    def decode(slabs, raws):
+        samples.append(sum(size for ref, size in refs if ref() is not None))
+        return original_decode(slabs, raws)
+
+    monkeypatch.setattr(moe_offload, "bytearray", allocate, raising=False)
+    monkeypatch.setattr(plan, "decode", decode)
+    try:
+        assert disk.slots.read_ahead([2, 3, 4, 5]) == 2
+        for projections in disk.slots._ahead.values():
+            for _, _, futures in projections:
+                for future in futures:
+                    future.result()
+        del projections, futures, future
+        assert sum(size for ref, size in refs if ref() is not None) == budget
+        assert disk.slots.ensure_ids([0, 1]) == [1, 0]
+        assert disk.slots._ahead == {}
+        assert disk.slots._ahead_bytes == 0
+        assert max(samples) <= budget
+        assert disk.slots.misses == 2
+    finally:
+        disk.slots.release_read_ahead()
+        plan.close()
+    assert all(ref() is None for ref, _ in refs)
 
 
 @pytest.mark.parametrize("engram", [False, True])
@@ -1147,8 +1408,7 @@ def test_admin_validate_offload_mtp_family_gate(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
-def test_resident_first_groups_restore_the_sorted_route_order(tmp_path, seed):
-    """Non-contiguous groups (resident experts first) give every route its own output."""
+def test_sorted_groups_keep_each_routes_expert(tmp_path, seed):
     reference, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
     rng = np.random.default_rng(seed)
     try:
@@ -1169,8 +1429,341 @@ def test_resident_first_groups_restore_the_sorted_route_order(tmp_path, seed):
                 rtol=0.01,
                 atol=0.002,
             )
-            # Experts resident before the call are never read again by it.
-            assert disk.slots.misses - misses == len(set(ids) - before)
+            experts = sorted(set(ids))
+            first_chunk = set(experts[: disk.slots.floor])
+            expected_misses = len(experts) - len(first_chunk & before)
+            assert disk.slots.misses - misses == expected_misses
             assert disk.slots._ahead == {}
     finally:
         plan.close()
+
+
+def _synthetic_oqh_experts(
+    tmp_path, fraction, bits=3, block=128, version=1, seed=417
+):
+    """A one-layer row-scale oQh checkpoint with a resident reference Expert."""
+    from dataclasses import asdict
+
+    from omlx.oqh import format as fmt
+    from omlx.oqh import quantize
+    from omlx.oqh.modules import OqhSwitchLinear
+    from omlx.oqh.runtime import install_expert_rotation
+    from omlx.patches.deepseek_v41.config import ModelConfig
+    from omlx.patches.deepseek_v41.language import Expert
+    from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan
+
+    mx.random.seed(seed)
+    dim, inter = 256, 128
+    config = ModelConfig(
+        dim=dim,
+        moe_inter_dim=inter,
+        n_layers=1,
+        n_routed_experts=8,
+        n_activated_experts=2,
+    )
+    reference = Expert(config, True)
+    prefix = "language_model.layers.0.ffn.experts"
+    tensors, specs = {}, {}
+    for proj in ("w1", "w3", "w2"):
+        # gate and up read the norm output, so they share one sign vector; the
+        # down projection reads the activation and rotates in its own basis.
+        in_dims, out_dims = (dim, inter) if proj in ("w1", "w3") else (inter, dim)
+        key = "layers.0.post" if proj in ("w1", "w3") else "layers.0.ffn.experts.w2"
+        weight = mx.random.normal((8, out_dims, in_dims)).astype(mx.float32) * 0.05
+        signs = mx.array(fmt.make_signs(key, in_dims)).astype(mx.float32)
+        packed, rscale, _, _ = quantize.quantize(
+            weight, mx.eye(in_dims)[None], bits, signs, block
+        )
+        # The V4.1 writer stores the signs as bfloat16; both the resident and
+        # the streamed module then rotate with that copy.
+        stored = signs.astype(mx.bfloat16)
+        lin = OqhSwitchLinear(in_dims, out_dims, 8, bits, block)
+        lin.weight, lin.rscale = packed, rscale
+        lin.oqh_signs = stored.reshape(-1, block)
+        setattr(reference, proj, lin)
+        tensors[f"{prefix}.{proj}.weight"] = packed
+        tensors[f"{prefix}.{proj}.rscale"] = rscale
+        tensors[f"{prefix}.{proj}.oqh_signs"] = stored.reshape(-1, block)
+        specs[f"{prefix}.{proj}"] = {"bits": bits, "block": block}
+    install_expert_rotation(reference)
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    mapping = {key: "model.safetensors" for key in tensors}
+    raw = {
+        "model_type": "deepseek_v41",
+        "text_config": asdict(config),
+        "omlx_deepseek_v41": {"version": 1, "quantized_modules": {}},
+        "omlx_oqh": {"version": version, "tensors": specs},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": mapping})
+    )
+    plan = ExpertOffloadPlan(tmp_path, raw, mapping, config, fraction)
+    return reference, OffloadedExpert(Expert(config, True), plan, prefix), plan
+
+
+def test_oqh_plan_reads_row_scale_experts(tmp_path):
+    """The plan takes bits, block and row scales from ``omlx_oqh``, not affine metadata."""
+    from omlx.patches.deepseek_v41.moe_offload import _fields
+
+    _, _, plan = _synthetic_oqh_experts(tmp_path, 0.5)
+    prefix = "language_model.layers.0.ffn.experts"
+    try:
+        for proj in ("w1", "w3", "w2"):
+            spec = plan.layers[prefix][proj]
+            assert spec["mode"] == "oqh_row"
+            assert _fields(spec) == ["weight", "rscale"]
+        # The two axes differ, so a swapped w1/w2 layout cannot pass.
+        assert (plan.layers[prefix]["w1"]["input_dims"],
+                plan.layers[prefix]["w1"]["output_dims"]) == (256, 128)
+        assert (plan.layers[prefix]["w2"]["input_dims"],
+                plan.layers[prefix]["w2"]["output_dims"]) == (128, 256)
+        # The rotation has no expert axis, so the plan keeps it out of the load
+        # alongside the streamed fields.
+        assert {key.rsplit(".", 1)[-1] for key in plan.excluded_keys} == {
+            "weight",
+            "rscale",
+            "oqh_signs",
+        }
+        per_projection = ((128, 256), (128, 256), (256, 128))
+        streamed = sum(
+            8 * out * (inp * 3 // 32) * 4 + 8 * out * 2 for out, inp in per_projection
+        )
+        assert plan.full_bytes == streamed == 303104
+        assert plan.resident_bytes == 151552
+    finally:
+        plan.close()
+
+
+def test_oqh_slots_share_the_rotation_and_keep_it_across_resize(tmp_path):
+    """w1 and w3 rotate once per input; the shared signs outlive a slot resize."""
+    _, disk, plan = _synthetic_oqh_experts(tmp_path, 0.75)
+    expert, slots = disk.slots.expert, disk.slots
+    try:
+        assert expert.w1._oqh_key == expert.w3._oqh_key
+        assert expert.w2._oqh_key is None
+        signs = expert.w2["oqh_signs"]
+        slots.release_slots(2)
+        assert slots.capacity == 2
+        assert expert.w2["oqh_signs"] is signs
+        slots.restore_slots()
+        assert slots.capacity == plan.capacity == 6
+    finally:
+        plan.close()
+
+
+@_NEEDS_OQH
+def test_oqh_experts_match_the_resident_arithmetic(tmp_path):
+    """Streamed oQh experts compute the resident bits, decode and sorted prefill."""
+    reference, disk, plan = _synthetic_oqh_experts(tmp_path, 0.5)
+    try:
+        mx.random.seed(9)
+        width = 256
+        x = mx.random.normal((1, 2, 1, 1, width)).astype(mx.bfloat16) * 0.1
+        indices = mx.array([[[0, 7], [3, 0]]], dtype=mx.int32)
+        weights = mx.array([[[0.6, 0.4], [0.3, 0.7]]], dtype=mx.float32)
+        actual, expected = disk(x, indices, weights), reference(x, indices, weights)
+        mx.eval(actual, expected)
+        assert bool(mx.array_equal(actual, expected))
+        # Sorted prefill: the caller sorts the routes and passes one row each.
+        flat = indices.reshape(-1)
+        order = mx.argsort(flat)
+        top_k = indices.shape[-1]
+        rows = x.reshape(-1, width)[order // top_k][:, None, :]
+        ids, scores = flat[order], weights.reshape(-1)[order]
+        actual = disk(rows, ids, scores, sorted_indices=True)
+        expected = reference(rows, ids, scores, sorted_indices=True)
+        mx.eval(actual, expected)
+        assert bool(mx.array_equal(actual, expected))
+    finally:
+        plan.close()
+
+
+@_NEEDS_OQH
+@pytest.mark.parametrize("group_rows", [20, 15])
+def test_oqh_sorted_groups_map_resident_slots_without_bank_materialization(
+    tmp_path, monkeypatch, group_rows
+):
+    from omlx.oqh import modules
+    from omlx.patches import m5_gather_qmm
+
+    reference, disk, plan = _synthetic_oqh_experts(tmp_path, 1.0)
+    plan.floor = 5
+    ids = (
+        [0] * (group_rows // 5) + [1] * (group_rows // 5)
+        + [2] * (group_rows // 5) + [3] * (group_rows // 5)
+        + [4] * (group_rows // 5)
+        + [5] * group_rows * 2 + [6] * group_rows * 2 + [7] * group_rows * 2
+    )
+    idx = mx.array(ids)
+    x = mx.random.normal((len(ids), 1, 256)).astype(mx.bfloat16)
+    weights = mx.ones(idx.shape) / len(set(ids))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            m5_gather_qmm, "oqh_sorted_gather_qmm_supported", lambda *a, **k: False
+        )
+        expected = disk(x, idx, weights, sorted_indices=True)
+    maps = []
+
+    def mapped(x, w, rscale, indices, bits, slot_map=None):
+        assert slot_map is not None
+        maps.append(slot_map.tolist())
+        return modules.fast.gather_qmm(
+            x, mx.take(w, slot_map, axis=0), mx.take(rscale, slot_map, axis=0),
+            indices, bits, True,
+        )
+
+    def supported(x, w, rscale, indices, bits, slot_map=None):
+        assert x.shape[-1] == w.shape[-1] * 32 // bits
+        return True
+
+    monkeypatch.setattr(m5_gather_qmm, "oqh_sorted_gather_qmm_supported", supported)
+    monkeypatch.setattr(m5_gather_qmm, "oqh_sorted_gather_qmm", mapped)
+    try:
+        actual = disk(x, idx, weights, sorted_indices=True)
+        mx.eval(actual, expected)
+        assert bool(mx.array_equal(actual, expected))
+        assert [len(m) for m in maps] == (
+            [5, 5, 5, 3, 3, 3] if group_rows == 20 else [3, 3, 3]
+        )
+    finally:
+        plan.close()
+
+
+def test_oqh_unknown_format_version_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="Unsupported oQh format version: 2"):
+        _synthetic_oqh_experts(tmp_path, 0.5, version=2)
+
+
+def test_oqh_checkpoint_is_offload_eligible(tmp_path):
+    """The eligibility check reads oQh experts through the same plan."""
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
+
+    _, _, plan = _synthetic_oqh_experts(tmp_path, 0.5)
+    plan.close()
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+
+
+def test_oqh_checkpoint_with_a_missing_row_scale_is_refused(tmp_path):
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
+
+    _, _, plan = _synthetic_oqh_experts(tmp_path, 0.5)
+    plan.close()
+    shard = tmp_path / "model.safetensors"
+    tensors = dict(mx.load(str(shard)))
+    missing = "language_model.layers.0.ffn.experts.w1.rscale"
+    del tensors[missing]
+    mx.save_safetensors(str(shard), tensors)
+    index = tmp_path / "model.safetensors.index.json"
+    mapping = json.loads(index.read_text())
+    del mapping["weight_map"][missing]
+    index.write_text(json.dumps(mapping))
+    supported, reason = moe_offload_compatibility(tmp_path)
+    assert supported is False
+    assert "expert layout" in reason and "rscale" in reason
+
+
+def _convert_to_oqh(source, target, bits=3, block=128):
+    """Rewrite a converted export's routed experts into the row-scale oQh layout."""
+    from omlx.oqh import format as fmt
+    from omlx.oqh import quantize
+
+    convert(source, target)
+    shards = sorted(target.glob("*.safetensors"))
+    tensors = {}
+    for shard in shards:
+        tensors.update(mx.load(str(shard)))
+    raw = json.loads((target / "config.json").read_text())
+    text = raw.get("text_config") or raw
+    layers, experts = text["n_layers"], text["n_routed_experts"]
+    converted = raw.setdefault("omlx_deepseek_v41", {})
+    quantized = dict(converted.get("quantized_modules") or {})
+    source_weights = mx.load(str(source / "model.safetensors"))
+    entries = {}
+    for layer in range(layers):
+        for proj in ("w1", "w3", "w2"):
+            width = source_weights[f"layers.{layer}.ffn.experts.0.{proj}.weight"].shape[
+                -1
+            ]
+            # The oQh writer gives gate and up one sign vector; w2 reads the
+            # activation and rotates in its own basis.
+            key = (
+                f"layers.{layer}.post"
+                if proj in ("w1", "w3")
+                else f"layers.{layer}.ffn.experts.w2"
+            )
+            signs = mx.array(fmt.make_signs(key, width)).astype(mx.float32)
+            stacked = mx.stack(
+                [
+                    source_weights[f"layers.{layer}.ffn.experts.{expert}.{proj}.weight"]
+                    for expert in range(experts)
+                ]
+            )
+            packed, rscale, _, _ = quantize.quantize(
+                stacked, mx.eye(width)[None], bits, signs, block
+            )
+            base = f"language_model.layers.{layer}.ffn.experts.{proj}"
+            tensors[f"{base}.weight"] = packed
+            tensors[f"{base}.rscale"] = rscale
+            tensors[f"{base}.oqh_signs"] = signs.reshape(-1, block)
+            for field in ("scales", "biases"):
+                tensors.pop(f"{base}.{field}", None)
+            quantized.pop(base, None)
+            entries[base] = {"bits": bits, "block": block}
+    converted["quantized_modules"] = quantized
+    raw["omlx_oqh"] = {"version": 1, "tensors": entries}
+    (target / "config.json").write_text(json.dumps(raw))
+    for shard in shards:
+        shard.unlink()
+    mx.save_safetensors(str(target / "model.safetensors"), tensors)
+    (target / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors" for key in tensors}})
+    )
+
+
+@_NEEDS_OQH
+def test_oqh_checkpoint_loads_and_streams_its_experts(tmp_path):
+    """The loader skips the streamed oQh tensors and the plan reads them back."""
+    overrides = dict(
+        dim=128, moe_inter_dim=128, n_routed_experts=8, n_activated_experts=2
+    )
+    source, _ = write_checkpoint(tmp_path, vision=False, **overrides)
+    target = tmp_path / "converted"
+    _convert_to_oqh(source, target)
+    resident, _ = load(target)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        disk, _ = executor.submit(
+            load, target, moe_expert_offload_resident_fraction=0.25
+        ).result()
+    plan = disk._moe_offload_plan
+    try:
+        assert plan.capacity == 2 and plan.count == 8
+        assert isinstance(disk.language_model.layers[0].ffn.experts, OffloadedExpert)
+        caches = [model.language_model.make_cache() for model in (resident, disk)]
+        for ids in (mx.array([[3, 4] * 17]), mx.array([[6, 7]])):
+            out = [
+                model(ids, cache=cache)
+                for model, cache in zip((resident, disk), caches)
+            ]
+            mx.eval(out)
+            # A prefill splits its routes into slot-sized chunks, so a long run
+            # of one expert can take a different quantized-matmul path than the
+            # resident call. This compares to rounding, not bitwise.
+            np.testing.assert_allclose(
+                out[0].astype(mx.float32),
+                out[1].astype(mx.float32),
+                rtol=1e-3,
+                atol=1e-3,
+            )
+        # One token takes the per-row decode kernel, which does not depend on
+        # how the routes were grouped.
+        out = [
+            model(mx.array([[5]]), cache=cache)
+            for model, cache in zip((resident, disk), caches)
+        ]
+        mx.eval(out)
+        assert bool(mx.array_equal(out[0], out[1]))
+        assert disk.language_model.layers[0].ffn.experts.slots.misses >= 2
+    finally:
+        resident.close()
+        disk.close()

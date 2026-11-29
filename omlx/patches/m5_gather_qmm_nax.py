@@ -1140,6 +1140,12 @@ _ROW_SOURCE = _MM_SOURCE_TMPL.format(
     q_init="Q q{scales, params[1] / GS};",
 )
 
+_ROW_SLOT_SOURCE = _MM_SOURCE_TMPL.format(
+    q_type="using Q = omlx_gqmm::RowQ<T, GS, BITS>;",
+    q_init="""desc.y = uint32_t(slot_map[desc.y]);
+    Q q{scales, params[1] / GS};""",
+)
+
 # ---------------------------------------------------------------------------
 # Gate/up activation epilogue
 # ---------------------------------------------------------------------------
@@ -1449,13 +1455,16 @@ def _get_kernel(kind: str):
                     header=mlx_src + _MM_HEADER,
                     source=_AFFINE_SOURCE,
                 )
-            elif kind == "row":
+            elif kind in ("row", "row_slot"):
+                names = ["x", "w", "scales"]
+                if kind == "row_slot":
+                    names.append("slot_map")
                 kernel = mx.fast.metal_kernel(
-                    name="omlx_gqmm_oqh_row",
-                    input_names=["x", "w", "scales", "tiles", "tile_count", "params"],
+                    name="omlx_gqmm_oqh_row_slot" if kind == "row_slot" else "omlx_gqmm_oqh_row",
+                    input_names=names + ["tiles", "tile_count", "params"],
                     output_names=["y"],
                     header=mlx_src + _MM_HEADER,
-                    source=_ROW_SOURCE,
+                    source=_ROW_SLOT_SOURCE if kind == "row_slot" else _ROW_SOURCE,
                 )
             else:
                 name, source = {
@@ -1517,6 +1526,7 @@ def supports(
     row_map: Optional[mx.array] = None,
     *,
     allow_low_bit_affine: bool = False,
+    slot_map: mx.array | None = None,
 ) -> bool:
     """True when ``sorted_gather_qmm`` handles this call (layout/dtypes).
 
@@ -1543,7 +1553,18 @@ def supports(
         return False
     if w.ndim != 3 or w.dtype != mx.uint32:
         return False
-    E, N = int(w.shape[0]), int(w.shape[1])
+    physical_experts, N = int(w.shape[0]), int(w.shape[1])
+    if slot_map is not None:
+        if (
+            mode != "oqh"
+            or slot_map.ndim != 1
+            or slot_map.dtype not in (mx.int32, mx.uint32)
+            or not 0 < int(slot_map.shape[0]) <= physical_experts
+        ):
+            return False
+        E = int(slot_map.shape[0])
+    else:
+        E = physical_experts
     # Ragged N is canaried at N % 64 == 32 only.
     if E == 0 or E > _MAX_EXPERTS or N == 0 or N % 32 or K % 32:
         return False
@@ -1580,8 +1601,8 @@ def supports(
     if w.shape[2] * 32 != K * bits:
         return False
     if mode == "oqh":
-        return scales.shape == (E, N)
-    return scales.shape == (E, N, K // group_size)
+        return scales.shape == (physical_experts, N)
+    return scales.shape == (physical_experts, N, K // group_size)
 
 
 def _launch(
@@ -1600,6 +1621,7 @@ def _launch(
     row_map=None,
     up=None,
     expert_scales=None,
+    slot_map=None,
 ):
     """Tile pre-pass + matmul. ``epi`` > 0 runs the activation epilogue on
     the ``[gate; up]`` rows of ``w`` (``N % 64 == 0``) and returns
@@ -1609,6 +1631,10 @@ def _launch(
     beta)`` and ``expert_scales`` = ``(gate, up)``."""
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
+    if slot_map is not None:
+        if mode != "oqh" or epi:
+            return None
+        kind = "row_slot"
     if row_map is not None and not epi:
         return None
     if epi:
@@ -1622,7 +1648,8 @@ def _launch(
     if scan is None or mm is None:
         return None
     M, K = int(indices.shape[0]), int(x.shape[2])
-    E, N = int(w.shape[0]), int(w.shape[1])
+    E = int(slot_map.shape[0]) if slot_map is not None else int(w.shape[0])
+    N = int(w.shape[1])
     if up is not None:
         N *= 2
     bm = plan.bm
@@ -1645,6 +1672,8 @@ def _launch(
         template.append(("BITS", bits))
     if up is not None:
         inputs += up
+    if slot_map is not None:
+        inputs.append(slot_map)
     inputs += [tiles, tile_count, mx.array([N, K], dtype=mx.int32)]
     template.append(("SCHED", int(plan.sched)))
     if epi == _EPI_OAI:
@@ -1736,7 +1765,8 @@ def _self_test(key: tuple) -> Optional[bool]:
     (e.g. while a function transformation is being traced); the caller then
     retries.
     """
-    dtype, mode, bits, group_size, plan, align_n, align_k = key
+    dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
+    slot_map = key[7] if len(key) > 7 and key[7] == "slot" else None
     N = 128 if align_n else 96
     K = _canary_k(plan, align_k)
     ref_mode = "affine" if mode == "oqh" else mode
@@ -1751,12 +1781,25 @@ def _self_test(key: tuple) -> Optional[bool]:
             kernel_biases = None
             scales = mx.repeat(kernel_scales[..., None], K // group_size, axis=-1)
             biases = scales * -((2**bits - 1) / 2)
+        launch_wq, launch_scales = wq, kernel_scales
+        if slot_map is not None:
+            perm = mx.arange(scales.shape[0] - 1, -1, -1, dtype=mx.int32)
+            launch_wq = mx.concatenate([wq, wq[::-1]])
+            launch_scales = mx.concatenate([kernel_scales, kernel_scales[::-1]])
+            slot_map = perm + scales.shape[0]
         out = _launch(
-            x, wq, kernel_scales, kernel_biases, idx, group_size, bits, mode, plan, None
+            x, launch_wq, launch_scales, kernel_biases, idx, group_size, bits,
+            mode, plan, None, slot_map=slot_map,
         )
         if out is None:
             return False
-        if K % 64 == 0:
+        if slot_map is not None:
+            ref = _launch(
+                x, wq, kernel_scales, None, idx, group_size, bits, mode, plan, None
+            )
+            ok = bool(mx.array_equal(out, ref).item())
+            detail = "not bit-identical to the materialised bank"
+        elif K % 64 == 0:
             ref = _stock_gather_qmm()(
                 x,
                 wq,
@@ -1801,7 +1844,9 @@ def _self_test(key: tuple) -> Optional[bool]:
 def _describe(key: tuple) -> str:
     dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
     epi = ""
-    if len(key) > 7:
+    if len(key) > 7 and key[7] == "slot":
+        epi = ", slot map"
+    elif len(key) > 7 and key[7] != 0:
         limit = key[8]
         if key[7] == _EPI_OAI:
             epi = " + scaled SwiGLU-OAI, split gate/up"
@@ -1993,30 +2038,42 @@ def sorted_gather_qmm(
     stream=None,
     plan: Optional[Plan] = None,
     verify: bool = True,
+    slot_map: mx.array | None = None,
 ) -> Optional[mx.array]:
     """``x @ w[indices].T`` for sorted rows on the tensor units.
 
-    ``indices`` must group each expert's rows in one contiguous run (see
-    the module docstring). ``plan`` pins a configuration (testing); by
-    default ``_plan`` picks one. Returns None when the call is not
-    supported (see ``supports``), the kernels cannot be
-    built or the instantiation failed its one-time self-test; the caller
-    then keeps the stock path.
+    With ``slot_map``, logical expert ``e`` reads physical expert
+    ``slot_map[e]`` in both ``w`` and ``scales``; routing and tiling still use
+    the logical expert count. ``indices`` must group each expert's rows in one
+    contiguous run (see the module docstring). ``plan`` pins a configuration
+    (testing); by default ``_plan`` picks one. Returns None when the call is
+    not supported (see ``supports``), the kernels cannot be built or the
+    instantiation failed its one-time self-test; the caller then keeps the
+    stock path.
     """
-    if not supports(x, w, scales, biases, indices, group_size, bits, mode):
+    if not supports(
+        x, w, scales, biases, indices, group_size, bits, mode, slot_map=slot_map
+    ):
         return None
     M, K = int(x.shape[0]), int(x.shape[2])
-    E, N = int(w.shape[0]), int(w.shape[1])
+    E = int(slot_map.shape[0]) if slot_map is not None else int(w.shape[0])
+    N = int(w.shape[1])
     if plan is None:
         plan = _plan(M, E, K, N)
     if plan.sched == _SCHED_DB and (K % 64 or N % 64 or plan.bk != 64):
         # db runs aligned 64-deep K steps only.
         plan = plan._replace(sched=_SCHED_SEG)
     if verify:
-        key = (x.dtype, mode, bits, group_size, plan, N % _BN == 0, K % plan.bk == 0)
+        key = (
+            x.dtype, mode, bits, group_size, plan, N % _BN == 0,
+            K % plan.bk == 0, "slot" if slot_map is not None else 0,
+        )
         if not _checked(key, _self_test):
             return None
-    return _launch(x, w, scales, biases, indices, group_size, bits, mode, plan, stream)
+    return _launch(
+        x, w, scales, biases, indices, group_size, bits, mode, plan,
+        stream, slot_map=slot_map,
+    )
 
 
 def sorted_gather_qmm_swiglu(

@@ -158,11 +158,13 @@ def _on_nax_host() -> bool:
     return _nax_host
 
 
-def _nax_rows_ok(rows: int, w) -> bool:
+def _nax_rows_ok(rows: int, w, experts: int | None = None) -> bool:
     """Same gate as mlx's own choice of the sorted rhs kernel (GatherQMM:
     B >= 16 rows and B / E >= 4); fewer rows per expert run the per-row
     qmv kernel, which is correct and cheaper there."""
-    return rows >= 16 and w.ndim == 3 and rows // max(int(w.shape[0]), 1) >= 4
+    if experts is None:
+        experts = int(w.shape[0])
+    return rows >= 16 and w.ndim == 3 and rows // max(experts, 1) >= 4
 
 
 def _nax_sorted_gather_qmm(x, w, args, kwargs):
@@ -220,10 +222,21 @@ def _gather_qmm_rerouted(x, w, *args, **kwargs):
 _gather_qmm_rerouted._omlx_m5_reroute = True
 
 
-def oqh_sorted_gather_qmm(x, w, rscale, indices, bits):
+def oqh_sorted_gather_qmm_supported(
+    x, w, rscale, indices, bits, slot_map=None
+) -> bool:
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return False
+    return _nax.supports(
+        x, w, rscale, None, indices.astype(mx.uint32), 64, bits, "oqh",
+        slot_map=slot_map,
+    )
+
+
+def oqh_sorted_gather_qmm(x, w, rscale, indices, bits, slot_map=None):
     """Sorted oQh routed experts on the NAX tensor units, reading the row
     scales in the kernel. None keeps the caller's path."""
-    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+    if not oqh_sorted_gather_qmm_supported(x, w, rscale, indices, bits, slot_map):
         return None
     return _nax.sorted_gather_qmm(
         x,
@@ -234,6 +247,7 @@ def oqh_sorted_gather_qmm(x, w, rscale, indices, bits):
         group_size=64,
         bits=bits,
         mode="oqh",
+        slot_map=slot_map,
     )
 
 
