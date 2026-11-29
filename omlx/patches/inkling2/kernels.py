@@ -1084,7 +1084,7 @@ _DECODE_PART_SOURCE = """
     const int gy = threadgroup_position_in_grid.y;
     const int b = threadgroup_position_in_grid.z;
     const int L = dims[0];
-    const int S = dims[1];
+    const int S = RAGGED ? dims[1] - dims[3 + int(threadgroups_per_grid.z) + b] : dims[1];
     const int NS = dims[2];
     const int lp = dims[3 + b];
     const int pos = gy % L;
@@ -1096,15 +1096,19 @@ _DECODE_PART_SOURCE = """
     const int g = int(sg) * 8 + fm;
     const bool row_ok = g < G;
     const int h = hk * G + (row_ok ? g : 0);
-    // Index of the query's own key, and the number of keys it sees.
-    const int a = (RAGGED ? S - dims[3 + int(threadgroups_per_grid.z) + b] : S)
-        - L + pos;
-    int nk = a + 1 - lp;
-    if (WINDOW > 0) {
-        nk = min(nk, WINDOW);
-    }
+    // Slots count back from utop. Full-attention rows put it a multiple of
+    // CHUNK above the newest real key, so tiles sit on absolute key positions
+    // and a verify row is tiled exactly as the decode step of its token.
+    // Windowed rows count from their own key: their cache drops old keys.
+    const int a = S - L + pos;
+    const int ua = a - lp;
+    const int utop = WINDOW > 0 ? ua + 1 : ((max(S - 1 - lp, 0)) / CHUNK + 1) * CHUNK;
+    const int shift = utop - 1 - ua;
+    const int e_lo = utop - (S - lp);
+    const int ulo = WINDOW > 0 ? max(0, ua - WINDOW + 1) : 0;
+    const int row_end = utop - ulo;
     const int d_begin = chunk * CHUNK;
-    const int d_end = min(d_begin + CHUNK, nk);
+    const int d_end = ua < 0 ? d_begin : min(d_begin + CHUNK, row_end);
     const float qscale = scale[0] * LOG2E;
 
     // As in the prefill kernel: tiles staged in half (exact for FP16 and for
@@ -1151,8 +1155,8 @@ _DECODE_PART_SOURCE = """
                 const int col = (c % (D / 8)) * 8;
                 uint4 kw = uint4(0);
                 uint4 vw = uint4(0);
-                if (d0 + r < d_end) {
-                    const int key = a - d0 - r;
+                if (d0 + r < d_end && d0 + r >= e_lo) {
+                    const int key = lp + utop - 1 - d0 - r;
                     kw = *(const device uint4*)(kb_ptr + key * k_strides[2] + col);
                     vw = *(const device uint4*)(vb_ptr + key * v_strides[2] + col);
                 }
@@ -1184,8 +1188,8 @@ _DECODE_PART_SOURCE = """
                 const int col = c % D;
                 float kv = 0.0f;
                 float vv = 0.0f;
-                if (d0 + r < d_end) {
-                    const int key = a - d0 - r;
+                if (d0 + r < d_end && d0 + r >= e_lo) {
+                    const int key = lp + utop - 1 - d0 - r;
                     kv = float(kb_ptr[key * k_strides[2] + col * k_strides[3]]);
                     vv = float(vb_ptr[key * v_strides[2] + col * v_strides[3]]);
                 }
@@ -1210,20 +1214,22 @@ _DECODE_PART_SOURCE = """
             }
         }
 
-        // Every tile holds a visible key (d0 < d_end), so rmax is a score.
+        // A tile may hold no key this row sees; rmax then stays -FLT_MAX and
+        // the tile leaves m, l and O unchanged.
         float sc[BK / 4];
         float rmax = -FLT_MAX;
         #pragma clang loop unroll(full)
         for (int kb = 0; kb < BK / 8; ++kb) {
             #pragma clang loop unroll(full)
             for (int e = 0; e < 2; ++e) {
-                const int d = d0 + kb * 8 + fn + e;
+                const int dd = d0 + kb * 8 + fn + e;
+                const int d = dd - shift;
                 float s = Sf[kb].thread_elements()[e] * qscale;
-                if (d < R) {
+                if (d >= 0 && d < R) {
                     s += float(relp[d]) * LOG2E;
                 }
                 sc[kb * 2 + e] = s;
-                if (d < d_end) {
+                if (dd < row_end && d >= 0 && (WINDOW == 0 || d < WINDOW)) {
                     rmax = max(rmax, s);
                 }
             }
@@ -1239,8 +1245,9 @@ _DECODE_PART_SOURCE = """
         for (int kb = 0; kb < BK / 8; ++kb) {
             #pragma clang loop unroll(full)
             for (int e = 0; e < 2; ++e) {
-                const int d = d0 + kb * 8 + fn + e;
-                const float p = d < d_end
+                const int dd = d0 + kb * 8 + fn + e;
+                const int d = dd - shift;
+                const float p = (dd < row_end && d >= 0 && (WINDOW == 0 || d < WINDOW))
                     ? precise::exp2(sc[kb * 2 + e] - m_new) : 0.0f;
                 Pf[kb].thread_elements()[e] = half(p);
                 rsum += p;
@@ -1331,7 +1338,7 @@ _DECODE_FOLD_SOURCE = """
         }
     }
 """
-_decode_kernels = None
+_decode_fold_kernel = None
 # Distances per chunk for full and sliding layers. They stay fixed per layer
 # because a row's bits depend on its chunk layout.
 _DECODE_CHUNK = 1024
@@ -1359,30 +1366,136 @@ def _use_flash_decode(q, k) -> bool:
     )
 
 
-def _decode_kernel_pair():
-    global _decode_kernels
-    if _decode_kernels is None:
-        _decode_kernels = (
-            mx.fast.metal_kernel(
-                name="omlx_inkling2_flash_decode_part",
-                input_names=["q", "k", "v", "rel", "dims", "scale"],
-                output_names=["part_o", "part_m", "part_l"],
-                source=_DECODE_PART_SOURCE,
-                ensure_row_contiguous=False,
-            ),
-            mx.fast.metal_kernel(
-                name="omlx_inkling2_flash_decode_fold",
-                input_names=["part_o", "part_m", "part_l", "sink", "fdims"],
-                output_names=["out"],
-                source=_DECODE_FOLD_SOURCE,
-                ensure_row_contiguous=False,
-            ),
+def _rows_part_source(src: str) -> str:
+    """The shared-tile verify variant of a full-attention part kernel: one
+    threadgroup per KV head stages each tile once for every (position, head)
+    row of the block."""
+    edits = [
+        (
+            "    const int pos = gy % L;\n    const int hk = gy / L;\n",
+            "    const int hk = gy;\n",
+        ),
+        (
+            "    // The G query heads of this KV head are the rows of the tile.\n"
+            "    const int g = int(sg) * 8 + fm;\n"
+            "    const bool row_ok = g < G;\n"
+            "    const int h = hk * G + (row_ok ? g : 0);\n",
+            "    // Rows of the tile are (position, head) pairs of this KV head.\n"
+            "    const int rr = int(sg) * 8 + fm;\n"
+            "    const bool row_ok = rr < L * G;\n"
+            "    const int pos = row_ok ? rr / G : 0;\n"
+            "    const int g = row_ok ? rr % G : 0;\n"
+            "    const int h = hk * G + g;\n",
+        ),
+        ("        if (int(sg) * 8 >= G) {\n", "        if (int(sg) * 8 >= L * G) {\n"),
+    ]
+    for old, new in edits:
+        assert src.count(old) == 1, old
+        src = src.replace(old, new)
+    return src
+
+
+def _window_rows_part_source(src: str) -> str:
+    """The shared-tile verify variant for windowed rows: one simdgroup per
+    position keeps the decode step's own-key tiles, and each staged tile step
+    holds BK + L - 1 keys so every position reads its 16 at its own offset."""
+    edits = [
+        (
+            "    const int pos = gy % L;\n    const int hk = gy / L;\n",
+            "    const int hk = gy;\n    const int pos = min(int(sg), L - 1);\n",
+        ),
+        (
+            "    const int g = int(sg) * 8 + fm;\n    const bool row_ok = g < G;\n",
+            "    const int g = fm;\n    const bool row_ok = g < G && int(sg) < L;\n",
+        ),
+        (
+            "    const int d_end = ua < 0 ? d_begin : min(d_begin + CHUNK, row_end);\n",
+            "    const int lag = L - 1 - pos;\n"
+            "    const int d_end = S - lp <= 0 ? d_begin"
+            " : min(d_begin + CHUNK, min(S - lp, WINDOW));\n",
+        ),
+        ("    constexpr int LDK = BK + 8;\n", "    constexpr int LDK = BK + 16;\n"),
+        (
+            "    threadgroup half Vs[BK * LDV];\n",
+            "    threadgroup half Vs[(BK + 7) * LDV];\n",
+        ),
+        (
+            "            for (int c = tid; c < BK * D / 8; c += NT) {\n",
+            "            for (int c = tid; c < (BK + L - 1) * D / 8; c += NT) {\n",
+        ),
+        (
+            "                if (d0 + r < d_end && d0 + r >= e_lo) {\n"
+            "                    const int key = lp + utop - 1 - d0 - r;\n"
+            "                    kw = ",
+            "                if (S - 1 - d0 - r >= lp) {\n"
+            "                    const int key = S - 1 - d0 - r;\n"
+            "                    kw = ",
+        ),
+        (
+            "            for (int c = tid; c < BK * D; c += NT) {\n",
+            "            for (int c = tid; c < (BK + L - 1) * D; c += NT) {\n",
+        ),
+        (
+            "                if (d0 + r < d_end && d0 + r >= e_lo) {\n"
+            "                    const int key = lp + utop - 1 - d0 - r;\n"
+            "                    kv = ",
+            "                if (S - 1 - d0 - r >= lp) {\n"
+            "                    const int key = S - 1 - d0 - r;\n"
+            "                    kv = ",
+        ),
+        ("        if (int(sg) * 8 >= G) {\n", "        if (int(sg) >= L) {\n"),
+        (
+            "                simdgroup_load(Kt, Ks + db * 8 * LDK + kb * 8, LDK);\n",
+            "                simdgroup_load(Kt, Ks + db * 8 * LDK + kb * 8 + lag, LDK);\n",
+        ),
+        (
+            "                simdgroup_load(Vm, Vs + kb * 8 * LDV + db * 8, LDV);\n",
+            "                simdgroup_load(Vm, Vs + (kb * 8 + lag) * LDV + db * 8, LDV);\n",
+        ),
+    ]
+    for old, new in edits:
+        assert src.count(old) == 1, old
+        src = src.replace(old, new)
+    return src
+
+
+# Simdgroups of 8 (position, head) rows per threadgroup (1024 threads max).
+_VERIFY_MAX_ROW_GROUPS = 32
+# Positions of a windowed verify block (staged tile steps hold BK + 7 keys).
+_WINDOW_ROWS_MAX = 8
+# Lone-row verify blocks up to this length take the shared-tile kernels;
+# longer blocks run the NAX banded kernel.
+_SHARED_VERIFY_MAX = 8
+_decode_parts = {}
+
+
+def _decode_part(name, source, inputs):
+    if name not in _decode_parts:
+        _decode_parts[name] = mx.fast.metal_kernel(
+            name=f"omlx_inkling2_{name}",
+            input_names=["q", *inputs, "rel", "dims", "scale"],
+            output_names=["part_o", "part_m", "part_l"],
+            source=source(),
+            ensure_row_contiguous=False,
         )
-    return _decode_kernels
+    return _decode_parts[name]
+
+
+def _decode_fold():
+    global _decode_fold_kernel
+    if _decode_fold_kernel is None:
+        _decode_fold_kernel = mx.fast.metal_kernel(
+            name="omlx_inkling2_flash_decode_fold",
+            input_names=["part_o", "part_m", "part_l", "sink", "fdims"],
+            output_names=["out"],
+            source=_DECODE_FOLD_SOURCE,
+            ensure_row_contiguous=False,
+        )
+    return _decode_fold_kernel
 
 
 def _flash_decode(
-    part,
+    parts,
     kv_inputs,
     kv_template,
     q,
@@ -1397,10 +1510,21 @@ def _flash_decode(
 ):
     b, hq, length, d = q.shape
     g = hq // hkv
-    reach = min(s, window) if window else s
+    # Verify blocks share each staged tile across their positions.
+    if length == 1:
+        part, shared = parts("part"), False
+    elif window:
+        shared = length <= _WINDOW_ROWS_MAX and g <= 8
+        part = parts("window_rows" if shared else "part")
+    else:
+        shared = length * g <= 8 * _VERIFY_MAX_ROW_GROUPS
+        part = parts("rows" if shared else "part")
     chunk = _DECODE_SLIDING_CHUNK if window else _DECODE_CHUNK
-    ns = max(1, -(-reach // chunk))
-    nsg = max(-(-g // 8), _DECODE_STAGERS)
+    ns = max(1, -(-(min(s, window) if window else s) // chunk))
+    if shared and window:
+        nsg = max(length, _DECODE_STAGERS)
+    else:
+        nsg = max(-(-(length * g if shared else g) // 8), _DECODE_STAGERS)
     dims = mx.array([length, s, ns] + [0] * b, dtype=mx.int32)
     if left_padding is not None:
         dims = mx.concatenate([dims[:3], left_padding.astype(mx.int32)])
@@ -1427,7 +1551,7 @@ def _flash_decode(
             ("NSG", nsg),
             ("RAGGED", tails is not None),
         ],
-        grid=(ns * nsg * 32, hkv * length, b),
+        grid=(ns * nsg * 32, hkv * (1 if shared else length), b),
         threadgroup=(nsg * 32, 1, 1),
         output_shapes=[
             (b, hq, length, ns, d),
@@ -1436,8 +1560,7 @@ def _flash_decode(
         ],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
-    fold = _decode_kernel_pair()[1]
-    return fold(
+    return _decode_fold()(
         inputs=[part_o, part_m, part_l, sink, mx.array([length, ns], dtype=mx.int32)],
         template=[("T", q.dtype), ("D", d), ("HQ", hq)],
         grid=(b * hq * length * 32, 1, 1),
@@ -1447,16 +1570,38 @@ def _flash_decode(
     )[0]
 
 
+def _bf16_part(variant):
+    source = {
+        "part": lambda: _DECODE_PART_SOURCE,
+        "rows": lambda: _rows_part_source(_DECODE_PART_SOURCE),
+        "window_rows": lambda: _window_rows_part_source(_DECODE_PART_SOURCE),
+    }[variant]
+    name = "flash_decode_part" if variant == "part" else f"flash_verify_{variant}_part"
+    return _decode_part(name, source, ["k", "v"])
+
+
+def _q8_part(variant):
+    source = {
+        "part": _q8_part_source,
+        "rows": lambda: _rows_part_source(_q8_part_source()),
+    }[variant]
+    name = (
+        "flash_decode_part_q8"
+        if variant == "part"
+        else f"flash_verify_{variant}_part_q8"
+    )
+    return _decode_part(name, source, ["k", "v", "ks", "vs"])
+
+
 def gqa_flash_decode_attention(
     q, k, v, rel, sink, *, scale, window, left_padding=None, tails=None
 ):
     """``banded_sink_attention`` for batched or left-padded decode-sized
     BF16/FP16 query blocks. Each row has the bits of the same row run alone.
     ``tails[b]``: keys row ``b`` ends before the last."""
-    part = _decode_kernel_pair()[0]
     hkv, s = k.shape[1], k.shape[2]
     return _flash_decode(
-        part, [k, v], [], q, hkv, s, rel, sink, scale, window, left_padding, tails
+        _bf16_part, [k, v], [], q, hkv, s, rel, sink, scale, window, left_padding, tails
     )
 
 
@@ -1488,8 +1633,8 @@ def _q8_part_source() -> str:
                 uint4 vw = uint4(0u);
                 float ksc = 0.0f;
                 float vsc = 0.0f;
-                if (d0 + r < d_end) {
-                    const int key = a - d0 - r;
+                if (d0 + r < d_end && d0 + r >= e_lo) {
+                    const int key = lp + utop - 1 - d0 - r;
                     kw = *(const device uint4*)(kb_ptr + key * k_strides[2] + w4 * 4);
                     vw = *(const device uint4*)(vb_ptr + key * v_strides[2] + w4 * 4);
                     ksc = float(ksb[key * ks_strides[2]]);
@@ -1513,8 +1658,8 @@ def _q8_part_source() -> str:
                 uint vw = 0u;
                 float ksc = 0.0f;
                 float vsc = 0.0f;
-                if (d0 + r < d_end) {
-                    const int key = a - d0 - r;
+                if (d0 + r < d_end && d0 + r >= e_lo) {
+                    const int key = lp + utop - 1 - d0 - r;
                     kw = kb_ptr[key * k_strides[2] + w * k_strides[3]];
                     vw = vb_ptr[key * v_strides[2] + w * v_strides[3]];
                     ksc = float(ksb[key * ks_strides[2]]);
@@ -1533,9 +1678,6 @@ def _q8_part_source() -> str:
     return src[:head] + staging + src[tail:]
 
 
-_decode_q8_part = None
-
-
 def q8_decode_ok(q, kv) -> bool:
     """Whether decode-sized ``q`` attends over the 8-bit affine cache ``kv``
     in place."""
@@ -1551,17 +1693,8 @@ def gqa_flash_decode_attention_q8(
     and ``v`` are the cache's states (``indices`` [B, Hkv, >= S, D/4] uint32,
     ``norms`` [B, Hkv, >= S]) with S keys in ``shape[2]``.
     """
-    global _decode_q8_part
-    if _decode_q8_part is None:
-        _decode_q8_part = mx.fast.metal_kernel(
-            name="omlx_inkling2_flash_decode_part_q8",
-            input_names=["q", "k", "v", "ks", "vs", "rel", "dims", "scale"],
-            output_names=["part_o", "part_m", "part_l"],
-            source=_q8_part_source(),
-            ensure_row_contiguous=False,
-        )
     return _flash_decode(
-        _decode_q8_part,
+        _q8_part,
         [k.indices, v.indices, k.norms, v.norms],
         [("SC", k.norms.dtype)],
         q,
@@ -1654,9 +1787,11 @@ def banded_sink_attention(
     ``gqa_flash_decode_attention``.
     """
     b, length = q.shape[0], q.shape[2]
-    if (b > 1 or left_padding is not None) and flash_decode_ok(q, k):
-        # Batches, and a row left alone in a batch cache: the kernel reads
-        # left_padding itself instead of masking every cached key.
+    lone_verify = 1 < length <= _SHARED_VERIFY_MAX and not is_row_exact_armed()
+    if (b > 1 or left_padding is not None or lone_verify) and flash_decode_ok(q, k):
+        # Batches, a row left alone in a batch cache, and verify blocks: the
+        # kernel reads left_padding itself instead of masking every cached key,
+        # and stages each tile once for every position of a verify block.
         return gqa_flash_decode_attention(
             q,
             k,
