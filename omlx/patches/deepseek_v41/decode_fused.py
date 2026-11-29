@@ -244,12 +244,15 @@ def compress_index(att, x, qr, cache, shared, start, c):
     x3 = x.reshape(1, 1, -1)
     latent = None
     if layer in c.kv_source_layers:
-        latent = att.compressor(x3, cache, start)
+        latent = _compress_block(att.compressor, x3, cache, start)
         if cache[2] is None:
             cache[2] = pack_activation(mx.zeros((1, 0, c.head_dim), x.dtype), bits=4, group_size=16, e4m3_scale=True)
         shared["kv"] = cache[2][:, : start // ratio]
     if layer in c.index_source_layers:
-        shared["idx"] = att.indexer(x3, qr.reshape(1, 1, -1), latent, cache, shared, start, ratio)
+        idx = att.indexer
+        _update_index_keys(idx, latent, cache, shared, start, start + 1, ratio, x.dtype)
+        q, weights = _index_queries(idx, x3, qr.reshape(1, 1, -1), [start])
+        shared["idx"] = idx.select(q, weights, shared, start, ratio)
     if latent is not None:
         from .language import rope
 
@@ -289,7 +292,7 @@ def compress_index_nb(att, x, qr, caches, shareds, starts, c):
     if index_source:
         idx = att.indexer
         for r in range(b_n):
-            idx.update_keys(latents[r], caches[r], shareds[r], starts[r], starts[r] + 1, ratio, x.dtype)
+            _update_index_keys(idx, latents[r], caches[r], shareds[r], starts[r], starts[r] + 1, ratio, x.dtype)
         q, w = _index_queries(idx, x[None], qr[None], list(starts))
         for r, ids in enumerate(_index_select_nb(idx, q, w, shareds, starts, ratio, c)):
             shareds[r]["idx"] = ids
@@ -345,6 +348,8 @@ def _rows(p, v):
     """p applied to each row of v ([1, R, K]) on its own, as when each token decodes alone
     (a multi-row MLX GEMV rounds its fp32 sums differently, and from 12 rows a wide quantized
     projection runs as qmm, which rounds the dequantized weights to the activation dtype)."""
+    if v.shape[1] == 1:
+        return p(v)
     return mx.concatenate([p(v[:, j : j + 1]) for j in range(v.shape[1])], 1)
 
 
@@ -405,14 +410,23 @@ def _compress_proj_nax(comp, x):
     n_kv, k = int(comp.wkv.weight.shape[0]), int(comp.wkv.input_dims) if hasattr(comp.wkv, "input_dims") else 0
     if not (fw and DN.format_supported(fw, n_kv, k)):
         return None
-    flat = x.reshape(-1, k)
+    q_kv = getattr(comp.wkv, "quantize_input", False)
     if r == 1:
-        return (DN.gemv_pair_nax(flat, comp.wkv, out_dtype=x.dtype)[0].reshape(1, -1, n_kv), None)
+        x_kv = quantize_activation(x) if q_kv else x
+        return (DN.gemv_pair_nax(x_kv.reshape(-1, k), comp.wkv, out_dtype=x.dtype)[0].reshape(1, -1, n_kv), None)
     fg = DN.raw_weight_format(comp.wgate)
     n_g = int(comp.wgate.weight.shape[0])
     if not (fg and DN.format_supported(fg, n_g, k)):
         return None
-    kv, gate = DN.gemv_pair_nax(flat, comp.wkv, comp.wgate, out_dtype=mx.float32)
+    q_gate = getattr(comp.wgate, "quantize_input", False)
+    if q_kv == q_gate:
+        x_in = quantize_activation(x) if q_kv else x
+        kv, gate = DN.gemv_pair_nax(x_in.reshape(-1, k), comp.wkv, comp.wgate, out_dtype=mx.float32)
+    else:
+        x_kv = quantize_activation(x) if q_kv else x
+        x_g = quantize_activation(x) if q_gate else x
+        kv = DN.gemv_pair_nax(x_kv.reshape(-1, k), comp.wkv, out_dtype=mx.float32)[0]
+        gate = DN.gemv_pair_nax(x_g.reshape(-1, k), comp.wgate, out_dtype=mx.float32)[0]
     return kv.reshape(1, -1, n_kv), gate.reshape(1, -1, n_g)
 
 
@@ -455,29 +469,38 @@ def _index_wk(idx, latent):
         n_k = int(idx.wk.weight.shape[0])
         k_in = int(idx.wk.input_dims) if hasattr(idx.wk, "input_dims") else 0
         if fk and DN.format_supported(fk, n_k, k_in):
-            return DN.gemv_pair_nax(latent.reshape(-1, k_in), idx.wk, out_dtype=latent.dtype)[0].reshape(1, -1, n_k)
+            x_in = quantize_activation(latent) if getattr(idx.wk, "quantize_input", False) else latent
+            return DN.gemv_pair_nax(x_in.reshape(-1, k_in), idx.wk, out_dtype=latent.dtype)[0].reshape(1, -1, n_k)
     return _rows(idx.wk, latent)
+
+
+def _update_index_keys(idx, latent, cache, shared, start, end, ratio, dtype, key_name="index_k"):
+    """Indexer.update_keys using _index_wk so single-token, batched-decode, and verify-block
+    paths produce bit-identical packed index keys."""
+    from .language import rope
+
+    c = idx._config
+    if idx._layer not in c.kv_source_layers:
+        return
+    previous = cache[3]
+    previous = (
+        previous[:, : start // ratio]
+        if previous is not None
+        else pack_activation(mx.zeros((1, 0, c.index_head_dim), dtype), bits=4)
+    )
+    if latent is not None:
+        pos = range(start // ratio * ratio, end // ratio * ratio, ratio)
+        key = pack_activation(rope(idx.k_norm(_index_wk(idx, latent)), pos, c, True), bits=4)
+        previous = growth.append(cache, 3, previous, key, start // ratio)
+    shared[key_name] = cache[3] = previous
 
 
 def _index_block(idx, x, qr, latent, cache, shared, start, ratio):
     """Indexer.__call__ for the R tokens x [1, R, dim], qr [1, R, q_lora] at once."""
-    from .language import rope
-
     c, layer = idx._config, idx._layer
     r_n = x.shape[1]
     end = start + r_n
-    if layer in c.kv_source_layers:
-        previous = cache[3]
-        previous = (
-            previous[:, : start // ratio]
-            if previous is not None
-            else pack_activation(mx.zeros((1, 0, c.index_head_dim), x.dtype), bits=4)
-        )
-        if latent is not None:
-            pos = range(start // ratio * ratio, end // ratio * ratio, ratio)
-            key = pack_activation(rope(idx.k_norm(_index_wk(idx, latent)), pos, c, True), bits=4)
-            previous = growth.append(cache, 3, previous, key, start // ratio)
-        shared["block_index_k"] = cache[3] = previous
+    _update_index_keys(idx, latent, cache, shared, start, end, ratio, x.dtype, key_name="block_index_k")
     key = shared["block_index_k"]
     q, weights = _index_queries(idx, x, qr, range(start, end))
     if not 0 <= c.candidate_source_layer < layer:
@@ -523,19 +546,11 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c):
             tokens_list[r]["block_kv"] = caches[r][2][:, : starts[r] // ratio]
     if index_source:
         idx = att.indexer
-        if kv_source:
-            for r in range(b_n):
-                previous = caches[r][3]
-                previous = (
-                    previous[:, : starts[r] // ratio]
-                    if previous is not None
-                    else pack_activation(mx.zeros((1, 0, c.index_head_dim), x.dtype), bits=4)
-                )
-                if latents[r] is not None:
-                    pos = range(starts[r] // ratio * ratio, (starts[r] + r_n) // ratio * ratio, ratio)
-                    key = pack_activation(rope(idx.k_norm(_index_wk(idx, latents[r])), pos, c, True), bits=4)
-                    previous = growth.append(caches[r], 3, previous, key, starts[r] // ratio)
-                tokens_list[r]["block_index_k"] = caches[r][3] = previous
+        for r in range(b_n):
+            _update_index_keys(
+                idx, latents[r], caches[r], tokens_list[r], starts[r], starts[r] + r_n, ratio, x.dtype,
+                key_name="block_index_k",
+            )
         all_pos = [s + j for s in starts for j in range(r_n)]
         q, weights = _index_queries(idx, x[None], qr[None], all_pos)
         if layer == c.candidate_source_layer:

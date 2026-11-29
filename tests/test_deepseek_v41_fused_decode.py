@@ -1246,3 +1246,164 @@ def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch
     y_part_ref = decode_fused.split_attention(q16[0], win_part, empty_pool, wi_part, empty_ci, sink, cos[0], sin[0], c)
     mx.eval(y_part_nax, y_part_ref)
     assert float(mx.mean(mx.abs(y_part_nax.astype(mx.float32) - y_part_ref.astype(mx.float32))).item()) < 5e-4
+
+
+@pytest.mark.parametrize(
+    "index_topk,prefill_len",
+    [
+        pytest.param(16, 8, id="below-block-index-ok"),
+        pytest.param(3, 12, id="above-block-index-ok"),
+    ],
+)
+def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
+    """With quantized compressor and indexer projections (as in oQ checkpoints), single-token
+    decode_block, batched decode_block_nb (B=8), single-request decode_block_verify, and
+    batched decode_block_verify_nb produce bit-identical hidden states and cache slots (1..5),
+    both below and above block_index_ok."""
+    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+
+    model = verify_exact(
+        build(
+            fmt="affine",
+            vocab_size=4096,
+            index_n_heads=32,
+            index_topk=index_topk,
+            dspark_target_layer_ids=(2, 3, 4),
+        )
+    )
+    c = model._config
+    for layer in model.layers:
+        att = layer.attn
+        if hasattr(att, "compressor"):
+            for name in ("wkv", "wgate"):
+                if hasattr(att.compressor, name):
+                    w = getattr(att.compressor, name).weight.astype(mx.bfloat16)
+                    packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+                    setattr(
+                        att.compressor,
+                        name,
+                        QuantizedProjection(packed, scales, 8, "affine", biases=biases, group_size=64, quantize_input=False),
+                    )
+        if hasattr(att, "indexer"):
+            for name, qin in (("wq_b", True), ("wk", False), ("weights_proj", False)):
+                if hasattr(att.indexer, name):
+                    w = getattr(att.indexer, name).weight.astype(mx.bfloat16)
+                    packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+                    setattr(
+                        att.indexer,
+                        name,
+                        QuantizedProjection(packed, scales, 8, "affine", biases=biases, group_size=64, quantize_input=qin),
+                    )
+    mx.eval(model.parameters())
+
+    rng = np.random.default_rng(2026 + index_topk)
+    b_n, r_n = 8, 3
+    prompts = [rng.integers(3, 60, prefill_len).tolist() for _ in range(b_n)]
+    steps = [rng.integers(3, 60, r_n).tolist() for _ in range(b_n)]
+
+    def make_prefilled(p):
+        cache = model.make_cache()
+        mx.eval(model(mx.array([p]), cache=cache))
+        return cache
+
+    # 1. Solo single-token decode_block for requests 0 and 1 across r_n steps
+    solo_caches = [make_prefilled(prompts[r]) for r in range(2)]
+    solo_logits = [[] for _ in range(2)]
+    for r in range(2):
+        for j in range(r_n):
+            lg = model(mx.array([[steps[r][j]]]), cache=solo_caches[r])[0, -1]
+            mx.eval(lg)
+            solo_logits[r].append(lg)
+
+    # 2. Batched decode_block_nb (B=8) across r_n steps
+    batch_rows = [make_prefilled(prompts[r]) for r in range(b_n)]
+    batch_cache = [DeepseekV41Cache.merge([batch_rows[r][li] for r in range(b_n)]) for li in range(c.n_layers)]
+    for item in batch_cache:
+        item.prepare(lengths=[16] * b_n)
+    for j in range(r_n):
+        lg_b = model(mx.array([[steps[r][j]] for r in range(b_n)]), cache=batch_cache)[:, -1]
+        mx.eval(lg_b)
+        for r in range(2):
+            assert mx.array_equal(lg_b[r], solo_logits[r][j]).item(), f"batch8 vs solo step {j} req {r}"
+    for r in range(2):
+        for li in range(c.n_layers):
+            rb = batch_cache[li].extract(r)
+            for slot in (1, 2, 3, 4, 5):
+                a, b = solo_caches[r][li][slot], rb[slot]
+                if a is not None or b is not None:
+                    assert mx.array_equal(a, b).item(), f"cache slot {slot} layer {li} req {r}"
+
+    # 3. Single-request verify (decode_block_verify) and batched verify (decode_block_verify_nb)
+    ver_solo = make_prefilled(prompts[0])
+    lg_vs = model(mx.array([steps[0]]), cache=ver_solo, n_confirmed=1)[0]
+    mx.eval(lg_vs)
+    for j in range(r_n):
+        assert mx.array_equal(lg_vs[j], solo_logits[0][j]).item(), f"verify solo vs decode_block step {j}"
+
+    ver_bat = [make_prefilled(prompts[r]) for r in range(2)]
+    lg_vb, _, _ = model.mtp_verify_rows(mx.array([steps[0], steps[1]]), ver_bat)
+    mx.eval(lg_vb)
+    for r in range(2):
+        for j in range(r_n):
+            assert mx.array_equal(lg_vb[r, j], solo_logits[r][j]).item(), f"verify_nb vs solo step {j} req {r}"
+
+
+def test_nax_compress_and_index_wk_respect_quantize_input():
+    """_compress_proj_nax and _index_wk apply quantize_activation when quantize_input=True."""
+    from omlx.patches.deepseek_v41 import decode_nax
+    from omlx.patches.deepseek_v41.language import Compressor
+
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+
+    rng = np.random.default_rng(99)
+
+    def make_qproj(n_out, k_in, qin):
+        w = mx.array(rng.normal(0, 0.05, (n_out, k_in)).astype(np.float32)).astype(mx.bfloat16)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+        return QuantizedProjection(packed, scales, 8, "affine", biases=biases, group_size=64, quantize_input=qin)
+
+    # Large dynamic-range outlier forces a clear difference between quantized and raw input.
+    x = mx.array(rng.normal(0, 1.0, (1, 4, 512)).astype(np.float32)).astype(mx.bfloat16)
+    x_np = np.asarray(x.astype(mx.float32)).copy()
+    x_np[:, :, 0] = 400.0
+    x = mx.array(x_np).astype(mx.bfloat16)
+
+    c = replace(config(), dim=512, head_dim=128, index_head_dim=128)
+    for ratio in (1, 2):
+        comp = Compressor(c, ratio)
+        comp.wkv = make_qproj(128, 512, True)
+        if ratio > 1:
+            comp.wgate = make_qproj(128, 512, False)
+        proj = decode_fused._compress_proj_nax(comp, x)
+        assert proj is not None
+        ref_kv = comp.wkv(x if ratio == 1 else x.astype(mx.float32))
+        mx.eval(proj[0], ref_kv)
+        np.testing.assert_allclose(
+            np.asarray(proj[0].astype(mx.float32)),
+            np.asarray(ref_kv.astype(mx.float32)),
+            rtol=2e-2,
+            atol=1e-2,
+        )
+        if ratio > 1:
+            ref_g = comp.wgate(x.astype(mx.float32))
+            mx.eval(proj[1], ref_g)
+            np.testing.assert_allclose(
+                np.asarray(proj[1].astype(mx.float32)),
+                np.asarray(ref_g.astype(mx.float32)),
+                rtol=2e-2,
+                atol=1e-2,
+            )
+
+    idx = Indexer(replace(c, kv_source_layers=(0,)), 0)
+    idx.wk = make_qproj(128, 128, True)
+    lat = mx.array(x_np[:, :, :128]).astype(mx.bfloat16)
+    got_wk = decode_fused._index_wk(idx, lat)
+    ref_wk = idx.wk(lat)
+    mx.eval(got_wk, ref_wk)
+    np.testing.assert_allclose(
+        np.asarray(got_wk.astype(mx.float32)),
+        np.asarray(ref_wk.astype(mx.float32)),
+        rtol=2e-2,
+        atol=1e-2,
+    )
