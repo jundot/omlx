@@ -409,10 +409,11 @@ def test_batched_fp8_mma_projection_within_fp32_summation_of_exact(
     Every product is exact (fp8 weight x act_quant activation), so each output must equal
     the float64 dot product up to fp32 summation rounding (K * 2^-24 * sum|w x|) plus the
     bf16 rounding."""
-    from omlx.patches.deepseek_v41 import decode_layer
+    from omlx.patches.deepseek_v41 import decode_layer, decode_nax
 
     names = []
     real_kernel = decode_layer.kernel
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: False)
     monkeypatch.setattr(decode_layer, "kernel", lambda name, *f: (names.append(name), real_kernel(name, *f))[1])
     att = shared_build().layers[0].attn
     k = att.wq_a.weight.shape[1] * 4
@@ -1081,3 +1082,103 @@ def test_cluster_decode_matches_single_process(tmp_path):
     # Ranks sum their partial outputs, and pipeline stages agree on batched
     # decode even when only one stage's layers support it.
     run_two_ranks(tmp_path, _CLUSTER_DECODE_RANK, Path(__file__).parent)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("gs", [32, 64, 128])
+def test_nax_affine_exactness_and_row_invariance(bits, gs):
+    """On M5+ NAX GPUs, aff_nax_accum matches fp32 s*(q@x)+b*sum(x) across all affine
+    widths and group sizes, and produces bit-identical rows at every batch size."""
+    from omlx.patches.deepseek_v41 import decode_nax
+
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(bits * 1000 + gs)
+    n, k = 128, 256
+    w_raw = mx.array(rng.normal(0, 0.05, (n, k)).astype(np.float32)).astype(mx.bfloat16)
+    wq, sc, bi = mx.quantize(w_raw, group_size=gs, bits=bits)
+    proj = QuantizedProjection(wq, sc, bits, "affine", biases=bi, group_size=gs)
+    x = _aq(rng, 20, k).astype(mx.bfloat16)
+    wide, _ = decode_nax.gemv_pair_nax(x, proj)
+    # Row-count invariance across M = 1, 6, 8, 16, 20 (spans RF=1 and RF=2).
+    for sl in (slice(0, 1), slice(0, 6), slice(8, 16), slice(16, 20)):
+        sub, _ = decode_nax.gemv_pair_nax(x[sl], proj)
+        assert mx.array_equal(wide[sl], sub).item()
+    # Exactness against aff8_rows / aff16_rows (same exact fp32 s*(q@x) + b*sum(x) math).
+    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj, tiles=False)[0] for r in range(20)])
+    np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
+
+
+def test_nax_head_bf16_matches_reference_and_is_row_invariant():
+    """BF16 vocabulary head on NAX produces FP32 logits matching reference and identical
+    bits across row counts 17..32."""
+    from omlx.patches.deepseek_v41 import decode_nax, head
+
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    rng = np.random.default_rng(77)
+    n, k = 4096, 256
+    w = mx.array(rng.normal(0, 0.05, (n, k)).astype(np.float32)).astype(mx.bfloat16)
+    x = mx.array(rng.normal(0, 1.0, (24, k)).astype(np.float32)).astype(mx.bfloat16)
+    wide = head.project_logits(x, w)
+    assert wide.dtype == mx.float32
+    ref = x.astype(mx.float32) @ w.astype(mx.float32).T
+    np.testing.assert_allclose(wide, ref, rtol=1e-4, atol=1e-4)
+    # Bit-exact row-count invariance across all NAX row counts (1, 8, 16, 17, 24).
+    for n_sub in (1, 8, 16, 17):
+        sub = head.project_logits(x[:n_sub], w)
+        assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
+
+
+def test_batched_verify_full_window_matches_single_request_over_16_rows():
+    """Batched full-window verify (B=5, R=4 -> 20 rows) spans both the 16-row NAX tile
+    boundary and the 16-row index-scorer chunk boundary, matching per-request verify bit for bit."""
+    model = build(fmt="affine", vocab_size=4096)
+    c = model._config
+    for blk in model.layers:
+        object.__setattr__(blk, "_omlx_verify_exact", True)
+    # Prefill past window_size so every request has a full window and compressed keys.
+    prefill_len = c.window_size + 16
+    b_n, r_n = 5, 4
+    prompts = [[3 + (r * 7 + j) % 200 for j in range(prefill_len)] for r in range(b_n)]
+    blocks = [[10 + (r * 11 + j) % 200 for j in range(r_n)] for r in range(b_n)]
+
+    def make_prefilled(p):
+        cache = model.make_cache()
+        model(mx.array([p]), cache=cache)
+        for ci in cache:
+            for s in ci.state:
+                if isinstance(s, mx.array):
+                    mx.eval(s)
+        return cache
+
+    caches_ref = [make_prefilled(p) for p in prompts]
+    caches_bat = [make_prefilled(p) for p in prompts]
+
+    h_list = []
+    for r in range(b_n):
+        emb = model.embed(mx.array([blocks[r]]))
+        h_list.append(mx.broadcast_to(emb[:, :, None, :], (1, r_n, c.hc_mult, c.dim)))
+    h_bat = mx.concatenate(h_list, axis=0)
+    pre_bat = mx.zeros((b_n, r_n, c.hc_mult), mx.float32)
+
+    # Single-request verify per request
+    ref_outs = []
+    for r in range(b_n):
+        h, pre = h_list[r], pre_bat[r : r + 1]
+        sh = {}
+        for li, blk in enumerate(model.layers):
+            h, pre = decode_fused.decode_block_verify(blk, h, pre, caches_ref[r][li], sh, prefill_len, c)
+        mx.eval(h)
+        ref_outs.append(h)
+
+    # Batched verify for all 5 requests (20 rows) at once
+    h, pre = h_bat, pre_bat
+    shs = [{} for _ in range(b_n)]
+    for li, blk in enumerate(model.layers):
+        h, pre = decode_fused.decode_block_verify_nb(
+            blk, h, pre, [ci[li] for ci in caches_bat], shs, [prefill_len] * b_n, c
+        )
+    mx.eval(h)
+    for r in range(b_n):
+        assert mx.array_equal(h[r : r + 1], ref_outs[r]).item(), f"mismatch on request {r}"

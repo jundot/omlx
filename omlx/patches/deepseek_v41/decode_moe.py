@@ -54,6 +54,8 @@ inline float round_e4m3(float v) {
 inline float act_quant_value(float x, float s) {
     return float(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
 }
+inline void store_aq(device float& dst, float v) { dst = v; }
+inline void store_aq(device bfloat16_t& dst, float v) { dst = bfloat16_t(v); }
 // Exact FP8 E4M3 / FP4 E2M1 decode via fp16 bit patterns: shifting the code's exponent and
 // mantissa bits into an fp16 encoding gives value * 2^-8 (E4M3) or value * 2^-14 (E2M1) for
 // normal and subnormal codes alike. Products with act_quant-ed inputs (<= 4 significant bits,
@@ -88,7 +90,7 @@ inline void fp8_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
     for (uint k = lane * 8; k < uint(K); k += 256) {
         float xv[8];
-        for (int i = 0; i < 8; ++i) xv[i] = x[k + i];
+        for (int i = 0; i < 8; ++i) xv[i] = float(x[k + i]);
         for (int r = 0; r < ROWS; ++r) {
             const auto wr = w + size_t(row0 + r) * (K / 4) + k / 4;
             const uint p0 = wr[0], p1 = wr[1];
@@ -198,7 +200,7 @@ inline void fp4_rows(W w, S s, uint row0, X x, uint lane, thread float* acc) {
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
     for (uint k = lane * 8 * NW; k < uint(K); k += 256 * NW) {
         float xv[8 * NW];
-        for (int i = 0; i < 8 * NW; ++i) xv[i] = x[k + i];
+        for (int i = 0; i < 8 * NW; ++i) xv[i] = float(x[k + i]);
         for (int r = 0; r < ROWS; ++r) {
             const auto wr = w + size_t(row0 + r) * (K / 8) + k / 8;
             float a = 0.0f;
@@ -679,7 +681,7 @@ _GATE = r"""
         const uint b = gb / (DIM / 32), g = gb % (DIM / 32);
         const float v = float(x[b * DIM + g * 32 + lane]);
         const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
-        xq[b * DIM + g * 32 + lane] = act_quant_value(v, s);
+        store_aq(xq[b * DIM + g * 32 + lane], act_quant_value(v, s));
     }
 """
 
@@ -892,6 +894,50 @@ _UP_NB_MMA = r"""
     }
 """
 
+# Routed-only _UP_NB for the M5 NAX path (shared experts run on NAX separately): no
+# shared-column branch and only 32 floats of threadgroup memory regardless of NB.
+_UP_NB_ROUTED = r"""
+    threadgroup int chosen[8];
+    threadgroup float hblock[32];
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint ys = threadgroup_position_in_grid.x, rb = threadgroup_position_in_grid.y;
+    const uint row0 = rb * 32 + sg * 4;
+    const uint b = ys / TOPK, slot = ys % TOPK;
+    const device float* sc_b = scores + b * NE;
+    topk_select<NE, TOPK>(sc_b, bias, chosen, tid);
+    float wsum = 0.0f;
+    for (int j = 0; j < TOPK; ++j) wsum += sc_b[chosen[j]];
+    const float rw = sc_b[chosen[slot]] / (wsum + 1e-20f) * route_scale[0];
+    if (tid == 0 && rb == 0 && slot == 0)
+        for (int j = 0; j < TOPK; ++j) {
+            out_idx[b * TOPK + j] = chosen[j];
+            out_w[b * TOPK + j] = sc_b[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
+        }
+    const uint e = uint(chosen[slot]);
+    float g4[4], u4[4];
+    R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X + b * DIM, lane, g4);
+    R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X + b * DIM, lane, u4);
+    if (lane < 4) {
+        float gate = float(bfloat16_t(g4[lane])), up = float(bfloat16_t(u4[lane]));
+        if (limit[0] > 0.0f) { up = clamp(up, -limit[0], limit[0]); gate = min(gate, limit[0]); }
+        float h = gate / (1.0f + metal::precise::exp(-gate)) * up;
+        h = rw * h;
+        hblock[sg * 4 + lane] = float(bfloat16_t(h));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float v = hblock[lane];
+        const uint at = (b * TOPK + slot) * INTER + rb * 32 + lane;
+#if R2_OQH
+        hb[at] = bfloat16_t(v);
+#else
+        hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
+#endif
+    }
+"""
+
+
 # Down, routed: one threadgroup per (token x, 4 output rows y), simdgroup = routed slot; the
 # fp32 sum over slots in slot order is kept unrounded for the shared expert's addition.
 # Tokens vary fastest in dispatch order (shared experts' rows read together, as in up).
@@ -1060,7 +1106,7 @@ def _gate_kernel():
                                 output_names=["scores", "xq"], source=_GATE, header=_HEADER)
 
 
-def _gate(moe, x, config):
+def _gate(moe, x, config, xq_dtype=mx.float32):
     """Gate scores [NB * n_experts] and act_quant(x) [NB * dim] of x: [NB, dim] bf16."""
     nb, dim, ne = x.shape[0], config.dim, config.n_routed_experts
     tpg = 256
@@ -1072,7 +1118,19 @@ def _gate(moe, x, config):
         template=[("NE", ne), ("DIM", dim), ("TPG", tpg), ("KS", ks), ("NGROUPS_STRIDE", n_tg * (tpg // 32)),
                   ("NB", nb)],
         grid=(n_tg * tpg, 1, 1), threadgroup=(tpg, 1, 1),
-        output_shapes=[(nb * ne,), (nb * dim,)], output_dtypes=[mx.float32, mx.float32])
+        output_shapes=[(nb * ne,), (nb * dim,)], output_dtypes=[mx.float32, xq_dtype])
+
+
+@cache
+def _routed_up_kernel(formats):
+    header = format_macros(zip(_ROLES, formats)) + _HEADER
+    tag = format_tag(formats)
+    rot_x, rot_h = _oqh_io(formats)
+    up_inputs = ["scores", "bias", "route_scale", "limit", "xq", "w1", "s1p", "b1p", "w3", "s3p", "b3p"] + ["xr"] * rot_x
+    up_outputs = ["hq", "out_idx", "out_w"] + ["hb"] * rot_h
+    return mx.fast.metal_kernel(
+        name=f"v41_decode_moe_up_routed_nb_{tag}", input_names=up_inputs,
+        output_names=up_outputs, source=_UP_NB_ROUTED, header=header)
 
 
 @cache
@@ -1107,14 +1165,45 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
     tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
     Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB."""
+    from . import decode_nax as DN
+
     nb = x.shape[0]
     formats = _formats(moe)
     mma = (use_mma(nb) if mma is None else mma) and all(f[0] in ("mxfp8", "affine") for f in formats[3:])
-    up_k, down_r, down_s = _kernels_nb(mma, formats)
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
-    scores, xq = _gate(moe, x, config)
+    use_nax = (
+        mma
+        and nb <= 48
+        and DN.nax_enabled()
+        and DN.format_supported(formats[3], inter, dim)
+        and DN.format_supported(formats[4], inter, dim)
+        and DN.format_supported(formats[5], dim, inter)
+    )
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
+    if use_nax:
+        scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16)
+        _, down_r, _ = _kernels_nb(False, formats)
+        up_r = _routed_up_kernel(formats)
+        lim = _const((config.swiglu_limit,))
+        hq, idx, w, *hb = up_r(
+            inputs=[scores, moe.gate.bias, _const((config.route_scale,)), lim, xq,
+                    *_parts(e.w1), *_parts(e.w3)] + ([e.w1.rotate(x)] if rot_x else []),
+            template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+            grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)]
+            + [(nb * topk * inter,)] * rot_h,
+            output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        hqs = DN.shared_up_nax(xq.reshape(nb, dim), s, lim, config)
+        partial = down_r(
+            inputs=[hq, idx, *_parts(e.w2)] + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
+            template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
+            grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
+            output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
+        out = DN.shared_down_nax(hqs, partial, s, config)
+        return out.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
+    up_k, down_r, down_s = _kernels_nb(mma, formats)
+    scores, xq = _gate(moe, x, config)
     hq, hqs, idx, w, *hb = up_k(
         inputs=[scores, moe.gate.bias, _const((config.route_scale,)), _const((config.swiglu_limit,)), xq,
                 *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)] + ([e.w1.rotate(x)] if rot_x else []),

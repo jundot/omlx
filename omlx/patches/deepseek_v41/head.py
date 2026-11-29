@@ -44,6 +44,11 @@ def _kernel():
 
 def project_logits(x, weight):
     """Keep the full logits contract for prefill and multi-token verification."""
+    from . import decode_nax
+
+    y = decode_nax.head_bf16_nax(x, weight)
+    if y is not None:
+        return y
     rows, width = weight.shape
     if (
         weight.dtype != mx.bfloat16
