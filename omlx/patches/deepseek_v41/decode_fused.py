@@ -315,12 +315,6 @@ def _index_select_nb(idx, q, w, shareds, starts, ratio, c):
     per request where those kernels do not apply (the candidate-source layer, which also
     picks candidate blocks; a geometry without the MMA scorer; an empty or multi-tile scan)."""
     layer, b_n = idx._layer, len(starts)
-    if b_n > 16:
-        out = []
-        for s0 in range(0, b_n, 16):
-            sl = slice(s0, min(s0 + 16, b_n))
-            out.extend(_index_select_nb(idx, q[:, sl], w[:, sl], shareds[sl], starts[sl], ratio, c))
-        return out
     keys = [s["index_k"] for s in shareds]
     candidates = None
     if layer == c.candidate_source_layer or not (q.shape[-1] <= 128 and q.shape[2] >= 8):
@@ -360,7 +354,7 @@ def _index_queries(idx, x, qr, positions):
 
     c = idx._config
     r_n = x.shape[1]
-    if DN.nax_enabled() and r_n <= 48:
+    if DN.nax_enabled() and r_n <= MAX_BATCH:
         fq = DN.raw_weight_format(idx.wq_b)
         if DN.format_supported(fq, c.index_n_heads * c.index_head_dim, c.q_lora_rank):
             qr_in = quantize_activation(qr) if getattr(idx.wq_b, "quantize_input", False) else qr
@@ -404,7 +398,7 @@ def block_index_ok(c, start):
 def _compress_proj_nax(comp, x):
     """Project compressor wkv (and wgate when ratio > 1) on NAX in one call if supported."""
     r = comp.ratio
-    if not DN.nax_enabled() or x.shape[1] > 48:
+    if not DN.nax_enabled() or x.shape[1] > MAX_BATCH:
         return None
     fw = DN.raw_weight_format(comp.wkv)
     n_kv, k = int(comp.wkv.weight.shape[0]), int(comp.wkv.input_dims) if hasattr(comp.wkv, "input_dims") else 0
@@ -464,7 +458,7 @@ def _compress_block(comp, x, cache, start, proj=None):
 
 def _index_wk(idx, latent):
     """Project indexer keys for a small latent block [1, L, head_dim] on NAX when supported."""
-    if DN.nax_enabled() and latent.shape[1] <= 48:
+    if DN.nax_enabled() and latent.shape[1] <= MAX_BATCH:
         fk = DN.raw_weight_format(idx.wk)
         n_k = int(idx.wk.weight.shape[0])
         k_in = int(idx.wk.input_dims) if hasattr(idx.wk, "input_dims") else 0
@@ -628,7 +622,8 @@ def compress_index_block(att, x, qr, cache, shared, start, c):
 def attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c):
     """One request's attention after its projections: window KV update, compressor, indexer,
     sparse attention and o epilogue. x: [dim] bf16, qr: [q_lora] bf16, q: [H*D] bf16 (RoPE'd),
-    packed: the new window row. Returns act_quant(o) [H*D] fp32 (the wo_a input)."""
+    packed: the new window row. Returns act_quant(o) [H*D] (bf16 on NAX, fp32 otherwise;
+    the wo_a input)."""
     new = packed.reshape(1, 1, -1)
     old = cache[1]
     old_len = min(start, c.window_size, 0 if old is None else int(old.shape[1]))
@@ -652,7 +647,7 @@ def decode_attention(att, x, xq, cache, shared, start, c, tiles=False):
 
 
 # ---- batched decode: B requests, one token each --------------------------------------------
-MAX_BATCH = 16
+MAX_BATCH = DN.MAX_ROWS
 
 
 def mix_nb(blk, kind, c, res, pre_in, sub=None, post=None, comb=None):
@@ -714,7 +709,7 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
     use_tile = affine or ((DM.use_mma(b_n) if mma is None else mma) and formats == (DM.MXFP8, DM.MXFP8))
     if (
         use_tile
-        and b_n <= 48
+        and b_n <= MAX_BATCH
         and DN.nax_enabled()
         and DN.format_supported(formats[0], na, k)
         and (b is None or DN.format_supported(formats[1], nb, k))
@@ -765,7 +760,7 @@ def wqb_rope_nb(att, qrq, cos, sin, c, mma):
     fmt = DM.weight_format(att.wq_b)
     affine = _affine((fmt,))
     if affine or (mma and fmt == DM.MXFP8):
-        if b_n <= 48 and DN.nax_enabled() and DN.format_supported(fmt, nq, c.q_lora_rank):
+        if b_n <= MAX_BATCH and DN.nax_enabled() and DN.format_supported(fmt, nq, c.q_lora_rank):
             return DN.wqb_rope_nax(att, qrq, cos, sin, c)
         ks = (_aff_mma_split if affine else _mma_split)(nq // 8, c.q_lora_rank // fmt[2])
         return DL.kernel("wqb_rope_mma", (fmt,))(
@@ -784,7 +779,7 @@ def woa_nb(att, oq, c, mma):
     wq, ws = _woa_mxfp8(att)
     rows = c.o_groups * c.o_lora_rank
     k = c.n_heads * c.head_dim // c.o_groups
-    if mma and b_n <= 48 and DN.nax_enabled() and rows % 32 == 0 and k % 32 == 0:
+    if mma and b_n <= MAX_BATCH and DN.nax_enabled() and rows % 32 == 0 and k % 32 == 0:
         return DN.woa_nax(oq, wq, ws, c, out_dtype=_aq_dtype())
     tmpl = [("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", b_n)]
     name, tmpl = ("woa_mma", tmpl + [("KS", 2)]) if mma else ("woa_nb", tmpl)
@@ -829,12 +824,13 @@ def batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, 
 
 
 def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None):
-    """Split attention of B queries with a query grid axis: query b attends to the full
-    window win[b] ([B, window_size, row bytes], oldest first) and to its compressed rows and
-    selected indices parts[b] (None for a layer without compression). Per query the keys,
-    their order and the arithmetic are attention_core's. memo (a dict that lives for the
-    forward) keeps the kernels' compressed rows for the layers that reuse a source layer's
-    arrays. Returns act_quant(o) [B, H*D]."""
+    """Split attention of B queries with a query grid axis: query b attends to window_size
+    rows starting at row offset win_offs[b] inside win (default b * window_size for
+    [B, window_size, row bytes], oldest first) and to its compressed rows and selected
+    indices parts[b] (None for a layer without compression). Per query the keys, their order
+    and the arithmetic are attention_core's. memo (a dict that lives for the forward) keeps
+    the kernels' compressed rows for the layers that reuse a source layer's arrays. Returns
+    act_quant(o) [B, H*D] (bf16 on NAX, fp32 otherwise)."""
     b_n, w = q.shape[0], c.window_size
     h, d = c.n_heads, c.head_dim
     if parts is not None:

@@ -1,25 +1,24 @@
 # SPDX-License-Identifier: MIT
 """M5 tensor-unit (NAX) decode and verify kernels for DeepSeek V4.1.
 
-On M5+ GPUs (``is_nax_available()``), the 8-vector ``simdgroup_matrix`` kernels
-in ``decode_layer.py`` and ``decode_moe.py`` leave most of the tensor-unit
-throughput on the table and split 9..16-row verify batches into two column
-tiles. The NAX ``matmul2d`` 16x32x16 kernels below process up to 16 rows per
-tile (and 17..32 rows in two tiles) with one weight pass per call.
+On M5+ GPUs (is_nax_available()), the 8-vector simdgroup_matrix kernels in
+decode_layer.py and decode_moe.py leave most of the tensor-unit throughput on
+the table and split 9..16-row verify batches into two column tiles. The NAX
+matmul2d 16x32x16 kernels below process up to MAX_ROWS (16) rows per tile with
+one weight pass per call.
 
 Numerics and batch invariance:
-- Inputs are ``act_quant`` FP8-in-bf16 activations (or plain bf16 for the
-  indexer weight projection and LM head), exact in ``bfloat16_t``.
-- Affine codes (2..8 bits) are integers in ``0..255``, also exact in
-  ``bfloat16_t``; each quant group runs ``part = A @ Q^T`` in FP32 and folds
-  ``scale * part + bias * sum(x)`` in FP32 — matching ``aff8_rows`` /
-  ``aff_mma8`` without rounding dequantized weights to bf16.
-- MXFP8 codes (E4M3, 3 mantissa bits) are exact in ``bfloat16_t``; each
-  32-element group runs ``part = A @ W^T`` in FP32 and multiplies by the
-  power-of-two ``e8m0`` scale.
-- The K split ``S`` depends only on the matrix shape, never on ``NB``, so every
-  row gets identical bits at ``NB = 1`` and inside any multi-row decode or
-  verify batch.
+- Inputs are act_quant FP8-in-bf16 activations (or plain bf16 for the indexer
+  weight projection and LM head), exact in bfloat16_t.
+- Affine codes (2..8 bits) are integers in 0..255, also exact in bfloat16_t;
+  each quant group runs part = A @ Q^T in FP32 and folds scale * part + bias *
+  sum(x) in FP32, matching aff8_rows / aff_mma8 without rounding dequantized
+  weights to bf16.
+- MXFP8 codes (E4M3, 3 mantissa bits) are exact in bfloat16_t; each 32-element
+  group runs part = A @ W^T in FP32 and multiplies by the power-of-two e8m0
+  scale.
+- The K split S depends only on the matrix shape, never on NB, so every row
+  gets identical bits at NB = 1 and inside any multi-row decode or verify batch.
 """
 
 from functools import cache
@@ -30,17 +29,86 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_skinny_qmm import split as _nax_split
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
 
-from . import decode_moe as DM
+from .packed_attention import _READ
+
+MAX_ROWS = 16
+ATTN_BLOCK_KEYS = 128
+MXFP8 = ("mxfp8", 8, 32)
+
+# Shared FP8/FP4 activation quantization and weight-decoding helpers for
+# decode_moe, decode_layer, and decode_nax.
+ACT_QUANT_HEADER = r"""
+constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+inline float e8m0(uchar s) { return s == 0 ? 0x1p-127f : as_type<float>(uint(s) << 23); }
+inline float e4m3(uint code) {
+    const uint a = code & 127u, e = a >> 3, m = a & 7u;
+    const float v = e == 0 ? float(m) * 0x1p-9f : as_type<float>(((e + 120u) << 23) | (m << 20));
+    return (code & 128u) ? -v : v;
+}
+// act_quant scale for an amax already floored at 1e-4 (kernel.py fast_round_scale).
+inline float act_scale(float amax) {
+    const uint b = as_type<uint>(amax * (1.0f / 448.0f));
+    const int e = int((b >> 23) & 0xFFu) - 127 + int((b & 0x7FFFFFu) != 0u);
+    return as_type<float>(uint(e + 127) << 23);
+}
+// E4M3FN round-to-nearest-even of a value already clamped to [-448, 448].
+inline float round_e4m3(float v) {
+    const float a = abs(v);
+    const int step_e = max(int((as_type<uint>(a) >> 23) & 0xFFu) - 127 - 3, -9);
+    const float step = as_type<float>(uint(step_e + 127) << 23);
+    const float q = min(rint(a / step) * step, 448.0f);
+    return v < 0.0f ? -q : q;
+}
+// One act_quant(inplace) element: x / s clamped, cast to fp8, times s, cast to bf16.
+inline float act_quant_value(float x, float s) {
+    return float(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
+}
+inline void store_aq(device float& dst, float v) { dst = v; }
+inline void store_aq(device bfloat16_t& dst, float v) { dst = bfloat16_t(v); }
+// Exact FP8 E4M3 / FP4 E2M1 decode via fp16 bit patterns: shifting the code's exponent and
+// mantissa bits into an fp16 encoding gives value * 2^-8 (E4M3) or value * 2^-14 (E2M1) for
+// normal and subnormal codes alike. Products with act_quant-ed inputs (<= 4 significant bits,
+// magnitude >= 2^-31) are exact in fp32 either way, and multiplying the group partial by 2^8 /
+// 2^14 before the e8m0 scale is exact (no overflow or underflow at these magnitudes), so the
+// per-group partial equals the reference's partial * scale for the same summation order.
+// Codes are decoded two at a time: two codes 16 bits apart in a packed word become the two
+// fp16 halves of one half2 with the same 32-bit masks and shifts, half the integer work of
+// decoding them one by one (decode issue bounds these GEMVs: B=1..8 decode +4..9%).
+// v[j] = E2M1 code j (bits 4j..4j+3) of p, times 2^-14.
+inline void fp4_decode8(uint p, thread float* v) {
+    for (int j = 0; j < 4; ++j) {
+        const uint q = p >> (4 * j);
+        const float2 f = float2(as_type<half2>(((q & 0x00080008u) << 12) | ((q & 0x00070007u) << 9)));
+        v[j] = f.x; v[j + 4] = f.y;
+    }
+}
+// v[j] = E4M3 code j (bits 8j..8j+7) of p, times 2^-8.
+inline void fp8_decode4(uint p, thread float* v) {
+    const float2 f02 = float2(as_type<half2>(((p & 0x00800080u) << 8) | ((p & 0x007F007Fu) << 7)));
+    const uint q = p >> 8;
+    const float2 f13 = float2(as_type<half2>(((q & 0x00800080u) << 8) | ((q & 0x007F007Fu) << 7)));
+    v[0] = f02.x; v[1] = f13.x; v[2] = f02.y; v[3] = f13.y;
+}
+"""
 
 
 @cache
+def _nax_available():
+    return is_nax_available()
+
+
 def nax_enabled():
     """Whether M5+ NAX tensor-unit decode kernels are available on this GPU."""
-    return mx.default_device() == mx.gpu and is_nax_available()
+    return mx.default_device() == mx.gpu and _nax_available()
+
+
+def format_tag(formats):
+    """Short identifier for a tuple of (mode, bits, group_size) weight formats."""
+    return "_".join(f"{m[0]}{b}g{g}" for m, b, g in formats)
 
 
 def _k_split(total_n, groups):
-    """Power-of-two K split <= 8 that does not exceed the matrix's group count."""
     s = min(_nax_split(total_n), 8)
     while s > 1 and s > groups:
         s //= 2
@@ -48,7 +116,7 @@ def _k_split(total_n, groups):
 
 
 def format_supported(fmt, n, k):
-    """Whether a projection with ``decode_moe.weight_format`` ``fmt`` fits the NAX kernels."""
+    """Whether a projection with format fmt fits the NAX kernels."""
     if fmt is None or n % 32 != 0:
         return False
     mode, bits, gs = fmt
@@ -59,32 +127,12 @@ def format_supported(fmt, n, k):
     return False
 
 
-_HEADER = NAX_TILE_HEADER + r"""
-inline float nax_e8m0(uchar s) { return s == 0 ? 0x1p-127f : as_type<float>(uint(s) << 23); }
-inline float nax_act_scale(float amax) {
-    const uint b = as_type<uint>(amax * (1.0f / 448.0f));
-    const int e = int((b >> 23) & 0xFFu) - 127 + int((b & 0x7FFFFFu) != 0u);
-    return as_type<float>(uint(e + 127) << 23);
-}
-inline float nax_round_e4m3(float v) {
-    const float a = abs(v);
-    const int step_e = max(int((as_type<uint>(a) >> 23) & 0xFFu) - 127 - 3, -9);
-    const float step = as_type<float>(uint(step_e + 127) << 23);
-    const float q = min(rint(a / step) * step, 448.0f);
-    return v < 0.0f ? -q : q;
-}
-inline float nax_act_quant_value(float x, float s) {
-    return float(bfloat16_t(nax_round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
-}
-inline void nax_store_aq(device float& dst, float v) { dst = v; }
-inline void nax_store_aq(device bfloat16_t& dst, float v) { dst = bfloat16_t(v); }
-// Exact FP8 E4M3 decode of 4 packed bytes into bfloat16_t (scaled by 2^-8).
+_HEADER = NAX_TILE_HEADER + ACT_QUANT_HEADER + r"""
 inline void nax_fp8_decode4(uint p, thread bfloat16_t* out) {
-    const float2 f02 = float2(as_type<half2>(((p & 0x00800080u) << 8) | ((p & 0x007F007Fu) << 7)));
-    const uint q = p >> 8;
-    const float2 f13 = float2(as_type<half2>(((q & 0x00800080u) << 8) | ((q & 0x007F007Fu) << 7)));
-    out[0] = bfloat16_t(f02.x); out[1] = bfloat16_t(f13.x);
-    out[2] = bfloat16_t(f02.y); out[3] = bfloat16_t(f13.y);
+    float v[4];
+    fp8_decode4(p, v);
+    out[0] = bfloat16_t(v[0]); out[1] = bfloat16_t(v[1]);
+    out[2] = bfloat16_t(v[2]); out[3] = bfloat16_t(v[3]);
 }
 // Exact decode of 16 contiguous BITS-bit affine codes (2 * BITS bytes) into bfloat16_t.
 template <int BITS>
@@ -181,24 +229,22 @@ inline void nax_aff_decode8(const device uchar* p, thread bfloat16_t* out) {
     }
 }
 
-// Affine NAX accumulator: 32 output rows starting at n0, NB input vectors (RF = ceil(NB / 16)),
+// Affine NAX accumulator: 32 output rows starting at n0, NB <= 16 input vectors,
 // K split across S simdgroups. Exact per-group scale * (A @ Q^T) + bias * sum(x) in FP32.
-template <int K, int BITS, int GS, int RF, int S, int NB, typename W_PTR, typename S_PTR, typename B_PTR>
+template <int K, int BITS, int GS, int S, int NB, typename W_PTR, typename S_PTR, typename B_PTR>
 __attribute__((always_inline)) inline void aff_nax_accum(
     const device bfloat16_t* x, W_PTR w, S_PTR sc, B_PTR bi,
     int n0, int sg, int fm, int fn, int q4,
-    thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[RF][2])
+    thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
 {
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
     constexpr int GROUPS = K / GS;
     constexpr int ROW_BYTES = K * BITS / 8;
 
-    OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t) {
-        acc[t][0] = Frag::dtype_frag_t<float>(0);
-        acc[t][1] = Frag::dtype_frag_t<float>(0);
-    }
+    acc[0] = Frag::dtype_frag_t<float>(0);
+    acc[1] = Frag::dtype_frag_t<float>(0);
 
     if constexpr (GS == 32) {
         const device uchar* wrow[2][2];
@@ -206,11 +252,10 @@ __attribute__((always_inline)) inline void aff_nax_accum(
         for (int f = 0; f < 2; ++f)
             for (int i = 0; i < 2; ++i)
                 wrow[f][i] = (const device uchar*)w + ulong(n0 + 16 * f + fm + 8 * i) * ROW_BYTES + BITS * q4;
-        const device bfloat16_t* xrow[RF][2];
+        const device bfloat16_t* xrow[2];
         OMLX_NAX_UNROLL
-        for (int t = 0; t < RF; ++t)
-            for (int i = 0; i < 2; ++i)
-                xrow[t][i] = x + ulong(min(16 * t + fm + 8 * i, NB - 1)) * K + 8 * q4;
+        for (int i = 0; i < 2; ++i)
+            xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + 8 * q4;
 
         for (int g = sg; g < GROUPS; g += S) {
             bfloat16_t wq[2][2][8];
@@ -218,42 +263,34 @@ __attribute__((always_inline)) inline void aff_nax_accum(
             for (int f = 0; f < 2; ++f)
                 for (int i = 0; i < 2; ++i)
                     nax_aff_decode8<BITS>(wrow[f][i] + g * (4 * BITS), wq[f][i]);
-            Frag::dtype_frag_t<float> part[RF][2];
-            float xsum[RF][2];
-            OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t) {
-                part[t][0] = Frag::dtype_frag_t<float>(0);
-                part[t][1] = Frag::dtype_frag_t<float>(0);
-                xsum[t][0] = 0.0f; xsum[t][1] = 0.0f;
-            }
+            Frag::dtype_frag_t<float> part[2];
+            part[0] = Frag::dtype_frag_t<float>(0);
+            part[1] = Frag::dtype_frag_t<float>(0);
+            float xsum[2] = {0.0f, 0.0f};
             OMLX_NAX_UNROLL
             for (int j = 0; j < 2; ++j) {
-                Frag::dtype_frag_t<bfloat16_t> A[RF];
+                Frag::dtype_frag_t<bfloat16_t> A;
                 OMLX_NAX_UNROLL
-                for (int t = 0; t < RF; ++t)
-                    for (int i = 0; i < 2; ++i) {
-                        const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[t][i] + 32 * g + 4 * j);
-                        xsum[t][i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
-                        OMLX_NAX_UNROLL
-                        for (int c = 0; c < 4; ++c) A[t][4 * i + c] = xv[c];
-                    }
+                for (int i = 0; i < 2; ++i) {
+                    const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + 32 * g + 4 * j);
+                    xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
+                    OMLX_NAX_UNROLL
+                    for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
+                }
                 Frag::dtype_frag_t<bfloat16_t> B[2];
                 OMLX_NAX_UNROLL
                 for (int f = 0; f < 2; ++f)
                     for (int i = 0; i < 2; ++i)
                         for (int c = 0; c < 4; ++c) B[f][4 * i + c] = wq[f][i][4 * j + c];
-                OMLX_NAX_UNROLL
-                for (int t = 0; t < RF; ++t)
-                    Frag::mma(part[t][0], part[t][1], A[t], metal::false_type{}, B[0], B[1], metal::true_type{});
+                Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
             }
             OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t)
-                for (int i = 0; i < 2; ++i) {
-                    float xs = xsum[t][i];
-                    xs += simd_shuffle_xor(xs, 1u);
-                    xs += simd_shuffle_xor(xs, 8u);
-                    xsum[t][i] = xs;
-                }
+            for (int i = 0; i < 2; ++i) {
+                float xs = xsum[i];
+                xs += simd_shuffle_xor(xs, 1u);
+                xs += simd_shuffle_xor(xs, 8u);
+                xsum[i] = xs;
+            }
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f) {
                 float sc4[4], bi4[4];
@@ -263,10 +300,9 @@ __attribute__((always_inline)) inline void aff_nax_accum(
                     sc4[c] = float(sc[gi]); bi4[c] = float(bi[gi]);
                 }
                 OMLX_NAX_UNROLL
-                for (int t = 0; t < RF; ++t)
-                    for (int i = 0; i < 2; ++i)
-                        for (int c = 0; c < 4; ++c)
-                            acc[t][f][4 * i + c] = fma(sc4[c], part[t][f][4 * i + c], fma(bi4[c], xsum[t][i], acc[t][f][4 * i + c]));
+                for (int i = 0; i < 2; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        acc[f][4 * i + c] = fma(sc4[c], part[f][4 * i + c], fma(bi4[c], xsum[i], acc[f][4 * i + c]));
             }
         }
     } else { // GS == 64 or 128
@@ -276,21 +312,16 @@ __attribute__((always_inline)) inline void aff_nax_accum(
         for (int f = 0; f < 2; ++f)
             for (int i = 0; i < 2; ++i)
                 wrow[f][i] = (const device uchar*)w + ulong(n0 + 16 * f + fm + 8 * i) * ROW_BYTES + (2 * BITS) * q4;
-        const device bfloat16_t* xrow[RF][2];
+        const device bfloat16_t* xrow[2];
         OMLX_NAX_UNROLL
-        for (int t = 0; t < RF; ++t)
-            for (int i = 0; i < 2; ++i)
-                xrow[t][i] = x + ulong(min(16 * t + fm + 8 * i, NB - 1)) * K + 16 * q4;
+        for (int i = 0; i < 2; ++i)
+            xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + 16 * q4;
 
         for (int g = sg; g < GROUPS; g += S) {
-            Frag::dtype_frag_t<float> part[RF][2];
-            float xsum[RF][2];
-            OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t) {
-                part[t][0] = Frag::dtype_frag_t<float>(0);
-                part[t][1] = Frag::dtype_frag_t<float>(0);
-                xsum[t][0] = 0.0f; xsum[t][1] = 0.0f;
-            }
+            Frag::dtype_frag_t<float> part[2];
+            part[0] = Frag::dtype_frag_t<float>(0);
+            part[1] = Frag::dtype_frag_t<float>(0);
+            float xsum[2] = {0.0f, 0.0f};
             OMLX_NAX_UNROLL
             for (int sb = 0; sb < SUBS; ++sb) {
                 const int kbase = g * GS + sb * 64;
@@ -305,15 +336,14 @@ __attribute__((always_inline)) inline void aff_nax_accum(
                         }
                     OMLX_NAX_UNROLL
                     for (int j = 0; j < 4; ++j) {
-                        Frag::dtype_frag_t<bfloat16_t> A[RF];
+                        Frag::dtype_frag_t<bfloat16_t> A;
                         OMLX_NAX_UNROLL
-                        for (int t = 0; t < RF; ++t)
-                            for (int i = 0; i < 2; ++i) {
-                                const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[t][i] + kbase + 4 * j);
-                                xsum[t][i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
-                                OMLX_NAX_UNROLL
-                                for (int c = 0; c < 4; ++c) A[t][4 * i + c] = xv[c];
-                            }
+                        for (int i = 0; i < 2; ++i) {
+                            const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + kbase + 4 * j);
+                            xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
+                            OMLX_NAX_UNROLL
+                            for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
+                        }
                         Frag::dtype_frag_t<bfloat16_t> B[2];
                         OMLX_NAX_UNROLL
                         for (int f = 0; f < 2; ++f)
@@ -324,9 +354,7 @@ __attribute__((always_inline)) inline void aff_nax_accum(
                                 B[f][4 * i + 2] = bfloat16_t(float(u[2]));
                                 B[f][4 * i + 3] = bfloat16_t(float(u[3]));
                             }
-                        OMLX_NAX_UNROLL
-                        for (int t = 0; t < RF; ++t)
-                            Frag::mma(part[t][0], part[t][1], A[t], metal::false_type{}, B[0], B[1], metal::true_type{});
+                        Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
                     }
                 } else if constexpr (BITS == 4) {
                     uint2 wv[2][2];
@@ -336,15 +364,14 @@ __attribute__((always_inline)) inline void aff_nax_accum(
                             wv[f][i] = *(const device uint2*)(wrow[f][i] + woff);
                     OMLX_NAX_UNROLL
                     for (int j = 0; j < 4; ++j) {
-                        Frag::dtype_frag_t<bfloat16_t> A[RF];
+                        Frag::dtype_frag_t<bfloat16_t> A;
                         OMLX_NAX_UNROLL
-                        for (int t = 0; t < RF; ++t)
-                            for (int i = 0; i < 2; ++i) {
-                                const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[t][i] + kbase + 4 * j);
-                                xsum[t][i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
-                                OMLX_NAX_UNROLL
-                                for (int c = 0; c < 4; ++c) A[t][4 * i + c] = xv[c];
-                            }
+                        for (int i = 0; i < 2; ++i) {
+                            const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + kbase + 4 * j);
+                            xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
+                            OMLX_NAX_UNROLL
+                            for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
+                        }
                         Frag::dtype_frag_t<bfloat16_t> B[2];
                         OMLX_NAX_UNROLL
                         for (int f = 0; f < 2; ++f)
@@ -355,9 +382,7 @@ __attribute__((always_inline)) inline void aff_nax_accum(
                                 for (int c = 0; c < 4; ++c)
                                     B[f][4 * i + c] = bfloat16_t(float((word >> (sh0 + 4 * c)) & 15u));
                             }
-                        OMLX_NAX_UNROLL
-                        for (int t = 0; t < RF; ++t)
-                            Frag::mma(part[t][0], part[t][1], A[t], metal::false_type{}, B[0], B[1], metal::true_type{});
+                        Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
                     }
                 } else {
                     bfloat16_t wq[2][2][16];
@@ -367,34 +392,30 @@ __attribute__((always_inline)) inline void aff_nax_accum(
                             nax_aff_decode16<BITS>(wrow[f][i] + woff, wq[f][i]);
                     OMLX_NAX_UNROLL
                     for (int j = 0; j < 4; ++j) {
-                        Frag::dtype_frag_t<bfloat16_t> A[RF];
+                        Frag::dtype_frag_t<bfloat16_t> A;
                         OMLX_NAX_UNROLL
-                        for (int t = 0; t < RF; ++t)
-                            for (int i = 0; i < 2; ++i) {
-                                const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[t][i] + kbase + 4 * j);
-                                xsum[t][i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
-                                OMLX_NAX_UNROLL
-                                for (int c = 0; c < 4; ++c) A[t][4 * i + c] = xv[c];
-                            }
+                        for (int i = 0; i < 2; ++i) {
+                            const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + kbase + 4 * j);
+                            xsum[i] += (float(xv[0]) + float(xv[1])) + (float(xv[2]) + float(xv[3]));
+                            OMLX_NAX_UNROLL
+                            for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
+                        }
                         Frag::dtype_frag_t<bfloat16_t> B[2];
                         OMLX_NAX_UNROLL
                         for (int f = 0; f < 2; ++f)
                             for (int i = 0; i < 2; ++i)
                                 for (int c = 0; c < 4; ++c) B[f][4 * i + c] = wq[f][i][4 * j + c];
-                        OMLX_NAX_UNROLL
-                        for (int t = 0; t < RF; ++t)
-                            Frag::mma(part[t][0], part[t][1], A[t], metal::false_type{}, B[0], B[1], metal::true_type{});
+                        Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
                     }
                 }
             }
             OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t)
-                for (int i = 0; i < 2; ++i) {
-                    float xs = xsum[t][i];
-                    xs += simd_shuffle_xor(xs, 1u);
-                    xs += simd_shuffle_xor(xs, 8u);
-                    xsum[t][i] = xs;
-                }
+            for (int i = 0; i < 2; ++i) {
+                float xs = xsum[i];
+                xs += simd_shuffle_xor(xs, 1u);
+                xs += simd_shuffle_xor(xs, 8u);
+                xsum[i] = xs;
+            }
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f) {
                 float sc4[4], bi4[4];
@@ -404,10 +425,9 @@ __attribute__((always_inline)) inline void aff_nax_accum(
                     sc4[c] = float(sc[gi]); bi4[c] = float(bi[gi]);
                 }
                 OMLX_NAX_UNROLL
-                for (int t = 0; t < RF; ++t)
-                    for (int i = 0; i < 2; ++i)
-                        for (int c = 0; c < 4; ++c)
-                            acc[t][f][4 * i + c] = fma(sc4[c], part[t][f][4 * i + c], fma(bi4[c], xsum[t][i], acc[t][f][4 * i + c]));
+                for (int i = 0; i < 2; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        acc[f][4 * i + c] = fma(sc4[c], part[f][4 * i + c], fma(bi4[c], xsum[i], acc[f][4 * i + c]));
             }
         }
     }
@@ -415,15 +435,16 @@ __attribute__((always_inline)) inline void aff_nax_accum(
 
 // MXFP8 NAX accumulator (group_size = 32): supports both dense (x_stride = K, x_off = 0)
 // and grouped projections like wo_a (x_stride = G * K, x_off = grp * K).
-template <int K, int RF, int S, int NB, typename W_PTR, typename S_PTR>
+template <int K, int S, int NB, typename W_PTR, typename S_PTR>
 __attribute__((always_inline)) inline void mxfp8_nax_accum(
     const device bfloat16_t* x, W_PTR w, S_PTR sc,
     int n0, int sg, int fm, int fn, int q4,
     ulong x_stride, ulong x_off,
-    thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[RF][2])
+    thread omlx_nax::BaseNAXFrag::dtype_frag_t<float> (&acc)[2])
 {
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
     constexpr int GROUPS = K / 32;
 
     const device uchar* wrow[2][2];
@@ -431,17 +452,13 @@ __attribute__((always_inline)) inline void mxfp8_nax_accum(
     for (int f = 0; f < 2; ++f)
         for (int i = 0; i < 2; ++i)
             wrow[f][i] = (const device uchar*)w + ulong(n0 + 16 * f + fm + 8 * i) * K + 8 * q4;
-    const device bfloat16_t* xrow[RF][2];
+    const device bfloat16_t* xrow[2];
     OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t)
-        for (int i = 0; i < 2; ++i)
-            xrow[t][i] = x + ulong(min(16 * t + fm + 8 * i, NB - 1)) * x_stride + x_off + 8 * q4;
+    for (int i = 0; i < 2; ++i)
+        xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * x_stride + x_off + 8 * q4;
 
-    OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t) {
-        acc[t][0] = Frag::dtype_frag_t<float>(0);
-        acc[t][1] = Frag::dtype_frag_t<float>(0);
-    }
+    acc[0] = Frag::dtype_frag_t<float>(0);
+    acc[1] = Frag::dtype_frag_t<float>(0);
 
     for (int g = sg; g < GROUPS; g += S) {
         uint2 wv[2][2];
@@ -449,22 +466,18 @@ __attribute__((always_inline)) inline void mxfp8_nax_accum(
         for (int f = 0; f < 2; ++f)
             for (int i = 0; i < 2; ++i)
                 wv[f][i] = *(const device uint2*)(wrow[f][i] + g * 32);
-        Frag::dtype_frag_t<float> part[RF][2];
-        OMLX_NAX_UNROLL
-        for (int t = 0; t < RF; ++t) {
-            part[t][0] = Frag::dtype_frag_t<float>(0);
-            part[t][1] = Frag::dtype_frag_t<float>(0);
-        }
+        Frag::dtype_frag_t<float> part[2];
+        part[0] = Frag::dtype_frag_t<float>(0);
+        part[1] = Frag::dtype_frag_t<float>(0);
         OMLX_NAX_UNROLL
         for (int j = 0; j < 2; ++j) {
-            Frag::dtype_frag_t<bfloat16_t> A[RF];
+            Frag::dtype_frag_t<bfloat16_t> A;
             OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t)
-                for (int i = 0; i < 2; ++i) {
-                    const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[t][i] + 32 * g + 4 * j);
-                    OMLX_NAX_UNROLL
-                    for (int c = 0; c < 4; ++c) A[t][4 * i + c] = xv[c];
-                }
+            for (int i = 0; i < 2; ++i) {
+                const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + 32 * g + 4 * j);
+                OMLX_NAX_UNROLL
+                for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
+            }
             Frag::dtype_frag_t<bfloat16_t> B[2];
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f)
@@ -474,9 +487,7 @@ __attribute__((always_inline)) inline void mxfp8_nax_accum(
                     OMLX_NAX_UNROLL
                     for (int c = 0; c < 4; ++c) B[f][4 * i + c] = tmp[c];
                 }
-            OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t)
-                Frag::mma(part[t][0], part[t][1], A[t], metal::false_type{}, B[0], B[1], metal::true_type{});
+            Frag::mma(part[0], part[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
         }
         OMLX_NAX_UNROLL
         for (int f = 0; f < 2; ++f) {
@@ -484,18 +495,17 @@ __attribute__((always_inline)) inline void mxfp8_nax_accum(
             OMLX_NAX_UNROLL
             for (int c = 0; c < 4; ++c) {
                 const ulong gi = ulong(n0 + 16 * f + fn + c) * GROUPS + g;
-                sc4[c] = nax_e8m0(sc[gi]) * 256.0f;
+                sc4[c] = e8m0(sc[gi]) * 256.0f;
             }
             OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t)
-                for (int i = 0; i < 2; ++i)
-                    for (int c = 0; c < 4; ++c)
-                        acc[t][f][4 * i + c] += part[t][f][4 * i + c] * sc4[c];
+            for (int i = 0; i < 2; ++i)
+                for (int c = 0; c < 4; ++c)
+                    acc[f][4 * i + c] += part[f][4 * i + c] * sc4[c];
         }
     }
 }
 
-// Reduce S K-split accumulators for tile t into simdgroup 0.
+// Reduce S K-split accumulators into simdgroup 0.
 template <int S>
 __attribute__((always_inline)) inline void nax_reduce_tile(
     int sg, uint lane,
@@ -527,11 +537,11 @@ def _nax_role_macros(roles):
     lines = []
     for role, (mode, bits, gs) in roles:
         if mode == "affine":
-            call = f"aff_nax_accum<K_, {bits}, {gs}, RF_, S_, NB_>(x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_)"
+            call = f"aff_nax_accum<K_, {bits}, {gs}, S_, NB_>(x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_)"
         else:
-            call = "mxfp8_nax_accum<K_, RF_, S_, NB_>(x_, w_, s_, n0_, sg_, fm_, fn_, q4_, ulong(K_), 0ul, acc_)"
+            call = "mxfp8_nax_accum<K_, S_, NB_>(x_, w_, s_, n0_, sg_, fm_, fn_, q4_, ulong(K_), 0ul, acc_)"
         lines.append(
-            f"#define {role}_NAX(K_, RF_, S_, NB_, x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_) {call}"
+            f"#define {role}_NAX(K_, S_, NB_, x_, w_, s_, b_, n0_, sg_, fm_, fn_, q4_, acc_) {call}"
         )
     return "\n".join(lines) + "\n"
 
@@ -548,30 +558,27 @@ _GEMV_PAIR_SOURCE = r"""
     const int n0 = in_b ? (n0_all - NA) : n0_all;
     const int N_CUR = in_b ? NB_ROWS : NA;
 
-    Frag::dtype_frag_t<float> acc[RF][2];
+    Frag::dtype_frag_t<float> acc[2];
     if (in_b) {
-        B_NAX(K, RF, S, NB, x, wb, sb, bb, n0, sg, fm, fn, q4, acc);
+        B_NAX(K, S, NB, x, wb, sb, bb, n0, sg, fm, fn, q4, acc);
     } else {
-        A_NAX(K, RF, S, NB, x, wa, sa, ba, n0, sg, fm, fn, q4, acc);
+        A_NAX(K, S, NB, x, wa, sa, ba, n0, sg, fm, fn, q4, acc);
     }
 
     threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
-    OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t) {
-        nax_reduce_tile<S>(sg, lane, acc[t], red);
-        if (sg == 0) {
-            OMLX_NAX_UNROLL
-            for (int i = 0; i < 2; ++i) {
-                const int r = 16 * t + fm + 8 * i;
-                if (r < NB) {
-                    const ulong base = ulong(r) * N_CUR + n0 + fn;
-                    OMLX_NAX_UNROLL
-                    for (int f = 0; f < 2; ++f)
-                        for (int c = 0; c < 4; ++c) {
-                            if (in_b) nax_store_aq(yb[base + 16 * f + c], acc[t][f][4 * i + c]);
-                            else nax_store_aq(ya[base + 16 * f + c], acc[t][f][4 * i + c]);
-                        }
-                }
+    nax_reduce_tile<S>(sg, lane, acc, red);
+    if (sg == 0) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int r = fm + 8 * i;
+            if (r < NB) {
+                const ulong base = ulong(r) * N_CUR + n0 + fn;
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f)
+                    for (int c = 0; c < 4; ++c) {
+                        if (in_b) store_aq(yb[base + 16 * f + c], acc[f][4 * i + c]);
+                        else store_aq(ya[base + 16 * f + c], acc[f][4 * i + c]);
+                    }
             }
         }
     }
@@ -586,35 +593,32 @@ _WQB_ROPE_SOURCE = r"""
     const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
     const int n0 = int(threadgroup_position_in_grid.x) * 32;
 
-    Frag::dtype_frag_t<float> acc[RF][2];
-    W_NAX(K, RF, S, NB, x, w, sc, bi, n0, sg, fm, fn, q4, acc);
+    Frag::dtype_frag_t<float> acc[2];
+    W_NAX(K, S, NB, x, w, sc, bi, n0, sg, fm, fn, q4, acc);
 
     threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
-    OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t) {
-        nax_reduce_tile<S>(sg, lane, acc[t], red);
-        if (sg == 0) {
-            OMLX_NAX_UNROLL
-            for (int i = 0; i < 2; ++i) {
-                const int r = 16 * t + fm + 8 * i;
-                if (r < NB) {
-                    device bfloat16_t* yp = y + ulong(r) * N + n0 + fn;
-                    OMLX_NAX_UNROLL
-                    for (int f = 0; f < 2; ++f)
-                        for (int pr = 0; pr < 2; ++pr) {
-                            float a = float(bfloat16_t(acc[t][f][4 * i + 2 * pr]));
-                            float cv = float(bfloat16_t(acc[t][f][4 * i + 2 * pr + 1]));
-                            const uint d = uint(n0 + 16 * f + fn + 2 * pr) % uint(HD);
-                            if (d >= uint(HD - RD)) {
-                                const uint p = (d - uint(HD - RD)) / 2;
-                                const float cs = cosv[r * (RD / 2) + p], sn = sinv[r * (RD / 2) + p];
-                                const float ra = a * cs - cv * sn, rc = a * sn + cv * cs;
-                                a = ra; cv = rc;
-                            }
-                            yp[16 * f + 2 * pr] = bfloat16_t(a);
-                            yp[16 * f + 2 * pr + 1] = bfloat16_t(cv);
+    nax_reduce_tile<S>(sg, lane, acc, red);
+    if (sg == 0) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int r = fm + 8 * i;
+            if (r < NB) {
+                device bfloat16_t* yp = y + ulong(r) * N + n0 + fn;
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f)
+                    for (int pr = 0; pr < 2; ++pr) {
+                        float a = float(bfloat16_t(acc[f][4 * i + 2 * pr]));
+                        float cv = float(bfloat16_t(acc[f][4 * i + 2 * pr + 1]));
+                        const uint d = uint(n0 + 16 * f + fn + 2 * pr) % uint(HD);
+                        if (d >= uint(HD - RD)) {
+                            const uint p = (d - uint(HD - RD)) / 2;
+                            const float cs = cosv[r * (RD / 2) + p], sn = sinv[r * (RD / 2) + p];
+                            const float ra = a * cs - cv * sn, rc = a * sn + cv * cs;
+                            a = ra; cv = rc;
                         }
-                }
+                        yp[16 * f + 2 * pr] = bfloat16_t(a);
+                        yp[16 * f + 2 * pr + 1] = bfloat16_t(cv);
+                    }
             }
         }
     }
@@ -630,32 +634,27 @@ _WOA_SOURCE = r"""
     const int n0 = int(threadgroup_position_in_grid.x) * 32;
     const int grp = n0 / R;
 
-    Frag::dtype_frag_t<float> acc[RF][2];
-    mxfp8_nax_accum<K, RF, S, NB>(x, w, sc, n0, sg, fm, fn, q4, ulong(G * K), ulong(grp * K), acc);
+    Frag::dtype_frag_t<float> acc[2];
+    mxfp8_nax_accum<K, S, NB>(x, w, sc, n0, sg, fm, fn, q4, ulong(G * K), ulong(grp * K), acc);
 
     threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
     threadgroup float yb[16][32];
-    OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t) {
-        nax_reduce_tile<S>(sg, lane, acc[t], red);
-        if (sg == 0) {
-            OMLX_NAX_UNROLL
-            for (int i = 0; i < 2; ++i) {
-                const int lr = fm + 8 * i;
-                if (16 * t + lr < NB)
-                    for (int f = 0; f < 2; ++f)
-                        for (int c = 0; c < 4; ++c)
-                            yb[lr][16 * f + fn + c] = float(bfloat16_t(acc[t][f][4 * i + c]));
-            }
+    nax_reduce_tile<S>(sg, lane, acc, red);
+    if (sg == 0) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int lr = fm + 8 * i;
+            if (lr < NB)
+                for (int f = 0; f < 2; ++f)
+                    for (int c = 0; c < 4; ++c)
+                        yb[lr][16 * f + fn + c] = float(bfloat16_t(acc[f][4 * i + c]));
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const int rows_t = min(16, NB - 16 * t);
-        for (int lr = sg; lr < rows_t; lr += S) {
-            const float yv = yb[lr][lane];
-            const float s = nax_act_scale(max(simd_max(abs(yv)), 1e-4f));
-            nax_store_aq(yq[ulong(16 * t + lr) * (G * R) + n0 + lane], nax_act_quant_value(yv, s));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int lr = sg; lr < NB; lr += S) {
+        const float yv = yb[lr][lane];
+        const float s = act_scale(max(simd_max(abs(yv)), 1e-4f));
+        store_aq(yq[ulong(lr) * (G * R) + n0 + lane], act_quant_value(yv, s));
     }
 """
 
@@ -668,25 +667,22 @@ _SHARED_DOWN_SOURCE = r"""
     const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
     const int n0 = int(threadgroup_position_in_grid.x) * 32;
 
-    Frag::dtype_frag_t<float> acc[RF][2];
-    S2_NAX(INTER, RF, S, NB, hqs, sw2, ss2, sb2, n0, sg, fm, fn, q4, acc);
+    Frag::dtype_frag_t<float> acc[2];
+    S2_NAX(INTER, S, NB, hqs, sw2, ss2, sb2, n0, sg, fm, fn, q4, acc);
 
     threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
-    OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t) {
-        nax_reduce_tile<S>(sg, lane, acc[t], red);
-        if (sg == 0) {
-            OMLX_NAX_UNROLL
-            for (int i = 0; i < 2; ++i) {
-                const int r = 16 * t + fm + 8 * i;
-                if (r < NB) {
-                    const ulong base = ulong(r) * DIM + n0 + fn;
-                    OMLX_NAX_UNROLL
-                    for (int f = 0; f < 2; ++f)
-                        for (int c = 0; c < 4; ++c)
-                            out[base + 16 * f + c] = bfloat16_t(
-                                partial[base + 16 * f + c] + float(bfloat16_t(acc[t][f][4 * i + c])));
-                }
+    nax_reduce_tile<S>(sg, lane, acc, red);
+    if (sg == 0) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int r = fm + 8 * i;
+            if (r < NB) {
+                const ulong base = ulong(r) * DIM + n0 + fn;
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f)
+                    for (int c = 0; c < 4; ++c)
+                        out[base + 16 * f + c] = bfloat16_t(
+                            partial[base + 16 * f + c] + float(bfloat16_t(acc[f][4 * i + c])));
             }
         }
     }
@@ -701,13 +697,14 @@ _SWIGLU_AQ_SOURCE = r"""
     const float lim = limit[0];
     if (lim > 0.0f) { up = clamp(up, -lim, lim); gate = min(gate, lim); }
     const float y = float(bfloat16_t(gate / (1.0f + metal::precise::exp(-gate)) * up));
-    const float s = nax_act_scale(max(simd_max(abs(y)), 1e-4f));
-    hqs[idx] = bfloat16_t(nax_act_quant_value(y, s));
+    const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
+    hqs[idx] = bfloat16_t(act_quant_value(y, s));
 """
 
 _HEAD_BF16_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
+    static_assert(NB >= 1 && NB <= 16, "NB must fit in one 16-row NAX tile");
     constexpr int GROUPS = K / 64;
     const int sg = int(simdgroup_index_in_threadgroup);
     const uint lane = thread_index_in_simdgroup;
@@ -720,30 +717,25 @@ _HEAD_BF16_SOURCE = r"""
     for (int f = 0; f < 2; ++f)
         for (int i = 0; i < 2; ++i)
             wrow[f][i] = w + ulong(n0 + 16 * f + fm + 8 * i) * K + 16 * q4;
-    const device bfloat16_t* xrow[RF][2];
+    const device bfloat16_t* xrow[2];
     OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t)
-        for (int i = 0; i < 2; ++i)
-            xrow[t][i] = x + ulong(min(16 * t + fm + 8 * i, NB - 1)) * K + 16 * q4;
+    for (int i = 0; i < 2; ++i)
+        xrow[i] = x + ulong(min(fm + 8 * i, NB - 1)) * K + 16 * q4;
 
-    Frag::dtype_frag_t<float> acc[RF][2];
-    OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t) {
-        acc[t][0] = Frag::dtype_frag_t<float>(0);
-        acc[t][1] = Frag::dtype_frag_t<float>(0);
-    }
+    Frag::dtype_frag_t<float> acc[2];
+    acc[0] = Frag::dtype_frag_t<float>(0);
+    acc[1] = Frag::dtype_frag_t<float>(0);
 
     for (int g = sg; g < GROUPS; g += S) {
         OMLX_NAX_UNROLL
         for (int j = 0; j < 4; ++j) {
-            Frag::dtype_frag_t<bfloat16_t> A[RF];
+            Frag::dtype_frag_t<bfloat16_t> A;
             OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t)
-                for (int i = 0; i < 2; ++i) {
-                    const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[t][i] + 64 * g + 4 * j);
-                    OMLX_NAX_UNROLL
-                    for (int c = 0; c < 4; ++c) A[t][4 * i + c] = xv[c];
-                }
+            for (int i = 0; i < 2; ++i) {
+                const vec<bfloat16_t, 4> xv = *(const device vec<bfloat16_t, 4>*)(xrow[i] + 64 * g + 4 * j);
+                OMLX_NAX_UNROLL
+                for (int c = 0; c < 4; ++c) A[4 * i + c] = xv[c];
+            }
             Frag::dtype_frag_t<bfloat16_t> B[2];
             OMLX_NAX_UNROLL
             for (int f = 0; f < 2; ++f)
@@ -752,27 +744,22 @@ _HEAD_BF16_SOURCE = r"""
                     OMLX_NAX_UNROLL
                     for (int c = 0; c < 4; ++c) B[f][4 * i + c] = wv[c];
                 }
-            OMLX_NAX_UNROLL
-            for (int t = 0; t < RF; ++t)
-                Frag::mma(acc[t][0], acc[t][1], A[t], metal::false_type{}, B[0], B[1], metal::true_type{});
+            Frag::mma(acc[0], acc[1], A, metal::false_type{}, B[0], B[1], metal::true_type{});
         }
     }
 
     threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
-    OMLX_NAX_UNROLL
-    for (int t = 0; t < RF; ++t) {
-        nax_reduce_tile<S>(sg, lane, acc[t], red);
-        if (sg == 0) {
-            OMLX_NAX_UNROLL
-            for (int i = 0; i < 2; ++i) {
-                const int r = 16 * t + fm + 8 * i;
-                if (r < NB) {
-                    device float* yp = y + ulong(r) * N + n0 + fn;
-                    OMLX_NAX_UNROLL
-                    for (int f = 0; f < 2; ++f)
-                        for (int c = 0; c < 4; ++c)
-                            yp[16 * f + c] = acc[t][f][4 * i + c];
-                }
+    nax_reduce_tile<S>(sg, lane, acc, red);
+    if (sg == 0) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int r = fm + 8 * i;
+            if (r < NB) {
+                device float* yp = y + ulong(r) * N + n0 + fn;
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f)
+                    for (int c = 0; c < 4; ++c)
+                        yp[16 * f + c] = acc[f][4 * i + c];
             }
         }
     }
@@ -782,7 +769,7 @@ _HEAD_BF16_SOURCE = r"""
 @cache
 def _pair_kernel(formats):
     header = _HEADER + _nax_role_macros(zip(("A", "B"), formats))
-    tag = DM.format_tag(formats)
+    tag = format_tag(formats)
     return mx.fast.metal_kernel(
         name=f"v41_decode_gemv_fp8_nax_{tag}",
         input_names=["x", "wa", "sa", "ba", "wb", "sb", "bb"],
@@ -795,7 +782,7 @@ def _pair_kernel(formats):
 @cache
 def _wqb_kernel(fmt):
     header = _HEADER + _nax_role_macros((("W", fmt),))
-    tag = DM.format_tag((fmt,))
+    tag = format_tag((fmt,))
     return mx.fast.metal_kernel(
         name=f"v41_decode_wqb_rope_nax_{tag}",
         input_names=["x", "w", "sc", "bi", "cosv", "sinv"],
@@ -819,7 +806,7 @@ def _woa_kernel():
 @cache
 def _shared_down_kernel(fmt):
     header = _HEADER + _nax_role_macros((("S2", fmt),))
-    tag = DM.format_tag((fmt,))
+    tag = format_tag((fmt,))
     return mx.fast.metal_kernel(
         name=f"v41_decode_moe_down_shared_nax_{tag}",
         input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
@@ -862,14 +849,18 @@ def _dummy(dtype):
     return a
 
 
+def _biases(p):
+    return p.biases if "biases" in p else _dummy(mx.float32)
+
+
 def raw_weight_format(p):
-    """Like ``decode_moe.weight_format``, but also accepts ``quantize_input=False``
-    projections (e.g. ``indexer.weights_proj``) whose inputs are already bf16."""
+    """Like decode_moe.weight_format, but also accepts quantize_input=False
+    projections (e.g. compressor and indexer weights) whose inputs are bf16."""
     mode = getattr(p, "mode", None)
     if p is None:
         return None
     if mode == "mxfp8":
-        return DM.MXFP8 if p.group_size == 32 and "biases" not in p else None
+        return MXFP8 if p.group_size == 32 and "biases" not in p else None
     if (
         mode == "affine"
         and p.bits in (2, 3, 4, 5, 6, 8)
@@ -883,7 +874,7 @@ def raw_weight_format(p):
 
 
 def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
-    """One or two projections on NAX: ``x`` [NB, K] -> (ya [NB, NA], yb [NB, NB_ROWS] or None)."""
+    """One or two projections on NAX: x [NB, K] -> (ya [NB, NA], yb [NB, NB_ROWS] or None)."""
     nb_vecs = int(x.shape[0])
     na, k = int(a.weight.shape[0]), int(a.input_dims)
     nb_rows = 0 if b is None else int(b.weight.shape[0])
@@ -892,16 +883,15 @@ def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
     formats = (fa, fb)
     groups = k // max(fa[2], fb[2])
     s = _k_split(na + nb_rows, groups)
-    rf = -(-nb_vecs // 16)
-    dummy = (_dummy(mx.uint32), _dummy(a.scales.dtype), _dummy(DM._biases(a).dtype))
+    dummy = (_dummy(mx.uint32), _dummy(a.scales.dtype), _dummy(_biases(a).dtype))
     inputs = [
         mx.contiguous(_as_bf16(x)),
-        a.weight, a.scales, DM._biases(a),
-        *((b.weight, b.scales, DM._biases(b)) if b is not None else dummy),
+        a.weight, a.scales, _biases(a),
+        *((b.weight, b.scales, _biases(b)) if b is not None else dummy),
     ]
     ya, yb = _pair_kernel(formats)(
         inputs=inputs,
-        template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("NB", nb_vecs), ("RF", rf), ("S", s)],
+        template=[("NA", na), ("NB_ROWS", nb_rows), ("K", k), ("NB", nb_vecs), ("S", s)],
         grid=((na + nb_rows) // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * na,), (nb_vecs * nb_rows if b is not None else 1,)],
@@ -914,12 +904,11 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     """wq_b + RoPE epilogue on NAX."""
     nb_vecs = int(qrq.shape[0])
     nq, k = c.n_heads * c.head_dim, c.q_lora_rank
-    fmt = DM.weight_format(att.wq_b)
+    fmt = raw_weight_format(att.wq_b)
     s = _k_split(nq, k // fmt[2])
-    rf = -(-nb_vecs // 16)
     return _wqb_kernel(fmt)(
-        inputs=[mx.contiguous(_as_bf16(qrq)), att.wq_b.weight, att.wq_b.scales, DM._biases(att.wq_b), cos, sin],
-        template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("RF", rf), ("S", s)],
+        inputs=[mx.contiguous(_as_bf16(qrq)), att.wq_b.weight, att.wq_b.scales, _biases(att.wq_b), cos, sin],
+        template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],
         grid=(nq // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * nq,)],
@@ -933,10 +922,9 @@ def woa_nax(oq, wq, ws, c, out_dtype=mx.bfloat16):
     rows = c.o_groups * c.o_lora_rank
     k = c.n_heads * c.head_dim // c.o_groups
     s = _k_split(rows, k // 32)
-    rf = -(-nb_vecs // 16)
     return _woa_kernel()(
         inputs=[mx.contiguous(_as_bf16(oq)), wq, ws],
-        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", nb_vecs), ("RF", rf), ("S", s)],
+        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", nb_vecs), ("S", s)],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * rows,)],
@@ -963,12 +951,11 @@ def shared_down_nax(hqs, partial, shared, c):
     """Shared expert w2 + routed partial sum -> bf16 [NB, DIM]."""
     nb_vecs = int(hqs.shape[0])
     dim, inter = c.dim, c.moe_inter_dim
-    fmt = DM.weight_format(shared.w2)
+    fmt = raw_weight_format(shared.w2)
     s = _k_split(dim, inter // fmt[2])
-    rf = -(-nb_vecs // 16)
     return _shared_down_kernel(fmt)(
-        inputs=[mx.contiguous(_as_bf16(hqs)), partial, shared.w2.weight, shared.w2.scales, DM._biases(shared.w2)],
-        template=[("DIM", dim), ("INTER", inter), ("NB", nb_vecs), ("RF", rf), ("S", s)],
+        inputs=[mx.contiguous(_as_bf16(hqs)), partial, shared.w2.weight, shared.w2.scales, _biases(shared.w2)],
+        template=[("DIM", dim), ("INTER", inter), ("NB", nb_vecs), ("S", s)],
         grid=(dim // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * dim,)],
@@ -977,11 +964,10 @@ def shared_down_nax(hqs, partial, shared, c):
 
 
 def head_bf16_nax(x, weight):
-    """BF16 vocabulary head with FP32 accumulation/output on NAX for 1..48 rows.
+    """BF16 vocabulary head with FP32 accumulation/output on NAX for 1..MAX_ROWS rows.
 
-    Processes up to 16 rows per tile (and 17..48 rows in 2-3 tiles) with a
-    shape-only K split, so every row gets bit-identical FP32 logits across all
-    decode, draft, and verify row counts (1..48) at ~1.4 ms for 152K vocab.
+    Uses a shape-only K split, so every row gets bit-identical FP32 logits across
+    all decode, draft, and verify row counts (1..MAX_ROWS).
     """
     rows, width = int(weight.shape[0]), int(weight.shape[1])
     nb_vecs = x.size // width
@@ -989,17 +975,16 @@ def head_bf16_nax(x, weight):
         not nax_enabled()
         or x.dtype != mx.bfloat16
         or weight.dtype != mx.bfloat16
-        or not 1 <= nb_vecs <= 48
+        or not 1 <= nb_vecs <= MAX_ROWS
         or rows < 4096
         or rows % 32 != 0
         or width % 64 != 0
     ):
         return None
     s = _k_split(rows, width // 64)
-    rf = -(-nb_vecs // 16)
     return _head_bf16_kernel()(
         inputs=[mx.contiguous(x.reshape(nb_vecs, width)), weight],
-        template=[("N", rows), ("K", width), ("NB", nb_vecs), ("RF", rf), ("S", s)],
+        template=[("N", rows), ("K", width), ("NB", nb_vecs), ("S", s)],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(*x.shape[:-1], rows)],
@@ -1008,11 +993,9 @@ def head_bf16_nax(x, weight):
 
 
 # ---- Fused 1-pass M5 NAX sparse attention (scores + online softmax + PV) ------------------
-# DeepSeek V4.1 is MQA (1 KV head shared across 64 Q heads, D=512). The classic split
-# kernels in decode_layer.py decode every KV row 8 times in scores and 8 more times in PV
-# (16x total) and materialize S [B, H, NB, 64] in device memory. Below, each threadgroup owns
+# DeepSeek V4.1 is MQA (1 KV head shared across 64 Q heads, D=512). Each threadgroup owns
 # 32 Q heads and one 128-key block (8 sub-blocks of 16 keys): all 256 threads decode 16 KV
-# rows ONCE into 16 KB of threadgroup bfloat16 (exact for FP8*e8m0 window rows and FP4*FP8
+# rows once into 16 KB of threadgroup bfloat16 (exact for FP8*e8m0 window rows and FP4*FP8
 # compressed rows), run Q @ K^T and bf16(P) @ V on NAX 16x32x16 tiles with online softmax,
 # and emit per-block (PV, DEN, BMAX) for a local-max FlashDecoding merge. Every query runs
 # identically at B = 1 and inside any batched decode or verify step.
@@ -1282,35 +1265,28 @@ _O_MERGE_LOCAL_SOURCE = r"""
 
 @cache
 def _attn_block_kernel():
-    from . import decode_layer as DL
-    from .packed_attention import _READ
-
     return mx.fast.metal_kernel(
         name="v41_decode_attn_block_nax",
         input_names=["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
         output_names=["PV_all", "DEN_all", "BMAX_all"],
         source=_ATTN_BLOCK_NAX_SOURCE,
-        header=NAX_TILE_HEADER + _READ + DL._HEADER + _ATTN_BLOCK_KV_HELPER,
+        header=NAX_TILE_HEADER + _READ + ACT_QUANT_HEADER + _ATTN_BLOCK_KV_HELPER,
     )
 
 
 @cache
 def _o_merge_local_kernel():
-    from . import decode_layer as DL
-
     return mx.fast.metal_kernel(
         name="v41_decode_o_merge_local_nax",
         input_names=["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
         output_names=["oq_all"],
         source=_O_MERGE_LOCAL_SOURCE,
-        header=DL._HEADER,
+        header=ACT_QUANT_HEADER,
     )
 
 
-ATTN_BLOCK_KEYS = 128
-
-
 def sparse_attention_supported(h, d):
+    """Whether fused 1-pass NAX sparse attention supports this head layout."""
     return nax_enabled() and h % 32 == 0 and d == 512
 
 

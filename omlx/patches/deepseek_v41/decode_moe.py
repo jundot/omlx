@@ -26,60 +26,9 @@ from functools import cache
 
 import mlx.core as mx
 
-_HEADER = r"""
-#include <metal_simdgroup_matrix>
-constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-                                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-inline float e8m0(uchar s) { return s == 0 ? 0x1p-127f : as_type<float>(uint(s) << 23); }
-inline float e4m3(uint code) {
-    const uint a = code & 127u, e = a >> 3, m = a & 7u;
-    const float v = e == 0 ? float(m) * 0x1p-9f : as_type<float>(((e + 120u) << 23) | (m << 20));
-    return (code & 128u) ? -v : v;
-}
-// act_quant scale for an amax already floored at 1e-4 (kernel.py fast_round_scale).
-inline float act_scale(float amax) {
-    const uint b = as_type<uint>(amax * (1.0f / 448.0f));
-    const int e = int((b >> 23) & 0xFFu) - 127 + int((b & 0x7FFFFFu) != 0u);
-    return as_type<float>(uint(e + 127) << 23);
-}
-// E4M3FN round-to-nearest-even of a value already clamped to [-448, 448].
-inline float round_e4m3(float v) {
-    const float a = abs(v);
-    const int step_e = max(int((as_type<uint>(a) >> 23) & 0xFFu) - 127 - 3, -9);
-    const float step = as_type<float>(uint(step_e + 127) << 23);
-    const float q = min(rint(a / step) * step, 448.0f);
-    return v < 0.0f ? -q : q;
-}
-// One act_quant(inplace) element: x / s clamped, cast to fp8, times s, cast to bf16.
-inline float act_quant_value(float x, float s) {
-    return float(bfloat16_t(round_e4m3(clamp(x / s, -448.0f, 448.0f)) * s));
-}
-inline void store_aq(device float& dst, float v) { dst = v; }
-inline void store_aq(device bfloat16_t& dst, float v) { dst = bfloat16_t(v); }
-// Exact FP8 E4M3 / FP4 E2M1 decode via fp16 bit patterns: shifting the code's exponent and
-// mantissa bits into an fp16 encoding gives value * 2^-8 (E4M3) or value * 2^-14 (E2M1) for
-// normal and subnormal codes alike. Products with act_quant-ed inputs (<= 4 significant bits,
-// magnitude >= 2^-31) are exact in fp32 either way, and multiplying the group partial by 2^8 /
-// 2^14 before the e8m0 scale is exact (no overflow or underflow at these magnitudes), so the
-// per-group partial equals the reference's partial * scale for the same summation order.
-// Codes are decoded two at a time: two codes 16 bits apart in a packed word become the two
-// fp16 halves of one half2 with the same 32-bit masks and shifts, half the integer work of
-// decoding them one by one (decode issue bounds these GEMVs: B=1..8 decode +4..9%).
-// v[j] = E2M1 code j (bits 4j..4j+3) of p, times 2^-14.
-inline void fp4_decode8(uint p, thread float* v) {
-    for (int j = 0; j < 4; ++j) {
-        const uint q = p >> (4 * j);
-        const float2 f = float2(as_type<half2>(((q & 0x00080008u) << 12) | ((q & 0x00070007u) << 9)));
-        v[j] = f.x; v[j + 4] = f.y;
-    }
-}
-// v[j] = E4M3 code j (bits 8j..8j+7) of p, times 2^-8.
-inline void fp8_decode4(uint p, thread float* v) {
-    const float2 f02 = float2(as_type<half2>(((p & 0x00800080u) << 8) | ((p & 0x007F007Fu) << 7)));
-    const uint q = p >> 8;
-    const float2 f13 = float2(as_type<half2>(((q & 0x00800080u) << 8) | ((q & 0x007F007Fu) << 7)));
-    v[0] = f02.x; v[1] = f13.x; v[2] = f02.y; v[3] = f13.y;
-}
+from . import decode_nax as DN
+
+_HEADER = "#include <metal_simdgroup_matrix>\n" + DN.ACT_QUANT_HEADER + r"""
 // ROWS rows of an MXFP8 matrix ([*, K] bytes as uint32, one e8m0 scale per 32) dotted with an
 // fp32 vector; each lane covers 8 contiguous values per step (MLX qmv_fast layout), x is
 // loaded once per step and reused for all ROWS rows. fp32 accumulation order is free.
@@ -992,7 +941,7 @@ _DOWN_S_NB_MMA = r"""
 # (BatchGenerator decode, M3 Ultra, 1017 weights: B=2 -8%, B=4 +4%, B=8 +31% on matrices).
 MMA_MIN_BATCH = 4
 
-MXFP8 = ("mxfp8", 8, 32)
+MXFP8 = DN.MXFP8
 MXFP4 = ("mxfp4", 4, 32)
 
 
@@ -1074,8 +1023,7 @@ def format_macros(roles):
     return "\n".join(lines) + "\n"
 
 
-def format_tag(formats):
-    return "_".join(f"{m[0]}{b}g{g}" for m, b, g in formats)
+format_tag = DN.format_tag
 
 
 def _biases(p):
@@ -1165,15 +1113,13 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
     tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
     Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB."""
-    from . import decode_nax as DN
-
     nb = x.shape[0]
     formats = _formats(moe)
     mma = (use_mma(nb) if mma is None else mma) and all(f[0] in ("mxfp8", "affine") for f in formats[3:])
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
     use_nax = (
         mma
-        and nb <= 48
+        and nb <= DN.MAX_ROWS
         and DN.nax_enabled()
         and DN.format_supported(formats[3], inter, dim)
         and DN.format_supported(formats[4], inter, dim)

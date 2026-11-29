@@ -24,9 +24,10 @@ from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
 from omlx.oqh import quantize as oqh_quantize
 from omlx.oqh.modules import OqhSwitchLinear
-from omlx.patches.deepseek_v41 import decode_fused
+from omlx.patches.deepseek_v41 import decode_fused, decode_nax, head
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
-from omlx.patches.deepseek_v41.language import Block, Indexer, LanguageModel
+from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
 from tests.test_deepseek_v41 import run_two_ranks
@@ -1089,8 +1090,6 @@ def test_cluster_decode_matches_single_process(tmp_path):
 def test_nax_affine_exactness_and_row_invariance(bits, gs):
     """On M5+ NAX GPUs, aff_nax_accum matches fp32 s*(q@x)+b*sum(x) across all affine
     widths and group sizes, and produces bit-identical rows at every batch size."""
-    from omlx.patches.deepseek_v41 import decode_nax
-
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
     rng = np.random.default_rng(bits * 1000 + gs)
@@ -1098,53 +1097,42 @@ def test_nax_affine_exactness_and_row_invariance(bits, gs):
     w_raw = mx.array(rng.normal(0, 0.05, (n, k)).astype(np.float32)).astype(mx.bfloat16)
     wq, sc, bi = mx.quantize(w_raw, group_size=gs, bits=bits)
     proj = QuantizedProjection(wq, sc, bits, "affine", biases=bi, group_size=gs)
-    x = _aq(rng, 20, k).astype(mx.bfloat16)
+    x = _aq(rng, 16, k).astype(mx.bfloat16)
     wide, _ = decode_nax.gemv_pair_nax(x, proj)
-    # Row-count invariance across M = 1, 6, 8, 16, 20 (spans RF=1 and RF=2).
-    for sl in (slice(0, 1), slice(0, 6), slice(8, 16), slice(16, 20)):
+    for sl in (slice(0, 1), slice(0, 6), slice(8, 16)):
         sub, _ = decode_nax.gemv_pair_nax(x[sl], proj)
         assert mx.array_equal(wide[sl], sub).item()
-    # Exactness against aff8_rows / aff16_rows (same exact fp32 s*(q@x) + b*sum(x) math).
-    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj, tiles=False)[0] for r in range(20)])
+    ref = mx.stack([decode_fused.gemv_fp8(x[r].astype(mx.float32), proj, tiles=False)[0] for r in range(16)])
     np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
 
 
-def test_nax_head_bf16_matches_reference_and_is_row_invariant():
+def test_nax_head_bf16_matches_reference_and_is_row_invariant(monkeypatch):
     """BF16 vocabulary head on NAX produces FP32 logits matching reference and identical
-    bits across row counts 17..32."""
-    from omlx.patches.deepseek_v41 import decode_nax, head
-
+    bits across row counts 1..MAX_ROWS, and nax_enabled tracks default_device dynamically."""
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
     rng = np.random.default_rng(77)
     n, k = 4096, 256
     w = mx.array(rng.normal(0, 0.05, (n, k)).astype(np.float32)).astype(mx.bfloat16)
-    x = mx.array(rng.normal(0, 1.0, (24, k)).astype(np.float32)).astype(mx.bfloat16)
+    x = mx.array(rng.normal(0, 1.0, (16, k)).astype(np.float32)).astype(mx.bfloat16)
     wide = head.project_logits(x, w)
     assert wide.dtype == mx.float32
     ref = x.astype(mx.float32) @ w.astype(mx.float32).T
     np.testing.assert_allclose(wide, ref, rtol=1e-4, atol=1e-4)
-    # Bit-exact row-count invariance across all NAX row counts (1, 8, 16, 17, 24).
-    for n_sub in (1, 8, 16, 17):
+    for n_sub in (1, 4, 8):
         sub = head.project_logits(x[:n_sub], w)
         assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
+    monkeypatch.setattr(mx, "default_device", lambda: mx.cpu)
+    assert not decode_nax.nax_enabled()
 
 
-@pytest.mark.parametrize("b_n", [4, 5])
-def test_batched_verify_full_window_matches_single_request(b_n):
-    """Batched full-window verify (B*R = 16 on all GPUs; B*R = 20 on NAX GPUs spanning
-    both the 16-row NAX tile and 16-row index-scorer chunk boundaries) matches per-request
-    verify bit for bit."""
-    from omlx.patches.deepseek_v41 import decode_nax
-
-    r_n = 4
-    if b_n * r_n > decode_fused.MAX_BATCH and not decode_nax.nax_enabled():
-        pytest.skip("NAX GPU required for >16-row verify")
+def test_batched_verify_full_window_matches_single_request():
+    """Batched full-window verify (B*R = 16) matches per-request verify bit for bit."""
+    b_n, r_n = 4, 4
     model = build(fmt="affine", vocab_size=4096)
     c = model._config
     for blk in model.layers:
         object.__setattr__(blk, "_omlx_verify_exact", True)
-    # Prefill past window_size so every request has a full window and compressed keys.
     prefill_len = c.window_size + 16
     prompts = [[3 + (r * 7 + j) % 200 for j in range(prefill_len)] for r in range(b_n)]
     blocks = [[10 + (r * 11 + j) % 200 for j in range(r_n)] for r in range(b_n)]
@@ -1168,7 +1156,6 @@ def test_batched_verify_full_window_matches_single_request(b_n):
     h_bat = mx.concatenate(h_list, axis=0)
     pre_bat = mx.zeros((b_n, r_n, c.hc_mult), mx.float32)
 
-    # Single-request verify per request
     ref_outs = []
     for r in range(b_n):
         h, pre = h_list[r], pre_bat[r : r + 1]
@@ -1178,7 +1165,6 @@ def test_batched_verify_full_window_matches_single_request(b_n):
         mx.eval(h)
         ref_outs.append(h)
 
-    # Batched verify for all 5 requests (20 rows) at once
     h, pre = h_bat, pre_bat
     shs = [{} for _ in range(b_n)]
     for li, blk in enumerate(model.layers):
@@ -1194,10 +1180,6 @@ def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch
     """Fused 1-pass NAX sparse attention (H=64, D=512) matches decode_layer's split
     scores/pv/o_merge kernels and produces bit-identical rows across B=1, 4, 16, including
     partial-window -1 indices and zero compressed keys."""
-    from types import SimpleNamespace
-    from omlx.patches.deepseek_v41 import decode_nax
-    from omlx.patches.deepseek_v41.quantization import pack_activation
-
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
     h, d, rd, w, cc = 64, 512, 64, 128, 256
@@ -1260,8 +1242,6 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
     decode_block, batched decode_block_nb (B=8), single-request decode_block_verify, and
     batched decode_block_verify_nb produce bit-identical hidden states and cache slots (1..5),
     both below and above block_index_ok."""
-    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
-
     model = verify_exact(
         build(
             fmt="affine",
@@ -1350,9 +1330,6 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
 
 def test_nax_compress_and_index_wk_respect_quantize_input():
     """_compress_proj_nax and _index_wk apply quantize_activation when quantize_input=True."""
-    from omlx.patches.deepseek_v41 import decode_nax
-    from omlx.patches.deepseek_v41.language import Compressor
-
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
 
