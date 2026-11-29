@@ -843,8 +843,6 @@ _UP_NB_MMA = r"""
     }
 """
 
-# Routed-only _UP_NB for the M5 NAX path (shared experts run on NAX separately): no
-# shared-column branch and only 32 floats of threadgroup memory regardless of NB.
 _UP_NB_ROUTED = r"""
     threadgroup int chosen[8];
     threadgroup float hblock[32];

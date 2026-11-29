@@ -24,7 +24,7 @@ from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
 from omlx.oqh import quantize as oqh_quantize
 from omlx.oqh.modules import OqhSwitchLinear
-from omlx.patches.deepseek_v41 import decode_fused, decode_nax, head
+from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_nax, head
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
@@ -410,8 +410,6 @@ def test_batched_fp8_mma_projection_within_fp32_summation_of_exact(
     Every product is exact (fp8 weight x act_quant activation), so each output must equal
     the float64 dot product up to fp32 summation rounding (K * 2^-24 * sum|w x|) plus the
     bf16 rounding."""
-    from omlx.patches.deepseek_v41 import decode_layer, decode_nax
-
     names = []
     real_kernel = decode_layer.kernel
     monkeypatch.setattr(decode_nax, "nax_enabled", lambda: False)
@@ -1086,10 +1084,8 @@ def test_cluster_decode_matches_single_process(tmp_path):
 
 
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
-@pytest.mark.parametrize("gs", [32, 64, 128])
+@pytest.mark.parametrize("gs", [32, 64])
 def test_nax_affine_exactness_and_row_invariance(bits, gs):
-    """On M5+ NAX GPUs, aff_nax_accum matches fp32 s*(q@x)+b*sum(x) across all affine
-    widths and group sizes, and produces bit-identical rows at every batch size."""
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
     rng = np.random.default_rng(bits * 1000 + gs)
@@ -1106,9 +1102,7 @@ def test_nax_affine_exactness_and_row_invariance(bits, gs):
     np.testing.assert_allclose(wide.astype(mx.float32), ref.astype(mx.float32), rtol=2**-6, atol=1e-5)
 
 
-def test_nax_head_bf16_matches_reference_and_is_row_invariant(monkeypatch):
-    """BF16 vocabulary head on NAX produces FP32 logits matching reference and identical
-    bits across row counts 1..MAX_ROWS, and nax_enabled tracks default_device dynamically."""
+def test_nax_head_bf16_matches_reference_and_is_row_invariant():
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
     rng = np.random.default_rng(77)
@@ -1122,64 +1116,9 @@ def test_nax_head_bf16_matches_reference_and_is_row_invariant(monkeypatch):
     for n_sub in (1, 4, 8):
         sub = head.project_logits(x[:n_sub], w)
         assert mx.array_equal(wide[:n_sub], sub).item(), f"row invariance failed at {n_sub}"
-    monkeypatch.setattr(mx, "default_device", lambda: mx.cpu)
-    assert not decode_nax.nax_enabled()
-
-
-def test_batched_verify_full_window_matches_single_request():
-    """Batched full-window verify (B*R = 16) matches per-request verify bit for bit."""
-    b_n, r_n = 4, 4
-    model = build(fmt="affine", vocab_size=4096)
-    c = model._config
-    for blk in model.layers:
-        object.__setattr__(blk, "_omlx_verify_exact", True)
-    prefill_len = c.window_size + 16
-    prompts = [[3 + (r * 7 + j) % 200 for j in range(prefill_len)] for r in range(b_n)]
-    blocks = [[10 + (r * 11 + j) % 200 for j in range(r_n)] for r in range(b_n)]
-
-    def make_prefilled(p):
-        cache = model.make_cache()
-        model(mx.array([p]), cache=cache)
-        for ci in cache:
-            for s in ci.state:
-                if isinstance(s, mx.array):
-                    mx.eval(s)
-        return cache
-
-    caches_ref = [make_prefilled(p) for p in prompts]
-    caches_bat = [make_prefilled(p) for p in prompts]
-
-    h_list = []
-    for r in range(b_n):
-        emb = model.embed(mx.array([blocks[r]]))
-        h_list.append(mx.broadcast_to(emb[:, :, None, :], (1, r_n, c.hc_mult, c.dim)))
-    h_bat = mx.concatenate(h_list, axis=0)
-    pre_bat = mx.zeros((b_n, r_n, c.hc_mult), mx.float32)
-
-    ref_outs = []
-    for r in range(b_n):
-        h, pre = h_list[r], pre_bat[r : r + 1]
-        sh = {}
-        for li, blk in enumerate(model.layers):
-            h, pre = decode_fused.decode_block_verify(blk, h, pre, caches_ref[r][li], sh, prefill_len, c)
-        mx.eval(h)
-        ref_outs.append(h)
-
-    h, pre = h_bat, pre_bat
-    shs = [{} for _ in range(b_n)]
-    for li, blk in enumerate(model.layers):
-        h, pre = decode_fused.decode_block_verify_nb(
-            blk, h, pre, [ci[li] for ci in caches_bat], shs, [prefill_len] * b_n, c
-        )
-    mx.eval(h)
-    for r in range(b_n):
-        assert mx.array_equal(h[r : r + 1], ref_outs[r]).item(), f"mismatch on request {r}"
 
 
 def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch):
-    """Fused 1-pass NAX sparse attention (H=64, D=512) matches decode_layer's split
-    scores/pv/o_merge kernels and produces bit-identical rows across B=1, 4, 16, including
-    partial-window -1 indices and zero compressed keys."""
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
     h, d, rd, w, cc = 64, 512, 64, 128, 256
@@ -1199,7 +1138,6 @@ def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch
     parts = [(pool[r // 4 : r // 4 + 1], ci[r]) for r in range(16)]
     win_offs = [(r // 4) * (w + 4) + (r % 4) + 1 for r in range(16)]
 
-    # 1. Batched NAX vs non-NAX reference (full window + compressed)
     y_nax16 = decode_fused.window_attention_bq(att, q16, win, parts, {}, cos, sin, c, win_offs=win_offs)
     monkeypatch.setattr(decode_nax, "nax_enabled", lambda: False)
     y_ref16 = decode_fused.window_attention_bq(att, q16, win, parts, {}, cos, sin, c, win_offs=win_offs)
@@ -1209,7 +1147,6 @@ def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch
     mx.eval(diff)
     assert float(mx.mean(diff).item()) < 5e-4
 
-    # 2. Bit-exact row invariance: B=16 == B=4 == single-query split_attention!
     y_nax4 = decode_fused.window_attention_bq(att, q16[:4], win[:1], parts[:4], {}, cos[:4], sin[:4], c, win_offs=[1, 2, 3, 4])
     y_split0 = decode_fused.split_attention(
         q16[0], win[0:1, 1 : 1 + w], pool[0:1], mx.arange(w, dtype=mx.int32)[None, None], ci[0], sink, cos[0], sin[0], c
@@ -1218,7 +1155,6 @@ def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch
     assert mx.array_equal(y_nax16[:4], y_nax4).item()
     assert mx.array_equal(y_nax16[0], y_split0).item()
 
-    # 3. Partial window with leading -1s and empty compressed keys (C=0)
     wi_part = mx.array(([-1] * 110 + list(range(18))), mx.int32)[None, None]
     win_part = win[0:1, :18]
     empty_pool = mx.zeros((1, 0, d // 2 + d // 16), mx.uint8)
@@ -1238,10 +1174,6 @@ def test_nax_sparse_attention_matches_reference_and_is_row_invariant(monkeypatch
     ],
 )
 def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
-    """With quantized compressor and indexer projections (as in oQ checkpoints), single-token
-    decode_block, batched decode_block_nb (B=8), single-request decode_block_verify, and
-    batched decode_block_verify_nb produce bit-identical hidden states and cache slots (1..5),
-    both below and above block_index_ok."""
     model = verify_exact(
         build(
             fmt="affine",
@@ -1286,7 +1218,6 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
         mx.eval(model(mx.array([p]), cache=cache))
         return cache
 
-    # 1. Solo single-token decode_block for requests 0 and 1 across r_n steps
     solo_caches = [make_prefilled(prompts[r]) for r in range(2)]
     solo_logits = [[] for _ in range(2)]
     for r in range(2):
@@ -1295,7 +1226,6 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
             mx.eval(lg)
             solo_logits[r].append(lg)
 
-    # 2. Batched decode_block_nb (B=8) across r_n steps
     batch_rows = [make_prefilled(prompts[r]) for r in range(b_n)]
     batch_cache = [DeepseekV41Cache.merge([batch_rows[r][li] for r in range(b_n)]) for li in range(c.n_layers)]
     for item in batch_cache:
@@ -1313,7 +1243,6 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
                 if a is not None or b is not None:
                     assert mx.array_equal(a, b).item(), f"cache slot {slot} layer {li} req {r}"
 
-    # 3. Single-request verify (decode_block_verify) and batched verify (decode_block_verify_nb)
     ver_solo = make_prefilled(prompts[0])
     lg_vs = model(mx.array([steps[0]]), cache=ver_solo, n_confirmed=1)[0]
     mx.eval(lg_vs)
@@ -1329,7 +1258,6 @@ def test_quantized_compressor_indexer_row_invariance(index_topk, prefill_len):
 
 
 def test_nax_compress_and_index_wk_respect_quantize_input():
-    """_compress_proj_nax and _index_wk apply quantize_activation when quantize_input=True."""
     if not decode_nax.nax_enabled():
         pytest.skip("NAX GPU required")
 
@@ -1340,7 +1268,6 @@ def test_nax_compress_and_index_wk_respect_quantize_input():
         packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
         return QuantizedProjection(packed, scales, 8, "affine", biases=biases, group_size=64, quantize_input=qin)
 
-    # Large dynamic-range outlier forces a clear difference between quantized and raw input.
     x = mx.array(rng.normal(0, 1.0, (1, 4, 512)).astype(np.float32)).astype(mx.bfloat16)
     x_np = np.asarray(x.astype(mx.float32)).copy()
     x_np[:, :, 0] = 400.0

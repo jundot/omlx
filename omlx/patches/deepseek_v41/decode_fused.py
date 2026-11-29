@@ -214,7 +214,7 @@ def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
         meta = mx.array([[w, cc, nw, nc, nb, 0, cmax, nb, 0]], mx.int32)
         return DN.sparse_attention_nax(
             q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, c.rope_head_dim,
-            nb, _const((d**-0.5,)), _aq_dtype(), wis=0,
+            nb, _const((d**-0.5,)),
         ).reshape(h * d)
     nb = max(1, (w + cc + 63) // 64)
     meta = mx.array([w, cc, nw, nc, nb], mx.int32)
@@ -278,14 +278,10 @@ def compress_index_nb(att, x, qr, caches, shareds, starts, c):
     latents = [None] * b_n
     if kv_source:
         proj_all = _compress_proj_nax(att.compressor, x[None])
-        xs = mx.split(x, b_n) if proj_all is None else None
         for r in range(b_n):
             cache = caches[r]
-            if proj_all is not None:
-                proj_r = (proj_all[0][:, r : r + 1], None if proj_all[1] is None else proj_all[1][:, r : r + 1])
-                latents[r] = _compress_block(att.compressor, x[r : r + 1][None], cache, starts[r], proj=proj_r)
-            else:
-                latents[r] = att.compressor(xs[r].reshape(1, 1, -1), cache, starts[r])
+            proj_r = None if proj_all is None else (proj_all[0][:, r : r + 1], None if proj_all[1] is None else proj_all[1][:, r : r + 1])
+            latents[r] = _compress_block(att.compressor, x[r : r + 1][None], cache, starts[r], proj=proj_r)
             if cache[2] is None:
                 cache[2] = pack_activation(mx.zeros((1, 0, c.head_dim), x.dtype), bits=4, group_size=16, e4m3_scale=True)
             shareds[r]["kv"] = cache[2][:, : starts[r] // ratio]
@@ -354,7 +350,7 @@ def _index_queries(idx, x, qr, positions):
 
     c = idx._config
     r_n = x.shape[1]
-    if DN.nax_enabled() and r_n <= MAX_BATCH:
+    if DN.nax_enabled():
         fq = DN.raw_weight_format(idx.wq_b)
         if DN.format_supported(fq, c.index_n_heads * c.index_head_dim, c.q_lora_rank):
             qr_in = quantize_activation(qr) if getattr(idx.wq_b, "quantize_input", False) else qr
@@ -396,13 +392,12 @@ def block_index_ok(c, start):
 
 
 def _compress_proj_nax(comp, x):
-    """Project compressor wkv (and wgate when ratio > 1) on NAX in one call if supported."""
-    r = comp.ratio
-    if not DN.nax_enabled() or x.shape[1] > MAX_BATCH:
+    fw = DN.raw_weight_format(comp.wkv) if DN.nax_enabled() else None
+    if fw is None:
         return None
-    fw = DN.raw_weight_format(comp.wkv)
-    n_kv, k = int(comp.wkv.weight.shape[0]), int(comp.wkv.input_dims) if hasattr(comp.wkv, "input_dims") else 0
-    if not (fw and DN.format_supported(fw, n_kv, k)):
+    r = comp.ratio
+    n_kv, k = int(comp.wkv.weight.shape[0]), int(comp.wkv.input_dims)
+    if not DN.format_supported(fw, n_kv, k):
         return None
     q_kv = getattr(comp.wkv, "quantize_input", False)
     if r == 1:
@@ -410,7 +405,7 @@ def _compress_proj_nax(comp, x):
         return (DN.gemv_pair_nax(x_kv.reshape(-1, k), comp.wkv, out_dtype=x.dtype)[0].reshape(1, -1, n_kv), None)
     fg = DN.raw_weight_format(comp.wgate)
     n_g = int(comp.wgate.weight.shape[0])
-    if not (fg and DN.format_supported(fg, n_g, k)):
+    if not DN.format_supported(fg, n_g, k):
         return None
     q_gate = getattr(comp.wgate, "quantize_input", False)
     if q_kv == q_gate:
@@ -457,20 +452,16 @@ def _compress_block(comp, x, cache, start, proj=None):
 
 
 def _index_wk(idx, latent):
-    """Project indexer keys for a small latent block [1, L, head_dim] on NAX when supported."""
-    if DN.nax_enabled() and latent.shape[1] <= MAX_BATCH:
-        fk = DN.raw_weight_format(idx.wk)
-        n_k = int(idx.wk.weight.shape[0])
-        k_in = int(idx.wk.input_dims) if hasattr(idx.wk, "input_dims") else 0
-        if fk and DN.format_supported(fk, n_k, k_in):
+    fk = DN.raw_weight_format(idx.wk) if DN.nax_enabled() else None
+    if fk is not None:
+        n_k, k_in = int(idx.wk.weight.shape[0]), int(idx.wk.input_dims)
+        if DN.format_supported(fk, n_k, k_in):
             x_in = quantize_activation(latent) if getattr(idx.wk, "quantize_input", False) else latent
             return DN.gemv_pair_nax(x_in.reshape(-1, k_in), idx.wk, out_dtype=latent.dtype)[0].reshape(1, -1, n_k)
     return _rows(idx.wk, latent)
 
 
 def _update_index_keys(idx, latent, cache, shared, start, end, ratio, dtype, key_name="index_k"):
-    """Indexer.update_keys using _index_wk so single-token, batched-decode, and verify-block
-    paths produce bit-identical packed index keys."""
     from .language import rope
 
     c = idx._config
@@ -490,7 +481,6 @@ def _update_index_keys(idx, latent, cache, shared, start, end, ratio, dtype, key
 
 
 def _index_block(idx, x, qr, latent, cache, shared, start, ratio):
-    """Indexer.__call__ for the R tokens x [1, R, dim], qr [1, R, q_lora] at once."""
     c, layer = idx._config, idx._layer
     r_n = x.shape[1]
     end = start + r_n
@@ -709,7 +699,6 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
     use_tile = affine or ((DM.use_mma(b_n) if mma is None else mma) and formats == (DM.MXFP8, DM.MXFP8))
     if (
         use_tile
-        and b_n <= MAX_BATCH
         and DN.nax_enabled()
         and DN.format_supported(formats[0], na, k)
         and (b is None or DN.format_supported(formats[1], nb, k))
@@ -760,7 +749,7 @@ def wqb_rope_nb(att, qrq, cos, sin, c, mma):
     fmt = DM.weight_format(att.wq_b)
     affine = _affine((fmt,))
     if affine or (mma and fmt == DM.MXFP8):
-        if b_n <= MAX_BATCH and DN.nax_enabled() and DN.format_supported(fmt, nq, c.q_lora_rank):
+        if DN.nax_enabled() and DN.format_supported(fmt, nq, c.q_lora_rank):
             return DN.wqb_rope_nax(att, qrq, cos, sin, c)
         ks = (_aff_mma_split if affine else _mma_split)(nq // 8, c.q_lora_rank // fmt[2])
         return DL.kernel("wqb_rope_mma", (fmt,))(
@@ -779,8 +768,8 @@ def woa_nb(att, oq, c, mma):
     wq, ws = _woa_mxfp8(att)
     rows = c.o_groups * c.o_lora_rank
     k = c.n_heads * c.head_dim // c.o_groups
-    if mma and b_n <= MAX_BATCH and DN.nax_enabled() and rows % 32 == 0 and k % 32 == 0:
-        return DN.woa_nax(oq, wq, ws, c, out_dtype=_aq_dtype())
+    if mma and DN.nax_enabled():
+        return DN.woa_nax(oq, wq, ws, c)
     tmpl = [("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", b_n)]
     name, tmpl = ("woa_mma", tmpl + [("KS", 2)]) if mma else ("woa_nb", tmpl)
     return DL.kernel(name)(
@@ -885,11 +874,10 @@ def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None):
         meta = mx.array([[w, cs_[r], w, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
         return DN.sparse_attention_nax(
             q, win, pooled, _arange_i32(w), ci, att.attn_sink, cos, sin, meta, d, h,
-            c.rope_head_dim, nbmax, _const((d**-0.5,)), _aq_dtype(), wis=0,
+            c.rope_head_dim, nbmax, _const((d**-0.5,)),
         )
     nbs = [max(1, (w + cr + 63) // 64) for cr in cs_]
     nbmax = max(nbs)
-    # Slots 6, 7, 8 are the kernels' slice strides and window row offset.
     meta = mx.array([[w, cs_[r], w, ncs[r], nbs[r], offs[r], cmax, nbmax, win_offs[r]] for r in range(b_n)], mx.int32)
     tmpl = [("D", d), ("H", h), ("WIS", 0)]
     grid = (h // 8 * 1024, nbmax, b_n)
@@ -977,9 +965,6 @@ def _verify_attention(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
 
 
 def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
-    """_verify_attention up to the split attention. With a full window returns ("bq",
-    kept+block window [1, W+R, row_bytes], per-token compressed parts or None, the request's
-    memo) for window_attention_bq, which several requests' queries can share; else ("done", oq)."""
     r_n = x.shape[0]
     layer = att._layer
     ratio = c.compress_ratios[layer]
@@ -993,8 +978,6 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
     tokens = shared.setdefault("_verify_tokens", [{} for _ in range(r_n)])
     w = c.window_size
     if old_len == w:
-        # Full window: token j attends to rows j+1 .. j+w of (kept window + block rows),
-        # indexed directly from `full` via win_offs without copying w rows r_n times.
         full = mx.concatenate([old[:, :old_len], packed.reshape(1, r_n, -1)], 1)
         cache[1] = full[:, -w:]
         parts = None
@@ -1062,7 +1045,6 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
             for r in range(b_n)
         )
         if all_full and (not ratio or all(block_index_ok(c, s) for s in starts)):
-            # Fast batched verify attention: zero-copy window offsets + batched compressor/indexer.
             fulls = []
             for r, sl in enumerate(rows):
                 full = mx.concatenate([caches[r][1][:, :w], packed[sl].reshape(1, r_n, -1)], 1)

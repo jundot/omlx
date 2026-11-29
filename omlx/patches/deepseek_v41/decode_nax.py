@@ -17,8 +17,8 @@ Numerics and batch invariance:
 - MXFP8 codes (E4M3, 3 mantissa bits) are exact in bfloat16_t; each 32-element
   group runs part = A @ W^T in FP32 and multiplies by the power-of-two e8m0
   scale.
-- The K split S depends only on the matrix shape, never on NB, so every row
-  gets identical bits at NB = 1 and inside any multi-row decode or verify batch.
+- The K split S depends on the matrix shape and the GPU, never on NB, so every
+  row gets identical bits at NB = 1 and inside any multi-row decode or verify batch.
 """
 
 from functools import cache
@@ -35,8 +35,6 @@ MAX_ROWS = 16
 ATTN_BLOCK_KEYS = 128
 MXFP8 = ("mxfp8", 8, 32)
 
-# Shared FP8/FP4 activation quantization and weight-decoding helpers for
-# decode_moe, decode_layer, and decode_nax.
 ACT_QUANT_HEADER = r"""
 constant float FP4_VALUES[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                                  -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
@@ -93,14 +91,9 @@ inline void fp8_decode4(uint p, thread float* v) {
 """
 
 
-@cache
-def _nax_available():
-    return is_nax_available()
-
-
 def nax_enabled():
     """Whether M5+ NAX tensor-unit decode kernels are available on this GPU."""
-    return mx.default_device() == mx.gpu and _nax_available()
+    return mx.default_device() == mx.gpu and is_nax_available()
 
 
 def format_tag(formats):
@@ -112,7 +105,7 @@ def _k_split(total_n, groups):
     s = min(_nax_split(total_n), 8)
     while s > 1 and s > groups:
         s //= 2
-    return max(1, s)
+    return s
 
 
 def format_supported(fmt, n, k):
@@ -138,24 +131,7 @@ inline void nax_fp8_decode4(uint p, thread bfloat16_t* out) {
 template <int BITS>
 inline void nax_aff_decode16(const device uchar* p, thread bfloat16_t* out) {
     constexpr uint MASK = (1u << BITS) - 1u;
-    if constexpr (BITS == 8) {
-        const device uchar4* p4 = (const device uchar4*)p;
-        OMLX_NAX_UNROLL
-        for (int j = 0; j < 4; ++j) {
-            const uchar4 u = p4[j];
-            out[4 * j + 0] = bfloat16_t(float(u[0]));
-            out[4 * j + 1] = bfloat16_t(float(u[1]));
-            out[4 * j + 2] = bfloat16_t(float(u[2]));
-            out[4 * j + 3] = bfloat16_t(float(u[3]));
-        }
-    } else if constexpr (BITS == 4) {
-        const uint2 v = *(const device uint2*)p;
-        OMLX_NAX_UNROLL
-        for (int c = 0; c < 8; ++c) {
-            out[c] = bfloat16_t(float((v.x >> (4 * c)) & 15u));
-            out[8 + c] = bfloat16_t(float((v.y >> (4 * c)) & 15u));
-        }
-    } else if constexpr (BITS == 2) {
+    if constexpr (BITS == 2) {
         const uint v = *(const device uint*)p;
         OMLX_NAX_UNROLL
         for (int c = 0; c < 16; ++c) out[c] = bfloat16_t(float((v >> (2 * c)) & 3u));
@@ -838,10 +814,6 @@ def _head_bf16_kernel():
     )
 
 
-def _as_bf16(x):
-    return x if x.dtype == mx.bfloat16 else x.astype(mx.bfloat16)
-
-
 @cache
 def _dummy(dtype):
     a = mx.zeros((8,), dtype)
@@ -857,8 +829,6 @@ def raw_weight_format(p):
     """Like decode_moe.weight_format, but also accepts quantize_input=False
     projections (e.g. compressor and indexer weights) whose inputs are bf16."""
     mode = getattr(p, "mode", None)
-    if p is None:
-        return None
     if mode == "mxfp8":
         return MXFP8 if p.group_size == 32 and "biases" not in p else None
     if (
@@ -885,7 +855,7 @@ def gemv_pair_nax(x, a, b=None, out_dtype=mx.bfloat16):
     s = _k_split(na + nb_rows, groups)
     dummy = (_dummy(mx.uint32), _dummy(a.scales.dtype), _dummy(_biases(a).dtype))
     inputs = [
-        mx.contiguous(_as_bf16(x)),
+        x.astype(mx.bfloat16),
         a.weight, a.scales, _biases(a),
         *((b.weight, b.scales, _biases(b)) if b is not None else dummy),
     ]
@@ -907,7 +877,7 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     fmt = raw_weight_format(att.wq_b)
     s = _k_split(nq, k // fmt[2])
     return _wqb_kernel(fmt)(
-        inputs=[mx.contiguous(_as_bf16(qrq)), att.wq_b.weight, att.wq_b.scales, _biases(att.wq_b), cos, sin],
+        inputs=[qrq.astype(mx.bfloat16), att.wq_b.weight, att.wq_b.scales, _biases(att.wq_b), cos, sin],
         template=[("N", nq), ("K", k), ("HD", c.head_dim), ("RD", c.rope_head_dim), ("NB", nb_vecs), ("S", s)],
         grid=(nq // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
@@ -916,19 +886,19 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     )[0].reshape(nb_vecs, nq)
 
 
-def woa_nax(oq, wq, ws, c, out_dtype=mx.bfloat16):
+def woa_nax(oq, wq, ws, c):
     """Grouped MXFP8 wo_a + act_quant epilogue on NAX."""
     nb_vecs = int(oq.shape[0])
     rows = c.o_groups * c.o_lora_rank
     k = c.n_heads * c.head_dim // c.o_groups
     s = _k_split(rows, k // 32)
     return _woa_kernel()(
-        inputs=[mx.contiguous(_as_bf16(oq)), wq, ws],
+        inputs=[oq.astype(mx.bfloat16), wq, ws],
         template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", nb_vecs), ("S", s)],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * rows,)],
-        output_dtypes=[out_dtype],
+        output_dtypes=[mx.bfloat16],
     )[0].reshape(nb_vecs, rows)
 
 
@@ -954,7 +924,7 @@ def shared_down_nax(hqs, partial, shared, c):
     fmt = raw_weight_format(shared.w2)
     s = _k_split(dim, inter // fmt[2])
     return _shared_down_kernel(fmt)(
-        inputs=[mx.contiguous(_as_bf16(hqs)), partial, shared.w2.weight, shared.w2.scales, _biases(shared.w2)],
+        inputs=[hqs.astype(mx.bfloat16), partial, shared.w2.weight, shared.w2.scales, _biases(shared.w2)],
         template=[("DIM", dim), ("INTER", inter), ("NB", nb_vecs), ("S", s)],
         grid=(dim // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
@@ -983,7 +953,7 @@ def head_bf16_nax(x, weight):
         return None
     s = _k_split(rows, width // 64)
     return _head_bf16_kernel()(
-        inputs=[mx.contiguous(x.reshape(nb_vecs, width)), weight],
+        inputs=[x.reshape(nb_vecs, width), weight],
         template=[("N", rows), ("K", width), ("NB", nb_vecs), ("S", s)],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
@@ -991,14 +961,6 @@ def head_bf16_nax(x, weight):
         output_dtypes=[mx.float32],
     )[0]
 
-
-# ---- Fused 1-pass M5 NAX sparse attention (scores + online softmax + PV) ------------------
-# DeepSeek V4.1 is MQA (1 KV head shared across 64 Q heads, D=512). Each threadgroup owns
-# 32 Q heads and one 128-key block (8 sub-blocks of 16 keys): all 256 threads decode 16 KV
-# rows once into 16 KB of threadgroup bfloat16 (exact for FP8*e8m0 window rows and FP4*FP8
-# compressed rows), run Q @ K^T and bf16(P) @ V on NAX 16x32x16 tiles with online softmax,
-# and emit per-block (PV, DEN, BMAX) for a local-max FlashDecoding merge. Every query runs
-# identically at B = 1 and inside any batched decode or verify step.
 
 _ATTN_BLOCK_KV_HELPER = r"""
 template <typename W_PTR, typename P_PTR>
@@ -1290,12 +1252,12 @@ def sparse_attention_supported(h, d):
     return nax_enabled() and h % 32 == 0 and d == 512
 
 
-def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, rd, nbmax, scalep, out_dtype, wis=0):
+def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, rd, nbmax, scalep):
     """Fused 1-pass NAX sparse attention + local-max FlashDecoding merge for B >= 1 queries."""
     b_n = int(meta.shape[0])
     pv, den, bmax = _attn_block_kernel()(
         inputs=[q, window, pooled, wi, ci, meta, scalep],
-        template=[("D", d), ("H", h), ("WIS", wis), ("SUBS", ATTN_BLOCK_KEYS // 16)],
+        template=[("D", d), ("H", h), ("WIS", 0), ("SUBS", ATTN_BLOCK_KEYS // 16)],
         grid=((h // 32) * 256, nbmax, b_n),
         threadgroup=(256, 1, 1),
         output_shapes=[(b_n * h * nbmax * d,), (b_n * h * nbmax,), (b_n * h * nbmax,)],
@@ -1307,5 +1269,5 @@ def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, 
         grid=((h * d // 32 + 31) // 32 * 1024, b_n, 1),
         threadgroup=(1024, 1, 1),
         output_shapes=[(b_n * h * d,)],
-        output_dtypes=[out_dtype],
+        output_dtypes=[mx.bfloat16],
     )[0].reshape(b_n, h * d)
