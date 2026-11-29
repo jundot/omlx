@@ -717,6 +717,7 @@ def test_inkling2_loop_controller_ignores_prefill_chunking():
 def test_inkling2_bf16_loop_kernels_match_the_fp32_path():
     import mlx.nn as nn
 
+    from omlx.patches.inkling2 import kernels
     from omlx.patches.inkling2.model import _bf16_loop_weights, _mix_messages_normed
 
     if mx.default_device() != mx.gpu:
@@ -754,6 +755,12 @@ def test_inkling2_bf16_loop_kernels_match_the_fp32_path():
         got = _mix_messages_normed(*args, want_f32=True, bf16_weights=bf16)[1]
         # The paths sum in different orders, so low can round one BF16 ULP apart.
         assert mx.allclose(got, want, rtol=1e-2, atol=1e-2)
+        # Other splits of the work keep the bits.
+        with pytest.MonkeyPatch.context() as split:
+            split.setattr(kernels, "_LOOP_RANKS_PER_GROUP", 8)
+            split.setattr(kernels, "_LOOP_GATE_ROWS_PER_GROUP", 8)
+            other = _mix_messages_normed(*args, want_f32=True, bf16_weights=bf16)[1]
+        assert mx.array_equal(got, other)
 
 
 def test_inkling2_loop_model_type_uses_inkling2(tmp_path):

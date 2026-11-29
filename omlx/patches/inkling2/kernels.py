@@ -803,9 +803,10 @@ def loop_bf16_supported(hidden: int, rank: int) -> bool:
 
 # Rows and ranks per threadgroup of the BF16 controller kernels. They split
 # the work only: a row's sums do not depend on them or on the row count.
+# A decode row has 64 ranks, so few ranks per group fill more of the GPU.
 _LOOP_ROWS_PER_GROUP = 4
-_LOOP_RANKS_PER_GROUP = 8
-_LOOP_GATE_ROWS_PER_GROUP = 8
+_LOOP_RANKS_PER_GROUP = 2
+_LOOP_GATE_ROWS_PER_GROUP = 4
 
 
 def loop_message_down_bf16(
