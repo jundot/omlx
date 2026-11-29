@@ -20,6 +20,7 @@ from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
 from mlx_lm.models.cache import KVCache, make_prompt_cache
+from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
@@ -1858,7 +1859,10 @@ class TestBatchGeneratorDispatch:
         batch = SimpleNamespace(
             uids=[1],
             _omlx_mtp_saw_standard_multirow_decode=True,
-            prompt_cache=[SimpleNamespace(left_padding=_Padding([0]))],
+            prompt_cache=[
+                SimpleNamespace(left_padding=_Padding([0])),
+                BatchPoolingCache(4, [0]),
+            ],
         )
         batch_generator._maybe_clear_multirow_marker(batch)
         assert batch._omlx_mtp_saw_standard_multirow_decode is False
