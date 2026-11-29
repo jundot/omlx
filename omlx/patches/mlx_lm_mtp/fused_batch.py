@@ -242,8 +242,9 @@ def advance(batch, batch_state):
     limit = bg._shared_verify_width(batch.model) if host is not None else 0
     together = set()
     if limit and len(states) > 1:
-        # Each request verifies its own block, but blocks of one width share a forward.
-        by_width = defaultdict(list)
+        # Each request verifies its own block. Blocks share a forward while their rows fit
+        # it together, whatever their widths.
+        chunks, used = [[]], 0
         for index, state in enumerate(states):
             if (
                 not state.queue
@@ -251,13 +252,15 @@ def advance(batch, batch_state):
                 and state.next_main is not None
                 and state.drafts is not None
             ):
-                by_width[int(state.drafts.shape[0])].append(index)
-        for width, members in by_width.items():
-            per_forward = max(1, limit // (width + 1))
-            for start in range(0, len(members), per_forward):
-                chunk = members[start : start + per_forward]
-                if len(chunk) > 1 and _verify_rows_together(batch, batch_state, host, chunk, replacements):
-                    together.update(chunk)
+                rows = int(state.drafts.shape[0]) + 1
+                if chunks[-1] and used + rows > limit:
+                    chunks.append([])
+                    used = 0
+                chunks[-1].append(index)
+                used += rows
+        for chunk in chunks:
+            if len(chunk) > 1 and _verify_rows_together(batch, batch_state, host, chunk, replacements):
+                together.update(chunk)
     for index, uid in enumerate(batch.uids):
         state = batch_state.states[uid]
         if state.queue or index in together:
@@ -295,23 +298,20 @@ def _row_verify_host(model):
 
 
 def _verify_rows_together(batch, batch_state, host, indices, replacements):
-    """One verify forward for the requests at `indices` (equal draft widths), then
-    each request's own acceptance, rollback and next draft. False leaves them to the
-    per-request path."""
+    """One verify forward for the requests at `indices`, whose blocks may differ in
+    width, then each request's own acceptance, rollback and next draft. False leaves them
+    to the per-request path."""
     rows = [
         (index, bg._make_row_batch(batch, index, state=batch_state.states[batch.uids[index]]))
         for index in indices
     ]
     states = [batch_state.states[batch.uids[index]] for index in indices]
-    width = int(states[0].drafts.shape[0]) + 1
+    blocks = [mx.concatenate([state.next_main, state.drafts]) for state in states]
     caches = [row.prompt_cache for _, row in rows]
-    if not host.mtp_verify_rows_ok(caches, width):
+    if not host.mtp_verify_rows_ok(caches, [int(block.shape[0]) for block in blocks]):
         return False
-    inputs = mx.stack(
-        [mx.concatenate([state.next_main, state.drafts]) for state in states]
-    )
     started = time.perf_counter()
-    logits, hidden, caches = host.mtp_verify_rows(inputs, caches)
+    logits, hidden, caches = host.mtp_verify_rows(blocks, caches)
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
     jobs = [] if bg._dspark_host(batch.model) is not None else None
     for i, ((index, row), state, cache) in enumerate(zip(rows, states, caches)):
@@ -321,14 +321,17 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
             row,
             state,
             # A verify-only cluster rank gets no hidden: it never drafts.
-            verify_result=(logits[i : i + 1], None if hidden is None else hidden[i : i + 1], None, None),
+            verify_result=(logits[i], hidden[i], None, None),
             verify_ms=verify_ms,
             draft_jobs=jobs,
         )
         replacements[index] = row.prompt_cache
         batch._token_context[index] = row._token_context[0]
     if jobs:
-        bg._dspark_draft_jobs(jobs)
+        # The requests of this forward get their share of the next one's draft rows.
+        requests = len(batch.uids)
+        room = bg._shared_verify_width(batch.model) - requests
+        bg._dspark_draft_jobs(jobs, room=room * len(jobs) // requests)
     return True
 
 

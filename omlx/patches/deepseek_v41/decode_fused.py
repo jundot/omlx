@@ -11,6 +11,7 @@ against the DeepSeek-V4.1-Flash-1017 reference.
 """
 
 from functools import lru_cache
+from itertools import accumulate
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -503,15 +504,17 @@ def _index_block(idx, x, qr, latent, cache, shared, start, ratio):
     return index_select(scores, c.index_topk, candidates)
 
 
-def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c):
-    """compress_index_block for B requests of R tokens each (x: [B*R, dim], qr: [B*R, q_lora];
-    every request satisfies block_index_ok). Batches compressor projections, indexer query
+def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, counts, c):
+    """compress_index_block for B requests of counts[r] tokens each (x: [T, dim], qr: [T, q_lora],
+    the requests' rows in order; every request satisfies block_index_ok). Batches compressor projections, indexer query
     projections, and non-candidate-source row scoring/selection across all B*R queries."""
     from .language import rope
 
     layer = att._layer
     ratio = c.compress_ratios[layer]
     b_n = len(starts)
+    ends = list(accumulate(counts))
+    rows = [slice(end - r_n, end) for end, r_n in zip(ends, counts)]
     kv_source, index_source = layer in c.kv_source_layers, layer in c.index_source_layers
     if not (kv_source or index_source):
         return [part for tok in tokens_list for part in tok["block_parts"]]
@@ -519,7 +522,7 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c):
     if kv_source:
         proj_all = _compress_proj_nax(att.compressor, x[None])
         for r in range(b_n):
-            sl = slice(r * r_n, (r + 1) * r_n)
+            sl, r_n = rows[r], counts[r]
             proj_r = (
                 None if proj_all is None
                 else (proj_all[0][:, sl], None if proj_all[1] is None else proj_all[1][:, sl])
@@ -532,14 +535,14 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c):
         idx = att.indexer
         for r in range(b_n):
             _update_index_keys(
-                idx, latents[r], caches[r], tokens_list[r], starts[r], starts[r] + r_n, ratio, x.dtype,
+                idx, latents[r], caches[r], tokens_list[r], starts[r], starts[r] + counts[r], ratio, x.dtype,
                 key_name="block_index_k",
             )
-        all_pos = [s + j for s in starts for j in range(r_n)]
+        all_pos = [s + j for s, r_n in zip(starts, counts) for j in range(r_n)]
         q, weights = _index_queries(idx, x[None], qr[None], all_pos)
         if layer == c.candidate_source_layer:
             for r in range(b_n):
-                sl = slice(r * r_n, (r + 1) * r_n)
+                sl = rows[r]
                 ids, blocks = packed_index_topk(
                     q[:, sl], tokens_list[r]["block_index_k"], weights[:, sl], starts[r], ratio, c.index_topk,
                     block_count=c.candidate_topk_blocks, block_size=c.candidate_block_size,
@@ -557,22 +560,22 @@ def compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c):
                     ),
                 }
                 for r in range(b_n)
-                for j in range(r_n)
+                for j in range(counts[r])
             ]
             selected = _index_select_nb(idx, q, weights, row_shareds, all_pos, ratio, c)
             for r in range(b_n):
-                tokens_list[r]["block_idx"] = mx.concatenate(selected[r * r_n : (r + 1) * r_n], 1)
+                tokens_list[r]["block_idx"] = mx.concatenate(selected[rows[r]], 1)
     if kv_source:
         for r in range(b_n):
             if latents[r] is not None:
                 first = starts[r] // ratio
-                compressed = rope(latents[r], range(first * ratio, (starts[r] + r_n) // ratio * ratio, ratio), c, True)
+                compressed = rope(latents[r], range(first * ratio, (starts[r] + counts[r]) // ratio * ratio, ratio), c, True)
                 compressed = pack_activation(compressed, bits=4, group_size=16, e4m3_scale=True)
                 tokens_list[r]["block_kv"] = caches[r][2] = growth.append(caches[r], 2, tokens_list[r]["block_kv"], compressed, first)
     out = []
     for r in range(b_n):
         kv, ids = tokens_list[r]["block_kv"], tokens_list[r]["block_idx"]
-        parts_r = [(kv, ids[:, j : j + 1]) for j in range(r_n)]
+        parts_r = [(kv, ids[:, j : j + 1]) for j in range(counts[r])]
         tokens_list[r]["block_parts"] = parts_r
         out.extend(parts_r)
     return out
@@ -1011,15 +1014,20 @@ def _verify_prepare(att, x, qr, q, packed, cos, sin, cache, shared, start, c):
     return result
 
 
-def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
+def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c, counts=None):
     """decode_block_verify for B requests' verify blocks of R tokens each (h: [B, R, hc,
     dim], pre: [B, R, hc]; caches / shareds / starts per request). The weight-streaming
     kernels run once for all B * R rows; they are per-row arithmetic (rows kernels, or
     matrix tiles whose padded columns never mix), so each request gets the result its own
     decode_block_verify gives. The window, compressor, indexer and attention run per
-    request."""
-    b_n, r_n = h.shape[0], h.shape[1]
-    t_n = b_n * r_n
+    request.
+
+    With `counts` the blocks differ in length: request r owns counts[r] consecutive rows of
+    h ([T, 1, hc, dim], T = sum(counts)) and pre ([T, 1, hc])."""
+    lead = h.shape[:2]
+    if counts is None:
+        counts = [h.shape[1]] * h.shape[0]
+    b_n, t_n = len(counts), sum(counts)
     hc, dim = c.hc_mult, c.dim
     att = blk.attn
     ratio = c.compress_ratios[att._layer]
@@ -1031,7 +1039,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     # tiles, as their batched decode does.
     mx_tiles = tiles and b_n > 1
     qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mx_tiles)
-    positions = [s + j for s in starts for j in range(r_n)]
+    positions = [s + j for s, r_n in zip(starts, counts) for j in range(r_n)]
     cos, sin = _cos_sin_nb(c, bool(ratio), positions)
     qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
     q = wqb_rope_nb(att, qrq, cos, sin, c, mx_tiles)
@@ -1039,7 +1047,12 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
         oq = _verify_attention(att, x, qr, q, packed, cos, sin, caches[0], shareds[0], starts[0], c)
     else:
         w = c.window_size
-        rows = [slice(r * r_n, (r + 1) * r_n) for r in range(b_n)]
+        ends = list(accumulate(counts))
+        rows = [slice(end - r_n, end) for end, r_n in zip(ends, counts)]
+        # Each request's rows sit in one buffer after its kept window: query j of request r
+        # attends to the w rows from its own offset.
+        bases = [end - r_n + r * w for r, (end, r_n) in enumerate(zip(ends, counts))]
+        win_offs = [base + j + 1 for base, r_n in zip(bases, counts) for j in range(r_n)]
         all_full = all(
             min(starts[r], w, 0 if caches[r][1] is None else int(caches[r][1].shape[1])) == w
             for r in range(b_n)
@@ -1047,17 +1060,19 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
         if all_full and (not ratio or all(block_index_ok(c, s) for s in starts)):
             fulls = []
             for r, sl in enumerate(rows):
-                full = mx.concatenate([caches[r][1][:, :w], packed[sl].reshape(1, r_n, -1)], 1)
+                full = mx.concatenate([caches[r][1][:, :w], packed[sl].reshape(1, counts[r], -1)], 1)
                 caches[r][1] = full[:, -w:]
                 state = getattr(caches[r], "_mtp_verify_state", None)
                 if state is not None:
                     state["window"] = full
                 fulls.append(full)
-            win = mx.concatenate(fulls, 0)
-            tokens_list = [shareds[r].setdefault("_verify_tokens", [{} for _ in range(r_n)])[0] for r in range(b_n)]
-            parts = compress_index_block_nb(att, x, qr, caches, tokens_list, starts, r_n, c) if ratio else None
+            win = mx.concatenate(fulls, 1)
+            tokens_list = [
+                shareds[r].setdefault("_verify_tokens", [{} for _ in range(counts[r])])[0]
+                for r in range(b_n)
+            ]
+            parts = compress_index_block_nb(att, x, qr, caches, tokens_list, starts, counts, c) if ratio else None
             memo = shareds[0].setdefault("_verify_batch", {})
-            win_offs = [r * (w + r_n) + j + 1 for r in range(b_n) for j in range(r_n)]
             oq = window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=win_offs)
         else:
             prepared = [
@@ -1066,17 +1081,17 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
                 for r, sl in enumerate(rows)
             ]
             if all(p[0] == "bq" for p in prepared):
-                win = mx.concatenate([p[1] for p in prepared], 0)
+                win = mx.concatenate([p[1] for p in prepared], 1)
                 parts = None if prepared[0][2] is None else [part for p in prepared for part in p[2]]
                 memo = shareds[0].setdefault("_verify_batch", {})
-                win_offs = [r * (w + r_n) + j + 1 for r in range(b_n) for j in range(r_n)]
                 oq = window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=win_offs)
             else:
                 oq = mx.concatenate([
                     p[1] if p[0] == "done" else window_attention_bq(
-                        att, q[sl], p[1], p[2], p[3], cos[sl], sin[sl], c, win_offs=list(range(1, r_n + 1))
+                        att, q[sl], p[1], p[2], p[3], cos[sl], sin[sl], c,
+                        win_offs=list(range(1, counts[r] + 1)),
                     )
-                    for p, sl in zip(prepared, rows)
+                    for r, (p, sl) in enumerate(zip(prepared, rows))
                 ], 0)
     yq = woa_nb(att, oq, c, tiles)
     a = blk.sum_ranks(gemv_fp8_nb(yq, att.wo_b, mma=mx_tiles)[0])
@@ -1084,7 +1099,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
     f = blk.sum_ranks(DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=tiles)[0])
     h3 = hc_post_nb(f, h2, fo, fc, c)
-    return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
+    return h3.reshape(*lead, hc, dim), fp.reshape(*lead, hc)
 
 
 def supported(blk, c):

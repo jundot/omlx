@@ -397,6 +397,26 @@ def test_draft_keep_counts_the_drafts_likely_to_survive():
     assert keep(0.5, 0.5, 0.5) < 3
 
 
+def test_draft_keep_shares_the_rows_of_a_forward_among_requests():
+    model = LanguageModel(mtp_config())
+
+    def keep(room, *blocks):
+        return model.dspark_draft_keep(mx.log(mx.array(blocks)), room=room).tolist()
+
+    sure, likely, unsure = (0.999,) * 3, (0.999, 0.9, 0.9), (0.2, 0.999, 0.999)
+    # With room for all, every block keeps the drafts worth a row.
+    assert keep(9, sure, likely, unsure) == [3, 3, 0]
+    # With less, the likeliest drafts of the batch take the rows, block prefixes first.
+    assert keep(4, sure, likely, unsure) == [3, 1, 0]
+    assert keep(3, likely, sure) == [1, 2]
+    assert keep(0, sure, likely) == [0, 0]
+    # Equal blocks never get more rows than there are.
+    assert sum(keep(4, sure, sure, sure)) == 4
+    # A request sharing a forward needs a likelier draft than one decoding alone.
+    alone = int(model.dspark_draft_keep(mx.log(mx.array((0.9, 0.5, 0.9)))).item())
+    assert keep(9, (0.9, 0.5, 0.9), sure)[0] < alone
+
+
 @pytest.mark.parametrize("kept", [None, 0, 1])
 def test_single_request_verifies_only_the_kept_drafts(kept, monkeypatch):
     from mlx_lm.generate import BatchGenerator
