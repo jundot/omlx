@@ -1430,7 +1430,10 @@ def _batch_policy_for_next(gen_batch: Any):
         if chain and width:
             # A shared verify forward holds every request's confirmed token and as many
             # drafts as fit beside them; the host's keep rule shares those rows out.
-            depth = max(1, min(depth, width - len(gen_batch.uids)))
+            # Drafting more than twice a request's share of them costs more than the
+            # extra candidates return.
+            requests = len(gen_batch.uids)
+            depth = max(1, min(depth, 2 * (width - requests) // requests))
         policy = BatchPolicy(
             gen_batch.uids,
             depth if chain else 1,
