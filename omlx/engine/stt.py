@@ -879,6 +879,18 @@ class STTEngine(BaseNonStreamingEngine):
                     raw_lang = language
 
                 raw_segs = getattr(result, "segments", None)
+                if not raw_segs and getattr(result, "sentences", None):
+                    # Parakeet (mlx_audio STTOutput from AlignedResult) carries its
+                    # timing on .sentences, not .segments. Map each sentence to a
+                    # Whisper-style segment so verbose_json keeps timestamps.
+                    raw_segs = [
+                        {
+                            "start": float(x.start),
+                            "end": float(x.end),
+                            "text": str(x.text).strip(),
+                        }
+                        for x in result.sentences
+                    ]
                 segments = [
                     _normalize_segment(s) for s in raw_segs
                 ] if raw_segs else []

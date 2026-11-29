@@ -260,6 +260,33 @@ class TestSTTEngineLanguageForwarding:
 
         assert result["duration"] == pytest.approx(1.5)
 
+    @pytest.mark.asyncio
+    async def test_transcribe_maps_parakeet_sentences_to_segments(self, tmp_path):
+        """Parakeet returns timing on ``.sentences``; it must reach ``segments``."""
+
+        class FakeModel:
+            def generate(self, audio_path, **kwargs):
+                return SimpleNamespace(
+                    text="Hello there. Second line.",
+                    segments=None,
+                    sentences=[
+                        SimpleNamespace(start=0.0, end=1.25, text=" Hello there."),
+                        SimpleNamespace(start=1.25, end=2.5, text=" Second line."),
+                    ],
+                )
+
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(_make_wav_bytes(duration_secs=2.5))
+        engine = STTEngine("parakeet")
+        engine._model = FakeModel()
+
+        result = await engine.transcribe(str(audio_path))
+
+        assert result["segments"] == [
+            {"start": 0.0, "end": 1.25, "text": "Hello there."},
+            {"start": 1.25, "end": 2.5, "text": "Second line."},
+        ]
+
 
 @pytest.fixture
 def server_audio_client():
