@@ -312,6 +312,7 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
         return False
     started = time.perf_counter()
     logits, hidden, caches = host.mtp_verify_rows(blocks, caches)
+    greedy, stochastic = _resolve_together(batch, [row for _, row in rows], states, logits)
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
     jobs = [] if bg._dspark_host(batch.model) is not None else None
     for i, ((index, row), state, cache) in enumerate(zip(rows, states, caches)):
@@ -324,6 +325,8 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
             verify_result=(logits[i], hidden[i], None, None),
             verify_ms=verify_ms,
             draft_jobs=jobs,
+            greedy_result=greedy[i],
+            stochastic_result=stochastic[i],
         )
         replacements[index] = row.prompt_cache
         batch._token_context[index] = row._token_context[0]
@@ -333,6 +336,57 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
         room = bg._shared_verify_width(batch.model) - requests
         bg._dspark_draft_jobs(jobs, room=room * len(jobs) // requests)
     return True
+
+
+def _resolve_together(batch, rows, states, logits):
+    """Acceptance of requests verified in one forward, read back in one host transfer.
+
+    Returns each request's ``greedy_result`` and ``stochastic_result`` for
+    ``_run_verify_cycle_chain`` (None where the request resolves its own: stateful
+    processors, a sampling request without drafts, cluster ranks). The blocks may
+    differ in width, so the packets travel as one flat array.
+    """
+    count = len(rows)
+    greedy, stochastic = [None] * count, [None] * count
+    if bg._cluster_mtp(batch.model) is not None:
+        return greedy, stochastic
+    packets, pending = [], []
+    for i, (row, state, logit) in enumerate(zip(rows, states, logits)):
+        if bg._proc_list(row) is not None:
+            continue
+        k = int(state.drafts.shape[0])
+        lp = bg._logprobs(logit[0])
+        if bg._is_greedy(row):
+            targets = bg._greedy_targets(lp)
+            drafts = state.drafts.astype(mx.int32)
+            accepted = (
+                mx.cumprod((targets[:k] == drafts).astype(mx.int32)).sum().reshape(1)
+                if k
+                else mx.zeros((1,), mx.int32)
+            )
+            packet = mx.concatenate([accepted, targets, drafts])
+        elif k:
+            sampler = bg._resolve_sampler(row)
+            packet = bg._verify_stochastic(sampler, lp, state.drafts, state.draft_accept_lps)
+            pending.append((i, sampler, lp))
+        else:
+            continue
+        packets.append((i, packet.astype(mx.int32)))
+    if not packets:
+        return greedy, stochastic
+    host = mx.concatenate([packet for _, packet in packets]).tolist()
+    at, settled = 0, dict((i, (sampler, lp)) for i, sampler, lp in pending)
+    for i, packet in packets:
+        values = host[at : at + int(packet.shape[0])]
+        at += int(packet.shape[0])
+        if i in settled:
+            sampler, lp = settled[i]
+            stochastic[i] = bg._settled_verify(
+                values, sampler, lp, states[i].drafts, states[i].draft_accept_lps
+            )
+        else:
+            greedy[i] = values
+    return greedy, stochastic
 
 
 def _advance_group(batch, depth, rows, replacements, *, cache=None):

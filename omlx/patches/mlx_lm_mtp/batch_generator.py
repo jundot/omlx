@@ -4829,10 +4829,14 @@ def _run_verify_cycle_chain(
         # plain 1-token step at [next_main]; sample its next token and emit
         # it as the bonus. No drafts to accept, nothing to roll back —
         # per-cycle cost is the baseline step the controller tracks as t[0].
-        step_tok = _ensure_uint32(sampler(combined_lp[:1]).reshape(1))
         m = 0
         draft_ids: List[int] = []
-        emit_last_id = int(step_tok.tolist()[0])
+        if greedy_result is not None:
+            # Resolved with the other requests of a shared verify: [0, target].
+            emit_last_id = int(greedy_result[1])
+        else:
+            step_tok = _ensure_uint32(sampler(combined_lp[:1]).reshape(1))
+            emit_last_id = int(step_tok.tolist()[0])
         emit_last_lp = combined_lp[0]
         state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter()
