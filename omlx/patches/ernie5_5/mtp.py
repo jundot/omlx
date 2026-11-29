@@ -16,12 +16,55 @@ from ..mlx_lm_mtp.deepseek_v4_dspark import (
 from ..mlx_lm_mtp.prompt_priming import owned_capture
 
 _VERIFY_ROWS = 6
+_SHALLOW_DEPTHS, _SHALLOW_REACH, _DEEP_REACH = 3, 0.10, 0.22
+_REACH_PRIOR = (0.75, 0.5, 0.3, 0.2, 0.13, 0.09, 0.06, 0.042)
+_REACH_STEP, _REACH_RETRY = 0.15, 0.015
 
 
 class DraftContext(list):
     def __init__(self, stages, window):
         super().__init__(DSparkContextCache(window) for _ in range(stages))
         self.taps = deque(maxlen=window)
+
+
+class ReachDepthController(AcceptanceDepthController):
+    """Draft as deep as this request's acceptance pays for, never by wall-clock time.
+
+    ``reach[d]`` estimates the chance that the first ``d`` drafts of a round are
+    all accepted. A drafted depth moves toward its outcome. A deeper one follows
+    the trend of the depths before it: at once after a block accepted in full,
+    slowly otherwise, so a rejected depth is retried only every several rounds.
+    """
+
+    observe_before_draft = True
+
+    def __init__(self, depth):
+        super().__init__(depth)
+        self.reach = [1.0, *_REACH_PRIOR[: self.max_depth]]
+        self.cur = self._depth()
+
+    def observe(self, used, accepted, cycle_ms, time_sample=True):
+        reach = self.reach
+        for d in range(1, used + 1):
+            reach[d] += _REACH_STEP * ((accepted >= d) - reach[d])
+        for d in range(used + 1, self.max_depth + 1):
+            before = reach[d - 2] if d >= 2 else 1.0
+            trend = min(reach[d - 1] / before, 1.0) if before > 1e-6 else 0.0
+            full = accepted >= used and d == used + 1
+            rate = _REACH_STEP if full else _REACH_RETRY
+            reach[d] += rate * (reach[d - 1] * trend - reach[d])
+        for d in range(1, self.max_depth + 1):
+            reach[d] = min(reach[d], reach[d - 1])
+        self.cur = self._depth()
+
+    def _depth(self):
+        depth = 1
+        for d in range(2, self.max_depth + 1):
+            needed = _SHALLOW_REACH if d <= _SHALLOW_DEPTHS else _DEEP_REACH
+            if self.reach[d] < needed:
+                break
+            depth = d
+        return depth
 
 
 class DSparkHost:
@@ -35,6 +78,7 @@ class DSparkHost:
 
     _omlx_mtp_multi_request = True
     _omlx_mtp_independent_verify = True
+    _omlx_mtp_head_cache_only = True
 
     @property
     def args(self):
@@ -79,7 +123,7 @@ class DSparkHost:
             ctx.expected_target_offset = end
 
     def make_mtp_depth_controller(self, depth):
-        return AcceptanceDepthController(depth)
+        return ReachDepthController(depth)
 
     def mtp_shared_verify_rows(self):
         return _VERIFY_ROWS
