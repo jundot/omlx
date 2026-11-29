@@ -82,15 +82,14 @@ inline float fp4_qdot16(uint2 w, thread const float* x, float scale) {
 }
 """
 
-# Slot p of the plan belongs to pair p = row * TOPK + k. It holds the expert
-# when p is the first pair that picked it, then every pair that picked it. An
-# expert appears at most once per row, so MAXDUP (the row count) covers them.
+# Invariant: plan row p (pair p = row * TOPK + k) holds MAXDUP + 1 entries.
+# - entry 0 is the expert, or NONE (0xFFFFFFFF) when an earlier pair picked it
+# - the next entries list every pair that picked it, from p on, padded with NONE
+# - an expert appears at most once per row, so MAXDUP (the row count) covers them
+# - so one row has no shared expert and a one-row call reads ``inds`` as its plan
 _PLAN_SOURCE = r"""
     constexpr uint NONE = 0xFFFFFFFFu;
     const uint p = thread_position_in_grid.x;
-    if (p >= NPAIRS) {
-        return;
-    }
     const uint e = inds[p];
     const size_t slot = size_t(p) * (MAXDUP + 1);
     for (uint q = 0; q < p; ++q) {
@@ -111,9 +110,6 @@ _PLAN_SOURCE = r"""
     }
 """
 
-# The threadgroup of an expert's first pair computes every pair that picked it
-# and the later pairs' threadgroups exit. One row has no shared expert: its
-# plan is ``inds`` itself.
 _PAIRS = r"""
     const uint pid = threadgroup_position_in_grid.x;
     const uint simdgroup = simdgroup_index_in_threadgroup;
@@ -299,7 +295,7 @@ def _launch(kernel, x, weights, template, inds, n_out, rps):
         plan = _plan_kernel()(
             inputs=[inds],
             template=[("NPAIRS", pairs), ("MAXDUP", rows)],
-            grid=(32 * -(-pairs // 32), 1, 1),
+            grid=(pairs, 1, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[(pairs, rows + 1)],
             output_dtypes=[mx.uint32],
