@@ -19,6 +19,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from threading import Lock
 
@@ -453,6 +454,7 @@ class _ExpertSlots:
         # Experts whose reads a prefill started early: expert -> the same
         # ``(proj, slabs, futures)`` shape ``ensure_ids`` builds.
         self._ahead = {}
+        self._ahead_bytes = 0
         for proj in _PROJECTIONS:
             sample = plan.fetch(prefix, proj, 0)
             values = {
@@ -668,39 +670,42 @@ class _ExpertSlots:
     def read_ahead(self, ids):
         """Start the reads a later ``ensure_ids`` would otherwise wait for.
 
-        The SSD idles while the GPU evaluates the chunk that just ran, so the
-        next chunk's reads are issued before that eval. Only reads move: an
-        expert read ahead still counts as a miss when the chunk that needs it
-        runs, its install is the same slot write, and its bytes land in the
-        same ``fetched_bytes`` ledger. The window is the same ``INFLIGHT_BYTES``
-        bound ``ensure_ids`` enforces, and carried entries count against it
-        when that call consumes them. Those bytes stay alive through the eval.
+        The SSD idles while the GPU evaluates the chunk that just ran, so later
+        groups' reads are issued before that eval, nearest group first. Only reads
+        move: an expert read ahead still counts as a miss when the group that
+        needs it runs, its install is the same slot write, and its bytes land in
+        the same ``fetched_bytes`` ledger. Actual slab bytes share the same
+        ``INFLIGHT_BYTES`` bound ``ensure_ids`` enforces; completed futures keep
+        their payloads charged until consumed or released.
 
         Entries no later call consumes are dropped by ``release_read_ahead``,
         which a prefill's ``finally`` always runs.
         """
-        window = max(1, INFLIGHT_BYTES // max(1, self.plan.expert_bytes))
-        room = window - len(self._ahead)
         started = 0
         for expert in dict.fromkeys(ids):
-            if started >= room:
-                break
             if expert in self.slot_of or expert in self._ahead:
                 continue
             projections = []
+            nbytes = 0
             for proj in _PROJECTIONS:
                 slabs = self.plan.slabs(self.prefix, proj, expert)
-                futures = [
-                    _EXPERT_IO_POOL.submit(self.plan.read, slab) for slab in slabs
-                ]
-                projections.append((proj, slabs, futures))
+                projections.append((proj, slabs, []))
+                nbytes += sum(slab.nbytes for slab in slabs)
+            if self._ahead_bytes + nbytes > INFLIGHT_BYTES:
+                break
+            for _, slabs, futures in projections:
+                futures.extend(
+                    [_EXPERT_IO_POOL.submit(self.plan.read, slab) for slab in slabs]
+                )
             self._ahead[expert] = projections
+            self._ahead_bytes += nbytes
             started += 1
         return started
 
     def release_read_ahead(self):
         """Drop every read-ahead entry a chunk did not consume."""
         ahead, self._ahead = self._ahead, {}
+        self._ahead_bytes = 0
         for projections in ahead.values():
             for _, _, futures in projections:
                 for future in futures:
@@ -708,7 +713,7 @@ class _ExpertSlots:
                         future.exception()
         return len(ahead)
 
-    def ensure_ids(self, ids):
+    def ensure_ids(self, ids, *, upcoming=()):
         """Make every expert in ``ids`` resident; return their slots in order.
 
         Two passes. The first starts the misses' reads on the reader pool,
@@ -722,8 +727,16 @@ class _ExpertSlots:
         if len(needed) > self.capacity:
             raise ValueError("Expert working set exceeds resident capacity")
         self._score(needed)
+        protected = None
+        if len(upcoming):
+            protected = set(needed).union(
+                islice(
+                    (expert for expert in upcoming if expert in self.slot_of),
+                    self.capacity - len(needed),
+                )
+            )
         if self._views is not None:
-            slots = self._ensure_in_place(ids, needed)
+            slots = self._ensure_in_place(ids, needed, protected)
             if slots is not None:
                 return slots
         # Protect the entire working set, including hits encountered after misses.
@@ -734,36 +747,63 @@ class _ExpertSlots:
                 self.slot_of[expert] = self.slot_of.pop(expert)
             else:
                 misses.append(expert)
-        protected = set(needed)
+        if protected is None:
+            protected = set(needed)
         pending = {}
-        window = max(1, INFLIGHT_BYTES // max(1, self.plan.expert_bytes))
         submitted = 0
+        used = self._ahead_bytes
 
-        def submit(limit):
-            nonlocal submitted
-            while submitted < min(limit, len(misses)):
+        def submit():
+            nonlocal submitted, used
+            while submitted < len(misses):
                 expert = misses[submitted]
-                submitted += 1
                 carried = self._ahead.pop(expert, None)
                 if carried is not None:
-                    # Reads a prefill started early: already on the reader
-                    # pool, and counted against this call's window below.
+                    nbytes = sum(
+                        slab.nbytes for _, slabs, _ in carried for slab in slabs
+                    )
+                    self._ahead_bytes -= nbytes
                     pending[expert] = carried
+                    submitted += 1
                     continue
-                pending[expert] = []
+                projections = []
+                nbytes = 0
                 for proj in _PROJECTIONS:
                     slabs = self.plan.slabs(self.prefix, proj, expert)
-                    futures = []
-                    pending[expert].append((proj, slabs, futures))
-                    for slab in slabs:
-                        futures.append(_EXPERT_IO_POOL.submit(self.plan.read, slab))
+                    projections.append((proj, slabs, []))
+                    nbytes += sum(slab.nbytes for slab in slabs)
+                while used + nbytes > INFLIGHT_BYTES and self._ahead:
+                    # A formerly resident group may have become a miss after
+                    # eviction; its reads take priority over farther groups.
+                    far = next(reversed(self._ahead))
+                    discarded = self._ahead.pop(far)
+                    freed = sum(
+                        slab.nbytes for _, slabs, _ in discarded for slab in slabs
+                    )
+                    self._ahead_bytes -= freed
+                    used -= freed
+                    for _, _, futures in discarded:
+                        for future in futures:
+                            if not future.cancel():
+                                future.exception()
+                    del discarded, futures, future
+                if used + nbytes > INFLIGHT_BYTES and used:
+                    break
+                pending[expert] = projections
+                for _, slabs, futures in projections:
+                    futures.extend(
+                        [_EXPERT_IO_POOL.submit(self.plan.read, slab) for slab in slabs]
+                    )
+                del projections, slabs, futures
+                used += nbytes
+                submitted += 1
+                if used >= INFLIGHT_BYTES:
+                    break
 
         try:
-            submit(window)
-            for done, expert in enumerate(misses):
-                # Refill before this expert's writes so at most ``window``
-                # experts' bytes exist at once, counting the one written here.
-                submit(done + window)
+            submit()
+            for expert in misses:
+                submit()
                 arrays, nbytes = {}, 0
                 for proj, slabs, futures in pending[expert]:
                     raws = [future.result() for future in futures]
@@ -788,6 +828,7 @@ class _ExpertSlots:
                 self.fetched_bytes += nbytes
                 # Completed futures own their payloads; release them before refill.
                 del pending[expert]
+                used -= nbytes
         finally:
             for projections in pending.values():
                 for _, _, futures in projections:
@@ -796,7 +837,7 @@ class _ExpertSlots:
                             future.exception()
         return [self.slot_of[e] for e in ids]
 
-    def _ensure_in_place(self, ids, needed):
+    def _ensure_in_place(self, ids, needed, protected):
         """``ensure_ids`` with reads landing in the resident slots themselves.
 
         Victims are chosen in the order a serial fetch would choose them, then
@@ -818,7 +859,8 @@ class _ExpertSlots:
                 misses.append(expert)
         if not misses:
             return [self.slot_of[e] for e in ids]
-        protected = set(needed)
+        if protected is None:
+            protected = set(needed)
         placed = []
         for expert in misses:
             slot = self.free.pop() if self.free else self.slot_of.pop(self._victim(protected))
@@ -828,6 +870,10 @@ class _ExpertSlots:
         try:
             for expert, slot in placed:
                 carried = dict((p, (s, f)) for p, s, f in self._ahead.pop(expert, ()))
+                if carried:
+                    self._ahead_bytes -= sum(
+                        slab.nbytes for slabs, _ in carried.values() for slab in slabs
+                    )
                 reads[expert] = []
                 for proj in _PROJECTIONS:
                     fields = self._views[proj]
@@ -964,16 +1010,41 @@ class OffloadedExpert(nn.Module):
         try:
             for i, (start, end) in enumerate(zip(cuts, cuts[1:])):
                 group = experts[i * floor : (i + 1) * floor]
-                bank_slots = mx.array(cache.ensure_ids(group.tolist()), dtype=mx.int32)
+                upcoming = experts[(i + 1) * floor :]
+                bank_slots = mx.array(
+                    cache.ensure_ids(group.tolist(), upcoming=upcoming), dtype=mx.int32
+                )
                 slots = mx.array(np.searchsorted(group, ids[start:end]), dtype=mx.int32)
                 # Gather selects kernels using the bank's expert dimension.
                 expert = copy(cache.expert)
-                for proj in _PROJECTIONS:
-                    projection = copy(expert[proj])
-                    for field in _fields(specs[proj]):
-                        projection[field] = mx.take(
-                            projection[field], bank_slots, axis=0
+                projections = [copy(expert[proj]) for proj in _PROJECTIONS]
+                slot_map = None
+                if all(isinstance(p, OqhSwitchLinear) for p in projections):
+                    from ...patches import m5_gather_qmm
+
+                    if m5_gather_qmm._nax_rows_ok(
+                        end - start, projections[0]["weight"], len(group)
+                    ) and all(
+                        m5_gather_qmm.oqh_sorted_gather_qmm_supported(
+                            rows[start:end]
+                            if p.input_dims == rows.shape[-1]
+                            else mx.zeros(
+                                (end - start, 1, p.input_dims), dtype=rows.dtype
+                            ),
+                            p["weight"], p["rscale"], slots,
+                            p.bits, slot_map=bank_slots,
                         )
+                        for p in projections
+                    ):
+                        slot_map = bank_slots
+                for proj, projection in zip(_PROJECTIONS, projections):
+                    if slot_map is None:
+                        for field in _fields(specs[proj]):
+                            projection[field] = mx.take(
+                                projection[field], bank_slots, axis=0
+                            )
+                    else:
+                        object.__setattr__(projection, "_slot_map", slot_map)
                     setattr(expert, proj, projection)
                 out = expert(
                     rows[start:end],
@@ -982,9 +1053,8 @@ class OffloadedExpert(nn.Module):
                     sorted_indices=True,
                     input_quantized=input_quantized,
                 )
-                if i + 2 < len(cuts):
-                    next_group = experts[(i + 1) * floor : (i + 2) * floor]
-                    cache.read_ahead(next_group.tolist())
+                if len(upcoming):
+                    cache.read_ahead(upcoming)
                 mx.eval(out)
                 outputs.append(out)
         finally:

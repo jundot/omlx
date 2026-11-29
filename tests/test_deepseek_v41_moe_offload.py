@@ -879,6 +879,34 @@ def test_sorted_gather_is_independent_of_expert_residency(tmp_path, monkeypatch)
     )
 
 
+@pytest.mark.parametrize("in_place", [False, True])
+def test_sorted_prefill_reuses_experts_needed_by_later_groups(tmp_path, in_place):
+    cold_path = tmp_path / "cold"
+    warm_path = tmp_path / "warm"
+    cold_path.mkdir()
+    warm_path.mkdir()
+    _, cold, cold_plan = _synthetic_affine_experts(cold_path, 0.5)
+    _, warm, warm_plan = _synthetic_affine_experts(warm_path, 0.5)
+    try:
+        if in_place:
+            assert cold.slots._views is not None and warm.slots._views is not None
+        else:
+            cold.slots._views = warm.slots._views = None
+        warm.slots.ensure_ids([6, 7])
+        misses = warm.slots.misses
+        indices = mx.repeat(mx.arange(8), 9)
+        x = mx.random.normal((indices.size, 1, 64)).astype(mx.bfloat16)
+        expected = cold(x, indices, sorted_indices=True)
+        actual = warm(x, indices, sorted_indices=True)
+        mx.eval(expected, actual)
+
+        assert mx.array_equal(expected.view(mx.uint8), actual.view(mx.uint8)).item()
+        assert (warm.slots.hits, warm.slots.misses - misses) == (2, 6)
+    finally:
+        cold_plan.close()
+        warm_plan.close()
+
+
 def test_read_ahead_folds_into_the_inflight_window(tmp_path, monkeypatch):
     """Carried reads count against the same bound ``ensure_ids`` enforces."""
     from omlx.patches.deepseek_v41 import moe_offload
@@ -896,9 +924,185 @@ def test_read_ahead_folds_into_the_inflight_window(tmp_path, monkeypatch):
         assert len(disk.slots.ensure_ids([0, 1])) == 2
         assert disk.slots.misses == 2
         assert disk.slots._ahead == {}
+        assert disk.slots._ahead_bytes == 0
     finally:
         disk.slots.release_read_ahead()
         plan.close()
+
+
+def test_read_ahead_uses_slab_bytes_not_the_expert_average(tmp_path, monkeypatch):
+    from omlx.patches.deepseek_v41 import moe_offload
+
+    _, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
+    expert_bytes = sum(
+        slab.nbytes
+        for proj in ("w1", "w3", "w2")
+        for slab in plan.slabs(disk.slots.prefix, proj, 0)
+    )
+    budget = expert_bytes * 2 + expert_bytes // 2
+    monkeypatch.setattr(moe_offload, "INFLIGHT_BYTES", budget)
+    monkeypatch.setattr(plan, "expert_bytes", 1)
+    try:
+        assert disk.slots.read_ahead(list(range(plan.count))) == 2
+        assert set(disk.slots._ahead) == {0, 1}
+        assert disk.slots._ahead_bytes == 2 * expert_bytes
+        assert (
+            sum(
+                slab.nbytes
+                for projections in disk.slots._ahead.values()
+                for _, slabs, _ in projections
+                for slab in slabs
+            )
+            == 2 * expert_bytes
+        )
+        assert disk.slots.misses == 0 and disk.slots.hits == 0
+    finally:
+        disk.slots.release_read_ahead()
+        plan.close()
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_sorted_prefill_reads_multiple_future_groups_without_changing_results(
+    tmp_path, monkeypatch, in_place
+):
+    reference, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
+    (tmp_path / "serial").mkdir()
+    _, serial, serial_plan = _synthetic_affine_experts(tmp_path / "serial", 0.25)
+    if not in_place:
+        disk.slots._views = None
+    serial.slots._views = None
+    monkeypatch.setattr(serial.slots, "read_ahead", lambda _ids: 0)
+    seen = []
+    original_ensure = disk.slots.ensure_ids
+
+    def ensure(ids, **kwargs):
+        seen.append(set(disk.slots._ahead))
+        return original_ensure(ids, **kwargs)
+
+    monkeypatch.setattr(disk.slots, "ensure_ids", ensure)
+    try:
+        ids = [0, 0, 1, 2, 2, 3, 4, 4, 5, 6, 7, 7]
+        idx = mx.array(ids)
+        x = mx.random.normal((len(ids), 1, 64)).astype(mx.bfloat16)
+        weights = mx.ones(idx.shape) / 2
+        expected = serial(x, idx, weights, sorted_indices=True)
+        actual = disk(x, idx, weights, sorted_indices=True)
+        mx.eval(expected, actual)
+        np.testing.assert_array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+        assert set(seen[1]) == {2, 3, 4, 5, 6, 7}
+        assert set(seen[2]) == {4, 5, 6, 7}
+        assert disk.slots._ahead == {}
+        assert disk.slots._ahead_bytes == 0
+        assert list(disk.slots.slot_of.items()) == list(serial.slots.slot_of.items())
+        assert disk.slots.misses == serial.slots.misses == 8
+        assert disk.slots.fetched_bytes == serial.slots.fetched_bytes
+        for expert in disk.slots.slot_of:
+            for proj in ("w1", "w3", "w2"):
+                a = getattr(disk.slots.expert, proj)["weight"][
+                    disk.slots.slot_of[expert]
+                ]
+                b = getattr(serial.slots.expert, proj)["weight"][
+                    serial.slots.slot_of[expert]
+                ]
+                np.testing.assert_array_equal(a, b)
+        reads = []
+        original_read = plan.read
+
+        def read(slab):
+            reads.append(slab.expert)
+            return original_read(slab)
+
+        monkeypatch.setattr(plan, "read", read)
+        disk.slots.release_read_ahead()
+        assert disk.slots.read_ahead([0, 1, 2, 3, 4, 5, 6, 7]) > 2
+        disk.slots.ensure_ids([0, 1])
+        assert reads.count(0) == 9 and reads.count(1) == 9
+        for _, _, futures in disk.slots._ahead[2]:
+            for future in futures:
+                future.result()
+        assert reads.count(2) == 9
+    finally:
+        disk.slots.release_read_ahead()
+        serial.slots.release_read_ahead()
+        plan.close()
+        serial_plan.close()
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_sorted_prefill_failure_drains_unconsumed_read_ahead(
+    tmp_path, monkeypatch, in_place
+):
+    _, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
+    if not in_place:
+        disk.slots._views = None
+    original = plan.read
+    original_into = plan.read_into
+
+    def read(slab):
+        if slab.expert == 0 and slab.key.endswith("w3.scales"):
+            raise OSError("simulated EIO")
+        return original(slab)
+
+    def read_into(slab, dst):
+        if slab.expert == 0 and slab.key.endswith("w3.scales"):
+            raise OSError("simulated EIO")
+        return original_into(slab, dst)
+
+    monkeypatch.setattr(plan, "read", read)
+    monkeypatch.setattr(plan, "read_into", read_into)
+    idx = mx.array([0, 1, 2, 3, 4, 5, 6, 7])
+    x = mx.random.normal((len(idx), 1, 64)).astype(mx.bfloat16)
+    try:
+        with pytest.raises(OSError, match="EIO"):
+            disk(x, idx, sorted_indices=True)
+        assert disk.slots._ahead == {}
+        assert disk.slots._ahead_bytes == 0
+        assert len(disk.slots.free) + len(disk.slots.slot_of) == plan.capacity
+    finally:
+        plan.close()
+
+
+def test_current_reads_take_budget_from_farther_read_ahead(tmp_path, monkeypatch):
+    from omlx.patches.deepseek_v41 import moe_offload
+
+    _, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
+    disk.slots._views = None
+    budget = 2 * plan.expert_bytes
+    monkeypatch.setattr(moe_offload, "INFLIGHT_BYTES", budget)
+    refs, samples = [], []
+    original_decode = plan.decode
+
+    class TrackedBuffer(bytearray):
+        pass
+
+    def allocate(size):
+        buffer = TrackedBuffer(size)
+        refs.append((weakref.ref(buffer), size))
+        return buffer
+
+    def decode(slabs, raws):
+        samples.append(sum(size for ref, size in refs if ref() is not None))
+        return original_decode(slabs, raws)
+
+    monkeypatch.setattr(moe_offload, "bytearray", allocate, raising=False)
+    monkeypatch.setattr(plan, "decode", decode)
+    try:
+        assert disk.slots.read_ahead([2, 3, 4, 5]) == 2
+        for projections in disk.slots._ahead.values():
+            for _, _, futures in projections:
+                for future in futures:
+                    future.result()
+        del projections, futures, future
+        assert sum(size for ref, size in refs if ref() is not None) == budget
+        assert disk.slots.ensure_ids([0, 1]) == [1, 0]
+        assert disk.slots._ahead == {}
+        assert disk.slots._ahead_bytes == 0
+        assert max(samples) <= budget
+        assert disk.slots.misses == 2
+    finally:
+        disk.slots.release_read_ahead()
+        plan.close()
+    assert all(ref() is None for ref, _ in refs)
 
 
 @pytest.mark.parametrize("engram", [False, True])
@@ -1371,6 +1575,57 @@ def test_oqh_experts_match_the_resident_arithmetic(tmp_path):
         expected = reference(rows, ids, scores, sorted_indices=True)
         mx.eval(actual, expected)
         assert bool(mx.array_equal(actual, expected))
+    finally:
+        plan.close()
+
+
+@_NEEDS_OQH
+@pytest.mark.parametrize("group_rows", [20, 15])
+def test_oqh_sorted_groups_map_resident_slots_without_bank_materialization(
+    tmp_path, monkeypatch, group_rows
+):
+    from omlx.oqh import modules
+    from omlx.patches import m5_gather_qmm
+
+    reference, disk, plan = _synthetic_oqh_experts(tmp_path, 1.0)
+    plan.floor = 5
+    ids = (
+        [0] * (group_rows // 5) + [1] * (group_rows // 5)
+        + [2] * (group_rows // 5) + [3] * (group_rows // 5)
+        + [4] * (group_rows // 5)
+        + [5] * group_rows * 2 + [6] * group_rows * 2 + [7] * group_rows * 2
+    )
+    idx = mx.array(ids)
+    x = mx.random.normal((len(ids), 1, 256)).astype(mx.bfloat16)
+    weights = mx.ones(idx.shape) / len(set(ids))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            m5_gather_qmm, "oqh_sorted_gather_qmm_supported", lambda *a, **k: False
+        )
+        expected = disk(x, idx, weights, sorted_indices=True)
+    maps = []
+
+    def mapped(x, w, rscale, indices, bits, slot_map=None):
+        assert slot_map is not None
+        maps.append(slot_map.tolist())
+        return modules.fast.gather_qmm(
+            x, mx.take(w, slot_map, axis=0), mx.take(rscale, slot_map, axis=0),
+            indices, bits, True,
+        )
+
+    def supported(x, w, rscale, indices, bits, slot_map=None):
+        assert x.shape[-1] == w.shape[-1] * 32 // bits
+        return True
+
+    monkeypatch.setattr(m5_gather_qmm, "oqh_sorted_gather_qmm_supported", supported)
+    monkeypatch.setattr(m5_gather_qmm, "oqh_sorted_gather_qmm", mapped)
+    try:
+        actual = disk(x, idx, weights, sorted_indices=True)
+        mx.eval(actual, expected)
+        assert bool(mx.array_equal(actual, expected))
+        assert [len(m) for m in maps] == (
+            [5, 5, 5, 3, 3, 3] if group_rows == 20 else [3, 3, 3]
+        )
     finally:
         plan.close()
 
