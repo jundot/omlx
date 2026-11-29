@@ -1628,7 +1628,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         ix = engram_ids.index(i)
                         if prefetch is not None:
                             mx.async_eval(h, pre)
-                        h = layer.engram(h, hashes[:, :, ix], image_mask)
+                        h = layer.engram(
+                            h, hashes[:, :, ix], image_mask, verify=verify_states is not None
+                        )
                         following = self._next_engram(stage, i)
                         if prefetch is not None and following is not None:
                             prefetch.submit(

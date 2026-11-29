@@ -636,6 +636,12 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
     batched = engram(h, ids)
     single = mx.concatenate([engram(h[r : r + 1], ids[r : r + 1]) for r in range(batch)])
     assert mx.array_equal(batched, single).item()
+    # One request's verify block of the same rows: 9 to 16 of them take the one-row
+    # arithmetic only when the caller says they are a verify block (a prefill chunk of that
+    # length keeps the multi-row kernel).
+    block_h, block_ids = h.reshape(1, batch, c.hc_mult, c.dim), ids.reshape(1, batch, -1)
+    block = engram(block_h, block_ids, verify=True)
+    assert mx.array_equal(block.reshape(single.shape), single).item()
 
 
 @pytest.mark.parametrize(
@@ -646,6 +652,10 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
         pytest.param(2, 0, 11, "affine", id="full-window-2-0-affine"),
         pytest.param(2, 0, 2, "mxfp", id="filling-window-2-0-mxfp"),
         pytest.param(6, 3, 2, "affine", id="filling-window-6-3-affine"),
+        pytest.param(16, 9, 11, "mxfp", id="full-window-16-9-mxfp"),
+        pytest.param(16, 15, 11, "affine", id="full-window-16-15-affine"),
+        pytest.param(12, 4, 2, "mxfp", id="filling-window-12-4-mxfp"),
+        pytest.param(16, 9, 2, "affine", id="filling-window-16-9-affine"),
     ],
 )
 def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted, prompt_length, fmt):
@@ -777,6 +787,75 @@ def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
         generator.close()
     assert calls and max(calls) > 1, "verify blocks must take the fused path"
     assert result[:12] == expected
+
+
+def test_wide_context_copies_keep_greedy_output(monkeypatch):
+    """A verbatim context copy runs past the DSpark block, up to 15 tokens in a 16-row verify
+    of one request, and never changes greedy output whichever copied token is wrong: the
+    proposer returns the true continuation with one token flipped at a position that moves
+    every cycle."""
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
+
+    batch_generator.apply()
+    model = build(
+        vocab_size=4096,
+        preserve_mtp=True,
+        n_mtp_layers=1,
+        dspark_block_size=3,
+        dspark_noise_token_id=2,
+        dspark_target_layer_ids=(2, 3, 4),
+        dspark_markov_rank=32,
+    )
+    prompt = [3, 4, 5, 6, 7, 8, 9, 10, 11]
+    model.configure_mtp(True, 3)
+    assert model._omlx_mtp_max_verify_rows == decode_fused.MAX_BATCH
+    total = 72
+    expected, cache = [], model.make_cache()
+    for s in range(0, len(prompt) - 1, 4):
+        model(mx.array([prompt[s : min(s + 4, len(prompt) - 1)]]), cache=cache)
+    ids = mx.array([prompt[-1:]])
+    for _ in range(total):
+        token = int(mx.argmax(model(ids, cache=cache)[0, -1]).item())
+        expected.append(token)
+        ids = mx.array([[token]])
+    flips = [0, 1, 7, context_copy.MAX_COPY - 1, context_copy.MAX_COPY]   # the last: none wrong
+    accepted = []
+
+    def propose(self, limit, wide_limit=None):
+        done = len(self._ids) - len(prompt)
+        width = min(limit if wide_limit is None else wide_limit, context_copy.MAX_COPY)
+        copied = list(expected[done : done + width])
+        wrong = flips[len(accepted) % len(flips)]
+        if wrong < len(copied):
+            copied[wrong] ^= 1
+        return copied if len(copied) >= 2 else []
+
+    monkeypatch.setattr(context_copy.ContextCopy, "propose", propose)
+    monkeypatch.setattr(context_copy.ContextCopy, "observe", lambda self, count, drafted: accepted.append(count))
+    rows = []
+    real = decode_fused.decode_block_verify
+
+    def counted(*args, **kwargs):
+        rows.append(args[1].shape[1])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(decode_fused, "decode_block_verify", counted)
+    generator = BatchGenerator(model, max_tokens=total, prefill_step_size=4, sampler=lambda logits: mx.argmax(logits, -1))
+    result = []
+    try:
+        generator.insert([prompt])
+        for _ in range(8 * total):
+            _, responses = generator.next()
+            result.extend(response.token for response in responses)
+            if len(result) >= total:
+                break
+    finally:
+        generator.close()
+    assert result[:total] == expected
+    assert max(rows) == context_copy.MAX_COPY + 1, "a wide copy verifies 16 rows"
+    assert set(flips) <= set(accepted)
 
 
 @pytest.mark.parametrize(
