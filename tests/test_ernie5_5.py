@@ -39,6 +39,7 @@ from omlx.patches.ernie5_5.dspark import DSpark
 from omlx.patches.ernie5_5.language import HCAAttention, LanguageModel, MLAAttention
 from omlx.patches.ernie5_5.loading import _convert_shard, repack
 from omlx.patches.ernie5_5.model import Model
+from omlx.patches.ernie5_5.mtp import ReachDepthController
 from omlx.patches.ernie5_5.processing import Processor, TokenizedPrompt
 from omlx.patches.mimo_v2.decode_fast import combine_rms
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch, cache_rollback
@@ -1260,6 +1261,53 @@ def test_mtp_generation_matches_greedy(monkeypatch):
 
     assert generate(True) == generate(False)
     assert drafts and rollbacks
+
+
+def test_depth_rule_follows_acceptance_and_ignores_timing():
+    a, b = ReachDepthController(7), ReachDepthController(7)
+    depths = [a.cur]
+    for accepted in [7] * 8 + [0] * 12:
+        a.observe(a.cur, min(accepted, a.cur), 0.01)
+        b.observe(b.cur, min(accepted, b.cur), 100000, time_sample=False)
+        assert a.cur == b.cur
+        depths.append(a.cur)
+    assert depths == [3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 3, 3, 3, 3, 3]
+
+
+def test_depth_rule_sees_a_round_before_the_next_draft(monkeypatch):
+    assert apply_mlx_lm_mtp_patch()
+    apply_pooling_cache_support()
+    model = _small_model()
+    lm = model.language_model
+    lm.configure_mtp(True, 7)
+    events = []
+    forward, observe = type(lm).dspark_forward, ReachDepthController.observe
+
+    def tracked_forward(self, *args, **kwargs):
+        events.append("draft")
+        return forward(self, *args, **kwargs)
+
+    def tracked_observe(self, *args, **kwargs):
+        events.append("observe")
+        return observe(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(lm), "dspark_forward", tracked_forward)
+    monkeypatch.setattr(ReachDepthController, "observe", tracked_observe)
+    prompt = mx.random.randint(0, 512, (250,), key=mx.random.key(1)).tolist()
+    generator = BatchGenerator(
+        VLMModelAdapter(model),
+        max_tokens=12,
+        prefill_step_size=64,
+        sampler=lambda lp: mx.argmax(lp, -1),
+    )
+    out = []
+    try:
+        generator.insert([prompt])
+        while len(out) < 12:
+            out.extend(r.token for r in generator.next()[1])
+    finally:
+        generator.close()
+    assert events[:5] == ["draft", "observe", "draft", "observe", "draft"]
 
 
 def test_parked_decode_rebuilds_the_never_parked_draft_context():
