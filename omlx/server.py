@@ -8432,6 +8432,103 @@ async def count_anthropic_tokens(
 
 
 # =============================================================================
+# Prefill preflight (memory guard dry run)
+# =============================================================================
+
+
+class PrefillPreflightRequest(BaseModel):
+    """A prompt size the caller is about to send, for a memory-guard dry run."""
+
+    model: str
+    num_prompt_tokens: int
+    cached_tokens: int = 0
+
+
+def _preflight_scheduler(engine: object) -> object | None:
+    """The scheduler that owns the prefill memory guard, if this engine has one."""
+    scheduler = getattr(engine, "scheduler", None)
+    if scheduler is not None:
+        return scheduler
+    # Engine wrappers keep the real engine one level down — the same lookup
+    # BatchedEngine.preflight_chat uses.
+    inner = getattr(getattr(engine, "_engine", None), "engine", None)
+    return getattr(inner, "scheduler", None)
+
+
+@app.post("/v1/prefill/preflight")
+async def prefill_preflight(
+    request: PrefillPreflightRequest,
+    _: bool = Depends(verify_api_key),
+):
+    """Dry-run the prefill memory guard before a request is sent.
+
+    Answers "would a prompt of this many tokens be admitted right now?"
+    with the same admission math the guard runs at dispatch time
+    (``Scheduler.preflight_or_raise``), so callers (routers, agents) can
+    pick another model BEFORE sending — instead of rediscovering the
+    guard through a failed request. Generates no tokens and changes no
+    state: the answer is data.
+
+    200 with ``fits: true`` when the request would be admitted — including
+    when the answer is unknowable (``checked: false``: the model is not
+    resident, or this engine has no guard); 200 with ``fits: false`` with
+    ``estimated_bytes``/``limit_bytes`` when the guard would reject it.
+
+    Read-only and non-loading: only models already resident are checked,
+    so asking never perturbs the memory picture being asked about. The
+    request carries token counts and the model id only — never prompt
+    content. The check is the first-attempt admission estimate (no
+    eviction-credit retry), so it can answer "does not fit" where a
+    dispatch would fit after evicting cache: conservative by design.
+    """
+    if request.num_prompt_tokens < 0 or request.cached_tokens < 0:
+        raise HTTPException(status_code=400, detail="token counts must be >= 0")
+
+    pool = getattr(_server_state, "engine_pool", None)
+    entry = pool.get_entry(request.model) if pool is not None else None
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"Model not found: {request.model}")
+
+    def _body(fits: bool, checked: bool, reason: Optional[str] = None, **extra) -> dict:
+        return {
+            "fits": fits,
+            "checked": checked,
+            "reason": reason,
+            "model": request.model,
+            "num_prompt_tokens": request.num_prompt_tokens,
+            "cached_tokens": request.cached_tokens,
+            **extra,
+        }
+
+    if entry.engine is None:
+        # Not resident (idle or loading): admission math assumes resident
+        # weights, and loading a model here would change the memory picture
+        # the caller is asking about.
+        return _body(True, False, "model-not-loaded")
+
+    scheduler = _preflight_scheduler(entry.engine)
+    if scheduler is None or not hasattr(scheduler, "preflight_or_raise"):
+        return _body(True, False, "guard-unavailable")
+
+    try:
+        scheduler.preflight_or_raise(
+            num_prompt_tokens=request.num_prompt_tokens,
+            cached_tokens=request.cached_tokens,
+            request_id=f"preflight-api-{uuid.uuid4().hex[:8]}",
+        )
+    except PrefillMemoryExceededError as exc:
+        return _body(
+            False,
+            True,
+            "prefill_memory_exceeded",
+            estimated_bytes=exc.estimated_bytes,
+            limit_bytes=exc.limit_bytes,
+            message=str(exc),
+        )
+    return _body(True, True)
+
+
+# =============================================================================
 # Tokenizer API (/tokenize, /detokenize) - vLLM-compatible extension
 # =============================================================================
 
