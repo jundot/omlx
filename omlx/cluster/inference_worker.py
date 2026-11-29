@@ -712,6 +712,7 @@ def _execution_settings(args: argparse.Namespace) -> ExecutionSettings:
         ced_prefill=getattr(args, "ced_prefill", False),
         a8_prefill=getattr(args, "a8_prefill", False),
         a8_prefill_min_tokens=getattr(args, "a8_prefill_min_tokens", 128),
+        a8_prefill_fast=getattr(args, "a8_prefill_fast", False),
     )
 
 
@@ -1644,6 +1645,28 @@ def run_worker(args: argparse.Namespace) -> int:
             # Doing it here as well would shard every projection twice.
             measured_weight_bytes = _measured_weight_bytes(provider.model)
             _validate_measured_weight_bytes(measured_weight_bytes, assignment)
+            if execution.a8_prefill and _distributed_model_type(args.model) in (
+                "glm5_next",
+                "glm5_next_text",
+            ):
+                from omlx.patches.mlx_vlm_glm5_next_compat import a8 as glm5_a8
+
+                row_after = (
+                    glm5_a8.DEFAULT_FAST_ROW_SCALES_AFTER
+                    if execution.a8_prefill_fast
+                    else None
+                )
+                tagged = glm5_a8.tag(
+                    provider.model,
+                    execution.a8_prefill_min_tokens,
+                    row_scales_after=row_after,
+                )
+                if tagged:
+                    logger.info(
+                        "GLM-5.3 cluster A8 prefill on %d modules (row_scales_after=%s)",
+                        tagged,
+                        row_after,
+                    )
             mtp_sync = (
                 _arm_cluster_mtp(provider.model, group, rank, mx)
                 if execution.mtp
@@ -1906,6 +1929,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ced-prefill", action="store_true")
     parser.add_argument("--a8-prefill", action="store_true")
     parser.add_argument("--a8-prefill-min-tokens", type=int, default=128)
+    parser.add_argument("--a8-prefill-fast", action="store_true")
     return parser
 
 

@@ -1321,6 +1321,8 @@ def build_mlx_launch_argv(
                 str(deployment.execution.a8_prefill_min_tokens),
             ]
         )
+        if deployment.execution.a8_prefill_fast:
+            argv.append("--a8-prefill-fast")
     if deployment.trust_remote_code:
         argv.append("--trust-remote-code")
     return argv

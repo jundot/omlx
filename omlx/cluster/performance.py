@@ -183,6 +183,7 @@ class ExecutionSettings:
     ced_prefill: bool = False
     a8_prefill: bool = False
     a8_prefill_min_tokens: int = 128
+    a8_prefill_fast: bool = False
 
     def __post_init__(self) -> None:
         if self.profile not in {"interactive", "balanced", "throughput"}:
@@ -252,6 +253,7 @@ class ExecutionSettings:
             "ced_prefill": self.ced_prefill,
             "a8_prefill": self.a8_prefill,
             "a8_prefill_min_tokens": self.a8_prefill_min_tokens,
+            "a8_prefill_fast": self.a8_prefill_fast,
         }
 
     @classmethod

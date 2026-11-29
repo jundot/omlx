@@ -2246,11 +2246,19 @@ class Glm5NextMoE(nn.Module):
             return y
         # A row-exact verify block combines its tokens' routes as their decode
         # steps do (below), not with the sorted routes' weighted-sum kernel.
-        y = self.switch_mlp(
-            x, indices, scores=scores, weighted_sum=not _row_exact_armed()
+        from omlx.patches.mlx_vlm_glm5_next_compat import a8 as _glm5_a8
+
+        y = (
+            None
+            if _row_exact_armed()
+            else _glm5_a8.routed(self.switch_mlp, x, indices, scores=scores)
         )
-        if y.ndim == x.ndim + 1:
-            y = (y * scores[..., None]).sum(axis=-2).astype(x.dtype)
+        if y is None:
+            y = self.switch_mlp(
+                x, indices, scores=scores, weighted_sum=not _row_exact_armed()
+            )
+            if y.ndim == x.ndim + 1:
+                y = (y * scores[..., None]).sum(axis=-2).astype(x.dtype)
         if self.shared_experts is not None:
             y = y + self.shared_experts(x)
         return y

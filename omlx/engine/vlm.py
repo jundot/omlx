@@ -2792,10 +2792,29 @@ class VLMBatchedEngine(BaseEngine):
             )
             if tagged:
                 logger.info("MiniMax A8 prefill on %d modules", tagged)
+        elif a8_on and self.model_type in ("glm5_next", "glm5_next_text"):
+            from ..model_settings import a8_prefill_fast_on
+            from ..patches.mlx_vlm_glm5_next_compat import a8 as glm5_a8
+
+            row_after = (
+                glm5_a8.DEFAULT_FAST_ROW_SCALES_AFTER
+                if a8_prefill_fast_on(self._model_settings)
+                else None
+            )
+            tagged = glm5_a8.tag(
+                self._vlm_model,
+                int(getattr(self._model_settings, "a8_prefill_min_tokens", 128)),
+                row_scales_after=row_after,
+            )
+            if tagged:
+                logger.info(
+                    "GLM-5.3 A8 prefill on %d modules (row_scales_after=%s)",
+                    tagged,
+                    row_after,
+                )
         elif a8_on and self.model_type != "deepseek_v41":
             try:
                 from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
-
                 # The model itself is what gets opted in: the patch tags its
                 # modules, so a model loaded with the setting off is never
                 # routed even though the class wrapper is process-wide.

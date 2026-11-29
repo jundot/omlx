@@ -7,6 +7,7 @@ import mlx.nn as nn
 
 from omlx.patches.mlx_vlm_glm5_next_compat.decode_kernels import rows_gemv
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
+from omlx.patches.mlx_vlm_glm5_next_compat import a8 as _glm5_a8
 
 
 def _native_qmm(linear: nn.QuantizedLinear, x: mx.array):
@@ -66,6 +67,9 @@ def linear_forward(linear: nn.Module, x: mx.array) -> mx.array:
                 group_size=int(linear.group_size),
             )
             return out + linear.bias
+        out = _glm5_a8.dense(linear, x)
+        if out is not None:
+            return out
         out = _native_qmm(linear, x)
         if out is not None:
             return out

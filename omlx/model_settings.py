@@ -266,8 +266,19 @@ def a8_prefill_on(settings: Any) -> bool:
     return bool(_setting(settings, "a8_prefill_enabled"))
 
 
-_A8_EXACT_MODEL_TYPES = ("qwen4_exp", "deepseek_v41", "minimax_m3", "minimax_m3_vl")
+def a8_prefill_fast_on(settings: Any) -> bool:
+    """Opt-in per-row A8 scaling on deeper layers (faster, slightly noisier)."""
+    return bool(_setting(settings, "a8_prefill_fast"))
 
+
+_A8_EXACT_MODEL_TYPES = (
+    "qwen4_exp",
+    "deepseek_v41",
+    "minimax_m3",
+    "minimax_m3_vl",
+    "glm5_next",
+    "glm5_next_text",
+)
 
 def oq_a8_model_supported(config_type: str | None) -> bool:
     """True for the model families the A8 prefill paths can route.
