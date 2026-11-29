@@ -36,7 +36,6 @@ from ...custom_kernels.quant_matmul import fast as quant_fast
 from .. import row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
-from ..moe_verify_gather import pair_order
 from ..qwen35_verify_qmm import is_row_exact_armed, row_exact_armed, verify_qmm_armed
 from . import cache as windows
 from . import expert_mma, fused, kernels, loopcd, verify_experts
@@ -477,6 +476,12 @@ class Inkling2Experts(nn.Module):
             (per_pair or (armed and rows <= verify_experts.MAX_ROWS))
             and verify_experts.supported(self.w13, x.dtype)
             and verify_experts.supported(self.w2, x.dtype)
+        ) or (
+            armed
+            and inds.shape[0] >= verify_experts.GROUP_ROWS
+            and rows <= verify_experts.MAX_ROWS
+            and verify_experts.affine_supported(self.w13, x.dtype)
+            and verify_experts.affine_supported(self.w2, x.dtype)
         )
         # Sorting regroups the pairs by expert and changes their arithmetic;
         # row-exact verify rows keep the per-pair gather of a decode step.
@@ -502,9 +507,11 @@ class Inkling2Experts(nn.Module):
             token_rows = (x_tok, row_map)
         if fused:
             pairs = inds.reshape(-1)
-            order = pair_order(pairs) if inds.shape[0] > 1 else None
+            groups = None
+            if inds.shape[0] > 1:
+                groups = verify_experts.plan(pairs, inds.shape[0])
             y = verify_experts.gather(
-                self.w13, x, pairs, inds.shape[-1], order
+                self.w13, x, pairs, inds.shape[-1], groups
             ).reshape(*inds.shape, 1, -1)
         else:
             y = self.w13(xe, idx, do_sort, token_rows)
@@ -516,7 +523,7 @@ class Inkling2Experts(nn.Module):
         )
         if fused:
             z = verify_experts.gather(
-                self.w2, act.reshape(pairs.shape[0], -1), pairs, 1, order
+                self.w2, act.reshape(pairs.shape[0], -1), pairs, 1, groups
             ).reshape(*inds.shape, 1, -1)
         else:
             z = self.w2(act, idx, do_sort)
