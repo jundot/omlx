@@ -35,6 +35,7 @@ class DSparkHost:
 
     _omlx_mtp_multi_request = True
     _omlx_mtp_independent_verify = True
+    _omlx_mtp_head_cache_only = True
 
     @property
     def args(self):

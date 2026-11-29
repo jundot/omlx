@@ -1911,8 +1911,12 @@ def _mtp_module(lang):
 
 
 def _drafts_before_commit(model) -> bool:
-    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
-    return bool(getattr(forward, "_omlx_head_cache_only", False))
+    lang = _mtp_language_model(model)
+    forward = getattr(type(lang), "mtp_forward", None)
+    return bool(
+        getattr(forward, "_omlx_head_cache_only", False)
+        or getattr(lang, "_omlx_mtp_head_cache_only", False)
+    )
 
 
 def _chain_tail_caches(model, mtp_cache):

@@ -3422,8 +3422,9 @@ def test_singleton_rollback_requires_successful_cache_recovery(
         assert cache.keys[0, 0, : cache.offset, 0].tolist() == list(range(1, 10))
 
 
-@pytest.mark.parametrize("cache_only", [True, False])
-def test_cache_only_head_drafts_before_backbone_rollback(monkeypatch, cache_only):
+@pytest.mark.parametrize("marker", ["forward", "host", None])
+def test_cache_only_head_drafts_before_backbone_rollback(monkeypatch, marker):
+    cache_only = marker is not None
     events = []
 
     class RejectDrafts(CountingModel):
@@ -3440,7 +3441,8 @@ def test_cache_only_head_drafts_before_backbone_rollback(monkeypatch, cache_only
                 else logits
             )
 
-    RejectDrafts.mtp_forward._omlx_head_cache_only = cache_only
+    RejectDrafts.mtp_forward._omlx_head_cache_only = marker == "forward"
+    RejectDrafts._omlx_mtp_head_cache_only = marker == "host"
     rollback = bg._chain_rollback
 
     def record(*args):
