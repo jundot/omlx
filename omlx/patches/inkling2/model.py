@@ -420,17 +420,39 @@ class Inkling2Experts(nn.Module):
         activation dtype (the MLP conv kernel does, on read)."""
         return moe_sum(*self.unreduced(x, inds, weights))
 
-    def unreduced(self, x: mx.array, inds: mx.array, weights: mx.array):
+    def tensor_scales(self, dtype):
+        """The (w13, w2) NVFP4 tensor scales the router applies for ``dtype``
+        activations (``route_topk``), or None."""
+        if not self.w13.mode == self.w2.mode == "nvfp4":
+            return None
+        if self.w13.scales_in_kernel(dtype):
+            return None
+        return self.w13.global_scale, self.w2.global_scale, 1.0 / _NVFP4_DENOMINATOR
+
+    def unreduced(
+        self,
+        x: mx.array,
+        inds: mx.array,
+        weights: mx.array,
+        s13: mx.array | None = None,
+    ):
         """The routed expert outputs [N, K, H] and their FP32 weights [N, K]
-        (NVFP4 tensor scale included), before ``moe_sum``."""
-        z = self.routes(x, inds)
+        (NVFP4 tensor scale included), before ``moe_sum``. With ``s13`` (each
+        route's w13 tensor scale) ``weights`` already carry the w2 one."""
+        z = self.routes(x, inds, s13=s13)
+        if s13 is not None:
+            return z, weights
         s2 = self.w2.post_scale(inds, z.dtype)
         if s2 is not None:
             weights = weights * s2
         return z, weights
 
     def routes(
-        self, x: mx.array, inds: mx.array, call: tuple[int, int, int] | None = None
+        self,
+        x: mx.array,
+        inds: mx.array,
+        call: tuple[int, int, int] | None = None,
+        s13: mx.array | None = None,
     ) -> mx.array:
         """Unweighted per-route outputs ``[..., k, H]`` (before the w2 post-scale).
 
@@ -480,7 +502,8 @@ class Inkling2Experts(nn.Module):
             ).reshape(*inds.shape, 1, -1)
         else:
             y = self.w13(xe, idx, do_sort)
-        s13 = self.w13.post_scale(idx, xe.dtype)
+        if s13 is None or do_sort:
+            s13 = self.w13.post_scale(idx, xe.dtype)
         if s13 is not None:
             s13 = s13[..., None, None].astype(y.dtype)
         act = _softcapped_swiglu(
@@ -513,7 +536,7 @@ class Inkling2MoE(nn.Module):
         self.router_bias = mx.zeros((args.n_routed_experts,), dtype=mx.float32)
         self.experts = Inkling2Experts(args, w13_spec, w2_spec)
 
-    def route(self, x: mx.array, x32: mx.array | None = None):
+    def route(self, x: mx.array, x32: mx.array | None = None, tensor_scales=None):
         if x32 is None:
             x32 = x.astype(mx.float32)
         if x32.shape[0] > 1 and is_row_exact_armed():
@@ -524,7 +547,7 @@ class Inkling2MoE(nn.Module):
         else:
             logits = x32 @ self.router_weight.T
         return kernels.route_topk(
-            logits, self.router_bias, self.top_k, self.route_scale
+            logits, self.router_bias, self.top_k, self.route_scale, tensor_scales
         )
 
     def __call__(self, x: mx.array, x32: mx.array | None = None) -> mx.array:
@@ -538,8 +561,8 @@ class Inkling2MoE(nn.Module):
         flat = x.reshape(-1, shape[-1])
         if x32 is not None:
             x32 = x32.reshape(-1, shape[-1])
-        inds, w = self.route(flat, x32)
-        z, w = self.experts.unreduced(flat, inds, w)
+        routed = self.route(flat, x32, self.experts.tensor_scales(x.dtype))
+        z, w = self.experts.unreduced(flat, *routed)
         return z.reshape(*shape[:-1], *z.shape[-2:]), w.reshape(*shape[:-1], -1)
 
 
