@@ -283,7 +283,6 @@ class BlockAwarePrefixCache(CacheManager):
         paged_cache_manager: PagedCacheManager,
         paged_ssd_cache_manager: PagedSSDCacheManager | None = None,
         gdn_ssd_split_enabled: bool = False,
-        window_state_at_turn_ends: bool = False,
     ):
         """
         Initialize block-aware prefix cache.
@@ -292,8 +291,6 @@ class BlockAwarePrefixCache(CacheManager):
             model: The MLX model (used for identification)
             paged_cache_manager: The PagedCacheManager instance for block management
             paged_ssd_cache_manager: The PagedSSDCacheManager for SSD storage (required for paged SSD-only mode)
-            window_state_at_turn_ends: Store sliding-window K/V state only in
-                each store's last block and newest full blocks.
         """
         self.model = model
         self.model_key = id(model)
@@ -301,7 +298,6 @@ class BlockAwarePrefixCache(CacheManager):
         self.paged_ssd_cache = paged_ssd_cache_manager
         self.block_size = paged_cache_manager.block_size
         self._gdn_ssd_split_enabled = bool(gdn_ssd_split_enabled)
-        self._window_state_at_turn_ends = bool(window_state_at_turn_ends)
         self._gdn_split_fallback_reported = False
         self._gdn_checkpoint_loader: (
             Callable[[Any], list[dict[str, Any]] | None] | None
@@ -1100,8 +1096,6 @@ class BlockAwarePrefixCache(CacheManager):
         swa_active = self._swa_store_active(cache_data)
         if swa_active:
             self.paged_cache._swa_active = True
-        # Window state is kept in the last block (turn end) and in the full
-        # blocks keep_window_checkpoint selects; others get a placeholder.
         swa_full_blocks = (existing_tokens + len(new_tokens)) // self.block_size
         self._last_partial_tokens_skipped = (
             0 if store_terminal else trailing_partial_tokens
@@ -1359,8 +1353,8 @@ class BlockAwarePrefixCache(CacheManager):
                     # non-sliceable payloads forever. When this store carries
                     # a boundary snapshot for the block, repair the payload
                     # so partial-match walk-back can restore here again.
-                    # window_state_at_turn_ends: a dedup'd turn end may hold a
-                    # window placeholder; repair it from this store's end state.
+                    # A dedup'd turn end may hold a window placeholder; repair
+                    # it from this store's end state.
                     swa_tail_repair = (
                         swa_active
                         and is_last_block
@@ -1398,7 +1392,6 @@ class BlockAwarePrefixCache(CacheManager):
                         if backfilled:
                             self._backfill_checked_hashes.add(existing_block.block_hash)
                             if swa_tail_repair:
-                                # Payload may have changed: re-probe on lookup.
                                 self.paged_cache._swa_remember(
                                     existing_block.block_hash, None
                                 )
@@ -2269,26 +2262,14 @@ class BlockAwarePrefixCache(CacheManager):
         return True
 
     def _swa_store_active(self, cache_data) -> bool:
-        """Turn-end window storage applies to models that store window state."""
-        return self._window_state_at_turn_ends and any(
-            is_window_layer(layer) for layer in cache_data or ()
-        )
+        return any(is_window_layer(layer) for layer in cache_data)
 
     def _swa_thin_checkpoints(self, block_table, hot_cache_write_back: bool) -> None:
-        """Strip window state from this chain's full blocks that
-        keep_window_checkpoint no longer selects now that the chain grew.
-
-        shortcut: a block shared with a shorter conversation is thinned by the
-        longer one's spacing; the shorter one keeps its turn end. Track
-        checkpoints per chain if shared prefixes branch often.
-        """
         paged = self.paged_cache
         full = [
             block
-            for block in map(paged.allocated_blocks.get, block_table.block_ids)
-            if block is not None
-            and block.block_hash is not None
-            and block.token_count == self.block_size
+            for block in map(paged.allocated_blocks.__getitem__, block_table.block_ids)
+            if block.block_hash is not None and block.token_count == self.block_size
         ]
         for i, block in enumerate(full):
             if keep_window_checkpoint(i, len(full)):
@@ -2547,7 +2528,6 @@ class BlockAwarePrefixCache(CacheManager):
                     and CacheTypeRegistry.is_arrays_family(type_name)
                     and is_window_kv_state(snap_state)
                 ):
-                    # Sliding-window state of a turn end (window_state_at_turn_ends).
                     new_data.append(
                         (
                             "__nstate__",
@@ -3096,9 +3076,6 @@ class BlockAwarePrefixCache(CacheManager):
                             else layer_state["state"]
                         )
                     ):
-                        # Sliding-window K/V: only turn ends and the last full
-                        # block keep it (see store_cache); restores elsewhere
-                        # walk back or reject on the placeholder.
                         has_valid_state = False
                     if has_valid_state:
                         state = (

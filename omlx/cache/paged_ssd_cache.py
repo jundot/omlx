@@ -4713,8 +4713,7 @@ class PagedSSDCacheManager(CacheManager):
                 shapes = {n: tuple(a.shape) for n, a in entry["arrays"].items()}
             else:
                 shapes = {
-                    n: tuple(shape)
-                    for n, (_, _, shape) in (entry.get("tensors_raw") or {}).items()
+                    n: tuple(shape) for n, (_, _, shape) in entry["tensors_raw"].items()
                 }
             return shapes, entry.get("layer_cache_types")
         block_metadata = self._index.get(block_hash)
@@ -4722,7 +4721,7 @@ class PagedSSDCacheManager(CacheManager):
             return None
         try:
             arrays = mx.load(str(block_metadata.file_path))
-        except Exception:
+        except RuntimeError:
             return None
         return (
             {n: tuple(a.shape) for n, a in arrays.items()},

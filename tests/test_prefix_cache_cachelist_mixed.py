@@ -313,9 +313,7 @@ def test_prefill_snapshot_decoupled_from_live_cache():
 
     stub = SimpleNamespace(
         block_aware_cache=object(),
-        config=SimpleNamespace(
-            paged_cache_block_size=BLOCK_SIZE, window_state_at_turn_ends=False
-        ),
+        config=SimpleNamespace(paged_cache_block_size=BLOCK_SIZE),
         model=SimpleNamespace(),
         _model_has_unreconstructible_cache=lambda: False,
         _cache_list_needs_boundary_snapshot=lambda cache: True,
@@ -342,7 +340,9 @@ def test_prefill_snapshot_decoupled_from_live_cache():
         lambda: Scheduler._enable_mtp_boundary_alignment(stub)
     )
     stub._eval_snapshot_cache = lambda caches: None
-    stub.requests = {}
+    stub.requests = {
+        "req-alias": SimpleNamespace(prompt_token_ids=list(range(BLOCK_SIZE)))
+    }
     stub._swa_snapshot_is_lean = lambda *a: Scheduler._swa_snapshot_is_lean(stub, *a)
     stub._swa_lean_value = lambda *a: Scheduler._swa_lean_value(stub, *a)
 

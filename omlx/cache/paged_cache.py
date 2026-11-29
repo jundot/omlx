@@ -35,6 +35,7 @@ from typing import Any, Dict, List, NewType, Optional, Tuple
 
 from .interface import CacheManager
 from .stats import BaseCacheStats, PagedCacheStats
+from .type_registry import CacheTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -532,8 +533,6 @@ def keep_window_checkpoint(block_index: int, num_full_blocks: int) -> bool:
 def is_window_layer(layer) -> bool:
     """An extracted layer dict (``class_name``/``cache_type`` + ``state``)
     of the ArraysCache family that holds sliding-window K/V."""
-    from .type_registry import CacheTypeRegistry
-
     return (
         isinstance(layer, dict)
         and CacheTypeRegistry.is_arrays_family(
@@ -635,10 +634,6 @@ class PagedCacheManager(CacheManager):
         # Tail blocks by chain parent (None for a root). A tail is shorter
         # than a block, so the grid walk cannot derive its hash.
         self._tail_index: Dict[Optional[BlockHash], "OrderedDict[BlockHash, int]"] = {}
-        # window_state_at_turn_ends: known answers to "does this full block hold
-        # sliding-window state" (filled at store time, or read once from the
-        # block payload, e.g. after a restart), and whether this model stores
-        # window state at all.
         self._swa_full_hashes: set = set()
         self._swa_no_window: set = set()
         self._swa_active = False
@@ -1080,7 +1075,7 @@ class PagedCacheManager(CacheManager):
             num_cached_tokens = 0
 
             num_full_blocks = len(token_ids) // self.block_size
-            level_parents: list = [None]  # parent hash before block i
+            level_parents: list = [None]
 
             for i in range(num_full_blocks):
                 start = i * self.block_size
@@ -1151,9 +1146,7 @@ class PagedCacheManager(CacheManager):
                 and cached_blocks
                 and not self._swa_has_window(cached_blocks[-1].block_hash)
             ):
-                # Window state is stored only at turn ends (tails) and each
-                # store's last full block. Restore from the longest such point
-                # instead of a block whose window part is a placeholder.
+                # A restore must start where the window state was stored.
                 for level in range(len(cached_blocks) - 1, -1, -1):
                     tail = self._match_tail_block(
                         token_ids,
@@ -1291,15 +1284,7 @@ class PagedCacheManager(CacheManager):
             seeded += 1
         return seeded
 
-    def _swa_has_window(self, block_hash: BlockHash | None) -> bool:
-        """Whether a full block holds real sliding-window state.
-
-        Answered from what store_cache recorded, else from the block's tensor
-        shapes (a block stored before a restart; no tensor data is read) and
-        remembered. Called with ``self._lock`` held.
-        """
-        if block_hash is None:
-            return False
+    def _swa_has_window(self, block_hash: BlockHash) -> bool:
         if block_hash in self._swa_full_hashes:
             return True
         if block_hash in self._swa_no_window:
@@ -1308,8 +1293,6 @@ class PagedCacheManager(CacheManager):
         peek = ssd.peek_block_shapes(block_hash) if ssd is not None else None
         if peek is None:
             return False  # not stored or unreadable right now: do not remember
-        from .type_registry import CacheTypeRegistry
-
         shapes, types = peek
         has_window = any(
             CacheTypeRegistry.is_arrays_family(t)
@@ -1322,7 +1305,6 @@ class PagedCacheManager(CacheManager):
         return has_window
 
     def _swa_remember(self, block_hash: BlockHash, has_window: bool | None) -> None:
-        """Record whether a block holds window state; None forgets it."""
         self._swa_full_hashes.discard(block_hash)
         self._swa_no_window.discard(block_hash)
         if has_window is None:
