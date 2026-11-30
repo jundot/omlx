@@ -1652,10 +1652,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             h, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, c
         )
         fx = hc_pre_norm(h, ap, layer.ffn_norm.weight, layer.ffn_norm.eps)
-        total = h.shape[1]
         if len(active) == 1:
             ffn_out = layer.ffn(fx, None)
-        elif all(e - b >= exact_min for _, b, e, _, _ in active) or total < 32:
+        elif all(e - b >= exact_min for _, b, e, _, _ in active):
             gates = [layer.ffn.gate(fx[:, b:e], None) for _, b, e, _, _ in active]
             idx = mx.concatenate([g[0] for g in gates], axis=1)
             weights = mx.concatenate([g[1] for g in gates], axis=1)
@@ -1681,6 +1680,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
     ):
         c = self._config
         stage = self._stage()
+        if not skip_logits:
+            raise ValueError("Packed prefill requires skip_logits=True")
         if self.pipeline_size != 1 or stage[0][1]._tensor_group is not None:
             raise ValueError("Packed prefill requires a single unsharded rank")
         if c.engram_layer_ids and self._hasher is None:
@@ -1806,9 +1807,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         layer, j, i, h, pre, active, rc, shared_rows, ced_mid
                     )
                     if i == ced_mid:
-                        for r, b, e, *_ in active:
-                            if row_hashes[r] is not None and row_hashes[r].shape[1] != e - b:
-                                row_hashes[r] = row_hashes[r][:, -(e - b) :]
                         keep_h, keep_pre, next_active = [], [], []
                         cursor = 0
                         for r, b, e, st, tail in active:
@@ -1833,17 +1831,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                 h = mx.concatenate(keep_h, axis=1)
                                 pre = mx.concatenate(keep_pre, axis=1)
                             active = next_active
-                            # When every surviving post-midpoint row shrank below the
-                            # exact-MoE threshold (e.g., CED tail = 128 < 256), decoder
-                            # layers cannot pack MoE anyway; run each row directly
-                            # through Block.__call__ to avoid per-layer concat overhead.
+                            # When surviving post-midpoint rows fall below exact_min
+                            # (e.g., CED tail = 128 < 256), decoder layers cannot pack
+                            # MoE; run each row directly through Block.__call__.
                             exact_min = max(
                                 32, -(-4 * c.n_routed_experts // c.n_activated_experts)
                             )
-                            total_post = sum(e - b for _, b, e, _, _ in active)
                             if (
                                 len(active) > 1
-                                and total_post >= 32
+                                and any(tail is not None for *_, tail in active)
                                 and not all(e - b >= exact_min for _, b, e, _, _ in active)
                             ):
                                 tail_rows = [
@@ -1854,11 +1850,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                     for dj, (di, dlayer) in enumerate(
                                         stage[j + 1 :], start=j + 1
                                     ):
-                                        if "engram" in dlayer:
-                                            ix = engram_ids.index(di)
-                                            hr = dlayer.engram(
-                                                hr, row_hashes[r][:, :, ix], None
-                                            )
                                         if capture and di in c.dspark_target_layer_ids:
                                             captured_rows[r][di] = mx.mean(hr, axis=2)
                                         hr, pr = dlayer(

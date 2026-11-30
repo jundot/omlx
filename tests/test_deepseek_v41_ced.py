@@ -15,7 +15,13 @@ from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.language import Attention
 from omlx.patches.deepseek_v41.model import Model
 from omlx.patches.mlx_lm_mtp import prompt_priming
-from omlx.prefill.packed import PackedRow, install_packed_prefill, run_packed_prefill
+from omlx.prefill.packed import (
+    PackedBatch,
+    PackedRow,
+    PackedRows,
+    install_packed_prefill,
+    run_packed_prefill,
+)
 
 
 def make_model(mtp=False, targets=(3, 4, 5), **config):
@@ -370,3 +376,54 @@ def test_packed_prefill_ced_and_dspark_priming_match_single_chunks(mtp):
         for a, b in zip(ca, ref_ca):
             for x, y in zip(a.cache, b.cache):
                 np.testing.assert_array_equal(x, y)
+
+
+def test_packed_prefill_packs_moe_above_min_row_tokens_and_requires_skip_logits(
+    monkeypatch,
+):
+    model = make_model(ced_prefill=False)
+    adapter = VLMModelAdapter(model)
+    assert install_packed_prefill(adapter)
+
+    # tiny_ced has 8 routed / 2 active experts -> exact_min = 32; rows of 36 and 40
+    # exercise the packed MoE branch with per-row Gate.
+    seq_a = [3 + (i * 7) % 50 for i in range(36)]
+    seq_b = [5 + (i * 11) % 50 for i in range(40)]
+    ref_a, ref_b = adapter.make_cache(), adapter.make_cache()
+    adapter._omlx_prefill(mx.array([seq_a], dtype=mx.int32), cache=ref_a, skip_lm_head=True)
+    adapter._omlx_prefill(mx.array([seq_b], dtype=mx.int32), cache=ref_b, skip_lm_head=True)
+    mx.eval([x.state for x in ref_a], [x.state for x in ref_b])
+
+    seen_moe_widths = []
+    orig_moe = v41_lang.MoE.__call__
+
+    def record_moe(self, x, image_mask, *, routing=None):
+        seen_moe_widths.append((int(x.shape[1]), routing is not None))
+        return orig_moe(self, x, image_mask, routing=routing)
+
+    monkeypatch.setattr(v41_lang.MoE, "__call__", record_moe)
+    ca_a, ca_b = adapter.make_cache(), adapter.make_cache()
+    run_packed_prefill(
+        adapter,
+        [
+            PackedRow("a", mx.array([seq_a], dtype=mx.int32), ca_a),
+            PackedRow("b", mx.array([seq_b], dtype=mx.int32), ca_b),
+        ],
+    )
+    mx.eval([x.state for x in ca_a], [x.state for x in ca_b])
+    assert seen_moe_widths == [(76, True)] * model.config.n_layers
+    for actual, expected in ((ca_a, ref_a), (ca_b, ref_b)):
+        for a, b in zip(actual, expected):
+            for x, y in zip(a.cache, b.cache):
+                np.testing.assert_array_equal(x, y)
+
+    # Direct packed forward without skip_logits must fail rather than return zeros.
+    batch = PackedBatch(
+        [PackedRow("a", mx.array([[3, 4]], dtype=mx.int32), adapter.make_cache())]
+    )
+    packed_cache = [
+        PackedRows(batch, [batch.rows[0].cache[layer]])
+        for layer in range(model.config.n_layers)
+    ]
+    with pytest.raises(ValueError, match="skip_logits"):
+        model.language_model(mx.array([[3, 4]], dtype=mx.int32), cache=packed_cache)
