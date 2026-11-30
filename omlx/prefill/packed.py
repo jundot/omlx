@@ -43,7 +43,7 @@ _EXACT_MOE_FAMILIES = {"glm5_next", "hy_v3", "deepseek_v41", "inkling2", "inklin
 # Families where contended packing only joins companions whose whole remainder
 # fits inside the remaining cap (e.g. CED models where partial companion slices
 # break tail alignment and mix encoder-only + decoder steps past the stall cap).
-_CONTENDED_FINISH_ONLY_FAMILIES = {"deepseek_v41"}
+_CONTENDED_FINISH_ONLY_FAMILIES = {"deepseek_v41", "inkling2", "inkling2_loop"}
 # Families whose packed forward supports per-row block-drafter layer captures.
 _BLOCK_DRAFTER_FAMILIES = {"inkling2", "inkling2_loop"}
 

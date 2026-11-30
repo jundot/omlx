@@ -15,6 +15,7 @@ from omlx.patches.inkling2.model import Model, ModelArgs
 from omlx.patches.inkling2.vlm import Model as VLMInkling2Model
 from omlx.prefill.packed import (
     PackedRow,
+    packed_contended_finish_only,
     packed_min_row_tokens,
     packed_prefill_family,
     packed_supports_block_drafter,
@@ -155,6 +156,8 @@ def test_inkling2_packed_prefill_matches_single_request_bit_exact(
     assert packed_prefill_family(model) == family
     assert packed_min_row_tokens(model) == 64
     assert packed_supports_block_drafter(family)
+    assert packed_contended_finish_only(family)
+    assert not packed_contended_finish_only("qwen3_5_moe")
 
     # Unaligned lengths including a row whose prefix exceeds the sliding window (96).
     specs = [(17, 73), (0, 89), (103, 65)]
@@ -302,3 +305,66 @@ def test_inkling2_packed_prefill_scheduler_seeds_block_drafter(monkeypatch):
     assert all(layer.shape == (1, 4, 128) for layer in layers0)
     assert (rid1, pos1) == ("r1", 40)
     assert all(layer.shape == (1, 40, 128) for layer in layers1)
+
+
+def test_inkling2_contended_finish_only_preserves_finishing_head(monkeypatch):
+    model = _build_inkling2(looped=True, vlm_wrapped=True, seed=29)
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=MagicMock(),
+        config=SchedulerConfig(chunked_prefill=True, prefill_step_size=2048),
+    )
+    assert Scheduler._packed_prefill_ready(scheduler)
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 2048)
+
+    def make_state(rid: str, length: int):
+        toks = mx.zeros((1, length), dtype=mx.int32)
+        req = Request(
+            request_id=rid,
+            prompt="",
+            prompt_token_ids=[1] * (length + 1),
+            sampling_params=SamplingParams(max_tokens=4),
+        )
+        st = _PrefillState(
+            request=req,
+            tokens_remaining=toks,
+            last_token=[1],
+            cache=model.make_cache(),
+            tokens_processed=0,
+            total_length=length + 1,
+            base_size=0,
+            emitted_boundaries={},
+            boundary_enabled=False,
+            block_size=256,
+        )
+        scheduler._prefill_states[rid] = st
+        return req, st
+
+    # Finishing head (1184 <= 2048) must not be split by a slightly shorter
+    # companion (1172) that cannot also finish inside the 2048 cap.
+    _, st_h = make_state("h", 1184)
+    req_c1, _ = make_state("c1", 1172)
+    plans = scheduler._plan_prefill_rows(st_h, [req_c1])
+    assert [(p.state.request.request_id, p.tokens) for p in plans] == [("h", 1184)]
+
+    # When a companion fits alongside the finishing head, both finish together.
+    req_c2, _ = make_state("c2", 512)
+    plans = scheduler._plan_prefill_rows(st_h, [req_c1, req_c2])
+    assert [(p.state.request.request_id, p.tokens) for p in plans] == [
+        ("h", 1184),
+        ("c2", 512),
+    ]
+
+    # A head longer than cap (> 2048) cannot finish here, so it lets finishing
+    # short companions ride and uses the remaining grid-aligned budget (256).
+    _, st_long = make_state("long", 4096)
+    req_s1, _ = make_state("s1", 544)
+    req_s2, _ = make_state("s2", 569)
+    req_s3, _ = make_state("s3", 652)
+    plans = scheduler._plan_prefill_rows(st_long, [req_s1, req_s2, req_s3])
+    assert [(p.state.request.request_id, p.tokens) for p in plans] == [
+        ("long", 256),
+        ("s1", 544),
+        ("s2", 569),
+        ("s3", 652),
+    ]
