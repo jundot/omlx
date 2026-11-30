@@ -1307,7 +1307,8 @@ class Inkling2TextModel(nn.Module):
             h = self.embed_norm(self.embed(inputs))
         order = self._visit_order()
         visits = [None] * len(order) if cache is None else self.visit_caches(cache)
-        eval_every = _EVAL_EVERY if h.shape[1] <= _COMPILED_MAX_TOKENS else 0
+        is_prefill = h.shape[1] > _COMPILED_MAX_TOKENS
+        eval_every = _EVAL_EVERY if not is_prefill else 0
         last = len(visits) - 1
         blocks: list = []
         prelude = bank = tau = first_pass = None
@@ -1334,6 +1335,13 @@ class Inkling2TextModel(nn.Module):
                 # The full-attention visits hold the same positions, so they
                 # share one log scaling.
                 tau = layer.attn.log_tau(c[0] if c is not None else None, h.shape[1])
+            exp = layer.mlp.experts
+            if hasattr(exp, "_next_experts"):
+                exp._next_experts = (
+                    self.layers[order[visit + 1][0]].mlp.experts
+                    if is_prefill and h.shape[1] >= 256 and visit < last
+                    else None
+                )
             h = layer(
                 h,
                 blocks,
@@ -1341,7 +1349,27 @@ class Inkling2TextModel(nn.Module):
                 bank=bank if loop_pass else None,
                 tau=None if layer.sliding else tau,
             )
-            if eval_every and visit < last and (visit + 1) % eval_every == 0:
+            if is_prefill and visit < last:
+                to_eval = [h]
+                if blocks:
+                    to_eval.append(blocks[-1])
+                if c is not None:
+                    kv_c, conv_c = c
+                    if kv_c is not None:
+                        k_arr = getattr(kv_c, "keys", None)
+                        v_arr = getattr(kv_c, "values", None)
+                        if isinstance(k_arr, mx.array):
+                            to_eval.append(k_arr)
+                        if isinstance(v_arr, mx.array):
+                            to_eval.append(v_arr)
+                    if conv_c is not None:
+                        for arr in getattr(conv_c, "state", ()):
+                            if isinstance(arr, mx.array):
+                                to_eval.append(arr)
+                mx.eval(*to_eval)
+                if (visit + 1) % 6 == 0:
+                    mx.clear_cache()
+            elif eval_every and visit < last and (visit + 1) % eval_every == 0:
                 mx.async_eval(h)
         if self._reference_visits:
             capture[loopcd.REFERENCE] = self._readout(h, blocks)
