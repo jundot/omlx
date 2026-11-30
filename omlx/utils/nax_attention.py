@@ -978,7 +978,7 @@ def _run_edges(
             output_dtypes=[q.dtype, mx.float32],
         )
         if has_band and not last and (i + 1) % _BANDED_EVAL_PASSES == 0:
-            mx.eval(state)
+            mx.async_eval(state)
     # [B, qL, H, DV] rows viewed as [B, H, qL, DV], like MLX's SDPA output.
     return out.transpose(0, 2, 1, 3)
 
@@ -1058,7 +1058,8 @@ def _passes_check_passed(wn: int) -> bool:
 # unsplit dispatch measured 1.3-1.7x slower at 128-wide heads.
 _BANDED_PASS_KEYS = 4096
 # Passes queued between evaluations: each holds its fp32 row state until its
-# command buffer ends (26 MB at 2,048 queries x 24 heads).
+# command buffer ends (26 MB at 2,048 queries x 24 heads). The evaluation is
+# queued: it ends the command buffer without the host waiting for the GPU.
 _BANDED_EVAL_PASSES = 16
 
 
