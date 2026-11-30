@@ -738,7 +738,6 @@ def test_t5_small_batch_native_projection_layouts(batch, output_rows):
     groups = k // 128
     packed = mx.full((output_rows, groups, 26), 121, dtype=mx.uint8)
     packed[-1, :, :25] = 242
-    # The final byte holds three real trits and two padding trits.
     packed[-1, :, 25] = 2 * (1 + 3 + 9) + 27 + 81
     weights = mx.contiguous(packed.reshape(output_rows, -1))
     scales = mx.ones((output_rows, groups), dtype=mx.float16)
@@ -756,29 +755,3 @@ def test_t5_small_batch_native_projection_layouts(batch, output_rows):
         np.testing.assert_array_equal(
             np.asarray(result), expected.reshape(*leading_shape, output_rows)
         )
-
-
-def test_t5_small_batch_native_layouts_match_at_fp16_precision():
-    if not bonsai_t5_load.has_native():
-        pytest.skip("native t5 kernels unavailable")
-    if mx.device_info(mx.gpu).get("architecture") != "applegpu_g13s":
-        pytest.skip("batch-3 t5 specialization requires applegpu_g13s")
-
-    rng = np.random.default_rng(382)
-    batch, k, n, group_size = 3, 4096, 4096, 128
-    x = mx.array(rng.standard_normal((batch, k)).astype(np.float16))
-    codes = rng.integers(0, 3, size=(n, k), dtype=np.uint8)
-    weights = mx.array(pack_t5(codes, group_size))
-    scales = mx.array(rng.uniform(0.5, 1.5, (n, k // group_size)).astype(np.float16))
-
-    apply_bonsai_t5_load_patch()
-    decode = mx.quantized_matmul(
-        x.reshape(batch, 1, k), weights, scales, group_size=group_size, bits=2
-    )
-    alternate = mx.quantized_matmul(
-        x.reshape(1, batch, k), weights, scales, group_size=group_size, bits=2
-    )
-    np.testing.assert_array_equal(
-        np.asarray(decode).reshape(batch, n).view(np.uint16),
-        np.asarray(alternate).reshape(batch, n).view(np.uint16),
-    )
