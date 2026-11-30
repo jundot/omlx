@@ -255,20 +255,18 @@ def pin_enrolled_host_key(
         for line in existing_lines
         if line.strip() and not line.lstrip().startswith("#")
         and line.split(maxsplit=1)[0] == hostname
+        and line.split()[1:2] == parts[:1]
     ]
-    # OpenSSH keeps one known_hosts line per host key type, so a host already
-    # pinned as ecdsa may still be new to ed25519. Only the same type with a
-    # different key data is a changed identity.
-    key_type, key_data = normalized_key.split()
-    for line in matching_hosts:
-        fields = line.split()
-        if len(fields) < 3 or fields[1] != key_type:
-            continue
-        if fields[2] != key_data:
-            raise RuntimeError(
-                f"refusing changed SSH host key for enrolled worker {hostname}"
-            )
-        return False
+    if matching_hosts:
+        if any(
+            len(line.split()) >= 3
+            and " ".join(line.split()[1:3]) == normalized_key
+            for line in matching_hosts
+        ):
+            return False
+        raise RuntimeError(
+            f"refusing changed SSH host key for enrolled worker {hostname}"
+        )
 
     known_hosts_path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(known_hosts_path.parent, 0o700)
