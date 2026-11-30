@@ -208,7 +208,6 @@ def install_expert_rotation(expert) -> bool:
     """
     if not _is_oqh_expert_set(expert):
         return False
-    # w1 and w3 read the norm output; w2 reads the activation and keeps its own.
     _bind_readers(None, [expert.w1, expert.w3])
     _set(expert, "_oqh_installed", True)
     return True

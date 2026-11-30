@@ -24,7 +24,6 @@ _SUPPORTED_TYPES = frozenset(
     }
 )
 
-# Families whose offload plan reads oQh routed experts.
 _OQH_TYPES = frozenset({"deepseek_v41"})
 
 

@@ -267,7 +267,6 @@ class ExpertOffloadPlan:
         return spec
 
     def _oqh_projection(self, prefix, name, logical):
-        """Validate one routed projection's row-scale oQh headers."""
         entry = self.oqh[name]
         bits, block = int(entry["bits"]), int(entry["block"])
         if bits not in oqh_format.SUPPORTED_BITS:
