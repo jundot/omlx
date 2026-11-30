@@ -1622,6 +1622,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     prefetch.submit(
                         self.layers[first].engram.embed,
                         hashes[:, :, engram_ids.index(first)],
+                        verify=verify_states is not None,
                     )
                 for j, (i, layer) in enumerate(stage):
                     if "engram" in layer:
@@ -1636,6 +1637,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             prefetch.submit(
                                 self.layers[following].engram.embed,
                                 hashes[:, :, engram_ids.index(following)],
+                                verify=verify_states is not None,
                             )
                     if (
                         capture

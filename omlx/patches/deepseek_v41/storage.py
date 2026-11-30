@@ -371,16 +371,17 @@ def decode_rows(data, shape, bits, group_size, scaled):
 DECODE_ROWS = 16
 
 
-def dedupe_tuple_ids(ids):
+def dedupe_tuple_ids(ids, verify=False):
     """Unique Engram 24-id tuples for wide prefill rows, and their inverse.
 
     Decode/verify rows stay in input order; wide prefill rows can repeat the
     same (ngram, head) tuple, so embedding and wkv work would be duplicated.
     Returns the original ids with no inverse when every tuple is unique.
+    ``verify``: one request's MTP verify block, whose rows Engram projects one by one.
     """
     host = np.asarray(ids, dtype=np.int64)
     rows = host.shape[0] * host.shape[1] if host.ndim == 3 else 0
-    if host.ndim != 3 or rows <= 8 or (host.shape[0] > 1 and rows <= DECODE_ROWS):
+    if host.ndim != 3 or rows <= 8 or ((host.shape[0] > 1 or verify) and rows <= DECODE_ROWS):
         return host, None
     flat = host.reshape(-1, host.shape[-1])
     unique, inverse = np.unique(flat, axis=0, return_inverse=True)
@@ -533,13 +534,14 @@ class EngramPrefetch:
     def has_pending(self) -> bool:
         return self._pending is not None
 
-    def submit(self, embed, ids):
+    def submit(self, embed, ids, verify=False):
+        """``verify`` as in ``dedupe_tuple_ids``: the read must hold the rows Engram asks for."""
         if self._closed:
             raise RuntimeError("Engram prefetch is closed")
         host = np.asarray(ids, dtype=np.int64).copy()
         if not isinstance(embed, DiskEngramEmbedding) or embed._resident is not None:
             return
-        host, _ = dedupe_tuple_ids(host)
+        host, _ = dedupe_tuple_ids(host, verify)
         # A carry read activated by a previous chunk is already exactly the
         # rows this layer consumes; leave it in place instead of re-reading.
         pending = embed._prefetched
