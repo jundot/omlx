@@ -939,7 +939,7 @@ def test_row_map_of_routed_tokens(mode, gs, limit, tokens, top_k, E):
     _assert_bitwise(got, ref)
 
 
-@pytest.mark.parametrize("tokens", [50, 400])  # 600 and 4800 routes
+@pytest.mark.parametrize("tokens", [50, 400, 2048])  # 600 to 24576 routes
 def test_sort_routes_matches_mlx_lm_gather_sort(tokens):
     from mlx_lm.models.switch_layers import _gather_sort
 
