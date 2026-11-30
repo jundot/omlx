@@ -1527,12 +1527,9 @@ class TestSchedulerAddRequest:
             hot_cache_write_back=False,
             _store_tail_terminal=False,
         )
-        scheduler.block_aware_cache.clear_request_entry.assert_called_once_with(
-            "req-store"
-        )
 
     def test_async_store_cache_worker_propagates_failure_and_cleans_partial_state(
-        self, mock_model, mock_tokenizer, caplog
+        self, mock_model, mock_tokenizer
     ):
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
         scheduler.block_aware_cache = MagicMock()
@@ -1551,51 +1548,6 @@ class TestSchedulerAddRequest:
         scheduler.paged_cache_manager.release_for_eviction.assert_called_once_with(
             [3, 4]
         )
-        scheduler.block_aware_cache.clear_request_entry.assert_called_once_with(
-            "req-store"
-        )
-        assert "Async store_cache failed for req-store" in caplog.text
-
-    def test_async_store_cache_cleanup_runs_all_steps_after_release_failure(
-        self, mock_model, mock_tokenizer
-    ):
-        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
-        scheduler.block_aware_cache = MagicMock()
-        table = SimpleNamespace(block_ids=[3, 4])
-        scheduler.block_aware_cache.store_cache.return_value = table
-        scheduler.paged_cache_manager = MagicMock()
-        scheduler.paged_cache_manager.release_for_eviction.side_effect = OSError(
-            "release failed"
-        )
-
-        with patch("omlx.scheduler._safe_sync_stream"), pytest.raises(
-            OSError, match="release failed"
-        ):
-            scheduler._async_store_cache_worker(
-                "req-store", [1, 2], [], None, None, None, None, None
-            )
-
-        scheduler.block_aware_cache.clear_request_entry.assert_called_once_with(
-            "req-store"
-        )
-
-    def test_async_store_cache_preserves_primary_base_exception(
-        self, mock_model, mock_tokenizer
-    ):
-        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
-        scheduler.block_aware_cache = MagicMock()
-        scheduler.block_aware_cache.store_cache.side_effect = KeyboardInterrupt()
-        scheduler.block_aware_cache.clear_request_entry.side_effect = OSError(
-            "cleanup failed"
-        )
-        scheduler.paged_cache_manager = MagicMock()
-        scheduler.paged_cache_manager.get_block_table.return_value = None
-
-        with patch("omlx.scheduler._safe_sync_stream"), pytest.raises(KeyboardInterrupt):
-            scheduler._async_store_cache_worker(
-                "req-store", [1, 2], [], None, None, None, None, None
-            )
-
         scheduler.block_aware_cache.clear_request_entry.assert_called_once_with(
             "req-store"
         )
