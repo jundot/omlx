@@ -1220,6 +1220,23 @@ def test_inkling2_compiled_tails_keep_the_eager_bits():
     assert mx.array_equal(got, expected)
 
 
+def test_inkling2_output_gate_kernel_keeps_the_mlx_bits():
+    from omlx.patches.inkling2 import kernels
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernels")
+    mx.random.seed(11)
+    # Release global-visit heads; the gate is a column slice of q_proj.
+    heads, dim, length = 24, 128, 300
+    out = (mx.random.normal((1, heads, length, dim)) * 3).astype(mx.bfloat16)
+    proj = (mx.random.normal((1, length, 3 * heads * dim)) * 6).astype(mx.bfloat16)
+    gate = proj[..., heads * dim : 2 * heads * dim]
+    got = kernels.output_gate(out, gate)
+    expected = kernels.output_gate_reference(out, gate)
+    assert got.dtype == expected.dtype == mx.bfloat16
+    assert mx.array_equal(got, expected)
+
+
 def test_inkling2_fused_layer_kernels_keep_the_mlx_bits(monkeypatch):
     """The kernels that fold a layer's small ops together (projection
     epilogue, attention-residual norms, loop controllers, expert sum) give the

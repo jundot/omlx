@@ -1784,6 +1784,65 @@ def qkv_post(q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau, heads, kv_heads
     )
 
 
+# One thread per output element: the head-major attention output transposed
+# to token-major and gated, in the FP32 ops of the MLX path (MLX's Sigmoid).
+_OUTPUT_GATE_SOURCE = """
+    const int c = thread_position_in_grid.x;
+    const int t = thread_position_in_grid.y;
+    const int b = thread_position_in_grid.z;
+    const int H = out_shape[1];
+    const int L = out_shape[2];
+    const int D = out_shape[3];
+    const int h = c / D;
+    const int d = c - h * D;
+    const float o = float(out[b * out_strides[0] + h * out_strides[1]
+                              + t * out_strides[2] + d * out_strides[3]]);
+    const float g = float(gate[b * gate_strides[0] + t * gate_strides[1]
+                               + c * gate_strides[2]]);
+    const float y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+    const float s = (g < 0) ? y : 1 - y;
+    const float p = o * s;
+    gated[((size_t)b * L + t) * (H * D) + c] = T(p);
+"""
+_output_gate_kernel = None
+
+
+def output_gate_reference(out: mx.array, gate: mx.array) -> mx.array:
+    """``output_gate`` as MLX ops (CPU path and test reference)."""
+    b, _, length, _ = out.shape
+    out = out.transpose(0, 2, 1, 3).reshape(b, length, -1)
+    return (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(
+        gate.dtype
+    )
+
+
+def output_gate(out: mx.array, gate: mx.array) -> mx.array:
+    """The attention output ``out`` [B, H, L, D] as [B, L, H * D], gated by
+    ``sigmoid(gate)`` in FP32 and cast to ``gate``'s dtype, as one kernel.
+    ``gate`` [B, L, H * D] may be a column slice; it is read in place."""
+    global _output_gate_kernel
+    if mx.default_device() != mx.gpu:
+        return output_gate_reference(out, gate)
+    if _output_gate_kernel is None:
+        _output_gate_kernel = mx.fast.metal_kernel(
+            name="omlx_inkling2_output_gate",
+            input_names=["out", "gate"],
+            output_names=["gated"],
+            source=_OUTPUT_GATE_SOURCE,
+            ensure_row_contiguous=False,
+        )
+    b, heads, length, head_dim = out.shape
+    width = heads * head_dim
+    return _output_gate_kernel(
+        inputs=[out, gate],
+        template=[("T", gate.dtype)],
+        grid=(width, length, b),
+        threadgroup=(min(width, 256), 1, 1),
+        output_shapes=[(b, length, width)],
+        output_dtypes=[gate.dtype],
+    )[0]
+
+
 _ROUTER_SOURCE = """
     uint row = threadgroup_position_in_grid.x;
     uint lane = thread_index_in_simdgroup;

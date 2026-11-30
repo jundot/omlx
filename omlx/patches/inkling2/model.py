@@ -939,12 +939,9 @@ class Inkling2Attention(nn.Module):
         return mx.concatenate(outs, axis=2)
 
     def output(self, out, gate):
-        b, _, length, _ = out.shape
-        out = out.transpose(0, 2, 1, 3).reshape(b, length, -1)
-        out = (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(
-            gate.dtype
-        )
-        return _linear(self.o_proj, out)
+        if out.shape[2] > _COMPILED_MAX_TOKENS:
+            return _linear(self.o_proj, kernels.output_gate(out, gate))
+        return _linear(self.o_proj, kernels.output_gate_reference(out, gate))
 
 
 def _row_picks(starts: list[int], width: int) -> mx.array | int:
