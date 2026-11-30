@@ -243,8 +243,10 @@ def advance(batch, batch_state):
     together = set()
     if limit and len(states) > 1:
         # Each request verifies its own block. Blocks share a forward while their rows fit
-        # it together, whatever their widths.
-        chunks, used = [[]], 0
+        # it together: whatever their widths on a host that takes ragged blocks, else
+        # blocks of one width.
+        ragged = bool(getattr(host, "mtp_verify_rows_ragged", False))
+        chunks, used, open_chunk = [[]], 0, {}
         for index, state in enumerate(states):
             if (
                 not state.queue
@@ -253,6 +255,13 @@ def advance(batch, batch_state):
                 and state.drafts is not None
             ):
                 rows = int(state.drafts.shape[0]) + 1
+                if not ragged:
+                    chunk = open_chunk.get(rows)
+                    if chunk is None or (len(chunk) + 1) * rows > limit:
+                        chunk = open_chunk[rows] = []
+                        chunks.append(chunk)
+                    chunk.append(index)
+                    continue
                 if chunks[-1] and used + rows > limit:
                     chunks.append([])
                     used = 0
@@ -298,9 +307,12 @@ def _row_verify_host(model):
 
 
 def _verify_rows_together(batch, batch_state, host, indices, replacements):
-    """One verify forward for the requests at `indices`, whose blocks may differ in
-    width, then each request's own acceptance, rollback and next draft. False leaves them
-    to the per-request path."""
+    """One verify forward for the requests at `indices`, then each request's own
+    acceptance, rollback and next draft. False leaves them to the per-request path.
+
+    A host with ``mtp_verify_rows_ragged`` takes one block per request, of any width, and
+    returns each request's logits and hidden; any other host takes blocks of one width
+    stacked, as ``advance`` grouped them."""
     rows = [
         (index, bg._make_row_batch(batch, index, state=batch_state.states[batch.uids[index]]))
         for index in indices
@@ -308,10 +320,18 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
     states = [batch_state.states[batch.uids[index]] for index in indices]
     blocks = [mx.concatenate([state.next_main, state.drafts]) for state in states]
     caches = [row.prompt_cache for _, row in rows]
-    if not host.mtp_verify_rows_ok(caches, [int(block.shape[0]) for block in blocks]):
+    widths = [int(block.shape[0]) for block in blocks]
+    ragged = bool(getattr(host, "mtp_verify_rows_ragged", False))
+    if not host.mtp_verify_rows_ok(caches, widths if ragged else widths[0]):
         return False
     started = time.perf_counter()
-    logits, hidden, caches = host.mtp_verify_rows(blocks, caches)
+    if ragged:
+        logits, hidden, caches = host.mtp_verify_rows(blocks, caches)
+    else:
+        logits, hidden, caches = host.mtp_verify_rows(mx.stack(blocks), caches)
+        logits = [logits[i : i + 1] for i in range(len(rows))]
+        # A verify-only cluster rank gets no hidden: it never drafts.
+        hidden = [None if hidden is None else hidden[i : i + 1] for i in range(len(rows))]
     greedy, stochastic = _resolve_together(batch, [row for _, row in rows], states, logits)
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
     jobs = [] if bg._dspark_host(batch.model) is not None else None

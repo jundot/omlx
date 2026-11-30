@@ -1428,12 +1428,16 @@ def _batch_policy_for_next(gen_batch: Any):
         chain, depth, _ = _resolve_mtp_chain_depth(gen_batch.model)
         width = _shared_verify_width(gen_batch.model)
         if chain and width:
-            # A shared verify forward holds every request's confirmed token and as many
-            # drafts as fit beside them; the host's keep rule shares those rows out.
-            # Drafting more than twice a request's share of them costs more than the
-            # extra candidates return.
             requests = len(gen_batch.uids)
-            depth = max(1, min(depth, 2 * (width - requests) // requests))
+            if getattr(_dspark_host(gen_batch.model), "dspark_draft_keep", None) is not None:
+                # A shared verify forward holds every request's confirmed token and as
+                # many drafts as fit beside them; the host's keep rule shares those rows
+                # out. Drafting more than twice a request's share of them costs more
+                # than the extra candidates return.
+                depth = max(1, min(depth, 2 * (width - requests) // requests))
+            else:
+                # Deeper blocks than one shared verify forward holds verify row by row.
+                depth = max(1, min(depth, width // requests - 1))
         policy = BatchPolicy(
             gen_batch.uids,
             depth if chain else 1,

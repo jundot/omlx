@@ -182,6 +182,9 @@ class DSparkMixin:
 
         return take_primed(self, cache, main_token)
 
+    # mtp_verify_rows takes one block per request, of any width.
+    mtp_verify_rows_ragged = True
+
     def mtp_shared_verify_rows(self):
         """Rows one mtp_verify_rows forward holds, or 0 when requests cannot verify together
         (layers off the fused kernels, tensor ranks). Pipeline ranks vote on the first call,
