@@ -9605,3 +9605,44 @@ def test_finished_row_copy_lets_the_old_batch_free():
         assert before - mx.get_active_memory() >= 2 * sum(x.nbytes for x in want)
     finally:
         gc.enable()
+
+
+def _state_arrays(cache):
+    return [getattr(s, f) for s in cache.state for f in s._fields]
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_finished_quantized_row_copy_can_still_be_stored(
+    bits, mock_model, mock_tokenizer
+):
+    """A copied-out row of an affine batch keeps its NamedTuple states, which
+    the cache store dispatches on."""
+    from omlx.affine4 import (
+        Affine4KVCache,
+        Affine8KVCache,
+        BatchAffine4KVCache,
+        BatchAffine8KVCache,
+    )
+
+    single, batched = (
+        (Affine8KVCache, BatchAffine8KVCache)
+        if bits == 8
+        else (Affine4KVCache, BatchAffine4KVCache)
+    )
+    rows = []
+    for length in (300, 260):
+        c = single(bits=float(bits))
+        k = mx.random.normal((1, 4, length, 256)).astype(mx.bfloat16)
+        c.update_and_fetch(k, k)
+        rows.append(c)
+    row = batched.merge(rows).extract(1)
+    want = [mx.array(x) for x in _state_arrays(row)]
+    mx.eval(want)
+
+    detached = scheduler_module._detach_finished_row([row])
+    assert type(detached[0].keys) is type(rows[1].keys)
+    assert all(mx.array_equal(a, b) for a, b in zip(_state_arrays(detached[0]), want))
+
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    extracted, _ = scheduler._extract_cache_states(detached)
+    assert len(extracted) == 1

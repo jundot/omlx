@@ -1496,7 +1496,9 @@ def _detach(value, copies: list, seen: set, depth: int):
     if isinstance(value, list):
         return [_detach(v, copies, seen, depth + 1) for v in value]
     if isinstance(value, tuple):
-        return tuple(_detach(v, copies, seen, depth + 1) for v in value)
+        items = [_detach(v, copies, seen, depth + 1) for v in value]
+        # Quantized KV states are NamedTuples; the store dispatches on their type.
+        return type(value)(*items) if hasattr(value, "_fields") else tuple(items)
     attrs = getattr(value, "__dict__", None)
     if attrs is None or isinstance(value, type) or id(value) in seen:
         return value
