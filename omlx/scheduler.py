@@ -3041,6 +3041,7 @@ class Scheduler:
         threading.RLock so concurrent access from main and worker is safe.
         """
         self._store_cache_thread_id = threading.get_ident()
+        block_table = None
         try:
             # Hold _mx_buffer_access_lock across the worker's mx-buffer
             # access. store_cache eventually drives _extract_tensor_bytes,
@@ -3076,14 +3077,13 @@ class Scheduler:
                         extra_key_ranges,
                         hot_cache_write_back,
                     )
+        finally:
             if block_table is None and self.paged_cache_manager is not None:
                 block_table = self.paged_cache_manager.get_block_table(request_id)
             if block_table and self.paged_cache_manager is not None:
                 self.paged_cache_manager.release_for_eviction(block_table.block_ids)
             if self.block_aware_cache is not None:
                 self.block_aware_cache.clear_request_entry(request_id)
-        except Exception as e:
-            logger.warning("Async store_cache failed for %s: %s", request_id, e)
 
     def _prepare_system_prefix_store(
         self, request: "Request", full_cache: list[Any]
