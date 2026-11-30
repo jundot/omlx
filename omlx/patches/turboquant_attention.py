@@ -805,7 +805,10 @@ def _patch_update_eval_policy() -> None:
     MTP verify appends 2..9 rows per layer, so that policy serializes every
     layer of every verify cycle (~15 forced syncs/cycle). Raise the eval
     floor to prefill-sized appends; verify rows stay lazy and materialize
-    at the cycle's sampling sync like the rest of the forward.
+    at the cycle's sampling sync like the rest of the forward. The evals
+    that remain are queued (``mx.async_eval``): that bounds the graph just
+    the same, and a prefill chunk no longer drains the GPU at every
+    full-attention layer.
     """
     from mlx_vlm import turboquant as _tq
 
@@ -844,8 +847,10 @@ def _patch_update_eval_policy() -> None:
         self.offset = new_end
         self._cached_state = None
         self._cached_state_offset = -1
-        if n_new > _DECODE_MULTIROW_MAX_Q_LEN or (self.offset % 50 == 0):
-            mx.eval(self.keys, self.values)
+        if n_new > _DECODE_MULTIROW_MAX_Q_LEN or self.offset % 50 == 0:
+            # Upstream's bound on the state's update chain, queued so the host
+            # does not wait for the GPU at every layer.
+            mx.async_eval(self.keys, self.values)
         ks, vs = self.state
         return (
             _tq._QuantizedStateProxy(ks, self.offset, n_heads),

@@ -2008,3 +2008,26 @@ def test_restored_tq_prefix_dense_dtype_follows_quantized_embedding(restored_pre
     )
     assert dtypes[0] == mx.float16
     assert decode_cache[0] is restored
+
+
+def test_cache_appends_queue_their_state_eval(monkeypatch):
+    from omlx.patches import turboquant_attention as tq_attention
+
+    tq_attention.apply_turboquant_attention_patch()
+    fp_cache = KVCache()
+    fp_cache.update_and_fetch(
+        mx.random.normal((1, 2, 48, 32)), mx.random.normal((1, 2, 48, 32))
+    )
+    tq = TurboQuantKVCache.from_cache(fp_cache, bits=4.0)
+    blocking, queued = [], []
+    monkeypatch.setattr(mx, "eval", lambda *a: blocking.append(tq.offset))
+    monkeypatch.setattr(mx, "async_eval", lambda *a: queued.append(tq.offset))
+    for _ in range(3):
+        tq.update_and_fetch(
+            mx.random.normal((1, 2, 1, 32)), mx.random.normal((1, 2, 1, 32))
+        )
+    assert (blocking, queued) == ([], [50])
+    tq.update_and_fetch(
+        mx.random.normal((1, 2, 16, 32)), mx.random.normal((1, 2, 16, 32))
+    )
+    assert (blocking, queued) == ([], [50, 67])
