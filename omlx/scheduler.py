@@ -5893,8 +5893,9 @@ class Scheduler:
         into a new buffer, and each old copy stays in the MLX pool. Head
         shapes are known once a chunk has run, so the first call after that
         grows each cache once and later chunks write in place. Caches with a
-        ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache) are
-        sized the same way.
+        ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache, the
+        affine4/affine8 and Qwen4-Exp QSA caches) are sized the same way, with
+        the same decode headroom.
 
         Skipped unless the grown caches fit under the prefill peak target.
         While other requests are in flight, one admission charge chunk must
@@ -5910,9 +5911,12 @@ class Scheduler:
             plans, total = [], 0
             for c in _iter_leaf_caches(cache_list):
                 capacity, added = _kv_capacity_plan(c, tokens, headroom=headroom)
-                if not added:
-                    hook = getattr(c, "prefill_capacity_bytes", None)
-                    added = int(hook(tokens)) if callable(hook) else 0
+                hook = getattr(c, "prefill_capacity_bytes", None)
+                if not added and callable(hook):
+                    capacity = int(tokens) + (
+                        _kv_decode_headroom(tokens, _MLXKVCache.step) if headroom else 0
+                    )
+                    added = int(hook(capacity))
                 if added > 0:
                     plans.append((c, capacity))
                     total += added
@@ -5959,10 +5963,10 @@ class Scheduler:
                 return 0
         with mx.stream(self._stream):
             for c, capacity in plans:
-                if capacity:
+                if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
                     mx.eval(_grow_kv_capacity(c, capacity))
                 else:
-                    mx.eval(c.reserve_prefill_capacity(tokens))
+                    mx.eval(c.reserve_prefill_capacity(capacity))
                 # Return each replaced buffer before growing the next cache,
                 # so a large restored prefix is never held twice across all
                 # layers. Nothing later reuses these sizes.

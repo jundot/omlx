@@ -1056,15 +1056,11 @@ class Affine4KVCache(TurboQuantKVCache):
         state_bytes = _state_nbytes(self.keys) + _state_nbytes(self.values)
         return state_bytes // max(1, _state_length(self.keys))
 
-    def _prefill_capacity(self, tokens: int) -> int:
-        # One growth step of decode headroom, as the plain KV reserve keeps.
-        return int(tokens) + _growth_step(int(tokens))
-
     def prefill_capacity_bytes(self, tokens: int) -> int:
         """Bytes ``reserve_prefill_capacity(tokens)`` would add."""
         if self.keys is None or not isinstance(self.offset, int):
             return 0
-        rows = self._prefill_capacity(tokens) - _state_length(self.keys)
+        rows = int(tokens) - _state_length(self.keys)
         return max(0, rows) * self._bytes_per_token()
 
     def prefill_spare_bytes(self) -> int:
@@ -1077,7 +1073,7 @@ class Affine4KVCache(TurboQuantKVCache):
         """Size the packed state for ``tokens`` in one allocation."""
         if not self.prefill_capacity_bytes(tokens):
             return []
-        rows, step = self._prefill_capacity(tokens), self.cache_step
+        rows, step = int(tokens), self.cache_step
         self.keys = _reserve_state_capacity(self.keys, self.offset, rows, step)
         self.values = _reserve_state_capacity(self.values, self.offset, rows, step)
         return [*self.keys, *self.values]
