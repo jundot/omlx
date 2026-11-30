@@ -10,7 +10,13 @@ from mlx_lm.models.cache import KVCache
 
 from omlx.prefill_progress import get_prefill_tracker
 from omlx.request import Request, SamplingParams
-from omlx.scheduler import Scheduler, SchedulerConfig, _PrefillState
+from omlx.scheduler import (
+    PrefillEvictionRequest,
+    Scheduler,
+    SchedulerConfig,
+    _PrefillEvictionNeeded,
+    _PrefillState,
+)
 
 
 @pytest.fixture
@@ -20,7 +26,7 @@ def boundary_scheduler():
     # Use the normal forward instead of an auto-created prefill mock.
     del model._omlx_prefill
     # Tails stop the prefill unless a test gives the model a capture hook.
-    del model.arm_tail_capture
+    del model.can_capture_tail
     tokenizer = MagicMock()
     tokenizer.eos_token_id = 2
     scheduler = Scheduler(
@@ -398,44 +404,23 @@ def test_prefill_stops_at_the_branch_point(
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
 
 
-@pytest.mark.parametrize(
-    "guard_limit,expected_chunks,expected_armed",
-    [
-        (None, [4, 3, 1, 1], [(4, 1)]),
-        (2, [2, 2, 2, 1, 1, 1], [(4, 1)]),
-        # The guard ends a chunk on the tail: the stop path's snapshot.
-        (1, [1] * 9, []),
-    ],
-)
-def test_shared_tail_taken_inside_the_chunk(
-    boundary_scheduler, guard_limit, expected_chunks, expected_armed
-):
-    """A model that keeps the state at an armed offset gets no extra stop at the
-    shared tail: the chunks are those of a prompt without one, and the tail
-    snapshot is the model's state at the tail. A guard that ends a chunk on
-    the tail takes the stop path's snapshot there instead."""
-    context = boundary_scheduler
-    scheduler = context.scheduler
-    context.limit.tokens = guard_limit
-    model = scheduler.model
+def _capture_hooks(model, can_capture=True):
     armed = []
 
-    def arm(cache, offset):
-        armed.append((cache[0].offset, offset))
-        return True
+    def arm(cache, offsets):
+        armed.append((cache[0].offset, offsets))
 
     def take(cache):
-        base, offset = armed[-1]
-        return [SimpleNamespace(offset=base + offset)]
+        base, offsets = armed[-1]
+        return [[SimpleNamespace(offset=base + offset)] for offset in offsets]
 
+    model.can_capture_tail = MagicMock(return_value=can_capture)
     model.arm_tail_capture = MagicMock(side_effect=arm)
     model.take_tail_capture = MagicMock(side_effect=take)
-    tails = []
+    return armed
 
-    def tail(request, cache, total_tokens):
-        assert cache[0].offset == total_tokens
-        tails.append(total_tokens)
 
+def _tail_request():
     tokens = list(range(10))
     request = Request(
         request_id="capture",
@@ -448,12 +433,74 @@ def test_shared_tail_taken_inside_the_chunk(
     request.remaining_tokens = tokens
     request.generation_prompt_start = 7
     request.junction_end = 5
-    cache = [KVCache()]
+    return request
 
+
+@pytest.mark.parametrize(
+    "can_capture,guard_limit,expected_chunks,expected_armed",
+    [
+        (True, None, [4, 4, 1], [(4, [1, 3])]),
+        (True, 2, [2, 2, 2, 2, 1], [(4, [1]), (6, [1])]),
+        # The guard ends a chunk on a tail: the stop path's snapshot.
+        (True, 1, [1] * 9, []),
+        # A model that declines keeps both stops.
+        (False, None, [4, 1, 2, 1, 1], []),
+    ],
+)
+def test_tails_taken_inside_the_chunk(
+    boundary_scheduler, can_capture, guard_limit, expected_chunks, expected_armed
+):
+    """A model that keeps the state at armed offsets gets no extra stop at the
+    shared tail or the generation-prompt tail: the chunks are those of a prompt
+    without them, and each tail snapshot is the model's state there. A guard
+    that ends a chunk on a tail takes the stop path's snapshot there instead."""
+    context = boundary_scheduler
+    scheduler = context.scheduler
+    context.limit.tokens = guard_limit
+    armed = _capture_hooks(scheduler.model, can_capture)
+    tails = []
+
+    def tail(request, cache, total_tokens):
+        assert cache[0].offset == total_tokens
+        tails.append(total_tokens)
+
+    request = _tail_request()
     with patch.object(scheduler, "_emit_prefill_tail_snapshot", side_effect=tail):
-        scheduler._do_external_prefill(request, request.remaining_tokens, cache)
+        scheduler._do_external_prefill(request, request.remaining_tokens, [KVCache()])
 
     assert tails == [5, 7]
     assert context.snapshots == [4, 8]
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
     assert armed == expected_armed
+
+
+def test_eviction_pause_arms_no_tail_capture(boundary_scheduler):
+    """A chunk that pauses for eviction arms nothing: the resumed chunk can
+    have another size, so an armed offset would go stale."""
+    scheduler = boundary_scheduler.scheduler
+    armed = _capture_hooks(scheduler.model)
+    eviction = PrefillEvictionRequest(
+        request_id="capture",
+        model_id="m",
+        current_bytes=0,
+        target_cap_bytes=1,
+        predicted_transient_bytes=1,
+        requested_tokens=4,
+        reason="prefill_safety_cap",
+    )
+    calls = []
+
+    def guard(token_count, **kwargs):
+        calls.append(token_count)
+        if len(calls) == 2:
+            raise _PrefillEvictionNeeded(eviction)
+        return token_count
+
+    request = _tail_request()
+    with (
+        patch.object(scheduler, "_guard_prefill_chunk", side_effect=guard),
+        pytest.raises(_PrefillEvictionNeeded),
+    ):
+        scheduler._do_external_prefill(request, request.remaining_tokens, [KVCache()])
+
+    assert armed == []

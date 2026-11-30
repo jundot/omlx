@@ -4734,16 +4734,16 @@ class Scheduler:
                     block_size=block_size,
                 )
             # Stop once more at each tail position so its state is captured,
-            # unless the model keeps the state at the shared tail in the chunk.
+            # unless the model keeps the state at the tail in the chunk.
             capture_at = self._plan_tail_capture(
                 request,
                 prompt_cache,
-                system_at,
+                (system_at, tail_at),
                 cache_tokens=base_size + processed_tokens,
                 n_tokens=n_to_process,
             )
             for stop_at in (system_at, tail_at):
-                if stop_at == capture_at:
+                if stop_at in capture_at:
                     continue
                 if stop_at is not None and base_size + processed_tokens < stop_at:
                     n_to_process = min(
@@ -4798,11 +4798,11 @@ class Scheduler:
             # Keep token and embedding slices aligned at the final prefill chunk.
             n_to_process = min(n_to_process, remaining)
             # Armed only once the memory guard has fixed the chunk size.
-            if capture_at is not None and not (
-                capture_at < cache_tokens + n_to_process
-                and self.model.arm_tail_capture(prompt_cache, capture_at - cache_tokens)
-            ):
-                capture_at = None
+            capture_at = [at for at in capture_at if at < cache_tokens + n_to_process]
+            if capture_at:
+                self.model.arm_tail_capture(
+                    prompt_cache, [at - cache_tokens for at in capture_at]
+                )
             if getattr(request, "benchmark_trace", False):
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
@@ -4961,10 +4961,11 @@ class Scheduler:
                 self._on_prompt_progress([(uid, processed_tokens, total_length)])
 
             # Boundary snapshot emission
-            if capture_at is not None:
-                self._emit_prefill_tail_snapshot(
-                    request, self.model.take_tail_capture(prompt_cache), capture_at
-                )
+            if capture_at:
+                for at, snapshot in zip(
+                    capture_at, self.model.take_tail_capture(prompt_cache)
+                ):
+                    self._emit_prefill_tail_snapshot(request, snapshot, at)
             if boundary_enabled:
                 total_tokens = base_size + processed_tokens
                 if should_emit_prefill_boundary(
@@ -8863,32 +8864,35 @@ class Scheduler:
         self,
         request: "Request",
         prompt_cache: list[Any],
-        system_at: int | None,
+        stops: tuple[int | None, ...],
         *,
         cache_tokens: int,
         n_tokens: int,
-    ) -> int | None:
-        """The shared tail this chunk passes and the model keeps the state of.
+    ) -> list[int]:
+        """The tail stops this chunk passes and the model keeps the state at.
 
         Only when every stateful cache is an ``ArraysCache`` the model can cut
-        at the tail (sliceable caches are cut when the prompt is stored), and
+        at a tail (sliceable caches are cut when the prompt is stored), and
         not while MTP prompt priming tracks the request: it keeps hidden
         states at the exact chunk end.
         """
-        if system_at is None or not cache_tokens < system_at < cache_tokens + n_tokens:
-            return None
-        if getattr(self.model, "arm_tail_capture", None) is None:
-            return None
+        end = cache_tokens + n_tokens
+        inside = sorted({at for at in stops if at is not None and cache_tokens < at < end})
+        if not inside:
+            return []
+        can_capture = getattr(self.model, "can_capture_tail", None)
+        if can_capture is None or not can_capture(prompt_cache):
+            return []
         ctx = _mtp_priming._find_ctx(self.model)
         if getattr(ctx, "valid", False) and ctx.request_id == request.request_id:
-            return None
+            return []
         if any(
             type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES
             and type(c).__name__ != "ArraysCache"
             for c in prompt_cache
         ):
-            return None
-        return system_at
+            return []
+        return inside
 
     def _emit_prefill_tail_snapshot(
         self,

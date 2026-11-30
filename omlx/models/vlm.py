@@ -211,9 +211,12 @@ class VLMModelAdapter(nn.Module):
             block_size,
         )
 
-    def arm_tail_capture(self, cache, offset):
-        arm = getattr(self._language_model, "arm_tail_capture", None)
-        return arm is not None and arm(cache, offset)
+    def can_capture_tail(self, cache):
+        can_capture = getattr(self._language_model, "can_capture_tail", None)
+        return can_capture is not None and can_capture(cache)
+
+    def arm_tail_capture(self, cache, offsets):
+        self._language_model.arm_tail_capture(cache, offsets)
 
     def take_tail_capture(self, cache):
         return self._language_model.take_tail_capture(cache)

@@ -1007,38 +1007,43 @@ def test_inkling2_restored_state_decodes_and_joins_like_the_live_one():
 
 
 @pytest.mark.parametrize(
-    "offset, close", [(46, 0.0), (37, 1e-3)], ids=["end", "inside"]
+    "offsets, close",
+    [([46], 0.0), ([37], 1e-3), ([33, 37], 1e-3)],
+    ids=["end", "inside", "two"],
 )
-def test_inkling2_tail_capture_is_the_state_a_stop_there_leaves(offset, close):
-    # A chunk that passes a shared tail keeps the state there: the keys,
-    # values, conv windows and padding of a prefill that stops at the tail
-    # (the same bits at the chunk end; inside it the stopped prefill runs
-    # shorter matmuls, which round apart).
+def test_inkling2_tail_capture_is_the_state_a_stop_there_leaves(offsets, close):
+    # A chunk that passes tails keeps the state at each: the keys, values,
+    # conv windows and padding of a prefill that stops there (the same bits
+    # at the chunk end; inside it the stopped prefill runs shorter matmuls,
+    # which round apart).
     from mlx_lm.models.cache import KVCache
 
     from omlx.patches.inkling2 import cache as windows
 
     model = _inkling2_tiny(sliding_window_size=16, rel_extent=16, **_TINY_LOOP)
     ids = mx.random.randint(0, 300, (1, 70))
-    stopped = model.make_cache()
-    model(ids[:, :20], cache=stopped)
-    model(ids[:, 20 : 20 + offset], cache=stopped)
     captured = model.make_cache()
     model(ids[:, :20], cache=captured)
-    assert model.arm_tail_capture(captured, offset)
+    assert model.can_capture_tail(captured)
+    model.arm_tail_capture(captured, offsets)
     model(ids[:, 20:66], cache=captured)
-    tail = model.take_tail_capture(captured)
-    assert len(tail) == len(stopped)
-    for got, want in zip(tail, stopped):
-        if isinstance(want, KVCache):
-            assert got.offset == 66 and want.offset == 20 + offset
-            continue
-        for slot, (a, b) in enumerate(zip(got.cache, want.cache)):
-            assert a.shape == b.shape and a.dtype == b.dtype, slot
-            assert mx.allclose(a, b, rtol=0.0, atol=close).item(), slot
-    sliding = [c for c in tail if isinstance(c, windows.ArraysCache)]
-    held = 20 + offset - (20 + offset - 15) // 16 * 16
-    assert sliding and all(c[windows.KEYS].shape[2] == held for c in sliding)
+    tails = model.take_tail_capture(captured)
+    assert len(tails) == len(offsets)
+    for offset, tail in zip(offsets, tails):
+        stopped = model.make_cache()
+        model(ids[:, :20], cache=stopped)
+        model(ids[:, 20 : 20 + offset], cache=stopped)
+        assert len(tail) == len(stopped)
+        for got, want in zip(tail, stopped):
+            if isinstance(want, KVCache):
+                assert got.offset == 66 and want.offset == 20 + offset
+                continue
+            for slot, (a, b) in enumerate(zip(got.cache, want.cache)):
+                assert a.shape == b.shape and a.dtype == b.dtype, slot
+                assert mx.allclose(a, b, rtol=0.0, atol=close).item(), slot
+        sliding = [c for c in tail if isinstance(c, windows.ArraysCache)]
+        held = 20 + offset - (20 + offset - 15) // 16 * 16
+        assert sliding and all(c[windows.KEYS].shape[2] == held for c in sliding)
     assert not any("_omlx_captured" in c.__dict__ for c in captured)
 
 
