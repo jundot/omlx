@@ -819,10 +819,11 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     first = random((1, 2, 3, 128), seed=1), random((1, 2, 3, 128), seed=2)
     cache.update_and_fetch(*first)
     ref.update_and_fetch(*first)
-    assert Scheduler._reserve_prefill_capacity(scheduler, [cache], 400) == 1
+    assert Scheduler._reserve_prefill_capacity(scheduler, [cache], 512) == 1
     keys = cache.keys
-    for i, start in enumerate(range(3, 400, 37)):
-        n = min(37, 400 - start)
+    # The prompt's chunks, then one decode token past the prompt.
+    for i, start in enumerate([*range(3, 512, 37), 512]):
+        n = 1 if start == 512 else min(37, 512 - start)
         chunk = random((1, 2, n, 128), seed=10 + i), random((1, 2, n, 128), seed=50 + i)
         cache.update_and_fetch(*chunk)
         ref.update_and_fetch(*chunk)
