@@ -9020,7 +9020,8 @@ class TestSupportsSkipLmHead:
         assert scheduler._skip_lm_head_supported is True
 
     @pytest.mark.parametrize(
-        "model_type, expected", [("deepseek_v41", False), ("qwen4_exp", True)]
+        "model_type, expected",
+        [("deepseek_v41", True), ("qwen4_exp", True), ("qwen3_vl", False)],
     )
     def test_vlm_capability_controls_prefill_skip_and_log(
         self, model_type, expected, caplog

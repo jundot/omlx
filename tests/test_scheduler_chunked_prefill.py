@@ -8,6 +8,7 @@ make_prompt_cache and mx.eval; the scheduler-level flow is tested by
 patching _step_prefill_chunk directly.
 """
 
+import logging
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -2324,6 +2325,37 @@ def test_contended_packed_rows_get_at_least_the_packable_minimum(monkeypatch):
     _advance(scheduler)
     # The head keeps two grid steps (>= 70), and only c fits the 128 left.
     assert forwards == [[("a", 128), ("c", 80)]]
+
+
+def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, caplog):
+    scheduler = _make_packed_scheduler(step_size=1024)
+    scheduler._packed_min_row_tokens = 64
+    forwards = _record_packed_forwards(monkeypatch)
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 256)
+    # Two long prompts under contention: neither can finish inside cap=256, so
+    # the head takes full 256-token chunks alone without splitting the cap.
+    _stage_prefill(scheduler, "a", 601)
+    _stage_prefill(scheduler, "b", 600)
+    _advance(scheduler)
+    _advance(scheduler)
+    assert forwards == []
+    assert scheduler._prefill_states["a"].tokens_remaining.shape[1] == 88
+    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
+    # Head has an 88-token remainder, but companion b (599) cannot finish in
+    # the remaining budget; head finishes alone instead of slicing b.
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["a"]
+    assert forwards == []
+    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
+    # Two short companions whose whole remainders fit inside cap=256 do pack
+    # together and log the packed forward summary.
+    _stage_prefill(scheduler, "c", 97)
+    _stage_prefill(scheduler, "d", 81)
+    with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
+        scheduled, _ = _advance(scheduler)
+    assert scheduled == ["c", "d"]
+    assert forwards == [[("b", 64), ("c", 96), ("d", 80)]]
+    assert any("Packed prefill forward: rows=3 total=240" in r.message for r in caplog.records)
 
 
 def test_late_request_joins_the_next_packed_forward(monkeypatch):

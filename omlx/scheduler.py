@@ -7598,6 +7598,13 @@ class Scheduler:
             stats["rows"] += len(plans)
             stats["tokens"] += total_tokens
             stats["max_rows"] = max(stats["max_rows"], len(plans))
+            logger.info(
+                "Packed prefill forward: rows=%d total=%d chunks=%s ms=%.1f",
+                len(plans),
+                total_tokens,
+                [plan.tokens for plan in plans],
+                _trace_model_ms,
+            )
         # Full-size single-row chunks only: boundary/tail slivers
         # under-measure, and packed forwards run faster per token than the
         # single chunks the contended cap must bound.
@@ -8019,8 +8026,9 @@ class Scheduler:
         and later prefills (FCFS) join only while their whole chunk fits in the
         head's step, so chunk boundaries never move.
         While decode waits, the rows share one contended chunk budget, shortest
-        remainder first. The head keeps one packable grid step, and rows that
-        finish do not wait for a longer head chunk.
+        remainder first. The head keeps one packable grid step, companions join
+        only when their whole remainder fits in the remaining budget, and rows
+        that finish do not wait for a longer head chunk.
         Chunks shorter than the packable minimum run alone.
         """
         _mtp_priming.activate_request(self.model, state.request.request_id)
@@ -8058,6 +8066,13 @@ class Scheduler:
                 want = int(rows[index].tokens_remaining.shape[1]) - (
                     floor if index == 0 else 0
                 )
+                if index and want > max(budget, 0):
+                    # Under decode contention, skip companions that cannot finish
+                    # inside the cap: cutting a long companion into a partial
+                    # chunk saves no forwards, breaks chunk/CED alignment, and
+                    # inflates single-chunk stall time past the fairness target.
+                    limits[index] = 0
+                    continue
                 share = min(want, max(budget, 0))
                 if share < want:
                     # A partial chunk ends on the grid; whole remainders finish.
