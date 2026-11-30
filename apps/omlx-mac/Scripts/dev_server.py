@@ -11,7 +11,10 @@ this script via:
     apps/omlx-mac/build/Build/Products/Debug/oMLX.app/Contents/MacOS/oMLX
 
 Then `curl http://127.0.0.1:8080/health` should return 200 with
-`{"status":"ok","stub":true}`.
+`{"status":"healthy","stub":true}` — the same body shape as the real
+omlx/server.py /health, whose `status` field is the identity fingerprint
+PortConflictResolver.isOMLXOnPortSync() requires before offering
+Take Over / Stop It.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 class StubHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 — http.server convention
         if self.path == "/health":
-            payload = json.dumps({"status": "ok", "stub": True}).encode()
+            payload = json.dumps({"status": "healthy", "stub": True}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))

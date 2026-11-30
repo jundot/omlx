@@ -31,6 +31,10 @@ struct PortConflictResolver: Sendable {
     func findOwnerPIDSync() -> pid_t? { nil }
     func isOMLXOnPortSync() -> Bool { false }
     func probeHealth() async -> HealthProbeResult { await ProbeControl.probe() }
+    // Mirrors the real killExternal signature: the adopted-pid stop path in
+    // ServerProcess.stop() calls it, so the fixture must compile with it.
+    @discardableResult
+    func killExternal(_ pid: pid_t, timeout: TimeInterval = 5) async -> Bool { true }
 }
 
 @MainActor

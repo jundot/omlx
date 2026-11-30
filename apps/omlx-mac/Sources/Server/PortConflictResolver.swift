@@ -96,7 +96,11 @@ struct PortConflictResolver: Sendable {
         return pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    /// Sync /health probe: 5s timeout, single shot.
+    /// Sync /health probe: 5s timeout, single shot. Confirms oMLX identity,
+    /// not just liveness: any local service can answer 200 on /health
+    /// (upstream #3743 review — a bare `python http.server` was adopted and
+    /// SIGKILLed), so require the oMLX response body fingerprint
+    /// `{"status": "healthy"|"loading", ...}` from server.py's /health.
     func isOMLXOnPortSync() -> Bool {
         var req = URLRequest(url: healthURL)
         req.timeoutInterval = healthTimeout
@@ -104,11 +108,13 @@ struct PortConflictResolver: Sendable {
 
         let semaphore = DispatchSemaphore(value: 0)
         let result = SendableBox(false)
-        URLSession.shared.dataTask(with: req) { _, response, _ in
-            if let http = response as? HTTPURLResponse, http.statusCode == 200 {
-                result.value = true
-            }
-            semaphore.signal()
+        URLSession.shared.dataTask(with: req) { data, response, _ in
+            defer { semaphore.signal() }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let data,
+                  let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let status = payload["status"] as? String else { return }
+            result.value = status == "healthy" || status == "loading"
         }.resume()
         let waitMs = Int((healthTimeout + 1) * 1000)
         _ = semaphore.wait(timeout: .now() + .milliseconds(waitMs))
