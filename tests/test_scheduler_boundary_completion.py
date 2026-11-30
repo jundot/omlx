@@ -3,6 +3,7 @@
 
 import json
 import struct
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -799,4 +800,55 @@ def test_client_cancel_keeps_external_prefill_progress(
             model, scheduler, prefix, prompt, table.num_tokens
         )
     finally:
+        scheduler.shutdown()
+
+
+def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
+    release = threading.Event()
+    warm_files = PagedSSDCacheManager.warm_files
+
+    def held_warm_files(files, stop):
+        assert release.wait(30)
+        return warm_files(files, stop)
+
+    monkeypatch.setattr(
+        PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)
+    )
+    document = list(range(3, 16))
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        cached = Request(
+            request_id="cached",
+            prompt=document[:12] + [30, 31],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        other = Request(
+            request_id="other",
+            prompt=[40, 41, 42, 43, 44],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(cached)
+        scheduler.add_request(other)
+        for _ in range(50):
+            scheduler.step()
+            if other.is_finished():
+                break
+        assert other.num_output_tokens == 2
+        assert [request.request_id for request in scheduler.waiting] == ["cached"]
+
+        release.set()
+        scheduler._ssd_prefetches["cached"].future.result(timeout=30)
+        for _ in range(50):
+            scheduler.step()
+            if cached.is_finished():
+                break
+        assert cached.cached_tokens == 12
+        assert cached.num_output_tokens == 2
+    finally:
+        release.set()
         scheduler.shutdown()
