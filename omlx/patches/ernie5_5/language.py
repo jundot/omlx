@@ -4,7 +4,7 @@
 
 import re
 import threading
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -605,6 +605,13 @@ class HCAAttention(GatedAttention):
         )
 
 
+@partial(mx.compile, shapeless=True)
+def _index_scores(dots, weights):
+    return (mx.maximum(dots, 0).astype(mx.float32) * weights).sum(
+        axis=1, keepdims=True
+    )
+
+
 class Indexer(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -662,24 +669,20 @@ class Indexer(nn.Module):
         q, k, weights = self._project(x, qr, cache)
         length, total = q.shape[2], k.shape[2]
         start = total - length
-        scores = mx.concatenate(
-            [
-                mx.contiguous(q[:, :, r : r + 1]) @ k.swapaxes(-1, -2)
-                for r in range(length)
-            ]
-        )
-        scores = mx.maximum(scores, 0).astype(mx.float32) * weights[0][..., None, None]
-        scores = scores.sum(axis=1)
+        keys = k.swapaxes(-1, -2)
+        weights = weights.transpose(0, 2, 1)[..., None]
         rows = []
         for r in range(length):
             size = start + r + 1
             if size <= self.topk + self.window:
                 ids = mx.arange(size)
             else:
+                dots = mx.contiguous(q[:, :, r : r + 1]) @ keys
+                scores = _index_scores(dots, weights[:, :, r : r + 1])[0, 0, :, :size]
                 valid = mx.arange(size) <= size - 1 - self.window
                 if visible is not None:
                     valid = valid & visible[:size]
-                ranked = mx.where(valid, scores[r, :, :size], -mx.inf)
+                ranked = mx.where(valid, scores, -mx.inf)
                 top = mx.argpartition(-ranked, kth=self.topk - 1, axis=-1)
                 recent = mx.arange(size - self.window, size)
                 ids = mx.concatenate([top[0, : self.topk], recent])
@@ -727,9 +730,8 @@ class Indexer(nn.Module):
         recent = (delta <= 0) & (delta > -self.window)
         older = delta <= -self.window
         valid = older if mask is None else older & mask
-        scores = mx.maximum(q @ k.swapaxes(-1, -2), 0).astype(mx.float32)
-        scores = (scores * weights.transpose(0, 2, 1)[..., None]).sum(
-            axis=1, keepdims=True
+        scores = _index_scores(
+            q @ k.swapaxes(-1, -2), weights.transpose(0, 2, 1)[..., None]
         )
         scores = mx.where(valid, scores, -mx.inf)
         ids = mx.argpartition(-scores, kth=self.topk - 1, axis=-1)[..., : self.topk]

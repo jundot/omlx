@@ -19,6 +19,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten
+from mlx_lm.generate import BatchGenerator
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
@@ -30,6 +31,7 @@ from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
+from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
 from tests.test_deepseek_v41 import run_two_ranks
 
 _NEEDS_OQH = pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
@@ -636,6 +638,9 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
     batched = engram(h, ids)
     single = mx.concatenate([engram(h[r : r + 1], ids[r : r + 1]) for r in range(batch)])
     assert mx.array_equal(batched, single).item()
+    block_h, block_ids = h.reshape(1, batch, c.hc_mult, c.dim), ids.reshape(1, batch, -1)
+    block = engram(block_h, block_ids, verify=True)
+    assert mx.array_equal(block.reshape(single.shape), single).item()
 
 
 @pytest.mark.parametrize(
@@ -777,6 +782,75 @@ def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
         generator.close()
     assert calls and max(calls) > 1, "verify blocks must take the fused path"
     assert result[:12] == expected
+
+
+def test_wide_context_copies_keep_greedy_output(monkeypatch):
+    batch_generator.apply()
+    model = build(
+        vocab_size=4096,
+        preserve_mtp=True,
+        n_mtp_layers=1,
+        dspark_block_size=3,
+        dspark_noise_token_id=2,
+        dspark_target_layer_ids=(2, 3, 4),
+        dspark_markov_rank=32,
+    )
+    prompt = [3, 4, 5, 6, 7, 8, 9, 10, 11]
+    model.configure_mtp(True, 3)
+    total = 72
+    expected, cache = [], model.make_cache()
+    for s in range(0, len(prompt) - 1, 4):
+        model(mx.array([prompt[s : min(s + 4, len(prompt) - 1)]]), cache=cache)
+    ids = mx.array([prompt[-1:]])
+    for _ in range(total):
+        token = int(mx.argmax(model(ids, cache=cache)[0, -1]).item())
+        expected.append(token)
+        ids = mx.array([[token]])
+    flips = [0, 1, 7, context_copy.MAX_COPY - 1, context_copy.MAX_COPY]
+    accepted = []
+
+    def propose(self, limit, wide_limit=None):
+        done = len(self._ids) - len(prompt)
+        width = min(limit if wide_limit is None else wide_limit, context_copy.MAX_COPY)
+        copied = list(expected[done : done + width])
+        wrong = flips[len(accepted) % len(flips)]
+        if wrong < len(copied):
+            copied[wrong] ^= 1
+        return copied if len(copied) >= 2 else []
+
+    monkeypatch.setattr(context_copy.ContextCopy, "propose", propose)
+    monkeypatch.setattr(
+        context_copy.ContextCopy,
+        "observe",
+        lambda self, count, drafted: accepted.append(count),
+    )
+    rows = []
+    real = decode_fused.decode_block_verify
+
+    def counted(*args, **kwargs):
+        rows.append(args[1].shape[1])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(decode_fused, "decode_block_verify", counted)
+    generator = BatchGenerator(
+        model,
+        max_tokens=total,
+        prefill_step_size=4,
+        sampler=lambda logits: mx.argmax(logits, -1),
+    )
+    result = []
+    try:
+        generator.insert([prompt])
+        for _ in range(8 * total):
+            _, responses = generator.next()
+            result.extend(response.token for response in responses)
+            if len(result) >= total:
+                break
+    finally:
+        generator.close()
+    assert result[:total] == expected
+    assert max(rows) == context_copy.MAX_COPY + 1, "a wide copy verifies 16 rows"
+    assert set(flips) <= set(accepted)
 
 
 @pytest.mark.parametrize(

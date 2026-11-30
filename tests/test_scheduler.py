@@ -1528,6 +1528,30 @@ class TestSchedulerAddRequest:
             _store_tail_terminal=False,
         )
 
+    def test_async_store_cache_worker_propagates_failure_and_cleans_partial_state(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.store_cache.side_effect = OSError("disk full")
+        scheduler.paged_cache_manager = MagicMock()
+        table = SimpleNamespace(block_ids=[3, 4])
+        scheduler.paged_cache_manager.get_block_table.return_value = table
+
+        with patch("omlx.scheduler._safe_sync_stream"), pytest.raises(
+            OSError, match="disk full"
+        ):
+            scheduler._async_store_cache_worker(
+                "req-store", [1, 2], [], None, None, None, None, None
+            )
+
+        scheduler.paged_cache_manager.release_for_eviction.assert_called_once_with(
+            [3, 4]
+        )
+        scheduler.block_aware_cache.clear_request_entry.assert_called_once_with(
+            "req-store"
+        )
+
     def test_async_store_cache_worker_forwards_tail_terminal_flag(
         self, mock_model, mock_tokenizer
     ):

@@ -1695,6 +1695,6 @@ def apply_verify_qmm_patch() -> bool:
     logger.info(
         "MTP verify qmm patch applied (rows 2..6 split-K, 7..8 sg8, 9..24 mma%s%s)",
         "; NAX: skinny 9..48" if is_nax_available() else "",
-        "; M1: qmv 2..4, mma 5..16" if m1_verify_qmv.enabled() else "",
+        "; M1: qmv 2..4 (6/8-bit 3..4), mma 5..16" if m1_verify_qmv.enabled() else "",
     )
     return True
