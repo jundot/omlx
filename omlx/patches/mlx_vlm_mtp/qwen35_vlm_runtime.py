@@ -373,6 +373,7 @@ def _patch_vlm_language_model(q35_lang: Any) -> None:
         # both of which the MTP cycle needs. Caller layers (block drafters)
         # are merged with the head's last layer into one capture request.
         requested = list(kwargs.pop("capture_layer_ids", None) or [])
+        kwargs.pop("speculative_verify", None)
         last_layer_idx = len(self.model.layers) - 1
         out = original_call(
             self,
