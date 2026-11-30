@@ -2329,6 +2329,7 @@ def test_contended_packed_rows_get_at_least_the_packable_minimum(monkeypatch):
 
 def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, caplog):
     scheduler = _make_packed_scheduler(step_size=1024)
+    scheduler._packed_prefill_family = "deepseek_v41"
     scheduler._packed_min_row_tokens = 64
     forwards = _record_packed_forwards(monkeypatch)
     monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 256)
@@ -2356,6 +2357,17 @@ def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, cap
     assert scheduled == ["c", "d"]
     assert forwards == [[("b", 64), ("c", 96), ("d", 80)]]
     assert any("Packed prefill forward: rows=3 total=240" in r.message for r in caplog.records)
+
+    # Families that do not opt into finish-only contended packing retain the
+    # existing partial-companion packing behavior unchanged.
+    other = _make_packed_scheduler(step_size=1024)
+    other._packed_prefill_family = "qwen3_5_moe"
+    other._packed_min_row_tokens = 64
+    other_forwards = _record_packed_forwards(monkeypatch)
+    _stage_prefill(other, "x", 601)
+    _stage_prefill(other, "y", 600)
+    _advance(other)
+    assert other_forwards == [[("x", 64), ("y", 192)]]
 
 
 def test_late_request_joins_the_next_packed_forward(monkeypatch):

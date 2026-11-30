@@ -84,6 +84,7 @@ from .patches.vlm_batch_kv_capacity import (
 from .prefill.packed import (
     PackedRow,
     install_packed_prefill,
+    packed_contended_finish_only,
     packed_min_row_tokens,
     packed_prefill_family,
     run_packed_prefill,
@@ -8026,9 +8027,10 @@ class Scheduler:
         and later prefills (FCFS) join only while their whole chunk fits in the
         head's step, so chunk boundaries never move.
         While decode waits, the rows share one contended chunk budget, shortest
-        remainder first. The head keeps one packable grid step, companions join
-        only when their whole remainder fits in the remaining budget, and rows
-        that finish do not wait for a longer head chunk.
+        remainder first. The head keeps one packable grid step, families opting
+        into finish-only contended packing skip companions whose whole remainder
+        does not fit in the remaining budget, and rows that finish do not wait
+        for a longer head chunk.
         Chunks shorter than the packable minimum run alone.
         """
         _mtp_priming.activate_request(self.model, state.request.request_id)
@@ -8051,6 +8053,7 @@ class Scheduler:
                 companions.append(companion)
         cap = Scheduler._contended_prefill_cap(self) if companions else 0
         row_min = self._packed_min_row_tokens or 1
+        finish_only = packed_contended_finish_only(self._packed_prefill_family)
         limits: dict[int, int] = {}
         if cap:
             rows = [state, *companions]
@@ -8066,11 +8069,11 @@ class Scheduler:
                 want = int(rows[index].tokens_remaining.shape[1]) - (
                     floor if index == 0 else 0
                 )
-                if index and want > max(budget, 0):
-                    # Under decode contention, skip companions that cannot finish
-                    # inside the cap: cutting a long companion into a partial
-                    # chunk saves no forwards, breaks chunk/CED alignment, and
-                    # inflates single-chunk stall time past the fairness target.
+                if index and finish_only and want > max(budget, 0):
+                    # For families that opt in (e.g. CED models), skip companions
+                    # that cannot finish inside the cap: cutting a long companion
+                    # into a partial chunk saves no forwards, breaks chunk/CED
+                    # alignment, and inflates stall time past the fairness target.
                     limits[index] = 0
                     continue
                 share = min(want, max(budget, 0))

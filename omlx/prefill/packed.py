@@ -40,6 +40,10 @@ _GATHER_ROWS_PER_EXPERT = 4
 # routers and shared-expert gates pick kernels by row count at any length, so
 # holding their short rows back would cost throughput without a match.
 _EXACT_MOE_FAMILIES = {"glm5_next", "hy_v3", "deepseek_v41"}
+# Families where contended packing only joins companions whose whole remainder
+# fits inside the remaining cap (e.g. CED models where partial companion slices
+# break tail alignment and mix encoder-only + decoder steps past the stall cap).
+_CONTENDED_FINISH_ONLY_FAMILIES = {"deepseek_v41"}
 
 _active_batch: contextvars.ContextVar[PackedBatch | None] = contextvars.ContextVar(
     "omlx_packed_batch", default=None
@@ -336,6 +340,11 @@ def packed_min_row_tokens(model: Any) -> int:
         gather_rows = -(-_GATHER_ROWS_PER_EXPERT * int(experts) // int(top_k))
         return max(_MIN_PACKED_ROW_TOKENS, gather_rows)
     return _MIN_PACKED_ROW_TOKENS
+
+
+def packed_contended_finish_only(family: str | None) -> bool:
+    """Whether contended packing skips companions that cannot finish in the cap."""
+    return family in _CONTENDED_FINISH_ONLY_FAMILIES
 
 
 def _cache_offset(cache: list[Any]) -> int:
