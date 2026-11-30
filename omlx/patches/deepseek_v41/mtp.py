@@ -137,6 +137,13 @@ class DSparkMixin:
             return 0
         return decode_fused.MAX_BATCH if self._stages_decode_fused() else 0
 
+    @property
+    def _omlx_mtp_max_verify_rows(self):
+        # Invariant: read between forwards, where pipeline ranks cannot vote on stages.
+        if self.pipeline_size > 1:
+            return None
+        return decode_fused.MAX_BATCH if self._stages_decode_fused() else None
+
     def mtp_cluster_batch_ok(self):
         """Whether cluster ranks may run batched Lightning MTP: pipeline ranks verify the
         requests' blocks together (mtp_verify_rows); tensor ranks do not."""
