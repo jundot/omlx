@@ -1961,6 +1961,33 @@ inline float omlx_inkling2_padded_moe(
     }
     return float(T(acc));
 }
+
+// As omlx_inkling2_padded_moe with the expert outputs in expert order:
+// route (t, e) of this batch row is row rows[t * KE + e] of z.
+template <typename T, typename S, typename Z, int KE, typename WP>
+inline float omlx_inkling2_padded_moe_rows(
+    const device S* srow,
+    int64_t ss,
+    const device Z* zcol,
+    const device uint32_t* rows,
+    WP wt,
+    int C,
+    int p,
+    int i) {
+    if (i < p) {
+        return float(srow[i * ss]);
+    }
+    const int t = i - p;
+    const device uint32_t* r = rows + (size_t)t * KE;
+    const auto w = wt + (size_t)t * KE;
+    float acc = 0.0f;
+    for (int e = 0; e < KE; ++e) {
+        const float prod = float(zcol[(size_t)r[e] * C]) * w[e];
+        const float term = prod + 0.0f;
+        acc = e == 0 ? term : term + acc;
+    }
+    return float(T(acc));
+}
 """
 
 # One thread per (channel, padded row, batch row) of the window [state, x].
@@ -2098,7 +2125,27 @@ _SHORT_CONV_MOE_SOURCE = (
         "omlx_inkling2_padded_moe<T, S, X, KE>(srow, ss, zcol, wt, C, P,",
     )
 )
+_SHORT_CONV_MOE_ROWS_SOURCE = (
+    _SHORT_CONV_SOURCE.replace(
+        "const int L = x_shape[1];", "const int L = moe_w_shape[1];"
+    )
+    .replace("const int C = x_shape[2];", "const int C = residual_shape[2];")
+    .replace(
+        "const device X* xrow = x + b * x_strides[0] + c * x_strides[2];",
+        "const device X* zcol = x + c;",
+    )
+    .replace(
+        "const int64_t xs = x_strides[1];",
+        "const auto wt = moe_w + (size_t)b * L * KE;\n"
+        "    const device uint32_t* brows = rows + (size_t)b * L * KE;",
+    )
+    .replace(
+        "omlx_inkling2_padded<T>(srow, ss, xrow, xs, P,",
+        "omlx_inkling2_padded_moe_rows<T, S, X, KE>(srow, ss, zcol, brows, wt, C, P,",
+    )
+)
 _short_conv_moe_kernel = None
+_short_conv_moe_rows_kernel = None
 # The weighted sum is MLX's small column reduce only while one threadgroup row
 # holds each expert.
 _MOE_SUM_MAX_EXPERTS = 8
@@ -2112,15 +2159,51 @@ def moe_short_conv(
     scale: float,
     residual: mx.array,
     dtype,
+    rows: mx.array | None = None,
 ):
     """``short_conv`` of the expert sum ``moe_sum(z, weights)`` with the sum done
-    in the kernel, or None when unsupported."""
-    global _short_conv_moe_kernel
-    b, length, experts, channels = z.shape
+    in the kernel, or None when unsupported. With ``rows`` (uint32, the row of
+    each route of ``weights`` [B, L, K]) ``z`` holds the expert outputs in
+    another order, ``[routes, 1, C]``, read in place."""
+    global _short_conv_moe_kernel, _short_conv_moe_rows_kernel
+    b, length, experts = weights.shape
+    channels = z.shape[-1]
     if mx.default_device() != mx.gpu or experts > _MOE_SUM_MAX_EXPERTS:
         return None
     if weights.dtype != mx.float32:
         return None
+    k = w.shape[-1]
+    template = [
+        ("T", dtype),
+        ("X", z.dtype),
+        ("W", w.dtype),
+        ("S", state.dtype),
+        ("O", dtype),
+        ("K", k),
+        ("KE", experts),
+        ("HAS_RESIDUAL", True),
+    ]
+    launch = dict(
+        template=template,
+        grid=(channels, length + k - 1, b),
+        threadgroup=(min(channels, 256), 1, 1),
+        output_shapes=[(b, length, channels), (b, length + k - 1, channels)],
+        output_dtypes=[dtype, mx.float32],
+    )
+    scale = mx.array([scale], dtype=mx.float32)
+    if rows is not None:
+        if _short_conv_moe_rows_kernel is None:
+            _short_conv_moe_rows_kernel = mx.fast.metal_kernel(
+                name="omlx_inkling2_short_conv_moe_rows",
+                input_names=["x", "w", "state", "residual", "scale", "moe_w", "rows"],
+                output_names=["out", "xp"],
+                header=_SHORT_CONV_HEADER,
+                source=_SHORT_CONV_MOE_ROWS_SOURCE,
+                ensure_row_contiguous=False,
+            )
+        inputs = [mx.contiguous(z), w, state, residual, scale]
+        inputs += [mx.contiguous(weights), rows]
+        return _short_conv_moe_rows_kernel(inputs=inputs, **launch)
     if _short_conv_moe_kernel is None:
         _short_conv_moe_kernel = mx.fast.metal_kernel(
             name="omlx_inkling2_short_conv_moe",
@@ -2130,30 +2213,9 @@ def moe_short_conv(
             source=_SHORT_CONV_MOE_SOURCE,
             ensure_row_contiguous=False,
         )
-    k = w.shape[-1]
     return _short_conv_moe_kernel(
-        inputs=[
-            mx.contiguous(z),
-            w,
-            state,
-            residual,
-            mx.array([scale], dtype=mx.float32),
-            mx.contiguous(weights),
-        ],
-        template=[
-            ("T", dtype),
-            ("X", z.dtype),
-            ("W", w.dtype),
-            ("S", state.dtype),
-            ("O", dtype),
-            ("K", k),
-            ("KE", experts),
-            ("HAS_RESIDUAL", True),
-        ],
-        grid=(channels, length + k - 1, b),
-        threadgroup=(min(channels, 256), 1, 1),
-        output_shapes=[(b, length, channels), (b, length + k - 1, channels)],
-        output_dtypes=[dtype, mx.float32],
+        inputs=[mx.contiguous(z), w, state, residual, scale, mx.contiguous(weights)],
+        **launch,
     )
 
 
