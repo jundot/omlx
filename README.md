@@ -395,9 +395,19 @@ omlx serve --model-dir ~/models --api-key your-secret-key
 # Network access requires authentication
 omlx serve --model-dir ~/models --host 0.0.0.0 --api-key your-secret-key
 
+# Serve the API and dashboard over HTTPS on the configured host
+omlx serve --model-dir ~/models \
+  --host 0.0.0.0 --api-key your-secret-key \
+  --tls-port 8443 \
+  --tls-cert ~/certs/chain.pem \
+  --tls-key ~/certs/key.pem \
+  --tls-ca-bundle ~/certs/ca.pem
+
 # Inference and admin APIs only, without the web UI (not saved to settings)
 omlx serve --model-dir ~/models --headless
 ```
+
+Without TLS configured, the server listens over HTTP on `--host` and `--port`, and also binds both loopback addresses for local tools. With TLS enabled, `--host` and `--tls-port` (default `8443`) serve HTTPS, while `--port` remains on both loopback addresses for the macOS app and other local tools. The two ports must differ. `chain.pem` starts with the server certificate, then any intermediates; the root may be omitted when clients already trust it. The certificate must list every DNS name or IP that remote clients and cluster nodes use. Local clients keep using loopback HTTP, so the certificate does not need `localhost`. Avoid listing IP based name constraints because e.g. Bun based software doesn't support them and causes the cert to be rejected. `--tls-ca-bundle` (or `tls.ca_bundle` in the dashboard) points at the PEM CA bundle used by cluster peers and the prefill helper. The browser still needs the CA in the system trust store.
 
 The default SSD cache limit, `auto`, uses 50% of the sum of free disk space and existing SSD cache files, including GDN sidecars. The budget is refreshed during use and does not shrink simply because the cache grows or the server restarts. Other disk usage can change the budget. Set `--paged-ssd-cache-max-size 20GB` for a fixed limit.
 

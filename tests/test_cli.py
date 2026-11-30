@@ -282,6 +282,20 @@ class TestServeCommandOptions:
         assert "--host" in result.stdout
         assert "--port" in result.stdout
 
+    def test_serve_has_tls_options(self):
+        """Test that serve command exposes the TLS flags."""
+        result = subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "serve", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert "--tls-port" in result.stdout
+        assert "--tls-cert" in result.stdout
+        assert "--tls-key" in result.stdout
+        assert "--tls-ca-bundle" in result.stdout
+        assert "--no-tls" not in result.stdout
+
     def test_serve_has_scheduler_options(self):
         """Test that serve command has scheduler options."""
         result = subprocess.run(
@@ -452,6 +466,7 @@ class TestLaunchCommandFunction:
         settings = MagicMock()
         settings.server.host = "127.0.0.1"
         settings.server.port = 8000
+        settings.tls.enabled = False
 
         args = argparse.Namespace(
             tool="opencode",
@@ -507,6 +522,7 @@ class TestLaunchCommandFunction:
         settings = MagicMock()
         settings.server.host = "::1"
         settings.server.port = 8000
+        settings.tls.enabled = False
 
         args = argparse.Namespace(
             tool="opencode",
@@ -552,6 +568,7 @@ class TestLaunchCommandFunction:
         settings = MagicMock()
         settings.server.host = "127.0.0.1"
         settings.server.port = 8000
+        settings.tls.enabled = False
         settings.claude_code = None
 
         args = argparse.Namespace(
@@ -611,6 +628,7 @@ class TestLaunchCommandFunction:
         settings = MagicMock()
         settings.server.host = "127.0.0.1"
         settings.server.port = 8000
+        settings.tls.enabled = False
         settings.claude_code = None
         setattr(settings.integrations, setting, "Qwen3.8-27B-oQ5e-mtp")
 
@@ -666,6 +684,7 @@ class TestLaunchCommandFunction:
         settings = MagicMock()
         settings.server.host = "127.0.0.1"
         settings.server.port = 8000
+        settings.tls.enabled = False
 
         args = argparse.Namespace(
             tool="opencode",
@@ -717,6 +736,7 @@ class TestLaunchCommandFunction:
         settings = MagicMock()
         settings.server.host = "127.0.0.1"
         settings.server.port = 8000
+        settings.tls.enabled = False
 
         args = argparse.Namespace(
             tool="claude",
@@ -764,6 +784,7 @@ class TestLaunchCommandFunction:
         settings = MagicMock()
         settings.server.host = "127.0.0.1"
         settings.server.port = 8000
+        settings.tls.enabled = False
 
         args = argparse.Namespace(
             tool="claude",
@@ -814,6 +835,7 @@ class TestLaunchCommandFunction:
 
         settings = SimpleNamespace(
             server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
             auth=SimpleNamespace(api_key="saved-key"),
             claude_code=SimpleNamespace(
                 opus_model=None,
@@ -873,6 +895,7 @@ class TestLaunchCommandFunction:
 
         settings = SimpleNamespace(
             server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
             auth=SimpleNamespace(api_key="saved-key"),
             claude_code=SimpleNamespace(
                 opus_model=None,
@@ -937,6 +960,7 @@ class TestLaunchCommandFunction:
 
         settings = SimpleNamespace(
             server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
             auth=SimpleNamespace(api_key="saved-key"),
             claude_code=SimpleNamespace(
                 opus_model="opus-local",
@@ -992,6 +1016,7 @@ class TestLaunchCommandFunction:
 
         settings = SimpleNamespace(
             server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
             auth=SimpleNamespace(api_key="saved-key"),
             claude_code=SimpleNamespace(
                 opus_model="saved-opus",
@@ -1033,6 +1058,7 @@ class TestLaunchCommandFunction:
         settings = MagicMock()
         settings.server.host = "127.0.0.1"
         settings.server.port = 8000
+        settings.tls.enabled = False
         settings.claude_code.desktop_enabled = False
         args = argparse.Namespace(
             tool="claude_desktop",
@@ -1143,6 +1169,10 @@ class TestServeCommandFunctions:
             "https_proxy": None,
             "no_proxy": None,
             "ca_bundle": None,
+            "tls_port": None,
+            "tls_cert": None,
+            "tls_key": None,
+            "tls_ca_bundle": None,
             "base_path": str(tmp_path),
             "api_key": None,
         }
@@ -1164,6 +1194,9 @@ class TestServeCommandFunctions:
             https_proxy=None,
             no_proxy=None,
             ca_bundle=None,
+        )
+        settings.tls = SimpleNamespace(
+            enabled=False, port=8443, cert_file="", key_file="", ca_bundle=""
         )
         settings.logging = SimpleNamespace(
             retention_days=7,
@@ -1405,7 +1438,7 @@ class TestServeCommandFunctions:
     def test_serve_hands_prebound_socket_to_uvicorn(
         self, tmp_path, monkeypatch, headless
     ):
-        """Successful serve startup should pass the pre-bound socket into uvicorn."""
+        """Successful serve startup should pass the pre-bound sockets into uvicorn."""
         import os
 
         import omlx
@@ -1413,7 +1446,10 @@ class TestServeCommandFunctions:
 
         from omlx.cli import serve_command
 
-        host, port = "127.0.0.1", 0
+        host = "127.0.0.1"
+        listener = self._reserve_port()
+        port = listener.getsockname()[1]
+        listener.close()
         settings = self._make_settings(tmp_path, host=host, port=port)
         args = self._make_serve_args(tmp_path, host=host, port=port, headless=headless)
         events = []
@@ -1459,8 +1495,7 @@ class TestServeCommandFunctions:
         def fake_run(self, sockets=None):
             self.config.load()
             events.append("run")
-            captured["socket_name"] = sockets[0].getsockname()
-            captured["socket_count"] = len(sockets)
+            captured["socket_names"] = [sock.getsockname() for sock in sockets]
             captured["shutdown"] = self.config.timeout_graceful_shutdown
 
         monkeypatch.setattr("uvicorn.Config.bind_socket", tracking_bind_socket)
@@ -1469,11 +1504,91 @@ class TestServeCommandFunctions:
         serve_command(args)
 
         fake_server.init_server.assert_called_once()
-        assert events == ["bind", "init", "1" if headless else None, "run"]
+        assert events == ["bind", "bind", "init", "1" if headless else None, "run"]
         assert captured["shutdown"] == 5
-        assert captured["socket_count"] == 1
-        assert captured["socket_name"][0] == host
-        assert captured["socket_name"][1] > 0
+        assert [name[0] for name in captured["socket_names"]] == ["127.0.0.1", "::1"]
+        assert all(name[1] == port for name in captured["socket_names"])
+
+
+    def test_tls_serve_binds_loopback_http_and_public_https(
+        self, tmp_path, monkeypatch
+    ):
+        """TLS mode serves local HTTP on loopback and HTTPS on the configured host."""
+        import omlx
+
+        from omlx.cli import serve_command
+
+        listener = self._reserve_port()
+        http_port = listener.getsockname()[1]
+        listener.close()
+        listener = self._reserve_port()
+        https_port = listener.getsockname()[1]
+        listener.close()
+
+        cert = str(tmp_path / "chain.pem")
+        key = str(tmp_path / "key.pem")
+        settings = self._make_settings(tmp_path, host="127.0.0.1", port=http_port)
+        settings.tls = SimpleNamespace(
+            enabled=True,
+            port=https_port,
+            cert_file=cert,
+            key_file=key,
+            ca_bundle="",
+        )
+        args = self._make_serve_args(
+            tmp_path,
+            host="127.0.0.1",
+            port=http_port,
+            tls_port=https_port,
+            tls_cert=cert,
+            tls_key=key,
+        )
+
+        fake_server = ModuleType("omlx.server")
+
+        async def app(scope, receive, send):
+            return None
+
+        fake_server.app = app
+        fake_server.init_server = MagicMock()
+        monkeypatch.setitem(sys.modules, "omlx.server", fake_server)
+        monkeypatch.setattr(omlx, "server", fake_server, raising=False)
+
+        fake_mlx = ModuleType("mlx")
+        fake_mlx_core = ModuleType("mlx.core")
+        fake_mlx_core.device_info = lambda: {"memory_size": 0}
+        fake_mlx_core.set_cache_limit = MagicMock()
+        fake_mlx.core = fake_mlx_core
+        monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+        monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx_core)
+
+        monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
+        monkeypatch.setattr(
+            "omlx.logging_config.configure_file_logging",
+            lambda **kwargs: None,
+        )
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+
+        captured = {"binds": [], "serves": []}
+
+        def fake_bind_socket(config):
+            captured["binds"].append((config.host, config.port, config.ssl_certfile))
+            return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+        async def fake_serve(self, sockets=None):
+            captured["serves"].append(self.config.port)
+
+        monkeypatch.setattr("uvicorn.Config.bind_socket", fake_bind_socket)
+        monkeypatch.setattr("uvicorn.Server.serve", fake_serve)
+
+        serve_command(args)
+
+        assert captured["binds"] == [
+            ("127.0.0.1", http_port, None),
+            ("::1", http_port, None),
+            ("127.0.0.1", https_port, cert),
+        ]
+        assert sorted(captured["serves"]) == [http_port, https_port]
 
 
 class TestHasCliOverrides:
@@ -1506,6 +1621,10 @@ class TestHasCliOverrides:
             "https_proxy": None,
             "no_proxy": None,
             "ca_bundle": None,
+            "tls_port": None,
+            "tls_cert": None,
+            "tls_key": None,
+            "tls_ca_bundle": None,
             "api_key": None,
         }
         defaults.update(kwargs)
@@ -1572,6 +1691,10 @@ class TestHasCliOverrides:
             ("hot_cache_max_size", "1GB"),
             ("no_cache", True),
             ("initial_cache_blocks", 64),
+            ("tls_port", 9443),
+            ("tls_cert", "/tmp/chain.pem"),
+            ("tls_key", "/tmp/key.pem"),
+            ("tls_ca_bundle", "/tmp/ca.pem"),
         ],
     )
     def test_all_persisted_serve_flags_count_as_overrides(self, field, value):
@@ -1594,6 +1717,22 @@ class TestHasCliOverrides:
         from omlx.cli import _has_cli_overrides
 
         assert _has_cli_overrides(argparse.Namespace()) is False
+
+    def test_tls_paths_enable_and_normalize(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings._apply_cli_overrides(
+            argparse.Namespace(
+                tls_cert="~/chain.pem",
+                tls_key=str(tmp_path / "key.pem"),
+                tls_ca_bundle="~/ca.pem",
+            )
+        )
+        assert settings.tls.enabled is True
+        assert settings.tls.cert_file == os.path.abspath(
+            os.path.expanduser("~/chain.pem")
+        )
+        assert settings.tls.key_file == str(tmp_path / "key.pem")
+        assert settings.tls.ca_bundle == os.path.abspath(os.path.expanduser("~/ca.pem"))
 
 
 class TestCLIDocstrings:
@@ -1665,6 +1804,7 @@ class TestLaunchClaudeTierPrecedence:
 
         settings = SimpleNamespace(
             server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
             auth=SimpleNamespace(api_key="saved-key"),
             claude_code=SimpleNamespace(**settings_tiers),
         )
@@ -1764,6 +1904,7 @@ class TestLaunchClaudeTierPrecedence:
         responses[2].json.return_value = {"data": models}
         settings = SimpleNamespace(
             server=SimpleNamespace(host="127.0.0.1", port=8000),
+            tls=SimpleNamespace(enabled=False),
             auth=SimpleNamespace(api_key="saved-key"),
             claude_code=SimpleNamespace(
                 opus_model="opus-cfg",

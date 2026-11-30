@@ -182,6 +182,7 @@
             globalSettings: {
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
+                tls: { enabled: false, port: 8443, cert_file: '', key_file: '', ca_bundle: '' },
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
@@ -1331,6 +1332,7 @@
                             ...this.globalSettings,
                             ...data,
                             server: { ...this.globalSettings.server, ...data.server },
+                            tls: { ...this.globalSettings.tls, ...data.tls },
                             model: { ...this.globalSettings.model, ...data.model, model_dirs: modelDirs },
                             memory: { ...this.globalSettings.memory, ...data.memory },
                             scheduler: { ...this.globalSettings.scheduler, ...data.scheduler },
@@ -1457,6 +1459,14 @@
                 if (s.cache.gdn_snapshot_storage === 'ssd_sidecar' && s.cache.hot_cache_only) {
                     errors.push(window.t('js.error.gdn_sidecar_hot_cache_conflict'));
                 }
+                const tlsCert = (s.tls.cert_file || '').trim();
+                const tlsKey = (s.tls.key_file || '').trim();
+                if (!!tlsCert !== !!tlsKey) {
+                    errors.push(window.t('js.error.tls_pair'));
+                }
+                if (s.tls.enabled && (!tlsCert || !tlsKey)) {
+                    errors.push(window.t('js.error.tls_enabled_missing_paths'));
+                }
 
                 if (errors.length > 0) {
                     this.saveError = window.t('js.error.required_fields').replace('{fields}', errors.join(', '));
@@ -1502,6 +1512,11 @@
                             gpu_keep_warm_idle_window: this.globalSettings.server.gpu_keep_warm_idle_window,
                             distributed_inference_enabled: this.globalSettings.server.distributed_inference_enabled,
                             max_audio_upload_size: this.globalSettings.server.max_audio_upload_size,
+                            tls_enabled: this.globalSettings.tls.enabled,
+                            tls_port: this.globalSettings.tls.port,
+                            tls_cert_file: this.globalSettings.tls.cert_file,
+                            tls_key_file: this.globalSettings.tls.key_file,
+                            tls_ca_bundle: this.globalSettings.tls.ca_bundle,
                             model_dirs: this.globalSettings.model.model_dirs.filter(d => d.trim()),
                             model_fallback: this.globalSettings.model.model_fallback,
                             hide_helper_models: this.globalSettings.model.hide_helper_models,
@@ -4184,8 +4199,17 @@
             },
 
             get displayHost() {
-                const host = this.selectedAlias || this.stats.host || '127.0.0.1';
+                const host = this.selectedAlias || window.location.hostname || '127.0.0.1';
                 return this.formatDisplayHost(host);
+            },
+
+            get apiScheme() {
+                return window.location.protocol.slice(0, -1);
+            },
+
+            get apiPort() {
+                return window.location.port
+                    || (this.apiScheme === 'https' ? '443' : '80');
             },
 
             get ttlPlaceholder() {
@@ -4352,12 +4376,12 @@
                     return 'env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL -u ANTHROPIC_DEFAULT_HAIKU_MODEL -u API_TIMEOUT_MS -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC claude';
                 }
                 // Local mode
-                const port = this.stats.port || 8000;
+                const port = this.apiPort;
                 const opusModel = this.globalSettings.claude_code.opus_model || 'select-a-model';
                 const sonnetModel = this.globalSettings.claude_code.sonnet_model || 'select-a-model';
                 const haikuModel = this.globalSettings.claude_code.haiku_model || 'select-a-model';
                 const parts = [];
-                parts.push(this.shellEnvAssign('ANTHROPIC_BASE_URL', `http://${this.displayHost}:${port}`));
+                parts.push(this.shellEnvAssign('ANTHROPIC_BASE_URL', `${this.apiScheme}://${this.displayHost}:${port}`));
                 if (authToken) {
                     parts.push(this.shellEnvAssign('ANTHROPIC_AUTH_TOKEN', authToken));
                 }

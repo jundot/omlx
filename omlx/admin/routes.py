@@ -142,6 +142,7 @@ from ..utils.release_check import (
     normalize_update_channel,
     select_latest_release,
 )
+from ..utils.tls import normalize_tls_path
 from ..websearch import (
     DDGS_TEXT_BACKENDS,
     DEFAULT_MAX_RESULTS,
@@ -818,6 +819,13 @@ class GlobalSettingsRequest(BaseModel):
     gpu_keep_warm_idle_window: float | None = None
     distributed_inference_enabled: bool | None = None
     max_audio_upload_size: str | None = None
+
+    # TLS listener settings
+    tls_enabled: bool | None = None
+    tls_port: int | None = None
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+    tls_ca_bundle: str | None = None
 
     # Model settings
     model_dirs: list[str] | None = None
@@ -5278,6 +5286,13 @@ def _global_settings_response(global_settings):
             "no_proxy": global_settings.network.no_proxy,
             "ca_bundle": global_settings.network.ca_bundle,
         },
+        "tls": {
+            "enabled": global_settings.tls.enabled,
+            "port": global_settings.tls.port,
+            "cert_file": global_settings.tls.cert_file,
+            "key_file": global_settings.tls.key_file,
+            "ca_bundle": global_settings.tls.ca_bundle,
+        },
         "sampling": {
             "max_context_window": global_settings.sampling.max_context_window,
             "max_context_window_policy": (
@@ -6563,6 +6578,27 @@ async def update_global_settings(
         previous_embedding_batch_size = global_settings.scheduler.embedding_batch_size
         global_settings.scheduler.embedding_batch_size = pending_embedding_batch_size
 
+    # Apply TLS listener settings. The certificate is read when the server
+    # starts, so this takes effect after the normal settings restart.
+    tls_changed = False
+    if request.tls_enabled is not None:
+        global_settings.tls.enabled = request.tls_enabled
+        tls_changed = True
+    if request.tls_port is not None:
+        global_settings.tls.port = request.tls_port
+        tls_changed = True
+    if request.tls_cert_file is not None:
+        global_settings.tls.cert_file = normalize_tls_path(request.tls_cert_file)
+        tls_changed = True
+    if request.tls_key_file is not None:
+        global_settings.tls.key_file = normalize_tls_path(request.tls_key_file)
+        tls_changed = True
+    if request.tls_ca_bundle is not None:
+        global_settings.tls.ca_bundle = normalize_tls_path(request.tls_ca_bundle)
+        tls_changed = True
+    if tls_changed:
+        logger.info("TLS listener settings updated; restart required")
+
     # Validate settings
     errors = global_settings.validate()
     if errors:
@@ -7544,7 +7580,8 @@ async def get_server_stats(
     snapshot = metrics.get_snapshot(model_id=resolved_model, scope=scope)
 
     global_settings = _get_global_settings()
-    host = global_settings.server.host if global_settings else "127.0.0.1"
+    # Admin clients talk to the loopback control listener.
+    host = "127.0.0.1"
     port = global_settings.server.port if global_settings else 8000
     api_key_set = bool(global_settings and global_settings.auth.api_key)
 

@@ -157,9 +157,11 @@ import urllib.request  # noqa: E402
 from collections import deque  # noqa: E402
 from contextlib import suppress  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
+from functools import partial  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 from .._version import __version__ as _omlx_version  # noqa: E402
+from ..utils.tls import client_ssl_context, url_scheme  # noqa: E402
 
 logger = logging.getLogger(__name__)  # noqa: E402
 _probe_diagnostics = threading.local()
@@ -437,6 +439,8 @@ class PeerRecord:
 class DiscoveryConfig:
     cluster_name: str = "omlx"
     http_port: int = 8000
+    tls_enabled: bool = False
+    ca_bundle: str = ""
     version: str = _omlx_version
     caps: PeerCaps = field(default_factory=local_caps)
     hello_interval: float = 1.0
@@ -574,14 +578,25 @@ def local_addr_dicts() -> list[dict[str, str]]:
     return addrs
 
 
-def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | None:
-    """GET http://ip:port/api/cluster/node_id; ``None`` on any failure."""
+def _http_probe_node_id(
+    ip: str,
+    port: int,
+    timeout: float,
+    *,
+    tls_enabled: bool = False,
+    ca_bundle: str = "",
+) -> dict[str, Any] | None:
+    """GET the peer's /api/cluster/node_id; ``None`` on any failure."""
 
     host = f"[{ip}]" if ":" in ip else ip
-    url = f"http://{host}:{port}/api/cluster/node_id"
+    scheme = url_scheme(tls_enabled)
+    context = client_ssl_context(ca_bundle) if tls_enabled else None
+    url = f"{scheme}://{host}:{port}/api/cluster/node_id"
     _probe_diagnostics.value = {"transport": "direct", "error": ""}
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310 - cluster LAN probe of an announced address
+        with urllib.request.urlopen(  # noqa: S310 - cluster LAN probe of an announced address
+            url, timeout=timeout, context=context
+        ) as response:
             payload = json.loads(response.read(65536).decode("utf-8"))
     except ValueError as exc:
         _probe_diagnostics.value = {
@@ -608,7 +623,13 @@ def _http_probe_node_id(ip: str, port: int, timeout: float) -> dict[str, Any] | 
             }
             return None
         try:
-            payload = _system_proxy_probe_node_id(ip, port, timeout)
+            payload = _system_proxy_probe_node_id(
+                ip,
+                port,
+                timeout,
+                tls_enabled=tls_enabled,
+                ca_bundle=ca_bundle,
+            )
         except (OSError, RuntimeError, TimeoutError, ValueError) as proxy_exc:
             _probe_diagnostics.value = {
                 "transport": "system-proxy",
@@ -631,6 +652,9 @@ def _system_proxy_probe_node_id(
     ip: str,
     port: int,
     timeout: float,
+    *,
+    tls_enabled: bool = False,
+    ca_bundle: str = "",
 ) -> dict[str, Any] | None:
     """Probe one peer through the bounded macOS system-Python carrier."""
 
@@ -642,7 +666,14 @@ def _system_proxy_probe_node_id(
     if not should_proxy_control_socket(ip):
         return None
     proxy = open_system_tcp_proxy(ip, port, timeout=timeout)
+    tls_socket = None
     try:
+        stream = proxy.stream
+        if tls_enabled:
+            tls_socket = client_ssl_context(ca_bundle).wrap_socket(
+                stream, server_hostname=ip
+            )
+            stream = tls_socket
         host = f"[{ip}]" if ":" in ip else ip
         request = (
             "GET /api/cluster/node_id HTTP/1.1\r\n"
@@ -650,8 +681,8 @@ def _system_proxy_probe_node_id(
             "Accept: application/json\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii")
-        proxy.stream.sendall(request)
-        response = http.client.HTTPResponse(proxy.stream)
+        stream.sendall(request)
+        response = http.client.HTTPResponse(stream)
         response.begin()
         if response.status != 200:
             return None
@@ -660,6 +691,9 @@ def _system_proxy_probe_node_id(
             return None
         return payload if isinstance(payload, dict) else None
     finally:
+        if tls_socket is not None:
+            with suppress(OSError):
+                tls_socket.close()
         proxy.close()
 
 
@@ -820,7 +854,11 @@ class DiscoveryService:
         self.registry = registry
         self.config = config or DiscoveryConfig()
         self._clock = clock
-        self._prober = prober or _http_probe_node_id
+        self._prober = prober or partial(
+            _http_probe_node_id,
+            tls_enabled=self.config.tls_enabled,
+            ca_bundle=self.config.ca_bundle,
+        )
         self._socket_factory = socket_factory or self._open_multicast_socket
         self._interface_lister = interface_lister
         self._tailscale_status = tailscale_status or self._read_tailscale_status
