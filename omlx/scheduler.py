@@ -8075,9 +8075,13 @@ class Scheduler:
         if cap:
             rows = [state, *companions]
             grid = _CONTENDED_CHUNK_GRID
-            # The head keeps the shortest packable grid chunk.
-            floor = min(
-                int(state.tokens_remaining.shape[1]), _ceil_to_contended_grid(row_min)
+            head_rem = int(state.tokens_remaining.shape[1])
+            # The head keeps the shortest packable grid chunk, or its whole
+            # remainder when finish-only packing can complete it in this step.
+            floor = (
+                head_rem
+                if finish_only and head_rem <= cap
+                else min(head_rem, _ceil_to_contended_grid(row_min))
             )
             budget = cap - floor
             for index in sorted(

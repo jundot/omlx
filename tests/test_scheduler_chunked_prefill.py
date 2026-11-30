@@ -2370,6 +2370,30 @@ def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, cap
     assert other_forwards == [[("x", 64), ("y", 192)]]
 
 
+def test_contended_finish_only_preserves_finishing_head(monkeypatch):
+    scheduler = _make_packed_scheduler(step_size=2048)
+    scheduler._packed_prefill_family = "deepseek_v41"
+    scheduler._packed_min_row_tokens = 64
+    forwards = _record_packed_forwards(monkeypatch)
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 2048)
+
+    # Head (1184 tokens <= cap=2048) can finish in one forward; a slightly
+    # shorter companion (1172 tokens) that cannot also finish inside cap must
+    # not split the head into two forwards.
+    _stage_prefill(scheduler, "h", 1185)
+    _stage_prefill(scheduler, "c1", 1173)
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["h"]
+    assert forwards == []
+    assert scheduler._prefill_states["c1"].tokens_remaining.shape[1] == 1172
+
+    # When a companion fits alongside a finishing head, both pack and finish.
+    _stage_prefill(scheduler, "c2", 513)
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["c1", "c2"]
+    assert forwards == [[("c1", 1172), ("c2", 512)]]
+
+
 def test_late_request_joins_the_next_packed_forward(monkeypatch):
     scheduler = _make_packed_scheduler()
     # No decode step runs here, so fairness would hold prefills after "a".
