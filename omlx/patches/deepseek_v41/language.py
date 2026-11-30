@@ -1554,6 +1554,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 raise ValueError("Prefill padding must be contiguous")
             rc = [item.extract(row) for item in cache]
             verify_states = kwargs.get("mtp_verify_states")
+            verify = verify_states is not None
             ced_chunk = (
                 c.ced_prefill
                 and kwargs.get("_ced_prefill", False)
@@ -1644,18 +1645,20 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     prefetch.submit(
                         self.layers[first].engram.embed,
                         hashes[:, :, engram_ids.index(first)],
+                        verify=verify,
                     )
                 for j, (i, layer) in enumerate(stage):
                     if "engram" in layer:
                         ix = engram_ids.index(i)
                         if prefetch is not None:
                             mx.async_eval(h, pre)
-                        h = layer.engram(h, hashes[:, :, ix], image_mask)
+                        h = layer.engram(h, hashes[:, :, ix], image_mask, verify=verify)
                         following = self._next_engram(stage, i)
                         if prefetch is not None and following is not None:
                             prefetch.submit(
                                 self.layers[following].engram.embed,
                                 hashes[:, :, engram_ids.index(following)],
+                                verify=verify,
                             )
                     if (
                         capture

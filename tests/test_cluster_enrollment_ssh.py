@@ -48,6 +48,26 @@ def test_enrolled_host_key_never_overwrites_a_changed_identity(tmp_path):
     assert "replacement" not in known_hosts.read_text()
 
 
+def test_enrolled_host_key_adds_a_type_the_host_is_not_pinned_with(tmp_path):
+    known_hosts = tmp_path / "known_hosts"
+    known_hosts.write_text(
+        "10.42.0.21 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=\n"
+    )
+    public_key = _key(b"cuda-worker-1-host-key")
+
+    added = pin_enrolled_host_key(
+        hostname="10.42.0.21",
+        public_key=public_key,
+        known_hosts_path=known_hosts,
+    )
+
+    assert added is True
+    assert known_hosts.read_text() == (
+        "10.42.0.21 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=\n"
+        f"10.42.0.21 {public_key}\n"
+    )
+
+
 @pytest.mark.parametrize(
     "hostname",
     (

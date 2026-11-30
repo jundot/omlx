@@ -891,7 +891,7 @@ def test_prefill_engram_dedupe_matches_undeduped(monkeypatch):
         m.setattr(
             engram_mod,
             "dedupe_tuple_ids",
-            lambda values: (np.asarray(values, dtype=np.int64), None),
+            lambda values, verify: (np.asarray(values, dtype=np.int64), None),
         )
         expected = model(h, ids, mx.array(mask))
     actual = model(h, ids, mx.array(mask))

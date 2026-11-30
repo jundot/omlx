@@ -1586,7 +1586,13 @@ def _iter_leaf_caches(caches: Any):
             yield c
 
 
-def _kv_capacity_plan(cache_obj: Any, tokens: int) -> tuple[int, int]:
+def _kv_decode_headroom(tokens: int, step: int) -> int:
+    return (int(tokens) >> 6) // step * step
+
+
+def _kv_capacity_plan(
+    cache_obj: Any, tokens: int, *, headroom: bool = False
+) -> tuple[int, int]:
     """Return (capacity, added bytes) to hold ``tokens`` in a plain KV cache."""
     if type(cache_obj) not in _STEP_GROWN_KV_CACHE_TYPES:
         return 0, 0
@@ -1595,17 +1601,23 @@ def _kv_capacity_plan(cache_obj: Any, tokens: int) -> tuple[int, int]:
         return 0, 0
     step = max(1, int(cache_obj.step))
     capacity = -(-int(tokens) // step) * step
+    if headroom:
+        capacity += _kv_decode_headroom(tokens, step)
     per_token = (keys.nbytes + values.nbytes) // max(1, keys.shape[2])
     return capacity, (capacity - keys.shape[2]) * per_token
 
 
-def _reserved_spare_bytes(caches: Any) -> int:
+def _reserved_spare_bytes(caches: Any, tokens: int | None = None) -> int:
     """Bytes of cache capacity allocated beyond the tokens written so far."""
     spare = 0
     for c in _iter_leaf_caches(caches):
         if type(c) in _STEP_GROWN_KV_CACHE_TYPES and c.keys is not None:
             per_token = (c.keys.nbytes + c.values.nbytes) // max(1, c.keys.shape[2])
-            spare += (c.keys.shape[2] - c.offset) * per_token
+            held = c.keys.shape[2]
+            if tokens is not None:
+                step = max(1, int(c.step))
+                held = min(held, -(-int(tokens) // step) * step)
+            spare += max(0, held - c.offset) * per_token
         else:
             hook = getattr(c, "prefill_spare_bytes", None)
             spare += int(hook()) if callable(hook) else 0
@@ -3041,6 +3053,7 @@ class Scheduler:
         threading.RLock so concurrent access from main and worker is safe.
         """
         self._store_cache_thread_id = threading.get_ident()
+        block_table = None
         try:
             # Hold _mx_buffer_access_lock across the worker's mx-buffer
             # access. store_cache eventually drives _extract_tensor_bytes,
@@ -3076,14 +3089,13 @@ class Scheduler:
                         extra_key_ranges,
                         hot_cache_write_back,
                     )
+        finally:
             if block_table is None and self.paged_cache_manager is not None:
                 block_table = self.paged_cache_manager.get_block_table(request_id)
             if block_table and self.paged_cache_manager is not None:
                 self.paged_cache_manager.release_for_eviction(block_table.block_ids)
             if self.block_aware_cache is not None:
                 self.block_aware_cache.clear_request_entry(request_id)
-        except Exception as e:
-            logger.warning("Async store_cache failed for %s: %s", request_id, e)
 
     def _prepare_system_prefix_store(
         self, request: "Request", full_cache: list[Any]
@@ -5893,16 +5905,20 @@ class Scheduler:
         """
         if not cache_list or tokens <= 0:
             return 0
-        plans = []
-        total = 0
-        for c in _iter_leaf_caches(cache_list):
-            capacity, added = _kv_capacity_plan(c, tokens)
-            if not added:
-                hook = getattr(c, "prefill_capacity_bytes", None)
-                added = int(hook(tokens)) if callable(hook) else 0
-            if added > 0:
-                plans.append((c, capacity))
-                total += added
+
+        def plan(headroom: bool) -> tuple[list, int]:
+            plans, total = [], 0
+            for c in _iter_leaf_caches(cache_list):
+                capacity, added = _kv_capacity_plan(c, tokens, headroom=headroom)
+                if not added:
+                    hook = getattr(c, "prefill_capacity_bytes", None)
+                    added = int(hook(tokens)) if callable(hook) else 0
+                if added > 0:
+                    plans.append((c, capacity))
+                    total += added
+            return plans, total
+
+        plans, total = plan(True)
         if not plans:
             return 0
         # A prefix restored from the SSD cache may still be lazy. Load it
@@ -5919,11 +5935,12 @@ class Scheduler:
         target = Scheduler._prefill_peak_target(self)
         if target > 0:
             current = self._current_usage_bytes()
-            floor = 0
-            if Scheduler._prefill_shares_memory(self, request_id):
-                floor = self._admission_transient_bound(
-                    Scheduler._admission_charge_tokens(self, int(tokens)), int(tokens)
-                )
+            chunk = self._admission_transient_bound(
+                Scheduler._admission_charge_tokens(self, int(tokens)), int(tokens)
+            )
+            floor = chunk if Scheduler._prefill_shares_memory(self, request_id) else 0
+            if current + total + chunk > target:
+                plans, total = plan(False)
             if current + total + floor > target:
                 # Once per prompt; the check repeats every chunk.
                 if getattr(self, "_reserve_skip_logged", None) == id(cache_list):
@@ -13190,7 +13207,9 @@ class Scheduler:
         current = max(
             0,
             self._current_usage_bytes()
-            - _reserved_spare_bytes(getattr(request, "prompt_cache", None)),
+            - _reserved_spare_bytes(
+                getattr(request, "prompt_cache", None), prompt_tokens
+            ),
         )
         est = self._admission_estimate(
             num_prompt_tokens=prompt_tokens,
