@@ -28,7 +28,7 @@ def bracket_host(host: str) -> str:
 
 @dataclass(frozen=True)
 class IntegrationModel:
-    """A discoverable chat model and its per-model capabilities."""
+    """A discoverable model and its capabilities."""
 
     id: str
     context_window: int | None = None

@@ -305,24 +305,30 @@ Install [Mistral Vibe](https://github.com/mistralai/mistral-vibe) 2.26.0 or newe
 
 #### OpenCode model switching
 
-OpenCode 2 is required. Run `omlx launch opencode` to register available chat
-models in its global configuration. Use `/models` to switch models, or pass `--model <model-id>` to
+OpenCode 2 is required. Run `omlx launch opencode` to register available chat,
+decision, image, embedding, transcription, and supported realtime-only
+voice models in its global configuration. OpenCode uses only chat models for
+sessions. Use `/models` to switch chat models, or pass `--model <model-id>` to
 choose the initial default. Without that flag, oMLX uses the saved OpenCode
 model, the server default, or the first available chat model, in that order.
+Video models are not auto-registered because OpenCode does not have a built-in
+adapter for oMLX's `/v1/videos` job API.
 
 The launcher updates `opencode.jsonc` if it exists, otherwise `opencode.json`
 under `$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`. It reads comments and
 trailing commas but rewrites the file as plain JSON with two-space indentation.
 The launcher attempts to back up the original file, including comments and
 formatting, before writing. An existing `.jsonc` filename is retained; plain JSON
-is valid JSONC. Other providers and manually configured models are preserved. Models no
-longer reported by oMLX remain in the file; remove them manually if needed. If
+is valid JSONC. After successful discovery, the launcher removes stale entries
+that it recorded in the adjacent `opencode.json(c).omlx-models.json` file.
+It preserves other providers, manual entries, and older entries that predate
+ownership tracking. If the removed model was the default and there is no
+replacement, OpenCode chooses its own default. If
 discovery fails, the existing model list is preserved and an explicitly requested
-chat model is added as the default. If no model can be selected, OpenCode uses its
-existing default. The output limit leaves at least one quarter of the context
-window for input. When a refreshed model has no usable context, reasoning, or model-type
-metadata, existing values are preserved because they may be manually
-configured. The launcher warns that those values may be stale and retains
+chat model is added as the default. The output limit leaves at least one quarter
+of the context window for input. When a refreshed model has no usable context,
+reasoning, or model-type metadata, existing values are preserved because they may
+be manually configured. The launcher warns that those values may be stale and retains
 configured tool capabilities. The config and backup files use Unix mode `0600`
 because they can contain an API key; existing ACLs may grant additional access.
 A malformed config stops the launch without replacing it.

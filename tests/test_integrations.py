@@ -1114,7 +1114,19 @@ class TestOpenCodeIntegration:
     "omlx": {
       "custom": true, // keep provider comment
       "settings": {"timeout": 100},
-      "models": {"manual": {"name": "Manual"}, "vision": {"custom": 7}},
+      "models": {
+        "manual": {
+          "name": "manual", "modelID": "vision",
+          "capabilities": {"input": ["text"], "output": ["text"], "tools": true},
+        },
+        "manual-direct": {
+          "name": "manual-direct",
+          "capabilities": {"input": ["text"], "output": ["text"], "tools": true},
+          "settings": {"baseURL": "https://example.invalid/v1"},
+        },
+        "manual-video": {"type": "video", "package": "file:///video-adapter.mjs"},
+        "vision": {"custom": 7},
+      },
     },
   },
   "model": "other/model",
@@ -1127,6 +1139,7 @@ class TestOpenCodeIntegration:
                 id="vision", context_window=8192, model_type="vlm", reasoning=True
             ),
             IntegrationModel(id="embedding", model_type="embedding"),
+            IntegrationModel(id="manual-video", model_type="video"),
         )
         context = ctx(
             model="text",
@@ -1155,7 +1168,22 @@ class TestOpenCodeIntegration:
         }
         assert config["providers"]["other"] == {"name": "Other"}
         assert provider["custom"] is True
-        assert set(provider["models"]) == {"manual", "text", "vision"}
+        assert set(provider["models"]) == {
+            "manual",
+            "manual-direct",
+            "manual-video",
+            "text",
+            "vision",
+            "embedding",
+        }
+        assert provider["models"]["manual-direct"]["settings"] == {
+            "baseURL": "https://example.invalid/v1"
+        }
+        assert provider["models"]["manual-video"] == {
+            "type": "video",
+            "package": "file:///video-adapter.mjs",
+        }
+        assert provider["models"]["embedding"]["type"] == "embedding"
         assert provider["models"]["text"]["limit"] == {"context": 32768, "output": 2048}
         assert provider["models"]["vision"]["custom"] == 7
         assert provider["models"]["vision"]["capabilities"]["input"] == [
@@ -1221,22 +1249,113 @@ class TestOpenCodeIntegration:
         assert not list(tmp_path.glob("opencode.*.bak"))
 
     @pytest.mark.parametrize(
-        ("model", "discovered"),
-        [("requested", False), ("requested", True), ("", False)],
+        ("model", "discovered", "listed", "expected_models", "expected_default"),
+        [
+            ("requested", False, (), {"saved", "requested"}, "omlx/requested"),
+            ("requested", True, ("requested",), {"requested"}, "omlx/requested"),
+            ("", False, (), {"saved"}, "omlx/saved"),
+            ("", True, (), set(), None),
+            ("saved", True, (), set(), None),
+        ],
     )
-    def test_refresh_preserves_catalog_and_selects_only_available_default(
-        self, tmp_path, opencode_v2, model, discovered
+    def test_refresh_prunes_generated_models_only_after_successful_discovery(
+        self,
+        tmp_path,
+        opencode_v2,
+        model,
+        discovered,
+        listed,
+        expected_models,
+        expected_default,
     ):
         path = tmp_path / "opencode.json"
-        path.write_text(
-            '{"model":"omlx/saved", "providers":{"omlx":{"models":{"saved":{}}}}}'
+        opencode_v2.configure(
+            ctx(
+                model="saved",
+                models=(IntegrationModel(id="saved", model_type="llm"),),
+                models_discovery_succeeded=True,
+            )
         )
-        opencode_v2.configure(ctx(model=model, models_discovery_succeeded=discovered))
+        opencode_v2.configure(
+            ctx(
+                model=model,
+                models=tuple(
+                    IntegrationModel(id=model_id, model_type="llm")
+                    for model_id in listed
+                ),
+                models_discovery_succeeded=discovered,
+            )
+        )
         config = json.loads(path.read_text())
-        assert config["model"] == f"omlx/{model or 'saved'}"
-        assert set(config["providers"]["omlx"]["models"]) == (
-            {"saved", model} if model else {"saved"}
+        assert config.get("model") == expected_default
+        assert set(config["providers"]["omlx"]["models"]) == expected_models
+
+    def test_refresh_updates_model_type_and_clears_non_chat_default(
+        self, tmp_path, opencode_v2
+    ):
+        path = tmp_path / "opencode.json"
+        opencode_v2.configure(ctx(model="model", context_window=32768, reasoning=True))
+        opencode_v2.configure(
+            ctx(
+                model="model",
+                models=(IntegrationModel(id="model", model_type="image"),),
+                models_discovery_succeeded=True,
+            )
         )
+        config = json.loads(path.read_text())
+        assert "model" not in config
+        assert config["providers"]["omlx"]["models"] == {
+            "model": {
+                "name": "model",
+                "type": "image",
+                "package": "@opencode/ai/providers/openai-compatible/images",
+                "capabilities": {
+                    "input": ["text"],
+                    "output": ["image"],
+                    "tools": False,
+                },
+            }
+        }
+
+        opencode_v2.configure(ctx(model="model", models_discovery_succeeded=False))
+        assert json.loads(path.read_text()) == config
+
+        opencode_v2.configure(
+            ctx(
+                model="model",
+                models=(IntegrationModel(id="model"),),
+                models_discovery_succeeded=True,
+            )
+        )
+        assert json.loads(path.read_text()) == config
+
+        opencode_v2.configure(ctx(models_discovery_succeeded=True))
+        assert json.loads(path.read_text())["providers"]["omlx"]["models"] == {}
+
+    def test_refresh_retains_realtime_entry_until_support_is_known(
+        self, tmp_path, opencode_v2
+    ):
+        path = tmp_path / "opencode.json"
+        models = (IntegrationModel(id="haru", model_type="audio_sts"),)
+        opencode_v2.configure(
+            ctx(
+                models=models,
+                models_status_map={"haru": {"realtime_voice": True}},
+                models_discovery_succeeded=True,
+            )
+        )
+        original = path.read_text()
+        opencode_v2.configure(ctx(models=models, models_discovery_succeeded=True))
+        assert path.read_text() == original
+
+        opencode_v2.configure(
+            ctx(
+                models=models,
+                models_status_map={"haru": {"realtime_voice": False}},
+                models_discovery_succeeded=True,
+            )
+        )
+        assert json.loads(path.read_text())["providers"]["omlx"]["models"] == {}
 
     @pytest.mark.parametrize(
         ("window", "max_tokens", "expected_output"),

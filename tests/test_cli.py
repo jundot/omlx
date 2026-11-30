@@ -396,6 +396,11 @@ class TestLaunchCommandFunction:
                 {"id": "hidden-model", "model_type": "llm", "is_hidden": True},
                 {"id": "audio-model", "model_type": "stt"},
                 {"id": "image-model", "model_type": "llm", "engine_type": "image"},
+                {
+                    "id": "voice-model",
+                    "model_type": "audio_sts",
+                    "realtime_voice": True,
+                },
             ]
         }
         models_response = MagicMock()
@@ -408,6 +413,12 @@ class TestLaunchCommandFunction:
                 {"id": "embeddinggemma"},
                 {"id": "audio-model"},
                 {"id": "image-model"},
+                {"id": "voice-model"},
+                {"id": "decider", "model_type": "decision"},
+                {"id": "image-alias", "model_type": "image"},
+                {"id": "video-model", "model_type": "video"},
+                {"id": "transcriber", "model_type": "audio_stt"},
+                {"id": "speech-model", "model_type": "audio_tts"},
             ]
         }
         if default_model in ("raw-vision-id", "vision-alias"):
@@ -456,7 +467,31 @@ class TestLaunchCommandFunction:
         assert context.model == expected_model
         assert context.extra_args == ("--example-flag",)
         catalog = {model.id: model for model in context.models}
-        assert set(catalog) == {"vision-alias", "text-model"}
+        if tool == "opencode":
+            from omlx.integrations.opencode import opencode_provider_config
+
+            models = opencode_provider_config(context)["models"]
+            assert {model_id: entry["type"] for model_id, entry in models.items()} == {
+                "vision-alias": "chat",
+                "text-model": "chat",
+                "embedding-model": "embedding",
+                "voice-model": "realtime",
+                "decider": "decision",
+                "image-alias": "image",
+                "transcriber": "transcription",
+            }
+            assert {
+                model_id: entry["package"]
+                for model_id, entry in models.items()
+                if "package" in entry
+            } == {
+                "decider": "@opencode/ai/providers/openai-compatible/decisions",
+                "image-alias": "@opencode/ai/providers/openai-compatible/images",
+                "embedding-model": "@opencode/ai/providers/openai-compatible/embeddings",
+                "transcriber": "@opencode/ai/protocols/openai-transcription",
+            }
+        else:
+            assert set(catalog) == {"vision-alias", "text-model"}
         assert catalog["vision-alias"].model_type == "vlm"
         assert catalog["vision-alias"].context_window == 131072
         assert catalog["vision-alias"].reasoning is True
@@ -476,16 +511,25 @@ class TestLaunchCommandFunction:
         mock_model_load.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("requested", "saved_model", "default_model", "expected"),
+        ("requested", "saved_model", "default_model", "discovered", "expected"),
         [
-            ("requested", None, None, "requested"),
-            (None, "raw-model", None, "served-alias"),
-            (None, None, "raw-model", "served-alias"),
-            (None, None, None, ""),
+            ("requested", None, None, False, "requested"),
+            (None, "raw-model", None, False, "served-alias"),
+            (None, None, "raw-model", False, "served-alias"),
+            (None, None, None, False, ""),
+            (None, "raw-model", "raw-model", True, ""),
+            ("removed", None, None, True, ""),
         ],
     )
-    def test_opencode_failed_discovery_preserves_selection_without_inventing_catalog(
-        self, capsys, requested, saved_model, default_model, expected
+    def test_opencode_launches_without_discovered_chat_models(
+        self,
+        capsys,
+        requested,
+        saved_model,
+        default_model,
+        discovered,
+        expected,
+        mock_model_load,
     ):
         import requests
 
@@ -519,8 +563,17 @@ class TestLaunchCommandFunction:
         args = argparse.Namespace(
             tool="opencode", host=None, port=None, api_key=None, model=requested
         )
+        listing = MagicMock()
+        listing.json.return_value = {"data": []}
         with (
-            patch("requests.get", side_effect=[health, status, requests.Timeout()]),
+            patch(
+                "requests.get",
+                side_effect=[
+                    health,
+                    status,
+                    listing if discovered else requests.Timeout(),
+                ],
+            ),
             patch("omlx.integrations.get_integration", return_value=integration),
             patch("omlx.settings.GlobalSettings.load", return_value=settings),
         ):
@@ -528,8 +581,11 @@ class TestLaunchCommandFunction:
         context = integration.launch.call_args.args[0]
         assert context.model == expected
         assert context.models == ()
-        assert context.models_discovery_succeeded is False
-        assert "could not list oMLX models" in capsys.readouterr().out
+        assert context.models_discovery_succeeded is discovered
+        warned = "could not list oMLX models" in capsys.readouterr().out
+        assert warned == (not discovered)
+        if discovered:
+            mock_model_load.assert_not_called()
 
     def test_opencode_rejects_non_chat_model_from_inventory_without_status(self):
         from omlx.cli import launch_command
