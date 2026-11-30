@@ -1572,6 +1572,35 @@ def test_nax_banded_attention_passes_repeat_one_dispatch(dtype):
         assert mx.array_equal(one, many).item()
 
 
+def test_nax_banded_int8_keys_give_the_head_dim_split_bits():
+    # Int8 scores are exact integers in fp32, so one simdgroup per row group
+    # computes what the head-dim split computes, bit for bit.
+    nax_attention = _nax_banded_or_skip()
+    q, k, v, rel, sink = _decode_attention_case(2, 6, 2, 77, 1000, 48, mx.bfloat16, 128)
+    rel, sink = rel * 6, sink * 4
+    lp = mx.array([0, 100], dtype=mx.int32)
+    scale = 128**-0.5
+    qc, qs = nax_attention._int8_rows(q)
+    kc, ks = nax_attention._int8_rows(k)
+    got = nax_attention._run_banded(
+        qc, kc, v, rel, sink, scale, 96, lp, qk_scales=(qs, ks)
+    )
+    split = nax_attention._run_edges(
+        qc,
+        kc,
+        v,
+        scale,
+        "causal",
+        sink,
+        nax_attention._pass_edges(12, 32, 96, 0),
+        2,
+        rel=rel,
+        left_padding=lp,
+        qk_scales=(qs, ks),
+    )
+    assert mx.array_equal(got, split).item()
+
+
 def test_nax_banded_attention_rows_do_not_depend_on_the_block():
     # A row's output depends on its own keys only, so prefill chunk
     # boundaries do not change it.

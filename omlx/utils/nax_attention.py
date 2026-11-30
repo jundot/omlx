@@ -727,8 +727,19 @@ METAL_FUNC void attention_nax_bdv(
 
     Stile.template row_reduce<SumOp>(sum_score);
 
-    // Update O
-    Otile.template row_bin_op<MulOp>(factor);
+    // Update O (x * 1 == x: rows whose max held keep their O as is)
+    if constexpr (QK8) {
+      bool held = true;
+      OMLX_NAX_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        held = held && factor[i] == AccumType(1);
+      }
+      if (!simd_all(held)) {
+        Otile.template row_bin_op<MulOp>(factor);
+      }
+    } else {
+      Otile.template row_bin_op<MulOp>(factor);
+    }
 
     simdgroup_barrier(mem_flags::mem_none);
 
@@ -737,7 +748,7 @@ METAL_FUNC void attention_nax_bdv(
     for (short iq = 0; iq < TQ; iq++) {
       OMLX_NAX_UNROLL
       for (short id = 0; id < TDV; id += 2) {
-        if constexpr (BDV == 128 && WN == 1) {
+        if constexpr (BDV == 128 && WN == 1 && !QK8) {
           if (id == 4) {
             threadgroup_barrier(mem_flags::mem_none);
           }
@@ -1132,8 +1143,10 @@ def _passes_check_passed(wn: int) -> bool:
     return ok
 
 
-# Banded prefill always uses key-range passes and the head-dim split: one
-# unsplit dispatch measured 1.3-1.7x slower at 128-wide heads.
+# Banded prefill always uses key-range passes and, for float keys, the
+# head-dim split: one unsplit dispatch measured 1.3-1.7x slower at 128-wide
+# heads. Int8 scores are exact integers in fp32 whatever the split, so int8
+# keys run one simdgroup per row group (no partial-score exchange).
 _BANDED_PASS_KEYS = 4096
 # Passes queued between evaluations: each holds its fp32 row state until its
 # command buffer ends (26 MB at 2,048 queries x 24 heads).
@@ -1191,7 +1204,7 @@ def _run_banded(
         "causal",
         sinks,
         edges,
-        2,
+        1 if qk_scales is not None else 2,
         rel=rel,
         left_padding=left_padding,
         window=window,
