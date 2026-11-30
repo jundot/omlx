@@ -24,17 +24,6 @@ gain vs the route that served them before - stock qmv, vk split-K or sg8):
 
 so 4-bit routes up to 4 rows and 5-bit up to 3; deeper verifies keep sg8.
 
-6- and 8-bit were measured on M1 Ultra (fp16 and bf16; 2048x8192, 2048x4096,
-4096x2048 and 2560x9728 projections, gain vs the route that served them
-before - stock qmv at 2 and 3 rows, stock or sg8 at 4):
-
-    rows      2          3          4
-    6-bit   0..+36%   +21..+61%   +9..+48%
-    8-bit   0..+13%   +14..+42%   +20..+57%
-
-The two-row calls reach 0 on some shapes, so 6- and 8-bit route 3..4 rows;
-two-row verifies keep the route below.
-
 Numerics: fp32 accumulation, per-group ``scale * sum(x*q) + bias * sum(x)``
 like qmv. Rows are not bit-identical to the one-row decode (same class as the
 other verify kernels); row-exact verify models never get here.
@@ -49,19 +38,10 @@ from functools import cache
 
 logger = logging.getLogger(__name__)
 
-# Smallest row count each bit width routes through this kernel: the
-# two-row 6- and 8-bit calls measured at par on some shapes, so they stay
-# on the route below.
 _MIN_ROWS = {4: 2, 5: 2, 6: 3, 8: 3}
-MIN_ROWS = min(_MIN_ROWS.values())
-# Largest row count each bit width still wins at (M1 Max sweep over the
-# Qwen3.8 projection shapes, vs the routes below it): beyond these, sg8's
-# simdgroup-matrix tiles are cheaper than streaming more rows per lane.
 _MAX_ROWS = {4: 4, 5: 3, 6: 4, 8: 4}
 MAX_ROWS = max(_MAX_ROWS.values())
-# Values each lane owns per K block: 16 weights (a whole number of words at
-# 4, 6 and 8 bit), or a whole 5-word 5-bit run (32 values, so every lane
-# starts word aligned).
+# Invariant: VPT x bits is a whole number of 32-bit words.
 _VPT = {4: 16, 5: 32, 6: 16, 8: 16}
 _SUPPORTED_BITS = frozenset(_VPT)
 # Tiny projections (GDN a/b heads, k/v of the draft) stay on stock qmv: the
