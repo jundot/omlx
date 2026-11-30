@@ -11223,8 +11223,7 @@ class Scheduler:
         return best_rid, best_future, best_common
 
     def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
-        # mx.load() maps block files lazily, so a cold SSD prefix is read
-        # inside the restore's first Metal command buffer on this thread.
+        # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
         if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
             return False
         rid = request.request_id

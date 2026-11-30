@@ -4688,8 +4688,6 @@ class PagedSSDCacheManager(CacheManager):
             return []
         files: list[tuple[Path, int]] = []
         for block_hash in block_hashes:
-            if block_hash is None:
-                break
             with self._hot_cache_lock:
                 if block_hash in self._hot_cache:
                     continue
