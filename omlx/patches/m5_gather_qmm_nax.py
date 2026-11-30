@@ -1108,36 +1108,40 @@ _MM_SOURCE_TMPL = """
     }}
     {q_init}
     if constexpr (SCHED == 1) {{
-        omlx_gqmm::gather_db<T, Q, G>(
-            x, tiles, (const device uint8_t*)w, q, desc, y_col, y, params[0],
+        omlx_gqmm::gather_db<T, Q, G, 0, {mapped}>(
+            x, {rmap}, (const device uint8_t*)w, q, desc, y_col, y, params[0],
             params[1], Ws, simdgroup_index_in_threadgroup,
             thread_index_in_simdgroup);
     }} else {{
-        omlx_gqmm::gather_seg<T, Q, G, ALIGN_N, ALIGN_K>(
-            x, tiles, (const device uint8_t*)w, q, desc, y_col, y, params[0],
+        omlx_gqmm::gather_seg<T, Q, G, ALIGN_N, ALIGN_K, 0, {mapped}>(
+            x, {rmap}, (const device uint8_t*)w, q, desc, y_col, y, params[0],
             params[1], Ws, simdgroup_index_in_threadgroup,
             thread_index_in_simdgroup);
     }}
 """
 
-_AFFINE_SOURCE = _MM_SOURCE_TMPL.format(
-    q_type="using Q = omlx_gqmm::AffineQ<T, GS, BITS>;",
-    q_init="Q q{scales, biases};",
-)
 
-_FP_SOURCE = _MM_SOURCE_TMPL.format(
-    q_type="using Q = omlx_gqmm::Fp4Q<GS>;",
-    q_init="Q q{scales};",
-)
+def _mm_source(q_type: str, q_init: str, mapped: bool) -> str:
+    # Mapped kernels read the sorted rows through the ``rmap`` input.
+    return _MM_SOURCE_TMPL.format(
+        q_type=q_type,
+        q_init=q_init,
+        mapped="true" if mapped else "false",
+        rmap="rmap" if mapped else "tiles",
+    )
 
-_FP8_SOURCE = _MM_SOURCE_TMPL.format(
-    q_type="using Q = omlx_gqmm::Fp8Q<GS>;",
-    q_init="Q q{scales};",
-)
 
-_ROW_SOURCE = _MM_SOURCE_TMPL.format(
-    q_type="using Q = omlx_gqmm::RowQ<T, GS, BITS>;",
-    q_init="Q q{scales, params[1] / GS};",
+_AFFINE_MM_Q = ("using Q = omlx_gqmm::AffineQ<T, GS, BITS>;", "Q q{scales, biases};")
+_FP_MM_Q = ("using Q = omlx_gqmm::Fp4Q<GS>;", "Q q{scales};")
+_AFFINE_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=False)
+_FP_SOURCE = _mm_source(*_FP_MM_Q, mapped=False)
+_AFFINE_MAP_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=True)
+_FP_MAP_SOURCE = _mm_source(*_FP_MM_Q, mapped=True)
+
+_FP8_SOURCE = _mm_source("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};", False)
+
+_ROW_SOURCE = _mm_source(
+    "using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};", False
 )
 
 # ---------------------------------------------------------------------------
@@ -1403,10 +1407,11 @@ def _get_act_kernel(kind: str):
 
 
 def _get_kernel(kind: str):
-    """Build (once) the ``scan``, ``affine`` or ``fp`` kernel object (and
-    the ``*_act`` / ``fp_oai`` epilogue variants)."""
+    """Build (once) the ``scan``, ``affine`` or ``fp`` kernel object, its
+    row-mapped variant (``*_map``), and the ``*_act`` / ``fp_oai`` epilogue
+    variants."""
     global _header_failed
-    if kind.endswith(("_act", "_oai", "_map")):
+    if kind.removesuffix("_map").endswith(("_act", "_oai")):
         return _get_act_kernel(kind)
     kernel = _kernels.get(kind)
     if kernel is not None or _header_failed:
@@ -1433,42 +1438,27 @@ def _get_kernel(kind: str):
                     Path(mx.__file__).parent / "include",
                 )
                 return None
-            if kind == "affine":
-                kernel = mx.fast.metal_kernel(
-                    name="omlx_gqmm_affine_v2",
-                    input_names=[
-                        "x",
-                        "w",
-                        "scales",
-                        "biases",
-                        "tiles",
-                        "tile_count",
-                        "params",
-                    ],
-                    output_names=["y"],
-                    header=mlx_src + _MM_HEADER,
-                    source=_AFFINE_SOURCE,
-                )
-            elif kind == "row":
-                kernel = mx.fast.metal_kernel(
-                    name="omlx_gqmm_oqh_row",
-                    input_names=["x", "w", "scales", "tiles", "tile_count", "params"],
-                    output_names=["y"],
-                    header=mlx_src + _MM_HEADER,
-                    source=_ROW_SOURCE,
-                )
-            else:
-                name, source = {
-                    "fp": ("omlx_gqmm_mxfp4_v2", _FP_SOURCE),
-                    "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
-                }[kind]
-                kernel = mx.fast.metal_kernel(
-                    name=name,
-                    input_names=["x", "w", "scales", "tiles", "tile_count", "params"],
-                    output_names=["y"],
-                    header=mlx_src + _MM_HEADER,
-                    source=source,
-                )
+            mapped = kind.endswith("_map")
+            affine = kind.removesuffix("_map") == "affine"
+            inputs = ["x", "w", "scales"] + (["biases"] if affine else [])
+            inputs += ["tiles", "tile_count", "params"]
+            if mapped:
+                inputs.append("rmap")
+            name, source = {
+                "affine": ("omlx_gqmm_affine_v2", _AFFINE_SOURCE),
+                "affine_map": ("omlx_gqmm_affine_v2_map", _AFFINE_MAP_SOURCE),
+                "fp": ("omlx_gqmm_mxfp4_v2", _FP_SOURCE),
+                "fp_map": ("omlx_gqmm_mxfp4_v2_map", _FP_MAP_SOURCE),
+                "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
+                "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
+            }[kind]
+            kernel = mx.fast.metal_kernel(
+                name=name,
+                input_names=inputs,
+                output_names=["y"],
+                header=mlx_src + _MM_HEADER,
+                source=source,
+            )
         _kernels[kind] = kernel
         return kernel
 
@@ -1604,20 +1594,20 @@ def _launch(
     """Tile pre-pass + matmul. ``epi`` > 0 runs the activation epilogue on
     the ``[gate; up]`` rows of ``w`` (``N % 64 == 0``) and returns
     ``[M, 1, N / 2]``; with it, ``row_map`` reads the sorted rows as
-    ``x[row_map]`` in place. ``_EPI_OAI`` takes the gate rows in ``w`` and the
+    ``x[row_map]`` in place (without it too). ``_EPI_OAI`` takes the gate rows in ``w`` and the
     up operand in ``up`` = ``(w, scales)``, ``limit`` = ``(alpha, limit,
     beta)`` and ``expert_scales`` = ``(gate, up)``."""
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
-    if row_map is not None and not epi:
+    if row_map is not None and not epi and kind not in ("affine", "fp"):
         return None
     if epi:
         if mode == "affine" and up is not None:
             kind = "affine_split_act"
         else:
             kind += "_oai" if epi == _EPI_OAI else "_act"
-        if row_map is not None:
-            kind += "_map"
+    if row_map is not None:
+        kind += "_map"
     mm = _get_kernel(kind)
     if scan is None or mm is None:
         return None
@@ -1657,10 +1647,10 @@ def _launch(
         inputs.append(mx.array(bound, dtype=x.dtype).reshape(1))
     if epi:
         template.append(("EPI", int(epi)))
-        if row_map is not None:
-            inputs.append(row_map)
     else:
         template.append(("ALIGN_N", N % _BN == 0))
+    if row_map is not None:
+        inputs.append(row_map)
     template += [
         ("ALIGN_K", K % plan.bk == 0),
         ("BM", bm),
@@ -1967,6 +1957,43 @@ def _self_test_act_map(key: tuple) -> Optional[bool]:
     return ok
 
 
+def _self_test_map(key: tuple) -> bool | None:
+    """The row-mapped plain kernel (``key`` = the ``_self_test`` key +
+    ``("map",)``) against the same kernel on the materialised rows
+    ``x[row_map]``, bitwise, on a scrambled map."""
+    dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
+    n = 128 if align_n else 96
+    k = _canary_k(plan, align_k)
+    try:
+        m = sum(_CANARY_COUNTS)
+        t = m // 3
+        wq, scales, biases, _, _, idx = _canary_problem(
+            dtype, mode, bits, group_size, n, k
+        )
+        x_tok = (mx.random.normal((t, 1, k), key=mx.random.key(0x70D))).astype(dtype)
+        row_map = ((mx.arange(m, dtype=mx.uint32) * 7 + 3) % t).astype(mx.uint32)
+        tail = (idx, group_size, bits, mode, plan, None)
+        out = _launch(x_tok, wq, scales, biases, *tail, row_map=row_map)
+        ref = _launch(x_tok[row_map], wq, scales, biases, *tail)
+        if out is None or ref is None:
+            return False
+        ok = _bits_equal(out, ref)
+    except Exception as e:
+        if "transformation" in str(e):
+            return None
+        logger.warning(
+            "NAX sorted row-map self-test raised for %s: %s", _describe(key[:7]), e
+        )
+        return False
+    if not ok:
+        logger.warning(
+            "NAX sorted row map disabled for %s: canary not bit-identical to "
+            "the materialised rows",
+            _describe(key[:7]),
+        )
+    return ok
+
+
 def _checked(key: tuple, test) -> bool:
     """The cached self-test verdict for ``key`` (running ``test`` once)."""
     ok = _verified.get(key)
@@ -1993,19 +2020,22 @@ def sorted_gather_qmm(
     stream=None,
     plan: Optional[Plan] = None,
     verify: bool = True,
+    row_map: mx.array | None = None,
 ) -> Optional[mx.array]:
     """``x @ w[indices].T`` for sorted rows on the tensor units.
 
     ``indices`` must group each expert's rows in one contiguous run (see
     the module docstring). ``plan`` pins a configuration (testing); by
-    default ``_plan`` picks one. Returns None when the call is not
-    supported (see ``supports``), the kernels cannot be
+    default ``_plan`` picks one. With ``row_map`` (uint32 ``[M]``) the
+    sorted rows are ``x[row_map]``, read in place (bit-identical, checked
+    per instantiation as for ``sorted_gather_qmm_swiglu``). Returns None
+    when the call is not supported (see ``supports``), the kernels cannot be
     built or the instantiation failed its one-time self-test; the caller
     then keeps the stock path.
     """
-    if not supports(x, w, scales, biases, indices, group_size, bits, mode):
+    if not supports(x, w, scales, biases, indices, group_size, bits, mode, row_map):
         return None
-    M, K = int(x.shape[0]), int(x.shape[2])
+    M, K = int(indices.shape[0]), int(x.shape[2])
     E, N = int(w.shape[0]), int(w.shape[1])
     if plan is None:
         plan = _plan(M, E, K, N)
@@ -2016,7 +2046,21 @@ def sorted_gather_qmm(
         key = (x.dtype, mode, bits, group_size, plan, N % _BN == 0, K % plan.bk == 0)
         if not _checked(key, _self_test):
             return None
-    return _launch(x, w, scales, biases, indices, group_size, bits, mode, plan, stream)
+        if row_map is not None and not _checked(key + ("map",), _self_test_map):
+            return None
+    return _launch(
+        x,
+        w,
+        scales,
+        biases,
+        indices,
+        group_size,
+        bits,
+        mode,
+        plan,
+        stream,
+        row_map=row_map,
+    )
 
 
 def sorted_gather_qmm_swiglu(

@@ -327,6 +327,46 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
     )
 
 
+def sorted_gather_qmm_rows(
+    x, x_tok, row_map, w, scales, biases, indices, *, group_size, bits, mode
+):
+    """``mx.gather_qmm(x, w, ...)`` for sorted routed rows (``rhs_indices`` =
+    ``indices``, ``transpose=True``, ``sorted_indices=True``) where ``x`` is
+    ``x_tok[row_map]`` (``moe_routes.sort_routes``). Where that call runs on
+    the NAX sorted kernel, the kernel reads the rows from ``x_tok`` in place
+    (bit-identical) and a lazy ``x`` is never materialised."""
+    if (
+        getattr(mx.gather_qmm, "_omlx_m5_reroute", False)
+        and _on_nax_host()
+        and _nax_rows_ok(int(row_map.shape[0]), w)
+    ):
+        out = _nax.sorted_gather_qmm(
+            x_tok,
+            w,
+            scales,
+            biases,
+            indices,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+            row_map=row_map,
+        )
+        if out is not None:
+            return out
+    return mx.gather_qmm(
+        x,
+        w,
+        scales,
+        biases,
+        rhs_indices=indices,
+        transpose=True,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+        sorted_indices=True,
+    )
+
+
 def split_gate_up_swiglu_oai(
     gate, up, x, indices, *, alpha, limit, beta, expert_scales
 ):
