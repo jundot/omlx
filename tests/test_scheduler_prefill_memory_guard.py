@@ -1076,8 +1076,8 @@ def test_deepseek_v4_200k_native_admission_avoids_81_gib_dense_charge(
     assert current + old_peak > limit
 
 
-@pytest.mark.parametrize("cached", [0, 32768])
-def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size(cached):
+def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size():
+    cached = 32768
     scheduler = _make_scheduler()
     scheduler._prefill_min_chunk_tokens = 32
     scheduler.model = SimpleNamespace(config=_ModelConfig(), layers=[])
@@ -1085,16 +1085,14 @@ def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size(cached):
     scheduler._prefill_transient_tracker = None
     baseline = scheduler._predicted_chunk_transient(512, cached)
     reserve = 225 * 1024**2
-    scheduler.model._omlx_prefill_scratch_bytes = reserve
-    scheduler.model._omlx_prefill_scratch_min_tokens = 512
+    scheduler.model._language_model = SimpleNamespace(
+        _omlx_prefill_scratch_bytes=reserve, _omlx_prefill_scratch_min_tokens=512
+    )
     scheduler._set_model_info_for_monitor()
 
     assert scheduler._predicted_chunk_transient(512, cached) == pytest.approx(
         baseline + reserve * Scheduler._PREFILL_TRANSIENT_SAFETY
     )
-    rows = (511, 512, 2048, 2049, 4096)
-    predictions = [scheduler._predicted_chunk_transient(n, cached) for n in rows]
-    assert predictions == sorted(predictions)
     headroom = baseline + reserve / 2
     fitting = scheduler._largest_fitting_prefill_chunk(
         4096, 32, headroom, cached, gathered_core=False

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Transient BF16 dense projections for Gemma 3 12B prefill on M1 Max.
+"""Transient BF16 dense projections for Gemma 3 12B prefill on M1 and M2 GPUs.
 
 Dequantizing each matrix once per long prefill call avoids repeated unpacking
 inside the quantized matmul tiles. The dependency on the activation delays
@@ -12,11 +12,10 @@ from importlib import import_module
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..utils.hardware import get_mlx_device_name
+from ..utils.hardware import get_apple_gpu_generation
 
 _MIN_ROWS = 512
 _MAX_ROWS = 2048
-# Projections sharing an input may materialize their BF16 weights together.
 _PROJECTION_GROUPS = (
     (
         "self_attn",
@@ -70,7 +69,7 @@ class Gemma3PrefillLinear(nn.QuantizedLinear):
 
 def apply_gemma3_prefill_linear_patch(model) -> int:
     """Rebind eligible projections on this loaded Gemma 3 12B instance."""
-    if get_mlx_device_name() != "Apple M1 Max":
+    if get_apple_gpu_generation() not in (13, 14):
         return 0
 
     language = import_module("mlx_vlm.models.gemma3.language")

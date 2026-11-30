@@ -981,7 +981,7 @@ class MemoryMonitor:
         """
         scratch = (
             self._prefill_scratch_bytes
-            if n_tokens >= self._prefill_scratch_min_tokens and kv_len > 0
+            if n_tokens >= self._prefill_scratch_min_tokens
             else 0
         )
         if self._prefill_memory_profile is not None:
@@ -2255,13 +2255,10 @@ def _ane_prefill_transient_bytes(model: Any) -> int:
 
 def _prefill_scratch_requirements(model: object) -> tuple[int, int]:
     language_model = getattr(model, "_language_model", None)
-    if language_model is None:
-        language_model = getattr(model, "language_model", model)
-    reserve = getattr(language_model, "_omlx_prefill_scratch_bytes", 0)
-    min_tokens = getattr(language_model, "_omlx_prefill_scratch_min_tokens", 1)
-    if not _pos_int(reserve) or not _pos_int(min_tokens):
-        return 0, 1
-    return reserve, min_tokens
+    return (
+        getattr(language_model, "_omlx_prefill_scratch_bytes", 0),
+        getattr(language_model, "_omlx_prefill_scratch_min_tokens", 1),
+    )
 
 
 def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
@@ -2371,7 +2368,6 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
         # truthy but fail any later numeric comparison (``> 128`` etc.) deep
         # inside MemoryMonitor. Insist on real positive integers before calling.
         if _pos_int(num_layers) and _pos_int(num_kv_heads) and _pos_int(head_dim):
-            scratch_bytes, scratch_min_tokens = _prefill_scratch_requirements(model)
             monitor.set_model_info(
                 num_layers=num_layers,
                 num_kv_heads=num_kv_heads,
@@ -2385,8 +2381,6 @@ def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:
                 kv_bytes_per_token=kv_bytes_per_token,
                 rotating_layer_specs=rotating_layer_specs,
                 ane_prefill_transient_bytes=_ane_prefill_transient_bytes(model),
-                prefill_scratch_bytes=scratch_bytes,
-                prefill_scratch_min_tokens=scratch_min_tokens,
             )
             logger.debug(
                 f"Model info for memory estimation: "
