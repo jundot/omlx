@@ -381,7 +381,11 @@ def dedupe_tuple_ids(ids, verify=False):
     """
     host = np.asarray(ids, dtype=np.int64)
     rows = host.shape[0] * host.shape[1] if host.ndim == 3 else 0
-    if host.ndim != 3 or rows <= 8 or ((host.shape[0] > 1 or verify) and rows <= DECODE_ROWS):
+    if (
+        host.ndim != 3
+        or rows <= 8
+        or ((host.shape[0] > 1 or verify) and rows <= DECODE_ROWS)
+    ):
         return host, None
     flat = host.reshape(-1, host.shape[-1])
     unique, inverse = np.unique(flat, axis=0, return_inverse=True)
@@ -535,7 +539,6 @@ class EngramPrefetch:
         return self._pending is not None
 
     def submit(self, embed, ids, verify=False):
-        """``verify`` as in ``dedupe_tuple_ids``: the read must hold the rows Engram asks for."""
         if self._closed:
             raise RuntimeError("Engram prefetch is closed")
         host = np.asarray(ids, dtype=np.int64).copy()

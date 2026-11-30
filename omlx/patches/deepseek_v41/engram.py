@@ -165,21 +165,18 @@ class Engram(nn.Module):
         self._config = config
 
     def __call__(self, h, ids, image_mask=None, verify=False):
-        """``verify``: the rows are one request's MTP verify block (up to DECODE_ROWS)."""
         c = self._config
         ids_np = np.asarray(ids, dtype=np.int64)
+        ids_host, inverse = dedupe_tuple_ids(ids_np, verify)
+        rows = self.embed(mx.array(ids_host)).flatten(-2)
         count = math.prod(ids_np.shape[:-1]) if ids_np.ndim >= 2 else 1
         requests = ids_np.shape[0] if ids_np.ndim >= 2 else 1
-        each = 1 < count <= 8 or ((requests > 1 or verify) and count <= DECODE_ROWS)
-        ids_host, inverse = (ids_np, None) if each else dedupe_tuple_ids(ids_np)
-        rows = self.embed(mx.array(ids_host)).flatten(-2)
-        if each:
+        if 1 < count <= 8 or ((requests > 1 or verify) and count <= DECODE_ROWS):
             # Decode-sized inputs (one token for each of B requests, or an MTP verify block
             # of one request): project each row on its own, exactly as a single-token
             # decode does. A multi-row quantized_matmul runs a different MLX kernel whose
             # fp32 sums round differently (the reference leaves GEMM order free, but a
-            # token's output would then depend on its batch or on speculation). A prefill
-            # chunk of 9 to DECODE_ROWS tokens keeps the multi-row kernel.
+            # token's output would then depend on its batch or on speculation).
             kv = _project_each(self.wkv, rows.reshape(count, -1))
             if kv is None:
                 flat = rows.reshape(count, 1, -1)

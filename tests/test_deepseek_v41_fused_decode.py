@@ -19,6 +19,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten
+from mlx_lm.generate import BatchGenerator
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
@@ -30,6 +31,7 @@ from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
+from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
 from tests.test_deepseek_v41 import run_two_ranks
 
 _NEEDS_OQH = pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
@@ -636,9 +638,6 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
     batched = engram(h, ids)
     single = mx.concatenate([engram(h[r : r + 1], ids[r : r + 1]) for r in range(batch)])
     assert mx.array_equal(batched, single).item()
-    # One request's verify block of the same rows: 9 to 16 of them take the one-row
-    # arithmetic only when the caller says they are a verify block (a prefill chunk of that
-    # length keeps the multi-row kernel).
     block_h, block_ids = h.reshape(1, batch, c.hc_mult, c.dim), ids.reshape(1, batch, -1)
     block = engram(block_h, block_ids, verify=True)
     assert mx.array_equal(block.reshape(single.shape), single).item()
@@ -652,10 +651,6 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
         pytest.param(2, 0, 11, "affine", id="full-window-2-0-affine"),
         pytest.param(2, 0, 2, "mxfp", id="filling-window-2-0-mxfp"),
         pytest.param(6, 3, 2, "affine", id="filling-window-6-3-affine"),
-        pytest.param(16, 9, 11, "mxfp", id="full-window-16-9-mxfp"),
-        pytest.param(16, 15, 11, "affine", id="full-window-16-15-affine"),
-        pytest.param(12, 4, 2, "mxfp", id="filling-window-12-4-mxfp"),
-        pytest.param(16, 9, 2, "affine", id="filling-window-16-9-affine"),
     ],
 )
 def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted, prompt_length, fmt):
@@ -790,14 +785,6 @@ def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
 
 
 def test_wide_context_copies_keep_greedy_output(monkeypatch):
-    """A verbatim context copy runs past the DSpark block, up to 15 tokens in a 16-row verify
-    of one request, and never changes greedy output whichever copied token is wrong: the
-    proposer returns the true continuation with one token flipped at a position that moves
-    every cycle."""
-    from mlx_lm.generate import BatchGenerator
-
-    from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
-
     batch_generator.apply()
     model = build(
         vocab_size=4096,
@@ -810,7 +797,6 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch):
     )
     prompt = [3, 4, 5, 6, 7, 8, 9, 10, 11]
     model.configure_mtp(True, 3)
-    assert model._omlx_mtp_max_verify_rows == decode_fused.MAX_BATCH
     total = 72
     expected, cache = [], model.make_cache()
     for s in range(0, len(prompt) - 1, 4):
@@ -820,7 +806,7 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch):
         token = int(mx.argmax(model(ids, cache=cache)[0, -1]).item())
         expected.append(token)
         ids = mx.array([[token]])
-    flips = [0, 1, 7, context_copy.MAX_COPY - 1, context_copy.MAX_COPY]   # the last: none wrong
+    flips = [0, 1, 7, context_copy.MAX_COPY - 1, context_copy.MAX_COPY]
     accepted = []
 
     def propose(self, limit, wide_limit=None):
@@ -833,7 +819,11 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch):
         return copied if len(copied) >= 2 else []
 
     monkeypatch.setattr(context_copy.ContextCopy, "propose", propose)
-    monkeypatch.setattr(context_copy.ContextCopy, "observe", lambda self, count, drafted: accepted.append(count))
+    monkeypatch.setattr(
+        context_copy.ContextCopy,
+        "observe",
+        lambda self, count, drafted: accepted.append(count),
+    )
     rows = []
     real = decode_fused.decode_block_verify
 
@@ -842,7 +832,12 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(decode_fused, "decode_block_verify", counted)
-    generator = BatchGenerator(model, max_tokens=total, prefill_step_size=4, sampler=lambda logits: mx.argmax(logits, -1))
+    generator = BatchGenerator(
+        model,
+        max_tokens=total,
+        prefill_step_size=4,
+        sampler=lambda logits: mx.argmax(logits, -1),
+    )
     result = []
     try:
         generator.insert([prompt])

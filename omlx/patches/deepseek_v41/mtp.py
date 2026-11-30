@@ -139,11 +139,7 @@ class DSparkMixin:
 
     @property
     def _omlx_mtp_max_verify_rows(self):
-        """Rows one request's verify block may hold: the fused verify kernels give each of
-        up to MAX_BATCH rows the bits of its own one-token decode, so a verbatim context
-        copy can run past the DSpark block. None off the fused kernels, where copies stay
-        within the block, and on pipeline ranks: the host reads this between forwards,
-        where the ranks cannot vote on their stages."""
+        # Invariant: read between forwards, where pipeline ranks cannot vote on stages.
         if self.pipeline_size > 1:
             return None
         return decode_fused.MAX_BATCH if self._stages_decode_fused() else None

@@ -68,9 +68,9 @@ def test_packed_resident_and_prefetched_rows_match(tmp_path, monkeypatch):
         resident.close()
 
 
-def test_prefetch_of_a_wide_verify_block_reads_the_rows_engram_asks_for(tmp_path, monkeypatch):
-    """One request's 12-row verify block with repeated tuples: Engram projects every row,
-    so the prefetch must read them undeduplicated or its rows are read twice."""
+def test_prefetch_of_a_wide_verify_block_reads_the_rows_engram_asks_for(
+    tmp_path, monkeypatch
+):
     disk = table(tmp_path)
     prefetch = EngramPrefetch()
     try:
