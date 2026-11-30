@@ -7191,7 +7191,6 @@ class Scheduler:
         block_size: int,
         stops: tuple[int | None, ...],
     ) -> bool:
-        """Whether an unthrottled chunk ends where prefill must stop anyway."""
         if reaches_prompt_end:
             return True
         if block_size > 0 and end_tokens % block_size == 0:

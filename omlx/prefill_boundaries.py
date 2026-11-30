@@ -14,26 +14,19 @@ def clamp_prefill_chunk_to_boundary(
 
 
 def spread_throttled_chunk(
-    throttled_tokens: int, span_tokens: int, grid_tokens: int = 1
+    throttled_tokens: int, span_tokens: int, grid_tokens: int
 ) -> int:
-    """Split a throttled span that ends at a stop into even chunks.
+    """Size even chunks for a throttled span that ends at a stop.
 
-    A span ends at a stop (block boundary, tail position or prompt end) and
-    must be covered before the next chunk can start past it. Trimming it to
-    ``throttled_tokens`` leaves a remainder chunk, often a few dozen tokens,
-    that costs a full forward. At long context much of a chunk's transient
-    does not scale with its width, so that short chunk also records a huge
-    per-token sample. Covering the span in the same number of forwards with
-    even chunks avoids both. Every chunk stays within ``throttled_tokens``
-    and, when the throttle allows it, on the ``grid_tokens`` grid.
+    A ``throttled_tokens`` below the span is on the ``grid_tokens`` grid, as
+    the throttle returns it. The result stays on that grid, is at most
+    ``throttled_tokens``, and covers the span in as many forwards.
     """
-    if throttled_tokens <= 0 or throttled_tokens >= span_tokens:
+    if throttled_tokens >= span_tokens:
         return throttled_tokens
-    grid = grid_tokens if throttled_tokens >= grid_tokens > 0 else 1
-    limit_units = throttled_tokens // grid
-    span_units = -(-span_tokens // grid)
-    forwards = -(-span_units // limit_units)
-    return -(-span_units // forwards) * grid
+    span_units = -(-span_tokens // grid_tokens)
+    forwards = -(-span_units // (throttled_tokens // grid_tokens))
+    return -(-span_units // forwards) * grid_tokens
 
 
 def should_emit_prefill_boundary(

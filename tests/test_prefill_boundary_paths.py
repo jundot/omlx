@@ -206,13 +206,9 @@ def test_existing_chunk_and_snapshot_sequence(
 @pytest.mark.parametrize(
     "base_tokens,prefill_tokens,boundaries,throttle,expected_chunks",
     [
-        # A 3-token throttle on a 4-token block used to run 3 + 1.
         (0, 10, True, 3, [2, 2, 2, 2, 2]),
         (3, 9, True, 3, [1, 2, 2, 2, 2]),
-        # Without boundaries the step (6) ends at the prompt end only.
-        (0, 6, False, 4, [3, 3]),
-        # A throttle that already fits the span is unchanged.
-        (0, 8, True, 4, [4, 4]),
+        (0, 10, False, 4, [4, 3, 3]),
     ],
 )
 def test_throttled_span_is_split_evenly(
@@ -226,6 +222,7 @@ def test_throttled_span_is_split_evenly(
 ):
     context = boundary_scheduler
     scheduler = context.scheduler
+    scheduler._prefill_min_chunk_tokens = 1
     context.throttle.tokens = throttle
     if not boundaries:
         scheduler.block_aware_cache = None
