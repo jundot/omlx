@@ -7707,6 +7707,12 @@ class Scheduler:
             state = plan.state
             chunk = state.tokens_remaining[:, : plan.tokens]
             state.tokens_remaining = state.tokens_remaining[:, plan.tokens :]
+            remaining = state.tokens_remaining.shape[1]
+            next_n = (
+                Scheduler._next_prefill_chunk_len(self, state, plan.tokens)
+                if remaining > 0
+                else 0
+            )
             state.request.text_positions_proven = True
             rows.append(
                 PackedRow(
@@ -7714,6 +7720,7 @@ class Scheduler:
                     tokens=chunk,
                     cache=state.cache,
                     rope_delta=getattr(state.request, "rope_deltas", 0.0) or 0.0,
+                    next_prefill_tokens=next_n,
                 )
             )
         run_packed_prefill(self.model, rows)

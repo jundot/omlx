@@ -1945,6 +1945,18 @@ def _tiny_hy_v3():
     return model
 
 
+def _tiny_deepseek_v41():
+    from test_deepseek_v41 import _ENGRAM, load_reference_weights, tiny
+
+    from omlx.patches.deepseek_v41.model import Model
+
+    config = tiny(vocab_size=64, **_ENGRAM)
+    model = Model(config)
+    load_reference_weights(model.language_model)
+    model.language_model.set_token_map(list(range(64)))
+    return model.language_model, config
+
+
 def _tiny_vlm_adapter(builder):
 
     mx.random.seed(7)
@@ -2014,6 +2026,7 @@ def test_packed_wrapper_follows_a_later_patch_of_an_inherited_call():
         lambda: _tiny_vlm_adapter(_tiny_qwen3_5),
         lambda: _tiny_vlm_adapter(_tiny_qwen4_exp),
         lambda: _tiny_vlm_adapter(_tiny_glm5_next),
+        lambda: _tiny_vlm_adapter(_tiny_deepseek_v41),
         _tiny_mlx_lm_qwen3_5_moe,
         _tiny_hy_v3,
     ],
@@ -2021,6 +2034,7 @@ def test_packed_wrapper_follows_a_later_patch_of_an_inherited_call():
         "qwen3_5",
         "qwen4_exp",
         "glm5_next",
+        "deepseek_v41",
         "mlx_lm_qwen3_5_moe",
         "hy_v3",
     ],
@@ -2107,6 +2121,15 @@ def test_packed_min_row_tokens_keeps_exact_moe_rows_on_the_sorted_expert_gather(
     # mlx's segmented gather needs 4 rows per expert: 4 * 288 / 8 routes.
     glm = adapter("glm5_next", n_routed_experts=288, num_experts_per_tok=8)
     assert packed_min_row_tokens(glm) == 144
+    # DeepSeek V4.1 names top-k ``n_activated_experts`` on ``_config``: 4 * 384 / 6 = 256.
+    v41 = SimpleNamespace(
+        model_type="deepseek_v41",
+        _language_model=SimpleNamespace(
+            _config=SimpleNamespace(n_routed_experts=384, n_activated_experts=6)
+        ),
+        _vlm_model=None,
+    )
+    assert packed_min_row_tokens(v41) == 256
     # Qwen MoE rows differ from single chunks at any length; they keep the gain.
     qwen = adapter("qwen4_exp", num_experts=512, num_experts_per_tok=10)
     assert packed_min_row_tokens(qwen) == 64

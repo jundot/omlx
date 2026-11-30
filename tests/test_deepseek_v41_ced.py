@@ -10,9 +10,12 @@ from omlx.cache.paged_ssd_cache import (
     numerics_revision_for_model,
 )
 from omlx.models.vlm import VLMModelAdapter
+from omlx.patches.deepseek_v41 import language as v41_lang
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.language import Attention
 from omlx.patches.deepseek_v41.model import Model
+from omlx.patches.mlx_lm_mtp import prompt_priming
+from omlx.prefill.packed import PackedRow, install_packed_prefill, run_packed_prefill
 
 
 def make_model(mtp=False, targets=(3, 4, 5), **config):
@@ -241,3 +244,129 @@ def test_a8_prefill_blocks_get_their_own_numerics_revision():
 
     assert revision(ced_prefill=False, a8_prefill=True) == "a8-prefill-1"
     assert revision(a8_prefill=True) == "a8-prefill-1,ced-prefill-1"
+
+
+def test_vlm_adapter_skip_lm_head_skips_project_logits(monkeypatch):
+    model = make_model(ced_prefill=False)
+    adapter = VLMModelAdapter(model)
+    assert adapter.supports_skip_lm_head is True
+    calls = []
+    orig = v41_lang.project_logits
+
+    def record(x, w):
+        calls.append(tuple(x.shape))
+        return orig(x, w)
+
+    monkeypatch.setattr(v41_lang, "project_logits", record)
+    ids = mx.array([[3, 4, 5, 6, 7]])
+    cache = adapter.make_cache()
+    out = adapter._omlx_prefill(ids, cache=cache, skip_lm_head=True)
+    mx.eval([c.state for c in cache], out)
+    assert calls == []
+    assert out.shape[-1] == model.config.dim
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_packed_prefill_ced_and_dspark_priming_match_single_chunks(mtp):
+    model = make_model(mtp=mtp, targets=(4, 5))
+    adapter = VLMModelAdapter(model)
+    assert install_packed_prefill(adapter)
+
+    # Row A: intermediate chunk (skip_decoder=True), then final long chunk.
+    # Row B: starts from a 2-token prefix, runs a final long chunk (ced_tail).
+    # Row C: intermediate chunk (skip_decoder=True), then a short suffix (triggers replay).
+    seq_a = [5, 9, 3, 12, 20, 7, 4, 8, 2, 11, 6, 13, 10, 1]
+    seq_b = [14, 15, 16, 17, 18, 19, 20, 21, 22]
+    seq_c = [4, 7, 10, 13, 16, 19, 22, 2, 5]
+
+    # Single-request reference runs
+    ref_caches = []
+    ref_prime = []
+    ref_logits = []
+    for rid, chunks in [
+        ("a", [(seq_a[:7], 7), (seq_a[7:], 0)]),
+        ("b", [(seq_b[:2], 7), (seq_b[2:], 0)]),
+        ("c", [(seq_c[:7], 7), (seq_c[7:], 0)]),
+    ]:
+        ca = adapter.make_cache()
+        if mtp:
+            prompt_priming.prepare_prefix_context(
+                adapter,
+                request_id=f"ref-{rid}",
+                prompt_tokens=sum((c for c, _ in chunks), []),
+                prefix_len=0,
+            )
+        for tok, nxt in chunks:
+            if mtp:
+                prompt_priming.activate_request(adapter, f"ref-{rid}")
+            adapter._omlx_prefill(
+                mx.array([tok], dtype=mx.int32),
+                cache=ca,
+                next_prefill_tokens=nxt,
+                skip_lm_head=True,
+            )
+            mx.eval([x.state for x in ca])
+        ref_caches.append(ca)
+        if mtp:
+            prompt_priming.activate_request(adapter, f"ref-{rid}")
+            ctx = model.language_model._omlx_mtp_prime_ctx
+            ref_prime.append(
+                (ctx.expected_target_offset, [np.asarray(k.keys.astype(mx.float32)) for k in ctx.caches])
+            )
+            prompt_priming.release_request(adapter, f"ref-{rid}")
+        dec = adapter(mx.array([[30]], dtype=mx.int32), cache=ca)
+        mx.eval(dec)
+        ref_logits.append(dec)
+
+    # Packed runs across two steps matching the exact same chunk boundaries
+    ca_a, ca_b, ca_c = adapter.make_cache(), adapter.make_cache(), adapter.make_cache()
+    if mtp:
+        for rid, seq in (("pack-a", seq_a), ("pack-b", seq_b), ("pack-c", seq_c)):
+            prompt_priming.prepare_prefix_context(
+                adapter, request_id=rid, prompt_tokens=seq, prefix_len=0
+            )
+
+    # Step 1: pack A[:7] (skip), B[:2] (short), C[:7] (skip)
+    run_packed_prefill(
+        adapter,
+        [
+            PackedRow("pack-a", mx.array([seq_a[:7]], dtype=mx.int32), ca_a, next_prefill_tokens=7),
+            PackedRow("pack-b", mx.array([seq_b[:2]], dtype=mx.int32), ca_b, next_prefill_tokens=7),
+            PackedRow("pack-c", mx.array([seq_c[:7]], dtype=mx.int32), ca_c, next_prefill_tokens=7),
+        ],
+    )
+    mx.eval([x.state for ca in (ca_a, ca_b, ca_c) for x in ca])
+    assert ca_a[3].has_pending() and not ca_b[3].has_pending() and ca_c[3].has_pending()
+
+    # Step 2: pack A[7:] (ced_tail replaces pending), B[2:] (ced_tail), C[7:] (short replays pending)
+    run_packed_prefill(
+        adapter,
+        [
+            PackedRow("pack-a", mx.array([seq_a[7:]], dtype=mx.int32), ca_a, next_prefill_tokens=0),
+            PackedRow("pack-b", mx.array([seq_b[2:]], dtype=mx.int32), ca_b, next_prefill_tokens=0),
+            PackedRow("pack-c", mx.array([seq_c[7:]], dtype=mx.int32), ca_c, next_prefill_tokens=0),
+        ],
+    )
+    mx.eval([x.state for ca in (ca_a, ca_b, ca_c) for x in ca])
+    assert not ca_a[3].has_pending() and not ca_b[3].has_pending() and not ca_c[3].has_pending()
+
+    for idx, (rid, ca, ref_ca, ref_dec) in enumerate(
+        zip(("pack-a", "pack-b", "pack-c"), (ca_a, ca_b, ca_c), ref_caches, ref_logits)
+    ):
+        if mtp:
+            prompt_priming.activate_request(adapter, rid)
+            ctx = model.language_model._omlx_mtp_prime_ctx
+            exp_off, exp_keys = ref_prime[idx]
+            assert ctx.expected_target_offset == exp_off
+            for actual_k, exp_k in zip(ctx.caches, exp_keys):
+                np.testing.assert_array_equal(np.asarray(actual_k.keys.astype(mx.float32)), exp_k)
+            prompt_priming.release_request(adapter, rid)
+        for a, b in zip(ca, ref_ca):
+            # Compare against ref_ca BEFORE decode? ref_ca already decoded 1 token, so compare decode logits!
+            assert a.size() == b.size() - 1
+        dec = adapter(mx.array([[30]], dtype=mx.int32), cache=ca)
+        mx.eval(dec)
+        np.testing.assert_array_equal(dec, ref_dec)
+        for a, b in zip(ca, ref_ca):
+            for x, y in zip(a.cache, b.cache):
+                np.testing.assert_array_equal(x, y)
