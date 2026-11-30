@@ -245,7 +245,7 @@ def advance(batch, batch_state):
         # Each request verifies its own block. Blocks share a forward while their rows fit
         # it together: whatever their widths on a host that takes ragged blocks, else
         # blocks of one width.
-        ragged = bool(getattr(host, "mtp_verify_rows_ragged", False))
+        ragged = bg._ragged_verify(batch.model)
         chunks, used, open_chunk = [[]], 0, {}
         for index, state in enumerate(states):
             if (
@@ -321,7 +321,7 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
     blocks = [mx.concatenate([state.next_main, state.drafts]) for state in states]
     caches = [row.prompt_cache for _, row in rows]
     widths = [int(block.shape[0]) for block in blocks]
-    ragged = bool(getattr(host, "mtp_verify_rows_ragged", False))
+    ragged = bg._ragged_verify(batch.model)
     if not host.mtp_verify_rows_ok(caches, widths if ragged else widths[0]):
         return False
     started = time.perf_counter()

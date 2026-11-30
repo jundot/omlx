@@ -1408,6 +1408,15 @@ def _batch_park_memory(model: Any):
     return entry[1]
 
 
+def _ragged_verify(model: Any) -> bool:
+    """Whether the shared verify host takes one block per request, of any width
+    (``mtp_verify_rows_ragged``); otherwise blocks share a forward at one width."""
+    for host in (model, getattr(model, "language_model", None), getattr(model, "_language_model", None)):
+        if host is not None and callable(getattr(host, "mtp_shared_verify_rows", None)):
+            return bool(getattr(host, "mtp_verify_rows_ragged", False))
+    return False
+
+
 def _shared_verify_width(model: Any) -> int:
     """Rows one shared verify forward of an independent-verify host holds (0: none)."""
     for host in (model, getattr(model, "language_model", None), getattr(model, "_language_model", None)):
@@ -3824,9 +3833,9 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
                     ),
                 )
     drafted = None
-    if shared_width:
-        # A shared verify forward takes blocks of any widths, so each request brings
-        # the drafts its host's keep rule chose. The policy still sees the drafted depth.
+    if shared_width and _ragged_verify(gen_batch.model):
+        # This host's shared verify forward takes blocks of any widths, so each request
+        # brings the drafts its keep rule chose. The policy still sees the drafted depth.
         # A cluster follower has no drafts yet: rank zero's clipped ones reach it below.
         if all(state.drafts is not None for state in states if state.chain):
             drafted = [int(state.drafts.shape[0]) if state.chain else 1 for state in states]
