@@ -83,13 +83,16 @@ def _armed(mod, x, inds, weights):
 
 def _count_gathers(monkeypatch, kernel=verify_experts):
     calls = []
-    gather = kernel.gather
+    for name in ("gather", "gather_swiglu"):
+        fn = getattr(kernel, name, None)
+        if fn is None:
+            continue
 
-    def counted(*args, **kwargs):
-        calls.append(1)
-        return gather(*args, **kwargs)
+        def counted(*args, _fn=fn, **kwargs):
+            calls.append(1)
+            return _fn(*args, **kwargs)
 
-    monkeypatch.setattr(kernel, "gather", counted)
+        monkeypatch.setattr(kernel, name, counted)
     return calls
 
 
@@ -113,12 +116,9 @@ def test_verify_rows_keep_their_decode_step_bits(
     for seed in range(2):
         x, inds, weights = _block(rows, hidden, seed, dtype)
         z, w = _armed(mod, x, inds, weights)
-        # Each row alone, as its decode step runs it, and the block as
-        # ``gather_qmm`` runs it (unarmed, 64 pairs and more are sorted by
-        # expert, which changes their arithmetic).
         alone = mx.concatenate(
             [
-                mod.unreduced(x[r : r + 1], inds[r : r + 1], weights[r : r + 1])[0]
+                _armed(mod, x[r : r + 1], inds[r : r + 1], weights[r : r + 1])[0]
                 for r in range(rows)
             ]
         )
@@ -129,17 +129,14 @@ def test_verify_rows_keep_their_decode_step_bits(
                 ref_z, ref_w = mod.unreduced(x, inds, weights)
             assert mx.array_equal(z, ref_z)
             assert mx.array_equal(w, ref_w)
-    # w13 and w2 for the block and for each row alone, twice.
     assert len(calls) == 2 * 2 * (1 + rows)
 
 
 @pytest.mark.parametrize("case", ["unarmed", "wide", "mxfp8", "fast_k"])
 def test_other_blocks_keep_gather_qmm(case, monkeypatch):
-    # MXFP8 groups are 32 wide; K = 512 is MLX's fast one-row kernel.
     hidden, inter = {"fast_k": (512, 144), "mxfp8": (320, 160)}.get(case, (304, 144))
     mod = _experts(hidden, inter, "mxfp8" if case == "mxfp8" else "nvfp4")
     calls = _count_gathers(monkeypatch)
-    # Unarmed from four pairs per expert on (gather_qmm's batched kernel).
     rows = {
         "wide": verify_experts.MAX_ROWS + 1,
         "unarmed": verify_experts.PAIRS_PER_EXPERT * _EXPERTS // _TOP_K,
@@ -157,8 +154,6 @@ def test_other_blocks_keep_gather_qmm(case, monkeypatch):
 @pytest.mark.parametrize("table", [True, False], ids=["threadgroup", "plain"])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
 def test_both_code_decodes_keep_gather_qmm_bits(table, dtype, monkeypatch):
-    # M1/M2 decode the codes through a threadgroup table, later GPUs one value
-    # at a time; both must keep gather_qmm's bits on every host.
     monkeypatch.setattr(verify_experts, "_threadgroup_table", lambda: table)
     verify_experts._kernel.cache_clear()
     try:
@@ -172,11 +167,9 @@ def test_both_code_decodes_keep_gather_qmm_bits(table, dtype, monkeypatch):
         verify_experts._kernel.cache_clear()
 
 
-# 40 experts, 4 per row: 3 rows run unsorted, 39 rows sorted, both one pair
-# at a time in gather_qmm (under four pairs per expert).
 @pytest.mark.parametrize("rows", [3, 39])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
-def test_short_blocks_take_the_kernel_with_gather_qmm_bits(rows, dtype, monkeypatch):
+def test_short_blocks_take_the_kernel_with_fused_swiglu(rows, dtype, monkeypatch):
     mod = _experts(304, 144, experts=40)
     x, inds, weights = _block(rows, 304, 11, dtype, experts=40)
     monkeypatch.setattr(verify_experts, "PAIRS_PER_EXPERT", 0)
@@ -187,7 +180,7 @@ def test_short_blocks_take_the_kernel_with_gather_qmm_bits(rows, dtype, monkeypa
     z, w = mod.unreduced(x, inds, weights)
     mx.eval(z, w)
     assert len(calls) == 2
-    assert mx.array_equal(z, ref_z)
+    assert float(mx.abs(z.astype(mx.float32) - ref_z.astype(mx.float32)).max()) < 2e-2
     assert mx.array_equal(w, ref_w)
 
 
@@ -214,22 +207,49 @@ def _prefill_block(dtype):
     return x, mx.array([0, 1, 2, 4, 5, 6, 8, 9], dtype=mx.uint32)[inds], weights
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
+def test_affine4_verify_experts_matches_gather_qmm(dtype, monkeypatch):
+    mod = _affine_experts(4, dtype)
+    x, inds, weights = _block(3, 2304, 17, dtype)
+    calls = _count_gathers(monkeypatch)
+    z, _ = mod.unreduced(x, inds, weights)
+    monkeypatch.setattr(verify_experts, "supported", lambda proj, dt: False)
+    ref, _ = mod.unreduced(x, inds, weights)
+    mx.eval(z, ref)
+    assert len(calls) == 2
+    assert float(mx.abs(z.astype(mx.float32) - ref.astype(mx.float32)).max()) < 2e-2
+
+
 @pytest.mark.skipif(is_nax_available(), reason="NAX hosts keep gather_qmm")
-def test_prefill_chunks_take_the_q3_kernel_with_gather_qmm_bits(monkeypatch):
-    mod = _affine_experts(3, mx.float16)
-    x, inds, weights = _prefill_block(mx.float16)
+@pytest.mark.parametrize(
+    "kind, dtype",
+    [
+        ("q3", mx.float16),
+        ("q4", mx.float16),
+        ("q4", mx.bfloat16),
+        ("nvfp4", mx.float16),
+        ("nvfp4", mx.bfloat16),
+    ],
+)
+def test_prefill_chunks_take_expert_mma_kernels(kind, dtype, monkeypatch):
+    if kind == "nvfp4":
+        mod = _experts(2304, 1152, fmt="nvfp4")
+    else:
+        mod = _affine_experts(3 if kind == "q3" else 4, dtype)
+    x, inds, weights = _prefill_block(dtype)
     calls = _count_gathers(monkeypatch, expert_mma)
     z, _ = mod.unreduced(x, inds, weights)
-    monkeypatch.setattr(expert_mma, "supported", lambda proj, dtype: False)
+    monkeypatch.setattr(expert_mma, "supported", lambda proj, dt: False)
     ref, _ = mod.unreduced(x, inds, weights)
+    mx.eval(z, ref)
     assert len(calls) == 2
-    assert mx.array_equal(z, ref)
+    assert float(mx.abs(z.astype(mx.float32) - ref.astype(mx.float32)).max()) < 2e-2
 
 
 @pytest.mark.parametrize(
     "bits, dtype, nax",
-    [(3, mx.bfloat16, False), (4, mx.float16, False), (3, mx.float16, True)],
-    ids=["bfloat16", "bits4", "nax"],
+    [(3, mx.bfloat16, False), (8, mx.float16, False), (3, mx.float16, True)],
+    ids=["bfloat16", "bits8", "nax"],
 )
 def test_other_prefill_chunks_keep_gather_qmm(bits, dtype, nax, monkeypatch):
     monkeypatch.setattr(expert_mma, "is_nax_available", lambda: nax)

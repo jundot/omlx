@@ -395,6 +395,9 @@ class Inkling2Experts(nn.Module):
         self.w2 = ExpertProj(e, h, i, w2_spec)
         self._gcap = mx.array(args.mlp_gate_softcap, dtype=mx.float32)
         self._ucap = mx.array(args.mlp_up_softcap, dtype=mx.float32)
+        self._caps = mx.array(
+            [args.mlp_gate_softcap, args.mlp_up_softcap], dtype=mx.float32
+        )
 
     def __call__(self, x: mx.array, inds: mx.array, weights: mx.array) -> mx.array:
         """FP32 sum of the routed expert outputs; the caller rounds it to the
@@ -445,9 +448,16 @@ class Inkling2Experts(nn.Module):
         ):
             pairs = inds.reshape(-1)
             routing = expert_mma.plan(pairs, self.w13.weight.shape[0])
-            y = expert_mma.gather(self.w13, x, inds.shape[-1], routing)
-            act = _softcapped_swiglu(y[:, 0::2], y[:, 1::2], self._gcap, self._ucap)
-            z = expert_mma.gather(self.w2, act, 1, routing)
+            act = expert_mma.gather_swiglu(
+                self.w13, x, inds.shape[-1], routing, self._caps
+            )
+            z = expert_mma.gather(
+                self.w2,
+                act,
+                1,
+                routing,
+                apply_gscale=self.w2.scales_in_kernel(x.dtype),
+            )
             return z.reshape(*inds.shape, -1)
         idx = inds
         inv = None
@@ -456,22 +466,31 @@ class Inkling2Experts(nn.Module):
         if fused:
             pairs = inds.reshape(-1)
             order = pair_order(pairs) if inds.shape[0] > 1 else None
-            y = verify_experts.gather(
-                self.w13, x, pairs, inds.shape[-1], order
+            if armed:
+                y = verify_experts.gather(
+                    self.w13, x, pairs, inds.shape[-1], order
+                ).reshape(*inds.shape, 1, -1)
+                s13 = self.w13.post_scale(idx, xe.dtype)
+                if s13 is not None:
+                    s13 = s13[..., None, None].astype(y.dtype)
+                act = _softcapped_swiglu(
+                    y[..., 0::2], y[..., 1::2], self._gcap, self._ucap, s13
+                ).reshape(pairs.shape[0], -1)
+            else:
+                act = verify_experts.gather_swiglu(
+                    self.w13, x, pairs, inds.shape[-1], order, self._caps
+                )
+            z = verify_experts.gather(
+                self.w2, act, pairs, 1, order
             ).reshape(*inds.shape, 1, -1)
         else:
             y = self.w13(xe, idx, do_sort)
-        s13 = self.w13.post_scale(idx, xe.dtype)
-        if s13 is not None:
-            s13 = s13[..., None, None].astype(y.dtype)
-        act = _softcapped_swiglu(
-            y[..., 0::2], y[..., 1::2], self._gcap, self._ucap, s13
-        )
-        if fused:
-            z = verify_experts.gather(
-                self.w2, act.reshape(pairs.shape[0], -1), pairs, 1, order
-            ).reshape(*inds.shape, 1, -1)
-        else:
+            s13 = self.w13.post_scale(idx, xe.dtype)
+            if s13 is not None:
+                s13 = s13[..., None, None].astype(y.dtype)
+            act = _softcapped_swiglu(
+                y[..., 0::2], y[..., 1::2], self._gcap, self._ucap, s13
+            )
             z = self.w2(act, idx, do_sort)
         if do_sort:
             z = _scatter_unsort(z, inv, inds.shape)
