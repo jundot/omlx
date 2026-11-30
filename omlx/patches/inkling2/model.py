@@ -876,7 +876,7 @@ class Inkling2Attention(nn.Module):
         )
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
-        left_padding = tails = value_codec = int8_keys = None
+        left_padding = tails = value_codec = int8_kv = None
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
                 deferred.realign(kv)
@@ -908,7 +908,13 @@ class Inkling2Attention(nn.Module):
                     )
                     return kv.value_codec._rotate_inverse(out).astype(dtype)
                 if kv.bits == 8:
-                    int8_keys = (rotated, k.indices.view(mx.int8), k.norms)
+                    int8_kv = (
+                        rotated,
+                        k.indices.view(mx.int8),
+                        k.norms,
+                        v.indices.view(mx.int8),
+                        v.norms,
+                    )
                 k = kv.key_codec.dequantize_rotated(k, dtype)
                 v = kv.value_codec.dequantize_rotated(v, dtype)
                 value_codec = kv.value_codec
@@ -929,7 +935,7 @@ class Inkling2Attention(nn.Module):
                 window=self.window,
                 left_padding=left_padding,
                 tails=tails,
-                int8_keys=int8_keys,
+                int8_kv=int8_kv,
             )
         if value_codec is not None:
             out = value_codec._rotate_inverse(out).astype(q.dtype)

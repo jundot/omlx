@@ -1644,7 +1644,7 @@ def banded_sink_attention(
     window: int = 0,
     left_padding=None,
     tails=None,
-    int8_keys=None,
+    int8_kv=None,
 ) -> mx.array:
     """Attention with a relative bias band and per-query sink logits.
 
@@ -1652,9 +1652,10 @@ def banded_sink_attention(
     rel: [B, L, Hq, R] bias by backward distance d (applied for d < R);
     sink: [B, L, Hq] logits of a zero-value sink. ``window`` > 0 limits
     keys to d < window (sliding layers use window == R). ``tails``: see
-    ``gqa_flash_decode_attention``. ``int8_keys`` (FP32 queries, int8 key
-    codes, key scales), when ``k`` is their dequantization, lets full-attention
-    prefill blocks run Q.K^T in int8.
+    ``gqa_flash_decode_attention``. ``int8_kv`` (FP32 queries, int8 key
+    codes, key scales, int8 value codes, value scales), when ``k`` and ``v``
+    are their dequantization, lets full-attention prefill blocks read the
+    codes in place.
     """
     b, length = q.shape[0], q.shape[2]
     if (b > 1 or left_padding is not None) and flash_decode_ok(q, k):
@@ -1697,9 +1698,9 @@ def banded_sink_attention(
             for r in range(length)
         ]
         return mx.concatenate(rows, axis=1).transpose(0, 2, 1, 3)
-    if int8_keys is not None:
-        out = nax_attention.nax_banded_int8_key_attention(
-            *int8_keys, v, rel, sink, scale=scale, left_padding=left_padding
+    if int8_kv is not None:
+        out = nax_attention.nax_banded_int8_attention(
+            *int8_kv, rel, sink, scale=scale, left_padding=left_padding
         )
         if out is not None:
             return out

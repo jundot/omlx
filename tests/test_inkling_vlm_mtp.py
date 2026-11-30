@@ -1572,7 +1572,7 @@ def test_nax_banded_attention_passes_repeat_one_dispatch(dtype):
         assert mx.array_equal(one, many).item()
 
 
-def test_nax_banded_int8_keys_give_the_head_dim_split_bits():
+def test_nax_banded_int8_codes_give_the_head_dim_split_bits():
     # Int8 scores are exact integers in fp32, so one simdgroup per row group
     # computes what the head-dim split computes, bit for bit.
     nax_attention = _nax_banded_or_skip()
@@ -1582,13 +1582,14 @@ def test_nax_banded_int8_keys_give_the_head_dim_split_bits():
     scale = 128**-0.5
     qc, qs = nax_attention._int8_rows(q)
     kc, ks = nax_attention._int8_rows(k)
+    vc, vs = nax_attention._int8_rows(v)
     got = nax_attention._run_banded(
-        qc, kc, v, rel, sink, scale, 96, lp, qk_scales=(qs, ks)
+        qc, kc, vc, rel, sink, scale, 96, lp, scales=(qs, ks, vs)
     )
     split = nax_attention._run_edges(
         qc,
         kc,
-        v,
+        vc,
         scale,
         "causal",
         sink,
@@ -1596,7 +1597,7 @@ def test_nax_banded_int8_keys_give_the_head_dim_split_bits():
         2,
         rel=rel,
         left_padding=lp,
-        qk_scales=(qs, ks),
+        scales=(qs, ks, vs),
     )
     assert mx.array_equal(got, split).item()
 
@@ -1657,8 +1658,8 @@ def test_inkling2_full_attention_prefill_takes_nax_banded(monkeypatch):
 
 
 @pytest.mark.parametrize("batch, pad", [(1, None), (2, [0, 130])])
-def test_inkling2_affine8_prefill_scores_run_in_int8(batch, pad, monkeypatch):
-    """Prefill blocks over an 8-bit cache take the int8 Q.K^T kernel and stay
+def test_inkling2_affine8_prefill_reads_the_int8_codes(batch, pad, monkeypatch):
+    """Prefill blocks over an 8-bit cache take the int8 K and V kernel and stay
     as close to an FP32 reference as the dequantized BF16 route; decode and
     verify blocks keep reading the codes in place."""
     from types import SimpleNamespace
@@ -1689,7 +1690,13 @@ def test_inkling2_affine8_prefill_scores_run_in_int8(batch, pad, monkeypatch):
         *args,
         scale=attn.scale,
         left_padding=lp,
-        int8_keys=(rotated, ks.indices.view(mx.int8), ks.norms),
+        int8_kv=(
+            rotated,
+            ks.indices.view(mx.int8),
+            ks.norms,
+            vs.indices.view(mx.int8),
+            vs.norms,
+        ),
     )
     bf16 = kernels.banded_sink_attention(*args, scale=attn.scale, left_padding=lp)
     ref = kernels._masked_attention(
@@ -1711,7 +1718,7 @@ def test_inkling2_affine8_prefill_scores_run_in_int8(batch, pad, monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("a decode-sized block took the int8 prefill kernel")
 
-    monkeypatch.setattr(nax_attention, "nax_banded_int8_key_attention", refuse)
+    monkeypatch.setattr(nax_attention, "nax_banded_int8_attention", refuse)
     for length in (1, 8):
         step = (x[:, :, :length] for x in (q, k, v))
         mx.eval(
