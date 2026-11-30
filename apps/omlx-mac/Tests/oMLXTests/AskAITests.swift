@@ -268,6 +268,21 @@ final class AskAITests: XCTestCase {
         XCTAssertNil(prefs.endpoint(local: local, remoteKey: "remote-key"))
     }
 
+    func testLocalEndpointUsesLoopbackForCustomBind() throws {
+        let local = AppConfig(
+            bindAddress: "192.168.1.10", port: 8123, apiKey: "local-key",
+            basePath: "/tmp/omlx-test", modelDir: "/tmp/omlx-test/models",
+            hfEndpoint: ""
+        )
+
+        let endpoint = AskAIEndpoint(local: local)
+        XCTAssertEqual(endpoint.scheme, "http")
+        XCTAssertEqual(endpoint.httpURL(path: "/v1/models")?.absoluteString,
+                       "http://127.0.0.1:8123/v1/models")
+        XCTAssertEqual(endpoint.webSocketURL(path: "/v1/realtime")?.absoluteString,
+                       "ws://127.0.0.1:8123/v1/realtime")
+    }
+
     func testGPUPowerLimitIsClampedToTheServerRange() throws {
         let json = #"{"gpuPowerLimitEnabled":true,"gpuPowerLimitWatts":1}"#
         var prefs = try JSONDecoder().decode(AskAIPrefs.self, from: Data(json.utf8))

@@ -203,6 +203,20 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(url.absoluteString, "http://[::1]:9000/health")
     }
 
+    func testLocalClientAlwaysUsesLoopback() throws {
+        let config = AppConfig(
+            bindAddress: "192.168.1.10",
+            port: 9000,
+            apiKey: nil,
+            basePath: tempBase,
+            modelDir: "\(tempBase!)/models",
+            hfEndpoint: ""
+        )
+
+        XCTAssertEqual(config.host, "127.0.0.1")
+        XCTAssertEqual(config.baseURL?.absoluteString, "http://127.0.0.1:9000")
+    }
+
     func testWebSocketURLKeepsHostAndQuery() throws {
         let url = try XCTUnwrap(AppConfig.webSocketURL(
             host: "::1", port: 9000, path: "/v1/realtime",
