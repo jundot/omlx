@@ -981,6 +981,90 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         assert result[uid][:8] == want
 
 
+def test_requests_share_a_verify_forward_with_context_copies(monkeypatch):
+    """Two requests copying from their context and one drafting with DSpark verify in one
+    forward: the copies take more rows than a DSpark block, the forward still holds 16 rows
+    at most, and each request reproduces its own greedy decoding whichever copied token is
+    wrong."""
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
+
+    batch_generator.apply()
+    model = build(
+        fmt="affine",
+        vocab_size=4096,
+        preserve_mtp=True,
+        n_mtp_layers=1,
+        dspark_block_size=3,
+        dspark_noise_token_id=2,
+        dspark_target_layer_ids=(2, 3, 4),
+        dspark_markov_rank=32,
+    )
+    prompts = [[3 + r + j for j in range(9)] for r in range(0, 27, 9)]
+    model.configure_mtp(True, 3)
+    model._omlx_mtp_depth_fixed = True
+    total = 40
+    expected = []
+    for prompt in prompts:
+        tokens, cache = [], model.make_cache()
+        for s in range(0, len(prompt) - 1, 4):
+            model(mx.array([prompt[s : min(s + 4, len(prompt) - 1)]]), cache=cache)
+        ids = mx.array([prompt[-1:]])
+        for _ in range(total):
+            token = int(mx.argmax(model(ids, cache=cache)[0, -1]).item())
+            tokens.append(token)
+            ids = mx.array([[token]])
+        expected.append(tokens)
+    copiers = {tuple(prompt): want for prompt, want in zip(prompts[:2], expected)}
+    calls = [0]
+
+    def propose(self, limit, wide_limit=None):
+        want = copiers.get(tuple(self._ids[:9]))
+        if want is None:
+            return []
+        done = len(self._ids) - 9
+        width = min(limit if wide_limit is None else wide_limit, context_copy.MAX_COPY)
+        copied = list(want[done : done + width])
+        calls[0] += 1
+        wrong = (0, 2, 5, 99)[calls[0] % 4]
+        if wrong < len(copied):
+            copied[wrong] ^= 1
+        return copied if len(copied) >= 2 else []
+
+    monkeypatch.setattr(context_copy.ContextCopy, "propose", propose)
+    monkeypatch.setattr(context_copy.ContextCopy, "observe", lambda self, count, drafted: None)
+    widths = []
+    real = type(model).mtp_verify_rows
+
+    def counted(self, blocks, row_caches):
+        widths.append([int(block.shape[0]) for block in blocks])
+        return real(self, blocks, row_caches)
+
+    monkeypatch.setattr(type(model), "mtp_verify_rows", counted)
+    generator = BatchGenerator(
+        model, max_tokens=total, prefill_step_size=4, prefill_batch_size=3,
+        sampler=lambda logits: mx.argmax(logits, -1),
+    )
+    result = {}
+    try:
+        uids = generator.insert(prompts)
+        for _ in range(12 * total):
+            _, responses = generator.next()
+            for response in responses:
+                result.setdefault(response.uid, []).append(response.token)
+            if all(len(result.get(uid, [])) >= total for uid in uids):
+                break
+    finally:
+        generator.close()
+    for uid, want in zip(uids, expected):
+        assert result[uid][:total] == want
+    assert all(sum(rows) <= decode_fused.MAX_BATCH for rows in widths)
+    together = [rows for rows in widths if len(rows) == 3]
+    assert together, "the three requests must verify in one forward"
+    assert max(max(rows) for rows in together) > 3 + 1, "a copy takes more rows than a DSpark block"
+
+
 # Two pipeline ranks run batched Lightning MTP for two requests (rank 0 holds the head and
 # the DSpark target layers, rank 1 replays its cycles).
 _CLUSTER_MTP_BATCH_RANK = """

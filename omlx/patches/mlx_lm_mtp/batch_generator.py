@@ -3273,6 +3273,13 @@ def _dspark_next_drafts(
     mx.async_eval(state.drafts)
 
 
+# Draft log-probability a copied token stands for in a host's keep rule: about 0.97 a token
+# under DeepSeek V4.1's fit, so a long copy still yields rows to another request's
+# confident drafts.
+_COPY_DRAFT_LP = -0.01
+_NO_DRAFT_LP = -50.0
+
+
 def _dspark_draft_jobs(jobs: List[tuple], room: Optional[int] = None) -> None:
     """``draft_next`` for several requests' chain jobs (``_run_verify_cycle_chain`` with
     ``draft_jobs``) on an embedded DSpark host.
@@ -3285,6 +3292,7 @@ def _dspark_draft_jobs(jobs: List[tuple], room: Optional[int] = None) -> None:
 
     host = _dspark_host(jobs[0][0].model)
     shared: List[tuple] = []
+    copies: List[tuple] = []
     for gen_batch, state, hidden_rows, committed, prev_buf in jobs:
         if not state.head_clone:
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
@@ -3300,12 +3308,9 @@ def _dspark_draft_jobs(jobs: List[tuple], room: Optional[int] = None) -> None:
                     [] if _is_greedy(gen_batch) else _copy_draft_q(copied, int(host.args.vocab_size))
                 )
                 state.copy_drafts = True
-                if room is not None:
-                    room -= len(copied)
+                copies.append((gen_batch, state))
             continue
         shared.append((gen_batch, state, hidden_rows, committed, prev_buf))
-    if not shared:
-        return
     depths = {}
     for job in shared:
         state = job[1]
@@ -3381,26 +3386,33 @@ def _dspark_draft_jobs(jobs: List[tuple], room: Optional[int] = None) -> None:
     keep_rule = getattr(host, "dspark_draft_keep", None)
     if room is None or keep_rule is None:
         return
-    for depth, group in depths.items():
-        # Groups of different depths are rare (a request that just joined); each gets its
-        # share of the rows.
-        states = [job[1] for job in group]
-        drafted = mx.stack(
-            [
-                mx.take_along_axis(
-                    mx.stack(state.draft_lps), state.drafts.astype(mx.int32)[:, None], axis=-1
-                ).squeeze(-1)
-                for state in states
-            ]
-        )
-        keeps = keep_rule(
-            drafted,
-            room=max(0, room) * len(group) // len(shared),
-            sampled=[not _is_greedy(job[0]) for job in group],
-        )
-        for r, state in enumerate(states):
-            state.draft_keep = keeps[r]
-        mx.async_eval(keeps)
+    # One ranking over every request of the forward: each drafted token's log-probability,
+    # and _COPY_DRAFT_LP for a copied one, which is accepted far more often than a draft.
+    # Shorter blocks are padded with a log-probability no row is worth.
+    ranked = [(job[0], job[1]) for group in depths.values() for job in group] + copies
+    if not ranked:
+        return
+    width = max(int(state.drafts.shape[0]) for _, state in ranked)
+    rows = []
+    for _, state in ranked:
+        count = int(state.drafts.shape[0])
+        if state.copy_drafts:
+            row = mx.full((count,), _COPY_DRAFT_LP)
+        else:
+            row = mx.take_along_axis(
+                mx.stack(state.draft_lps), state.drafts.astype(mx.int32)[:, None], axis=-1
+            ).squeeze(-1)
+        if count < width:
+            row = mx.concatenate([row, mx.full((width - count,), _NO_DRAFT_LP, dtype=row.dtype)])
+        rows.append(row)
+    keeps = keep_rule(
+        mx.stack(rows),
+        room=max(0, room),
+        sampled=[not _is_greedy(gen_batch) for gen_batch, _ in ranked],
+    )
+    for r, (_, state) in enumerate(ranked):
+        state.draft_keep = keeps[r]
+    mx.async_eval(keeps)
 
 
 def _chain_next_drafts(
@@ -3823,7 +3835,8 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
-            if state.chain:
+            # A copy the keep rule ranked (draft_keep) takes the rows that gave it.
+            if state.chain and not (state.copy_drafts and state.draft_keep is not None):
                 _clip_block_drafts(
                     state,
                     (
@@ -4362,7 +4375,7 @@ def _keep_likely_drafts(states: List[_MtpState]) -> None:
     planned = [
         (state, keep)
         for state, keep in planned
-        if state.chain and not state.copy_drafts and state.drafts is not None
+        if state.chain and state.drafts is not None
     ]
     if not planned:
         return
