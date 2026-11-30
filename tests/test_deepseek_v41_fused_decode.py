@@ -800,7 +800,7 @@ def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
     assert result[:12] == expected
 
 
-@pytest.mark.parametrize("uneven", [False, True], ids=["keep-rule", "uneven-blocks"])
+@pytest.mark.parametrize("uneven", [False, True, "overfull"], ids=["keep-rule", "uneven-blocks", "overfull"])
 @pytest.mark.parametrize(
     ("count", "align"),
     [(2, 0), pytest.param(2, 8, id="2-boundary-aligned"), pytest.param(5, 0, id="5-capped-depth")],
@@ -852,7 +852,17 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         return real(self, blocks, row_caches)
 
     monkeypatch.setattr(type(model), "mtp_verify_rows", counted)
-    if uneven:
+    if uneven == "overfull":
+        # Every request brings its whole block, as requests do that drafted apart: five
+        # blocks of four rows exceed the forward and are trimmed to share it.
+        monkeypatch.setattr(
+            type(model),
+            "dspark_draft_keep",
+            lambda self, top, room=None, **kwargs: mx.array(
+                [top.shape[-1]] * top.shape[0]
+            ) if top.ndim == 2 else mx.array(top.shape[0]),
+        )
+    elif uneven:
         # Every other request verifies its whole block, the rest only their confirmed token.
         monkeypatch.setattr(
             type(model),
@@ -887,7 +897,11 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         generator.close()
     assert together and max(together) == count, "the requests must verify in one forward"
     assert all(sum(rows) <= 16 for rows in widths)
-    assert any(len(set(rows)) > 1 for rows in widths) == uneven
+    if uneven == "overfull":
+        assert all(len(rows) == count for rows in widths[1:]), "no request is split off"
+        assert count < 5 or any(sum(rows) == 16 for rows in widths)
+    else:
+        assert any(len(set(rows)) > 1 for rows in widths) == uneven
     assert anchored and all(anchored)
     for uid, want in zip(uids, expected):
         assert result[uid][:8] == want

@@ -262,11 +262,10 @@ def advance(batch, batch_state):
                         chunks.append(chunk)
                     chunk.append(index)
                     continue
-                if chunks[-1] and used + rows > limit:
-                    chunks.append([])
-                    used = 0
                 chunks[-1].append(index)
                 used += rows
+        if ragged and used > limit:
+            chunks = _fit_one_forward(states, chunks[-1], limit)
         for chunk in chunks:
             if len(chunk) > 1 and _verify_rows_together(batch, batch_state, host, chunk, replacements):
                 together.update(chunk)
@@ -289,6 +288,29 @@ def advance(batch, batch_state):
         _advance_group(batch, depth, rows, replacements)
 
     bg._replace_cache_rows(batch, replacements)
+
+
+def _fit_one_forward(states, indices, limit):
+    """Chunks of requests whose blocks fit a shared verify forward of `limit` rows.
+
+    Blocks that were not shared out together (a request that verified alone last cycle
+    drafted without the others) can exceed the forward. The widest blocks then give up
+    their last drafts until all fit: a block's prefix is a complete proposal, and a
+    request left to verify alone would draft alone again and stay apart. More requests
+    than rows split into forwards of `limit // 2` requests.
+    """
+    per_forward = len(indices) if len(indices) <= limit else max(1, limit // 2)
+    chunks = [indices[at : at + per_forward] for at in range(0, len(indices), per_forward)]
+    for chunk in chunks:
+        widths = {index: int(states[index].drafts.shape[0]) for index in chunk}
+        over = sum(widths.values()) + len(chunk) - limit
+        while over > 0:
+            widest = max(chunk, key=lambda index: (widths[index], index))
+            widths[widest] -= 1
+            over -= 1
+        for index in chunk:
+            bg._clip_block_drafts(states[index], widths[index])
+    return chunks
 
 
 def _row_verify_host(model):
