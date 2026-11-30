@@ -539,26 +539,31 @@ class _CapacityMethods:
     def extract(self, idx):
         padding = self.left_padding.tolist()[idx]
         length = self._idx - padding
-        # mlx-lm KVCache.state exposes the whole buffer, so its rows keep the
-        # exact width.
-        capacity = (
-            length
-            if isinstance(self, LMBatchKVCache)
-            else _ladder_capacity(length + self.step, self.step)
-        )
-        cache = LMKVCache() if isinstance(self, LMBatchKVCache) else KVCache()
-        cache.keys = mx.zeros(
-            (1, self.keys.shape[1], capacity, self.keys.shape[3]), self.keys.dtype
-        )
-        cache.values = mx.zeros(
-            (1, self.values.shape[1], capacity, self.values.shape[3]), self.values.dtype
-        )
-        cache.keys[..., :length, :] = self.keys[
-            idx : idx + 1, :, padding : self._idx, :
-        ]
-        cache.values[..., :length, :] = self.values[
-            idx : idx + 1, :, padding : self._idx, :
-        ]
+        row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
+        row_values = self.values[idx : idx + 1, :, padding : self._idx, :]
+        if isinstance(self, LMBatchKVCache):
+            # mlx-lm KVCache.state exposes the whole buffer, so the row keeps the
+            # exact width. A zero buffer filled to its full width ends up sharing
+            # the bank, and while the prefix cache holds the finished row every
+            # in-place shift of the surviving rows copies the bank. Stock mlx-lm
+            # copies the row with mx.contiguous, which can still share a slice
+            # that is already contiguous; `* 1` always gives the row its own
+            # buffer, bit for bit.
+            cache = LMKVCache()
+            cache.keys = row_keys * 1
+            cache.values = row_values * 1
+        else:
+            capacity = _ladder_capacity(length + self.step, self.step)
+            cache = KVCache()
+            cache.keys = mx.zeros(
+                (1, self.keys.shape[1], capacity, self.keys.shape[3]), self.keys.dtype
+            )
+            cache.values = mx.zeros(
+                (1, self.values.shape[1], capacity, self.values.shape[3]),
+                self.values.dtype,
+            )
+            cache.keys[..., :length, :] = row_keys
+            cache.values[..., :length, :] = row_values
         cache.offset = length
         # The copy stays lazy and reads the bank until it is evaluated. Wrappers
         # such as the qwen4 QSA cache keep these arrays but drop this object.
