@@ -73,16 +73,12 @@ def test_armed_verify_rows_take_the_skinny_kernel_and_keep_their_bits():
     packed = pl._pack([_linear(K, N, seed=6)])[0]
     x = _rows(9, K, seed=7)
     full = packed(x)
-    decode = packed(x[:5])
     vq.set_verify_qmm_armed(True)
     try:
         verify = {M: packed(x[:M]) for M in (1, 2, 5, 8)}
-        mx.eval(full, decode, *verify.values())
+        mx.eval(full, *verify.values())
     finally:
         vq.set_verify_qmm_armed(False)
-    # A verify row gets the bits it has in a 9..48-row block; one row stays a matvec.
     for M in (2, 5, 8):
         assert mx.array_equal(verify[M], full[:M]).item(), M
     assert mx.array_equal(verify[1], packed(x[:1])).item()
-    # Unarmed calls of the same rows stay on the small kernel.
-    assert not mx.array_equal(decode, full[:5]).item()

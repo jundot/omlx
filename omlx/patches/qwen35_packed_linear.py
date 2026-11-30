@@ -391,17 +391,7 @@ def _gemm_tile(M: int) -> tuple[int, int, int, int]:
     return 128, 64, 2, 2
 
 
-# Up to 8 rows the small kernel stays for decode and prefill: it applies scale
-# and bias after the code dot product, so it rounds less. From 64 rows the GEMM
-# can be faster.
 _SKINNY_MAX_ROWS = nax_skinny_qmm.MAX_ROWS
-# An armed MTP verify takes the skinny kernel from two rows. Its cost is flat in
-# rows where the small kernel's grows: on Qwen3.8-27B (M5 Pro) a verify forward
-# is 2 to 4 ms shorter at 2..5 rows and 4 to 8 ms at 6..8. Unlike the small
-# kernel (bit-identical to 1-row _matvec), the skinny kernel rounds dequantized
-# 4-bit weights to bf16 (matching M=9..48); logits shift by 0.16..0.22 median
-# max (180/180 argmax agree on real Qwen3.8-27B rows) while keeping verify rows
-# bit-consistent across M=2..48.
 _VERIFY_SKINNY_MIN_ROWS = 2
 
 
