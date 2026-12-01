@@ -4980,6 +4980,97 @@ class TestModelUpdates:
         }
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("folder", "has_default"),
+        [("", False), ("4bit/", True), ("4bit/", False)],
+        ids=["default", "alternate", "alternate-only"],
+    )
+    async def test_selected_download_keeps_old_shards_until_replacement_is_present(
+        self, model_dir, folder, has_default
+    ):
+        repo_dir = model_dir / "owner" / "model"
+        old_shards = [
+            f"{folder}model-00001-of-00002.safetensors",
+            f"{folder}model-00002-of-00002.safetensors",
+        ]
+        for name in old_shards:
+            _write(repo_dir / name, 20)
+            write_download_metadata(repo_dir, name, _OLD_COMMIT, "old")
+
+        replacements = [
+            f"{folder}model-{shard:05d}-of-00003.safetensors" for shard in range(1, 4)
+        ]
+        siblings = [
+            _remote("config.json", 100, "c1"),
+            _remote("README.md", 100, "r2"),
+            *(_remote(name, 200, "w2", lfs=True) for name in replacements),
+        ]
+        if folder:
+            siblings.append(_remote("model.safetensors", 100, "w1", lfs=True))
+        if not has_default:
+            (repo_dir / "model.safetensors").unlink()
+        api = MagicMock()
+        api.model_info.return_value = SimpleNamespace(
+            sha=_NEW_COMMIT, siblings=siblings
+        )
+
+        def snapshot(**kwargs):
+            if kwargs.get("dry_run"):
+                return []
+            for name in kwargs["allow_patterns"]:
+                sibling = next(s for s in siblings if s.rfilename == name)
+                _write(repo_dir / name, sibling.size)
+                etag = sibling.lfs.sha256 if sibling.lfs else sibling.blob_id
+                write_download_metadata(repo_dir, name, _NEW_COMMIT, etag)
+            return str(repo_dir)
+
+        downloader = HFDownloader(model_dir=str(model_dir))
+        with (
+            patch("omlx.admin.hf_downloader._get_hf_api", return_value=(api, None)),
+            patch("omlx.admin.hf_downloader.snapshot_download", side_effect=snapshot),
+        ):
+            docs = await downloader.start_download("owner/model", files=["README.md"])
+            await _wait_for_downloads(downloader)
+
+            assert docs.status == DownloadStatus.COMPLETED
+            assert [(repo_dir / name).stat().st_size for name in old_shards] == [20, 20]
+
+            partial = await downloader.start_download(
+                "owner/model", files=replacements[:1]
+            )
+            await _wait_for_downloads(downloader)
+
+            assert partial.status == DownloadStatus.COMPLETED
+            assert [(repo_dir / name).stat().st_size for name in old_shards] == [20, 20]
+
+            weights = await downloader.start_download(
+                "owner/model", files=replacements[1:]
+            )
+            await _wait_for_downloads(downloader)
+
+        assert weights.status == DownloadStatus.COMPLETED
+        assert [(repo_dir / name).stat().st_size for name in replacements] == [200] * 3
+        assert not any((repo_dir / name).exists() for name in old_shards)
+
+    def test_pruning_after_docs_download_preserves_a_removed_precision(self, model_dir):
+        repo_dir = model_dir / "owner" / "model"
+        variant = "4bit/model.safetensors"
+        _write(repo_dir / variant, 20)
+        write_download_metadata(repo_dir, variant, _OLD_COMMIT, "old")
+        siblings = [
+            _remote("config.json", 100, "c1"),
+            _remote("model.safetensors", 100, "w1", lfs=True),
+            _remote("README.md", 100, "r1"),
+        ]
+
+        removed = hf_downloader_mod._remove_deleted_files(
+            repo_dir, siblings, selected_files=["README.md"]
+        )
+        assert removed == []
+        assert (repo_dir / variant).stat().st_size == 20
+        assert hf_downloader_mod._download_record(repo_dir, variant)[0] == "old"
+
+    @pytest.mark.asyncio
     async def test_download_removes_files_the_repo_dropped(self, model_dir):
         repo_dir = model_dir / "owner" / "model"
         for name in ("model-00001-of-00002.safetensors", "helper.py"):

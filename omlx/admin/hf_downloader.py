@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from huggingface_hub._local_folder import read_download_metadata
+from huggingface_hub.hf_api import RepoSibling
 from huggingface_hub.utils import (
     GatedRepoError,
     HfHubHTTPError,
@@ -837,20 +838,54 @@ def _update_files(files: list[dict], local_dir: Path | None) -> list[str]:
     ]
 
 
-def _remove_deleted_files(local_dir: Path, remote_names: list[str]) -> list[str]:
+def _remove_deleted_files(
+    local_dir: Path,
+    siblings: list[RepoSibling] | tuple[RepoSibling, ...],
+    *,
+    selected_files: list[str] | None,
+) -> list[str]:
     """Delete files hub fetched into ``local_dir`` that the repo no longer has.
 
     Loaders glob every *.safetensors in a folder, so a shard of an older
-    layout would load beside its replacement. Files changed after hub
-    recorded them stay.
+    layout would load beside its replacement. A selective download can only
+    prune folders whose checkpoint files were selected and are now current.
+    Files changed after hub recorded them stay.
     """
+    prune_folders: set[str] | None = None
+    if selected_files is not None:
+        prune_folders = {
+            _checkpoint_folder(name)
+            for name in selected_files
+            if not _optional_for_safetensors(name)
+        }
+        if not prune_folders:
+            return []
+        files = _file_rows(siblings)
+        _describe_repo_files(files, local_dir, _remote_etags(siblings))
+        prune_folders.intersection_update(
+            _checkpoint_folder(row["name"]) for row in files if row["kind"] == "weights"
+        )
+        default_folders = {
+            _checkpoint_folder(row["name"]) for row in files if row["required"]
+        }
+        for row in files:
+            if row["local"]:
+                continue
+            if row["required"]:
+                prune_folders.difference_update(default_folders)
+            elif not _optional_for_safetensors(row["name"]):
+                prune_folders.discard(_checkpoint_folder(row["name"]))
+        if not prune_folders:
+            return []
     records = _records_dir(local_dir)
-    keep = set(remote_names)
-    folded = {name.casefold(): name for name in remote_names}
+    keep = {sibling.rfilename for sibling in siblings}
+    folded = {name.casefold(): name for name in keep}
     removed = []
     for record in sorted(records.rglob("*.metadata")):
         name = record.relative_to(records).as_posix().removesuffix(".metadata")
-        if name in keep:
+        if name in keep or (
+            prune_folders is not None and _checkpoint_folder(name) not in prune_folders
+        ):
             continue
         path = local_dir / name
         twin = folded.get(name.casefold())
@@ -2040,8 +2075,7 @@ class HFDownloader(_QueuePersistenceMixin):
                 ignore_patterns = None
                 allow_patterns = _file_patterns(task.files) if task.files else None
                 size_estimate = 0
-                # A checkpoint's repo paths, to drop local files it no longer has.
-                remote_names: list[str] | None = None
+                prune_siblings: list[RepoSibling] | tuple[RepoSibling, ...] | None = None
                 revision: str | None = None
                 try:
                     model_info = await asyncio.wait_for(
@@ -2064,7 +2098,7 @@ class HFDownloader(_QueuePersistenceMixin):
                     if isinstance(siblings, (list, tuple)):
                         names = [sibling.rfilename for sibling in siblings]
                         if _repo_layout(names) == "safetensors":
-                            remote_names = names
+                            prune_siblings = siblings
                     unsupported = _unsupported_repo_reason(model_info)
                     if unsupported:
                         raise _UnsupportedRepoError(unsupported)
@@ -2100,7 +2134,7 @@ class HFDownloader(_QueuePersistenceMixin):
                 if ignore_patterns:
                     dl_kwargs["ignore_patterns"] = ignore_patterns
                 if revision:
-                    # The payload, the HTTP fallback and remote_names share one commit.
+                    # The payload, the HTTP fallback and the pruning list share one commit.
                     dl_kwargs["revision"] = revision
                 if allow_patterns:
                     dl_kwargs["allow_patterns"] = allow_patterns
@@ -2208,10 +2242,13 @@ class HFDownloader(_QueuePersistenceMixin):
                 if task_id in self._cancelled:
                     return
 
-                if remote_names is not None:
+                if prune_siblings is not None:
                     try:
                         removed = await asyncio.to_thread(
-                            _remove_deleted_files, target_dir, remote_names
+                            _remove_deleted_files,
+                            target_dir,
+                            prune_siblings,
+                            selected_files=task.files,
                         )
                         if removed:
                             logger.info(
