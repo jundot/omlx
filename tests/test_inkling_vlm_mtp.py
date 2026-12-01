@@ -1025,6 +1025,60 @@ def test_inkling2_lora_sidecar_disables_row_exact_verify(tmp_path):
     assert not model._omlx_mtp_row_exact_verify
 
 
+def _verify_and_rollback(model, ids):
+    cache = model.make_cache()
+    prefill = model(ids[:, :20], cache=cache)
+    verify = model(ids[:, 20:28], cache=cache)
+    assert model.mtp_partial_rollback(cache, 3, 7)
+    return prefill, verify, model(ids[:, 24:25], cache=cache)
+
+
+@pytest.mark.parametrize("dims", [_TINY_PLAIN, _TINY_LOOPCD], ids=["plain", "loopcd"])
+def test_inkling2_lora_adapter_matches_merged_weights(tmp_path, dims):
+    model = _inkling2_tiny(**dims)
+    merged = _inkling2_tiny(**dims)
+    mx.random.seed(1)
+    # Rows of q, k and v in the fused sliding projection.
+    sliding_rows = {"q_proj": (0, 128), "k_proj": (128, 192), "v_proj": (192, 256)}
+    tensors = {}
+    for i, layer in enumerate(merged.layers):
+        attn = layer.attn
+        for segment, (start, end) in sliding_rows.items():
+            linear = attn.in_proj if attn.sliding else getattr(attn, segment)
+            if not attn.sliding:
+                start, end = 0, end - start
+            a = mx.random.normal((4, 128)) * 0.05
+            b = mx.random.normal((end - start, 4)) * 0.05
+            w = linear.weight
+            linear.weight = mx.concatenate(
+                [w[:start], w[start:end] + 2 * b @ a, w[end:]]
+            )
+            key = f"base_model.model.model.language_model.layers.{i}.self_attn.{segment}.linear"
+            tensors[f"{key}.lora_A.weight"] = a
+            tensors[f"{key}.lora_B.weight"] = b
+        a = mx.random.normal((4, 128)) * 0.05
+        b = mx.random.normal((128, 4)) * 0.05
+        attn.o_proj.weight = attn.o_proj.weight + 2 * b @ a
+        key = (
+            f"base_model.model.model.language_model.layers.{i}.self_attn.o_proj.linear"
+        )
+        tensors[f"{key}.lora_A.weight"] = a
+        tensors[f"{key}.lora_B.weight"] = b
+    config = {"peft_type": "LORA", "r": 4, "lora_alpha": 8}
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "adapter_model.safetensors"), tensors)
+    ids = mx.random.randint(0, _FIRST_CONTROL, (1, 40))
+    ids[0, 20] = _OPEN_THINKING
+    ids[0, 25] = _END_BLOCK
+
+    assert apply_adapter(model, tmp_path) == 4 * len(model.layers)
+    # Prefill, an MTP verify of seven drafts, and the step after a rollback.
+    for got, want in zip(
+        _verify_and_rollback(model, ids), _verify_and_rollback(merged, ids), strict=True
+    ):
+        assert mx.abs(got[..., :300] - want[..., :300]).max().item() < 1e-3
+
+
 @pytest.mark.parametrize(
     "dims, width, proj",
     [
