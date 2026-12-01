@@ -398,8 +398,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     func testA8PrefillModelGateCoversExactFamilies() {
         let vm = ModelSettingsScreenVM()
-        for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "deepseek_v41",
-                     "minimax_m3", "minimax_m3_vl"] {
+        for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "qwen4_moe",
+                     "deepseek_v41", "minimax_m3", "minimax_m3_vl"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertTrue(vm.isA8PrefillModel, type)
         }

@@ -523,7 +523,7 @@ final class ModelSettingsScreenVM {
         model?.reasoningEffortOptions ?? []
     }
 
-    var isQwen4Exp: Bool { normalizedConfigModelType == "qwen4_exp" }
+    var isQwen4Exp: Bool { ["qwen4_exp", "qwen4_moe"].contains(normalizedConfigModelType) }
 
     var isDeepseekV41: Bool { normalizedConfigModelType == "deepseek_v41" }
 

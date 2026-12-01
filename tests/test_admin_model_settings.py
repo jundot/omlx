@@ -629,6 +629,7 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("qwen3_8", True),
         ("qwen4_exp", True),
         ("Qwen4-Exp", True),
+        ("qwen4_moe", True),
         ("qwen4", False),
         ("qwen4_exp_x", False),
         ("deepseek_v41", True),
