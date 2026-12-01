@@ -4736,7 +4736,9 @@ class TestSchedulerArraysCacheBlockAlignment:
         finally:
             scheduler.shutdown()
 
-    @pytest.mark.parametrize("model_type", ["qwen4_exp_text", "glm5_next"])
+    @pytest.mark.parametrize(
+        "model_type", ["qwen4_exp_text", "qwen4_moe_text", "glm5_next"]
+    )
     def test_sparse_hybrid_wide_prefill_aligns_block_size_to_4096(
         self, mock_tokenizer, tmp_path, model_type
     ):
