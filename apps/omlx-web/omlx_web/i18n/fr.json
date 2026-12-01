@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "Impossible d'actualiser les envois. Le dernier état affiché peut être obsolète.",
   "models.uploader.queue_empty": "Aucune tâche d'envoi. Cette liste s'actualise automatiquement.",
   "models.uploader.queue_refresh": "Actualiser les envois",
-  "models.uploader.queue_activity": "Envoi en cours. La progression en octets n'est pas disponible.",
   "modal.model_settings.minicpm_media": "Médias MiniCPM",
   "modal.model_settings.minicpm_downsample_mode": "Compression visuelle",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x utilise moins de jetons visuels ; 4x préserve davantage de détails. L'option par défaut utilise le processeur du modèle.",

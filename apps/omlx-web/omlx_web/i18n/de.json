@@ -2493,7 +2493,6 @@
   "models.uploader.queue_error": "Uploads konnten nicht aktualisiert werden. Der zuletzt angezeigte Status ist möglicherweise veraltet.",
   "models.uploader.queue_empty": "Keine Upload-Aufgaben. Diese Liste wird automatisch aktualisiert.",
   "models.uploader.queue_refresh": "Uploads aktualisieren",
-  "models.uploader.queue_activity": "Upload läuft. Ein Fortschritt auf Byte-Ebene ist nicht verfügbar.",
   "modal.model_settings.minicpm_media": "MiniCPM-Medien",
   "modal.model_settings.minicpm_downsample_mode": "Visuelle Komprimierung",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x verwendet weniger visuelle Tokens; 4x bewahrt mehr Details. Standard verwendet den Modellprozessor.",

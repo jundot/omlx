@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "업로드 상태를 새로 고칠 수 없습니다. 마지막으로 표시된 상태가 오래되었을 수 있습니다.",
   "models.uploader.queue_empty": "업로드 작업이 없습니다. 이 목록은 자동으로 새로 고쳐집니다.",
   "models.uploader.queue_refresh": "업로드 상태 새로 고침",
-  "models.uploader.queue_activity": "업로드 중입니다. 바이트 단위의 진행 상황은 제공되지 않습니다.",
   "modal.model_settings.minicpm_media": "MiniCPM 미디어",
   "modal.model_settings.minicpm_downsample_mode": "시각 압축",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x는 시각 토큰을 줄이고, 4x는 더 많은 세부 정보를 유지합니다. 기본값은 모델 프로세서 설정을 사용합니다.",

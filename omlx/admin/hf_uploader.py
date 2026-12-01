@@ -389,6 +389,152 @@ class UploadTask:
         }
 
 
+def _upload_folder_with_progress(
+    api,
+    model_path: Path,
+    repo_id: str,
+    token: str,
+    commit_message: str,
+    task: "UploadTask",
+) -> None:
+    """Upload a folder with byte-level progress.
+
+    Mirrors upload_folder (same filtering, no-op detection, single commit) but
+    passes a progress callback to the xet session so the task can show real
+    bytes instead of an indeterminate bar. Falls back to the plain
+    upload_folder when xet is unavailable.
+
+    Runs in a worker thread; writes task.progress from the xet thread.
+    """
+    from huggingface_hub.utils._runtime import is_xet_available
+
+    if not is_xet_available():
+        api.upload_folder(
+            folder_path=str(model_path),
+            repo_id=repo_id,
+            token=token,
+            commit_message=commit_message,
+        )
+        return
+
+    # Private-module imports; the pyproject floor (huggingface-hub>=1.19.0)
+    # guarantees them. Re-verify when bumping the hub.
+    import hf_xet
+    from huggingface_hub._commit_api import _fetch_upload_modes, _send_commit
+    from huggingface_hub.utils._paths import DEFAULT_IGNORE_PATTERNS
+    from huggingface_hub.utils._xet import (
+        XetTokenType,
+        get_xet_session,
+        xet_connection_info_refresh_url,
+        xet_headers_without_auth,
+    )
+
+    revision = "main"
+    headers = api._build_hf_headers(token=token)
+    add_operations = api._prepare_upload_folder_additions(
+        model_path,
+        "",
+        ignore_patterns=list(DEFAULT_IGNORE_PATTERNS),
+        token=token,
+        repo_type="model",
+    )
+    if not add_operations:
+        return
+
+    gitignore_content = None
+    for op in add_operations:
+        if op.path_in_repo == ".gitignore":
+            with op.as_file() as f:
+                gitignore_content = f.read().decode()
+            break
+
+    _fetch_upload_modes(
+        additions=add_operations,
+        repo_type="model",
+        repo_id=repo_id,
+        headers=headers,
+        revision=revision,
+        endpoint=api.endpoint,
+        create_pr=False,
+        gitignore_content=gitignore_content,
+    )
+
+    # Files ignored by gitignore rules never leave the folder.
+    add_operations = [op for op in add_operations if not op._should_ignore]
+    if not add_operations:
+        return
+
+    xet_ops = [op for op in add_operations if op._upload_mode != "regular"]
+    total_size = task.total_size or sum(op.upload_info.size for op in add_operations)
+
+    refresh_url = xet_connection_info_refresh_url(
+        token_type=XetTokenType.WRITE,
+        repo_id=repo_id,
+        repo_type="model",
+        revision=revision,
+        endpoint=api.endpoint,
+    )
+    handles = []
+    if xet_ops:
+        session = get_xet_session()
+
+        def _on_progress(group_report, item_reports):
+            try:
+                completed = group_report.total_bytes_completed or 0
+            except Exception:
+                return
+            if completed <= 0 or total_size <= 0:
+                return
+            task.progress = min(99.0, 100.0 * completed / total_size)
+
+        with session.new_upload_commit(
+            token_refresh_url=refresh_url,
+            token_refresh_headers=headers,
+            custom_headers=xet_headers_without_auth(headers),
+            progress_callback=_on_progress,
+        ) as commit:
+            for op in xet_ops:
+                sha_arg = (
+                    op.upload_info.sha256.hex()
+                    if op.upload_info.is_hashed
+                    else hf_xet.COMPUTE_SHA256
+                )
+                handle = commit.start_upload_file(
+                    str(op.path_or_fileobj), sha256=sha_arg
+                )
+                handles.append((op, handle))
+
+        # hf_xet computed sha256s during chunking; backfill them for the commit payload.
+        for op, handle in handles:
+            if not op.upload_info.is_hashed:
+                op.upload_info.sha256 = bytes.fromhex(handle.result().xet_info.sha256)
+
+    # Skip files that have not changed since the last commit (their chunks were
+    # already deduplicated, so this is cheap and prevents an empty commit).
+    ops_to_commit = [
+        op
+        for op in add_operations
+        if op._remote_oid is None or op._remote_oid != op._local_oid
+    ]
+    if not ops_to_commit:
+        return
+
+    _send_commit(
+        operations=ops_to_commit,
+        files_to_copy={},
+        commit_message=commit_message,
+        commit_description="",
+        repo_type="model",
+        repo_id=repo_id,
+        headers=headers,
+        revision=revision,
+        endpoint=api.endpoint,
+        parent_commit=None,
+        create_pr=False,
+        retry_on_error=True,
+    )
+
+
 class HFUploader:
     """Manages HuggingFace model uploads with queue-based sequential processing.
 
@@ -752,15 +898,17 @@ class HFUploader:
                     return
 
                 # Upload the entire model folder
-                # upload_folder is blocking; run in thread
+                # upload is blocking; run in thread
                 task.progress = 10.0  # Signal that upload has started
 
                 await asyncio.to_thread(
-                    api.upload_folder,
-                    folder_path=str(model_path),
-                    repo_id=task.repo_id,
-                    token=token,
-                    commit_message=f"Upload {task.model_name} via oMLX",
+                    _upload_folder_with_progress,
+                    api,
+                    model_path,
+                    task.repo_id,
+                    token,
+                    f"Upload {task.model_name} via oMLX",
+                    task,
                 )
 
                 if task_id in self._cancelled:

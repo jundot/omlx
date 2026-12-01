@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "Não foi possível atualizar os uploads. O último status exibido pode estar desatualizado.",
   "models.uploader.queue_empty": "Nenhuma tarefa de upload. Esta lista é atualizada automaticamente.",
   "models.uploader.queue_refresh": "Atualizar uploads",
-  "models.uploader.queue_activity": "Upload em andamento. O progresso em bytes não está disponível.",
   "modal.model_settings.minicpm_media": "Mídia MiniCPM",
   "modal.model_settings.minicpm_downsample_mode": "Compressão visual",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x usa menos tokens visuais; 4x preserva mais detalhes. A opção padrão usa o processador do modelo.",

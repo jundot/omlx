@@ -342,6 +342,14 @@ class TestUploadTask:
 # =============================================================================
 
 
+@pytest.fixture(autouse=True)
+def _force_legacy_upload_path(monkeypatch):
+    """Force the legacy upload_folder fallback unless a test opts in."""
+    monkeypatch.setattr(
+        "huggingface_hub.utils._runtime.is_xet_available", lambda: False
+    )
+
+
 @pytest.fixture
 def model_dirs(tmp_path):
     """Create temp model directories with oQ and non-oQ models."""
@@ -494,6 +502,216 @@ class TestHFUploaderValidateToken:
             mock_api_cls.return_value.whoami.side_effect = Exception("Unauthorized")
             with pytest.raises(ValueError, match="Invalid token"):
                 await HFUploader.validate_token("bad_token")
+
+
+class TestXetProgressUpload:
+    """Byte-level progress via the xet upload path."""
+
+    @pytest.mark.asyncio
+    async def test_progress_callback_drives_task_progress(
+        self, model_dirs, monkeypatch
+    ):
+        from unittest.mock import MagicMock
+
+        from huggingface_hub._commit_api import CommitOperationAdd
+
+        oq_path = Path(model_dirs[0]) / "Llama-3B-oQ4"
+
+        def fake_prepare(folder_path, path_in_repo, **kwargs):
+            folder = Path(folder_path)
+            return [
+                CommitOperationAdd(path_in_repo=f.name, path_or_fileobj=str(f))
+                for f in sorted(folder.rglob("*"))
+                if f.is_file()
+            ]
+
+        def fake_fetch_upload_modes(*, additions, **kwargs):
+            for op in additions:
+                op._upload_mode = "lfs"
+                op._should_ignore = False
+                op._remote_oid = None
+
+        commits = []
+
+        def fake_send_commit(**kwargs):
+            commits.append(kwargs)
+
+        class FakeCommit:
+            def __init__(self):
+                self.started = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def start_upload_file(self, path, sha256=None):
+                self.started += 1
+                handle = MagicMock()
+                handle.result.return_value.xet_info.sha256 = "ab" * 32
+                return handle
+
+        class FakeSession:
+            def __init__(self):
+                self.callbacks = []
+                self.commit = None
+
+            def new_upload_commit(self, **kwargs):
+                self.callbacks.append(kwargs.get("progress_callback"))
+                self.commit = FakeCommit()
+                return self.commit
+
+        fake_session = FakeSession()
+        monkeypatch.setattr(
+            "huggingface_hub.utils._runtime.is_xet_available", lambda: True
+        )
+        monkeypatch.setattr(
+            "huggingface_hub.utils._xet.get_xet_session", lambda: fake_session
+        )
+        monkeypatch.setattr(
+            "huggingface_hub._commit_api._fetch_upload_modes",
+            fake_fetch_upload_modes,
+        )
+        monkeypatch.setattr(
+            "huggingface_hub._commit_api._send_commit", fake_send_commit
+        )
+
+        uploader = HFUploader(model_dirs=model_dirs)
+        with patch("huggingface_hub.HfApi") as mock_api_cls:
+            mock_api = mock_api_cls.return_value
+            mock_api.create_repo.return_value = None
+            mock_api.endpoint = "https://huggingface.co"
+            mock_api._build_hf_headers = lambda token=None: {}
+            mock_api._prepare_upload_folder_additions = fake_prepare
+
+            task = await uploader.start_upload(
+                model_path=str(oq_path),
+                repo_id="user/Llama-3B-oQ4",
+                token="hf_token",
+            )
+            await _wait_for_upload_status(task, UploadStatus.COMPLETED)
+
+        assert len(fake_session.callbacks) == 1
+        assert len(commits) == 1
+        assert commits[0]["repo_id"] == "user/Llama-3B-oQ4"
+        assert fake_session.commit.started == len(commits[0]["operations"])
+
+        # Final completion overwrites the callback value.
+        assert task.status == UploadStatus.COMPLETED
+        assert task.progress == 100.0
+
+        # The callback writes real progress into the task.
+        callback = fake_session.callbacks[0]
+        assert callback is not None
+
+        class PartialReport:
+            total_bytes_completed = max(1, task.total_size // 2)
+
+        callback(PartialReport(), {})
+        assert 0.0 < task.progress <= 99.0
+
+        class FullReport:
+            total_bytes_completed = task.total_size * 2
+
+        callback(FullReport(), {})
+        assert task.progress == 99.0
+
+    @pytest.mark.asyncio
+    async def test_unchanged_files_skip_commit(self, model_dirs, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from huggingface_hub._commit_api import CommitOperationAdd
+
+        oq_path = Path(model_dirs[0]) / "Llama-3B-oQ4"
+
+        def fake_prepare(folder_path, path_in_repo, **kwargs):
+            folder = Path(folder_path)
+            return [
+                CommitOperationAdd(path_in_repo=f.name, path_or_fileobj=str(f))
+                for f in sorted(folder.rglob("*"))
+                if f.is_file()
+            ]
+
+        def fake_fetch_upload_modes(*, additions, **kwargs):
+            for op in additions:
+                op._upload_mode = "lfs"
+                op._should_ignore = False
+                op._remote_oid = op._local_oid
+
+        commits = []
+
+        def fake_send_commit(**kwargs):
+            commits.append(kwargs)
+
+        class FakeCommit:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def start_upload_file(self, path, sha256=None):
+                handle = MagicMock()
+                handle.result.return_value.xet_info.sha256 = "ab" * 32
+                return handle
+
+        class FakeSession:
+            def new_upload_commit(self, **kwargs):
+                return FakeCommit()
+
+        monkeypatch.setattr(
+            "huggingface_hub.utils._runtime.is_xet_available", lambda: True
+        )
+        monkeypatch.setattr(
+            "huggingface_hub.utils._xet.get_xet_session", lambda: FakeSession()
+        )
+        monkeypatch.setattr(
+            "huggingface_hub._commit_api._fetch_upload_modes",
+            fake_fetch_upload_modes,
+        )
+        monkeypatch.setattr(
+            "huggingface_hub._commit_api._send_commit", fake_send_commit
+        )
+
+        uploader = HFUploader(model_dirs=model_dirs)
+        with patch("huggingface_hub.HfApi") as mock_api_cls:
+            mock_api = mock_api_cls.return_value
+            mock_api.create_repo.return_value = None
+            mock_api.endpoint = "https://huggingface.co"
+            mock_api._build_hf_headers = lambda token=None: {}
+            mock_api._prepare_upload_folder_additions = fake_prepare
+
+            task = await uploader.start_upload(
+                model_path=str(oq_path),
+                repo_id="user/Llama-3B-oQ4",
+                token="hf_token",
+            )
+            await _wait_for_upload_status(task, UploadStatus.COMPLETED)
+
+        assert commits == []
+        assert task.status == UploadStatus.COMPLETED
+        assert task.progress == 100.0
+
+    @pytest.mark.asyncio
+    async def test_legacy_fallback_calls_upload_folder(self, model_dirs):
+        oq_path = str(Path(model_dirs[0]) / "Llama-3B-oQ4")
+        uploader = HFUploader(model_dirs=model_dirs)
+
+        with patch("huggingface_hub.HfApi") as mock_api_cls:
+            mock_api = mock_api_cls.return_value
+            mock_api.create_repo.return_value = None
+            mock_api.upload_folder.return_value = None
+
+            task = await uploader.start_upload(
+                model_path=oq_path,
+                repo_id="user/Llama-3B-oQ4",
+                token="hf_token",
+            )
+            await _wait_for_upload_status(task, UploadStatus.COMPLETED)
+
+            mock_api.upload_folder.assert_called_once()
+            assert task.progress == 100.0
 
 
 class TestHFUploaderTaskLifecycle:

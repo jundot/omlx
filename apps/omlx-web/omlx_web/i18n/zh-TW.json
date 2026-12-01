@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "無法重新整理上傳工作。上次顯示的狀態可能已過時。",
   "models.uploader.queue_empty": "目前沒有上傳工作。此清單會自動重新整理。",
   "models.uploader.queue_refresh": "重新整理上傳工作",
-  "models.uploader.queue_activity": "正在上傳。暫不提供位元組層級的進度。",
   "modal.model_settings.minicpm_media": "MiniCPM 媒體",
   "modal.model_settings.minicpm_downsample_mode": "視覺壓縮",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x 使用較少的視覺 token；4x 保留更多細節。預設選項使用模型處理器設定。",

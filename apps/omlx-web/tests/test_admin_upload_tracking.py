@@ -14,7 +14,6 @@ QUEUE_KEYS = (
     "queue_error",
     "queue_empty",
     "queue_refresh",
-    "queue_activity",
 )
 
 
@@ -216,7 +215,7 @@ async function tick() {
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_upload_queue_has_explicit_states_and_no_fake_percentage():
+def test_upload_queue_has_explicit_states_and_real_progress():
     html = (ROOT / "omlx_web/templates/dashboard/_models.html").read_text()
     queue = html.split("<!-- Upload Queue -->", 1)[1].split(
         "<!-- Upload Confirmation Modal -->", 1
@@ -238,7 +237,7 @@ def test_upload_queue_has_explicit_states_and_no_fake_percentage():
         '&& uploadTasks.length === 0"' in queue
     )
     assert '@click="loadUploadTasks()"' in queue
-    assert "task.progress" not in queue
+    assert "task.progress" in queue
     assert "uploadTokenValidated" not in queue
     assert "animate-pulse" in queue
 

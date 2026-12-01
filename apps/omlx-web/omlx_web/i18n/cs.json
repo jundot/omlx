@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "Nahrávání nelze aktualizovat. Poslední zobrazený stav může být zastaralý.",
   "models.uploader.queue_empty": "Žádné úlohy nahrávání. Seznam se aktualizuje automaticky.",
   "models.uploader.queue_refresh": "Obnovit nahrávání",
-  "models.uploader.queue_activity": "Probíhá nahrávání. Průběh v bajtech není k dispozici.",
   "modal.model_settings.minicpm_media": "Média MiniCPM",
   "modal.model_settings.minicpm_downsample_mode": "Vizuální komprese",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x používá méně vizuálních tokenů; 4x zachovává více detailů. Výchozí volba používá procesor modelu.",

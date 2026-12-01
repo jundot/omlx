@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "アップロード状態を更新できません。最後に表示された状態は古い可能性があります。",
   "models.uploader.queue_empty": "アップロードタスクはありません。この一覧は自動的に更新されます。",
   "models.uploader.queue_refresh": "アップロード状態を更新",
-  "models.uploader.queue_activity": "アップロード中です。バイト単位の進行状況は取得できません。",
   "modal.model_settings.minicpm_media": "MiniCPM メディア",
   "modal.model_settings.minicpm_downsample_mode": "視覚圧縮",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x は視覚トークンを削減し、4x はより多くの細部を保持します。デフォルトはモデルのプロセッサ設定を使用します。",

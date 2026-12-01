@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "无法刷新上传任务。上次显示的状态可能已过时。",
   "models.uploader.queue_empty": "暂无上传任务。此列表会自动刷新。",
   "models.uploader.queue_refresh": "刷新上传任务",
-  "models.uploader.queue_activity": "正在上传。暂不提供字节级进度。",
   "modal.model_settings.minicpm_media": "MiniCPM 媒体",
   "modal.model_settings.minicpm_downsample_mode": "视觉压缩",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x 使用更少的视觉 token；4x 保留更多细节。默认选项使用模型处理器设置。",

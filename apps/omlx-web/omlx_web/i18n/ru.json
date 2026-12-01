@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "Не удалось обновить состояние загрузок. Последнее показанное состояние может быть устаревшим.",
   "models.uploader.queue_empty": "Нет задач загрузки. Этот список обновляется автоматически.",
   "models.uploader.queue_refresh": "Обновить загрузки",
-  "models.uploader.queue_activity": "Идёт загрузка. Сведения о прогрессе в байтах недоступны.",
   "modal.model_settings.minicpm_media": "Медиа MiniCPM",
   "modal.model_settings.minicpm_downsample_mode": "Визуальное сжатие",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x использует меньше визуальных токенов; 4x сохраняет больше деталей. Значение по умолчанию определяется процессором модели.",

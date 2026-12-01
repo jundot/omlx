@@ -2029,14 +2029,16 @@
                                                 </button>
                                             </div>
                                         </div>
-                                        <!-- The upload API does not report byte-level progress. -->
                                         <div x-show="task.status === 'uploading' || task.status === 'pending'" class="mt-2">
                                             <div class="w-full bg-neutral-100 rounded-full h-1.5 overflow-hidden">
-                                                <div class="h-full w-full rounded-full animate-pulse"
-                                                     :class="task.status === 'pending' ? 'bg-amber-400' : 'bg-blue-500'"></div>
+                                                <div class="h-full rounded-full"
+                                                     :class="task.status === 'pending' ? 'bg-amber-400 animate-pulse w-full' : 'bg-blue-500'"
+                                                     :style="task.status === 'pending' ? '' : 'width: ' + task.progress + '%'"></div>
                                             </div>
-                                            <p x-show="task.status === 'uploading'" class="mt-1 text-xs text-neutral-400"
-                                               x-text="window.t('models.uploader.queue_activity')"></p>
+                                            <p x-show="task.status === 'uploading'" class="mt-1 text-xs text-neutral-400">
+                                                <span x-text="task.progress.toFixed(1) + '%'"></span>
+                                                <span x-show="task.total_size_formatted" x-text="' · ' + task.total_size_formatted"></span>
+                                            </p>
                                         </div>
                                         <!-- Error message -->
                                         <div x-show="task.status === 'failed' && task.error" x-cloak

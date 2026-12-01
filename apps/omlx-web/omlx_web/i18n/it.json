@@ -16,7 +16,6 @@
   "models.detail.adapter_info": "Adattatore LoRA per {base}. Appare come modello separato se su questo Mac è disponibile un modello di base compatibile.",
   "models.detail.adapter_no_base": "Adattatore LoRA. Nessun modello di base compatibile è stato scaricato. Scarica {base} o una sua versione quantizzata per usare l'adattatore.",
   "models.manager.adapter_issues_heading": "Adattatori LoRA non disponibili",
-  "models.uploader.queue_activity": "Caricamento in corso. L'avanzamento in byte non è disponibile.",
   "models.uploader.queue_empty": "Nessun caricamento in coda. L'elenco si aggiorna automaticamente.",
   "models.uploader.queue_error": "Impossibile aggiornare i caricamenti. L'ultimo stato mostrato potrebbe non essere aggiornato.",
   "models.uploader.queue_loading": "Caricamento della coda in corso…",

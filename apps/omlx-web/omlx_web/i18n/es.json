@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "No se pudieron actualizar las subidas. El último estado mostrado puede estar desactualizado.",
   "models.uploader.queue_empty": "No hay tareas de subida. Esta lista se actualiza automáticamente.",
   "models.uploader.queue_refresh": "Actualizar subidas",
-  "models.uploader.queue_activity": "Subida en curso. El progreso en bytes no está disponible.",
   "modal.model_settings.minicpm_media": "Medios MiniCPM",
   "modal.model_settings.minicpm_downsample_mode": "Compresión visual",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x usa menos tokens visuales; 4x conserva más detalles. La opción predeterminada usa el procesador del modelo.",

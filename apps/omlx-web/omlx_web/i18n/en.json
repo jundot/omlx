@@ -2491,7 +2491,6 @@
   "models.uploader.queue_error": "Unable to refresh uploads. Last shown status may be out of date.",
   "models.uploader.queue_empty": "No upload tasks. This list refreshes automatically.",
   "models.uploader.queue_refresh": "Refresh uploads",
-  "models.uploader.queue_activity": "Upload in progress. Byte-level progress is unavailable.",
   "modal.model_settings.minicpm_media": "MiniCPM Media",
   "modal.model_settings.minicpm_downsample_mode": "Visual Compression",
   "modal.model_settings.minicpm_downsample_mode_hint": "16x uses fewer visual tokens; 4x preserves more detail. Default uses the model processor.",
