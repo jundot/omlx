@@ -1415,7 +1415,9 @@ def _rows_part_source(src: str) -> str:
     edits = [
         (
             "    const int pos = gy % L;\n    const int hk = gy / L;\n",
-            "    const int hk = gy;\n",
+            "    const int blocks = int(threadgroups_per_grid.y) / (HQ / G);\n"
+            "    const int hk = gy / blocks;\n"
+            "    const int r0 = gy % blocks * NSG * 8;\n",
         ),
         (
             "    // The G query heads of this KV head are the rows of the tile.\n"
@@ -1423,13 +1425,16 @@ def _rows_part_source(src: str) -> str:
             "    const bool row_ok = g < G;\n"
             "    const int h = hk * G + (row_ok ? g : 0);\n",
             "    // Rows of the tile are (position, head) pairs of this KV head.\n"
-            "    const int rr = int(sg) * 8 + fm;\n"
+            "    const int rr = r0 + int(sg) * 8 + fm;\n"
             "    const bool row_ok = rr < L * G;\n"
             "    const int pos = row_ok ? rr / G : 0;\n"
             "    const int g = row_ok ? rr % G : 0;\n"
             "    const int h = hk * G + g;\n",
         ),
-        ("        if (int(sg) * 8 >= G) {\n", "        if (int(sg) * 8 >= L * G) {\n"),
+        (
+            "        if (int(sg) * 8 >= G) {\n",
+            "        if (r0 + int(sg) * 8 >= L * G) {\n",
+        ),
     ]
     for old, new in edits:
         assert src.count(old) == 1, old
@@ -1499,6 +1504,7 @@ def _window_rows_part_source(src: str) -> str:
 
 
 _VERIFY_MAX_ROW_GROUPS = 32
+_VERIFY_GROUPS_PER_TG = 8
 _WINDOW_ROWS_MAX = 8
 _SHARED_VERIFY_MAX = 8
 _decode_parts = {}
@@ -1557,9 +1563,13 @@ def _flash_decode(
     chunk = _DECODE_SLIDING_CHUNK if window else _DECODE_CHUNK
     ns = max(1, -(-(min(s, window) if window else s) // chunk))
     if shared and window:
-        nsg = max(length, _DECODE_STAGERS)
+        nsg, blocks = max(length, _DECODE_STAGERS), 1
+    elif shared:
+        groups = -(-(length * g) // 8)
+        blocks = -(-groups // _VERIFY_GROUPS_PER_TG)
+        nsg = max(-(-groups // blocks), _DECODE_STAGERS)
     else:
-        nsg = max(-(-(length * g if shared else g) // 8), _DECODE_STAGERS)
+        nsg, blocks = max(-(-g // 8), _DECODE_STAGERS), length
     dims = _decode_dims(b, length, s, ns, left_padding, tails)
     parts = part(
         inputs=[
@@ -1582,7 +1592,7 @@ def _flash_decode(
             ("NSG", nsg),
             ("RAGGED", tails is not None),
         ],
-        grid=(ns * nsg * 32, hkv * (1 if shared else length), b),
+        grid=(ns * nsg * 32, hkv * blocks, b),
         threadgroup=(nsg * 32, 1, 1),
         output_shapes=[
             (b, hq, length, ns, d),
