@@ -17,8 +17,11 @@ longer crash ``GenerationBatch._step``. oMLX still pins:
 
 from __future__ import annotations
 
+import mlx.core as mx
+import numpy as np
 import pytest
 
+import omlx.scheduler as scheduler
 from omlx.exceptions import CACHE_CORRUPTION_PATTERNS, is_cache_corruption_error
 
 
@@ -65,6 +68,9 @@ class _RecordingMatcher:
         self.accepted.append(token_id)
         return True
 
+    def rollback(self, count):
+        del self.accepted[len(self.accepted) - count :]
+
     def is_terminated(self):
         return False
 
@@ -86,7 +92,87 @@ def _bare_grammar_processor(*, pending, allowed=None, vocab_size=64):
     proc._bitmask = np.full((1, (vocab_size + 31) // 32), -1, dtype=np.int32)
     proc._terminated = False
     proc._pending = pending
+    proc._base = None
+    proc._committed = 0
+    proc._speculative = []
     return proc
+
+
+class DfaMatcher:
+    """GrammarMatcher stand-in over fixed transitions, with xgrammar's rollback."""
+
+    stop_token_ids = (0,)
+
+    def __init__(self, transitions, terminal=()):
+        self._transitions = transitions
+        self._terminal = terminal
+        self._path = [0]
+
+    def accept_token(self, token_id):
+        state = self._transitions.get(self._path[-1], {}).get(token_id)
+        if state is None:
+            return False
+        self._path.append(state)
+        return True
+
+    def rollback(self, count):
+        if count >= len(self._path):
+            raise ValueError("rollback beyond the accepted tokens")
+        del self._path[len(self._path) - count :]
+
+    def is_terminated(self):
+        return self._path[-1] in self._terminal
+
+    def is_completed(self):
+        return 0 in self._transitions.get(self._path[-1], {})
+
+    def fill_next_token_bitmask(self, bitmask):
+        words = bitmask.view(np.uint32)
+        words[:] = 0
+        for token_id in self._transitions.get(self._path[-1], {}):
+            words[0, token_id // 32] |= np.uint32(1 << token_id % 32)
+
+
+def _apply_bitmask(bitmask, logits, vocab_size):
+    words = np.array(bitmask).view(np.uint32)[0]
+    allowed = ((words[:, None] >> np.arange(32, dtype=np.uint32)) & 1).reshape(-1)
+    return mx.where(mx.array(allowed[:vocab_size] == 1), logits, -mx.inf)
+
+
+def dfa_processor(transitions, terminal=(), vocab_size=64):
+    """A GrammarConstraintProcessor over ``DfaMatcher``; needs no xgrammar."""
+    proc = _bare_grammar_processor(pending=False, vocab_size=vocab_size)
+    proc._matcher = DfaMatcher(transitions, terminal)
+    proc._apply_mask = _apply_bitmask
+    return proc
+
+
+def forced_dfa(tokens):
+    """Exactly one legal token at each position."""
+    return {i: {token: i + 1} for i, token in enumerate(tokens)}
+
+
+def branchy_dfa(length=12):
+    """Position i is 3+i, or 4+i followed by 62 (CountingModel's vocabulary)."""
+    transitions = {0: {3: ("p", 1)}}
+    for i in range(1, length - 1):
+        transitions[("p", i)] = {3 + i: ("p", i + 1), 4 + i: ("f", i + 1)}
+        transitions[("f", i + 1)] = {62: ("p", i + 2)}
+    transitions[("p", length - 1)] = {2 + length: ("p", length)}
+    return transitions
+
+
+class Unreadable:
+    """Token history that has a length and fails when it is read."""
+
+    def __init__(self, size):
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, key):
+        raise AssertionError("token history was read")
 
 
 def _grammar_batch(logits_processors, next_tokens):
@@ -97,6 +183,10 @@ def _grammar_batch(logits_processors, next_tokens):
         model=object(),
         uids=list(range(len(logits_processors))),
         logits_processors=logits_processors,
+        _token_context=[
+            SimpleNamespace(tokens=mx.array([], dtype=mx.int32))
+            for _ in logits_processors
+        ],
         _next_tokens=next_tokens,
     )
 
@@ -124,6 +214,94 @@ class TestGrammarRowAdvance:
 
         assert proc._matcher.accepted == [7]
         assert proc.pending is False
+
+    def test_committed_history_is_not_read(self):
+        """Standard decoding must not wait on the token history: a read would
+        force the previous step before the next one is dispatched."""
+
+        proc = _bare_grammar_processor(pending=True)
+        batch = _grammar_batch([[proc]], mx.array([7], dtype=mx.uint32))
+        batch._token_context[0].tokens = Unreadable(4)
+        proc.sync(Unreadable(4))
+
+        for expected in ([7], [7, 7]):
+            batch._token_context[0].tokens = Unreadable(4 + len(expected) - 1)
+            scheduler._omlx_advance_grammar_rows(batch)
+            proc._pending = True
+            assert proc._matcher.accepted == expected
+
+    def test_matcher_ahead_of_the_committed_history_is_rewound(self):
+        """A verify cycle leaves rejected drafts in the matcher; the sampled
+        token is accepted after the matcher is back at the committed history."""
+        proc = _bare_grammar_processor(pending=True)
+        proc.sync(mx.array([1, 2], dtype=mx.int32))
+        proc.sync(mx.array([1, 2, 5, 6], dtype=mx.int32))
+        assert proc._matcher.accepted == [5, 6]
+
+        batch = _grammar_batch([[proc]], mx.array([7], dtype=mx.uint32))
+        batch._token_context[0].tokens = mx.array([1, 2, 5], dtype=mx.int32)
+        scheduler._omlx_advance_grammar_rows(batch)
+
+        assert proc._matcher.accepted == [5, 7]
+
+    def test_verify_rows_are_masked_from_their_own_prefix(self):
+        """A rejected draft is replaced by the target's token at its position,
+        so the next call has the same length and a different last token."""
+        proc = dfa_processor({0: {10: 1}, 1: {11: 2, 12: 3}, 2: {13: 4}, 3: {14: 4}})
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        assert allowed([7]) == {10}
+        assert allowed([7, 10]) == {11, 12}
+        assert allowed([7, 10, 11]) == {13}
+        assert allowed([7, 10, 12]) == {14}
+        assert allowed([7, 10]) == {11, 12}
+
+    def test_committed_stop_token_ends_history_reads(self):
+        """A request that keeps decoding past a committed end of grammar must not
+        read its history again."""
+        proc = dfa_processor({0: {10: 1}, 1: {0: 2}}, terminal=(2,))
+        proc.sync(mx.array([7], dtype=mx.int32))
+        proc.accept_token(10)
+        proc.accept_token(0)
+        assert proc._terminated
+
+        logits = mx.zeros((64,))
+        assert proc(Unreadable(9), logits) is logits
+        proc.sync(Unreadable(12))
+
+    def test_matcher_stops_at_a_token_the_grammar_rejects(self):
+        """A block drafter's proposals are not masked; the rows after an illegal
+        draft are discarded by the verifier and must not advance the matcher."""
+        proc = dfa_processor({0: {10: 1}, 1: {11: 2}, 2: {12: 3}})
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        allowed([7])
+        assert allowed([7, 10, 99, 11]) == {11}
+        assert allowed([7, 10, 11]) == {12}
+
+    def test_speculative_stop_token_is_rolled_back(self):
+        """A draft that ends the grammar is undone when the target disagrees."""
+        proc = dfa_processor({0: {10: 1}, 1: {0: 2, 11: 3}}, terminal=(2,))
+        logits = mx.zeros((64,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits))
+            return {i for i in range(64) if row[i] != -np.inf}
+
+        assert allowed([7]) == {10}
+        assert allowed([7, 10]) == {0, 11}
+        allowed([7, 10, 0])
+        assert proc._terminated
+        assert allowed([7, 10, 11]) == set()
+        assert not proc._terminated
 
     def test_priming_step_does_not_accept_the_prompt_token(self):
         """``GenerationBatch.__init__`` steps once with the prompt's last

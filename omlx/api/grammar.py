@@ -85,6 +85,8 @@ def mark_grammar_thinking_phase(
 class GrammarConstraintProcessor:
     """Logits processor that enforces grammar constraints via xgrammar bitmask.
 
+    The matcher follows the token history each call receives (see :meth:`sync`).
+
     Args:
         compiled_grammar: An ``xgrammar.CompiledGrammar`` instance.  For
             thinking models this should already encode the thinking phase
@@ -107,20 +109,53 @@ class GrammarConstraintProcessor:
         self._terminated = False
         self._first_call = True
         self._pending = False
+        self._base: int | None = None
+        self._committed = 0
+        self._speculative: list[tuple[int, bool]] = []
+
+    def sync(self, tokens) -> None:
+        """Roll the matcher back to the prefix it shares with ``tokens`` and accept
+        the rest, up to the first token the grammar rejects. Committed tokens are
+        not read."""
+        if self._terminated and not self._speculative:
+            return
+        if self._base is None:
+            self._base = len(tokens)
+        want: list[int] = []
+        if len(tokens) - self._base > self._committed:
+            want = tokens[self._base + self._committed :].tolist()
+        held = [token_id for token_id, _ in self._speculative]
+        shared = min(len(held), len(want))
+        keep = shared
+        if held[:shared] != want[:shared]:
+            keep = next(i for i in range(shared) if held[i] != want[i])
+        undone = sum(accepted for _, accepted in self._speculative[keep:])
+        del self._speculative[keep:]
+        if undone:
+            self._matcher.rollback(undone)
+        stopped = not all(accepted for _, accepted in self._speculative)
+        for token_id in want[keep:]:
+            accepted = (
+                not stopped
+                and not self._matcher.is_terminated()
+                and self._matcher.accept_token(token_id)
+            )
+            stopped = not accepted
+            self._speculative.append((token_id, accepted))
+        self._terminated = self._matcher.is_terminated()
 
     # ------------------------------------------------------------------
     # Per-request mode (original interface)
     # ------------------------------------------------------------------
 
     def __call__(self, tokens, logits: mx.array) -> mx.array:
-        """Fill bitmask and apply to logits.
+        """Sync the matcher to ``tokens``, then fill the bitmask and apply it.
 
-        Accept is handled by the monkey-patched GenerationBatch._step(),
-        which is the only place that can see which token was sampled from
-        the result.  This method only fills the bitmask, applies it, and
-        records that a token is now in flight for this row (see
-        :attr:`pending`).
+        The standard step accepts the sampled token in the monkey-patched
+        GenerationBatch._step(); this call records that a token is now in
+        flight for this row (see :attr:`pending`).
         """
+        self.sync(tokens)
         if self._terminated:
             return logits
 
@@ -145,8 +180,11 @@ class GrammarConstraintProcessor:
         self._pending = False
         if self._terminated:
             return
-        if not self._matcher.accept_token(token_id):
+        accepted = self._matcher.accept_token(token_id)
+        if not accepted:
             logger.warning("GrammarMatcher rejected token %d", token_id)
+        self._committed += len(self._speculative) + 1
+        self._speculative.clear()
         if self._matcher.is_terminated():
             self._terminated = True
 

@@ -1042,6 +1042,52 @@ class TestGrammarConstraintProcessor:
         assert result_np.shape[0] >= vocab_size
         assert np.any(result_np[:vocab_size] == -np.inf), "Should mask some tokens"
 
+    def test_verify_rows_follow_the_prefix_they_are_called_with(self, compiler):
+        """A rejected draft is replaced by the target's token at its position,
+        so the next call has the same length and a different last token."""
+        comp, vocab_size = compiler
+        proc = GrammarConstraintProcessor(
+            comp.compile_grammar('root ::= "{" (":" "}" | "," "\\"")'), vocab_size
+        )
+        logits = mx.zeros((vocab_size,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits)).reshape(-1)[:vocab_size]
+            return {chr(i) for i in range(vocab_size) if row[i] != -np.inf}
+
+        assert allowed([7]) == {"{"}
+        assert allowed([7, ord("{")]) == {":", ","}
+        assert allowed([7, ord("{"), ord(":")]) == {"}"}
+        assert allowed([7, ord("{"), ord(",")]) == {'"'}
+
+    def test_speculative_stop_token_is_rolled_back(self):
+        """A draft that ends the grammar is undone when the target disagrees."""
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [f"<tok_{i}>" for i in range(256)]
+        vocab[2] = "</s>"
+        vocab[ord("{")] = "{"
+        vocab[ord("}")] = "}"
+        vocab[ord(",")] = ","
+        comp = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(vocab, xgr.VocabType.RAW, stop_token_ids=[2])
+        )
+        proc = GrammarConstraintProcessor(
+            comp.compile_grammar('root ::= "{" ("}" | "," "}")'), len(vocab)
+        )
+        logits = mx.zeros((len(vocab),))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits)).reshape(-1)[: len(vocab)]
+            return {i for i in range(len(vocab)) if row[i] != -np.inf}
+
+        allowed([7])
+        assert allowed([7, ord("{")]) == {ord("}"), ord(",")}
+        assert allowed([7, ord("{"), ord("}")]) == {2}
+        allowed([7, ord("{"), ord("}"), 2])
+        assert proc._terminated
+        assert allowed([7, ord("{"), ord(",")]) == {ord("}")}
+        assert not proc._terminated
+
     def test_stop_token_text_does_not_complete_grammar(self, compiler):
         comp, vocab_size = compiler
         proc = GrammarConstraintProcessor(comp.compile_regex(".+"), vocab_size)
