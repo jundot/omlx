@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import struct
+import threading
 import time
 from datetime import date
 from pathlib import Path
@@ -799,6 +800,67 @@ class TestHFUploaderReadme:
         assert readme.read_bytes() == original
         assert readme.stat().st_mode == original_stat.st_mode
         assert readme.stat().st_mtime_ns == original_stat.st_mtime_ns
+
+    @pytest.mark.asyncio
+    async def test_cancelled_upload_keeps_selected_readme_until_worker_stops(
+        self, model_dirs
+    ):
+        root = Path(model_dirs[0])
+        model_path = root / "Llama-3B-oQ4"
+        source = root / "Llama-3B-Instruct"
+        readme = model_path / "README.md"
+        original = b"Original local card"
+        readme.write_bytes(original)
+        selected = (source / "README.md").read_bytes()
+        loop = asyncio.get_running_loop()
+        first_started = asyncio.Event()
+        first_finished = asyncio.Event()
+        release = threading.Event()
+        uploads = []
+
+        def upload(*, folder_path, repo_id, **kwargs):
+            upload_readme = Path(folder_path) / "README.md"
+            if repo_id == "owner/first":
+                loop.call_soon_threadsafe(first_started.set)
+                try:
+                    assert release.wait(5)
+                    uploads.append((repo_id, upload_readme.read_bytes()))
+                finally:
+                    loop.call_soon_threadsafe(first_finished.set)
+                return
+            uploads.append((repo_id, upload_readme.read_bytes()))
+
+        uploader = HFUploader(model_dirs)
+        with patch("huggingface_hub.HfApi") as api:
+            api.return_value.upload_folder.side_effect = upload
+            first = await uploader.start_upload(
+                str(model_path),
+                "owner/first",
+                "test-token",
+                readme_source_path=str(source),
+            )
+            first_job = uploader._active_tasks[first.task_id]
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            assert await uploader.cancel_upload(first.task_id) is True
+            second = await uploader.start_upload(
+                str(model_path), "owner/second", "test-token", auto_readme=False
+            )
+            second_job = uploader._active_tasks[second.task_id]
+            queued = loop.create_future()
+            loop.call_soon(queued.set_result, None)
+            try:
+                await queued
+                assert first.status == UploadStatus.CANCELLED
+                assert second.status == UploadStatus.PENDING
+                assert readme.read_bytes() == selected
+            finally:
+                release.set()
+                await asyncio.wait_for(first_finished.wait(), timeout=5)
+                await asyncio.wait_for(asyncio.gather(first_job, second_job), timeout=5)
+
+        assert uploads == [("owner/first", selected), ("owner/second", original)]
+        assert second.status == UploadStatus.COMPLETED
+        assert readme.read_bytes() == original
 
     @pytest.mark.asyncio
     async def test_existing_readme_symlink_and_target_are_preserved(self, model_dirs):

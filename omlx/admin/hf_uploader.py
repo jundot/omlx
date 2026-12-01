@@ -6,7 +6,9 @@ processing, following the same pattern as hf_downloader.py.
 """
 
 import asyncio
+import contextlib
 import enum
+import functools
 import json
 import logging
 import math
@@ -15,6 +17,7 @@ import struct
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -388,6 +391,19 @@ class UploadTask:
         }
 
 
+async def _run_hub_operation(operation: Callable[[], object]) -> None:
+    payload = asyncio.get_running_loop().run_in_executor(None, operation)
+    try:
+        await asyncio.shield(payload)
+    except asyncio.CancelledError:
+        # The blocking Hub call can still read files after its awaiter is cancelled.
+        while not payload.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({payload})
+        payload.exception()
+        raise
+
+
 class HFUploader:
     """Manages HuggingFace model uploads with queue-based sequential processing.
 
@@ -698,12 +714,14 @@ class HFUploader:
                 api = HfApi()
 
                 # Create repo (exist_ok handles already-existing repos)
-                await asyncio.to_thread(
-                    api.create_repo,
-                    repo_id=task.repo_id,
-                    token=token,
-                    exist_ok=True,
-                    private=private,
+                await _run_hub_operation(
+                    functools.partial(
+                        api.create_repo,
+                        repo_id=task.repo_id,
+                        token=token,
+                        exist_ok=True,
+                        private=private,
+                    )
                 )
 
                 if task_id in self._cancelled:
@@ -746,12 +764,14 @@ class HFUploader:
                 # upload_folder is blocking; run in thread
                 task.progress = 10.0  # Signal that upload has started
 
-                await asyncio.to_thread(
-                    api.upload_folder,
-                    folder_path=str(model_path),
-                    repo_id=task.repo_id,
-                    token=token,
-                    commit_message=f"Upload {task.model_name} via oMLX",
+                await _run_hub_operation(
+                    functools.partial(
+                        api.upload_folder,
+                        folder_path=str(model_path),
+                        repo_id=task.repo_id,
+                        token=token,
+                        commit_message=f"Upload {task.model_name} via oMLX",
+                    )
                 )
 
                 if task_id in self._cancelled:
