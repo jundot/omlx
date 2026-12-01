@@ -30,6 +30,8 @@ import numpy as np
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from ...custom_kernels.nax import is_nax_available
+from ...custom_kernels.quant_matmul import fast as quant_fast
 from .. import row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
@@ -356,6 +358,20 @@ class ExpertProj(nn.Module):
             return None
         return self.global_scale[idx] * (1.0 / _NVFP4_DENOMINATOR)
 
+    def _native_sorted_gather(self, x, idx) -> bool:
+        # mlx: gather_qmm takes its sorted kernel from 16 pairs and 4 per expert.
+        min_pairs = max(16, verify_experts.PAIRS_PER_EXPERT * self.weight.shape[0])
+        return (
+            mx.default_device() == mx.gpu
+            and self.mode == "nvfp4"
+            and x.dtype == mx.bfloat16
+            and not is_nax_available()
+            and x.shape[-1] % 32 == 0
+            and self.weight.shape[-2] % 32 == 0
+            and idx.size >= min_pairs
+            and quant_fast.has_symbol("nvfp4_gather_qmm_rhs")
+        )
+
     def __call__(self, x, idx, sorted_indices, token_rows=None):
         if token_rows is not None and not self.scales_in_kernel(x.dtype):
             out = sorted_gather_qmm_rows(
@@ -370,6 +386,8 @@ class ExpertProj(nn.Module):
             )
             if out is not None:
                 return out
+        if sorted_indices and self._native_sorted_gather(x, idx):
+            return quant_fast.nvfp4_gather_qmm_rhs(x, self.weight, self.scales, idx)
         extra = {}
         if self.scales_in_kernel(x.dtype):
             extra["global_scale"] = self.global_scale
@@ -737,6 +755,11 @@ def _kv_tails(kv):
     return deferred.tails(kv) if deferred else None
 
 
+def _affine_tails(kv):
+    ends = getattr(kv, "_row_ends", None)
+    return None if ends is None else [kv._phys_end - end for end in ends]
+
+
 def _trim_kv_rows(kv, extra) -> None:
     ends = [t + e for t, e in zip(_kv_tails(kv) or [0] * len(extra), extra)]
     common = min(ends)
@@ -911,32 +934,57 @@ class Inkling2Attention(nn.Module):
         )
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
-        left_padding = tails = None
+        left_padding = tails = value_codec = None
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
                 deferred.realign(kv)
+            if getattr(kv, "_row_ends", None) is not None and not kernels.q8_decode_ok(
+                q, kv
+            ):
+                kv._align_row_ends()
             k, v = kv.update_and_fetch(k, v)
             left_padding = getattr(kv, "left_padding", None)
             tails = _kv_tails(kv)
+            if not isinstance(k, mx.array):
+                dtype = q.dtype
+                q = kv.key_codec.prepare_queries(q).astype(dtype)
+                if kernels.q8_decode_ok(q, kv):
+                    out = kernels.gqa_flash_decode_attention_q8(
+                        q,
+                        k,
+                        v,
+                        rel,
+                        sink,
+                        scale=self.scale,
+                        window=self.window,
+                        left_padding=left_padding,
+                        tails=_affine_tails(kv),
+                    )
+                    return kv.value_codec._rotate_inverse(out).astype(dtype)
+                k = kv.key_codec.dequantize_rotated(k, dtype)
+                v = kv.value_codec.dequantize_rotated(v, dtype)
+                value_codec = kv.value_codec
         elif state is not None:
             if windows.tails(state) is not None and not kernels.flash_decode_ok(q, k):
                 windows.realign(state)
             k, v, left_padding = windows.append(state, k, v)
             tails = windows.tails(state)
         out = self._long_attention(q, k, v, rel, sink, left_padding)
-        if out is not None:
-            return out
-        return kernels.banded_sink_attention(
-            q,
-            k,
-            v,
-            rel,
-            sink,
-            scale=self.scale,
-            window=self.window,
-            left_padding=left_padding,
-            tails=tails,
-        )
+        if out is None:
+            out = kernels.banded_sink_attention(
+                q,
+                k,
+                v,
+                rel,
+                sink,
+                scale=self.scale,
+                window=self.window,
+                left_padding=left_padding,
+                tails=tails,
+            )
+        if value_codec is not None:
+            out = value_codec._rotate_inverse(out).astype(q.dtype)
+        return out
 
     def _long_attention(self, q, k, v, rel, sink, left_padding):
         length, s = q.shape[2], k.shape[2]
@@ -1414,9 +1462,7 @@ class Inkling2TextModel(nn.Module):
 
 
 class Model(nn.Module):
-    # ``attend`` reads the keys and values a cache returns as dense arrays; a
-    # packed (TurboQuant or affine) cache hands back codes it cannot use.
-    dense_kv_attention = True
+    affine8_kv_attention = True
     # Verify windows up to the compiled width keep the compiled forward, and
     # mtp_partial_rollback recuts the conv tails for any rejected count.
     _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS
@@ -1605,6 +1651,8 @@ class Model(nn.Module):
             if kv is None:
                 if not windows.trim(conv, rejected):
                     return False
+            elif kv.__dict__.get("is_speculating", False):
+                pass
             elif kv.trim(common) != common:
                 return False
             elif any(extra):

@@ -69,6 +69,7 @@ class ArraysCache(_ArraysCache):
             row.cache[VALUES] = row.cache[VALUES][:, :, pad:]
         if row.cache[KEYS] is not None:
             row.cache[PADDING] = mx.zeros((1,), dtype=mx.int32)
+        row.cache = [None if c is None else mx.contiguous(c) for c in row.cache]
         return row
 
     def filter(self, batch_indices):

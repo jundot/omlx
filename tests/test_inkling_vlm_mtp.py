@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten
+from mlx_lm.models.cache import KVCache
 
 try:
     import mlx.core as mx
@@ -17,10 +19,12 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from omlx.affine4 import Affine8Codec, Affine8KVCache
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches.inkling2 import cache as windows
 from omlx.patches.inkling2 import fused, kernels, loopcd
 from omlx.patches.inkling2 import model as inkling2_model
+from omlx.patches.mlx_lm_mtp.fused_batch import _ragged_trim_rows
 from omlx.patches.moe_expert_offload import (
     apply_moe_expert_offload,
     materialize_offload_state,
@@ -917,8 +921,18 @@ def test_inkling2_rows_with_different_windows_decode_together():
     assert diff[..., :300].max().item() < 1e-3
 
 
-def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count():
+def _inkling2_affine8_cache(model):
+    return [
+        Affine8KVCache(bits=8) if type(c) is KVCache else c for c in model.make_cache()
+    ]
+
+
+@pytest.mark.parametrize("affine8", [False, True], ids=["dense", "affine8"])
+def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count(affine8):
     model = _inkling2_tiny(sliding_window_size=16, rel_extent=16, **_TINY_LOOPCD)
+    make_cache = (
+        (lambda: _inkling2_affine8_cache(model)) if affine8 else model.make_cache
+    )
     ids = mx.random.randint(0, 300, (2, 70))
     lengths, rounds, block = (41, 9), ([1, 5], [6, 0]), 7
     ends = list(lengths)
@@ -926,10 +940,10 @@ def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count():
         ends = [end + a + 1 for end, a in zip(ends, accepted)]
     alone, expected = [], []
     for row, (n, end) in enumerate(zip(lengths, ends)):
-        cache = model.make_cache()
+        cache = make_cache()
         model(ids[row : row + 1, :n], cache=cache)
         alone.append(cache)
-        reference = model.make_cache()
+        reference = make_cache()
         model(ids[row : row + 1, :end], cache=reference)
         expected.append(model(ids[row : row + 1, end : end + 1], cache=reference))
     joined = []
@@ -944,7 +958,8 @@ def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count():
         tokens = mx.stack([ids[row, s : s + block] for row, s in enumerate(starts)])
         out = model(tokens, cache=joined, return_hidden=True, capture_layer_ids=[5])
         assert out.gdn_states == []
-        model.rollback_speculative_cache(joined, out.gdn_states, accepted, block)
+        with _ragged_trim_rows(joined, accepted, block - 1):
+            model.rollback_speculative_cache(joined, out.gdn_states, accepted, block)
         starts = [s + a + 1 for s, a in zip(starts, accepted)]
     full = next(c for c in joined if hasattr(c, "offset"))
     assert full.offset.tolist() == ends
@@ -954,6 +969,35 @@ def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count():
     for row, want in enumerate([*expected, expected[1]]):
         diff = mx.abs(got[row, :, :300] - want[0, :, :300]).max().item()
         assert diff < 1e-3
+
+
+def test_inkling2_an_extracted_window_row_holds_only_its_own_keys():
+    model = _inkling2_tiny(sliding_window_size=256, rel_extent=16)
+    ids = mx.random.randint(0, 300, (3, 470))
+    alone = []
+    for row, n in enumerate((400, 330, 470)):
+        cache = model.make_cache()
+        model(ids[row : row + 1, :n], cache=cache)
+        alone.append(cache)
+    joined = []
+    for layer in zip(*alone):
+        if hasattr(layer[0], "offset"):
+            joined.append(type(layer[0]).merge(list(layer)))
+        else:
+            for other in layer[1:]:
+                layer[0].extend(other)
+            joined.append(layer[0])
+    states = [e for e in joined if isinstance(e, windows.ArraysCache)]
+    batch = sum(c.nbytes for state in states for c in state.cache if c is not None)
+    rows = [state.extract(1) for state in states]
+    mx.eval([row.cache for row in rows])
+    own = sum(c.nbytes for row in rows for c in row.cache if c is not None)
+    del joined, states, alone, cache, layer
+    mx.synchronize()
+    held = mx.get_active_memory()
+    del rows
+    mx.synchronize()
+    assert held - mx.get_active_memory() < own + (batch - own) // 2
 
 
 def test_inkling2_restored_state_decodes_and_joins_like_the_live_one():
@@ -1804,8 +1848,10 @@ def test_inkling2_thinking_switch_reaches_the_template_effort(kwargs, effort):
 
 
 @pytest.mark.parametrize("engine", ["text", "vlm"])
-def test_inkling2_keeps_dense_kv_when_kv_quantization_is_on(mock_tokenizer, engine):
-    """Its attention reads dense keys: a packed cache fails on the first forward."""
+@pytest.mark.parametrize("scheme, eligible", [("affine8", True), ("affine4", False)])
+def test_inkling2_kv_quantization_takes_affine8_caches_only(
+    mock_tokenizer, engine, scheme, eligible
+):
     from types import SimpleNamespace
 
     from omlx.models.vlm import VLMModelAdapter
@@ -1816,8 +1862,8 @@ def test_inkling2_keeps_dense_kv_when_kv_quantization_is_on(mock_tokenizer, engi
         model = VLMModelAdapter(SimpleNamespace(language_model=model))
     scheduler = Scheduler(model=model, tokenizer=mock_tokenizer)
     scheduler._turboquant_kv_bits = 8.0
-    scheduler._turboquant_kv_scheme = "affine8"
-    assert not scheduler._turboquant_eligible(model.make_cache())
+    scheduler._turboquant_kv_scheme = scheme
+    assert scheduler._turboquant_eligible(model.make_cache()) is eligible
 
 
 def test_inkling2_varloop_single_pass_and_dspark_visit_guard(tmp_path):
@@ -1968,6 +2014,141 @@ def test_inkling2_flash_decode_rows_have_the_bits_of_one_row_calls(
             assert mx.array_equal(block[row : row + 1, :, pos : pos + 1], step)
 
 
+@pytest.mark.parametrize("window", [0, 32])
+@pytest.mark.parametrize("length", [2, 8])
+def test_inkling2_lone_verify_rows_have_the_bits_of_their_decode_steps(
+    window, length, monkeypatch
+):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    _small_decode_chunks(monkeypatch, kernels)
+    keys = 300
+    q, k, v, rel, sink = _decode_attention_case(1, 6, 2, length, keys, 32, mx.bfloat16)
+    scale = q.shape[-1] ** -0.5
+    block = kernels.banded_sink_attention(
+        q, k, v, rel, sink, scale=scale, window=window
+    )
+    for pos in range(length):
+        end = keys - length + 1 + pos
+        step = kernels.gqa_flash_decode_attention(
+            q[:, :, pos : pos + 1],
+            k[:, :, :end],
+            v[:, :, :end],
+            rel[:, pos : pos + 1],
+            sink[:, pos : pos + 1],
+            scale=scale,
+            window=window,
+        )
+        assert mx.array_equal(block[:, :, pos : pos + 1], step)
+    shared = "flash_verify_window_rows_part" if window else "flash_verify_rows_part"
+    assert shared in kernels._decode_parts
+
+
+@pytest.mark.parametrize("heads, length", [(6, 8), (16, 16)])
+@pytest.mark.parametrize("dim", [64, 128])
+def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(
+    dim, heads, length, monkeypatch
+):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    _small_decode_chunks(monkeypatch, kernels)
+    keys, pads, tails = 300, [0, 113], [0, 3]
+    q, k, v, rel, sink = _decode_attention_case(
+        2, heads, 2, length, keys, 32, mx.bfloat16, dim
+    )
+    cache = Affine8KVCache(bits=8)
+    cache.update_and_fetch(k, v)
+    ks, vs = cache.state
+
+    def state(st, rows, lo, hi):
+        return SimpleNamespace(
+            indices=st.indices[rows, :, lo:hi],
+            norms=st.norms[rows, :, lo:hi],
+            shape=(1, 2, hi - lo, 0),
+        )
+
+    scale = q.shape[-1] ** -0.5
+    whole = SimpleNamespace(indices=ks.indices, norms=ks.norms, shape=(2, 2, keys, 0))
+    values = SimpleNamespace(indices=vs.indices, norms=vs.norms, shape=(2, 2, keys, 0))
+    block = kernels.gqa_flash_decode_attention_q8(
+        q,
+        whole,
+        values,
+        rel,
+        sink,
+        scale=scale,
+        window=0,
+        left_padding=mx.array(pads, dtype=mx.int32),
+        tails=tails,
+    )
+    nax = dim == 128 and heads == 6 and kernels.is_nax_available()
+    shared = "flash_decode_part_q8_nax" if nax else "flash_verify_rows_part_q8"
+    assert shared in kernels._decode_parts
+    for row, (pad, tail) in enumerate(zip(pads, tails)):
+        rows = slice(row, row + 1)
+        for pos in range(length):
+            end = keys - tail - length + 1 + pos
+            step = kernels.gqa_flash_decode_attention_q8(
+                q[rows, :, pos : pos + 1],
+                state(ks, rows, pad, end),
+                state(vs, rows, pad, end),
+                rel[rows, pos : pos + 1],
+                sink[rows, pos : pos + 1],
+                scale=scale,
+                window=0,
+            )
+            assert mx.array_equal(block[rows, :, pos : pos + 1], step)
+        end = keys - tail
+        ref = kernels._masked_attention(
+            q[rows].astype(mx.float32),
+            cache.key_codec.dequantize_rotated(state(ks, rows, pad, end), mx.float32),
+            cache.value_codec.dequantize_rotated(state(vs, rows, pad, end), mx.float32),
+            rel[rows].astype(mx.float32),
+            sink[rows].astype(mx.float32),
+            scale,
+            0,
+            None,
+        )
+        err = mx.abs(block[rows].astype(mx.float32) - ref).max().item()
+        assert err < 1e-2 * mx.abs(ref).max().item()
+
+
+@pytest.mark.parametrize("length", [1, 4])
+def test_inkling2_affine8_rows_attend_over_the_codes_in_place(length, monkeypatch):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    _small_decode_chunks(monkeypatch, kernels)
+    attn = SimpleNamespace(scale=64**-0.5, window=0, _long_attention=lambda *args: None)
+    rows = []
+    for keys in (300, 170):
+        cache = Affine8KVCache(bits=8)
+        _, k, v, _, _ = _decode_attention_case(1, 6, 2, 1, keys, 32, mx.bfloat16)
+        cache.update_and_fetch(k, v)
+        rows.append(cache)
+    batch = type(rows[0]).merge(rows)
+    batch.trim_rows([0, 3])
+    q, k, v, rel, sink = _decode_attention_case(
+        2, 6, 2, length, length, 32, mx.bfloat16
+    )
+    alone = [batch.extract(i) for i in range(2)]
+    aligned = type(rows[0]).merge([batch.extract(i) for i in range(2)])
+
+    def no_copy(*args):
+        raise AssertionError("decode-sized blocks dequantized the cache")
+
+    monkeypatch.setattr(Affine8Codec, "dequantize_rotated", no_copy)
+    got = inkling2_model.Inkling2Attention.attend(attn, q, k, v, rel, sink, batch)
+    monkeypatch.undo()
+    _small_decode_chunks(monkeypatch, kernels)
+    for i, cache in enumerate(alone):
+        rest = (x[i : i + 1] for x in (q, k, v, rel, sink))
+        one = inkling2_model.Inkling2Attention.attend(attn, *rest, cache)
+        assert mx.array_equal(got[i : i + 1], one)
+    monkeypatch.setattr(kernels, "q8_decode_ok", lambda *args: False)
+    copied = inkling2_model.Inkling2Attention.attend(attn, q, k, v, rel, sink, aligned)
+    err = mx.abs(got.astype(mx.float32) - copied.astype(mx.float32)).max()
+    assert err.item() < 1e-2 * mx.abs(copied.astype(mx.float32)).max().item()
+
 
 @pytest.mark.parametrize("length", [1, 4])
 @pytest.mark.parametrize("window, pad", [(0, 0), (0, 7), (32, 0), (32, 280)])
@@ -2096,6 +2277,43 @@ def test_inkling2_attn_res_fused_falls_back_when_threadgroup_rejected(monkeypatc
     monkeypatch.setattr(kernels, "_launch_ok", {})
     out = kernels.attn_res_fused(*args, **kwargs)
     assert out is not None
+
+
+def test_inkling2_attn_res_fused_keeps_the_looped_rms_norm_bits():
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    hidden = 4608
+    mx.random.seed(6)
+    blocks = [
+        mx.fast.rms_norm(mx.random.normal((1, 3, hidden)), None, 1e-6)
+        for _ in range(8)
+    ]
+    query = mx.random.normal((3, hidden))
+    weight = 1.0 + 0.1 * mx.random.normal((3, hidden))
+    mx.eval(blocks, query, weight)
+    scale = hidden**-0.5
+
+    def fused(h):
+        return kernels.attn_res_fused(
+            blocks,
+            h,
+            query,
+            scale,
+            unit_eps=1e-6,
+            norm_weight=weight,
+            norm_eps=1e-6,
+            out_dtype=h.dtype,
+            want_partial=True,
+        )
+
+    def reference(h):
+        h_n = mx.fast.rms_norm(h.astype(mx.float32), None, 1e-6)
+        mixed = kernels.attn_res_mix(blocks, h_n, query, scale)
+        normed = [mx.fast.rms_norm(mixed[:, :, i], weight[i], 1e-6) for i in range(3)]
+        return mx.stack(normed).astype(h.dtype), h_n
+
+    h = (mx.random.normal((1, 3, hidden)) * 2).astype(mx.bfloat16)
+    _assert_bits(fused, reference, (h,))
 
 
 def test_inkling2_dspark_fold_dequantizes_the_head_in_chunks():
