@@ -30,6 +30,8 @@ import numpy as np
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from ...custom_kernels.nax import is_nax_available
+from ...custom_kernels.quant_matmul import fast as quant_fast
 from .. import row_exact_gemv
 from ..moe_verify_gather import pair_order
 from ..qwen35_verify_qmm import is_row_exact_armed
@@ -362,7 +364,23 @@ class ExpertProj(nn.Module):
             return None
         return self.global_scale[idx] * (1.0 / _NVFP4_DENOMINATOR)
 
+    def _native_sorted_gather(self, x, idx) -> bool:
+        # mlx: gather_qmm takes its sorted kernel from 16 pairs and 4 per expert.
+        min_pairs = max(16, verify_experts.PAIRS_PER_EXPERT * self.weight.shape[0])
+        return (
+            mx.default_device() == mx.gpu
+            and self.mode == "nvfp4"
+            and x.dtype == mx.bfloat16
+            and not is_nax_available()
+            and x.shape[-1] % 32 == 0
+            and self.weight.shape[-2] % 32 == 0
+            and idx.size >= min_pairs
+            and quant_fast.has_symbol("nvfp4_gather_qmm_rhs")
+        )
+
     def __call__(self, x, idx, sorted_indices):
+        if sorted_indices and self._native_sorted_gather(x, idx):
+            return quant_fast.nvfp4_gather_qmm_rhs(x, self.weight, self.scales, idx)
         extra = {}
         if self.scales_in_kernel(x.dtype):
             extra["global_scale"] = self.global_scale

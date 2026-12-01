@@ -11,6 +11,7 @@ from ...custom_kernels.nax import is_nax_available
 from ...utils import nax_attention
 from ..qwen35_verify_qmm import is_row_exact_armed
 from . import verify_attention
+from .fused import _THREADGROUP_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,37 @@ inline float omlx_inkling2_rms_inv(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return inv_mean[0];
 }
+
+template <uint KV>
+inline float omlx_inkling2_rms_inv(
+    thread float (&acc)[KV],
+    uint stride,
+    threadgroup float* local_sums,
+    threadgroup float* inv_mean,
+    uint lane,
+    uint sg,
+    float width,
+    float eps) {
+    if (sg == 0) {
+        local_sums[lane] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 0; k < KV; ++k) {
+        const float s = simd_sum(acc[k]);
+        if (lane == 0) {
+            local_sums[k * stride + sg] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float t = simd_sum(local_sums[lane]);
+        if (lane == 0) {
+            inv_mean[0] = metal::precise::rsqrt(t / width + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return inv_mean[0];
+}
 """
 _attn_res_fused_kernels: dict = {}
 
@@ -226,26 +258,29 @@ def _attn_res_fused_kernel(
     if norm:
         output = f"""
     for (uint qi = 0; qi < Q; ++qi) {{
-        float mv[4];
-        float macc = 0.0f;
-        if (tid < TGR) {{
-            for (uint i = 0; i < 4; ++i) {{
-                const uint h = tid * 4 + i;
-                if (h < H) {{
+        float mv[KV * RV];
+        float macc[KV];
+        for (uint k = 0; k < KV; ++k) {{
+            const uint v = k * TT + tid;
+            macc[k] = 0.0f;
+            for (uint i = 0; i < RV; ++i) {{
+                const uint h = (i / 4 * TGR + v) * 4 + i % 4;
+                if (v < TGR && h < H) {{
 {loads("h")}
-                    mv[i] = {mix};
+                    mv[k * RV + i] = {mix};
                 }} else {{
-                    mv[i] = 0.0f;
+                    mv[k * RV + i] = 0.0f;
                 }}
-                macc = metal::fma(mv[i], mv[i], macc);
+                macc[k] = metal::fma(mv[k * RV + i], mv[k * RV + i], macc[k]);
             }}
         }}
-        const float inv = omlx_inkling2_rms_inv(macc, local_sums, inv_mean, lane, sg, width, eps[1]);
-        if (tid < TGR) {{
-            for (uint i = 0; i < 4; ++i) {{
-                const uint h = tid * 4 + i;
-                if (h < H) {{
-                    const T o = T(norm_w[qi * H + h] * (mv[i] * inv));
+        const float inv = omlx_inkling2_rms_inv(macc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[1]);
+        for (uint k = 0; k < KV; ++k) {{
+            const uint v = k * TT + tid;
+            for (uint i = 0; i < RV; ++i) {{
+                const uint h = (i / 4 * TGR + v) * 4 + i % 4;
+                if (v < TGR && h < H) {{
+                    const T o = T(norm_w[qi * H + h] * (mv[k * RV + i] * inv));
                     out[((size_t)qi * gsize + row) * H + h] = o;
 {f32_store}
                 }}
@@ -264,6 +299,8 @@ def _attn_res_fused_kernel(
 """
     source = f"""
     constexpr uint NS = {nsrc};
+    constexpr uint KV = (TGR + TT - 1) / TT;
+    constexpr uint RV = (H + TGR * 4 - 1) / (TGR * 4) * 4;
     const uint row = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
@@ -276,21 +313,24 @@ def _attn_res_fused_kernel(
     threadgroup float local_sums[32];
     threadgroup float inv_mean[1];
     {{
-        float xv[4];
-        float acc = 0.0f;
-        if (tid < TGR) {{
-            for (uint i = 0; i < 4; ++i) {{
-                const uint h = tid * 4 + i;
-                xv[i] = h < H ? float(partial[base + h]) : 0.0f;
-                acc = metal::fma(xv[i], xv[i], acc);
+        float xv[KV * RV];
+        float acc[KV];
+        for (uint k = 0; k < KV; ++k) {{
+            const uint v = k * TT + tid;
+            acc[k] = 0.0f;
+            for (uint i = 0; i < RV; ++i) {{
+                const uint h = (i / 4 * TGR + v) * 4 + i % 4;
+                xv[k * RV + i] = v < TGR && h < H ? float(partial[base + h]) : 0.0f;
+                acc[k] = metal::fma(xv[k * RV + i], xv[k * RV + i], acc[k]);
             }}
         }}
-        const float inv = omlx_inkling2_rms_inv(acc, local_sums, inv_mean, lane, sg, width, eps[0]);
-        if (tid < TGR) {{
-            for (uint i = 0; i < 4; ++i) {{
-                const uint h = tid * 4 + i;
-                if (h < H) {{
-                    const float pv = 1.0f * (xv[i] * inv);
+        const float inv = omlx_inkling2_rms_inv(acc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[0]);
+        for (uint k = 0; k < KV; ++k) {{
+            const uint v = k * TT + tid;
+            for (uint i = 0; i < RV; ++i) {{
+                const uint h = (i / 4 * TGR + v) * 4 + i % 4;
+                if (v < TGR && h < H) {{
+                    const float pv = 1.0f * (xv[k * RV + i] * inv);
                     ps[h] = pv;
 {p_store}
                 }}
@@ -376,10 +416,13 @@ def attn_res_fused(
     norm = norm_weight is not None
     tgr = _rms_threads(hidden)
     threads = max(tgr, _ATTN_RES_TG)
+    # mlx: rms_norm loops over rows above 4096 values with 1024 threads.
+    if tgr > 1024:
+        tgr, threads = 1024, _ATTN_RES_TG
+    tg_bytes = 4 * (hidden + (len(blocks) + 1) * nq * _ATTN_RES_TG // 32 + 33)
     if (
         mx.default_device() != mx.gpu
-        or threads > 1024
-        or hidden * 4 > 16384
+        or tg_bytes > _THREADGROUP_BYTES
         or any(x.dtype != mx.float32 for x in blocks)
         or query.dtype != mx.float32
         or (norm and norm_weight.dtype != mx.float32)
@@ -431,6 +474,7 @@ def attn_res_fused(
         ("Q", nq),
         ("TGM", _ATTN_RES_TG),
         ("TGR", tgr),
+        ("TT", threads),
     ]
     if norm:
         template.append(("T", out_type))

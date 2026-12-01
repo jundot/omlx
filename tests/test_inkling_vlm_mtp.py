@@ -2058,6 +2058,43 @@ def test_inkling2_attn_res_fused_falls_back_when_threadgroup_rejected(monkeypatc
     assert out is not None
 
 
+def test_inkling2_attn_res_fused_keeps_the_looped_rms_norm_bits():
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    hidden = 4608
+    mx.random.seed(6)
+    blocks = [
+        mx.fast.rms_norm(mx.random.normal((1, 3, hidden)), None, 1e-6)
+        for _ in range(8)
+    ]
+    query = mx.random.normal((3, hidden))
+    weight = 1.0 + 0.1 * mx.random.normal((3, hidden))
+    mx.eval(blocks, query, weight)
+    scale = hidden**-0.5
+
+    def fused(h):
+        return kernels.attn_res_fused(
+            blocks,
+            h,
+            query,
+            scale,
+            unit_eps=1e-6,
+            norm_weight=weight,
+            norm_eps=1e-6,
+            out_dtype=h.dtype,
+            want_partial=True,
+        )
+
+    def reference(h):
+        h_n = mx.fast.rms_norm(h.astype(mx.float32), None, 1e-6)
+        mixed = kernels.attn_res_mix(blocks, h_n, query, scale)
+        normed = [mx.fast.rms_norm(mixed[:, :, i], weight[i], 1e-6) for i in range(3)]
+        return mx.stack(normed).astype(h.dtype), h_n
+
+    h = (mx.random.normal((1, 3, hidden)) * 2).astype(mx.bfloat16)
+    _assert_bits(fused, reference, (h,))
+
+
 def test_inkling2_dspark_fold_dequantizes_the_head_in_chunks():
     # Two 16384-row chunks of a quantized head give the folded bits of the
     # whole-matrix dequantize.
