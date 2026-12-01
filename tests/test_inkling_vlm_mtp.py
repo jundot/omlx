@@ -26,6 +26,7 @@ from omlx.patches.moe_expert_offload import (
     materialize_offload_state,
     moe_offload_stats,
 )
+from omlx.patches.moe_routes import sort_routes
 from omlx.patches.qwen35_verify_qmm import (
     apply_verify_qmm_patch,
     set_verify_qmm_armed,
@@ -1151,9 +1152,6 @@ def test_inkling2_conv_kernels_keep_the_reference_bits(dtype):
 
 
 def test_inkling2_moe_conv_reads_expert_ordered_outputs_in_place():
-    from omlx.patches.inkling2 import kernels
-    from omlx.patches.moe_routes import sort_routes
-
     if mx.default_device() != mx.gpu:
         pytest.skip("Metal kernels")
     mx.random.seed(5)
@@ -1249,12 +1247,9 @@ def test_inkling2_compiled_tails_keep_the_eager_bits():
 
 
 def test_inkling2_output_gate_kernel_keeps_the_mlx_bits():
-    from omlx.patches.inkling2 import kernels
-
     if mx.default_device() != mx.gpu:
         pytest.skip("Metal kernels")
     mx.random.seed(11)
-    # Release global-visit heads; the gate is a column slice of q_proj.
     heads, dim, length = 24, 128, 300
     out = (mx.random.normal((1, heads, length, dim)) * 3).astype(mx.bfloat16)
     proj = (mx.random.normal((1, length, 3 * heads * dim)) * 6).astype(mx.bfloat16)

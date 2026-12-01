@@ -1784,8 +1784,6 @@ def qkv_post(q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau, heads, kv_heads
     )
 
 
-# One thread per output element: the head-major attention output transposed
-# to token-major and gated, in the FP32 ops of the MLX path (MLX's Sigmoid).
 _OUTPUT_GATE_SOURCE = """
     const int c = thread_position_in_grid.x;
     const int t = thread_position_in_grid.y;

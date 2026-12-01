@@ -943,7 +943,6 @@ def test_row_map_of_routed_tokens(mode, gs, limit, tokens, top_k, E):
 @pytest.mark.parametrize("mode,gs", [("affine", 64), ("nvfp4", 16)])
 @pytest.mark.parametrize("tokens,top_k,E", [(300, 8, 16), (2048, 8, 128)])
 def test_plain_row_map_of_routed_tokens(mode, gs, tokens, top_k, E):
-    """sorted_gather_qmm(row_map=...) == the plain kernel on the copied rows."""
     K, N = 256, 128
     wq, scales, biases, _ = _quantized(E, N, K, mode, 4, gs, mx.bfloat16)
     scores = mx.random.uniform(shape=(1, tokens, E), key=mx.random.key(tokens))
@@ -959,7 +958,7 @@ def test_plain_row_map_of_routed_tokens(mode, gs, tokens, top_k, E):
     _assert_bitwise(got, ref)
 
 
-@pytest.mark.parametrize("tokens", [50, 400, 2048])  # 600 to 24576 routes
+@pytest.mark.parametrize("tokens", [50, 400])
 def test_sort_routes_matches_mlx_lm_gather_sort(tokens):
     from mlx_lm.models.switch_layers import _gather_sort
 

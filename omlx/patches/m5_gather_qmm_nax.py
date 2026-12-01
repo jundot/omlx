@@ -1122,7 +1122,6 @@ _MM_SOURCE_TMPL = """
 
 
 def _mm_source(q_type: str, q_init: str, mapped: bool) -> str:
-    # Mapped kernels read the sorted rows through the ``rmap`` input.
     return _MM_SOURCE_TMPL.format(
         q_type=q_type,
         q_init=q_init,
@@ -1407,9 +1406,6 @@ def _get_act_kernel(kind: str):
 
 
 def _get_kernel(kind: str):
-    """Build (once) the ``scan``, ``affine`` or ``fp`` kernel object, its
-    row-mapped variant (``*_map``), and the ``*_act`` / ``fp_oai`` epilogue
-    variants."""
     global _header_failed
     if kind.removesuffix("_map").endswith(("_act", "_oai")):
         return _get_act_kernel(kind)
@@ -1591,12 +1587,6 @@ def _launch(
     up=None,
     expert_scales=None,
 ):
-    """Tile pre-pass + matmul. ``epi`` > 0 runs the activation epilogue on
-    the ``[gate; up]`` rows of ``w`` (``N % 64 == 0``) and returns
-    ``[M, 1, N / 2]``; with it, ``row_map`` reads the sorted rows as
-    ``x[row_map]`` in place (without it too). ``_EPI_OAI`` takes the gate rows in ``w`` and the
-    up operand in ``up`` = ``(w, scales)``, ``limit`` = ``(alpha, limit,
-    beta)`` and ``expert_scales`` = ``(gate, up)``."""
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
     if row_map is not None and not epi and kind not in ("affine", "fp"):
@@ -1958,9 +1948,6 @@ def _self_test_act_map(key: tuple) -> Optional[bool]:
 
 
 def _self_test_map(key: tuple) -> bool | None:
-    """The row-mapped plain kernel (``key`` = the ``_self_test`` key +
-    ``("map",)``) against the same kernel on the materialised rows
-    ``x[row_map]``, bitwise, on a scrambled map."""
     dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
     n = 128 if align_n else 96
     k = _canary_k(plan, align_k)

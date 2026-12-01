@@ -357,11 +357,8 @@ class ExpertProj(nn.Module):
         return self.global_scale[idx] * (1.0 / _NVFP4_DENOMINATOR)
 
     def __call__(self, x, idx, sorted_indices, token_rows=None):
-        """``token_rows`` = ``(x_tok, row_map)`` with ``x == x_tok[row_map]``
-        lets the sorted kernel read the rows in place."""
         if token_rows is not None and not self.scales_in_kernel(x.dtype):
-            return sorted_gather_qmm_rows(
-                x,
+            out = sorted_gather_qmm_rows(
                 *token_rows,
                 self.weight,
                 self.scales,
@@ -371,6 +368,8 @@ class ExpertProj(nn.Module):
                 bits=self.bits,
                 mode=self.mode,
             )
+            if out is not None:
+                return out
         extra = {}
         if self.scales_in_kernel(x.dtype):
             extra["global_scale"] = self.global_scale
@@ -1195,7 +1194,6 @@ class Inkling2Layer(nn.Module):
         return residual, x, x32, s2
 
     def _post_mlp(self, residual, z, zw, s3, h, rows=None):
-        """``rows``: each route's row in ``z`` when ``z`` is in expert order."""
         conv = kernels.moe_short_conv(
             z, zw, self.mlp_conv, s3, self._conv_scale, residual, h.dtype, rows
         )
