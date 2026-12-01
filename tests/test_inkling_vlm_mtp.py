@@ -1979,8 +1979,6 @@ def test_inkling2_flash_decode_rows_have_the_bits_of_one_row_calls(
 def test_inkling2_lone_verify_rows_have_the_bits_of_their_decode_steps(
     window, length, monkeypatch
 ):
-    """A lone row's verify block stages each tile once for all positions and
-    every position keeps the bits of the decode kernel's step for its token."""
     if mx.default_device() != mx.gpu:
         pytest.skip("Metal kernel")
     _small_decode_chunks(monkeypatch, kernels)
@@ -2007,12 +2005,6 @@ def test_inkling2_lone_verify_rows_have_the_bits_of_their_decode_steps(
 
 
 def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(monkeypatch):
-    """Ragged, left-padded 8-bit verify rows share staged tiles and each
-    position keeps the bits of its own decode step."""
-    from types import SimpleNamespace
-
-    from omlx.affine4 import Affine8KVCache
-
     if mx.default_device() != mx.gpu:
         pytest.skip("Metal kernel")
     _small_decode_chunks(monkeypatch, kernels)
