@@ -688,6 +688,9 @@ class SSDPromptSnapshotStore:
             os.close(descriptor)
             _save_prompt_snapshot(temporary, wrapped)
             size = os.path.getsize(temporary)
+            if self.max_bytes is not None and size > self.max_bytes:
+                os.unlink(temporary)
+                return False
             os.replace(temporary, target)
         except OSError:
             # A transient disk problem: drop this snapshot, keep the store live.

@@ -461,6 +461,29 @@ def test_the_byte_budget_evicts_oldest_files(tmp_path):
     assert store.load(MODEL, [0, 1], 2) is None
 
 
+def test_oversized_snapshot_preserves_the_last_restorable_boundary(tmp_path):
+    cache = RotatingKVCache(max_size=8)
+    _feed(cache, 2)
+    tokens = [0, 1, 2, 3]
+    probe = SSDPromptSnapshotStore(tmp_path / "probe", step=2)
+    assert probe.put(MODEL, tokens[:2], [cache])
+
+    directory = tmp_path / "capped"
+    store = SSDPromptSnapshotStore(
+        directory, step=2, max_bytes=probe.nbytes, persistent=True
+    )
+    assert store.put(MODEL, tokens[:2], [cache])
+    _feed(cache, 2)
+    stored = store.put(MODEL, tokens, [cache])
+
+    reopened = SSDPromptSnapshotStore(
+        directory, step=2, max_bytes=probe.nbytes, persistent=True
+    )
+    assert reopened.present_boundaries(MODEL, tokens) == (2,)
+    assert reopened.load(MODEL, tokens, 2)[0].offset == 2
+    assert stored is False
+
+
 def test_two_ranks_keep_identical_keys_from_identical_requests(tmp_path):
     """Different layer slices, same keys: the emergent-consistency contract."""
 
