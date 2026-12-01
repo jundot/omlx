@@ -9,6 +9,9 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
+from omlx.custom_kernels.oqh import fast as oqh_fast  # noqa: E402
+from omlx.oqh.modules import OqhAffineSwitchLinear  # noqa: E402
+from omlx.oqh.runtime import _FusedSwitchGLU, _rebase  # noqa: E402
 from omlx.patches.deepseek_v4.switch_layers import (  # noqa: E402
     QuantizedSwitchLinear,
     SwitchGLU,
@@ -103,3 +106,36 @@ def test_short_verify_tail_updates_children_and_unloads(monkeypatch):
         del decoder
         gc.collect()
         assert owner() is None and child() is None
+
+
+def test_short_verify_graph_supports_oqh_affine_switch(monkeypatch):
+    monkeypatch.setattr(verify_dispatch, "eligible", lambda rows: 2 <= rows <= 6)
+    monkeypatch.setattr(oqh_fast, "is_native_available", lambda: True)
+
+    def oqh_fixture(bits, group_size, down_bits=None):
+        decoder = language.DecoderLayer.__new__(language.DecoderLayer)
+        nn.Module.__init__(decoder)
+        decoder._verify_moe_graph = None
+        moe = language.MoE.__new__(language.MoE)
+        nn.Module.__init__(moe)
+        switch = SwitchGLU.__new__(SwitchGLU)
+        nn.Module.__init__(switch)
+        for name in ("up_proj", "gate_proj", "down_proj"):
+            proj = OqhAffineSwitchLinear.__new__(OqhAffineSwitchLinear)
+            nn.Module.__init__(proj)
+            proj.bits = down_bits if (name == "down_proj" and down_bits is not None) else bits
+            proj.group_size = group_size
+            switch[name] = proj
+        _rebase(switch, _FusedSwitchGLU)
+        moe.switch_mlp = switch
+        decoder.mlp = moe
+        return decoder.eval()
+
+    sample = mx.ones((1, 6, 2), dtype=mx.bfloat16)
+    assert oqh_fixture(4, 64)._can_compile_moe(sample)
+    assert oqh_fixture(4, 128)._can_compile_moe(sample)
+    assert oqh_fixture(4, 128, down_bits=5)._can_compile_moe(sample)
+    assert not oqh_fixture(3, 64)._can_compile_moe(sample)
+
+    monkeypatch.setattr(oqh_fast, "is_native_available", lambda: False)
+    assert not oqh_fixture(4, 64)._can_compile_moe(sample)
