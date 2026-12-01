@@ -446,6 +446,7 @@ def quantize(
     imatrix_seq_length=512,
     preserve_ngram_table=False,
     hadamard=False,
+    on_output_created=None,
 ):
     from ...oq import (
         _OQ_BPW_TARGETS,
@@ -536,6 +537,8 @@ def quantize(
     if shutil.disk_usage(destination.parent).free < budget["tensor_bytes"] + 1024**3:
         raise OSError("Insufficient space for V4.1 export plus 1 GiB headroom")
     destination.mkdir()
+    if on_output_created is not None:
+        on_output_created()
     report = {
         **budget,
         "oq_level": oq_level,

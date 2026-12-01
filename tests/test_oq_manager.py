@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the OQManager admin component."""
 
+import asyncio
 import json
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -571,6 +573,86 @@ class TestOQManagerDtypeSupport:
 
         assert manager._tasks == {}
         assert not (root / "DeepSeek-V4-Flash-oQ4-fp16").exists()
+
+
+class TestOQManagerCancellation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("times_out", [False, True])
+    async def test_cancel_drains_writer_before_cleaning_and_releasing_job(
+        self, fp_model_dir, monkeypatch, times_out
+    ):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        source = fp_model_dir / "Llama-3B"
+        manager = OQManager([str(fp_model_dir)])
+
+        def quantize(_source, path, _level, _group_size, progress, *args, **kwargs):
+            output = Path(path)
+            output.mkdir()
+            on_output_created = kwargs.get("on_output_created")
+            if on_output_created is not None:
+                on_output_created()
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            output.mkdir(exist_ok=True)
+            (output / "partial.safetensors").write_bytes(b"partial")
+            progress("saving", 95.0)
+
+        monkeypatch.setattr("omlx.oq.quantize_oq_streaming", quantize)
+        monkeypatch.setattr("omlx.admin.oq_manager.HAS_MLX", False)
+        task = await manager.start_quantization(str(source), 4)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        worker = manager._active_tasks[task.task_id]
+
+        if times_out:
+            async def timeout_cancel(awaitable, timeout):
+                awaitable.cancel()
+                raise TimeoutError
+
+            with monkeypatch.context() as context:
+                context.setattr(asyncio, "wait_for", timeout_cancel)
+                assert await manager.cancel_quantization(task.task_id) is True
+        else:
+            cancellation = asyncio.create_task(manager.cancel_quantization(task.task_id))
+
+        cancel_requested = loop.create_future()
+        loop.call_soon(cancel_requested.set_result, None)
+        try:
+            await cancel_requested
+            assert manager.is_quantizing is True
+            assert manager.remove_task(task.task_id) is False
+            assert Path(task.output_path).is_dir()
+            with pytest.raises(ValueError, match="already (exists|in progress)"):
+                await manager.start_quantization(str(source), 4)
+        finally:
+            release.set()
+            if not times_out:
+                assert await asyncio.wait_for(cancellation, timeout=5) is True
+            await asyncio.wait_for(worker, timeout=5)
+
+        assert task.status == QuantStatus.CANCELLED
+        assert manager.is_quantizing is False
+        assert list(fp_model_dir.iterdir()) == [source]
+        retry = await manager.start_quantization(str(source), 4)
+        assert retry.status == QuantStatus.PENDING
+        assert await manager.cancel_quantization(retry.task_id) is True
+
+    @pytest.mark.asyncio
+    async def test_cancel_queued_job_keeps_output_that_it_did_not_create(
+        self, fp_model_dir
+    ):
+        manager = OQManager([str(fp_model_dir)])
+        task = await manager.start_quantization(str(fp_model_dir / "Llama-3B"), 4)
+        output = Path(task.output_path)
+        output.mkdir()
+        existing = output / "model.safetensors"
+        existing.write_bytes(b"another exporter")
+
+        assert await manager.cancel_quantization(task.task_id) is True
+
+        assert task.status == QuantStatus.CANCELLED
+        assert existing.read_bytes() == b"another exporter"
 
 
 class TestOQManagerProgress:

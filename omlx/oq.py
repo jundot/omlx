@@ -7387,6 +7387,8 @@ def quantize_oq_streaming(
     stream_calibration: bool | None = None,
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
+    *,
+    on_output_created: Callable[[], None] | None = None,
 ) -> None:
     """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
 
@@ -7468,6 +7470,7 @@ def quantize_oq_streaming(
             widths (see oqh.targets.reinvest), so the size stays the same.
             Implies the oQe calibration. It needs the original weights, so a
             source that only a proxy can calibrate is refused.
+        on_output_created: Callback after this export creates its output directory.
     """
     if oq_level not in OQ_LEVELS:
         raise ValueError(
@@ -7553,6 +7556,7 @@ def quantize_oq_streaming(
             progress_callback=progress_callback,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
+            on_output_created=on_output_created,
         )
     if (
         normalized_model_type in MLX_LM_TEXT_ONLY_MODEL_TYPES
@@ -7590,7 +7594,9 @@ def quantize_oq_streaming(
     if capture_skip:
         config["_oq_imatrix_capture_skip"] = capture_skip
 
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True)
+    if on_output_created is not None:
+        on_output_created()
 
     cb("loading", 5.0, "Reading model config")
 
