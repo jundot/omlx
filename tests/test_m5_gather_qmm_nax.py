@@ -939,7 +939,26 @@ def test_row_map_of_routed_tokens(mode, gs, limit, tokens, top_k, E):
     _assert_bitwise(got, ref)
 
 
-@pytest.mark.parametrize("tokens", [50, 400])  # 600 and 4800 routes
+@needs_nax
+@pytest.mark.parametrize("mode,gs", [("affine", 64), ("nvfp4", 16)])
+@pytest.mark.parametrize("tokens,top_k,E", [(300, 8, 16), (2048, 8, 128)])
+def test_plain_row_map_of_routed_tokens(mode, gs, tokens, top_k, E):
+    K, N = 256, 128
+    wq, scales, biases, _ = _quantized(E, N, K, mode, 4, gs, mx.bfloat16)
+    scores = mx.random.uniform(shape=(1, tokens, E), key=mx.random.key(tokens))
+    inds = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
+    h = (mx.random.normal((1, tokens, K), key=mx.random.key(1)) * 4.0).astype(
+        mx.bfloat16
+    )
+    x_tok, row_map, idx, _ = sort_routes(mx.expand_dims(h, (-2, -3)), inds)
+    kw = dict(group_size=gs, bits=4, mode=mode)
+    got = nax.sorted_gather_qmm(x_tok, wq, scales, biases, idx, row_map=row_map, **kw)
+    ref = nax.sorted_gather_qmm(x_tok[row_map], wq, scales, biases, idx, **kw)
+    assert got is not None and ref is not None
+    _assert_bitwise(got, ref)
+
+
+@pytest.mark.parametrize("tokens", [50, 400])
 def test_sort_routes_matches_mlx_lm_gather_sort(tokens):
     from mlx_lm.models.switch_layers import _gather_sort
 

@@ -332,7 +332,8 @@ def test_glm_direct_sparse_mla_uses_fork_default_threshold(monkeypatch):
         lambda name: name == "sparse_mla_attention",
     )
 
-    assert glm_moe_dsa_model._native_sparse_mla_default_min_k() == "11264"
+    assert glm_moe_dsa_model._native_sparse_mla_default_min_k(64) == "6144"
+    assert glm_moe_dsa_model._native_sparse_mla_default_min_k(32) == "11264"
 
 
 def test_glm_native_fused_kernels_match_reference(monkeypatch):
@@ -1003,14 +1004,14 @@ def test_glm_direct_sparse_mla_threshold_requires_native(monkeypatch):
         SimpleNamespace(has=lambda name: False),
     )
 
-    assert int(glm_moe_dsa._native_sparse_mla_default_min_k()) > 10**12
+    assert int(glm_moe_dsa._native_sparse_mla_default_min_k(64)) > 10**12
 
     monkeypatch.setattr(
         glm_moe_dsa,
         "glm_fast",
         SimpleNamespace(has=lambda name: name == "sparse_mla_attention"),
     )
-    assert glm_moe_dsa._native_sparse_mla_default_min_k() == "11264"
+    assert glm_moe_dsa._native_sparse_mla_default_min_k(32) == "11264"
 
 
 def test_glm_sparse_topk_mask_fallback_matches_pure_mlx():
