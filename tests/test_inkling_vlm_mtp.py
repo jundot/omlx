@@ -2004,18 +2004,17 @@ def test_inkling2_lone_verify_rows_have_the_bits_of_their_decode_steps(
     assert shared in kernels._decode_parts
 
 
+@pytest.mark.parametrize("heads, length", [(6, 8), (16, 16)])
 @pytest.mark.parametrize("dim", [64, 128])
 def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(
-    dim, monkeypatch
+    dim, heads, length, monkeypatch
 ):
-    from omlx.custom_kernels.nax import is_nax_available
-
     if mx.default_device() != mx.gpu:
         pytest.skip("Metal kernel")
     _small_decode_chunks(monkeypatch, kernels)
-    length, keys, pads, tails = 8, 300, [0, 113], [0, 3]
+    keys, pads, tails = 300, [0, 113], [0, 3]
     q, k, v, rel, sink = _decode_attention_case(
-        2, 6, 2, length, keys, 32, mx.bfloat16, dim
+        2, heads, 2, length, keys, 32, mx.bfloat16, dim
     )
     cache = Affine8KVCache(bits=8)
     cache.update_and_fetch(k, v)
@@ -2042,7 +2041,7 @@ def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(
         left_padding=mx.array(pads, dtype=mx.int32),
         tails=tails,
     )
-    nax = dim == 128 and is_nax_available()
+    nax = dim == 128 and heads == 6 and kernels.is_nax_available()
     shared = "flash_decode_part_q8_nax" if nax else "flash_verify_rows_part_q8"
     assert shared in kernels._decode_parts
     for row, (pad, tail) in enumerate(zip(pads, tails)):

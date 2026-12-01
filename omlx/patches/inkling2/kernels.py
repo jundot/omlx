@@ -1726,11 +1726,6 @@ _MPP_HEADER = """
 using namespace mpp::tensor_ops;
 """
 
-# The q8 part kernel on the tensor units (D = 128, full-attention rows), for
-# decode and verify alike: one simdgroup per 16 (position, head) rows, 32-key
-# tiles at the same absolute key positions as _DECODE_PART_SOURCE. A lane's 4
-# fragment columns are one code word; the key scale multiplies the score and
-# the value scale P, so tiles enter matmul2d as raw codes.
 _Q8_NAX_PART_SOURCE = """
     constexpr int BK = 32;
     constexpr float LOG2E = 1.4426950408889634f;
@@ -1819,8 +1814,9 @@ _Q8_NAX_PART_SOURCE = """
     const int vw = v_strides[3];
     const int top = lp + utop - 1;
     const bool sg_live = int(sg) * 16 < L * G;
+    const int d_start = max(d_begin, max(e_lo, 0) / BK * BK);
 
-    for (int d0 = d_begin; d0 < d_end && sg_live; d0 += BK) {
+    for (int d0 = d_start; d0 < d_end && sg_live; d0 += BK) {
         const device uint* kr[2][2];
         for (short tn = 0; tn < 2; ++tn) {
             for (short i = 0; i < 2; ++i) {
@@ -1930,7 +1926,6 @@ _Q8_NAX_PART_SOURCE = """
         if (!rok[i]) {
             continue;
         }
-        // A chunk past the row's keys leaves l == 0 and the fold skips it.
         const size_t slot = (((size_t)b * HQ + rh[i]) * L + rpos[i]) * NS + chunk;
         if (fn == 0) {
             part_m[slot] = m_run[i] == -INFINITY ? 0.0f : m_run[i];
@@ -2014,9 +2009,8 @@ def gqa_flash_decode_attention_q8(
     b, hq, length, d = q.shape
     hkv = k.indices.shape[1]
     g = hq // hkv
-    # Blocks of up to 7 16-row fragments (Q within the 32 KB of threadgroup
-    # memory) run on the tensor units, decode steps and verify blocks alike.
-    if is_nax_available() and not window and d == 128 and length * g <= 7 * 16:
+    # Metal: 32 KB of threadgroup memory holds Q for at most 7 16-row fragments.
+    if is_nax_available() and not window and d == 128 and max(length, 16) * g <= 7 * 16:
         return _q8_nax_attention(q, k, v, rel, sink, scale, left_padding, tails)
     return _flash_decode(
         _q8_part,
