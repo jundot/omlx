@@ -3088,7 +3088,7 @@ class Qwen4ExpGatedResidual(nn.Module):
         if (
             getattr(self, "_omlx_exact_hybrid_projection", False)
             and not target_verify
-            and hyper_input.shape == (1, 1, 10240)
+            and hyper_input.shape == (1, 1, self.hc_count * self.hidden_size)
             and hyper_input.dtype == self.hc_norm.weight.dtype
             and not get_mtp_runtime().enabled
         ):
@@ -3215,11 +3215,7 @@ def _can_fuse_hyper_connection(module: Qwen4ExpGatedResidual) -> bool:
 
 
 def _can_prepare_exact_hybrid(module: Qwen4ExpGatedResidual) -> bool:
-    if not (
-        module.hc_count == 4
-        and module.hidden_size == 2560
-        and module.hc_lowrank == 320
-    ):
+    if module.hc_count != 4:
         return False
     from .hc_projection import compatible_projections
 
