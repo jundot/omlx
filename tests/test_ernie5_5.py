@@ -39,6 +39,7 @@ from omlx.patches.ernie5_5.dspark import DSpark
 from omlx.patches.ernie5_5.language import HCAAttention, LanguageModel, MLAAttention
 from omlx.patches.ernie5_5.loading import _convert_shard, repack
 from omlx.patches.ernie5_5.model import Model
+from omlx.patches.ernie5_5.mtp import ReachDepthController
 from omlx.patches.ernie5_5.processing import Processor, TokenizedPrompt
 from omlx.patches.mimo_v2.decode_fast import combine_rms
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch, cache_rollback
@@ -1196,7 +1197,7 @@ def test_requests_verified_together_match_their_own_decode(overrides):
 def test_mla_verify_rows_match_their_decode_at_real_shape():
     mx.random.seed(4)
     attn = _real_shape_layer(MLAAttention(ModelConfig()))
-    lengths = (4300, 2100)
+    lengths = (4300, attn.indexer.topk + attn.indexer.window - 2)
     x = [mx.random.normal((1, n + 4, 4096)).astype(mx.bfloat16) for n in lengths]
 
     def prefill(i):
@@ -1226,18 +1227,24 @@ def test_mtp_generation_matches_greedy(monkeypatch):
     apply_pooling_cache_support()
     model = _small_model()
     lm = model.language_model
-    drafts, rollbacks = [], []
+    events = []
     forward, rollback = type(lm).dspark_forward, type(lm).mtp_partial_rollback
+    observe = ReachDepthController.observe
 
     def tracked_forward(self, *args, **kwargs):
-        drafts.append(1)
+        events.append("draft")
         return forward(self, *args, **kwargs)
 
+    def tracked_observe(self, *args, **kwargs):
+        events.append("observe")
+        return observe(self, *args, **kwargs)
+
     def tracked_rollback(self, *args):
-        rollbacks.append(args[1:])
+        events.append("rollback")
         return rollback(self, *args)
 
     monkeypatch.setattr(type(lm), "dspark_forward", tracked_forward)
+    monkeypatch.setattr(ReachDepthController, "observe", tracked_observe)
     monkeypatch.setattr(type(lm), "mtp_partial_rollback", tracked_rollback)
     prompt = mx.random.randint(0, 512, (250,), key=mx.random.key(1)).tolist()
 
@@ -1259,7 +1266,16 @@ def test_mtp_generation_matches_greedy(monkeypatch):
         return out
 
     assert generate(True) == generate(False)
-    assert drafts and rollbacks
+    assert events[:5] == ["draft", "observe", "draft", "rollback", "observe"]
+
+
+def test_depth_rule_follows_acceptance():
+    controller = ReachDepthController(7)
+    depths = [controller.cur]
+    for accepted in [7] * 8 + [0] * 12:
+        controller.observe(controller.cur, min(accepted, controller.cur), 0.01)
+        depths.append(controller.cur)
+    assert depths == [3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 3, 3, 3, 3, 3]
 
 
 def test_parked_decode_rebuilds_the_never_parked_draft_context():

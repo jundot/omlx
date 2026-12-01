@@ -10,10 +10,18 @@ import numpy as np
 import pytest
 from test_deepseek_v41 import write_checkpoint
 
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.engine.vlm import wire_moe_offload_slot_hooks
+from omlx.oqh import format as oqh_format
+from omlx.oqh import quantize as oqh_quantize
 from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.moe_offload import OffloadedExpert
+from omlx.patches.moe_offload_compat import moe_offload_compatibility
+
+_NEEDS_OQH = pytest.mark.skipif(
+    not oqh_fast.has_native(), reason="oQh kernels not built"
+)
 
 
 @pytest.mark.parametrize("converted", [False, True])
@@ -1174,3 +1182,106 @@ def test_resident_first_groups_restore_the_sorted_route_order(tmp_path, seed):
             assert disk.slots._ahead == {}
     finally:
         plan.close()
+
+
+def _convert_to_oqh(source, target, bits=3, block=128):
+    convert(source, target)
+    shards = sorted(target.glob("*.safetensors"))
+    tensors = {}
+    for shard in shards:
+        tensors.update(mx.load(str(shard)))
+    raw = json.loads((target / "config.json").read_text())
+    text = raw.get("text_config") or raw
+    layers, experts = text["n_layers"], text["n_routed_experts"]
+    converted = raw.setdefault("omlx_deepseek_v41", {})
+    quantized = dict(converted.get("quantized_modules") or {})
+    source_weights = mx.load(str(source / "model.safetensors"))
+    entries = {}
+    for layer in range(layers):
+        for proj in ("w1", "w3", "w2"):
+            width = source_weights[f"layers.{layer}.ffn.experts.0.{proj}.weight"].shape[
+                -1
+            ]
+            key = (
+                f"layers.{layer}.post"
+                if proj in ("w1", "w3")
+                else f"layers.{layer}.ffn.experts.w2"
+            )
+            signs = mx.array(oqh_format.make_signs(key, width)).astype(mx.float32)
+            stacked = mx.stack(
+                [
+                    source_weights[f"layers.{layer}.ffn.experts.{expert}.{proj}.weight"]
+                    for expert in range(experts)
+                ]
+            )
+            packed, rscale, _, _ = oqh_quantize.quantize(
+                stacked, mx.eye(width)[None], bits, signs, block
+            )
+            base = f"language_model.layers.{layer}.ffn.experts.{proj}"
+            tensors[f"{base}.weight"] = packed
+            tensors[f"{base}.rscale"] = rscale
+            tensors[f"{base}.oqh_signs"] = signs.reshape(-1, block)
+            for field in ("scales", "biases"):
+                tensors.pop(f"{base}.{field}", None)
+            quantized.pop(base, None)
+            entries[base] = {"bits": bits, "block": block}
+    converted["quantized_modules"] = quantized
+    raw["omlx_oqh"] = {"version": 1, "tensors": entries}
+    (target / "config.json").write_text(json.dumps(raw))
+    for shard in shards:
+        shard.unlink()
+    mx.save_safetensors(str(target / "model.safetensors"), tensors)
+    (target / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors" for key in tensors}})
+    )
+
+
+def _oqh_checkpoint(tmp_path):
+    overrides = dict(
+        dim=128, moe_inter_dim=128, n_routed_experts=8, n_activated_experts=2
+    )
+    source, _ = write_checkpoint(tmp_path, vision=False, **overrides)
+    target = tmp_path / "converted"
+    _convert_to_oqh(source, target)
+    return target
+
+
+def test_oqh_checkpoint_is_offload_eligible(tmp_path):
+    assert moe_offload_compatibility(_oqh_checkpoint(tmp_path)) == (True, "")
+
+
+@_NEEDS_OQH
+def test_oqh_checkpoint_loads_and_streams_its_experts(tmp_path):
+    target = _oqh_checkpoint(tmp_path)
+    resident, _ = load(target)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        disk, _ = executor.submit(
+            load, target, moe_expert_offload_resident_fraction=0.25
+        ).result()
+    plan = disk._moe_offload_plan
+    try:
+        assert plan.capacity == 2 and plan.count == 8
+        assert isinstance(disk.language_model.layers[0].ffn.experts, OffloadedExpert)
+        caches = [model.language_model.make_cache() for model in (resident, disk)]
+        for ids in (mx.array([[3, 4] * 17]), mx.array([[6, 7]])):
+            out = [
+                model(ids, cache=cache)
+                for model, cache in zip((resident, disk), caches)
+            ]
+            mx.eval(out)
+            np.testing.assert_allclose(
+                out[0].astype(mx.float32),
+                out[1].astype(mx.float32),
+                rtol=1e-3,
+                atol=1e-3,
+            )
+        out = [
+            model(mx.array([[5]]), cache=cache)
+            for model, cache in zip((resident, disk), caches)
+        ]
+        mx.eval(out)
+        assert bool(mx.array_equal(out[0], out[1]))
+        assert disk.language_model.layers[0].ffn.experts.slots.misses >= 2
+    finally:
+        resident.close()
+        disk.close()
