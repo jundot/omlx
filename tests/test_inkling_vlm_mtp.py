@@ -2004,12 +2004,18 @@ def test_inkling2_lone_verify_rows_have_the_bits_of_their_decode_steps(
     assert shared in kernels._decode_parts
 
 
-def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(monkeypatch):
+@pytest.mark.parametrize("heads, length", [(6, 8), (16, 16)])
+@pytest.mark.parametrize("dim", [64, 128])
+def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(
+    dim, heads, length, monkeypatch
+):
     if mx.default_device() != mx.gpu:
         pytest.skip("Metal kernel")
     _small_decode_chunks(monkeypatch, kernels)
-    length, keys, pads, tails = 8, 300, [0, 113], [0, 3]
-    q, k, v, rel, sink = _decode_attention_case(2, 6, 2, length, keys, 32, mx.bfloat16)
+    keys, pads, tails = 300, [0, 113], [0, 3]
+    q, k, v, rel, sink = _decode_attention_case(
+        2, heads, 2, length, keys, 32, mx.bfloat16, dim
+    )
     cache = Affine8KVCache(bits=8)
     cache.update_and_fetch(k, v)
     ks, vs = cache.state
@@ -2035,7 +2041,9 @@ def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(monkey
         left_padding=mx.array(pads, dtype=mx.int32),
         tails=tails,
     )
-    assert "flash_verify_rows_part_q8" in kernels._decode_parts
+    nax = dim == 128 and heads == 6 and kernels.is_nax_available()
+    shared = "flash_decode_part_q8_nax" if nax else "flash_verify_rows_part_q8"
+    assert shared in kernels._decode_parts
     for row, (pad, tail) in enumerate(zip(pads, tails)):
         rows = slice(row, row + 1)
         for pos in range(length):
@@ -2050,6 +2058,19 @@ def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(monkey
                 window=0,
             )
             assert mx.array_equal(block[rows, :, pos : pos + 1], step)
+        end = keys - tail
+        ref = kernels._masked_attention(
+            q[rows].astype(mx.float32),
+            cache.key_codec.dequantize_rotated(state(ks, rows, pad, end), mx.float32),
+            cache.value_codec.dequantize_rotated(state(vs, rows, pad, end), mx.float32),
+            rel[rows].astype(mx.float32),
+            sink[rows].astype(mx.float32),
+            scale,
+            0,
+            None,
+        )
+        err = mx.abs(block[rows].astype(mx.float32) - ref).max().item()
+        assert err < 1e-2 * mx.abs(ref).max().item()
 
 
 @pytest.mark.parametrize("length", [1, 4])
