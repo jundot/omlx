@@ -20,8 +20,11 @@ from mlx_vlm.turboquant import (
     _unpack_lowbit,
 )
 
+from .custom_kernels.nax import is_nax_available
 from .turboquant_kv import BatchTurboQuantKVCache, _growth_step
+from .utils import affine8_tile_attention as tile
 from .utils.fatal import is_command_buffer_error
+from .utils.hardware import get_gpu_core_count
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,100 @@ _MAX_SCORE_ELEMENTS = 16 * 1024 * 1024
 _NATIVE_LAUNCHABLE = {}
 _FUSED_QUANTIZE_LAUNCHABLE = {}
 _DEQUANTIZE_LAUNCHABLE = {}
+
+
+# Speculative verify and short tails (2-16 causal rows) over a long affine8 history
+# at head dim 256 run on the tensor-op tile (omlx/utils/affine8_tile_attention.py).
+# Rows past one tile run as more tiles, which pay off only on longer histories.
+_TILE_MIN_KEYS = 16384
+_TILE_TWO_TILE_MIN_KEYS = 32768
+_TILE_MAX_ROWS = 16
+# Query heads per KV head with tests and measured numbers on this route.
+_TILE_GROUPS = (6, 8)
+_TILE_LAUNCHABLE = {}
+
+
+@lru_cache(maxsize=1)
+def _gpu_cores() -> int | None:
+    return get_gpu_core_count()
+
+
+def _tile_attention_available() -> bool:
+    return mx.default_device() == mx.gpu and is_nax_available()
+
+
+def _tile_verify_attention(cache, queries, keys_state, values_state, scale, mask):
+    """2-16 causal rows at the end of a long affine8 history, batch 1; None otherwise.
+
+    The first launch of each signature is evaluated; a launch error turns that
+    signature off and the caller runs the current route.
+    """
+    ks, vs = keys_state, values_state
+    if not (
+        isinstance(ks, TurboQuantMSEState)
+        and isinstance(vs, TurboQuantMSEState)
+        and isinstance(cache.key_codec, Affine8Codec)
+        and isinstance(cache.value_codec, Affine8Codec)
+        and cache.key_codec.dim == 256
+        and cache.value_codec.dim == 256
+        and ks.indices.ndim == 4
+    ):
+        return None
+    batch, heads, rows, _ = queries.shape
+    _, kv_heads, tokens, _ = ks.indices.shape
+    if (
+        batch != 1
+        or queries.dtype != mx.bfloat16
+        or not kv_heads
+        or heads % kv_heads
+        or heads // kv_heads not in _TILE_GROUPS
+        or not 2 <= rows <= _TILE_MAX_ROWS
+        or tokens < _TILE_MIN_KEYS
+    ):
+        return None
+    group = heads // kv_heads
+    per_tile = tile.tile_rows(rows, group)
+    tiles = -(-rows // per_tile)
+    if (tiles > 1 and tokens < _TILE_TWO_TILE_MIN_KEYS) or mask != "causal":
+        return None
+    split = tile.verify_splits(tokens, kv_heads * tiles, _gpu_cores(), rows=rows)
+    if split is None:
+        return None
+    if not (
+        ks.indices.dtype == mx.uint32
+        and vs.indices.dtype == mx.uint32
+        and vs.indices.shape == ks.indices.shape
+        and ks.norms.shape == ks.indices.shape[:3]
+        and vs.norms.shape == ks.norms.shape
+        and ks.norms.dtype in (mx.float16, mx.float32)
+        and vs.norms.dtype == ks.norms.dtype
+    ):
+        return None
+    # Left padding or ragged row ends turn the mask into an array: not this route.
+    if cache._attention_mask(mask, rows, tokens) != "causal":
+        return None
+    signature = (group, per_tile, str(ks.norms.dtype))
+    if _TILE_LAUNCHABLE.get(signature) is False:
+        return None
+    try:
+        rotated = tile.verify(
+            cache.key_codec.prepare_queries(queries), ks, vs, scale, split=split
+        )
+        output = cache.value_codec._rotate_inverse(rotated).astype(queries.dtype)
+        if signature not in _TILE_LAUNCHABLE:
+            mx.eval(output)
+            _TILE_LAUNCHABLE[signature] = True
+            logger.info("Affine8 tile verify attention active (%s)", signature)
+        return output
+    except (RuntimeError, ValueError) as error:
+        if is_command_buffer_error(error):
+            raise
+        _TILE_LAUNCHABLE[signature] = False
+        logger.warning(
+            "Affine8 tile verify attention unavailable for %s; using the current route",
+            signature,
+        )
+        return None
 
 
 @cache
@@ -1419,6 +1516,12 @@ class Affine4KVCache(TurboQuantKVCache):
             )
         if self.key_codec is None or self.value_codec is None:
             self.rebuild_codecs(keys_state, values_state)
+        if sinks is None and _tile_attention_available():
+            output = _tile_verify_attention(
+                self, queries, keys_state, values_state, scale, mask
+            )
+            if output is not None:
+                return output
         output = _native_attention(
             self, queries, keys_state, values_state, scale, mask, sinks
         )

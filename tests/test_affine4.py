@@ -21,6 +21,7 @@ from omlx.affine4 import (
 )
 from omlx.patches import turboquant_attention
 from omlx.scheduler import Scheduler
+from omlx.utils import affine8_tile_attention as tile
 
 
 def random(shape, dtype=mx.float16, seed=0):
@@ -830,3 +831,165 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     for got, want in zip(cache.state, ref.state):
         for a, b in zip(got, want):
             assert mx.array_equal(a, b)
+
+
+def _verify_case(keys, rows, heads, kv_heads, seed):
+    mx.random.seed(seed)
+    cache = Affine8KVCache()
+    for start in range(0, keys - rows, 2048):
+        n = min(2048, keys - rows - start)
+        cache.update_and_fetch(
+            mx.random.normal((1, kv_heads, n, 256)).astype(mx.bfloat16),
+            mx.random.normal((1, kv_heads, n, 256)).astype(mx.bfloat16),
+        )
+    k, v = cache.update_and_fetch(
+        mx.random.normal((1, kv_heads, rows, 256)).astype(mx.bfloat16),
+        mx.random.normal((1, kv_heads, rows, 256)).astype(mx.bfloat16),
+    )
+    q = mx.random.normal((1, heads, rows, 256)).astype(mx.bfloat16)
+    mx.eval(k, v, q)
+    return cache, k, v, q
+
+
+def _assert_close(out, ref):
+    out, ref = out.astype(mx.float32), ref.astype(mx.float32)
+    diff = mx.abs(out - ref)
+    assert out.shape == ref.shape
+    assert mx.max(diff).item() < 0.01 * mx.max(mx.abs(ref)).item() + 1e-3
+    assert mx.mean(diff).item() < 1e-3
+
+
+@pytest.mark.parametrize(
+    "heads,kv_heads,rows,keys",
+    [
+        (24, 4, 2, 4096),
+        (24, 4, 5, 5000),
+        (24, 4, 8, 4096),
+        (24, 4, 12, 5000),
+        (16, 2, 2, 4096),
+        (16, 2, 6, 5000),
+        (16, 2, 9, 4096),
+    ],
+)
+def test_tile_verify_matches_native_attention(monkeypatch, heads, kv_heads, rows, keys):
+    require_tensor_ops()
+    monkeypatch.setattr(affine4, "_TILE_MIN_KEYS", 1024)
+    monkeypatch.setattr(affine4, "_TILE_TWO_TILE_MIN_KEYS", 1024)
+    monkeypatch.setattr(affine4, "_gpu_cores", lambda: 1)
+    monkeypatch.setattr(affine4, "_TILE_LAUNCHABLE", {})
+    monkeypatch.setattr(affine4, "_tile_attention_available", lambda: True)
+    cache, k, v, q = _verify_case(keys, rows, heads, kv_heads, seed=rows)
+    ks, vs = cache._unwrap(k), cache._unwrap(v)
+    ref = affine4._native_attention(cache, q, ks, vs, 256**-0.5, "causal")
+    if ref is None:
+        pytest.skip("native attention does not take this shape")
+    out = cache.attention(
+        q, keys_state=k, values_state=v, scale=256**-0.5, mask="causal"
+    )
+    assert list(affine4._TILE_LAUNCHABLE.values()) == [True]
+    _assert_close(out, ref)
+
+
+def test_tile_verify_launch_error_turns_the_signature_off(monkeypatch):
+    require_tensor_ops()
+    monkeypatch.setattr(affine4, "_TILE_MIN_KEYS", 1024)
+    monkeypatch.setattr(affine4, "_TILE_LAUNCHABLE", {})
+    monkeypatch.setattr(affine4, "_tile_attention_available", lambda: True)
+    cache, k, v, q = _verify_case(4096, 8, 24, 4, seed=3)
+    ks, vs = cache._unwrap(k), cache._unwrap(v)
+    ref = affine4._native_attention(cache, q, ks, vs, 256**-0.5, "causal")
+
+    launches = []
+
+    def fail(*args, **kwargs):
+        launches.append(1)
+        raise RuntimeError("no MPP headers")
+
+    monkeypatch.setattr(tile, "verify", fail)
+    for _ in range(2):
+        out = cache.attention(
+            q, keys_state=k, values_state=v, scale=256**-0.5, mask="causal"
+        )
+        assert mx.array_equal(out, ref).item()
+    assert len(launches) == 1
+    assert list(affine4._TILE_LAUNCHABLE.values()) == [False]
+
+
+@pytest.mark.parametrize("split", [3, 128])
+def test_tile_verify_splits_and_exact_size_states(monkeypatch, split):
+    """Uneven and empty splits (more splits than pages), over the cache views and
+    over states copied to exact-size buffers."""
+    require_tensor_ops()
+    cache, k, v, q = _verify_case(5000, 8, 24, 4, seed=split)
+    ks, vs = cache._unwrap(k), cache._unwrap(v)
+    ref = affine4._native_attention(cache, q, ks, vs, 256**-0.5, "causal")
+    rq = cache.key_codec.prepare_queries(q)
+    tight = [
+        SimpleNamespace(indices=mx.array(s.indices) + 0, norms=mx.array(s.norms) + 0)
+        for s in (ks, vs)
+    ]
+    for keys_state, values_state in ((ks, vs), tight):
+        out = tile.verify(rq, keys_state, values_state, 256**-0.5, split=split)
+        _assert_close(cache.value_codec._rotate_inverse(out), ref)
+
+
+@pytest.mark.parametrize(
+    "rows,mask,keys,heads,kv_heads",
+    [
+        (1, "causal", 4096, 24, 4),  # one row: the decode kernels
+        (2, "causal", 4096, 16, 2),  # too few KV pages per core
+        (17, "causal", 4096, 24, 4),  # past the row limit
+        (8, None, 4096, 24, 4),  # not causal
+        (8, "causal", 512, 24, 4),  # short history
+        (4, "causal", 4096, 16, 4),  # a GQA group without numbers
+    ],
+)
+def test_tile_verify_falls_through(monkeypatch, rows, mask, keys, heads, kv_heads):
+    require_tensor_ops()
+    monkeypatch.setattr(affine4, "_TILE_MIN_KEYS", 1024)
+    monkeypatch.setattr(affine4, "_gpu_cores", lambda: 20)
+    cache, k, v, q = _verify_case(keys, rows, heads, kv_heads, seed=1)
+    ks, vs = cache._unwrap(k), cache._unwrap(v)
+    assert affine4._tile_verify_attention(cache, q, ks, vs, 256**-0.5, mask) is None
+
+
+@pytest.mark.parametrize("padding", [0, 3])
+def test_tile_verify_needs_no_left_padding(monkeypatch, padding):
+    require_tensor_ops()
+    monkeypatch.setattr(affine4, "_TILE_MIN_KEYS", 1024)
+    mx.random.seed(2)
+    cache = BatchAffine8KVCache([padding])
+    k, v = cache.update_and_fetch(
+        mx.random.normal((1, 4, 4096, 256)).astype(mx.bfloat16),
+        mx.random.normal((1, 4, 4096, 256)).astype(mx.bfloat16),
+    )
+    q = mx.random.normal((1, 24, 8, 256)).astype(mx.bfloat16)
+    ks, vs = cache._unwrap(k), cache._unwrap(v)
+    out = affine4._tile_verify_attention(cache, q, ks, vs, 256**-0.5, "causal")
+    assert (out is None) == bool(padding)
+
+
+@pytest.mark.parametrize(
+    "tokens,groups,cores,rows,splits",
+    [
+        (16384, 4, 20, 8, 16),  # pages bound
+        (131072, 4, 20, 8, 40),  # cores bound
+        (131072, 4, 40, 8, 64),  # the cap
+        (131072, 8, 20, 12, 20),  # two row tiles
+        (131072, 4, None, 8, 64),  # unknown core count
+        (512, 4, 20, 8, 1),
+        (131072, 2, None, 2, None),
+        (63936, 2, 20, 2, None),  # 999 pages per KV head
+        (63937, 2, 20, 2, 62),  # first key on page 1000
+        (64000, 2, 40, 2, None),
+        (64000, 4, 40, 2, 62),
+        (128000, 2, 40, 2, 64),
+        (16384, 2, 20, 3, 16),
+        (16384, 2, 40, 3, 32),
+        (16384, 4, 40, 3, 16),
+        (20480, 2, 40, 3, 20),  # one threadgroup per core
+        (16384, 2, 40, 4, 16),
+    ],
+)
+def test_tile_verify_splits_follow_pages_and_cores(tokens, groups, cores, rows, splits):
+    assert tile.verify_splits(tokens, groups, cores, rows=rows) == splits
