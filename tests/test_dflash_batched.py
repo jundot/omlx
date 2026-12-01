@@ -1239,3 +1239,41 @@ def test_inkling2_predraft_reads_the_newest_committed_row():
         return blocks
 
     assert run(predraft=True) == run(predraft=False)
+
+
+def test_dflash2_post_softcap_and_valid_vocab_clamp():
+    """Post-correction softcapping and valid_vocab_size exclude padded tokens."""
+    drafter = _tiny_drafter(seed=3)
+    drafter.post_softcap = 30.0
+    drafter.valid_vocab_size = VOCAB - 8
+    selector = drafter.model.candidate_selector
+    # Make padded token logits huge so only valid_vocab_size clamping stops them.
+    logits = mx.zeros((1, BLOCK - 1, VOCAB), dtype=mx.float32)
+    padded = mx.full((1, BLOCK - 1, 8), 1e4, dtype=mx.float32)
+    logits = mx.concatenate([logits[..., : VOCAB - 8], padded], axis=-1)
+    hidden = mx.zeros((1, BLOCK - 1, HIDDEN), dtype=mx.float32)
+    anchors = mx.array([1], dtype=mx.int32)
+    sampler = SimpleNamespace(temp=1.0, top_p=1.0, top_k=0, min_p=0.0)
+    fused = selection.select_fused(
+        selector,
+        hidden,
+        logits,
+        anchors,
+        [sampler],
+        post_softcap=30.0,
+        valid_vocab_size=VOCAB - 8,
+    )
+    sampled = selection.select_sampled(
+        selector,
+        hidden,
+        logits,
+        anchors,
+        [sampler],
+        post_softcap=30.0,
+        valid_vocab_size=VOCAB - 8,
+    )
+    toks_fused = fused[0][0].tolist()[0]
+    toks_sampled = sampled[0][0].tolist()[0]
+    assert all(0 <= t < VOCAB - 8 for t in toks_fused)
+    assert all(0 <= t < VOCAB - 8 for t in toks_sampled)
+    assert fused[0][1].vocab == VOCAB
