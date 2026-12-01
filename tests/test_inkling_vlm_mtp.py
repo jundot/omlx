@@ -30,6 +30,7 @@ from omlx.patches.moe_expert_offload import (
     materialize_offload_state,
     moe_offload_stats,
 )
+from omlx.patches.moe_routes import sort_routes
 from omlx.patches.qwen35_verify_qmm import (
     apply_verify_qmm_patch,
     set_verify_qmm_armed,
@@ -1194,6 +1195,31 @@ def test_inkling2_conv_kernels_keep_the_reference_bits(dtype):
             )
 
 
+def test_inkling2_moe_conv_reads_expert_ordered_outputs_in_place():
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernels")
+    mx.random.seed(5)
+    batch, length, experts, top_k, channels = 1, 300, 16, 8, 256
+    inds = mx.argpartition(
+        -mx.random.uniform(shape=(batch, length, experts)), kth=top_k - 1, axis=-1
+    )[..., :top_k]
+    _, _, _, rows = sort_routes(mx.zeros((batch, length, 1, 1, 1)), inds)
+    z = (mx.random.normal((batch * length * top_k, 1, channels)) * 4).astype(
+        mx.bfloat16
+    )
+    weights = mx.random.uniform(shape=(batch, length, top_k))
+    w = (mx.random.normal((channels, 4)) * 0.5).astype(mx.bfloat16)
+    state = mx.random.normal((batch, 3, channels)) * 4
+    residual = mx.random.normal((batch, length, channels)) * 3
+    args = (weights, w, state, 0.4, residual, mx.bfloat16)
+    unsorted = mx.unflatten(z[rows], 0, (batch, length, top_k)).squeeze(-2)
+    got = kernels.moe_short_conv(z, *args, rows)
+    expected = kernels.moe_short_conv(unsorted, *args)
+    for a, b in zip(got, expected):
+        assert a.dtype == b.dtype
+        assert mx.array_equal(a, b)
+
+
 def test_inkling2_row_exact_matmul_keeps_one_row_products():
     # Release shapes of the router and loop controller matmuls, where a plain
     # multi-row matmul takes another kernel than a single row.
@@ -1261,6 +1287,20 @@ def test_inkling2_compiled_tails_keep_the_eager_bits():
     swiglu = inkling2._softcapped_swiglu
     expected = swiglu(scaled[..., 0::2], scaled[..., 1::2], *caps)
     got = swiglu(y[..., 0::2], y[..., 1::2], *caps, s)
+    assert mx.array_equal(got, expected)
+
+
+def test_inkling2_output_gate_kernel_keeps_the_mlx_bits():
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernels")
+    mx.random.seed(11)
+    heads, dim, length = 24, 128, 300
+    out = (mx.random.normal((1, heads, length, dim)) * 3).astype(mx.bfloat16)
+    proj = (mx.random.normal((1, length, 3 * heads * dim)) * 6).astype(mx.bfloat16)
+    gate = proj[..., heads * dim : 2 * heads * dim]
+    got = kernels.output_gate(out, gate)
+    expected = kernels.output_gate_reference(out, gate)
+    assert got.dtype == expected.dtype == mx.bfloat16
     assert mx.array_equal(got, expected)
 
 
