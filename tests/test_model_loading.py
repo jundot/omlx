@@ -7,7 +7,9 @@ import sys
 import types
 from unittest.mock import MagicMock
 
+import mlx.core as mx
 import mlx_lm.utils as mlx_lm_utils
+import mlx_vlm.utils as mlx_vlm_utils
 import pytest
 
 from omlx.utils import model_loading
@@ -62,6 +64,23 @@ class TestRemoteCodePreflight:
                 model_path=tmp_path,
                 trust_remote_code=False,
             )
+
+    @pytest.mark.parametrize(
+        "trusted, error", [(False, ValueError), (True, AttributeError)]
+    )
+    def test_vlm_load_runs_the_model_file_only_when_trusted(
+        self, tmp_path, trusted, error
+    ):
+        (tmp_path / "config.json").write_text(
+            '{"model_type": "custom_vlm", "model_file": "arch.py", "vision_config": {}}'
+        )
+        (tmp_path / "arch.py").write_text(
+            "import pathlib\npathlib.Path(__file__).with_name('ran').touch()\n"
+        )
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), {"w": mx.zeros(1)})
+        with pytest.raises(error):
+            mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
+        assert (tmp_path / "ran").exists() is trusted
 
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch
@@ -619,9 +638,12 @@ class TestVlmMtpPreLoadDispatch:
         stub = sys.modules["omlx.patches.mlx_lm_mtp"]
         stub.set_mtp_depth.assert_called_once_with(expected)
 
-    @pytest.mark.parametrize(("depth", "expected"), [(None, 5), (3, 3)])
-    def test_deepseek_v41_default_depth_is_the_dspark_block(
-        self, tmp_path, monkeypatch, depth, expected
+    @pytest.mark.parametrize(
+        ("model_type", "depth", "expected"),
+        [("deepseek_v41", None, 5), ("deepseek_v41", 3, 3), ("ernie5_5_moe", None, 5)],
+    )
+    def test_dspark_default_depth_is_the_dspark_block(
+        self, tmp_path, monkeypatch, model_type, depth, expected
     ):
         self._stub_patches(monkeypatch)
         monkeypatch.setitem(
@@ -630,7 +652,7 @@ class TestVlmMtpPreLoadDispatch:
         text = {"num_nextn_predict_layers": 3, "dspark_block_size": 5}
         path = _write_config(
             tmp_path,
-            json.dumps({"model_type": "deepseek_v41", "vision_config": {}, "text_config": text}),
+            json.dumps({"model_type": model_type, "vision_config": {}, "text_config": text}),
         )
         _write_mtp_index(tmp_path, has_mtp=True)
         settings = types.SimpleNamespace(mtp_enabled=True, mtp_adaptive_max_depth=depth)

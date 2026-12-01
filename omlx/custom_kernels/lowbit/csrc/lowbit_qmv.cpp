@@ -139,7 +139,7 @@ void dispatch_qmv_fast_t5(
     enc.dispatch_threadgroups(grid_dims, group_dims);
 }
 
-void dispatch_qmv_wide_t5(
+void dispatch_qmv_t5(
     const array& x,
     const array& w,
     const array& scales,
@@ -147,16 +147,42 @@ void dispatch_qmv_wide_t5(
     int M, int N, int K,
     int group_size,
     metal::Device& d,
-    const Stream& s) {
+    const Stream& s,
+    bool wide) {
+
+    bool batch23_lut = false;
+    int k_lanes = 8;
+    if ((M == 2 || M == 3) && x.dtype() == float16 && group_size == 128 &&
+        d.get_architecture() == "applegpu_g13s") {
+        if ((N == 4096 && (K == 4096 || K == 12288)) ||
+            (M == 3 && K == 4096 && (N == 12288 || N == 151669))) {
+            batch23_lut = true;
+            k_lanes = 4;
+        } else if (N == 1024 && K == 4096) {
+            batch23_lut = true;
+        }
+    }
+    if (!wide && !batch23_lut) {
+        dispatch_qmv_fast_t5(x, w, scales, out, M, N, K, group_size, d, s);
+        return;
+    }
 
     int n_tiles = (M + 4) / 5;
     int vecs_per_tg = (M + n_tiles - 1) / n_tiles;
-    int k_lanes = 8;
+    bool batch4_lut = M == 4 && x.dtype() == float16 && group_size == 128;
+    if (batch4_lut && N >= 4096) {
+        k_lanes = 4;
+    }
     int num_simdgroups = 4;
     int rows_per_tg = (32 / k_lanes) * num_simdgroups;
 
     std::string kname = qmv_wide_t5_kname(
         type_str(x.dtype()), group_size, vecs_per_tg, k_lanes);
+    if (batch4_lut) {
+        kname += "_batch4_lut";
+    } else if (batch23_lut) {
+        kname += "_batch23_lut";
+    }
 
     auto kernel = get_lowbit_kernel(d, kname);
     auto& enc = metal::get_command_encoder(s);
@@ -215,13 +241,7 @@ class T5QmvPrimitive : public Primitive {
         int K          = n_groups * group_size;
         int M          = static_cast<int>(x.size()) / K;
 
-        if (wide_) {
-            dispatch_qmv_wide_t5(x, w, scales, out,
-                                 M, N, K, group_size, d, s);
-        } else {
-            dispatch_qmv_fast_t5(x, w, scales, out,
-                                 M, N, K, group_size, d, s);
-        }
+        dispatch_qmv_t5(x, w, scales, out, M, N, K, group_size, d, s, wide_);
     }
 
     DEFINE_NAME(T5QmvPrimitive)
