@@ -458,7 +458,10 @@ def test_qwen4_decode_step_kernel_equals_its_three_launches(dtype):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_qwen4_prefill_route_is_bit_exact_across_chunks(monkeypatch, dtype):
+@pytest.mark.parametrize("hidden, value_heads", [(2560, HV), (2048, 32)])
+def test_qwen4_prefill_route_is_bit_exact_across_chunks(
+    monkeypatch, dtype, hidden, value_heads
+):
     from mlx.utils import tree_map
     from mlx_vlm.models.cache import ArraysCache
 
@@ -476,8 +479,8 @@ def test_qwen4_prefill_route_is_bit_exact_across_chunks(monkeypatch, dtype):
 
     mx.random.seed(37)
     config = SimpleNamespace(
-        hidden_size=2560,
-        linear_num_value_heads=HV,
+        hidden_size=hidden,
+        linear_num_value_heads=value_heads,
         linear_num_key_heads=HK,
         linear_key_head_dim=DK,
         linear_value_head_dim=DV,
@@ -492,8 +495,7 @@ def test_qwen4_prefill_route_is_bit_exact_across_chunks(monkeypatch, dtype):
     )
     module.eval()
     chunks = [
-        (mx.random.normal((1, rows, 2560)) * 0.5).astype(dtype)
-        for rows in (80, 67)
+        (mx.random.normal((1, rows, hidden)) * 0.5).astype(dtype) for rows in (80, 67)
     ]
 
     def run(fused):
@@ -536,7 +538,14 @@ class _FakeCache:
 
 def test_qwen4_decode_dynamic_gate_is_strictly_b1_t1_nonverify(monkeypatch):
     monkeypatch.setattr(prework_mod, "_qwen4_decode_static_eligible", lambda _: True)
-    module = SimpleNamespace(conv1d=SimpleNamespace(weight=mx.zeros((1,), mx.bfloat16)))
+    module = SimpleNamespace(
+        conv1d=SimpleNamespace(weight=mx.zeros((1,), mx.bfloat16)),
+        hidden_size=2560,
+        conv_dim=C,
+        num_v_heads=HV,
+        head_v_dim=DV,
+        head_k_dim=DK,
+    )
     inputs = mx.zeros((1, 1, 2560), dtype=mx.bfloat16)
     cache = _FakeCache(
         mx.zeros((1, 3, C), dtype=mx.bfloat16),
@@ -599,10 +608,13 @@ def _canonical_qwen4_decode_module(signatures, dtype=mx.bfloat16):
     module_type.__module__ = "mlx_vlm.models.qwen4_exp.language"
     module = module_type()
     module.training = False
+    module.hidden_size = 2560
     module.num_k_heads = HK
     module.num_v_heads = HV
     module.head_k_dim = DK
     module.head_v_dim = DV
+    module.conv_dim = C
+    module.value_dim = HV * DV
     module.conv_kernel_size = 4
     module.conv1d = SimpleNamespace(
         weight=mx.zeros((C, 4, 1), dtype=dtype),
@@ -1255,7 +1267,9 @@ def _random_projection(input_dims, output_dims, bits, group_size, dtype=mx.bfloa
     return linear
 
 
-def _real_qwen4_decode_module(signatures, seed, dtype=mx.bfloat16):
+def _real_qwen4_decode_module(
+    signatures, seed, dtype=mx.bfloat16, hidden=2560, value_heads=HV
+):
     from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -1267,22 +1281,25 @@ def _real_qwen4_decode_module(signatures, seed, dtype=mx.bfloat16):
     mx.random.seed(seed)
     module = Qwen4ExpGatedDeltaNet.__new__(Qwen4ExpGatedDeltaNet)
     nn.Module.__init__(module)
-    module.num_k_heads, module.num_v_heads = HK, HV
+    conv_dim = 2 * HK * DK + value_heads * DV
+    module.hidden_size, module.conv_dim = hidden, conv_dim
+    module.key_dim, module.value_dim = HK * DK, value_heads * DV
+    module.num_k_heads, module.num_v_heads = HK, value_heads
     module.head_k_dim, module.head_v_dim = DK, DV
     module.conv_kernel_size = 4
-    module.conv1d = nn.Conv1d(C, C, 4, groups=C, bias=False)
-    module.conv1d.weight = (mx.random.normal((C, 4, 1)) * 0.3).astype(dtype)
+    module.conv1d = nn.Conv1d(conv_dim, conv_dim, 4, groups=conv_dim, bias=False)
+    module.conv1d.weight = (mx.random.normal((conv_dim, 4, 1)) * 0.3).astype(dtype)
     module.norm = Qwen4ExpRMSNormGated(DV, eps=1e-6, activation="sigmoid")
     module.norm.weight = (1 + mx.random.normal((DV,)) * 0.1).astype(dtype)
-    module.A_log = (mx.random.normal((HV,)) * 0.5).astype(dtype)
-    module.dt_bias = (mx.random.normal((HV,)) * 0.5).astype(dtype)
+    module.A_log = (mx.random.normal((value_heads,)) * 0.5).astype(dtype)
+    module.dt_bias = (mx.random.normal((value_heads,)) * 0.5).astype(dtype)
     for name, rows, (bits, group) in zip(
         ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"),
-        (C, HV * DV, HV, HV),
+        (conv_dim, value_heads * DV, value_heads, value_heads),
         signatures,
     ):
-        setattr(module, name, _random_projection(2560, rows, bits, group, dtype))
-    module.out_proj = _random_projection(HV * DV, 2560, 5, 128, dtype)
+        setattr(module, name, _random_projection(hidden, rows, bits, group, dtype))
+    module.out_proj = _random_projection(value_heads * DV, hidden, 5, 128, dtype)
     module.eval()
     mx.eval(module.parameters())
     return module
@@ -1488,12 +1505,12 @@ def _same(want, got):
     )
 
 
-def _verify_inputs(rows, seed, dtype=mx.bfloat16):
+def _verify_inputs(rows, seed, dtype=mx.bfloat16, hidden=2560, value_heads=HV):
     mx.random.seed(seed)
     return (
-        (mx.random.normal((1, rows, 2560)) * 0.5).astype(dtype),
-        (mx.random.normal((1, 3, C)) * 0.5).astype(dtype),
-        mx.random.normal((1, HV, DV, DK)) * 0.05,
+        (mx.random.normal((1, rows, hidden)) * 0.5).astype(dtype),
+        (mx.random.normal((1, 3, 2 * HK * DK + value_heads * DV)) * 0.5).astype(dtype),
+        mx.random.normal((1, value_heads, DV, DK)) * 0.05,
     )
 
 
@@ -1577,8 +1594,9 @@ def test_qwen4_fused_verify_equals_per_op_verify_and_rollback(
     "rows,dtype",
     [(2, mx.bfloat16), (4, mx.float16), (5, mx.bfloat16), (9, mx.float16)],
 )
+@pytest.mark.parametrize("hidden, value_heads", [(2560, HV), (2048, 32)])
 def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
-    monkeypatch, qwen4_verify, dtype, rows
+    monkeypatch, qwen4_verify, dtype, rows, hidden, value_heads
 ):
     """Row t, the state after it and the conv window equal the t-th planned
     one-token decode step; a partial accept restores that step's states."""
@@ -1594,8 +1612,10 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
         return decode_step(*args)
 
     monkeypatch.setattr(prework_mod, "qwen4_decode_step_fused", counted)
-    module = _real_qwen4_decode_module(((6, 64),) * 4, 5, dtype)
-    inputs, conv_state, recurrent_state = _verify_inputs(rows, 5, dtype)
+    module = _real_qwen4_decode_module(((6, 64),) * 4, 5, dtype, hidden, value_heads)
+    inputs, conv_state, recurrent_state = _verify_inputs(
+        rows, 5, dtype, hidden, value_heads
+    )
     serial = ArraysCache(size=2)
     serial[0], serial[1] = conv_state, recurrent_state
     outputs, convs, states = [], [conv_state], [recurrent_state]
@@ -1636,8 +1656,9 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
         (mx.float16, ((6, 64),) * 4, 3),
     ],
 )
+@pytest.mark.parametrize("hidden, value_heads", [(2560, HV), (2048, 32)])
 def test_qwen4_batched_decode_rows_equal_their_one_row_decode(
-    monkeypatch, qwen4_verify, dtype, signatures, rows
+    monkeypatch, qwen4_verify, dtype, signatures, rows, hidden, value_heads
 ):
     """Up to the per-row projection limit, every row of a batched one-token
     decode, and its next conv and recurrent states, equal that row decoded
@@ -1645,11 +1666,11 @@ def test_qwen4_batched_decode_rows_equal_their_one_row_decode(
     from mlx_vlm.models.cache import ArraysCache
 
     assert rows <= prework_mod._QWEN4_BATCH_ROW_EXACT_ROWS
-    module = _real_qwen4_decode_module(signatures, 17, dtype)
+    module = _real_qwen4_decode_module(signatures, 17, dtype, hidden, value_heads)
     mx.random.seed(rows)
-    inputs = (mx.random.normal((rows, 1, 2560)) * 0.5).astype(dtype)
-    conv_state = (mx.random.normal((rows, 3, C)) * 0.5).astype(dtype)
-    recurrent_state = mx.random.normal((rows, HV, DV, DK)) * 0.05
+    inputs = (mx.random.normal((rows, 1, hidden)) * 0.5).astype(dtype)
+    conv_state = (mx.random.normal((rows, 3, module.conv_dim)) * 0.5).astype(dtype)
+    recurrent_state = mx.random.normal((rows, value_heads, DV, DK)) * 0.05
     batch = ArraysCache(size=2)
     batch[0], batch[1] = conv_state, recurrent_state
     engaged = []
