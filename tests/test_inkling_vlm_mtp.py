@@ -17,6 +17,7 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from omlx.lora_adapters import apply_adapter
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches.inkling2 import cache as windows
 from omlx.patches.inkling2 import fused, kernels, loopcd
@@ -1006,6 +1007,24 @@ def test_inkling2_restored_state_decodes_and_joins_like_the_live_one():
             assert a.batch_size == 2
 
 
+def test_inkling2_lora_sidecar_disables_row_exact_verify(tmp_path):
+    model = _inkling2_tiny(**_TINY_PLAIN)
+    assert model._omlx_mtp_row_exact_verify
+    config = {"peft_type": "LORA", "r": 4, "lora_alpha": 8}
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    key = "base_model.model.model.language_model.layers.0.self_attn.q_proj.linear"
+    mx.save_safetensors(
+        str(tmp_path / "adapter_model.safetensors"),
+        {
+            f"{key}.lora_A.weight": mx.zeros((4, 128)),
+            f"{key}.lora_B.weight": mx.zeros((128, 4)),
+        },
+    )
+
+    assert apply_adapter(model, tmp_path) == 1
+    assert not model._omlx_mtp_row_exact_verify
+
+
 @pytest.mark.parametrize(
     "dims, width, proj",
     [
@@ -1926,7 +1945,6 @@ def test_inkling2_flash_decode_rows_have_the_bits_of_one_row_calls(
                 window=window,
             )
             assert mx.array_equal(block[row : row + 1, :, pos : pos + 1], step)
-
 
 
 @pytest.mark.parametrize("length", [1, 4])

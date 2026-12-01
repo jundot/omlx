@@ -769,6 +769,10 @@ class Inkling2Attention(nn.Module):
         )
         return tau.reshape(-1, length, 1, 1)
 
+    def _lora(self, name, x, base):
+        sidecar = getattr(self, "lora_" + name, None)
+        return base if sidecar is None else sidecar(x, base)
+
     def project(self, xq, xk, xv, ks, vs, tau):
         """Projections, short convs and clips. Returns head-major q/k/v, the
         relative bias [B, L, H, R], gate, sink and the next conv states."""
@@ -779,13 +783,16 @@ class Inkling2Attention(nn.Module):
                 q, k, v, r, gate, sink = mx.split(
                     _linear(self.in_proj, xq), self._cuts, axis=-1
                 )
+                q = self._lora("q_proj", xq, q)
+                k = self._lora("k_proj", xq, k)
+                v = self._lora("v_proj", xq, v)
             elif type(self.in_proj) in (nn.Linear, nn.QuantizedLinear):
                 # Looped passes give q, k and v their own inputs; project only
                 # the row slices of ``in_proj`` that each input uses.
                 c0, c1, c2 = self._cuts[:3]
-                q = _project_slice(self.in_proj, xq, 0, c0)
-                k = _project_slice(self.in_proj, xk, c0, c1)
-                v = _project_slice(self.in_proj, xv, c1, c2)
+                q = self._lora("q_proj", xq, _project_slice(self.in_proj, xq, 0, c0))
+                k = self._lora("k_proj", xk, _project_slice(self.in_proj, xk, c0, c1))
+                v = self._lora("v_proj", xv, _project_slice(self.in_proj, xv, c1, c2))
                 tail = _project_slice(self.in_proj, xq, c2, None)
                 r, gate, sink = mx.split(tail, self._tail_cuts, axis=-1)
             else:
@@ -805,8 +812,9 @@ class Inkling2Attention(nn.Module):
             q, r, gate, sink = mx.split(_linear(self.q_proj, xq), self._cuts, axis=-1)
             kp = _linear(self.k_proj, xk)
             vp = _linear(self.v_proj, xv)
+            q = self._lora("q_proj", xq, q)
             k, ks = kernels.dynamic_conv(
-                kp[..., :dkv],
+                self._lora("k_proj", xk, kp[..., :dkv]),
                 kp[..., dkv:],
                 self.k_static,
                 ks,
@@ -814,7 +822,7 @@ class Inkling2Attention(nn.Module):
                 self._dconv_scale,
             )
             v, vs = kernels.dynamic_conv(
-                vp[..., :dkv],
+                self._lora("v_proj", xv, vp[..., :dkv]),
                 vp[..., dkv:],
                 self.v_static,
                 vs,
@@ -1408,10 +1416,16 @@ class Model(nn.Module):
     def _omlx_mtp_row_exact_verify(self) -> bool:
         """Verify rows reproduce the serial decode rows when every projection
         they take is a plain Linear (``row_exact_gemv``) or a QuantizedLinear
-        (``row_exact_qmv``); a wrapper such as LoRA has its own arithmetic."""
+        (``row_exact_qmv``); a wrapper such as LoRA, or a LoRA sidecar on q, k
+        or v, has its own arithmetic."""
         linears = [self.lm_head]
         for layer in self.model.layers:
             attn = layer.attn
+            if any(
+                getattr(attn, f"lora_{name}", None) is not None
+                for name in ("q_proj", "k_proj", "v_proj")
+            ):
+                return False
             names = ("in_proj",) if attn.sliding else ("q_proj", "k_proj", "v_proj")
             linears += [getattr(attn, name) for name in names] + [attn.o_proj]
         return all(type(m) in (nn.Linear, nn.QuantizedLinear) for m in linears)

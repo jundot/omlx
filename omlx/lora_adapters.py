@@ -29,6 +29,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from .oqh import runtime as oqh_runtime
+from .patches.inkling2.model import Inkling2Attention
 
 CONFIG_FILE = "adapter_config.json"
 PEFT_WEIGHTS = "adapter_model.safetensors"
@@ -100,6 +101,20 @@ class _Spec:
     format: str
     weights: Path
     config: dict
+
+
+class InklingLoRASegment(nn.Module):
+    """A PEFT delta over one primary Inkling attention output segment."""
+
+    def __init__(self, a: mx.array, b: mx.array):
+        super().__init__()
+        self.lora_a = a
+        self.lora_b = b
+        self.freeze()
+
+    def __call__(self, x: mx.array, base: mx.array) -> mx.array:
+        out = mx.addmm(base, x @ self.lora_a.T, self.lora_b)
+        return out if out.dtype == base.dtype else out.astype(base.dtype)
 
 
 class LoRALinear(nn.Module):
@@ -440,13 +455,32 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     layers = _decoder_layers(model)
 
     plan = []
+    sidecars = []
     for module_path, pair in pairs.items():
         index, name = _decoder_location(module_path)
         if index >= len(layers):
             raise AdapterError(
                 f"the adapter targets layer {index}; the model has {len(layers)}"
             )
-        base = _target(layers[index], name)
+        inkling = None
+        segment = None
+        if name.startswith("self_attn.") and name.endswith(".linear"):
+            attn = getattr(layers[index], "attn", None)
+            segment = name[len("self_attn.") : -len(".linear")]
+            if (
+                isinstance(attn, Inkling2Attention)
+                and spec.format == "peft"
+                and segment in ("q_proj", "k_proj", "v_proj", "o_proj")
+            ):
+                inkling = attn
+        sidecar = inkling is not None and segment != "o_proj"
+        target = "attn.o_proj" if inkling is not None else name
+        if sidecar:
+            if getattr(inkling, "lora_" + segment, None) is not None:
+                raise AdapterError(f"{name} already has an adapter")
+            base = inkling.in_proj if inkling.sliding else getattr(inkling, segment)
+        else:
+            base = _target(layers[index], target)
         # A as [rank, in] and B as [rank, out], whatever the file stores.
         a, b = weights[pair["a"][0]], weights[pair["b"][0]]
         if spec.format == "peft":
@@ -458,23 +492,43 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
             a.shape[1],
             _probe_out_dims(base, a.shape[1], dtype),
         )
+        if sidecar:
+            # The fused projection also emits auxiliary outputs; PEFT covers
+            # only the primary q, k or v segment.
+            if segment == "q_proj":
+                dims = (dims[0], inkling.n_heads * inkling.head_dim)
+            else:
+                dims = (dims[0], inkling.dkv)
         if dims != (a.shape[1], b.shape[1]):
             raise AdapterError(
                 f"layers.{index}.{name} is {dims[0]} -> {dims[1]}; the adapter "
                 f"expects {a.shape[1]} -> {b.shape[1]}"
             )
         scale = _scale_for(spec, module_path, a.shape[0])
-        plan.append(
-            (
-                layers[index],
-                name,
-                base,
-                mx.contiguous(a.astype(dtype)),
-                mx.contiguous((b * scale).astype(dtype)),
+        a = mx.contiguous(a.astype(dtype))
+        b = mx.contiguous((b * scale).astype(dtype))
+        if sidecar:
+            sidecars.append((layers[index], inkling, segment, a, b))
+        else:
+            plan.append((layers[index], target, base, a, b))
+
+    for layer, attn, *_ in sidecars:
+        if attn.sliding and (
+            type(attn.in_proj) not in (nn.Linear, nn.QuantizedLinear)
+            or any(
+                planned_layer is layer and planned_name == "attn.in_proj"
+                for planned_layer, planned_name, *_ in plan
             )
-        )
+        ):
+            raise AdapterError(
+                "cannot combine an Inkling attention sidecar with a wrapped in_proj"
+            )
 
     signature = fingerprint(path)
+    for _, attn, segment, a, b in sidecars:
+        setattr(attn, "lora_" + segment, InklingLoRASegment(a, b))
+        # Plain attribute: read by the SSD cache numerics revision.
+        object.__setattr__(attn, "_omlx_lora_signature", signature)
     for layer, name, base, a, b in plan:
         wrapped = LoRALinear(base, a, b)
         # Plain attribute: read by the SSD cache numerics revision.
@@ -482,5 +536,5 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
         layer.update_modules(tree_unflatten([(name, wrapped)]))
     # oQh fused MLPs call matmul_rotated on their projections, which a wrapper lacks.
     oqh_runtime.release_wrapped(model)
-    mx.eval([(entry[3], entry[4]) for entry in plan])
-    return len(plan)
+    mx.eval([(entry[3], entry[4]) for entry in plan + sidecars])
+    return len(plan) + len(sidecars)
