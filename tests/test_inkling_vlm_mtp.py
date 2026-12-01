@@ -1974,6 +1974,84 @@ def test_inkling2_flash_decode_rows_have_the_bits_of_one_row_calls(
             assert mx.array_equal(block[row : row + 1, :, pos : pos + 1], step)
 
 
+@pytest.mark.parametrize("window", [0, 32])
+@pytest.mark.parametrize("length", [2, 8])
+def test_inkling2_lone_verify_rows_have_the_bits_of_their_decode_steps(
+    window, length, monkeypatch
+):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    _small_decode_chunks(monkeypatch, kernels)
+    keys = 300
+    q, k, v, rel, sink = _decode_attention_case(1, 6, 2, length, keys, 32, mx.bfloat16)
+    scale = q.shape[-1] ** -0.5
+    block = kernels.banded_sink_attention(
+        q, k, v, rel, sink, scale=scale, window=window
+    )
+    for pos in range(length):
+        end = keys - length + 1 + pos
+        step = kernels.gqa_flash_decode_attention(
+            q[:, :, pos : pos + 1],
+            k[:, :, :end],
+            v[:, :, :end],
+            rel[:, pos : pos + 1],
+            sink[:, pos : pos + 1],
+            scale=scale,
+            window=window,
+        )
+        assert mx.array_equal(block[:, :, pos : pos + 1], step)
+    shared = "flash_verify_window_rows_part" if window else "flash_verify_rows_part"
+    assert shared in kernels._decode_parts
+
+
+def test_inkling2_affine8_verify_rows_have_the_bits_of_their_decode_steps(monkeypatch):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    _small_decode_chunks(monkeypatch, kernels)
+    length, keys, pads, tails = 8, 300, [0, 113], [0, 3]
+    q, k, v, rel, sink = _decode_attention_case(2, 6, 2, length, keys, 32, mx.bfloat16)
+    cache = Affine8KVCache(bits=8)
+    cache.update_and_fetch(k, v)
+    ks, vs = cache.state
+
+    def state(st, rows, lo, hi):
+        return SimpleNamespace(
+            indices=st.indices[rows, :, lo:hi],
+            norms=st.norms[rows, :, lo:hi],
+            shape=(1, 2, hi - lo, 0),
+        )
+
+    scale = q.shape[-1] ** -0.5
+    whole = SimpleNamespace(indices=ks.indices, norms=ks.norms, shape=(2, 2, keys, 0))
+    values = SimpleNamespace(indices=vs.indices, norms=vs.norms, shape=(2, 2, keys, 0))
+    block = kernels.gqa_flash_decode_attention_q8(
+        q,
+        whole,
+        values,
+        rel,
+        sink,
+        scale=scale,
+        window=0,
+        left_padding=mx.array(pads, dtype=mx.int32),
+        tails=tails,
+    )
+    assert "flash_verify_rows_part_q8" in kernels._decode_parts
+    for row, (pad, tail) in enumerate(zip(pads, tails)):
+        rows = slice(row, row + 1)
+        for pos in range(length):
+            end = keys - tail - length + 1 + pos
+            step = kernels.gqa_flash_decode_attention_q8(
+                q[rows, :, pos : pos + 1],
+                state(ks, rows, pad, end),
+                state(vs, rows, pad, end),
+                rel[rows, pos : pos + 1],
+                sink[rows, pos : pos + 1],
+                scale=scale,
+                window=0,
+            )
+            assert mx.array_equal(block[rows, :, pos : pos + 1], step)
+
+
 @pytest.mark.parametrize("length", [1, 4])
 def test_inkling2_affine8_rows_attend_over_the_codes_in_place(length, monkeypatch):
     if mx.default_device() != mx.gpu:
