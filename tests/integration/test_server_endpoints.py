@@ -6,6 +6,7 @@ Tests the FastAPI endpoints using TestClient with mocked EnginePool and Engine
 to verify request/response formats without loading actual models.
 """
 
+import asyncio
 import json
 import re
 import threading
@@ -19,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 from mlx_embeddings.tokenizer_utils import TokenizerWrapper
 
+from omlx import server
 from omlx.api.responses_utils import ResponseStore
 from omlx.engine.base import BaseEngine
 from omlx.engine.decision import DecisionEngine
@@ -1054,6 +1056,113 @@ class TestCompletionEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert "choices" in data
+
+    def test_completion_streams_every_prompt(self, client, mock_llm_engine):
+        calls = []
+
+        async def stream_generate(prompt, *, _request_id, **kwargs):
+            calls.append((prompt, _request_id))
+            yield MockGenerationOutput(new_text=prompt, finished=False)
+            yield MockGenerationOutput(
+                new_text="!",
+                finished=True,
+                prompt_tokens=4 if prompt == "First" else 6,
+                completion_tokens=2,
+                cached_tokens=1 if prompt == "First" else 3,
+            )
+
+        mock_llm_engine.stream_generate = stream_generate
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": ["First", "Second"],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+        )
+
+        assert response.status_code == 200
+        assert [prompt for prompt, _ in calls] == ["First", "Second"]
+        assert calls[0][1] != calls[1][1]
+        assert "x-omlx-request-id" not in response.headers
+        frames = [
+            line[6:] for line in response.text.splitlines() if line.startswith("data: ")
+        ]
+        assert frames.count("[DONE]") == 1
+        assert frames[-1] == "[DONE]"
+        events = [json.loads(frame) for frame in frames[:-1]]
+        assert len({event["id"] for event in events}) == 1
+        choices = [choice for event in events for choice in event["choices"]]
+        assert [choice["index"] for choice in choices if choice["finish_reason"]] == [
+            0, 1
+        ]
+        assert [
+            "".join(choice["text"] for choice in choices if choice["index"] == index)
+            for index in (0, 1)
+        ] == ["First!", "Second!"]
+        usage_events = [event for event in events if event.get("usage")]
+        assert usage_events == [events[-1]]
+        assert events[-1]["choices"] == []
+        usage = events[-1]["usage"]
+        assert usage["prompt_tokens"] == 10
+        assert usage["completion_tokens"] == 4
+        assert usage["total_tokens"] == 14
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 4
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_completion_rejects_empty_prompt_list(self, client, stream):
+        response = client.post(
+            "/v1/completions",
+            json={"model": "test-model", "prompt": [], "stream": stream},
+        )
+
+        assert response.status_code == 422
+        assert response.json()["error"]["param"] == "prompt"
+
+    async def test_disconnect_on_first_choice_finish_does_not_start_next_prompt(
+        self, monkeypatch, mock_engine_pool, mock_llm_engine
+    ):
+        monkeypatch.setattr(server._server_state, "engine_pool", mock_engine_pool)
+        prompts = []
+        disconnect = asyncio.Event()
+
+        async def stream_generate(prompt, **kwargs):
+            prompts.append(prompt)
+            yield MockGenerationOutput(new_text=prompt)
+
+        mock_llm_engine.stream_generate = stream_generate
+        body = json.dumps(
+            {"model": "test-model", "prompt": ["first", "second"], "stream": True}
+        ).encode()
+        body_sent = False
+
+        async def receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if b'"finish_reason": "stop"' in message.get("body", b""):
+                disconnect.set()
+
+        scope = {
+            "type": "http",
+            # This ASGI version does not run a competing disconnect listener.
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "method": "POST",
+            "path": "/v1/completions",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+        }
+        await asyncio.wait_for(server.app(scope, receive, send), timeout=2)
+
+        assert disconnect.is_set()
+        assert prompts == ["first"]
+        assert mock_engine_pool.release_calls == ["test-model"]
 
     @pytest.mark.parametrize(
         "prompt", ["Only prompt", ["First prompt", "Second prompt"]]

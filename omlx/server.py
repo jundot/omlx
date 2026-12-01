@@ -49,13 +49,13 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, TypeVar, Union
 
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Response
@@ -1400,6 +1400,10 @@ class _ClientDisconnectSignal:
     def unregister(self, token: int) -> None:
         self._callbacks.pop(token, None)
 
+    @property
+    def disconnected(self) -> bool:
+        return self._disconnected
+
     def disconnect(self) -> None:
         if self._disconnected:
             return
@@ -1767,7 +1771,11 @@ async def _release_after_stream(
         async for chunk in generator:
             yield chunk
     finally:
-        await lease.release()
+        with anyio.CancelScope(shield=True):
+            try:
+                await _aclose_async_iterator(generator)
+            finally:
+                await lease.release()
 
 
 async def get_engine_for_model(
@@ -2851,16 +2859,19 @@ _KEEPALIVE_COMPLETION_CHUNK = (
 )
 
 
-def _completion_keepalive_chunk(response_id: str, model: str) -> str:
+def _completion_keepalive_chunk(
+    response_id: str, model: str, *, include_choice: bool = True
+) -> str:
     """Keepalive with the stream's id/model and a current creation timestamp.
 
     See ``_chat_keepalive_chunk`` for why each identity field must match.
     """
+    choices = '[{"index":0,"text":"","logprobs":null,"finish_reason":null}]'
     return (
         'data: {"id":"' + response_id + '","object":"text_completion",'
         '"created":' + str(int(time.time())) + ","
         '"model":' + json.dumps(model) + ","
-        '"choices":[{"index":0,"text":"","logprobs":null,"finish_reason":null}]}\n\n'
+        '"choices":' + (choices if include_choice else "[]") + "}\n\n"
     )
 
 
@@ -3058,14 +3069,15 @@ async def _with_prompt_progress(
 
 # Carries the engine request id, the id /admin/api/stats lists.
 _REQUEST_ID_HEADER = "X-oMLX-Request-ID"
+_StreamItem = TypeVar("_StreamItem")
 
 
 async def _with_request_disconnect_abort(
-    generator: AsyncIterator[str],
+    generator: AsyncIterator[_StreamItem],
     http_request: FastAPIRequest,
     engine: BaseEngine,
     request_id: str,
-) -> AsyncIterator[str]:
+) -> AsyncIterator[_StreamItem]:
     """Bind one public response transport to one inference request."""
 
     signal = http_request.scope.get(_DISCONNECT_SIGNAL_SCOPE_KEY)
@@ -4701,11 +4713,11 @@ async def create_completion(
         )
 
         # Validate context window for each prompt
-        prompt_token_ids_by_prompt = []
+        prepared_prompts = []
         for prompt in prompts:
             prompt_token_ids = list(engine.tokenizer.encode(prompt))
-            prompt_token_ids_by_prompt.append(prompt_token_ids)
             validate_context_window(len(prompt_token_ids), request.model)
+            prepared_prompts.append((prompt, prompt_token_ids))
 
         # Pre-flight prefill memory guard — see create_chat_completion for
         # the reason this must precede any StreamingResponse return.
@@ -4717,34 +4729,37 @@ async def create_completion(
         for prompt in prompts:
             await engine.preflight_completion(prompt, request_id=upstream_request_id)
         await _raise_if_llm_lease_abort_requested(lease)
-        inference_request_id = str(uuid.uuid4())
+        inference_request_id = str(uuid.uuid4()) if len(prompts) == 1 else None
+        request_id_header = (
+            {_REQUEST_ID_HEADER: inference_request_id} if inference_request_id else {}
+        )
 
         if request.stream:
+            (first_prompt, first_prompt_ids), *additional_prompts = prepared_prompts
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
-                keepalive = _completion_keepalive_chunk(response_id, request.model)
+                keepalive = _completion_keepalive_chunk(
+                    response_id, request.model, include_choice=len(prompts) == 1
+                )
             return StreamingResponse(
                 _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_completion(
-                                engine,
-                                prompts[0],
-                                request,
-                                model_load_duration=model_load_duration,
-                                prompt_token_ids=prompt_token_ids_by_prompt[0],
-                                resolved_model=resolved_model,
-                                response_id=response_id,
-                                inference_request_id=inference_request_id,
-                                skip_cache_store=bool(_cache_store_kwargs(http_request)),
-                            ),
+                    _with_sse_keepalive(
+                        stream_completion(
+                            engine,
+                            first_prompt,
+                            request,
+                            model_load_duration=model_load_duration,
+                            prompt_token_ids=first_prompt_ids,
+                            resolved_model=resolved_model,
+                            response_id=response_id,
+                            inference_request_id=inference_request_id,
+                            skip_cache_store=bool(_cache_store_kwargs(http_request)),
                             http_request=http_request,
-                            keepalive_chunk=keepalive,
+                            additional_prompts=additional_prompts,
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=keepalive,
                     ),
                     lease,
                 ),
@@ -4752,7 +4767,7 @@ async def create_completion(
                 headers={
                     "X-Accel-Buffering": "no",
                     "Cache-Control": "no-cache",
-                    _REQUEST_ID_HEADER: inference_request_id,
+                    **request_id_header,
                 },
             )
 
@@ -4795,7 +4810,7 @@ async def create_completion(
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
             # A list prompt runs one engine request per prompt, so no single id.
-            if len(prompts) == 1:
+            if inference_request_id:
                 gen_kwargs["_request_id"] = inference_request_id
             # Widen the repetition-penalty look-back window when the client
             # asks for it (mlx-lm default window is 20 tokens).
@@ -4906,11 +4921,7 @@ async def create_completion(
             http_request,
             _build_completion(),
             lease=lease,
-            headers=(
-                {_REQUEST_ID_HEADER: inference_request_id}
-                if len(prompts) == 1
-                else None
-            ),
+            headers=request_id_header,
         )
     except BaseException:
         await lease.release()
@@ -6170,18 +6181,14 @@ async def stream_completion(
     response_id: str | None = None,
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
+    http_request: FastAPIRequest | None = None,
+    additional_prompts: Sequence[tuple[str, list[int]]] = (),
 ) -> AsyncIterator[str]:
-    """Stream completion response."""
+    """Stream one completion response for a prompt or a list of prepared prompts."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
     start_time = time.perf_counter()
-    first_token_time = None
-    last_output = None
-    # Parity with the non-streaming path: when the prompt opens a thinking
-    # block, the first chunk carries the scheduler's synthetic think opener;
-    # strip it once so the stream is a pure continuation of the prompt.
-    pending_think_prefix_strip, think_tag = prompt_opens_thinking(
-        getattr(engine, "tokenizer", None), prompt, prompt_token_ids=prompt_token_ids
-    )
+    prompts = [(prompt, prompt_token_ids), *additional_prompts]
+    is_single_prompt = not additional_prompts
 
     (
         temperature,
@@ -6211,12 +6218,6 @@ async def stream_completion(
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
-    if inference_request_id is not None:
-        gen_kwargs["_request_id"] = inference_request_id
-    progress_request_id = None
-    if request.return_progress:
-        # The engine keys the prefill tracker by this id.
-        progress_request_id = gen_kwargs.setdefault("_request_id", str(uuid.uuid4()))
     # Widen the repetition-penalty look-back window when the client
     # asks for it (mlx-lm default window is 20 tokens).
     repetition_context_size = getattr(
@@ -6231,62 +6232,126 @@ async def stream_completion(
     gen_kwargs.update(
         _specprefill_kwargs(engine, request.model, resolved_model or request.model)
     )
-    outputs = engine.stream_generate(
-        prompt=prompt,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        top_p=top_p,
-        top_k=top_k,
-        min_p=min_p,
-        repetition_penalty=repetition_penalty,
-        presence_penalty=presence_penalty,
-        frequency_penalty=frequency_penalty,
-        xtc_probability=xtc_probability,
-        xtc_threshold=xtc_threshold,
-        stop=request.stop,
-        seed=request.seed,
-        **gen_kwargs,
+    total_prompt_tokens = total_completion_tokens = total_cached_tokens = 0
+    total_prefill_duration = total_generation_duration = 0.0
+    total_decode_duration = 0.0
+    last_output = None
+    ttft = None
+    is_diffusion = getattr(engine, "is_diffusion_model", False)
+    disconnect_signal = (
+        http_request.scope.get(_DISCONNECT_SIGNAL_SCOPE_KEY)
+        if http_request is not None
+        else None
     )
-    if progress_request_id is not None:
-        outputs = _with_prompt_progress(outputs, progress_request_id)
     try:
-        async for output in outputs:
-            if isinstance(output, _PromptProgress):
-                data = {
-                    "id": response_id,
-                    "object": "text_completion",
-                    "created": int(time.time()),
-                    "model": request.model,
-                    "choices": [{"index": 0, "text": "", "finish_reason": None}],
-                    "prompt_progress": asdict(output),
-                }
-                yield f"data: {json.dumps(data)}\n\n"
-                continue
-            if first_token_time is None and output.new_text:
-                first_token_time = time.perf_counter()
-            last_output = output
-
-            chunk_text = output.new_text
-            if pending_think_prefix_strip and chunk_text:
-                chunk_text = _strip_synthetic_think_prefix(chunk_text, think_tag)
-                pending_think_prefix_strip = False
-
-            data = {
-                "id": response_id,
-                "object": "text_completion",
-                "created": int(time.time()),
-                "model": request.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "text": chunk_text,
-                        "finish_reason": (
-                            output.finish_reason if output.finished else None
-                        ),
+        for index, (prompt_text, token_ids) in enumerate(prompts):
+            if (
+                index
+                and http_request is not None
+                and (
+                    (disconnect_signal is not None and disconnect_signal.disconnected)
+                    or await http_request.is_disconnected()
+                )
+            ):
+                return
+            prompt_start = time.perf_counter()
+            first_token_time = None
+            last_output = None
+            # Strip the synthetic opener once per prompt so each choice is a
+            # pure continuation of its input text.
+            pending_think_prefix_strip, think_tag = prompt_opens_thinking(
+                getattr(engine, "tokenizer", None),
+                prompt_text,
+                prompt_token_ids=token_ids,
+            )
+            request_id = inference_request_id if is_single_prompt else None
+            if request.return_progress or http_request is not None:
+                request_id = request_id or str(uuid.uuid4())
+            if request_id:
+                gen_kwargs["_request_id"] = request_id
+            outputs = engine.stream_generate(
+                prompt=prompt_text,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                xtc_probability=xtc_probability,
+                xtc_threshold=xtc_threshold,
+                stop=request.stop,
+                seed=request.seed,
+                **gen_kwargs,
+            )
+            if request.return_progress and request_id is not None:
+                outputs = _with_prompt_progress(outputs, request_id)
+            if http_request is not None and request_id is not None:
+                outputs = _with_request_disconnect_abort(
+                    outputs, http_request, engine, request_id
+                )
+            try:
+                async for output in outputs:
+                    data: dict[str, object] = {
+                        "id": response_id,
+                        "object": "text_completion",
+                        "created": int(time.time()),
+                        "model": request.model,
                     }
-                ],
-            }
-            yield f"data: {json.dumps(data)}\n\n"
+                    chunk_text = ""
+                    finish_reason = None
+                    if isinstance(output, _PromptProgress):
+                        data["prompt_progress"] = asdict(output)
+                    else:
+                        if first_token_time is None and output.new_text:
+                            first_token_time = time.perf_counter()
+                        last_output = output
+                        chunk_text = output.new_text
+                        if pending_think_prefix_strip and chunk_text:
+                            chunk_text = _strip_synthetic_think_prefix(
+                                chunk_text, think_tag
+                            )
+                            pending_think_prefix_strip = False
+                        if output.finished:
+                            finish_reason = output.finish_reason
+                    data["choices"] = [
+                        {
+                            "index": index,
+                            "text": chunk_text,
+                            "finish_reason": finish_reason,
+                        }
+                    ]
+                    yield f"data: {json.dumps(data)}\n\n"
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await _aclose_async_iterator(outputs)
+
+            if last_output is None or not last_output.finished:
+                yield "data: [DONE]\n\n"
+                return
+            end_time = time.perf_counter()
+            prompt_duration = end_time - prompt_start
+            ttft = (
+                first_token_time - prompt_start if first_token_time else prompt_duration
+            )
+            gen_duration = (
+                prompt_duration
+                if is_diffusion
+                else end_time - (first_token_time or prompt_start)
+            )
+            metric_prefill_duration, metric_gen_duration = _resolve_metric_durations(
+                last_output,
+                is_diffusion=is_diffusion,
+                prefill_duration=ttft,
+                generation_duration=gen_duration,
+            )
+            total_prompt_tokens += last_output.prompt_tokens
+            total_completion_tokens += last_output.completion_tokens
+            total_cached_tokens += last_output.cached_tokens
+            total_prefill_duration += metric_prefill_duration
+            total_generation_duration += metric_gen_duration
+            total_decode_duration += gen_duration
     except Exception as e:
         error_data = _streaming_error_payload(e, "completion streaming")
         yield f"data: {json.dumps(error_data)}\n\n"
@@ -6294,54 +6359,38 @@ async def stream_completion(
         return
 
     # Record metrics
-    if last_output and last_output.finished:
-        end_time = time.perf_counter()
-        total_duration = end_time - start_time
-        ttft = (first_token_time - start_time) if first_token_time else total_duration
-        is_diffusion = getattr(engine, "is_diffusion_model", False)
-        if is_diffusion:
-            gen_duration = total_duration
-        else:
-            gen_duration = end_time - (first_token_time or start_time)
-        metric_prefill_duration, metric_gen_duration = _resolve_metric_durations(
-            last_output,
-            is_diffusion=is_diffusion,
-            prefill_duration=ttft,
-            generation_duration=gen_duration,
-        )
+    if last_output is not None:
+        total_duration = time.perf_counter() - start_time
         serving_model = (
             resolved_model or resolve_model_id(request.model) or request.model
         )
         get_server_metrics().record_request_complete(
-            prompt_tokens=last_output.prompt_tokens,
-            completion_tokens=last_output.completion_tokens,
-            cached_tokens=last_output.cached_tokens,
-            prefill_duration=metric_prefill_duration,
-            generation_duration=metric_gen_duration,
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_completion_tokens,
+            cached_tokens=total_cached_tokens,
+            prefill_duration=total_prefill_duration,
+            generation_duration=total_generation_duration,
             model_id=serving_model,
             request_duration=total_duration,
         )
-        speed_duration = total_duration if is_diffusion else gen_duration
+        speed_duration = total_duration if is_diffusion else total_decode_duration
         tokens_per_sec = (
-            last_output.completion_tokens / speed_duration if speed_duration > 0 else 0
+            total_completion_tokens / speed_duration if speed_duration > 0 else 0
         )
         speed_text = _format_generation_speed_for_log(
             last_output,
             tokens_per_sec,
-            is_diffusion=is_diffusion,
+            is_diffusion=is_diffusion and is_single_prompt,
         )
         logger.info(
             f"Completion: model={serving_model}, "
-            f"{last_output.completion_tokens} tokens in "
+            f"{total_completion_tokens} tokens in "
             f"{total_duration:.2f}s ({speed_text}), "
-            f"prompt: {last_output.prompt_tokens}"
+            f"prompt: {total_prompt_tokens}"
         )
 
         # Emit usage chunk if requested
         if request.stream_options and request.stream_options.include_usage:
-            total_time = end_time - start_time
-            pt = last_output.prompt_tokens
-            ct = last_output.completion_tokens
             usage_data = {
                 "id": response_id,
                 "object": "text_completion",
@@ -6349,25 +6398,29 @@ async def stream_completion(
                 "model": request.model,
                 "choices": [],
                 "usage": Usage(
-                    prompt_tokens=pt,
-                    completion_tokens=ct,
-                    total_tokens=pt + ct,
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                    total_tokens=total_prompt_tokens + total_completion_tokens,
                     prompt_tokens_details=PromptTokensDetails(
-                        cached_tokens=last_output.cached_tokens,
+                        cached_tokens=total_cached_tokens,
                     ),
                     model_load_duration=(
                         round(model_load_duration, 2)
                         if model_load_duration > 1.0
                         else None
                     ),
-                    total_time=round(total_time, 2),
-                    **_usage_timing_fields(
-                        pt,
-                        ct,
-                        ttft=ttft,
-                        prefill_duration=metric_prefill_duration,
-                        generation_duration=metric_gen_duration,
-                        cached_tokens=last_output.cached_tokens,
+                    total_time=round(total_duration, 2),
+                    **(
+                        _usage_timing_fields(
+                            total_prompt_tokens,
+                            total_completion_tokens,
+                            ttft=ttft,
+                            prefill_duration=total_prefill_duration,
+                            generation_duration=total_generation_duration,
+                            cached_tokens=total_cached_tokens,
+                        )
+                        if is_single_prompt
+                        else {}
                     ),
                 ).model_dump(exclude_none=True),
             }

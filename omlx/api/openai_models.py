@@ -558,6 +558,13 @@ class CompletionRequest(BaseModel):
     thinking_budget: Optional[int] = Field(default=None, ge=0)
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
 
+    @field_validator("prompt")
+    @classmethod
+    def require_prompt(cls, prompt: str | list[str]) -> str | list[str]:
+        if isinstance(prompt, list) and not prompt:
+            raise ValueError("Prompt list must contain at least one prompt")
+        return prompt
+
     @field_validator("stop", mode="before")
     @classmethod
     def coerce_stop(cls, v):
