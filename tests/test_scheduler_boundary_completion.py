@@ -852,3 +852,55 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     finally:
         release.set()
         scheduler.shutdown()
+
+
+def test_cancelling_cold_ssd_prefetch_unblocks_the_next_request(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
+    first_started = threading.Event()
+    first_stop = []
+    warm_files = PagedSSDCacheManager.warm_files
+
+    def hold_first_read(files, stop):
+        if not first_started.is_set():
+            first_stop.append(stop)
+            first_started.set()
+            assert stop.wait(30)
+            return 0, 0
+        return warm_files(files, stop)
+
+    monkeypatch.setattr(
+        PagedSSDCacheManager, "warm_files", staticmethod(hold_first_read)
+    )
+    document = list(range(3, 16))
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        for request_id, tail in (("cancelled", 30), ("next", 31)):
+            scheduler.add_request(
+                Request(
+                    request_id=request_id,
+                    prompt=document[:12] + [tail],
+                    sampling_params=SamplingParams(max_tokens=2, temperature=0),
+                )
+            )
+        scheduler.step()
+        assert first_started.wait(5)
+        next_request = scheduler.requests["next"]
+        next_prefetch = scheduler._ssd_prefetches["next"].future
+        scheduler.abort_request("cancelled")
+        scheduler.step()
+
+        next_prefetch.result(timeout=5)
+        for _ in range(50):
+            scheduler.step()
+            if next_request.is_finished():
+                break
+        assert next_request.cached_tokens == 12
+        assert next_request.num_output_tokens == 2
+    finally:
+        if first_stop:
+            first_stop[0].set()
+        scheduler.shutdown()

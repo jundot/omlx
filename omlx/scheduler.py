@@ -722,6 +722,7 @@ class _CacheFreshnessWait:
 @dataclass
 class _SsdPrefetch:
     future: concurrent.futures.Future
+    stop: threading.Event
     started_s: float
     blocks: int
 
@@ -2686,7 +2687,6 @@ class Scheduler:
         self._cache_freshness_waits: dict[str, _CacheFreshnessWait] = {}
         self._ssd_prefetches: dict[str, _SsdPrefetch | None] = {}
         self._ssd_prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
-        self._ssd_prefetch_stop = threading.Event()
         self._prefix_cache_prepared: set[str] = set()
 
         # Mapping between our request IDs and BatchGenerator UIDs
@@ -6143,6 +6143,7 @@ class Scheduler:
         self._cache_freshness_waits.pop(request_id, None)
         prefetch = self._ssd_prefetches.pop(request_id, None)
         if prefetch is not None:
+            prefetch.stop.set()
             prefetch.future.cancel()
         self._prefix_cache_prepared.discard(request_id)
         self._throttle_notified_requests.discard(request_id)
@@ -11321,10 +11322,12 @@ class Scheduler:
             self._ssd_prefetch_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="omlx-ssd-prefetch"
             )
+        stop = threading.Event()
         self._ssd_prefetches[rid] = _SsdPrefetch(
             future=self._ssd_prefetch_executor.submit(
-                PagedSSDCacheManager.warm_files, files, self._ssd_prefetch_stop
+                PagedSSDCacheManager.warm_files, files, stop
             ),
+            stop=stop,
             started_s=time.monotonic(),
             blocks=len(files),
         )
@@ -16889,7 +16892,9 @@ class Scheduler:
             self._cache_freshness_waits.clear()
             self._prefix_cache_prepared.clear()
         if self._ssd_prefetch_executor is not None:
-            self._ssd_prefetch_stop.set()
+            for prefetch in self._ssd_prefetches.values():
+                if prefetch is not None:
+                    prefetch.stop.set()
             self._ssd_prefetch_executor.shutdown(wait=False, cancel_futures=True)
             self._ssd_prefetch_executor = None
             self._ssd_prefetches.clear()
