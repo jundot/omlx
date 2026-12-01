@@ -324,6 +324,7 @@ def hc_pre(x, fn, scale, base, norm_weight, consts):
     rows = x.size // (hc * width)
     mix = fn.shape[0]
     slices = math.gcd(hc * width // 32, 32)
+    block = _ROW_BLOCK if rows > _ROW_BLOCK else 1
     parts = _hc_parts_kernel()(
         inputs=[x, fn],
         template=[
@@ -333,10 +334,10 @@ def hc_pre(x, fn, scale, base, norm_weight, consts):
             ("D", width),
             ("MIX", mix),
             ("SLICES", slices),
-            ("RB", _ROW_BLOCK),
+            ("RB", block),
             ("NSG", 8),
         ],
-        grid=(256 * slices, -(-rows // _ROW_BLOCK), 1),
+        grid=(256 * slices, -(-rows // block), 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, mix + 1, slices)],
         output_dtypes=[mx.float32],

@@ -20,6 +20,7 @@ from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
 from mlx_lm.models.cache import KVCache, make_prompt_cache
+from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
@@ -1858,7 +1859,10 @@ class TestBatchGeneratorDispatch:
         batch = SimpleNamespace(
             uids=[1],
             _omlx_mtp_saw_standard_multirow_decode=True,
-            prompt_cache=[SimpleNamespace(left_padding=_Padding([0]))],
+            prompt_cache=[
+                SimpleNamespace(left_padding=_Padding([0])),
+                BatchPoolingCache(4, [0]),
+            ],
         )
         batch_generator._maybe_clear_multirow_marker(batch)
         assert batch._omlx_mtp_saw_standard_multirow_decode is False
@@ -3422,8 +3426,9 @@ def test_singleton_rollback_requires_successful_cache_recovery(
         assert cache.keys[0, 0, : cache.offset, 0].tolist() == list(range(1, 10))
 
 
-@pytest.mark.parametrize("cache_only", [True, False])
-def test_cache_only_head_drafts_before_backbone_rollback(monkeypatch, cache_only):
+@pytest.mark.parametrize("marker", ["forward", "host", None])
+def test_cache_only_head_drafts_before_backbone_rollback(monkeypatch, marker):
+    cache_only = marker is not None
     events = []
 
     class RejectDrafts(CountingModel):
@@ -3440,7 +3445,8 @@ def test_cache_only_head_drafts_before_backbone_rollback(monkeypatch, cache_only
                 else logits
             )
 
-    RejectDrafts.mtp_forward._omlx_head_cache_only = cache_only
+    RejectDrafts.mtp_forward._omlx_head_cache_only = marker == "forward"
+    RejectDrafts._omlx_mtp_head_cache_only = marker == "host"
     rollback = bg._chain_rollback
 
     def record(*args):

@@ -11,6 +11,7 @@ from ...custom_kernels.nax import is_nax_available
 from ...utils import nax_attention
 from ..qwen35_verify_qmm import is_row_exact_armed
 from . import verify_attention
+from .fused import _THREADGROUP_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +185,37 @@ inline float omlx_inkling2_rms_inv(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return inv_mean[0];
 }
+
+template <uint KV>
+inline float omlx_inkling2_rms_inv(
+    thread float (&acc)[KV],
+    uint stride,
+    threadgroup float* local_sums,
+    threadgroup float* inv_mean,
+    uint lane,
+    uint sg,
+    float width,
+    float eps) {
+    if (sg == 0) {
+        local_sums[lane] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 0; k < KV; ++k) {
+        const float s = simd_sum(acc[k]);
+        if (lane == 0) {
+            local_sums[k * stride + sg] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float t = simd_sum(local_sums[lane]);
+        if (lane == 0) {
+            inv_mean[0] = metal::precise::rsqrt(t / width + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return inv_mean[0];
+}
 """
 _attn_res_fused_kernels: dict = {}
 
@@ -226,26 +258,29 @@ def _attn_res_fused_kernel(
     if norm:
         output = f"""
     for (uint qi = 0; qi < Q; ++qi) {{
-        float mv[4];
-        float macc = 0.0f;
-        if (tid < TGR) {{
-            for (uint i = 0; i < 4; ++i) {{
-                const uint h = tid * 4 + i;
-                if (h < H) {{
+        float mv[KV * RV];
+        float macc[KV];
+        for (uint k = 0; k < KV; ++k) {{
+            const uint v = k * TT + tid;
+            macc[k] = 0.0f;
+            for (uint i = 0; i < RV; ++i) {{
+                const uint h = (i / 4 * TGR + v) * 4 + i % 4;
+                if (v < TGR && h < H) {{
 {loads("h")}
-                    mv[i] = {mix};
+                    mv[k * RV + i] = {mix};
                 }} else {{
-                    mv[i] = 0.0f;
+                    mv[k * RV + i] = 0.0f;
                 }}
-                macc = metal::fma(mv[i], mv[i], macc);
+                macc[k] = metal::fma(mv[k * RV + i], mv[k * RV + i], macc[k]);
             }}
         }}
-        const float inv = omlx_inkling2_rms_inv(macc, local_sums, inv_mean, lane, sg, width, eps[1]);
-        if (tid < TGR) {{
-            for (uint i = 0; i < 4; ++i) {{
-                const uint h = tid * 4 + i;
-                if (h < H) {{
-                    const T o = T(norm_w[qi * H + h] * (mv[i] * inv));
+        const float inv = omlx_inkling2_rms_inv(macc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[1]);
+        for (uint k = 0; k < KV; ++k) {{
+            const uint v = k * TT + tid;
+            for (uint i = 0; i < RV; ++i) {{
+                const uint h = (i / 4 * TGR + v) * 4 + i % 4;
+                if (v < TGR && h < H) {{
+                    const T o = T(norm_w[qi * H + h] * (mv[k * RV + i] * inv));
                     out[((size_t)qi * gsize + row) * H + h] = o;
 {f32_store}
                 }}
@@ -264,6 +299,8 @@ def _attn_res_fused_kernel(
 """
     source = f"""
     constexpr uint NS = {nsrc};
+    constexpr uint KV = (TGR + TT - 1) / TT;
+    constexpr uint RV = (H + TGR * 4 - 1) / (TGR * 4) * 4;
     const uint row = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
@@ -276,21 +313,24 @@ def _attn_res_fused_kernel(
     threadgroup float local_sums[32];
     threadgroup float inv_mean[1];
     {{
-        float xv[4];
-        float acc = 0.0f;
-        if (tid < TGR) {{
-            for (uint i = 0; i < 4; ++i) {{
-                const uint h = tid * 4 + i;
-                xv[i] = h < H ? float(partial[base + h]) : 0.0f;
-                acc = metal::fma(xv[i], xv[i], acc);
+        float xv[KV * RV];
+        float acc[KV];
+        for (uint k = 0; k < KV; ++k) {{
+            const uint v = k * TT + tid;
+            acc[k] = 0.0f;
+            for (uint i = 0; i < RV; ++i) {{
+                const uint h = (i / 4 * TGR + v) * 4 + i % 4;
+                xv[k * RV + i] = v < TGR && h < H ? float(partial[base + h]) : 0.0f;
+                acc[k] = metal::fma(xv[k * RV + i], xv[k * RV + i], acc[k]);
             }}
         }}
-        const float inv = omlx_inkling2_rms_inv(acc, local_sums, inv_mean, lane, sg, width, eps[0]);
-        if (tid < TGR) {{
-            for (uint i = 0; i < 4; ++i) {{
-                const uint h = tid * 4 + i;
-                if (h < H) {{
-                    const float pv = 1.0f * (xv[i] * inv);
+        const float inv = omlx_inkling2_rms_inv(acc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[0]);
+        for (uint k = 0; k < KV; ++k) {{
+            const uint v = k * TT + tid;
+            for (uint i = 0; i < RV; ++i) {{
+                const uint h = (i / 4 * TGR + v) * 4 + i % 4;
+                if (v < TGR && h < H) {{
+                    const float pv = 1.0f * (xv[k * RV + i] * inv);
                     ps[h] = pv;
 {p_store}
                 }}
@@ -376,10 +416,13 @@ def attn_res_fused(
     norm = norm_weight is not None
     tgr = _rms_threads(hidden)
     threads = max(tgr, _ATTN_RES_TG)
+    # mlx: rms_norm loops over rows above 4096 values with 1024 threads.
+    if tgr > 1024:
+        tgr, threads = 1024, _ATTN_RES_TG
+    tg_bytes = 4 * (hidden + (len(blocks) + 1) * nq * _ATTN_RES_TG // 32 + 33)
     if (
         mx.default_device() != mx.gpu
-        or threads > 1024
-        or hidden * 4 > 16384
+        or tg_bytes > _THREADGROUP_BYTES
         or any(x.dtype != mx.float32 for x in blocks)
         or query.dtype != mx.float32
         or (norm and norm_weight.dtype != mx.float32)
@@ -431,6 +474,7 @@ def attn_res_fused(
         ("Q", nq),
         ("TGM", _ATTN_RES_TG),
         ("TGR", tgr),
+        ("TT", threads),
     ]
     if norm:
         template.append(("T", out_type))
@@ -1109,6 +1153,7 @@ _DECODE_PART_SOURCE = """
     const int row_end = utop - ulo;
     const int d_begin = chunk * CHUNK;
     const int d_end = ua < 0 ? d_begin : min(d_begin + CHUNK, row_end);
+    const int d_start = max(d_begin, max(e_lo, 0) / BK * BK);
     const float qscale = scale[0] * LOG2E;
 
     // As in the prefill kernel: tiles staged in half (exact for FP16 and for
@@ -1147,7 +1192,7 @@ _DECODE_PART_SOURCE = """
         && (uintptr_t(kb_ptr) & 15) == 0 && (uintptr_t(vb_ptr) & 15) == 0;
 
     // Slot r of a tile is the key at distance d0 + r.
-    for (int d0 = d_begin; d0 < d_end; d0 += BK) {
+    for (int d0 = d_start; d0 < d_end; d0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (vec_kv) {
             for (int c = tid; c < BK * D / 8; c += NT) {
@@ -1236,7 +1281,7 @@ _DECODE_PART_SOURCE = """
         }
         rmax = max(rmax, simd_shuffle_xor(rmax, 1));
         rmax = max(rmax, simd_shuffle_xor(rmax, 8));
-        const bool first = d0 == d_begin;
+        const bool first = d0 == d_start;
         const float m_new = first ? rmax : max(m, rmax);
         const float factor = first ? 0.0f : precise::exp2(m - m_new);
         float rsum = 0.0f;
@@ -1367,9 +1412,6 @@ def _use_flash_decode(q, k) -> bool:
 
 
 def _rows_part_source(src: str) -> str:
-    """The shared-tile verify variant of a full-attention part kernel: one
-    threadgroup per KV head stages each tile once for every (position, head)
-    row of the block."""
     edits = [
         (
             "    const int pos = gy % L;\n    const int hk = gy / L;\n",
@@ -1396,9 +1438,6 @@ def _rows_part_source(src: str) -> str:
 
 
 def _window_rows_part_source(src: str) -> str:
-    """The shared-tile verify variant for windowed rows: one simdgroup per
-    position keeps the decode step's own-key tiles, and each staged tile step
-    holds BK + L - 1 keys so every position reads its 16 at its own offset."""
     edits = [
         (
             "    const int pos = gy % L;\n    const int hk = gy / L;\n",
@@ -1459,12 +1498,8 @@ def _window_rows_part_source(src: str) -> str:
     return src
 
 
-# Simdgroups of 8 (position, head) rows per threadgroup (1024 threads max).
 _VERIFY_MAX_ROW_GROUPS = 32
-# Positions of a windowed verify block (staged tile steps hold BK + 7 keys).
 _WINDOW_ROWS_MAX = 8
-# Lone-row verify blocks up to this length take the shared-tile kernels;
-# longer blocks run the NAX banded kernel.
 _SHARED_VERIFY_MAX = 8
 _decode_parts = {}
 
@@ -1511,7 +1546,6 @@ def _flash_decode(
 ):
     b, hq, length, d = q.shape
     g = hq // hkv
-    # Verify blocks share each staged tile across their positions.
     if length == 1:
         part, shared = parts("part"), False
     elif window:
@@ -1616,8 +1650,6 @@ def gqa_flash_decode_attention(
     )
 
 
-# The decode kernel with K and V staged from the codes of an 8-bit affine cache
-# (four per uint32, low byte first) times one scale per vector.
 def _q8_part_source() -> str:
     src = _DECODE_PART_SOURCE
     head = src.index("    const device T* kb_ptr")
@@ -1634,7 +1666,7 @@ def _q8_part_source() -> str:
         && (uintptr_t(kb_ptr) & 15) == 0 && (uintptr_t(vb_ptr) & 15) == 0;
 
     // Slot r of a tile is the key at distance d0 + r.
-    for (int d0 = d_begin; d0 < d_end; d0 += BK) {
+    for (int d0 = d_start; d0 < d_end; d0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (vec_q8) {
             for (int c = tid; c < BK * (D / 16); c += NT) {
@@ -1992,7 +2024,7 @@ def gqa_flash_decode_attention_q8(
         [("SC", k.norms.dtype)],
         q,
         k.indices.shape[1],
-        int(k.shape[2]),
+        k.shape[2],
         rel,
         sink,
         scale,
@@ -2082,9 +2114,6 @@ def banded_sink_attention(
     b, length = q.shape[0], q.shape[2]
     lone_verify = 1 < length <= _SHARED_VERIFY_MAX and not is_row_exact_armed()
     if (b > 1 or left_padding is not None or lone_verify) and flash_decode_ok(q, k):
-        # Batches, a row left alone in a batch cache, and verify blocks: the
-        # kernel reads left_padding itself instead of masking every cached key,
-        # and stages each tile once for every position of a verify block.
         return gqa_flash_decode_attention(
             q,
             k,
