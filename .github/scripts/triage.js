@@ -44,6 +44,7 @@ const TLDR_LABEL = 'needs-tldr';
 const TLDR_BOX = 'I wrote the TL;DR myself. No AI wrote or edited it.';
 const TLDR_CLOSE_TAIL =
   `Fix the description with the [PR template](${TEMPLATE_URL}) and this PR reopens automatically. ` +
+  'Do not force-push the branch while the PR is closed, since GitHub then refuses to reopen it. ' +
   'The TL;DR and the tick must come from the author, not from an AI. See #5646.';
 const CHECKLIST_BOXES = [
   ['CONTRIBUTING.md', '"I read CONTRIBUTING.md"'],
