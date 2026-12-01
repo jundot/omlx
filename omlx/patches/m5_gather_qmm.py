@@ -411,7 +411,12 @@ def warmup_inkling2_nax(
     experts_mod, dtype, pairs: int, *, batched: bool = False
 ) -> None:
     """Populate the NAX canary cache outside ``mx.compile`` before tracing."""
-    w13, w2 = experts_mod.w13, experts_mod.w2
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return
+    w13 = getattr(experts_mod, "w13", None)
+    w2 = getattr(experts_mod, "w2", None)
+    if w13 is None or w2 is None:
+        return
     experts = int(w13.weight.shape[0]) if isinstance(w13.get("weight"), mx.array) else 0
     if not _inkling2_nax_eligible(w13, w2, dtype, pairs, experts, batched=batched):
         return

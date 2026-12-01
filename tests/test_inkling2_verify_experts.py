@@ -333,3 +333,16 @@ def test_inkling2_nax_experts_bitwise_exact_vs_unfused(fmt, rows, monkeypatch):
         calls = _count_gathers(monkeypatch, verify_experts)
         _armed(mod, x, inds, weights)
         assert len(calls) == 2
+
+
+def test_nax_warmup_skips_offloaded_experts(monkeypatch):
+    """OffloadedInkling2Experts has no resident w13/w2; warmup must no-op."""
+
+    class _NoResidentExperts:
+        pass
+
+    # Both when NAX is disabled and when NAX is mocked active on an M5 host.
+    m5_gather_qmm.warmup_inkling2_nax(_NoResidentExperts(), mx.bfloat16, 256, batched=True)
+    monkeypatch.setattr(m5_gather_qmm, "_on_nax_host", lambda: True)
+    monkeypatch.setattr(mx.gather_qmm, "_omlx_m5_reroute", True, raising=False)
+    m5_gather_qmm.warmup_inkling2_nax(_NoResidentExperts(), mx.bfloat16, 256, batched=True)
