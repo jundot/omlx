@@ -35,6 +35,11 @@ def restore_hooks(monkeypatch):
         "_normalize_gated_delta_qk",
         verifier.__dict__["_normalize_gated_delta_qk"],
     )
+    monkeypatch.setattr(
+        linear_ops,
+        "_decode_quantized_linears_fused",
+        linear_ops._decode_quantized_linears_fused,
+    )
     prework_mod.apply_qwen35_vlm_qk_norm_patch()
 
 
@@ -748,6 +753,42 @@ def test_qwen4_decode_wide_projections_are_bit_exact_either_way():
         )
         homogeneous = len({(b, g) for b, g in signatures}) == 1
         assert concat_applies == homogeneous, signatures
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_one_row_fused_decode_keeps_in_projection_weights_once(monkeypatch):
+    monkeypatch.setattr(prework_mod, "_PATCHED", False)
+    assert prework_mod.apply_qwen35_gdn_prework_patch()
+    hidden = 2560
+    mx.random.seed(5)
+    linears = []
+    for output in (C, HV * DV, HV, HV):
+        weight = (mx.random.normal((output, hidden)) * 0.05).astype(mx.bfloat16)
+        linear = nn.QuantizedLinear(hidden, output, bias=False, group_size=64, bits=8)
+        linear.weight, linear.scales, linear.biases = mx.quantize(
+            weight, group_size=64, bits=8, mode="affine"
+        )
+        mx.eval(linear.parameters())
+        linears.append(linear)
+    del weight
+    inputs = (mx.random.normal((1, 1, hidden)) * 0.1).astype(mx.bfloat16)
+    separate = tuple(linear(inputs) for linear in linears)
+    mx.eval(separate)
+    weight_bytes = sum(
+        linear.weight.nbytes + linear.scales.nbytes + linear.biases.nbytes
+        for linear in linears
+    )
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    fused = linear_ops._target_verify_linears(tuple(linears), inputs)
+    rebound = tuple(linear(inputs) for linear in linears)
+    mx.eval(fused, rebound)
+    for expected, observed, again in zip(separate, fused, rebound):
+        assert mx.array_equal(expected, observed).item()
+        assert mx.array_equal(expected, again).item()
+    del fused, rebound
+    mx.clear_cache()
+    assert mx.get_active_memory() - before < weight_bytes // 2
 
 
 def test_qwen4_decode_wide_allow_list_matches_the_quantizer():
