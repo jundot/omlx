@@ -26,8 +26,8 @@ from ..model_settings import (
 from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..speculative.dflash import attach_drafter, detach_drafter
-from ..utils.tokenizer import get_tokenizer_config, is_mimo_tool_template
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
+from ..utils.tokenizer import get_tokenizer_config, is_mimo_tool_template
 from .base import (
     BaseEngine,
     GenerationOutput,
@@ -926,6 +926,7 @@ class BatchedEngine(BaseEngine):
                 "_engine",
                 "_model",
                 "_tokenizer",
+                "_prefix_tokens",
                 "_grammar_compiler",
                 "_dflash_drafter",
             ),
@@ -1082,7 +1083,9 @@ class BatchedEngine(BaseEngine):
             add_generation_prompt=add_generation_prompt,
         )
         if add_special_tokens is None:
-            return prompt, encode_prompt(self._tokenizer, getattr(self, "_prefix_tokens", None), prompt)
+            return prompt, encode_prompt(
+                self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+            )
         return prompt, list(
             self._tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
         )

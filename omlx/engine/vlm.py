@@ -2996,6 +2996,7 @@ class VLMBatchedEngine(BaseEngine):
                 "_processor",
                 "_adapter",
                 "_tokenizer",
+                "_prefix_tokens",
                 "_grammar_compiler",
                 "_vlm_mtp_drafter",
                 "_dflash_drafter",
@@ -4343,15 +4344,13 @@ class VLMBatchedEngine(BaseEngine):
                 and isinstance(prompt, str)
                 and len(prompt) >= PREFIX_TOKENS_MIN_CHARS
             ):
-                # mlx-vlm's text-only path is tokenizer(prompts,
-                # add_special_tokens=False); one prompt needs no padding.
+                # mlx-vlm: text-only prepare_inputs adds no special tokens
                 ids = prefix_tokens.encode(prompt)
                 inputs = {
                     "input_ids": mx.array([ids], dtype=mx.int32),
                     "attention_mask": mx.ones((1, len(ids)), dtype=mx.int32),
                 }
             else:
-                # Tokenize text and preprocess images and audio
                 inputs = prepare_inputs(
                     self._processor,
                     images=images if images else None,
@@ -6185,7 +6184,9 @@ class VLMBatchedEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
         )
-        return prompt, encode_prompt(self._tokenizer, getattr(self, "_prefix_tokens", None), prompt)
+        return prompt, encode_prompt(
+            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+        )
 
     async def tokenize_chat(
         self,
