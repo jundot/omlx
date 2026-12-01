@@ -10,6 +10,8 @@ from typing import Any
 
 import mlx.core as mx
 
+from ...model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+
 logger = logging.getLogger(__name__)
 
 _VENDOR_MLX_VLM = Path(__file__).resolve().parent / "vendor" / "mlx_vlm"
@@ -38,6 +40,8 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
         _append_package_path(mlx_vlm, _VENDOR_MLX_VLM)
         _append_package_path(mlx_vlm.models, _VENDOR_MLX_VLM / "models")
         importlib.import_module("mlx_vlm.models.qwen4_exp")
+        for model_type in QWEN4_EXP_MODEL_TYPES:
+            mlx_vlm.utils.MODEL_REMAPPING.setdefault(model_type, "qwen4_exp")
         from mlx_vlm.models.qwen3_5 import language as qwen35_language
 
         from ..mlx_vlm_mtp import (
@@ -98,7 +102,7 @@ def _patch_prompt_utils() -> None:
         return
 
     def get_message_json(model_type, *args, **kwargs):
-        if model_type == "qwen4_exp":
+        if is_qwen4_exp_model_type(model_type):
             model_type = "qwen3_5_moe"
         return current(model_type, *args, **kwargs)
 

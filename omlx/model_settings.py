@@ -46,8 +46,17 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "deepseek_v41",
     "glm5_next",
     "qwen4_exp",
+    "qwen4_moe",
     "inkling2_loop",
 )
+
+QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
+
+
+def is_qwen4_exp_model_type(model_type: str | None) -> bool:
+    """True for checkpoints served by the vendored Qwen4-Exp implementation."""
+    model_type = str(model_type or "").lower().replace("-", "_")
+    return model_type.removesuffix("_text") in QWEN4_EXP_MODEL_TYPES
 
 
 # Paths that run the targeted projections from the checkpoint weights, or

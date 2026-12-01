@@ -11,6 +11,8 @@ from unittest.mock import MagicMock
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_vlm.prompt_utils as vlm_prompt_utils
+import mlx_vlm.utils as vlm_utils
 import pytest
 from mlx.utils import tree_map
 from mlx_lm.models.rope_utils import initialize_rope
@@ -107,6 +109,15 @@ def test_qwen4_exp_compat_registers_model_and_media_formatter():
     assert qwen4_exp.ModelConfig is not None
     message = get_message_json(
         "qwen4_exp", "inspect", "user", num_images=1, skip_image_token=False
+    )
+    assert message["content"][0]["type"] == "image"
+
+
+def test_qwen4_moe_resolves_to_vendored_qwen4_exp():
+    module, _ = vlm_utils.get_model_and_args({"model_type": "qwen4_moe"})
+    assert module.__name__ == "mlx_vlm.models.qwen4_exp"
+    message = vlm_prompt_utils.get_message_json(
+        "qwen4_moe", "inspect", "user", num_images=1, skip_image_token=False
     )
     assert message["content"][0]["type"] == "image"
 

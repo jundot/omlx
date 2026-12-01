@@ -52,10 +52,12 @@ from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
 from ..lora_adapters import apply_adapter
 from ..model_settings import (
+    QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
     ced_prefill_on,
+    is_qwen4_exp_model_type,
     specprefill_draft,
 )
 from ..models.vlm import VLMModelAdapter
@@ -1209,7 +1211,7 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
     the point expected by the upstream loader: before ``nn.quantize``.
     """
     model_type = _read_config_model_type(model_dir)
-    if model_type not in ("qwen4_exp", "glm5_next"):
+    if not (is_qwen4_exp_model_type(model_type) or model_type == "glm5_next"):
         yield
         return
 
@@ -1351,12 +1353,11 @@ _QWEN_VISION_MODELS = {
     "prism_hadamard_qwen35",  # Ternary Bonsai 2 keeps the Qwen3.5 vision tower.
     "qwen3_vl",
     "qwen3_vl_moe",
-    "qwen4_exp",  # Reuses the Qwen3.5/Qwen3-VL vision tower verbatim.
     "qwen2_vl",
     "qwen2_5_vl",
     "mimo_v2",
     "mimo_v2_flash",
-}
+} | QWEN4_EXP_MODEL_TYPES
 
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
 _GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
@@ -2152,7 +2153,7 @@ class VLMBatchedEngine(BaseEngine):
                     load_kwargs = {
                         "trust_remote_code": self._trust_remote_code,
                     }
-                    if model_type == QWEN4_EXP_MODEL_TYPE:
+                    if is_qwen4_exp_model_type(model_type):
                         load_kwargs["lazy"] = True
                     # Expert offload wraps BEFORE materialization so non-resident
                     # experts never load; keep the load lazy only when the feature
@@ -4179,7 +4180,7 @@ class VLMBatchedEngine(BaseEngine):
                 "image or audio input.",
                 field="messages",
             )
-        if model_type == QWEN4_EXP_MODEL_TYPE and num_audios > 0:
+        if is_qwen4_exp_model_type(model_type) and num_audios > 0:
             raise InvalidRequestError(
                 "Qwen4-Exp supports text and image input but not audio.",
                 field="messages",

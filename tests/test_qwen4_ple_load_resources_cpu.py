@@ -16,6 +16,8 @@ from unittest.mock import patch
 import numpy as np
 import test_qwen4_runtime_ple_fork_cpu as runtime
 
+from omlx.model_settings import is_qwen4_exp_model_type
+
 ROOT = Path(__file__).resolve().parents[1]
 RESOURCE_FILE = ROOT / "omlx/patches/mlx_vlm_qwen4_exp_compat/ple_load_resources.py"
 spec = importlib.util.spec_from_file_location("ple_load_scope_tested", RESOURCE_FILE)
@@ -44,6 +46,7 @@ def wrapper():
         Path=Path,
         ple_load_resources=resources.ple_load_resources,
         _read_config_model_type=lambda _: "qwen4_exp",
+        is_qwen4_exp_model_type=is_qwen4_exp_model_type,
         _model_shard_matcher=lambda _: lambda _: False,
         logger=logging.getLogger(__name__),
     )

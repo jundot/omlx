@@ -530,7 +530,7 @@ final class ModelSettingsScreenVM {
 
     /// One SSD N-gram Offload switch serves Qwen4 PLE and DeepSeek V4.1
     /// Engram. Qwen4 is checked first, as in the web admin.
-    private var usesQwen4PleOffload: Bool { isQwen4Exp && qwen4PleSsdOffloadSupported }
+    private var usesQwen4PleOffload: Bool { qwen4PleSsdOffloadSupported }
 
     var ssdNgramOffloadSupported: Bool {
         usesQwen4PleOffload || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)

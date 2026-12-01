@@ -98,6 +98,7 @@ from ..model_settings import (
     validate_ane_prefill,
     validate_moe_expert_offload,
     MOE_OFFLOAD_MTP_MODEL_TYPES,
+    is_qwen4_exp_model_type,
     merge_chat_template_kwargs,
     oq_a8_model_supported,
     validate_kv_compression_settings,
@@ -1379,7 +1380,9 @@ def _mtp_compat_for_model(
     # text-model patch. Mirroring the runtime, the admin gate accepts
     # qwen4_exp and relies on the embedded ``mtp.*`` weight check below —
     # the same condition the runtime path uses.
-    if model_type != "qwen4_exp" and not _is_mtp_compatible(cfg, model_type):
+    if not is_qwen4_exp_model_type(model_type) and not _is_mtp_compatible(
+        cfg, model_type
+    ):
         return False, (
             f"model_type={model_type!r} is not on the MTP whitelist "
             "(supported: qwen3_5*, qwen3_6*, deepseek_v4*, glm_moe_dsa, "
@@ -1395,7 +1398,7 @@ def _mtp_compat_for_model(
                 "MTPLX side-car detected but not imported. Import it to "
                 "merge the MTP head into the checkpoint index."
             )
-        if model_type == "qwen4_exp":
+        if is_qwen4_exp_model_type(model_type):
             return False, (
                 "Qwen4-Exp Lightning MTP requires embedded mtp.* tensors; "
                 "native nextn layers are not supported by its dedicated runtime."
@@ -2632,9 +2635,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         qwen4_ple_ssd_offload_forced = False
         qwen4_resident_bytes = 0
         qwen4_mmap_bytes = 0
-        if (model_info.get("config_model_type") or "").replace(
-            "-", "_"
-        ).lower() == "qwen4_exp":
+        if is_qwen4_exp_model_type(model_info.get("config_model_type")):
             try:
                 from ..patches.mlx_vlm_qwen4_exp_compat.residency import (
                     qwen4_exp_residency_estimate,
@@ -3309,11 +3310,9 @@ async def update_model_settings(
             )
         current_settings.prefill_helper_layers = layers
     if "qwen4_ple_ssd_offload" in sent:
-        is_qwen4_exp = (entry.config_model_type or "").replace(
-            "-", "_"
-        ).lower() == "qwen4_exp"
         current_settings.qwen4_ple_ssd_offload = bool(
-            request.qwen4_ple_ssd_offload and is_qwen4_exp
+            request.qwen4_ple_ssd_offload
+            and is_qwen4_exp_model_type(entry.config_model_type)
         )
     if "qwen4_gdn_decode_wide_proj" in sent:
         is_qwen4_exp = (entry.config_model_type or "").replace(

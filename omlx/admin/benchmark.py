@@ -23,7 +23,12 @@ from pydantic import BaseModel, field_validator
 
 from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_discovery import model_display_name
-from ..model_settings import a8_prefill_on, ced_prefill_on, oq_a8_model_supported
+from ..model_settings import (
+    QWEN4_EXP_MODEL_TYPES,
+    a8_prefill_on,
+    ced_prefill_on,
+    oq_a8_model_supported,
+)
 from ..prefill_helper.manager import PrefillHelperManager
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
@@ -442,7 +447,10 @@ _MAX_UPLOADED_SETTINGS_BYTES = 6144
 
 
 # Settings that only one model family reads.
-_FAMILY_SETTING_PREFIXES = {"deepseek_v41_": "deepseek_v41", "qwen4_": "qwen4_exp"}
+_FAMILY_SETTING_PREFIXES = {
+    "deepseek_v41_": frozenset({"deepseek_v41"}),
+    "qwen4_": QWEN4_EXP_MODEL_TYPES,
+}
 _PREFILL_HELPER_WAIT_S = 600.0
 
 
@@ -474,7 +482,7 @@ def _filter_uploaded_settings(
     if model_type is not None:
         for key in list(filtered):
             for prefix, family in _FAMILY_SETTING_PREFIXES.items():
-                if key.startswith(prefix) and model_type != family:
+                if key.startswith(prefix) and model_type not in family:
                     del filtered[key]
         if oq_a8_model_supported(model_type):
             filtered["a8_prefill_enabled"] = a8_prefill_on(model_settings)
