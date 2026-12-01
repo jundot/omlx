@@ -5378,6 +5378,7 @@ _SIDECAR_PATTERNS = (
     "tokenizer_config.json",
     "special_tokens_map.json",
     "tokenizer.model",
+    "tiktoken.model",
     "generation_config.json",
     "chat_template.json",
     "chat_template.jinja",
@@ -5392,6 +5393,7 @@ _SIDECAR_PATTERNS = (
 _MULTIMODAL_SIDECAR_PATTERNS = (
     "preprocessor_config.json",
     "processor_config.json",
+    "video_preprocessor_config.json",
 )
 
 
@@ -8515,7 +8517,9 @@ def quantize_oq_streaming(
         try:
             from transformers import AutoTokenizer
 
-            _tok = AutoTokenizer.from_pretrained(str(source))
+            _tok = AutoTokenizer.from_pretrained(
+                str(source), trust_remote_code=trust_remote_code
+            )
             if hasattr(_tok, "eos_token_id") and _tok.eos_token_id is not None:
                 # Some models have multiple EOS tokens
                 eos_ids = getattr(_tok, "additional_special_tokens_ids", [])
@@ -12745,7 +12749,9 @@ def _load_calibration_model(model_path: str, config: dict, *, trust_remote_code=
             )
             from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             from omlx.utils.model_loading import lm_load_compat as lm_load
 
@@ -12943,7 +12949,11 @@ def _load_or_collect_imatrix(
         # indirection below does not apply: it calibrates the real weights.
         from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-        tokenizer = load_tokenizer(Path(model_path))
+        if is_qwen4_exp_model_type(_stream_source_model_type(config)):
+            _qwen4_exp_apply_compat_patch()
+        tokenizer = load_tokenizer(
+            Path(model_path), {"trust_remote_code": trust_remote_code}
+        )
         entries, collection_metadata = _collect_imatrix_streaming(
             model_path,
             tokenizer,
@@ -13201,7 +13211,9 @@ def _measure_sensitivity(
             )
             from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             from omlx.utils.model_loading import lm_load_compat as lm_load
 
@@ -13260,9 +13272,9 @@ def _measure_sensitivity_streaming(
     source = Path(model_path)
     from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-    tokenizer = load_tokenizer(source)
     if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         _qwen4_exp_apply_compat_patch()
+    tokenizer = load_tokenizer(source, {"trust_remote_code": trust_remote_code})
     embed_weight = _streamed_embed_weight(source, config)
     state = _streamed_sensitivity_state(
         tokenizer,
@@ -13684,7 +13696,9 @@ def _measure_sensitivity_from_quantized_model(
                 # Match the imatrix and non-proxy sensitivity load paths.
                 strict=False,
             )
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             # Mirror the main quantize path's MTP patch sequence so an
             # MTP-bearing quantized proxy (e.g. a Qwen3.5 LLM oQ output with

@@ -10,6 +10,7 @@ from typing import Any
 
 import mlx.core as mx
 
+from ..._torch_stub import install as install_torch_stub
 from ...model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,8 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
         return False
 
     try:
+        # transformers: import-checks remote tokenizer code; xgrammar imports torch.
+        install_torch_stub()
         import mlx_vlm
         import mlx_vlm.models
 

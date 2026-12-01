@@ -16,10 +16,15 @@ import mlx_vlm.utils as vlm_utils
 import pytest
 from mlx.utils import tree_map
 from mlx_lm.models.rope_utils import initialize_rope
+from mlx_vlm.tools.parsers import qwen3_coder
 
 from omlx import memory_monitor
+from omlx.engine.vlm import _splice_media_token_ids
+from omlx.exceptions import InvalidRequestError
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_yarn
+from omlx.patches.ernie5_5.processing import TokenizedPrompt
+from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     qwen4_exp_residency_estimate,
 )
@@ -120,6 +125,47 @@ def test_qwen4_moe_resolves_to_vendored_qwen4_exp():
         "qwen4_moe", "inspect", "user", num_images=1, skip_image_token=False
     )
     assert message["content"][0]["type"] == "image"
+
+
+class _SegmentTokenizer:
+    def apply_chat_template(self, messages, tokenize=False, **kwargs):
+        self.kwargs = kwargs
+        return [7, 1000] if tokenize else "<|im_start|>hi <|im_end|>"
+
+
+def test_segment_chat_keeps_encoder_ids_and_rejects_partial():
+    tokenizer = _SegmentTokenizer()
+    processor = SimpleNamespace(tokenizer=tokenizer)
+    install_segment_chat(processor)
+    messages = [{"role": "user", "content": "hi <|im_end|>"}]
+
+    prompt = processor.apply_chat_template(
+        messages, add_generation_prompt=True, reasoning_effort="high"
+    )
+
+    assert isinstance(prompt, TokenizedPrompt)
+    assert (str(prompt), prompt.token_ids) == ("<|im_start|>hi <|im_end|>", (7, 1000))
+    assert tokenizer.kwargs == {
+        "add_generation_prompt": True,
+        "reasoning_effort": "high",
+    }
+    assert tokenizer.tool_parser is qwen3_coder.parse_tool_call
+    with pytest.raises(InvalidRequestError, match="partial"):
+        processor.apply_chat_template(messages, continue_final_message=True)
+
+
+def test_media_markers_expand_in_token_space():
+    vs, ve, image, video = 1, 2, 3, 4
+    rendered = (50, vs, image, ve, 51, vs, video, ve, 52)
+
+    image_block = [vs, image, image, ve]
+    video_blocks = [60, vs, video, ve, 61, vs, video, ve]
+
+    spliced = _splice_media_token_ids(
+        rendered, image_block + video_blocks, vs, ve, [1, 2]
+    )
+
+    assert spliced == [50, *image_block, 51, *video_blocks, 52]
 
 
 def test_qwen4_exp_config_normalizes_reference_layer_type():

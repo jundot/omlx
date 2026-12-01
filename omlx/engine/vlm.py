@@ -65,6 +65,7 @@ from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
+from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -1409,6 +1410,30 @@ def _grid_image_token_starts(
     return starts
 
 
+def _splice_media_token_ids(
+    token_ids: tuple[int, ...],
+    media_ids: list[int],
+    start: int,
+    end: int,
+    blocks_per_marker: list[int],
+) -> list[int]:
+    spliced: list[int] = []
+    blocks = iter(blocks_per_marker)
+    offset = i = 0
+    while i < len(token_ids):
+        if token_ids[i] != start:
+            spliced.append(token_ids[i])
+            i += 1
+            continue
+        stop = offset
+        for _ in range(next(blocks)):
+            stop = media_ids.index(end, stop) + 1
+        spliced.extend(media_ids[offset:stop])
+        offset = stop
+        i += 3
+    return spliced
+
+
 # Conservative fallback upper bound on image-placeholder tokens per image
 # content part. Used by ``preflight_chat`` only when the actual
 # ``max_pixels`` cannot be derived from the loaded processor config.
@@ -2173,6 +2198,8 @@ class VLMBatchedEngine(BaseEngine):
         self._vlm_model, self._processor = await loop.run_in_executor(
             get_mlx_executor(), _load_vlm_sync
         )
+        if self.model_type == "qwen4_moe":
+            install_segment_chat(self._processor)
 
         from ..models.vlm import restore_bonsai_quantized_modules
 
@@ -3849,16 +3876,25 @@ class VLMBatchedEngine(BaseEngine):
                     )
 
             token_ids: List[int] = []
-            chunks = prompt.split(marker)
-            for k, chunk in enumerate(chunks):
-                if chunk:
-                    enc = tokenizer(chunk, add_special_tokens=False)
-                    token_ids.extend(enc["input_ids"])
-                if k < len(chunks) - 1:
-                    t, h, w = grids[k]
-                    token_ids.append(vs_id)
-                    token_ids.extend([it_id] * ((t * h * w) // merge_sq))
-                    token_ids.append(ve_id)
+            if isinstance(prompt, TokenizedPrompt):
+                pads = iter(grids)
+                for token in prompt.token_ids:
+                    if token == it_id:
+                        t, h, w = next(pads)
+                        token_ids.extend([it_id] * ((t * h * w) // merge_sq))
+                    else:
+                        token_ids.append(token)
+            else:
+                chunks = prompt.split(marker)
+                for k, chunk in enumerate(chunks):
+                    if chunk:
+                        enc = tokenizer(chunk, add_special_tokens=False)
+                        token_ids.extend(enc["input_ids"])
+                    if k < len(chunks) - 1:
+                        t, h, w = grids[k]
+                        token_ids.append(vs_id)
+                        token_ids.extend([it_id] * ((t * h * w) // merge_sq))
+                        token_ids.append(ve_id)
 
             combined = mx.concatenate(feats, axis=0)
             pad_total = sum(1 for t in token_ids if t == it_id)
@@ -4350,6 +4386,46 @@ class VLMBatchedEngine(BaseEngine):
                 inputs = fast
         if inputs is None and isinstance(prompt, TokenizedPrompt):
             inputs = {"input_ids": mx.array([prompt.token_ids])}
+            if num_images or num_videos:
+                config = self._vlm_model.config
+                processor = self._processor
+                pads = {
+                    config.image_token_id: processor.image_token,
+                    config.video_token_id: processor.video_token,
+                }
+                markers = [token for token in prompt.token_ids if token in pads]
+                media = prepare_inputs(
+                    processor,
+                    images=images if images else None,
+                    videos=videos if videos else None,
+                    prompts=[
+                        "".join(
+                            processor.vision_start_token
+                            + pads[token]
+                            + processor.vision_end_token
+                            for token in markers
+                        )
+                    ],
+                )
+                video_grid = media.get("video_grid_thw")
+                frames = iter(
+                    video_grid[:, 0].tolist() if video_grid is not None else []
+                )
+                token_ids = _splice_media_token_ids(
+                    prompt.token_ids,
+                    media["input_ids"][0].tolist(),
+                    config.vision_start_token_id,
+                    config.vision_end_token_id,
+                    [
+                        next(frames) if token == config.video_token_id else 1
+                        for token in markers
+                    ],
+                )
+                inputs = {
+                    **media,
+                    "input_ids": mx.array([token_ids]),
+                    "attention_mask": mx.ones((1, len(token_ids)), dtype=mx.int32),
+                }
         if inputs is None:
             prompts = [prompt] if isinstance(prompt, str) else prompt
             # A text-only chat template renders images as prose, and the
