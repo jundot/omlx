@@ -116,7 +116,7 @@ def _target_float_dtype(target_model: Any):
     """Float dtype of the target's token embedding (its scales when quantized)."""
     language_model = getattr(target_model, "language_model", target_model)
     inner = getattr(language_model, "model", language_model)
-    embed = getattr(inner, "embed_tokens", None)
+    embed = getattr(inner, "embed_tokens", None) or getattr(inner, "embed", None)
     for name in ("scales", "weight"):
         value = getattr(embed, name, None)
         if isinstance(value, mx.array) and mx.issubdtype(value.dtype, mx.floating):
@@ -158,6 +158,79 @@ def match_target_dtype(model: nn.Module, target_model: Any) -> int:
     return len(params)
 
 
+def _is_inkling2_target(target_model: Any) -> bool:
+    """True when ``target_model`` is an Inkling 2 model (looped or plain)."""
+    language_model = getattr(target_model, "language_model", target_model)
+    inner = getattr(language_model, "model", language_model)
+    return hasattr(inner, "num_visits") and hasattr(inner, "embed_norm")
+
+
+def _load_inkling2_dflash2(
+    local: Any, config: dict, target_model: Any
+) -> tuple[nn.Module, int | None]:
+    """Load a DFlash2 checkpoint for an Inkling 2 target and bind it.
+
+    Inkling 2 captures loop-unrolled visit features including the post-final-norm
+    output (index ``num_visits``), embeds tokens via ``embed_norm(embed(tokens))``,
+    and pads its vocabulary beyond ``unpadded_vocab_size``.
+    """
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+
+    language_model = getattr(target_model, "language_model", target_model)
+    text = language_model.model
+    text_cfg = getattr(text, "args", None) or getattr(language_model, "args", None)
+    num_visits = int(text.num_visits)
+    dflash_cfg = config.get("dflash_config") or {}
+    target_layer_ids = [int(i) for i in (dflash_cfg.get("target_layer_ids") or ())]
+    if not target_layer_ids or any(i < 0 or i > num_visits for i in target_layer_ids):
+        raise ValueError(
+            f"Inkling 2 DFlash2 target_layer_ids {target_layer_ids} exceed "
+            f"num_visits={num_visits}"
+        )
+    if not hasattr(language_model, "rollback_speculative_cache"):
+        raise ValueError(
+            f"Inkling 2 DFlash2 target {type(language_model).__name__} does not expose "
+            "speculative cache rollback support."
+        )
+    # DFlash2Config.validate requires layer_id < num_target_layers; bump by 1
+    # when the checkpoint captures the post-final-norm visit (index == num_visits).
+    max_id = max(target_layer_ids)
+    norm_cfg = dict(config)
+    if int(norm_cfg.get("num_target_layers") or 0) <= max_id:
+        norm_cfg["num_target_layers"] = max_id + 1
+    draft_cfg = DFlash2Config.from_dict(norm_cfg)
+    if text_cfg is not None:
+        if draft_cfg.hidden_size != int(text_cfg.hidden_size):
+            raise ValueError(
+                f"DFlash2 target hidden-size mismatch: "
+                f"draft={draft_cfg.hidden_size}, target={text_cfg.hidden_size}."
+            )
+        if draft_cfg.vocab_size != int(text_cfg.vocab_size):
+            raise ValueError(
+                f"DFlash2 target vocabulary mismatch: "
+                f"draft={draft_cfg.vocab_size}, target={text_cfg.vocab_size}."
+            )
+    model = DFlash2DraftModel(draft_cfg)
+    shards = sorted(local.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"No .safetensors files in {local}")
+    raw: dict[str, mx.array] = {}
+    for shard in shards:
+        raw.update(mx.load(str(shard)))
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    model.embed_tokens = lambda tokens: text.embed_norm(text.embed(tokens))
+    model.embed_scale = 1.0
+    model.lm_head = language_model.lm_head
+    unpadded = getattr(text_cfg, "unpadded_vocab_size", None) if text_cfg else None
+    valid_vocab = (
+        int(unpadded)
+        if unpadded is not None and 0 < int(unpadded) < draft_cfg.vocab_size
+        else None
+    )
+    return model, valid_vocab
+
+
 def load_dflash_drafter(
     path: str,
     target_model: Any,
@@ -177,11 +250,31 @@ def load_dflash_drafter(
     checkpoint's context window.
     """
     adaptive = resolve_verify_mode(verify_mode)
-    model, kind = load_drafter(path, kind="dflash")
-    if kind != "dflash":
-        raise ValueError(f"{path} resolved to drafter kind {kind!r}, expected 'dflash'")
+    inkling2_target = False
+    local = None
+    config: dict[str, Any] | None = None
+    if _is_inkling2_target(target_model):
+        local = get_model_path(path)
+        config = json.loads((local / "config.json").read_text())
+        if "DFlash2DraftModel" in (config.get("architectures") or []):
+            inkling2_target = True
+    valid_vocab_size = None
+    if inkling2_target:
+        assert local is not None and config is not None
+        model, valid_vocab_size = _load_inkling2_dflash2(local, config, target_model)
+    else:
+        model, kind = load_drafter(path, kind="dflash")
+        if kind != "dflash":
+            raise ValueError(
+                f"{path} resolved to drafter kind {kind!r}, expected 'dflash'"
+            )
     if getattr(model, "d2t", None) is not None:
         raise ValueError(f"{path} drafts in a reduced vocabulary, which is not supported")
+    if local is None:
+        local = get_model_path(path)
+    if config is None:
+        config = json.loads((local / "config.json").read_text())
+    dflash_cfg = config.get("dflash_config") or {}
     cast = match_target_dtype(model, target_model)
     if cast:
         logger.info("DFlash drafter cast to fp16 to match the target: %d arrays", cast)
@@ -193,8 +286,6 @@ def load_dflash_drafter(
             quant_bits,
             quant_group_size,
         )
-    local = get_model_path(path)
-    config = json.loads((local / "config.json").read_text())
     apply_partial_rope(model, config)
     mask_path = local / "mask_embedding.pt"
     mask_embedding = (
@@ -202,15 +293,16 @@ def load_dflash_drafter(
         if mask_path.is_file()
         else None
     )
-    # Laguna checks the target vocabulary through the tokenizer when the
-    # target (an mlx-lm model) carries no config.
-    if (
-        tokenizer is not None
-        and "tokenizer" in inspect.signature(model.bind).parameters
-    ):
-        model.bind(target_model, tokenizer=tokenizer)
-    else:
-        model.bind(target_model)
+    if not inkling2_target:
+        # Laguna checks the target vocabulary through the tokenizer when the
+        # target (an mlx-lm model) carries no config.
+        if (
+            tokenizer is not None
+            and "tokenizer" in inspect.signature(model.bind).parameters
+        ):
+            model.bind(target_model, tokenizer=tokenizer)
+        else:
+            model.bind(target_model)
     language_model = getattr(target_model, "language_model", target_model)
     block = resolve_block_size(
         model,
@@ -221,14 +313,24 @@ def load_dflash_drafter(
     if qwen35_packed_linear.enabled(target_model):
         packed = qwen35_packed_linear.pack_drafter(model)
         logger.info("DFlash drafter packed 4-bit projections: %d layers", packed)
+    softcap_mode = dflash_cfg.get("selector_softcap_mode", "before_correction")
+    if softcap_mode not in ("before_correction", "after_correction"):
+        raise ValueError(f"Unknown selector_softcap_mode {softcap_mode!r}")
+    post_softcap = (
+        getattr(model.config, "final_logit_softcapping", None)
+        if softcap_mode == "after_correction"
+        else None
+    )
     drafter = DFlashDrafter(
         model,
         block_size=block,
         source_path=path,
         adaptive=adaptive,
         window_size=window_size,
-        value_scale=(config.get("dflash_config") or {}).get("attention_value_scale"),
+        value_scale=dflash_cfg.get("attention_value_scale"),
         mask_embedding=mask_embedding,
+        post_softcap=post_softcap,
+        valid_vocab_size=valid_vocab_size,
     )
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",

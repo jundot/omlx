@@ -1475,6 +1475,8 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "gemma4",
         "gemma4_unified",
         "muse_glimmer",
+        "inkling2",
+        "inkling2_loop",
     ),
     "batched": (
         "qwen3_5",
@@ -1501,7 +1503,7 @@ def dflash_compatibility(
         return True, ""
     return False, (
         "DFlash supports Qwen3, Qwen3.5/3.6, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
-        "Muse Glimmer and MiniCPM-V 4.7 models "
+        "Muse Glimmer, MiniCPM-V 4.7 and Inkling 2 models "
         f"(model_type='{model_type or ''}', "
         f"engine='{engine_type}')"
     )
