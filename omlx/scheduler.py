@@ -1880,6 +1880,7 @@ _DECODE_RATE_FLOOR_TPS = 10.0
 _DECODE_STALL_TARGET_MS = 500.0
 _CONTENDED_PREFILL_CHUNK = 512
 _CONTENDED_CHUNK_FLOOR = 256  # below this, per-chunk overheads dominate
+_HELPER_FIRST_CHUNK_HALVINGS = 2
 # A helper chunk is only taken once it has arrived; the timeout guards a take
 # that finds the frame queue empty after all.
 _HELPER_TAKE_TIMEOUT_S = 120.0
@@ -7172,12 +7173,14 @@ class Scheduler:
         return True
 
     def _helper_chunk_grid(self, state: _PrefillState) -> list[int]:
-        """Chunk sizes for the whole prefill, as _plan_prefill_chunk cuts them
-        without the contended cap. The helper computes ahead on this grid."""
         grid, processed = [], 0
         remaining = int(state.tokens_remaining.shape[1])
         while remaining > 0:
-            n = min(self._base_prefill_step_size(processed, remaining), remaining)
+            step = self._base_prefill_step_size(processed, remaining)
+            if not self.config.moe_offload_active:
+                short = step >> max(0, _HELPER_FIRST_CHUNK_HALVINGS - len(grid))
+                step = min(max(short, _CONTENDED_CHUNK_FLOOR), step)
+            n = min(step, remaining)
             cache_tokens = state.base_size + processed
             if state.boundary_enabled and state.block_size > 0:
                 n = clamp_prefill_chunk_to_boundary(
