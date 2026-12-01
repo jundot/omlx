@@ -4157,12 +4157,15 @@ class Scheduler:
 
         if self._model_uses_mla():
             return False
-        if getattr(self, "_turboquant_kv_scheme", "turboquant") not in (
-            "affine4",
-            "affine8",
-        ) and (
-            getattr(getattr(self, "model", None), "affine_kv_attention", False) is True
-            or self._model_uses_attention_sinks()
+        if (
+            getattr(getattr(self, "model", None), "affine8_kv_attention", False) is True
+            and getattr(self, "_turboquant_kv_scheme", "turboquant") != "affine8"
+        ):
+            return False
+        if (
+            getattr(self, "_turboquant_kv_scheme", "turboquant")
+            not in ("affine4", "affine8")
+            and self._model_uses_attention_sinks()
         ):
             return False
 

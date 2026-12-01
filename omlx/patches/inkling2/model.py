@@ -888,9 +888,6 @@ class Inkling2Attention(nn.Module):
             left_padding = getattr(kv, "left_padding", None)
             tails = _kv_tails(kv)
             if not isinstance(k, mx.array):
-                # An affine cache returns rotated codes with one scale per
-                # vector. The query takes the key rotation and the output the
-                # value rotation back; the bias band and sinks do not change.
                 dtype = q.dtype
                 q = kv.key_codec.prepare_queries(q).astype(dtype)
                 if kernels.q8_decode_ok(q, kv):
@@ -1408,9 +1405,7 @@ class Inkling2TextModel(nn.Module):
 
 
 class Model(nn.Module):
-    # ``attend`` reads dense keys and values or the rotated codes of an affine
-    # cache, not TurboQuant codes.
-    affine_kv_attention = True
+    affine8_kv_attention = True
     # Verify windows up to the compiled width keep the compiled forward, and
     # mtp_partial_rollback recuts the conv tails for any rejected count.
     _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS
@@ -1600,7 +1595,6 @@ class Model(nn.Module):
                 if not windows.trim(conv, rejected):
                     return False
             elif kv.__dict__.get("is_speculating", False):
-                # fused_batch._ragged_trim_rows already trimmed each row.
                 pass
             elif kv.trim(common) != common:
                 return False

@@ -1460,8 +1460,6 @@ def gqa_flash_decode_attention(
     )
 
 
-# The decode kernel with K and V staged from the codes of an 8-bit affine cache
-# (four per uint32, low byte first) times one scale per vector.
 def _q8_part_source() -> str:
     src = _DECODE_PART_SOURCE
     head = src.index("    const device T* kb_ptr")
@@ -1566,7 +1564,7 @@ def gqa_flash_decode_attention_q8(
         [("SC", k.norms.dtype)],
         q,
         k.indices.shape[1],
-        int(k.shape[2]),
+        k.shape[2],
         rel,
         sink,
         scale,

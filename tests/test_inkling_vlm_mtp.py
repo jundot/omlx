@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten
+from mlx_lm.models.cache import KVCache
 
 try:
     import mlx.core as mx
@@ -17,10 +19,12 @@ try:
 except ImportError:
     HAS_MLX = False
 
+from omlx.affine4 import Affine8Codec, Affine8KVCache
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches.inkling2 import cache as windows
 from omlx.patches.inkling2 import fused, kernels, loopcd
 from omlx.patches.inkling2 import model as inkling2_model
+from omlx.patches.mlx_lm_mtp.fused_batch import _ragged_trim_rows
 from omlx.patches.moe_expert_offload import (
     apply_moe_expert_offload,
     materialize_offload_state,
@@ -917,10 +921,6 @@ def test_inkling2_rows_with_different_windows_decode_together():
 
 
 def _inkling2_affine8_cache(model):
-    from mlx_lm.models.cache import KVCache
-
-    from omlx.affine4 import Affine8KVCache
-
     return [
         Affine8KVCache(bits=8) if type(c) is KVCache else c for c in model.make_cache()
     ]
@@ -928,8 +928,6 @@ def _inkling2_affine8_cache(model):
 
 @pytest.mark.parametrize("affine8", [False, True], ids=["dense", "affine8"])
 def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count(affine8):
-    from omlx.patches.mlx_lm_mtp.fused_batch import _ragged_trim_rows
-
     model = _inkling2_tiny(sliding_window_size=16, rel_extent=16, **_TINY_LOOPCD)
     make_cache = (
         (lambda: _inkling2_affine8_cache(model)) if affine8 else model.make_cache
@@ -973,7 +971,6 @@ def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count(affine8):
 
 
 def test_inkling2_an_extracted_window_row_holds_only_its_own_keys():
-    # A finished row's store payload must not keep the batch's window buffers.
     model = _inkling2_tiny(sliding_window_size=256, rel_extent=16)
     ids = mx.random.randint(0, 300, (3, 470))
     alone = []
@@ -1811,8 +1808,8 @@ def test_inkling2_thinking_switch_reaches_the_template_effort(kwargs, effort):
 
 
 @pytest.mark.parametrize("engine", ["text", "vlm"])
-@pytest.mark.parametrize("scheme, eligible", [("affine8", True), ("turboquant", False)])
-def test_inkling2_kv_quantization_takes_affine_caches_only(
+@pytest.mark.parametrize("scheme, eligible", [("affine8", True), ("affine4", False)])
+def test_inkling2_kv_quantization_takes_affine8_caches_only(
     mock_tokenizer, engine, scheme, eligible
 ):
     from types import SimpleNamespace
@@ -1979,12 +1976,6 @@ def test_inkling2_flash_decode_rows_have_the_bits_of_one_row_calls(
 
 @pytest.mark.parametrize("length", [1, 4])
 def test_inkling2_affine8_rows_attend_over_the_codes_in_place(length, monkeypatch):
-    """Ragged rows of a batched 8-bit cache read the codes in place, each with
-    the bits of the row alone and close to attention over the dequantized keys."""
-    from types import SimpleNamespace
-
-    from omlx.affine4 import Affine8Codec, Affine8KVCache
-
     if mx.default_device() != mx.gpu:
         pytest.skip("Metal kernel")
     _small_decode_chunks(monkeypatch, kernels)

@@ -243,9 +243,9 @@ class VLMModelAdapter(nn.Module):
         return "vlm"
 
     @property
-    def affine_kv_attention(self) -> bool:
-        """Whether the language model's attention reads affine caches but not TurboQuant."""
-        return getattr(self._language_model, "affine_kv_attention", False) is True
+    def affine8_kv_attention(self) -> bool:
+        """Whether the language model's attention reads dense or affine8 caches only."""
+        return getattr(self._language_model, "affine8_kv_attention", False) is True
 
     @property
     def supports_skip_lm_head(self) -> bool:
