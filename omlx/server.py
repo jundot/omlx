@@ -1771,11 +1771,12 @@ async def _release_after_stream(
         async for chunk in generator:
             yield chunk
     finally:
-        with anyio.CancelScope(shield=True):
-            try:
+        try:
+            with anyio.CancelScope(shield=True):
                 await _aclose_async_iterator(generator)
-            finally:
-                await lease.release()
+        finally:
+            # The pool queues release if cancellation interrupts its lock wait.
+            await lease.release()
 
 
 async def get_engine_for_model(
