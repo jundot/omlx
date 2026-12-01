@@ -391,7 +391,6 @@ _UPLOADED_SETTING_FIELDS = (
     "deepseek_v41_ced_prefill_enabled",
     "deepseek_v41_engram_ssd_offload",
     "qwen4_ple_ssd_offload",
-    "qwen4_gdn_decode_wide_proj",
     "moe_expert_offload_enabled",
     "moe_expert_offload_resident_fraction",
     "specprefill_enabled",
@@ -526,12 +525,6 @@ def _setting_feature_flags(
         flags.append({"key": "a8_prefill", "label": "INT8 Activation Prefill"})
     if model_type == "deepseek_v41" and ced_prefill_on(model_settings):
         flags.append({"key": "ced_prefill", "label": "CED Prefill"})
-    if model_type == "qwen4_exp" and getattr(
-        model_settings, "qwen4_gdn_decode_wide_proj", False
-    ):
-        flags.append(
-            {"key": "qwen4_wide_decode", "label": "Qwen4 Extended Fused Decode"}
-        )
     if getattr(model_settings, "loopcd_enabled", False):
         flags.append({"key": "loopcd", "label": "LoopCD"})
     if getattr(model_settings, "activation_fp16_enabled", False):

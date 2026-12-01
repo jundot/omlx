@@ -662,22 +662,6 @@ def test_qwen4_decode_static_gate_needs_one_compute_dtype(dtype):
         (((8, 64), (8, 64), (8, 64), (8, 64)), (5, 128)),  # re-quantized oQ4e
         # oQ2.5e to oQ6e after the out_proj floor change: all five at 8-bit/g64.
         (((8, 64), (8, 64), (8, 64), (8, 64)), (8, 64)),
-    ],
-)
-def test_qwen4_decode_static_gate_accepts_canonical_oqe_allocations(
-    signatures, out_proj
-):
-    module = _canonical_qwen4_decode_module(signatures)
-    module.out_proj = _fake_quantized_linear(6144, 2560, *out_proj)
-
-    assert prework_mod._qwen4_decode_static_eligible(module)
-    module.in_proj_z.group_size = 64 if module.in_proj_z.group_size == 128 else 128
-    assert not prework_mod._qwen4_decode_static_eligible(module)
-
-
-@pytest.mark.parametrize(
-    "signatures,out_proj",
-    [
         # oQ8e: every GDN projection is 8-bit/g128.
         (((8, 128), (8, 128), (8, 128), (8, 128)), (8, 128)),
         # 27B Qwen3.5-lineage exports: 5-bit/g64 projections, 4-bit/g64 out_proj.
@@ -686,18 +670,11 @@ def test_qwen4_decode_static_gate_accepts_canonical_oqe_allocations(
         (((4, 64), (6, 64), (3, 64), (2, 128)), (4, 128)),
     ],
 )
-def test_qwen4_decode_static_gate_community_allocations_are_opt_in(
-    signatures, out_proj
-):
+def test_qwen4_decode_static_gate_accepts_canonical_allocations(signatures, out_proj):
     module = _canonical_qwen4_decode_module(signatures)
     module.out_proj = _fake_quantized_linear(6144, 2560, *out_proj)
 
-    assert not prework_mod._qwen4_decode_static_eligible(module)
-
-    module._omlx_qwen4_wide_projections = True
     assert prework_mod._qwen4_decode_static_eligible(module)
-
-    # still fail-closed on the canonical-layout checks, not just the recipe
     module.in_proj_z.group_size = 64 if module.in_proj_z.group_size == 128 else 128
     assert not prework_mod._qwen4_decode_static_eligible(module)
 
@@ -712,17 +689,16 @@ def test_qwen4_decode_static_gate_community_allocations_are_opt_in(
         ("bits", 7),  # not an affine width we have been shown
     ],
 )
-def test_qwen4_decode_static_gate_fails_closed_on_opt_in(attribute, value):
+def test_qwen4_decode_static_gate_fails_closed_on_unsupported_formats(attribute, value):
     module = _canonical_qwen4_decode_module(((8, 64), (8, 64), (8, 64), (8, 64)))
     module.out_proj = _fake_quantized_linear(6144, 2560, 8, 64)
-    module._omlx_qwen4_wide_projections = True
     assert prework_mod._qwen4_decode_static_eligible(module)
 
     setattr(module.in_proj_a, attribute, value)
     assert not prework_mod._qwen4_decode_static_eligible(module)
 
 
-def test_qwen4_decode_wide_projections_are_bit_exact_either_way():
+def test_qwen4_one_row_fused_projections_are_bit_exact():
     from mlx_vlm.speculative.ops.linear import (
         _decode_quantized_linears_fused,
         _target_verify_linears,
@@ -801,7 +777,7 @@ def test_one_row_fused_decode_keeps_in_projection_weights_once(monkeypatch):
     assert mx.get_active_memory() - before < weight_bytes // 2
 
 
-def test_qwen4_decode_wide_allow_list_matches_the_quantizer():
+def test_qwen4_decode_format_range_matches_the_quantizer():
     from omlx import oq
 
     assert prework_mod._ALLOWED_GROUPS == frozenset(oq._AFFINE_GROUP_SIZES)
@@ -812,10 +788,9 @@ def test_qwen4_decode_wide_allow_list_matches_the_quantizer():
 
 
 @pytest.mark.parametrize("hidden_size", [5120, 4096, 2048])
-def test_qwen4_decode_wide_opt_in_stays_within_the_2560_family(hidden_size):
+def test_qwen4_decode_static_gate_rejects_projections_of_another_width(hidden_size):
     module = _canonical_qwen4_decode_module(((8, 64), (8, 64), (8, 64), (8, 64)))
     module.out_proj = _fake_quantized_linear(6144, 2560, 8, 64)
-    module._omlx_qwen4_wide_projections = True
     assert prework_mod._qwen4_decode_static_eligible(module)
 
     def widen(linear):
@@ -824,14 +799,12 @@ def test_qwen4_decode_wide_opt_in_stays_within_the_2560_family(hidden_size):
 
     for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
         wider = _canonical_qwen4_decode_module(((8, 64), (8, 64), (8, 64), (8, 64)))
-        wider._omlx_qwen4_wide_projections = True
         wider.out_proj = _fake_quantized_linear(6144, 2560, 8, 64)
         setattr(wider, name, widen(getattr(wider, name)))
         assert not prework_mod._qwen4_decode_static_eligible(wider), name
 
     # ...and a wider out_proj row count (hidden_size instead of 2560) also fails.
     wider = _canonical_qwen4_decode_module(((8, 64), (8, 64), (8, 64), (8, 64)))
-    wider._omlx_qwen4_wide_projections = True
     wider.out_proj = _fake_quantized_linear(6144, hidden_size, 8, 64)
     assert not prework_mod._qwen4_decode_static_eligible(wider)
 
@@ -839,7 +812,6 @@ def test_qwen4_decode_wide_opt_in_stays_within_the_2560_family(hidden_size):
 def test_qwen4_decode_static_gate_fails_closed_on_noncanonical_bias():
     module = _canonical_qwen4_decode_module(((8, 64), (8, 64), (8, 64), (8, 64)))
     module.out_proj = _fake_quantized_linear(6144, 2560, 8, 64)
-    module._omlx_qwen4_wide_projections = True
     assert prework_mod._qwen4_decode_static_eligible(module)
 
     module.out_proj.biases = mx.zeros_like(module.out_proj.biases).astype(mx.float32)
@@ -1233,25 +1205,6 @@ def test_qwen4_verify_records_replay_rows_instead_of_states(
         assert mx.array_equal(actual, reference).item()
 
 
-def test_qwen4_decode_setting_is_captured_per_model():
-    module = _canonical_qwen4_decode_module(((8, 128),) * 4)
-    module.out_proj = _fake_quantized_linear(6144, 2560, 8, 128)
-    assert not prework_mod._qwen4_decode_static_eligible(module)
-
-    prework_mod.configure_qwen4_decode(
-        SimpleNamespace(modules=lambda: [module]), wide_projections=True
-    )
-    assert prework_mod._qwen4_decode_static_eligible(module)
-
-    other = _canonical_qwen4_decode_module(((8, 128),) * 4)
-    other.out_proj = _fake_quantized_linear(6144, 2560, 8, 128)
-    prework_mod.configure_qwen4_decode(
-        SimpleNamespace(modules=lambda: [other]), wide_projections=False
-    )
-    assert not prework_mod._qwen4_decode_static_eligible(other)
-    assert prework_mod._qwen4_decode_static_eligible(module)
-
-
 def _bits(array):
     return array.view(mx.uint32 if array.dtype == mx.float32 else mx.uint16)
 
@@ -1428,19 +1381,7 @@ def test_qwen4_decode_plan_turns_ineligible_on_replacement(monkeypatch):
         mx.zeros((1, HV, DV, DK)),
     )
     assert not fallbacks
-    # 8-bit/g128 in-projections are outside the shipped allocation allow-list.
-    module.in_proj_qkv = _random_projection(2560, C, 8, 128)
-    _decode_steps(
-        module,
-        [mx.zeros((1, 1, 2560), dtype=mx.bfloat16)],
-        mx.zeros((1, 3, C), dtype=mx.bfloat16),
-        mx.zeros((1, HV, DV, DK)),
-    )
-    assert fallbacks == [(1, 1, 2560)]
-    # ...until the model opts in to wide projections.
-    prework_mod.configure_qwen4_decode(
-        SimpleNamespace(modules=lambda: [module]), wide_projections=True
-    )
+    module.in_proj_qkv = nn.Linear(2560, C, bias=False)
     _decode_steps(
         module,
         [mx.zeros((1, 1, 2560), dtype=mx.bfloat16)],

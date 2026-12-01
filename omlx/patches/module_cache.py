@@ -6,7 +6,7 @@ step (quantization signatures, shapes, dtypes of weights that never change).
 ``cached_per_module`` answers them once per module and keeps the answer in
 the module's ``__dict__``. The entry is keyed on the identity of every value
 of the module and of its child modules down to ``depth`` levels (submodules,
-weights, scales, biases), the module's training flag and caller ``flags``:
+weights, scales, biases) and the module's training flag:
 reassigning any of them rebuilds the entry on the next call. The entry keeps
 the keyed objects alive, so an identity match cannot come from a new object
 reusing a freed one's address. Plain configuration attributes of children
@@ -50,10 +50,9 @@ def cached_per_module(
     build: Callable[[nn.Module], Any],
     *,
     depth: int = 1,
-    flags: tuple = (),
 ) -> Any:
     """``build(module)``, cached in ``module.__dict__[slot]`` (see module docstring)."""
-    state = (module._training, flags)
+    state = module._training
     entry = module.__dict__.get(slot)
     if entry is not None:
         children, refs, cached_state, value = entry

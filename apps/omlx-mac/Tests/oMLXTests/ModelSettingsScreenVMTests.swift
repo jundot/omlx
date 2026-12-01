@@ -809,13 +809,11 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         var patch = ModelSettingsPatch()
         patch.deepseekV41EngramSsdOffload = true
         patch.deepseekV41CedPrefillEnabled = true
-        patch.qwen4GdnDecodeWideProj = true
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let object = try JSONSerialization.jsonObject(with: encoder.encode(patch)) as? [String: Any]
         XCTAssertEqual(object?["deepseek_v41_engram_ssd_offload"] as? Bool, true)
         XCTAssertEqual(object?["deepseek_v41_ced_prefill_enabled"] as? Bool, true)
-        XCTAssertEqual(object?["qwen4_gdn_decode_wide_proj"] as? Bool, true)
     }
 
     func testUndoingAnEditClearsTheUnsavedState() {

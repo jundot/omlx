@@ -37216,66 +37216,6 @@
         }
       }
     },
-    "settings.acceleration.qwen4_wide_decode.label" : {
-      "comment" : "Row label for the Qwen4 extended fused decode toggle",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Erweiterte fusionierte Qwen4-Decodierung"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Qwen4 Extended Fused Decode"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Decodifica fusa estesa Qwen4"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Qwen4 扩展融合解码"
-          }
-        }
-      }
-    },
-    "settings.acceleration.qwen4_wide_decode.sub" : {
-      "comment" : "Sublabel for the Qwen4 extended fused decode toggle",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Beschleunigt das Decode bei Qwen4 oQ8e und anderen GDN-Layouts, etwa einigen älteren oQ-Downloads und Community-Modellen (bis zu 1,5 GiB mehr Arbeitsspeicher). Keine Wirkung bei aktuellen Builds von oQ2.5e bis oQ6e oder fp16, und kaum Wirkung bei aktiviertem Lightning MTP."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Speeds up decode on Qwen4 oQ8e and other GDN layouts, such as some older oQ downloads and community models (up to 1.5 GiB more memory). No effect on current oQ2.5e to oQ6e or fp16 builds, and little effect with Lightning MTP on."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Accelera la decodifica su Qwen4 oQ8e e altri layout GDN, come alcuni vecchi download oQ e modelli della community (fino a 1,5 GiB di memoria in più). Nessun effetto sulle build attuali da oQ2.5e a oQ6e o fp16, e poco effetto con Lightning MTP attivo."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在 Qwen4 oQ8e 及其他 GDN 布局（如部分旧版 oQ 下载和社区模型）上加快解码（最多额外占用 1.5 GiB 内存）。对当前的 oQ2.5e 到 oQ6e 和 fp16 版本无效，开启 Lightning MTP 后效果也很小。"
-          }
-        }
-      }
-    },
     "settings.acceleration.section" : {
       "comment" : "Section header above the Acceleration settings group",
       "extractionState" : "manual",
@@ -44028,36 +43968,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "关闭"
-          }
-        }
-      }
-    },
-    "settings.summary.qwen4_wide_decode" : {
-      "comment" : "Short name of Qwen4 extended fused decode in the Acceleration row value",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fused Decode (erweitert)"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Extended Fused Decode"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Decodifica fusa estesa"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "扩展融合解码"
           }
         }
       }

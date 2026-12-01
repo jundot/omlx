@@ -1310,16 +1310,6 @@ def qwen4_verify_step_fused(
     return conv_out, window, None, state_out, out
 
 
-def configure_qwen4_decode(model, *, wide_projections: bool) -> None:
-    """Capture the decode setting per layer when the model is loaded."""
-    for module in model.modules():
-        if (
-            type(module).__name__ == "Qwen4ExpGatedDeltaNet"
-            and type(module).__module__ == "mlx_vlm.models.qwen4_exp.language"
-        ):
-            module._omlx_qwen4_wide_projections = wide_projections
-
-
 _ALLOWED_BITS = frozenset({2, 3, 4, 5, 6, 8})
 _ALLOWED_GROUPS = frozenset({32, 64, 128})
 
@@ -1374,17 +1364,14 @@ def _qwen4_gdn_geometry_ok(module) -> bool:
     )
 
 
-def _canonical_projection(linear, rows, signatures, dtype, in_dim):
+def _canonical_projection(linear, rows, dtype, in_dim):
     # The q4 prefill routing reclasses these projections to a QuantizedLinear
     # subclass; the fused decode reads their packed storage, not their forward.
     if not isinstance(linear, nn.QuantizedLinear) or linear.mode != "affine":
         return False
-    signature = (linear.bits, linear.group_size)
-    if signatures is not None and signature not in signatures:
+    bits, group_size = linear.bits, linear.group_size
+    if bits not in _ALLOWED_BITS or group_size not in _ALLOWED_GROUPS:
         return False
-    if signature[0] not in _ALLOWED_BITS or signature[1] not in _ALLOWED_GROUPS:
-        return False
-    bits, group_size = signature
     if in_dim % group_size:
         return False
     packed_cols = in_dim * bits // 32
@@ -1408,36 +1395,15 @@ def _qwen4_decode_static_check(module) -> bool:
         return False
     dtype = module.conv1d.weight.dtype
     hidden = module.hidden_size
-
-    # The shipped oQe allocation is intentionally mixed per tensor.  This
-    # kernel begins after those projections, so accept only the exact
-    # canonical layouts emitted by the converter rather than demanding that
-    # all four happen to share layer 0's q6/g64 allocation (the re-quantized
-    # oQ4e keeps all four at 8-bit/g64).  ``wide`` lifts the
-    # recipe allow-list only; every shape/dtype/bias check above still applies.
-    wide = getattr(module, "_omlx_qwen4_wide_projections", False)
-    qkv_signatures = None if wide else {(4, 64), (5, 64), (6, 64), (8, 64)}
-    aux_signatures = None if wide else {(5, 128), (6, 64), (8, 64)}
-    if not _canonical_projection(
-        module.in_proj_qkv, module.conv_dim, qkv_signatures, dtype, hidden
-    ):
-        return False
     for linear, rows in (
+        (module.in_proj_qkv, module.conv_dim),
         (module.in_proj_z, module.value_dim),
         (module.in_proj_b, module.num_v_heads),
         (module.in_proj_a, module.num_v_heads),
     ):
-        if not _canonical_projection(linear, rows, aux_signatures, dtype, hidden):
+        if not _canonical_projection(linear, rows, dtype, hidden):
             return False
-
-    out = module.out_proj
-    # out_proj sits after the fused norm/gate, so its allocation cannot reach
-    # the fused kernels at all; in the opt-in arm only the canonical-layout
-    # checks remain. Its input is the concatenated value stream, not the
-    # residual stream. oQ gives it a 5-bit/g128 floor that its budget plan
-    # may raise to 6- or 8-bit/g64.
-    out_signatures = None if wide else {(5, 128), (6, 64), (8, 64)}
-    return _canonical_projection(out, hidden, out_signatures, dtype, module.value_dim)
+    return _canonical_projection(module.out_proj, hidden, dtype, module.value_dim)
 
 
 def _linear_ids(linears):
@@ -1596,12 +1562,7 @@ def _qwen4_decode_plan(module):
     """The cached decode plan of an ``nn.Module`` Qwen4 GDN layer, else None."""
     if not _is_qwen4_gdn(module):
         return None
-    return cached_per_module(
-        module,
-        "_omlx_qwen4_decode_plan",
-        _build_qwen4_decode_plan,
-        flags=(module.__dict__.get("_omlx_qwen4_wide_projections", False),),
-    )
+    return cached_per_module(module, "_omlx_qwen4_decode_plan", _build_qwen4_decode_plan)
 
 
 def _qwen4_decode_static_eligible(module) -> bool:
@@ -1659,12 +1620,7 @@ def _qwen4_verify_out_tile(rows):
 
 
 def _build_qwen4_verify_plan(module):
-    """Resolved operands of the fused speculative verify, or None when ineligible.
-
-    The verify serves every canonical affine layout whose four in-projections
-    share one allocation (its projections run per row with one-row qmv_fast
-    bits, whatever the decode allow-list admits)."""
-    if not _qwen4_gdn_geometry_ok(module):
+    if not _qwen4_decode_static_check(module):
         return None
     dtype = module.conv1d.weight.dtype
     projections = (
@@ -1673,7 +1629,6 @@ def _build_qwen4_verify_plan(module):
         module.in_proj_b,
         module.in_proj_a,
     )
-    hidden = module.hidden_size
     rows = (module.conv_dim, module.value_dim, module.num_v_heads, module.num_v_heads)
     if any(
         sum(rows) % (2 * _qwen4_verify_in_tile(n)[0])
@@ -1681,14 +1636,6 @@ def _build_qwen4_verify_plan(module):
     ):
         return None
     out = module.out_proj
-    if not (
-        all(
-            _canonical_projection(linear, n, None, dtype, hidden)
-            for linear, n in zip(projections, rows)
-        )
-        and _canonical_projection(out, hidden, None, dtype, module.value_dim)
-    ):
-        return None
     fused = _one_row_fused_projections(projections, dtype)
     if fused is None:
         return None
