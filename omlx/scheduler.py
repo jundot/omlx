@@ -4182,8 +4182,10 @@ class Scheduler:
 
         if self._model_uses_mla():
             return False
-        if getattr(getattr(self, "model", None), "dense_kv_attention", False) is True:
-            # The model's own attention kernels read dense keys and values.
+        if (
+            getattr(getattr(self, "model", None), "affine8_kv_attention", False) is True
+            and getattr(self, "_turboquant_kv_scheme", "turboquant") != "affine8"
+        ):
             return False
         if (
             getattr(self, "_turboquant_kv_scheme", "turboquant")

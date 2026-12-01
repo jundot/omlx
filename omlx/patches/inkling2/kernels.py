@@ -1403,16 +1403,8 @@ def _use_flash_decode(q, k) -> bool:
     )
 
 
-def gqa_flash_decode_attention(
-    q, k, v, rel, sink, *, scale, window, left_padding=None, tails=None
-):
-    """``banded_sink_attention`` for batched or left-padded decode-sized
-    BF16/FP16 query blocks. Each row has the bits of the same row run alone.
-    ``tails[b]``: keys row ``b`` ends before the last."""
+def _decode_kernel_pair():
     global _decode_kernels
-    b, hq, length, d = q.shape
-    hkv, s = k.shape[1], k.shape[2]
-    g = hq // hkv
     if _decode_kernels is None:
         _decode_kernels = (
             mx.fast.metal_kernel(
@@ -1430,7 +1422,25 @@ def gqa_flash_decode_attention(
                 ensure_row_contiguous=False,
             ),
         )
-    part, fold = _decode_kernels
+    return _decode_kernels
+
+
+def _flash_decode(
+    part,
+    kv_inputs,
+    kv_template,
+    q,
+    hkv,
+    s,
+    rel,
+    sink,
+    scale,
+    window,
+    left_padding,
+    tails,
+):
+    b, hq, length, d = q.shape
+    g = hq // hkv
     reach = min(s, window) if window else s
     chunk = _DECODE_SLIDING_CHUNK if window else _DECODE_CHUNK
     ns = max(1, -(-reach // chunk))
@@ -1443,14 +1453,14 @@ def gqa_flash_decode_attention(
     part_o, part_m, part_l = part(
         inputs=[
             q,
-            k,
-            v,
+            *kv_inputs,
             mx.contiguous(rel),
             dims,
             mx.array([scale], dtype=mx.float32),
         ],
         template=[
             ("T", q.dtype),
+            *kv_template,
             ("IS_BF16", q.dtype == mx.bfloat16),
             ("D", d),
             ("HQ", hq),
@@ -1470,6 +1480,7 @@ def gqa_flash_decode_attention(
         ],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
+    fold = _decode_kernel_pair()[1]
     return fold(
         inputs=[part_o, part_m, part_l, sink, mx.array([length, ns], dtype=mx.int32)],
         template=[("T", q.dtype), ("D", d), ("HQ", hq)],
@@ -1478,6 +1489,133 @@ def gqa_flash_decode_attention(
         output_shapes=[(b, hq, length, d)],
         output_dtypes=[q.dtype],
     )[0]
+
+
+def gqa_flash_decode_attention(
+    q, k, v, rel, sink, *, scale, window, left_padding=None, tails=None
+):
+    """``banded_sink_attention`` for batched or left-padded decode-sized
+    BF16/FP16 query blocks. Each row has the bits of the same row run alone.
+    ``tails[b]``: keys row ``b`` ends before the last."""
+    part = _decode_kernel_pair()[0]
+    hkv, s = k.shape[1], k.shape[2]
+    return _flash_decode(
+        part, [k, v], [], q, hkv, s, rel, sink, scale, window, left_padding, tails
+    )
+
+
+def _q8_part_source() -> str:
+    src = _DECODE_PART_SOURCE
+    head = src.index("    const device T* kb_ptr")
+    tail = src.index(
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (int(sg) * 8 >= G) {"
+    )
+    staging = """    const device uint* kb_ptr = k + b * k_strides[0] + hk * k_strides[1];
+    const device uint* vb_ptr = v + b * v_strides[0] + hk * v_strides[1];
+    const device SC* ksb = ks + b * ks_strides[0] + hk * ks_strides[1];
+    const device SC* vsb = vs + b * vs_strides[0] + hk * vs_strides[1];
+    const bool vec_q8 = k_strides[3] == 1 && v_strides[3] == 1
+        && (k_strides[2] & 3) == 0 && (v_strides[2] & 3) == 0
+        && (uintptr_t(kb_ptr) & 15) == 0 && (uintptr_t(vb_ptr) & 15) == 0;
+
+    // Slot r of a tile is the key at distance d0 + r.
+    for (int d0 = d_begin; d0 < d_end; d0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (vec_q8) {
+            for (int c = tid; c < BK * (D / 16); c += NT) {
+                const int r = c / (D / 16);
+                const int w4 = c % (D / 16);
+                uint4 kw = uint4(0u);
+                uint4 vw = uint4(0u);
+                float ksc = 0.0f;
+                float vsc = 0.0f;
+                if (d0 + r < d_end) {
+                    const int key = a - d0 - r;
+                    kw = *(const device uint4*)(kb_ptr + key * k_strides[2] + w4 * 4);
+                    vw = *(const device uint4*)(vb_ptr + key * v_strides[2] + w4 * 4);
+                    ksc = float(ksb[key * ks_strides[2]]);
+                    vsc = float(vsb[key * vs_strides[2]]);
+                }
+                for (int i = 0; i < 4; ++i) {
+                    for (int j = 0; j < 4; ++j) {
+                        const int col = w4 * 16 + i * 4 + j;
+                        const float kc = float(int(((kw[i] >> (8 * j)) & 0xFFu) ^ 0x80u) - 128);
+                        const float vc = float(int(((vw[i] >> (8 * j)) & 0xFFu) ^ 0x80u) - 128);
+                        Ks[col * LDK + r] = half(kc * ksc);
+                        Vs[r * LDV + col] = half(vc * vsc);
+                    }
+                }
+            }
+        } else {
+            for (int c = tid; c < BK * (D / 4); c += NT) {
+                const int r = c / (D / 4);
+                const int w = c % (D / 4);
+                uint kw = 0u;
+                uint vw = 0u;
+                float ksc = 0.0f;
+                float vsc = 0.0f;
+                if (d0 + r < d_end) {
+                    const int key = a - d0 - r;
+                    kw = kb_ptr[key * k_strides[2] + w * k_strides[3]];
+                    vw = vb_ptr[key * v_strides[2] + w * v_strides[3]];
+                    ksc = float(ksb[key * ks_strides[2]]);
+                    vsc = float(vsb[key * vs_strides[2]]);
+                }
+                for (int j = 0; j < 4; ++j) {
+                    const int col = w * 4 + j;
+                    const float kc = float(int(((kw >> (8 * j)) & 0xFFu) ^ 0x80u) - 128);
+                    const float vc = float(int(((vw >> (8 * j)) & 0xFFu) ^ 0x80u) - 128);
+                    Ks[col * LDK + r] = half(kc * ksc);
+                    Vs[r * LDV + col] = half(vc * vsc);
+                }
+            }
+        }
+"""
+    return src[:head] + staging + src[tail:]
+
+
+_decode_q8_part = None
+
+
+def q8_decode_ok(q, kv) -> bool:
+    """Whether decode-sized ``q`` attends over the 8-bit affine cache ``kv``
+    in place."""
+    return kv.bits == 8 and flash_decode_ok(q, kv.keys.indices)
+
+
+def gqa_flash_decode_attention_q8(
+    q, k, v, rel, sink, *, scale, window, left_padding=None, tails=None
+):
+    """``gqa_flash_decode_attention`` over the codes of an 8-bit affine cache.
+
+    ``q`` is in the key rotation and the output in the value rotation; ``k``
+    and ``v`` are the cache's states (``indices`` [B, Hkv, >= S, D/4] uint32,
+    ``norms`` [B, Hkv, >= S]) with S keys in ``shape[2]``.
+    """
+    global _decode_q8_part
+    if _decode_q8_part is None:
+        _decode_q8_part = mx.fast.metal_kernel(
+            name="omlx_inkling2_flash_decode_part_q8",
+            input_names=["q", "k", "v", "ks", "vs", "rel", "dims", "scale"],
+            output_names=["part_o", "part_m", "part_l"],
+            source=_q8_part_source(),
+            ensure_row_contiguous=False,
+        )
+    return _flash_decode(
+        _decode_q8_part,
+        [k.indices, v.indices, k.norms, v.norms],
+        [("SC", k.norms.dtype)],
+        q,
+        k.indices.shape[1],
+        k.shape[2],
+        rel,
+        sink,
+        scale,
+        window,
+        left_padding,
+        tails,
+    )
 
 
 def _use_flash(length: int, window: int) -> bool:
