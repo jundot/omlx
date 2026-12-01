@@ -1895,18 +1895,18 @@ def format_size(size_bytes: int) -> str:
         size_bytes: Size in bytes.
 
     Returns:
-        Human-readable string (e.g., "1.5 GB").
+        Human-readable string (e.g., "1.50 GiB").
     """
     if size_bytes < 1024:
         return f"{size_bytes} B"
     elif size_bytes < 1024**2:
-        return f"{size_bytes / 1024:.1f} KB"
+        return f"{size_bytes / 1024:.1f} KiB"
     elif size_bytes < 1024**3:
-        return f"{size_bytes / 1024**2:.1f} MB"
+        return f"{size_bytes / 1024**2:.1f} MiB"
     elif size_bytes < 1024**4:
-        return f"{size_bytes / 1024**3:.2f} GB"
+        return f"{size_bytes / 1024**3:.2f} GiB"
     else:
-        return f"{size_bytes / 1024**4:.2f} TB"
+        return f"{size_bytes / 1024**4:.2f} TiB"
 
 
 def get_ssd_disk_info(cache_dir: str) -> dict:
@@ -7358,9 +7358,9 @@ def _build_active_models_data() -> dict:
                 "current_bytes": 0,
                 "soft_bytes": 0,
                 "hard_bytes": 0,
-                "current_formatted": "0.0GB",
-                "soft_formatted": "0.0GB",
-                "hard_formatted": "0.0GB",
+                "current_formatted": "0.0GiB",
+                "soft_formatted": "0.0GiB",
+                "hard_formatted": "0.0GiB",
                 "pressure_level": "ok",
             },
             "total_active_requests": 0,
@@ -7699,19 +7699,19 @@ def _build_active_models_data() -> dict:
                 else 0
             ),
             "current_formatted": (
-                enforcer_status.get("current_formatted", "0.0GB")
+                enforcer_status.get("current_formatted", "0.0GiB")
                 if enforcer_status is not None
-                else "0.0GB"
+                else "0.0GiB"
             ),
             "soft_formatted": (
-                enforcer_status.get("soft_formatted", "0.0GB")
+                enforcer_status.get("soft_formatted", "0.0GiB")
                 if enforcer_status is not None
-                else "0.0GB"
+                else "0.0GiB"
             ),
             "hard_formatted": (
-                enforcer_status.get("hard_formatted", "0.0GB")
+                enforcer_status.get("hard_formatted", "0.0GiB")
                 if enforcer_status is not None
-                else "0.0GB"
+                else "0.0GiB"
             ),
             "pressure_level": (
                 enforcer_status.get("pressure_level", "ok")
