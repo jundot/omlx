@@ -322,7 +322,8 @@ def test_inkling2_nax_experts_bitwise_exact_vs_unfused(fmt, rows, monkeypatch):
 
     # Unfused NAX reference: sorted_gather_qmm -> post_scale -> _softcapped_swiglu -> sorted_gather_qmm
     xe = mx.expand_dims(x, (-2, -3))
-    xs, idxs, inv = inkling2._gather_sort(xe, inds)
+    x_tok, row_map, idxs, inv = inkling2.sort_routes(xe, inds)
+    xs = x_tok[row_map]
     idx32 = idxs.astype(mx.uint32)
     y = m5_gather_qmm_nax.sorted_gather_qmm(
         xs,
@@ -340,7 +341,7 @@ def test_inkling2_nax_experts_bitwise_exact_vs_unfused(fmt, rows, monkeypatch):
     act = inkling2._softcapped_swiglu(
         y[..., 0::2], y[..., 1::2], mod._gcap, mod._ucap, s13
     )
-    z_ref = m5_gather_qmm_nax.sorted_gather_qmm(
+    z_ref_sorted = m5_gather_qmm_nax.sorted_gather_qmm(
         act,
         mod.w2.weight,
         mod.w2.scales,
@@ -350,11 +351,14 @@ def test_inkling2_nax_experts_bitwise_exact_vs_unfused(fmt, rows, monkeypatch):
         bits=mod.w2.bits,
         mode=mod.w2.mode,
     )
-    z_ref = inkling2._scatter_unsort(z_ref, inv, inds.shape).squeeze(-2)
+    z_ref = inkling2._scatter_unsort(z_ref_sorted, inv, inds.shape).squeeze(-2)
 
     z_got = mod.routes(x, inds, batched=(rows < 10))
-    mx.eval(z_ref, z_got)
+    z_sorted, got_inv = mod.routes(x, inds, sorted_rows=True, batched=(rows < 10))
+    mx.eval(z_ref, z_ref_sorted, z_got, z_sorted, got_inv)
     assert m5_gather_qmm_nax._bits_equal(z_got, z_ref)
+    assert m5_gather_qmm_nax._bits_equal(z_sorted, z_ref_sorted)
+    assert mx.array_equal(got_inv, inv).item()
 
     # Row-exact verify (armed=True) must NOT take the NAX path; it keeps verify_experts.
     if fmt == "nvfp4":
