@@ -59,6 +59,38 @@ Gates per pass p (T=passes, r=remaining):
 `gs_eff = tanh(g_state_base + g_state_pass[p] + g_state_rem[r])`,
 `gm_eff = g_mix_base + ...`, `one_plus_dk = 1 + delta_kappa + ...`, `g_eff = gamma + ...`.
 
+## Geverifieerde adapter-config (uit HF `ckpt_final.json`, geen gok)
+
+Flash-Next (`alesha-pro/Looped-Qwen3.8-Flash-Next`, arch `qwen4_exp`):
+
+| veld | waarde | consequentie |
+|---|---|---|
+| `core_start`/`core_end` | 16 / 32 | alleen lagen [16,32) worden geloopt |
+| `num_passes` | **4** (niet 2) | de PR-docs toonden T=2 als voorbeeld; de getrainde adapter is T=4 |
+| `mixer_rank`/`entry_rank` | 128 / 128 | `_low_rank` werkt met elke rank; vastgelegd |
+| `lora_rank`/`lora_alpha` | 16 / 32.0 | `b_eff`-schaal = alpha/rank = **2.0** |
+| `lora_targets` | `routing_and_out` + `lora_moe_router` | LoRA op `mlp.gate` (router) en `linear_attn.out_proj` |
+| `coda_lora_rank`/`layers` | 16 / 8 | extra coda-LoRA op de laatste 8 lagen |
+| `loop_cd_omega` | **0.0** (`ref=prev`, `rms_match=true`) | default staat de contrastive exit feitelijk UIT |
+| `per_pass_conditioning` | true | de per-pass gate-tensors bestaan (pass[p]+rem[r]) |
+| `enable_dflash_bridges` | true | **n.v.t. in native** (eigen draft/MTP) |
+
+27B (`sliderforthewin`, referentie): `core 24..40`, `num_passes=4`, `omega` niet gezet
+(de PR-docs zeggen auto 0.25 voor 27B). We bouwen voor Flash-Next.
+
+**Vertrouwensregel voor de settings:** default `num_passes`, `omega`, `core`-waaier
+komen uit `ckpt_final.json`, niet hard coded.
+
+## Open: tensor-sleutelnamen in `ckpt_final.safetensors`
+
+De 281 MB safetensors is LFS-back; de interne sleutelnamen zijn via de HF-API niet te
+zien. De PR-structs (`LoopedQwen.hpp`) geven de **vormen** (normS/normA `[hidden]`,
+entryA `[rank,2*hidden]`, entryB `[hidden,rank]`, mixA `[rank,hidden]`, mixB
+`[hidden,rank]`, lora a `[rank,in]`, bEff `[out,rank]`), niet de **naamconventie**.
+De loader leest daarom de echte header (eerste bytes, stdlib) vóórdat roles worden
+getoetst; role-mapping (Slice B2) wordt vastgezet op een header-dump van de Mac, niet
+gegokt. Geen valse groen: ontbrekende roles falen expliciet.
+
 ## Aannames die nog geverifieerd moeten worden (eerlijk)
 
 - Adapter-tensorstructuur: exacte safetensors-sleutelnamen/-ranks komen uit het echte
@@ -91,8 +123,12 @@ Slice A - gedocumenteerde wiskunde-kern + pariteitstest (NU gebouwd).
   Deterministische unit-tests met een naakte numpy-CPU-referentie, dus pariteit is nu
   bewijsbaar zonder model of GPU. Geen aanraking van bestaande paden -> geen regressie.
 
-Slice B - adapter-lader (`omlx/patches/qwen4_loop/loader.py`): safetensors ->
-  LoopAdapter, + GDN tiled-head-remap. Test met synthetische safetensors fixtures.
+Slice B1 - `loader.py`: `ckpt_final.json`-parser (LoopConfig), stdlib
+  safetensors-header-lezer, en de `b_eff`-schaal (alpha/rank). Gefundeerd op de echte
+  HF-config, getest zonder GPU. **Geverifieerd: 8/8 (met Slice A: 22/22) op Mac.**
+Slice B2 - role-mapping + GDN tiled-head-remap: safetensors-sleutels -> LoopAdapter
+  rollen. Vastgezet op een header-dump van de echte ckpt (geen gok), test met
+  synthetische fixtures die die conventie nabootsen. Alleen na B1.
 
 Slice C - loop-host in de qwen4-forward: `layer_schedule()`- achtige visitlijst,
   per-pass geisoleerde caches. Alleen na B. Checkpoint vereist.
