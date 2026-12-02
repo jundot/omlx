@@ -17,6 +17,7 @@ struct PortConflictResolver: Sendable {
     let port: Int
 
     private let healthTimeout: TimeInterval = 5
+    private static let omlxHealthKeys: Set<String> = ["status", "default_model", "engine_pool", "mcp"]
 
     private var healthURL: URL {
         AppConfig.httpURL(host: host, port: port, path: "/health")!
@@ -68,9 +69,9 @@ struct PortConflictResolver: Sendable {
     }
 
     /// `lsof -ti :<port> -sTCP:LISTEN`. Sync because it runs at start().
-    /// Returns nil if lsof isn't available, the port isn't held, or output
-    /// can't be parsed.
-    func findOwnerPIDSync() -> pid_t? {
+    /// Returns no pids if lsof isn't available, the port isn't held, or
+    /// output can't be parsed.
+    func findOwnerPIDsSync() -> [pid_t] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
         proc.arguments = ["-ti", ":\(port)", "-sTCP:LISTEN"]
@@ -80,7 +81,7 @@ struct PortConflictResolver: Sendable {
         do {
             try proc.run()
         } catch {
-            return nil
+            return []
         }
         let deadline = Date().addingTimeInterval(2)
         while proc.isRunning && Date() < deadline {
@@ -88,37 +89,46 @@ struct PortConflictResolver: Sendable {
         }
         if proc.isRunning {
             proc.terminate()
-            return nil
+            return []
         }
         let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
         let text = String(data: data, encoding: .utf8) ?? ""
-        let line = text.split(separator: "\n").first.map(String.init) ?? ""
-        return pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines))
+        return text.split(separator: "\n").compactMap {
+            pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
     }
 
-    /// Sync /health probe: 5s timeout, single shot. Confirms oMLX identity,
-    /// not just liveness: any local service can answer 200 on /health
-    /// (upstream #3743 review — a bare `python http.server` was adopted and
-    /// SIGKILLed), so require the oMLX response body fingerprint
-    /// `{"status": "healthy"|"loading", ...}` from server.py's /health.
-    func isOMLXOnPortSync() -> Bool {
+    /// Sync /health probe: 5s timeout, single shot.
+    func omlxPIDOnPortSync() -> pid_t? {
         var req = URLRequest(url: healthURL)
         req.timeoutInterval = healthTimeout
         req.httpMethod = "GET"
 
         let semaphore = DispatchSemaphore(value: 0)
-        let result = SendableBox(false)
+        let result = SendableBox<pid_t?>(nil)
         URLSession.shared.dataTask(with: req) { data, response, _ in
             defer { semaphore.signal() }
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  let data,
-                  let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let status = payload["status"] as? String else { return }
-            result.value = status == "healthy" || status == "loading"
+                  let data else { return }
+            result.value = Self.omlxPID(healthBody: data)
         }.resume()
         let waitMs = Int((healthTimeout + 1) * 1000)
         _ = semaphore.wait(timeout: .now() + .milliseconds(waitMs))
         return result.value
+    }
+
+    func conflictSync() -> PortConflict {
+        let owners = findOwnerPIDsSync()
+        let omlxPID = omlxPIDOnPortSync().flatMap { owners.contains($0) ? $0 : nil }
+        return PortConflict(pid: omlxPID ?? owners.first, isOMLX: omlxPID != nil)
+    }
+
+    static func omlxPID(healthBody data: Data) -> pid_t? {
+        guard let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              omlxHealthKeys.isSubset(of: payload.keys),
+              let pid = payload["pid"] as? Int
+        else { return nil }
+        return pid_t(exactly: pid)
     }
 
     // MARK: - Async probes (used by health-check loop)

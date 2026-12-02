@@ -245,12 +245,6 @@ final class ServerProcessIntegrationTests: XCTestCase {
         }
     }
 
-    /// A port already held by a verified oMLX server (real /health 200 with
-    /// the oMLX body fingerprint, as the dev_server.py stub mirrors) must be
-    /// adoptable: adoptExternal()
-    /// takes over the pid, and stop() on the adopting instance must reach
-    /// through PortConflictResolver.killExternal(_:) and actually terminate
-    /// the process it doesn't own — not just flip local state to .stopped.
     func testAdoptExternalServerAndStopKillsIt() async throws {
         let runtime = try PythonRuntime.resolve()
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -268,7 +262,7 @@ final class ServerProcessIntegrationTests: XCTestCase {
         guard case .portConflict(let conflict) = try controller.start() else {
             return XCTFail("Expected .portConflict when starting against an occupied port.")
         }
-        XCTAssertTrue(conflict.isOMLX, "dev_server.py answers /health 200 with the oMLX body fingerprint — should be detected as oMLX.")
+        XCTAssertTrue(conflict.isOMLX, "dev_server.py answers /health with the oMLX body and should be detected as oMLX.")
         XCTAssertEqual(conflict.pid, externalPID)
 
         XCTAssertTrue(controller.adoptExternal(conflict))

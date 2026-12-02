@@ -3465,6 +3465,7 @@ async def health(response: Response):
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
         "mcp": mcp_info,
+        "pid": os.getpid(),
     }
 
 

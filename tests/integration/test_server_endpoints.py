@@ -7,6 +7,7 @@ to verify request/response formats without loading actual models.
 """
 
 import json
+import os
 import re
 import threading
 from dataclasses import dataclass, field
@@ -469,6 +470,7 @@ class TestHealthEndpoint:
         assert "status" in data
         assert "default_model" in data
         assert "engine_pool" in data
+        assert data["pid"] == os.getpid()
 
     def test_health_engine_pool_info(self, client):
         """Test that health response contains engine pool info."""
