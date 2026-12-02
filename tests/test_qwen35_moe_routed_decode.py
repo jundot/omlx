@@ -495,3 +495,105 @@ def test_reload_after_mtp_keeps_the_verify_window(monkeypatch, _patched_block):
     patched = Qwen3_5BatchInvariantForward._feed_forward
     qwen35_moe_router._ensure_vlm_verify_patch()
     assert Qwen3_5BatchInvariantForward._feed_forward is patched
+
+
+@pytest.fixture
+def _patched_mlm_block(monkeypatch):
+    """Apply router + routed patches to mlx-lm's qwen3_moe block."""
+    from mlx_lm.models import qwen3_moe as q3m
+
+    from omlx.patches.qwen35_moe_router import apply_qwen35_moe_router_patch
+
+    cls = q3m.Qwen3MoeSparseMoeBlock
+    saved = cls.__call__
+    monkeypatch.setattr(routed, "_DISABLED", False)
+    monkeypatch.setattr(routed, "_PROVEN", False)
+    apply_qwen35_moe_router_patch()  # process-wide and idempotent
+    assert cls._omlx_router_fused
+    if "_omlx_routed_decode" in cls.__dict__:
+        delattr(cls, "_omlx_routed_decode")
+    assert routed.apply_qwen35_moe_routed_decode_patch()
+    yield cls
+    cls.__call__ = saved
+    cls._omlx_router_fused = True
+    if "_omlx_routed_decode" in cls.__dict__:
+        delattr(cls, "_omlx_routed_decode")
+
+
+def _mlm_block(hidden, inter, top_k=8, bits=4, group_size=64, seed=0, experts=EXPERTS):
+    """An mlx-lm qwen3_moe block: split quantized expert projections, no
+    shared expert, ``norm_topk_prob`` routing."""
+    from mlx_lm.models import qwen3_moe as q3m
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+
+    mx.random.seed(seed)
+    args = SimpleNamespace(
+        hidden_size=hidden,
+        moe_intermediate_size=inter,
+        num_experts=experts,
+        num_experts_per_tok=top_k,
+        norm_topk_prob=True,
+    )
+    block = q3m.Qwen3MoeSparseMoeBlock(args)
+    block.set_dtype(mx.bfloat16)
+    sm = block.switch_mlp
+    for name, dims in (("gate_proj", (hidden, inter)), ("up_proj", (hidden, inter)), ("down_proj", (inter, hidden))):
+        q = QuantizedSwitchLinear(*dims, experts, bias=False, group_size=group_size, bits=bits)
+        q.scales = q.scales.astype(mx.bfloat16)
+        q.biases = q.biases.astype(mx.bfloat16)
+        setattr(sm, name, q)
+    block.eval()
+    mx.eval(block.parameters())
+    return block
+
+
+@pytest.mark.parametrize(
+    "hidden,inter,bits,group_size",
+    [
+        (2048, 768, 4, 64),  # Qwen3-30B-A3B-4bit
+        (1024, 640, 4, 64),
+        (1024, 640, 5, 64),
+        (1024, 320, 8, 64),
+    ],
+)
+def test_split_fused_decode_is_bit_identical(
+    hidden, inter, bits, group_size, monkeypatch, _patched_mlm_block
+):
+    calls = []
+    fused = routed.routed_decode
+    monkeypatch.setattr(
+        routed, "routed_decode", lambda *a: calls.append(1) or fused(*a)
+    )
+    block = _mlm_block(hidden, inter, bits=bits, group_size=group_size)
+    for step in range(6):
+        x = (mx.random.normal((1, 1, hidden)) * (0.5 + step)).astype(mx.bfloat16)
+        assert routed.routed_decode_plan(block, x) is not None
+        ref, out = _pair(block, x)
+        assert _same_bits(ref, out)
+    assert len(calls) == 6
+    assert not routed._DISABLED
+
+
+def test_split_kernel_failure_falls_back_once(monkeypatch, _patched_mlm_block):
+    block = _mlm_block(1024, 320)
+    x = mx.random.normal((1, 1, 1024)).astype(mx.bfloat16)
+    routed._DISABLED = True
+    ref = block(x)
+    routed._DISABLED = False
+
+    def broken(*args):
+        raise RuntimeError("no pipeline")
+
+    monkeypatch.setattr(routed, "routed_decode", broken)
+    out = block(x)
+    mx.eval(ref, out)
+    assert _same_bits(ref, out)
+    assert routed._DISABLED
+    assert routed.routed_decode_plan(block, x) is None
+
+
+def test_split_apply_is_idempotent(_patched_mlm_block):
+    cls = _patched_mlm_block
+    call = cls.__call__
+    assert routed.apply_qwen35_moe_routed_decode_patch()
+    assert cls.__call__ is call
