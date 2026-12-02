@@ -55,8 +55,10 @@ so a lane's two are 12 word-aligned bytes: fields 0..4 in place in the low
 word, field 5 shifted out, fields 6 and 7 in place in the high half. 8-bit
 chunks are two words each, field s in place in byte s mod 4 of word s / 4.
 3-bit chunks are 3 bytes, so a lane's two are 6 bytes: all eight fields
-masked in place in the 24-bit chunk. Only the row stride, the weight load and
-the per-step field extraction differ (``_UNPACK``).
+masked in place in the 24-bit chunk. 2-bit chunks are 2 bytes, so a lane's
+two are one aligned word: all eight fields masked in place in the 16-bit
+chunk. Only the row stride, the weight load and the per-step field
+extraction differ (``_UNPACK``).
 
 Numerics: fp32 accumulation; row-count invariant; not bit-identical to the
 one-row decode (same class as the other verify kernels).
@@ -102,7 +104,7 @@ logger = logging.getLogger(__name__)
 
 GROUP = 64
 RT_MAX = 2  # 8-row tiles per threadgroup (16 rows)
-# Measured window on M1 Max (4/5/6/8-bit, 5-16 rows).
+# Measured window on M1 Max (2/3/4/5/6/8-bit, 5-16 rows).
 MIN_ROWS = 5
 MAX_ROWS = 16
 # Small outputs (GDN a/b heads) stay on the stock path.
@@ -208,6 +210,28 @@ _SRC = r"""
 # Per-bit-width pieces of _SRC: row stride, weight load, step pre-scale and
 # field extraction.
 _UNPACK = {
+    2: {
+        "@STRIDE@": r"""
+  constexpr int FIELDS = 8;                   // 2-bit fields per chunk = MMA steps
+  constexpr int WPR = K / 16;                 // packed words per weight row
+""",
+        "@LOAD@": r"""
+    // Chunks fn and fn + 1 of group g (4 bytes at byte 2 * fn of the
+    // group's 16) as one aligned word.
+    uint w[NT];
+    for (int t = 0; t < NT; ++t)
+      w[t] = *((const device uint*)Wq + size_t(nrow[t]) * WPR + 4 * g + (fn >> 1));
+""",
+        "@PRE@": r"""
+      // 2^-(2s) for every field; all eight sit in place in the 16-bit chunk.
+      const float pre = as_type<float>(uint(127 - 2 * s) << 23);
+""",
+        "@FIELD@": r"""
+        const uint mask = 0x3u << (2 * s);
+        a.thread_elements()[0] = float(w[t] & mask);
+        a.thread_elements()[1] = float((w[t] >> 16) & mask);
+""",
+    },
     3: {
         "@STRIDE@": r"""
   constexpr int FIELDS = 8;                   // 3-bit fields per chunk = MMA steps
@@ -381,7 +405,7 @@ def enabled() -> bool:
     on = get_apple_gpu_generation() == 13
     if on:
         logger.info(
-            "M1 verify MMA enabled (3/4/5/6/8-bit rows %d..%d)", MIN_ROWS, MAX_ROWS
+            "M1 verify MMA enabled (2/3/4/5/6/8-bit rows %d..%d)", MIN_ROWS, MAX_ROWS
         )
     return on
 
@@ -433,7 +457,7 @@ def _kernel(bits: int):
 
 
 def m1_mma_qmm(x2, w_q, scales, biases, *, bits: int, group_size: int = 64):
-    """(M, K) x (N, K)^T -> (M, N), 4/5/6/8-bit affine groups of 64, M in 5..16."""
+    """(M, K) x (N, K)^T -> (M, N), 2/3/4/5/6/8-bit affine groups of 64, M in 5..16."""
     del group_size
     rows, k = int(x2.shape[0]), int(x2.shape[1])
     n = int(w_q.shape[0])
