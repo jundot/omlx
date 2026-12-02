@@ -312,6 +312,7 @@ class TestBatchedEngineInitialization:
         engine._engine.engine = inner_engine
         engine._model = object()
         engine._tokenizer = object()
+        engine._prefix_tokens = object()
         engine._grammar_compiler = object()
         engine._grammar_compiler_init_attempted = True
         engine._loaded = True
@@ -321,6 +322,7 @@ class TestBatchedEngineInitialization:
         assert engine._engine is None
         assert engine._model is None
         assert engine._tokenizer is None
+        assert engine._prefix_tokens is None
         assert engine._grammar_compiler is None
         assert engine._grammar_compiler_init_attempted is False
         assert engine._loaded is False

@@ -255,6 +255,7 @@ def pin_enrolled_host_key(
         for line in existing_lines
         if line.strip() and not line.lstrip().startswith("#")
         and line.split(maxsplit=1)[0] == hostname
+        and line.split()[1:2] == parts[:1]
     ]
     if matching_hosts:
         if any(

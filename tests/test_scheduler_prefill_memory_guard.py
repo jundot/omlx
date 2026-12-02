@@ -1076,6 +1076,32 @@ def test_deepseek_v4_200k_native_admission_avoids_81_gib_dense_charge(
     assert current + old_peak > limit
 
 
+def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size():
+    cached = 32768
+    scheduler = _make_scheduler()
+    scheduler._prefill_min_chunk_tokens = 32
+    scheduler.model = SimpleNamespace(config=_ModelConfig(), layers=[])
+    scheduler._set_model_info_for_monitor()
+    scheduler._prefill_transient_tracker = None
+    baseline = scheduler._predicted_chunk_transient(512, cached)
+    reserve = 225 * 1024**2
+    scheduler.model._language_model = SimpleNamespace(
+        _omlx_prefill_scratch_bytes=reserve, _omlx_prefill_scratch_min_tokens=512
+    )
+    scheduler._set_model_info_for_monitor()
+
+    assert scheduler._predicted_chunk_transient(512, cached) == pytest.approx(
+        baseline + reserve * Scheduler._PREFILL_TRANSIENT_SAFETY
+    )
+    headroom = baseline + reserve / 2
+    fitting = scheduler._largest_fitting_prefill_chunk(
+        4096, 32, headroom, cached, gathered_core=False
+    )
+    assert fitting == 480
+    assert scheduler._predicted_chunk_transient(fitting, cached) <= headroom
+    assert scheduler._predicted_chunk_transient(fitting + 32, cached) > headroom
+
+
 def test_preflight_charges_observed_max_transient():
     """A session's observed max chunk transient converts a would-be
     mid-prefill abort into an upfront 400."""

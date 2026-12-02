@@ -68,6 +68,35 @@ def test_packed_resident_and_prefetched_rows_match(tmp_path, monkeypatch):
         resident.close()
 
 
+def test_prefetch_of_a_wide_verify_block_reads_the_rows_engram_asks_for(
+    tmp_path, monkeypatch
+):
+    disk = table(tmp_path)
+    prefetch = EngramPrefetch()
+    try:
+        ids = np.array([[[i % 5, (i + 1) % 5] for i in range(12)]])
+        assert storage.dedupe_tuple_ids(ids)[1] is not None
+        assert storage.dedupe_tuple_ids(ids, verify=True)[1] is None
+        original = disk._read_rows
+        threads = []
+
+        def read(rows):
+            threads.append(current_thread().name)
+            return original(rows)
+
+        monkeypatch.setattr(disk, "_read_rows", read)
+        with prefetch.forward():
+            prefetch.submit(disk, ids, verify=True)
+            actual = disk(mx.array(ids))
+        assert len(threads) == 1 and threads[0].startswith("v41-engram")
+        np.testing.assert_array_equal(
+            actual.astype(mx.float32), disk(mx.array(ids)).astype(mx.float32)
+        )
+    finally:
+        prefetch.close()
+        disk.close()
+
+
 def test_prefetch_drains_before_unmap(tmp_path, monkeypatch):
     disk = table(tmp_path)
     prefetch = EngramPrefetch()
@@ -130,7 +159,6 @@ def test_wide_affine_prefetch_keeps_rows_and_enforces_bound(
 
     monkeypatch.setattr(disk, "_read_rows", observe)
     try:
-        expected = read(unique_ids)
         with prefetch.forward():
             prefetch.submit(disk, ids)
             assert (prefetch._pending is not None) is admitted
@@ -138,12 +166,12 @@ def test_wide_affine_prefetch_keeps_rows_and_enforces_bound(
                 actual = prefetch._pending[1].result(timeout=10)
                 np.testing.assert_array_equal(disk._prefetched[0], unique_ids)
                 assert threads == ["v41-engram_0"]
+                expected = read(unique_ids)
+                for (got, got_dtype), (want, want_dtype) in zip(actual, expected):
+                    assert got_dtype == want_dtype
+                    np.testing.assert_array_equal(got, want)
             else:
                 assert threads == []
-                actual = disk._read_rows(unique_ids)
-            for (got, got_dtype), (want, want_dtype) in zip(actual, expected):
-                assert got_dtype == want_dtype
-                np.testing.assert_array_equal(got, want)
         assert prefetch._pending is None and disk._prefetched is None
     finally:
         prefetch.close()
@@ -868,7 +896,7 @@ def test_parallel_pages_preserve_order_short_reads_and_warm_hits(tmp_path, monke
         return original(fd, min(count, 4096), offset)
 
     monkeypatch.setattr(storage.os, "pread", short_read)
-    ids = np.tile(np.array([4095, 0, 255, 256, 1023, 256]), 32)
+    ids = np.tile(np.array([4095, 0, 255, 256, 1023, 256]), 80)
     try:
         actual, dtype = reader.read("w", ids)
         assert dtype == "U8" and calls
@@ -908,8 +936,8 @@ def test_decode_lookup_advises_every_page_before_copying(tmp_path, monkeypatch):
         path, "w", "s", bias_key="b", bits=4, group_size=32
     )
     try:
-        # One decode token's rows, spread over many pages.
-        ids = np.array([[1, 900, 3000]])
+        # A full decode or verify batch, spread over many pages.
+        ids = np.arange(0, 3840, 10).reshape(16, 24)
         data = embed._read_rows(ids)
         np.testing.assert_array_equal(data[0][0], weights[ids.reshape(-1)])
         # The I/O pool reads one tensor at a time; advice starts all of them.
@@ -1037,7 +1065,7 @@ def test_page_read_failure_drains_workers_before_close(tmp_path, monkeypatch):
 
 def test_slow_warm_gather_rearms_page_prefetch(tmp_path, monkeypatch):
     reader, _ = page_table(tmp_path)
-    ids = np.arange(256)
+    ids = np.arange(512)
     try:
         reader.read("w", ids)
         assert reader._seen_pages is not None
