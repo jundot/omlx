@@ -18,6 +18,7 @@ try:
     import mlx.core as mx
     import mlx.nn as nn
     import mlx_lm.utils as mlx_lm_utils
+    import mlx_vlm.utils as mlx_vlm_utils
     from mlx.utils import tree_flatten
 
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
@@ -26,6 +27,7 @@ try:
 except ImportError:
     HAS_MLX = False
 
+import omlx.oq as oq
 from omlx.oq import (
     _LEVEL_BITS,
     _LEVEL_EXPERT_DOWN_BOOST,
@@ -6934,11 +6936,6 @@ class TestMeasureSensitivityVlmMtp:
 class TestNemotronImatrix:
     @pytest.fixture
     def bolt(self, monkeypatch):
-        from mlx_vlm.utils import get_model_and_args
-
-        import omlx.oq as oq
-
-        # Bolt's llm_config uses per-block expert counts and intermediate sizes.
         config = {
             "model_type": "nemotron_h_omni",
             "llm_config": {
@@ -6998,7 +6995,7 @@ class TestNemotronImatrix:
             "vit_hidden_size": 16,
             "projector_hidden_size": 32,
         }
-        module, _ = get_model_and_args(config)
+        module, _ = mlx_vlm_utils.get_model_and_args(config)
         mx.random.seed(7)
         model = module.Model(module.ModelConfig.from_dict(config))
         model.eval()
@@ -7009,8 +7006,6 @@ class TestNemotronImatrix:
     @pytest.mark.parametrize("wrapped", [False, True])
     @pytest.mark.parametrize("quantized", [False, True])
     def test_layer_walk_matches_native_captures(self, bolt, wrapped, quantized):
-        import omlx.oq as oq
-
         outer, config, tokens = bolt
         model = outer if wrapped else outer.language_model
         if quantized:
@@ -7042,10 +7037,6 @@ class TestNemotronImatrix:
             )
 
     def test_strict_oq4e_conversion(self, bolt, tmp_path, monkeypatch):
-        from mlx_vlm.utils import load_model
-
-        import omlx.oq as oq
-
         model, config, _ = bolt
         source = tmp_path / "source"
         source.mkdir()
@@ -7071,7 +7062,6 @@ class TestNemotronImatrix:
 
         cache_path = tmp_path / "imatrix.npz"
         output = tmp_path / "oq4e"
-        # Strict coverage must hold with the vision projector in the source.
         oq.quantize_oq_streaming(
             str(source),
             str(output),
@@ -7086,7 +7076,7 @@ class TestNemotronImatrix:
         assert metadata["layer_walk"] == "nemotron_h_ssm_mask_lm_head_v1"
         report = json.loads((output / "oq_imatrix_report.json").read_text())
         assert "language_model.lm_head" in report["applied"]
-        reloaded = load_model(output, strict=True)
+        reloaded = mlx_vlm_utils.load_model(output, strict=True)
         mx.eval(reloaded.language_model(mx.arange(8)[None]).logits)
 
 

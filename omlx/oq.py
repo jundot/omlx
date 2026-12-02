@@ -1025,7 +1025,6 @@ def universal_quant_predicate(
 def _is_vision_tensor(name: str) -> bool:
     """Check if a tensor belongs to the vision encoder/projector."""
     if name.startswith("mlp1."):
-        # InternVL-style projector (Nemotron-H Omni).
         return True
     return any(
         p in name
@@ -6462,8 +6461,6 @@ def _source_imatrix_signature(
         and str(config["llm_config"].get("model_type", "")).lower()
         in _NEMOTRON_H_MODEL_TYPES
     ):
-        # The generic walk used attention masks for Mamba and omitted the
-        # norm_f-normalized LM head. Bolt's source still uses llm_config here.
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
@@ -8939,7 +8936,6 @@ def _find_model_layers(model):
         getattr(getattr(model, "language_model", None), "model_type", None)
         in _NEMOTRON_H_MODEL_TYPES
     ):
-        # Omni's text wrapper inherits its model_type from the text config.
         embed_fn = model.language_model.backbone.embeddings
         layers = model.language_model.layers
 
@@ -9530,7 +9526,6 @@ def _is_recurrent_layer(layer) -> bool:
         return not bool(layer.is_global)
     if hasattr(layer, "is_attention_layer"):
         return not bool(layer.is_attention_layer)
-    # Nemotron-H's Mamba blocks use a padding mask; unpadded prompts need none.
     return getattr(layer, "block_type", None) == "M"
 
 
