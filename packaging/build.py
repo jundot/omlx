@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -770,10 +771,6 @@ def _install_mlx_audio(export_dir: Path):
     print("  ✓ mlx-audio installed")
 
 
-# paroquant version — keep in sync with pyproject.toml [paroquant] extra
-_PAROQUANT_VERSION = "0.1.14"
-
-
 def _install_paroquant(export_dir: Path):
     """Build paroquant wheel from PyPI and install --no-deps into framework."""
     print("\n  Building paroquant wheel...")
@@ -785,7 +782,7 @@ def _install_paroquant(export_dir: Path):
     run_cmd([
         sys.executable, "-m", "pip", "wheel",
         "--no-deps", "--wheel-dir", str(paro_wheels),
-        f"paroquant=={_PAROQUANT_VERSION}",
+        *_read_pyproject_requirements()["paroquant"],
     ])
 
     fw_site = (
@@ -922,6 +919,7 @@ _SPACY_MODEL_URL = (
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}/"
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}-py3-none-any.whl"
 )
+_SPACY_MODEL_SHA256 = "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
 
 
 def _install_spacy_model(export_dir: Path):
@@ -950,6 +948,11 @@ def _install_spacy_model(export_dir: Path):
 
     try:
         urllib.request.urlretrieve(_SPACY_MODEL_URL, whl_path)
+        digest = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+        if digest != _SPACY_MODEL_SHA256:
+            raise RuntimeError(
+                f"{whl_path.name}: sha256 {digest}, expected {_SPACY_MODEL_SHA256}"
+            )
         with zipfile.ZipFile(whl_path) as zf:
             zf.extractall(fw_site)
         print(f"  ✓ {_SPACY_MODEL} installed")
