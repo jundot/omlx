@@ -6,12 +6,7 @@ import mlx.core as mx
 from . import decode_fused, growth
 from .head import project_logits
 
-# P(draft accepted | earlier drafts accepted) = sigmoid(b0 + b1*lp + b2*log(1 - e^lp)),
-# lp being the draft's top log-probability. Fitted on 40k verified drafts of
-# DeepSeek-V4.1-Flash oQ2e (single request, greedy, thinking on).
 _DRAFT_KEEP_FIT = (0.5819, 1.1944, -0.6339)
-# A verify row costs about a tenth of a cycle that yields about three tokens,
-# so a draft pays for its row when it survives with probability near 0.25.
 _DRAFT_KEEP_MIN = 0.25
 
 

@@ -870,8 +870,6 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
-    # Lazy count of leading drafts worth a verify row, from a host's
-    # ``dspark_draft_keep``; None when the whole block is verified.
     draft_keep: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
@@ -3113,8 +3111,6 @@ def _dspark_draft_depth(host, state, depth=None):
         controller = state.controller
         depth = controller.cur if controller is not None else state.depth
         if depth > 0 and getattr(host, "dspark_draft_keep", None) is not None:
-            # A single request drafts its whole block; the host's keep rule
-            # then picks the verify width from the drafts themselves.
             depth = controller.max_depth if controller is not None else state.depth
     return min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
 
@@ -3169,9 +3165,7 @@ def _dspark_next_drafts(
     if host is None:
         raise _MtpStepFallback("embedded DSpark host is unavailable")
 
-    keep_rule = None
-    if depth is None and logits is None:
-        keep_rule = getattr(host, "dspark_draft_keep", None)
+    keep_rule = getattr(host, "dspark_draft_keep", None) if depth is None else None
     depth = _dspark_draft_depth(host, state, depth)
     n = int(committed.shape[0])
     state.draft_keep = None
@@ -3715,6 +3709,8 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
     from .fused_batch import advance
 
     states = [batch_state.states[uid] for uid in gen_batch.uids]
+    for state in states:
+        state.draft_keep = None
     policy = getattr(gen_batch, "_omlx_mtp_batch_policy", None)
     if policy is not None and policy.uids != tuple(gen_batch.uids):
         policy = None
@@ -4625,9 +4621,8 @@ def _run_verify_cycle_chain(
     seed = None
     keep = state.draft_keep
     state.draft_keep = None
-    if keep is not None and not state.copy_drafts and verify_result is None:
-        # Before the cluster shares this cycle's tokens: every rank verifies the
-        # kept drafts. The drafts are awaited on the host anyway, so this adds no sync.
+    if keep is not None and verify_result is None:
+        # Invariant: clip before _share_cycle_inputs so every cluster rank verifies the same width.
         _clip_block_drafts(state, int(keep.item()))
     if sync is not None and not state.cluster_inputs_shared:
         _share_cycle_inputs(sync, state)
