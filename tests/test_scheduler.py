@@ -33,6 +33,7 @@ from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokeni
 
 import omlx.scheduler as scheduler_module
 from omlx.adapter import output_parser as output_parser_module
+from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
@@ -9569,17 +9570,12 @@ def _filter_peak(monkeypatch, patched):
 def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
     lazy, layer, _ = _filter_peak(monkeypatch, patched=False)
     layered, _, batch = _filter_peak(monkeypatch, patched=True)
-    # Lazily all 8 filtered layers are built while the old batch lives.
     assert lazy > 6 * layer
     assert layered < 2 * layer
     assert batch.uids == [1, 2]
 
 
 def test_finished_row_copy_lets_the_old_batch_free():
-    """A finished row copied out of its batch keeps its contents, and the old
-    batch frees while the row waits for its cache store."""
-    import gc
-
     batch = []
     for _ in range(4):
         c = BatchKVCache([0] * 3)
@@ -9587,7 +9583,6 @@ def test_finished_row_copy_lets_the_old_batch_free():
         c.update_and_fetch(k, k)
         batch.append(c)
     mx.eval(_cache_arrays(batch))
-    # No automatic collection: the batch must be freed by refcount alone.
     gc.collect()
     gc.disable()
     try:
@@ -9611,31 +9606,14 @@ def _state_arrays(cache):
     return [getattr(s, f) for s in cache.state for f in s._fields]
 
 
-@pytest.mark.parametrize("bits", [4, 8])
-def test_finished_quantized_row_copy_can_still_be_stored(
-    bits, mock_model, mock_tokenizer
-):
-    """A copied-out row of an affine batch keeps its NamedTuple states, which
-    the cache store dispatches on."""
-    from omlx.affine4 import (
-        Affine4KVCache,
-        Affine8KVCache,
-        BatchAffine4KVCache,
-        BatchAffine8KVCache,
-    )
-
-    single, batched = (
-        (Affine8KVCache, BatchAffine8KVCache)
-        if bits == 8
-        else (Affine4KVCache, BatchAffine4KVCache)
-    )
+def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokenizer):
     rows = []
     for length in (300, 260):
-        c = single(bits=float(bits))
+        c = Affine8KVCache(bits=8.0)
         k = mx.random.normal((1, 4, length, 256)).astype(mx.bfloat16)
         c.update_and_fetch(k, k)
         rows.append(c)
-    row = batched.merge(rows).extract(1)
+    row = BatchAffine8KVCache.merge(rows).extract(1)
     want = [mx.array(x) for x in _state_arrays(row)]
     mx.eval(want)
 

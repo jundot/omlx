@@ -1246,8 +1246,7 @@ PromptProcessingBatch.split = _patched_ppb_split
 
 
 class _EvalEachLayer(list):
-    # Iterating materializes each layer before the next, so filter frees one
-    # layer's old arrays at a time.
+    # mlx-lm: GenerationBatch.filter filters every layer before anything evaluates.
     def __iter__(self):
         for layer in list.__iter__(self):
             yield layer
@@ -1260,7 +1259,6 @@ _original_generation_batch_filter = GenerationBatch.filter
 def _patched_generation_batch_filter(self, keep):
     if len(keep) == len(self.uids):
         return _original_generation_batch_filter(self, keep)
-    # Materialize each layer as it is filtered, as merge and extend do.
     self.prompt_cache = _EvalEachLayer(self.prompt_cache)
     try:
         return _original_generation_batch_filter(self, keep)
@@ -1497,7 +1495,6 @@ def _detach(value, copies: list, seen: set, depth: int):
         return [_detach(v, copies, seen, depth + 1) for v in value]
     if isinstance(value, tuple):
         items = [_detach(v, copies, seen, depth + 1) for v in value]
-        # Quantized KV states are NamedTuples; the store dispatches on their type.
         return type(value)(*items) if hasattr(value, "_fields") else tuple(items)
     attrs = getattr(value, "__dict__", None)
     if attrs is None or isinstance(value, type) or id(value) in seen:
@@ -1510,7 +1507,6 @@ def _detach(value, copies: list, seen: set, depth: int):
 
 
 def _detach_finished_row(caches: list[Any]) -> list[Any]:
-    # An extracted row holds views into the batch; copies let the old batch free.
     copies: list[mx.array] = []
     out = [_detach(cache, copies, set(), 0) for cache in caches]
     mx.eval(copies)
