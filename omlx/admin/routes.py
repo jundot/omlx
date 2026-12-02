@@ -101,6 +101,7 @@ from ..patches.k2_horizon import REASONING_EFFORTS
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.routes import helper_status as prefill_helper_status
+from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
 from ..settings import (
@@ -3068,6 +3069,17 @@ async def reload_models(is_admin: bool = Depends(require_admin)):
     raise HTTPException(status_code=500, detail=message)
 
 
+def _release_unused_helper(settings_manager: Any, node_id: str | None) -> None:
+    """Let a Mac no model here uses as its helper any more drop its record of
+    this Mac, so its Cluster page stops showing it as a Prefill Accelerator."""
+    if node_id is None or any(
+        s.prefill_helper_node_id == node_id
+        for s in settings_manager.get_all_settings().values()
+    ):
+        return
+    asyncio.get_running_loop().run_in_executor(None, release_prefill_helper, node_id)
+
+
 @router.put("/api/models/{model_id}/settings")
 async def update_model_settings(
     model_id: str,
@@ -3246,13 +3258,17 @@ async def update_model_settings(
         current_settings.deepseek_v41_ced_prefill_enabled = (
             request.deepseek_v41_ced_prefill_enabled if is_v41 else None
         )
+    dropped_helper = None
     if "prefill_helper_node_id" in sent:
         supported = stage_adapter_for(
             entry.config_model_type, entry.engine_type, entry.model_path
         )
+        dropped_helper = current_settings.prefill_helper_node_id
         current_settings.prefill_helper_node_id = (
             (request.prefill_helper_node_id or None) if supported else None
         )
+        if dropped_helper == current_settings.prefill_helper_node_id:
+            dropped_helper = None
     if "prefill_helper_layers" in sent:
         layers = request.prefill_helper_layers
         if layers is not None and layers < 1:
@@ -3750,6 +3766,7 @@ async def update_model_settings(
 
     # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+    _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
         # A8 here reaches only the helper's layers.

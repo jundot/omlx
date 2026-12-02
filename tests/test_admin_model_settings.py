@@ -1183,3 +1183,44 @@ async def test_paroquant_dflash_allows_only_qwen_targets(
             await _update_settings(pool, settings, request)
         assert exc.value.status_code == 400
         assert exc.value.detail == admin_routes._PAROQUANT_REASON
+
+
+async def _drop_helper(others: dict[str, ModelSettings]) -> list[str]:
+    """Clear the helper of model ``ling`` (was ``m5``); the Macs told to forget."""
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen4_exp"
+    settings = ModelSettings(prefill_helper_node_id="m5")
+    released = []
+    with (
+        patch.object(admin_routes, "prepare_prefill_helper"),
+        patch.object(admin_routes, "release_prefill_helper", released.append),
+        patch("omlx.admin.routes._get_settings_manager") as manager_getter,
+        patch("omlx.admin.routes._get_engine_pool", return_value=pool),
+        patch("omlx.admin.routes._get_server_state", return_value=MagicMock()),
+    ):
+        manager = manager_getter.return_value
+        manager.get_settings.return_value = copy.deepcopy(settings)
+        manager.set_settings.side_effect = lambda _, s: settings.__dict__.update(
+            s.__dict__
+        )
+        manager.get_all_settings.return_value = {"ling": settings, **others}
+        await admin_routes.update_model_settings(
+            "ling",
+            admin_routes.ModelSettingsRequest(prefill_helper_node_id=None),
+            is_admin=True,
+        )
+        await asyncio.get_running_loop().shutdown_default_executor()
+    assert settings.prefill_helper_node_id is None
+    return released
+
+
+@pytest.mark.asyncio
+async def test_turning_a_helper_off_tells_that_mac_to_forget_this_one():
+    """#5637: the old helper Mac must stop showing itself as this Mac's helper."""
+    assert await _drop_helper({"other": ModelSettings()}) == ["m5"]
+
+
+@pytest.mark.asyncio
+async def test_a_helper_another_model_still_uses_keeps_its_record():
+    others = {"other": ModelSettings(prefill_helper_node_id="m5")}
+    assert await _drop_helper(others) == []
