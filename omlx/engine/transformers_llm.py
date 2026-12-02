@@ -8,12 +8,15 @@ import asyncio
 import copy
 import functools
 import gc
+import inspect
+import itertools
 import logging
 import math
 import secrets
 import time
 import uuid
 from collections import deque
+from collections.abc import AsyncIterator
 from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -23,9 +26,21 @@ from typing import Any
 
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.utils import load_config, load_tokenizer
-from transformers import AutoModelForCausalLM, Cache, PreTrainedModel
+from PIL import Image
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    BatchFeature,
+    Cache,
+    PreTrainedModel,
+    ProcessorMixin,
+)
+from transformers.modeling_outputs import BaseModelOutputWithPooling
+from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
 
 from ..adapter.output_parser import detect_output_parser, repair_tool_parser
+from ..api.tool_calling import convert_tools_for_template
 from ..cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from ..cache.paged_cache import PagedCacheManager
 from ..cache.paged_ssd_cache import PagedSSDCacheManager
@@ -60,6 +75,7 @@ from ..scheduler import (
     _ThinkTracker,
     select_boundary_terminal,
 )
+from ..utils.image import extract_images_from_messages, image_hash_prefixes
 from ..utils.metal_sync import _mx_buffer_access_lock
 from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.tokenizer import (
@@ -67,8 +83,10 @@ from ..utils.tokenizer import (
     get_tokenizer_config,
     is_mimo_tool_template,
 )
+from .base import GenerationOutput
 from .batched import BatchedEngine
 from .transformers_engine import _load_on_mps
+from .vlm import _patch_video_processor_bug
 
 try:
     import torch
@@ -78,6 +96,9 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 _MODEL_NAME_SUFFIX = ":transformers"
+_IMAGE_PARTS = frozenset({"image_url", "input_image"})
+_VIDEO_AND_AUDIO_PARTS = frozenset({"video_url", "input_audio"})
+_IMAGE_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe", "gemma4"})
 
 
 def _on_mlx_thread(fn):
@@ -179,6 +200,50 @@ def _sample(
     return int(torch.multinomial(probs, 1, generator=generator))
 
 
+def _with_image_slots(message: dict[str, Any]) -> dict[str, Any]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return message
+    parts = [
+        {"type": "image"} if part.get("type") in _IMAGE_PARTS else part
+        for part in content
+    ]
+    return {**message, "content": parts}
+
+
+class _ImagePrompt(list):
+    def __init__(
+        self, batch: BatchFeature, images: list[Image.Image], model: PreTrainedModel
+    ) -> None:
+        input_ids = batch["input_ids"]
+        super().__init__(input_ids[0].tolist())
+        self.images = images
+        self.token_types = batch["mm_token_type_ids"]
+        self.image_spans = []
+        start = 0
+        for is_image, group in itertools.groupby(self.token_types[0].tolist()):
+            end = start + len(list(group))
+            if is_image:
+                self.image_spans.append((start, end))
+            start = end
+        self.cache_key_ranges = [
+            (start, (key,))
+            for (start, _), key in zip(self.image_spans, image_hash_prefixes(images))
+        ]
+        self.rope_positions = None
+        rope_index = getattr(model.model, "get_rope_index", None)
+        if rope_index is not None:
+            inputs = {k: v for k, v in batch.items() if k != "input_ids"}
+            positions, offset = rope_index(input_ids, **inputs)
+            self.rope_positions = positions, int(offset)
+
+    def chunk_end_outside_images(self, start: int, end: int) -> int:
+        for image_start, image_end in self.image_spans:
+            if image_start < end < image_end:
+                return image_start if image_start > start else image_end
+        return end
+
+
 class _PrefixCache:
     def __init__(
         self,
@@ -242,9 +307,14 @@ class _PrefixCache:
         )
 
     def lookup(
-        self, request_id: str, tokens: list[int]
+        self,
+        request_id: str,
+        tokens: list[int],
+        key_ranges: list[tuple[int, tuple[str]]] | None,
     ) -> tuple[list[tuple[torch.Tensor, ...]] | None, int]:
-        table, _ = self.blocks.fetch_cache(request_id, tokens, record_stats=False)
+        table, _ = self.blocks.fetch_cache(
+            request_id, tokens, extra_key_ranges=key_ranges, record_stats=False
+        )
         if (
             self.gdn_split
             and table
@@ -298,6 +368,7 @@ class _PrefixCache:
         snapshots: dict[int, Future] | None,
         terminal: tuple[int, bool, list[int]] | None,
         shared_tokens: list[int],
+        key_ranges: list[tuple[int, tuple[str]]] | None,
     ) -> None:
         full = _drain_to_mlx(full_host)
         try:
@@ -326,11 +397,14 @@ class _PrefixCache:
                     tokens,
                     data,
                     boundary_snapshots=provider,
+                    extra_key_ranges=key_ranges,
                     _store_tail_terminal=provider is not None
                     and provider.tail_terminal_token_count == len(tokens),
                 )
                 if shared is not None:
-                    self._store_shared_tail(request_id, shared_tokens, *shared)
+                    self._store_shared_tail(
+                        request_id, shared_tokens, *shared, key_ranges
+                    )
         finally:
             self.release(request_id)
 
@@ -364,13 +438,17 @@ class _PrefixCache:
         tokens: list[int],
         data: list[dict[str, Any]],
         provider: _BoundarySnapshotProvider,
+        key_ranges: list[tuple[int, tuple[str]]] | None,
     ) -> None:
         store_id = f"{request_id}#system"
         grid = len(tokens) // self.block_size * self.block_size
         try:
             if grid:
                 table, _ = self.blocks.fetch_cache(
-                    store_id, tokens[:grid], record_stats=False
+                    store_id,
+                    tokens[:grid],
+                    extra_key_ranges=key_ranges,
+                    record_stats=False,
                 )
                 if table is None or table.num_tokens != grid:
                     return
@@ -379,6 +457,7 @@ class _PrefixCache:
                 tokens,
                 data,
                 boundary_snapshots=provider,
+                extra_key_ranges=key_ranges,
                 _store_tail_terminal=True,
                 _store_shared_tail=True,
             )
@@ -416,6 +495,8 @@ class _PrefixCache:
 @dataclass(eq=False)
 class _Sequence:
     request: Request
+    vision: _ImagePrompt | None = None
+    image_features: dict[int, torch.Tensor] = field(default_factory=dict)
     cache: Cache | None = None
     position: int = 0
     prefill_end: int = 0
@@ -443,6 +524,7 @@ class _TorchRunner:
         config: SchedulerConfig,
         model_name: str,
         model_path: str,
+        processor: ProcessorMixin | None,
     ) -> None:
         self.model = model
         self.prefix_cache: _PrefixCache | None = None
@@ -450,6 +532,11 @@ class _TorchRunner:
         self._layout = layout
         self._model_path = model_path
         self._step_size = config.prefill_step_size
+        self._image_processor = processor.image_processor if processor else None
+        text_config = model.config.get_text_config()
+        self._bidirectional_images = (
+            getattr(text_config, "use_bidirectional_attention", None) == "vision"
+        )
         self._parser = detect_output_parser(
             model_name,
             self._tokenizer,
@@ -519,7 +606,10 @@ class _TorchRunner:
         request.needs_think_prefix = _opens_thinking(
             tokens, self._think_start, self._think_end
         )
-        seq = _Sequence(request)
+        seq = _Sequence(
+            request,
+            request.prompt if isinstance(request.prompt, _ImagePrompt) else None,
+        )
         seq.generator = torch.Generator(device=self.model.device).manual_seed(
             secrets.randbits(63) if params.seed is None else params.seed
         )
@@ -622,7 +712,12 @@ class _TorchRunner:
         restored, cached = None, 0
         if self.prefix_cache is not None:
             restored, cached = _on_mlx_thread(
-                functools.partial(self.prefix_cache.lookup, request.request_id, tokens)
+                functools.partial(
+                    self.prefix_cache.lookup,
+                    request.request_id,
+                    tokens,
+                    seq.vision.cache_key_ranges if seq.vision else None,
+                )
             )
         seq.cache = (
             self._layout.new_cache()
@@ -666,12 +761,59 @@ class _TorchRunner:
         return branch
 
     def _forward(self, seq: _Sequence, ids: list[int]) -> torch.Tensor:
-        inputs = torch.tensor([ids], device=self.model.device)
+        start = seq.position
         output = self.model(
-            input_ids=inputs, cache=seq.cache, use_cache=True, logits_to_keep=1
+            input_ids=torch.tensor([ids], device=self.model.device),
+            cache=seq.cache,
+            use_cache=True,
+            logits_to_keep=1,
+            **self._image_inputs(seq, start, start + len(ids)),
         )
         seq.position += len(ids)
         return output.logits[0, -1]
+
+    def _image_inputs(self, seq: _Sequence, start: int, end: int) -> dict[str, Any]:
+        vision = seq.vision
+        if vision is None:
+            return {}
+        inputs = {}
+        if vision.rope_positions is not None:
+            positions, offset = vision.rope_positions
+            text = torch.arange(start, end).view(1, 1, -1)
+            rope = (
+                positions[..., start:end]
+                if start < positions.shape[-1]
+                else (text + offset).expand(3, 1, -1)
+            )
+            inputs["position_ids"] = torch.cat([text, rope]).to(self.model.device)
+        features = []
+        for index, (image_start, image_end) in enumerate(vision.image_spans):
+            if image_end <= start or end <= image_start:
+                continue
+            if index not in seq.image_features:
+                seq.image_features[index] = self._encode_image(vision.images[index])
+            first = max(start, image_start) - image_start
+            features.append(seq.image_features[index][first : end - image_start])
+            if image_end <= end:
+                del seq.image_features[index]
+        if features:
+            inputs["mm_token_type_ids"] = vision.token_types[:, :end].to(
+                self.model.device
+            )
+            inputs["mm_encoder_outputs"] = {
+                "image": BaseModelOutputWithPooling(pooler_output=tuple(features))
+            }
+        return inputs
+
+    def _encode_image(self, image: Image.Image) -> torch.Tensor:
+        pixels = self._image_processor(images=[image], return_tensors="pt")
+        accepted = inspect.signature(self.model.get_image_features).parameters
+        inputs = {
+            name: tensor.to(self.model.device)
+            for name, tensor in pixels.items()
+            if name in accepted
+        }
+        return self.model.get_image_features(**inputs).pooler_output[0]
 
     def _prefill_chunk(self, seq: _Sequence) -> None:
         start = seq.position
@@ -683,7 +825,10 @@ class _TorchRunner:
             for stop in (seq.system_at, seq.tail_at):
                 if stop is not None and start < stop:
                     size = min(size, stop - start)
-        self._forward(seq, seq.request.prompt_token_ids[start : start + size])
+        end = start + size
+        if self._bidirectional_images and seq.vision is not None:
+            end = seq.vision.chunk_end_outside_images(start, end)
+        self._forward(seq, seq.request.prompt_token_ids[start:end])
         if seq.snapshots is not None and (
             seq.position % self.prefix_cache.block_size == 0
             or seq.position in (seq.tail_at, seq.system_at)
@@ -922,6 +1067,7 @@ class _TorchRunner:
             seq.snapshots,
             terminal,
             shared_tokens,
+            seq.vision.cache_key_ranges if seq.vision else None,
         )
         future.add_done_callback(
             functools.partial(_log_store_failure, request.request_id)
@@ -1156,10 +1302,19 @@ class TransformersLLMEngine(BatchedEngine):
     """Text generation for a Hugging Face checkpoint on PyTorch MPS.
 
     Chat templates, prompt tokenization and the request API are BatchedEngine's.
-    Images in a VLM checkpoint's prompts are not read. The prefix cache stores
-    blocks under ``<model path>:transformers`` with the same block size and
-    boundary rules as the MLX engines.
+    A checkpoint Transformers loads as image-text-to-text also reads images,
+    through its own processor; video and audio are refused. The prefix cache
+    stores blocks under ``<model path>:transformers`` with the same block size
+    and boundary rules as the MLX engines, keyed by image content from each
+    image's first placeholder token.
     """
+
+    _processor: ProcessorMixin | None = None
+
+    @property
+    def accepts_image_input(self) -> bool:
+        """Image content parts reach the engine for a vision checkpoint."""
+        return self._processor is not None
 
     @property
     def supports_logprobs(self) -> bool:
@@ -1177,31 +1332,110 @@ class TransformersLLMEngine(BatchedEngine):
             return None
         return _EnforcerView(self._engine.engine.runner)
 
-    async def preflight_chat(self, *args: object, **kwargs: object) -> None:
-        """No prefill memory estimate exists for PyTorch models."""
+    async def preflight_chat(
+        self, messages: list[dict[str, Any]], *args: object, **kwargs: object
+    ) -> None:
+        """Refuse video and audio parts before a response starts.
+
+        No prefill memory estimate exists for PyTorch models.
+        """
+        for message in messages:
+            content = message.get("content")
+            for part in content if isinstance(content, list) else ():
+                if part.get("type") in _VIDEO_AND_AUDIO_PARTS:
+                    raise InvalidRequestError(
+                        "The Transformers engine takes text and image input, "
+                        f"not {part['type']!r} content",
+                        field="messages",
+                    )
 
     async def preflight_completion(self, *args: object, **kwargs: object) -> None:
         """No prefill memory estimate exists for PyTorch models."""
+
+    def _preprocess_messages(
+        self, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return [_with_image_slots(m) for m in super()._preprocess_messages(messages)]
+
+    async def chat(
+        self, messages: list[dict[str, Any]], **kwargs: object
+    ) -> GenerationOutput:
+        """Chat completion; images go through the checkpoint's processor."""
+        await self._prepare_image_prompt(messages, kwargs)
+        return await super().chat(messages, **kwargs)
+
+    async def stream_chat(
+        self, messages: list[dict[str, Any]], **kwargs: object
+    ) -> AsyncIterator[GenerationOutput]:
+        """Streaming chat completion; images go through the checkpoint's processor."""
+        await self._prepare_image_prompt(messages, kwargs)
+        async for output in super().stream_chat(messages, **kwargs):
+            yield output
+
+    async def _prepare_image_prompt(
+        self, messages: list[dict[str, Any]], kwargs: dict[str, object]
+    ) -> None:
+        if not self._loaded:
+            await self.start()
+        if self._processor is None:
+            return
+        prepared = await asyncio.to_thread(self._image_prompt, messages, kwargs)
+        if prepared is not None:
+            kwargs["_prepared_prompt"] = prepared
+
+    def _image_prompt(
+        self, messages: list[dict[str, Any]], kwargs: dict[str, object]
+    ) -> tuple[str, _ImagePrompt] | None:
+        _, images, _ = extract_images_from_messages(messages)
+        if not images:
+            return None
+        tools = kwargs.get("tools")
+        text = self._apply_chat_template(
+            self._preprocess_messages(messages),
+            convert_tools_for_template(tools) if tools else None,
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            is_partial=kwargs.get("is_partial"),
+        )
+        batch = self._processor(text=[text], images=images, return_tensors="pt")
+        return text, _ImagePrompt(batch, images, self._model)
 
     async def start(self) -> None:
         """Load the tokenizer and model, check the prefix cache, start the core."""
         if self._loaded:
             return
         config = self._scheduler_config or SchedulerConfig()
+        checkpoint_config = load_config(Path(self._model_name))
         self._tokenizer = await asyncio.to_thread(
             load_tokenizer,
             Path(self._model_name),
             get_tokenizer_config(self._model_name, self._trust_remote_code),
-            eos_token_ids=load_config(Path(self._model_name)).get("eos_token_id"),
+            eos_token_ids=checkpoint_config.get("eos_token_id"),
         )
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
+        auto_class = AutoModelForCausalLM
+        if (
+            checkpoint_config.get("model_type") in _IMAGE_MODEL_TYPES
+            and checkpoint_config.get("vision_config")
+        ):
+            hf_config = await asyncio.to_thread(
+                AutoConfig.from_pretrained,
+                self._model_name,
+                trust_remote_code=self._trust_remote_code,
+            )
+            _patch_video_processor_bug()
+            self._processor = await asyncio.to_thread(
+                PROCESSOR_MAPPING[type(hf_config)].from_pretrained,
+                self._model_name,
+                trust_remote_code=self._trust_remote_code,
+            )
+            auto_class = AutoModelForImageTextToText
         loop = asyncio.get_running_loop()
         self._model = await loop.run_in_executor(
             get_torch_executor(),
             _load_on_mps,
-            AutoModelForCausalLM,
+            auto_class,
             self._model_name,
             self._trust_remote_code,
         )
@@ -1246,6 +1480,7 @@ class TransformersLLMEngine(BatchedEngine):
             config,
             config.model_name or self._model_name,
             self._model_name,
+            self._processor,
         )
         if config.paged_ssd_cache_dir:
             runner.prefix_cache = _on_mlx_thread(
@@ -1275,6 +1510,7 @@ class TransformersLLMEngine(BatchedEngine):
         self._engine = None
         self._tokenizer = None
         self._prefix_tokens = None
+        self._processor = None
         await self._release_model()
         self._loaded = False
         logger.info("Transformers engine stopped: %s", self._model_name)

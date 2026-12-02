@@ -1,19 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
+import base64
+import io
 import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 from fastapi import HTTPException
+from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoTokenizer,
     PreTrainedTokenizerFast,
+    Qwen2VLImageProcessorPil,
     Qwen3Config,
     Qwen3ForCausalLM,
+    Qwen3VLProcessor,
     XLMRobertaConfig,
     XLMRobertaForSequenceClassification,
     XLMRobertaModel,
@@ -24,6 +32,7 @@ from omlx.engine import transformers_engine
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
 from omlx.engine.transformers_llm import TransformersLLMEngine, _sample
+from omlx.engine.vlm import _patch_video_processor_bug
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import ModelLoadingError
 from omlx.model_settings import ModelSettings
@@ -310,6 +319,106 @@ async def test_llm_restores_its_prefix_cache_with_identical_output(tmp_path):
 
     assert [cached for cached, _ in runs] == [0, 2099, 2099, 2099]
     assert [tokens for _, tokens in runs] == [runs[0][1]] * 4
+
+
+@needs_mps
+async def test_vlm_keys_cache_blocks_by_image_and_matches_transformers(tmp_path):
+    torch = transformers_engine.torch
+    torch.manual_seed(0)
+    _patch_video_processor_bug()
+    vision_tokens = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|v|>"]
+    text_config = {
+        "vocab_size": len(_WORDS) + len(vision_tokens),
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 16,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 2,
+        "linear_key_head_dim": 8,
+        "linear_value_head_dim": 8,
+        "full_attention_interval": 2,
+        "initializer_range": 1.0,
+    }
+    config = AutoConfig.for_model(
+        "qwen3_5",
+        text_config=text_config,
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 2,
+            "out_hidden_size": 32,
+        },
+        vision_start_token_id=len(_WORDS),
+        image_token_id=len(_WORDS) + 1,
+        vision_end_token_id=len(_WORDS) + 2,
+        video_token_id=len(_WORDS) + 3,
+    )
+    path = tmp_path / "tiny-vlm"
+    model = AutoModelForImageTextToText.from_config(config, dtype=torch.float32)
+    model.save_pretrained(path)
+    template = (
+        "{% for m in messages %}{% for p in m.content %}{% if p.type == 'image' %}"
+        "<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ p.text }}{% endif %}"
+        "{% endfor %}{% endfor %}"
+    )
+    _write_tokenizer(path, extra_special_tokens=vision_tokens, chat_template=template)
+    processor = Qwen3VLProcessor(
+        image_processor=Qwen2VLImageProcessorPil(
+            patch_size=16, size={"shortest_edge": 4096, "longest_edge": 16384}
+        ),
+        tokenizer=AutoTokenizer.from_pretrained(path),
+        chat_template=template,
+    )
+    processor.save_pretrained(path)
+    engine = TransformersLLMEngine(
+        str(path),
+        scheduler_config=SchedulerConfig(
+            paged_ssd_cache_dir=str(tmp_path / "cache"), gdn_ssd_split_enabled=True
+        ),
+    )
+    await engine.start()
+    block = engine._engine.engine.runner.prefix_cache.block_size
+
+    async def generate(seed: int):
+        pixels = np.random.default_rng(seed).integers(0, 256, (128, 128, 3))
+        image = io.BytesIO()
+        Image.fromarray(pixels.astype(np.uint8)).save(image, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(image.getvalue()).decode()
+        content = [
+            {"type": "text", "text": "a" * (block - 9)},
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "aaa"},
+        ]
+        text, prompt = engine._image_prompt([{"role": "user", "content": content}], {})
+        output = await engine._engine.generate(
+            prompt=prompt,
+            sampling_params=SamplingParams(
+                max_tokens=8, temperature=0.0, ignore_eos=True
+            ),
+        )
+        return text, prompt, output
+
+    text, red, cold = await generate(0)
+    _, _, hot = await generate(0)
+    _, _, blue = await generate(1)
+    await engine.stop()
+    inputs = processor(text=[text], images=[red.images[0]], return_tensors="pt")
+    expected = model.to("mps").generate(
+        **inputs.to("mps"), max_new_tokens=8, min_new_tokens=8, do_sample=False
+    )
+
+    assert red.image_spans[0][0] < block < red.image_spans[0][1]
+    assert [cold.cached_tokens, hot.cached_tokens, blue.cached_tokens] == [
+        0,
+        len(red) - 1,
+        0,
+    ]
+    assert cold.output_token_ids == expected[0, len(red) :].tolist()
+    assert hot.output_token_ids == cold.output_token_ids
 
 
 @needs_torch
