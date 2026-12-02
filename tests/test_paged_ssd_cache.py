@@ -701,6 +701,22 @@ class TestPagedSSDCacheManager:
         assert file_path.parent.name == "a"
         assert file_path.suffix == ".safetensors"
 
+    def test_warm_files_reads_each_file_and_skips_missing_ones(self, tmp_path: Path):
+        block = tmp_path / "block.safetensors"
+        block.write_bytes(b"x" * 5000)
+        files = [(tmp_path / "evicted.safetensors", 10), (block, 5000)]
+
+        stop = threading.Event()
+        assert PagedSSDCacheManager.warm_files(files, stop, chunk_bytes=1024) == (
+            1,
+            5000,
+        )
+        stop.set()
+        assert PagedSSDCacheManager.warm_files(files, stop, chunk_bytes=1024) == (
+            0,
+            1024,
+        )
+
     def test_enforce_size_limit(self, tmp_path: Path):
         """Test enforcing size limit."""
         manager = PagedSSDCacheManager(
@@ -1052,6 +1068,50 @@ class TestPagedSSDCacheManagerWithMLX:
         assert metadata.token_count == 32
         assert metadata.num_layers == 1
         assert metadata.model_name == "test-model"
+
+    def test_prefetch_candidates_list_ssd_blocks_up_to_the_first_unknown(
+        self, tmp_path: Path, mock_mlx
+    ):
+        mx = mock_mlx
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache", max_size_bytes=1024**3
+        )
+        hashes = [b"prefetch_block_1", b"prefetch_block_2"]
+        for block_hash in hashes:
+            manager.save_block(
+                block_hash=block_hash,
+                cache_data=[(mx.zeros((1, 2, 16, 8)), mx.zeros((1, 2, 16, 8)))],
+                token_count=16,
+                model_name="test-model",
+            )
+        assert manager.wait_for_pending_writes(10.0)
+        expected = [
+            (meta.file_path, meta.file_size)
+            for meta in map(manager.get_block_metadata, hashes)
+        ]
+
+        assert manager.prefetch_candidates(hashes + [b"unknown", hashes[0]]) == expected
+        manager.close()
+
+    def test_prefetch_candidates_skip_hot_cache_blocks(self, tmp_path: Path, mock_mlx):
+        mx = mock_mlx
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache",
+            max_size_bytes=1024**3,
+            hot_cache_max_bytes=64 * 1024**2,
+            hot_cache_write_through=True,
+        )
+        manager.save_block(
+            block_hash=b"prefetch_hot_block",
+            cache_data=[(mx.zeros((1, 2, 16, 8)), mx.zeros((1, 2, 16, 8)))],
+            token_count=16,
+            model_name="test-model",
+        )
+        assert manager.wait_for_pending_writes(10.0)
+        assert manager.get_block_metadata(b"prefetch_hot_block") is not None
+
+        assert manager.prefetch_candidates([b"prefetch_hot_block"]) == []
+        manager.close()
 
     def test_save_existing_block_touches(self, tmp_path: Path, mock_mlx):
         """Test saving existing block just touches (updates LRU)."""

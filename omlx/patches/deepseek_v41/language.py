@@ -486,7 +486,18 @@ class Attention(nn.Module):
         grouped = rope(
             out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
         ).reshape(1, length, c.o_groups, -1)
-        weight = self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
+        weight = self.wo_a.weight
+        if isinstance(self.wo_a, nn.QuantizedLinear):
+            weight = mx.dequantize(
+                weight,
+                self.wo_a.scales,
+                None,
+                group_size=self.wo_a.group_size,
+                bits=self.wo_a.bits,
+                mode=self.wo_a.mode,
+                dtype=mx.bfloat16,
+            )
+        weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
         return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
 
@@ -1521,6 +1532,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 raise ValueError("Prefill padding must be contiguous")
             rc = [item.extract(row) for item in cache]
             verify_states = kwargs.get("mtp_verify_states")
+            verify = verify_states is not None
             ced_chunk = (
                 c.ced_prefill
                 and kwargs.get("_ced_prefill", False)
@@ -1611,18 +1623,20 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     prefetch.submit(
                         self.layers[first].engram.embed,
                         hashes[:, :, engram_ids.index(first)],
+                        verify=verify,
                     )
                 for j, (i, layer) in enumerate(stage):
                     if "engram" in layer:
                         ix = engram_ids.index(i)
                         if prefetch is not None:
                             mx.async_eval(h, pre)
-                        h = layer.engram(h, hashes[:, :, ix], image_mask)
+                        h = layer.engram(h, hashes[:, :, ix], image_mask, verify=verify)
                         following = self._next_engram(stage, i)
                         if prefetch is not None and following is not None:
                             prefetch.submit(
                                 self.layers[following].engram.embed,
                                 hashes[:, :, engram_ids.index(following)],
+                                verify=verify,
                             )
                     if (
                         capture

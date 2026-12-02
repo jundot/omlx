@@ -61,6 +61,9 @@ from ..model_settings import (
 from ..models.vlm import VLMModelAdapter
 from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
+from ..patches.ernie5_5 import loading as ernie5_5_loading
+from ..patches.ernie5_5.processing import TokenizedPrompt
+from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
@@ -71,9 +74,15 @@ from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
-from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
+from ..reasoning_effort import (
+    _fallback_candidate,
+    _harmony_effort,
+    apply_chat_template_with_reasoning_effort_fallback,
+)
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
+from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
+from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
@@ -175,6 +184,7 @@ OCR_EXTRA_STOP_SEQUENCES: List[str] = [
 VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids")
 
 COHERE2_MOE_MODEL_TYPE = "cohere2_moe"
+_TEXT_ONLY_MODEL_NAMES = {"flint": "Flint", "ernie5_5_moe": "ERNIE 5.5"}
 QWEN4_EXP_MODEL_TYPE = "qwen4_exp"
 MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
@@ -324,6 +334,28 @@ def _apply_inkling2_reasoning_mode(
         template_kwargs["reasoning_effort"] = "none"
 
 
+def _apply_ernie5_5_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    if model_type != "ernie5_5_moe":
+        return
+    effort = template_kwargs.pop("reasoning_effort", None)
+    if effort is None:
+        return
+    level = str(effort).strip().lower()
+    if level in ("none", "off"):
+        template_kwargs["enable_thinking"] = False
+    elif (mapped := _harmony_effort(level)) is not None:
+        template_kwargs["reasoning_effort"] = mapped
+    elif _fallback_candidate(level) is None:
+        raise InvalidRequestError(
+            "ERNIE 5.5 reasoning_effort must be low, medium, high, or none; "
+            f"got {effort!r}.",
+            field="reasoning_effort",
+        )
+
+
 def _apply_template_thinking_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
@@ -332,6 +364,7 @@ def _apply_template_thinking_mode(
     _apply_minimax_m3_thinking_mode(model_type, template_kwargs)
     _apply_hy_v4_reasoning_mode(model_type, template_kwargs)
     _apply_inkling2_reasoning_mode(model_type, template_kwargs)
+    _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
 
 
 def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id: Any):
@@ -1726,6 +1759,7 @@ class VLMBatchedEngine(BaseEngine):
         # Set after load for checkpoints that take native video input.
         self._native_video = False
         self._tokenizer = None
+        self._prefix_tokens = None
         self._adapter = None
         self._engine = None
         self._loaded = False
@@ -1896,7 +1930,9 @@ class VLMBatchedEngine(BaseEngine):
             from ..api.grammar import create_grammar_compiler
 
             self._grammar_compiler = create_grammar_compiler(
-                self._tokenizer, self._vlm_model
+                self._tokenizer,
+                self._vlm_model,
+                stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
             )
             logger.info("GrammarCompiler initialized for %s", self._model_name)
         except Exception:
@@ -2083,6 +2119,11 @@ class VLMBatchedEngine(BaseEngine):
                         a8_prefill_min_tokens=int(
                             getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                         ),
+                    )
+                if model_type == "ernie5_5_moe":
+                    return ernie5_5_loading.load(
+                        self._model_name,
+                        trust_remote_code=self._trust_remote_code,
                     )
                 if model_type in INKLING2_MODEL_TYPES:
                     loaded = inkling2_vlm.load(
@@ -2503,6 +2544,7 @@ class VLMBatchedEngine(BaseEngine):
             raise RuntimeError(
                 f"VLM processor for {self._model_name} did not provide a usable tokenizer"
             )
+        self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
 
         if self.is_diffusion_model:
             self._inject_tool_calling(self._tokenizer)
@@ -2514,6 +2556,11 @@ class VLMBatchedEngine(BaseEngine):
         # mlx-vlm models now handle per-sequence mx.array offsets natively
         # and batched decode is fixed, so no separate mlx-lm decode model needed.
         self._adapter = VLMModelAdapter(self._vlm_model)
+
+        if self.model_type == "gemma3":
+            patched = apply_gemma3_prefill_linear_patch(self._vlm_model)
+            if patched:
+                logger.info("Gemma 3 dense prefill enabled for %d projections", patched)
 
         # Create scheduler config
         scheduler_config = (
@@ -2974,6 +3021,7 @@ class VLMBatchedEngine(BaseEngine):
                 "_processor",
                 "_adapter",
                 "_tokenizer",
+                "_prefix_tokens",
                 "_grammar_compiler",
                 "_vlm_mtp_drafter",
                 "_dflash_drafter",
@@ -4116,9 +4164,10 @@ class VLMBatchedEngine(BaseEngine):
         num_videos = len(videos) if videos else 0
 
         model_type = self.model_type or _read_config_model_type(self._model_name) or ""
-        if model_type == "flint" and (num_images or num_audios or num_videos):
+        text_only_name = _TEXT_ONLY_MODEL_NAMES.get(model_type)
+        if text_only_name and (num_images or num_audios or num_videos):
             raise InvalidRequestError(
-                "Flint is a text-only model and does not support "
+                f"{text_only_name} is a text-only model and does not support "
                 "image, audio, or video input.",
                 field="messages",
             )
@@ -4298,6 +4347,8 @@ class VLMBatchedEngine(BaseEngine):
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
                 inputs = fast
+        if inputs is None and isinstance(prompt, TokenizedPrompt):
+            inputs = {"input_ids": mx.array([prompt.token_ids])}
         if inputs is None:
             prompts = [prompt] if isinstance(prompt, str) else prompt
             # A text-only chat template renders images as prose, and the
@@ -4327,14 +4378,29 @@ class VLMBatchedEngine(BaseEngine):
             # one image per prompt. A single prompt string keeps every page.
             if model_type == "unlimited-ocr" and isinstance(prompt, str):
                 prompts = prompt
-            # Tokenize text and preprocess images and audio
-            inputs = prepare_inputs(
-                self._processor,
-                images=images if images else None,
-                audio=audio if audio else None,
-                videos=videos if videos else None,
-                prompts=prompts,
-            )
+            prefix_tokens = getattr(self, "_prefix_tokens", None)
+            if (
+                prefix_tokens is not None
+                and not images
+                and not audio
+                and not videos
+                and isinstance(prompt, str)
+                and len(prompt) >= PREFIX_TOKENS_MIN_CHARS
+            ):
+                # mlx-vlm: text-only prepare_inputs adds no special tokens
+                ids = prefix_tokens.encode(prompt)
+                inputs = {
+                    "input_ids": mx.array([ids], dtype=mx.int32),
+                    "attention_mask": mx.ones((1, len(ids)), dtype=mx.int32),
+                }
+            else:
+                inputs = prepare_inputs(
+                    self._processor,
+                    images=images if images else None,
+                    audio=audio if audio else None,
+                    videos=videos if videos else None,
+                    prompts=prompts,
+                )
 
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
@@ -6158,7 +6224,9 @@ class VLMBatchedEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
         )
-        return prompt, list(self._tokenizer.encode(prompt))
+        return prompt, encode_prompt(
+            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+        )
 
     async def tokenize_chat(
         self,

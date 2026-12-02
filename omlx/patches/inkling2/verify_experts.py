@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NVFP4 routed-expert projection for row-exact verify blocks, grouped by expert.
+"""NVFP4 and MXFP8 routed experts for row-exact verify blocks, by expert.
 
 A row-exact verify block keeps ``gather_qmm``'s unsorted per-pair gather, so
 every (row, expert) pair streams its expert's weights on its own. Consecutive
@@ -10,15 +10,16 @@ This runs the same pairs in expert order, like ``moe_verify_gather`` does for
 affine experts: one threadgroup per pair and output tile, the grid covering
 every pair of a tile before the next tile, so pairs that share an expert run
 back to back and read the tile from cache. Per pair the arithmetic is MLX
-0.32.4's ``fp_qmv_impl`` (``fp_quantized.h``, the kernel ``gather_qmm`` takes
-for one-row NVFP4 pairs whose K is not a multiple of 512), so each output
-equals the ``gather_qmm`` output bit for bit. The match depends on the
-kernel repeating that arithmetic, so rerun
+0.32.5's ``fp_qmv_fast_impl`` or ``fp_qmv_impl`` (``fp_quantized.h``), picked
+by MLX's one-row rule (``qmv_fast_layout``) as ``gather_qmm`` picks it, so
+each output equals the ``gather_qmm`` output bit for bit. The match depends on
+the kernel repeating that arithmetic, so rerun
 tests/test_inkling2_verify_experts.py after an MLX pin change.
 
-One-row decode steps take it too (same bits, faster than ``gather_qmm``'s
-launch). With float16 activations the NVFP4 tensor scale is applied in the
-epilogue, as ``gather_qmm`` does when it is passed ``global_scale``.
+One-row decode steps take it too, with the same bits. Their experts are
+distinct, so the grid covers every tile of a pair before the next pair. With
+float16 activations the NVFP4 tensor scale is applied in the epilogue, as
+``gather_qmm`` does when it is passed ``global_scale``.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from __future__ import annotations
 from functools import cache
 
 import mlx.core as mx
+
+from ..moe_verify_gather import qmv_fast_layout
 
 # Lightning MTP verifies up to 16 rows.
 MAX_ROWS = 16
@@ -37,8 +40,11 @@ _HEADER = r"""
 using namespace metal;
 
 constant constexpr int SIMD_SIZE = 32;
-constant constexpr int GS = 16;
-constant constexpr int VALUES_PER_THREAD = 8;
+constant constexpr int BITS = __BITS__;
+constant constexpr int FAST = __FAST__;
+constant constexpr int GS = BITS == 4 ? 16 : 32;
+constant constexpr int VALUES_PER_THREAD = (32 / BITS) * (FAST ? 2 : 1);
+constant constexpr int BYTES_PER_THREAD = VALUES_PER_THREAD * BITS / 8;
 constant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;
 constant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
 constant constexpr int RESULTS_PER_SIMDGROUP = 4;
@@ -66,9 +72,18 @@ inline float fp8_value(uint8_t bits) {
   return static_cast<float>(converted * 256.0);
 }
 
-// qdot / qdot_safe of fp_quantized.h at bits == 4 over the first n values.
-// With TG_TABLE, lut[b] holds byte b's two fp4 values (low nibble first) as
-// fp4_value decodes them; fp4 values are exact in float, so the bits match.
+inline float scale_value(uint8_t bits) {
+  if (BITS == 4) {
+    return fp8_value(bits);
+  }
+  return as_type<float>(
+      bits == 0 ? 0x400000u : (bits == 0xFF ? 0x7FC00000u : uint(bits) << 23));
+}
+
+// qdot / qdot_safe of fp_quantized.h over the first n values.
+// With TG_TABLE, lut[b] holds byte b's two fp4 values (low nibble first), or
+// its fp8 value in x, as fp4_value and fp8_value decode them; both are exact
+// in float, so the bits match.
 inline float qdot_n(
     const device uint8_t* w,
     const thread float* x_thread,
@@ -76,6 +91,12 @@ inline float qdot_n(
     int n,
     threadgroup const float2* lut) {
   float accum = 0;
+  if (BITS == 8) {
+    for (int i = 0; i < n; i++) {
+      accum += x_thread[i] * (TG_TABLE ? lut[w[i]].x : fp8_value(w[i]));
+    }
+    return scale * accum;
+  }
   if (TG_TABLE) {
     for (int i = 0; i < (n / 4); i++) {
       float2 lo = lut[w[2 * i]];
@@ -98,10 +119,6 @@ inline float qdot_n(
 }
 """
 
-# Each threadgroup takes the pair at sorted position ``y`` and output tile
-# ``z``. Per pair this is the full-tile branch of fp_qmv_impl (N is a
-# multiple of 8, so no tile is moved back), with its ``has_global_scale``
-# epilogue when GLOBAL is set.
 _SOURCE = r"""
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
@@ -110,24 +127,28 @@ _SOURCE = r"""
     if (TG_TABLE) {
       for (uint b = simd_gid * SIMD_SIZE + simd_lid; b < 256;
            b += 2 * SIMD_SIZE) {
-        lut[b] = float2(fp4_value(uint8_t(b & 15)), fp4_value(uint8_t(b >> 4)));
+        lut[b] = BITS == 4
+            ? float2(fp4_value(uint8_t(b & 15)), fp4_value(uint8_t(b >> 4)))
+            : float2(fp8_value(uint8_t(b)), 0.0f);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const int pair = DIRECT ? int(threadgroup_position_in_grid.y)
+    const int pair = DIRECT ? int(threadgroup_position_in_grid.z)
                             : int(order[threadgroup_position_in_grid.y]);
+    const int tile = DIRECT ? int(threadgroup_position_in_grid.y)
+                            : int(threadgroup_position_in_grid.z);
     // An expert stack can pass 2 GiB, so its offsets need 64 bits.
     const size_t expert = size_t(rhs[pair]);
 
-    const int in_vec_size_w = K_SIZE / 2;
+    const int in_vec_size_w = K_SIZE * BITS / 8;
     const int in_vec_size_g = K_SIZE / GS;
-    const int out_row = int(threadgroup_position_in_grid.z) * BN +
+    const int out_row = tile * BN +
         int(simd_gid) * RESULTS_PER_SIMDGROUP;
 
     const device uint8_t* ws = (const device uint8_t*)w +
         expert * (size_t(N_SIZE) * in_vec_size_w) + out_row * in_vec_size_w +
-        int(simd_lid) * 4;
+        int(simd_lid) * BYTES_PER_THREAD;
     const device uint8_t* sc = scales +
         expert * (size_t(N_SIZE) * in_vec_size_g) + out_row * in_vec_size_g +
         int(simd_lid) / SCALE_STEP_PER_THREAD;
@@ -138,20 +159,20 @@ _SOURCE = r"""
     float result[RESULTS_PER_SIMDGROUP] = {0};
 
     int k = 0;
-    for (; k < K_SIZE - BLOCK_SIZE; k += BLOCK_SIZE) {
+    for (; k < (FAST ? K_SIZE : K_SIZE - BLOCK_SIZE); k += BLOCK_SIZE) {
       for (int i = 0; i < VALUES_PER_THREAD; i++) {
         x_thread[i] = xp[i];
       }
       for (int row = 0; row < RESULTS_PER_SIMDGROUP; row++) {
         const device uint8_t* wl = ws + row * in_vec_size_w;
-        float s = fp8_value(sc[row * in_vec_size_g]);
+        float s = scale_value(sc[row * in_vec_size_g]);
         result[row] += qdot_n(wl, x_thread, s, VALUES_PER_THREAD, lut);
       }
-      ws += BLOCK_SIZE / 2;
+      ws += BLOCK_SIZE * BITS / 8;
       sc += BLOCK_SIZE / GS;
       xp += BLOCK_SIZE;
     }
-    const int remaining = clamp(
+    const int remaining = FAST ? 0 : clamp(
         int(K_SIZE - k - int(simd_lid) * VALUES_PER_THREAD),
         0,
         VALUES_PER_THREAD);
@@ -164,7 +185,7 @@ _SOURCE = r"""
       }
       for (int row = 0; row < RESULTS_PER_SIMDGROUP; row++) {
         const device uint8_t* wl = ws + row * in_vec_size_w;
-        float s = fp8_value(sc[row * in_vec_size_g]);
+        float s = scale_value(sc[row * in_vec_size_g]);
         result[row] += qdot_n(wl, x_thread, s, remaining, lut);
       }
     }
@@ -181,23 +202,24 @@ _SOURCE = r"""
 
 @cache
 def _threadgroup_table() -> bool:
-    """M1 and M2 GPUs (applegpu_g13*, g14*) decode the fp4 codes faster
-    through a threadgroup table; on M3 and later the table is slower."""
     arch = mx.device_info().get("architecture", "")
     digits = "".join(c for c in arch.rsplit("_g", 1)[-1] if c.isdigit())
     return bool(digits) and int(digits) <= 14
 
 
 @cache
-def _kernel(global_scale: bool, direct: bool):
+def _kernel(bits: int, fast: bool, global_scale: bool, direct: bool):
     tg = _threadgroup_table()
     header = (
-        _HEADER.replace("__GLOBAL__", str(int(global_scale)))
+        _HEADER.replace("__BITS__", str(bits))
+        .replace("__FAST__", str(int(fast)))
+        .replace("__GLOBAL__", str(int(global_scale)))
         .replace("__DIRECT__", str(int(direct)))
         .replace("__TG_TABLE__", str(int(tg)))
     )
+    flags = f"{int(fast)}{int(global_scale)}{int(direct)}{int(tg)}"
     return mx.fast.metal_kernel(
-        name=f"omlx_inkling2_verify_experts_{int(global_scale)}{int(direct)}{int(tg)}",
+        name=f"omlx_inkling2_verify_experts_b{bits}_{flags}",
         input_names=["x", "w", "scales", "gscale", "rhs", "order"],
         output_names=["y"],
         header=header,
@@ -206,17 +228,15 @@ def _kernel(global_scale: bool, direct: bool):
 
 
 def supported(proj, dtype) -> bool:
-    """True when ``proj`` is an NVFP4 expert stack this kernel matches.
+    """True when ``proj`` is an NVFP4 or MXFP8 expert stack this kernel matches.
 
-    BF16 or FP16 activations (FP16 applies the tensor scale in the kernel, as
-    ``gather_qmm`` does with ``global_scale``), whole 8-column output tiles,
-    and a K that MLX sends to ``fp_qmv`` and not to ``fp_qmv_fast``
-    (multiples of 512).
+    BF16 or FP16 activations (FP16 applies the NVFP4 tensor scale in the
+    kernel, as ``gather_qmm`` does with ``global_scale``) and whole 8-column
+    output tiles.
     """
-    if mx.default_device() != mx.gpu or proj.mode != "nvfp4":
+    if mx.default_device() != mx.gpu or proj.mode not in ("nvfp4", "mxfp8"):
         return False
-    n, k = proj.weight.shape[-2], proj.weight.shape[-1] * 8
-    return dtype in (mx.bfloat16, mx.float16) and n % 8 == 0 and k % 512 != 0
+    return dtype in (mx.bfloat16, mx.float16) and proj.weight.shape[-2] % 8 == 0
 
 
 def gather(
@@ -234,7 +254,8 @@ def gather(
     in_kernel = proj.scales_in_kernel(x.dtype)
     # Unused without the in-kernel tensor scale.
     gscale = proj.global_scale if in_kernel else proj.scales
-    return _kernel(in_kernel, order is None)(
+    fast = qmv_fast_layout(k, n, proj.bits, gathered=True)
+    return _kernel(proj.bits, fast, in_kernel, order is None)(
         inputs=[
             x,
             proj.weight,
@@ -249,7 +270,7 @@ def gather(
             ("N_SIZE", n),
             ("LHS_DIV", int(pairs_per_row)),
         ],
-        grid=(32, 2 * pairs, n // 8),
+        grid=(32, 2 * (n // 8), pairs) if order is None else (32, 2 * pairs, n // 8),
         threadgroup=(32, 2, 1),
         output_shapes=[(pairs, n)],
         output_dtypes=[x.dtype],

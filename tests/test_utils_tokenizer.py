@@ -1,8 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.utils.tokenizer module."""
 
+import copy
 import json
+import random
 
+import pytest
+import transformers
+from tokenizers import (
+    Tokenizer,
+    decoders,
+    models,
+    pre_tokenizers,
+    processors,
+    trainers,
+)
+
+from omlx.utils import prefix_tokens
+from omlx.utils.prefix_tokens import prefix_token_cache_for
 from omlx.utils.tokenizer import (
     apply_qwen3_fix,
     create_streaming_detokenizer,
@@ -635,3 +650,98 @@ class TestMistralCommonTokenizerConfig:
         repo = self._make_mistral_repo(tmp_path)
         config = get_tokenizer_config(str(repo))
         assert "eos_token" not in config
+
+
+_PREFIX_PIECES = [
+    "def ",
+    "return x\n",
+    "    ",
+    "\n\n",
+    "\t",
+    "日本語",
+    "ü",
+    "😀",
+    "abc",
+    "123",
+    "...",
+    "→",
+    "\r\n",
+    "class Cache:\n",
+    " the ",
+    "token",
+    "<|im_end|>",
+    "  \n",
+]
+
+
+def _prefix_text(seed, chars):
+    rnd = random.Random(seed)
+    out, n = [], 0
+    while n < chars:
+        piece = rnd.choice(_PREFIX_PIECES)
+        out.append(piece)
+        n += len(piece)
+    return "".join(out)
+
+
+@pytest.fixture(scope="module")
+def byte_bpe_tokenizer():
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=600, initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
+    )
+    tok.train_from_iterator([_prefix_text(i, 4000) for i in range(20)], trainer)
+    return transformers.PreTrainedTokenizerFast(tokenizer_object=tok)
+
+
+def _full_encode(tokenizer, text):
+    return tokenizer.backend_tokenizer.encode(text, add_special_tokens=False).ids
+
+
+def test_reused_prefix_matches_a_full_encode(byte_bpe_tokenizer, monkeypatch):
+    monkeypatch.setattr(prefix_tokens, "MIN_CHARS", 2_000)
+    cache = prefix_token_cache_for(byte_bpe_tokenizer)
+    assert cache is not None
+    doc = _prefix_text(99, 40_000)
+    cache.encode(doc)
+    rnd = random.Random(5)
+    tails = ["", " ", "\n", "😀 tail", "ü", "<|im_end|>\n", "ab", "a" * 50]
+    for _ in range(200):
+        cut = rnd.randrange(3_000, len(doc))
+        text = doc[:cut] + rnd.choice(tails) + doc[cut : cut + rnd.randrange(0, 200)]
+        assert cache.encode(text) == _full_encode(byte_bpe_tokenizer, text)
+    assert cache.reused > 150
+
+
+def test_a_mismatched_margin_falls_back_to_a_full_encode(
+    byte_bpe_tokenizer, monkeypatch
+):
+    monkeypatch.setattr(prefix_tokens, "MIN_CHARS", 2_000)
+    cache = prefix_token_cache_for(byte_bpe_tokenizer)
+    doc = _prefix_text(7, 20_000)
+    cache.encode(doc)
+    text, ids, offsets = cache._items[0]
+    cache._items[0] = (text, [i + 1 for i in ids], offsets)
+    new = doc[:15_000] + " new question"
+    assert cache.encode(new) == _full_encode(byte_bpe_tokenizer, new)
+    assert cache.full == 2 and cache.reused == 0
+
+
+def test_only_byte_level_bpe_without_added_tokens_reuses_prefixes(
+    byte_bpe_tokenizer,
+):
+    with_bos = copy.deepcopy(byte_bpe_tokenizer)
+    with_bos.backend_tokenizer.post_processor = processors.TemplateProcessing(
+        single="a $A", special_tokens=[("a", with_bos.convert_tokens_to_ids("a"))]
+    )
+    word_level = Tokenizer(models.WordLevel(unk_token="[UNK]"))
+    word_level.pre_tokenizer = pre_tokenizers.Whitespace()
+    word_level.train_from_iterator(
+        [_prefix_text(1, 2000)], trainers.WordLevelTrainer(special_tokens=["[UNK]"])
+    )
+    word_level_fast = transformers.PreTrainedTokenizerFast(tokenizer_object=word_level)
+    assert prefix_token_cache_for(with_bos) is None
+    assert prefix_token_cache_for(object()) is None
+    assert prefix_token_cache_for(word_level_fast) is None

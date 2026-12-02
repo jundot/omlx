@@ -27,6 +27,7 @@ from typing import Literal
 from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
+from .patches.inkling2 import INKLING2_MODEL_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,7 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
     "lfm3",
     # mlx-lm ships its own deepseek_v41 without the oMLX cache and kernels.
     "deepseek_v41",
+    "ernie5_5_moe",
     "glm5_next",
     # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
     "hy_v4_vl",
@@ -1653,6 +1655,29 @@ def _declared_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_ernie5_5_release_config(config: dict) -> bool:
+    """True for the FP4 or FP8 ERNIE 5.5 release its loader repacks."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") == "ernie5_5_moe"
+        and config.get("quantization") is None
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "fp8"
+        and quantization.get("weight_block_size") == [128, 128]
+    )
+
+
+def is_inkling2_release_config(config: dict) -> bool:
+    """True for the ModelOpt Inkling 2 release its loader repacks."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") in INKLING2_MODEL_TYPES
+        and not isinstance(config.get("quantization"), dict)
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "modelopt"
+    )
+
+
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
@@ -1697,6 +1722,14 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         logger.info(
             f"Treating HF cache model as MLX-compatible speculative-decoding "
             f"helper: {source_repo_id}"
+        )
+        return True
+
+    if isinstance(config, dict) and (
+        is_ernie5_5_release_config(config) or is_inkling2_release_config(config)
+    ):
+        logger.info(
+            f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
         )
         return True
 

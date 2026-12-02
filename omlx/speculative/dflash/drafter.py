@@ -106,6 +106,8 @@ class DFlashDrafter:
         window_size: int | None = None,
         value_scale: float | None = None,
         mask_embedding: mx.array | None = None,
+        post_softcap: float | None = None,
+        valid_vocab_size: int | None = None,
     ):
         self.model = model
         self.source_path = source_path
@@ -114,6 +116,8 @@ class DFlashDrafter:
         # a trained vector instead of the mask token's embedding.
         self.value_scale = value_scale
         self.mask_embedding = mask_embedding
+        self.post_softcap = float(post_softcap) if post_softcap else None
+        self.valid_vocab_size = int(valid_vocab_size) if valid_vocab_size else None
         self.target_layer_ids: list[int] = [
             int(i) for i in model.config.target_layer_ids
         ]
@@ -847,7 +851,12 @@ class DFlashDrafter:
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
-        logits = model._logits(draft_hidden)
+        if self.post_softcap:
+            logits = model.lm_head(draft_hidden) * float(
+                getattr(model.config, "output_multiplier", 1.0)
+            )
+        else:
+            logits = model._logits(draft_hidden)
         samplers = [sampler for *_, sampler in rows]
         selector = getattr(model, "candidate_selector", None)
         if markov is not None:
@@ -868,19 +877,36 @@ class DFlashDrafter:
             selector, draft_hidden
         ):
             proposals = selection.select_fused(
-                selector, draft_hidden, logits, anchors, samplers
+                selector,
+                draft_hidden,
+                logits,
+                anchors,
+                samplers,
+                post_softcap=self.post_softcap,
+                valid_vocab_size=self.valid_vocab_size,
             )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:
+                search_logits = (
+                    logits[..., : self.valid_vocab_size]
+                    if self.valid_vocab_size is not None
+                    else logits
+                )
                 tokens = selector.select(
-                    draft_hidden, logits, anchors, selection.greedy_proposals
+                    draft_hidden, search_logits, anchors, selection.greedy_proposals
                 )
             else:
                 tokens = selection.greedy_proposals(logits)
             proposals = [(tokens[i : i + 1], []) for i in range(batch)]
         elif selector is not None:
             proposals = selection.select_sampled(
-                selector, draft_hidden, logits, anchors, samplers
+                selector,
+                draft_hidden,
+                logits,
+                anchors,
+                samplers,
+                post_softcap=self.post_softcap,
+                valid_vocab_size=self.valid_vocab_size,
             )
         else:
             proposals = selection.sample_positions(logits, samplers)

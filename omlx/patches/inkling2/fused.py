@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+from functools import cache
+
 import mlx.core as mx
 
 KEYS_PER_SPLIT = 256
 _NSG = 8
 _ROWS = 4
+_MAX_SIMDGROUP_ROWS = 12
 _MERGE_NSG = 8
 HEAD_DIM = 128
 # Metal: a threadgroup holds at most 32 KB of threadgroup memory.
@@ -46,8 +49,9 @@ _ATTN_SOURCE = """
     if (split >= nsplit) return;
     const int s0 = split * SPLIT;
     const int s1 = min(S, s0 + SPLIT);
-    const device T* kb = k + hk * k_strides[1];
-    const device T* vb = v + hk * v_strides[1];
+    const uint kvh = hk * GROUP * k_shape[1] / HQ;
+    const device T* kb = k + kvh * k_strides[1];
+    const device T* vb = v + kvh * v_strides[1];
     float m[ROWS], l[ROWS], acc[ROWS][4];
     for (int r = 0; r < ROWS; ++r) {
         m[r] = -INFINITY; l[r] = 0.0f;
@@ -72,7 +76,7 @@ _ATTN_SOURCE = """
                 const int g = r / RG, t = t0 + r % RG;
                 const int d = S - L + t - j;
                 float s = (d < 0 || t >= L) ? -INFINITY : kd[r];
-                if (d >= 0 && d < R) s += float(rel[(t * HQ + hk * GROUP + g) * R + d]) * LOG2E;
+                if (t < L && d >= 0 && d < R) s += float(rel[(t * HQ + hk * GROUP + g) * R + d]) * LOG2E;
                 sc[r] = s;
             }
         } else {
@@ -173,16 +177,33 @@ def _kernel(name: str, source: str, inputs: list, outputs: list):
     return kern
 
 
+def _block_rows(length: int) -> int:
+    return length if length <= _ROWS else -(-length // 2)
+
+
 def _threadgroup_bytes(group: int, length: int) -> int:
-    rows = length if length <= _ROWS else -(-length // 2)
-    return 4 * group * (length * HEAD_DIM + _NSG * rows * 32)
+    return 4 * group * (length * HEAD_DIM + _NSG * _block_rows(length) * 32)
 
 
+@cache
 def _rows_per_pass(group: int) -> int:
     return max(
         n
         for n in range(1, 2 * _ROWS + 1)
         if _threadgroup_bytes(group, n) <= _THREADGROUP_BYTES
+    )
+
+
+@cache
+def _heads_per_pass(group: int, length: int) -> int:
+    return max(
+        h
+        for h in range(1, group + 1)
+        if group % h == 0
+        and (
+            h == 1
+            or h * _block_rows(min(length, _rows_per_pass(h))) <= _MAX_SIMDGROUP_ROWS
+        )
     )
 
 
@@ -205,7 +226,8 @@ def long_decode_attention(q, k, v, rel, sink, *, scale, left_padding=None):
     array or None. Query t sits at key S - L + t. Returns [1, Hq, L, D].
     """
     length, s = q.shape[2], k.shape[2]
-    step = _rows_per_pass(q.shape[1] // k.shape[1])
+    heads = _heads_per_pass(q.shape[1] // k.shape[1], length)
+    step = _rows_per_pass(heads)
     outs = []
     for t0 in range(0, length, step):
         t1 = min(length, t0 + step)
@@ -217,6 +239,7 @@ def long_decode_attention(q, k, v, rel, sink, *, scale, left_padding=None):
                 v[:, :, :end],
                 rel[:, t0:t1],
                 sink[:, t0:t1],
+                heads,
                 scale,
                 left_padding,
             )
@@ -224,9 +247,9 @@ def long_decode_attention(q, k, v, rel, sink, *, scale, left_padding=None):
     return mx.concatenate(outs, axis=2)
 
 
-def _attention_block(q, k, v, rel, sink, scale, left_padding):
+def _attention_block(q, k, v, rel, sink, heads, scale, left_padding):
     _, hq, length, d = q.shape
-    hkv, s = k.shape[1], k.shape[2]
+    s = k.shape[2]
     r = rel.shape[-1]
     nsplit = -(-s // KEYS_PER_SPLIT)
     halves = 1 if length <= _ROWS else 2
@@ -252,7 +275,7 @@ def _attention_block(q, k, v, rel, sink, scale, left_padding):
         template=[
             ("T", q.dtype),
             ("D", d),
-            ("GROUP", hq // hkv),
+            ("GROUP", heads),
             ("R", r),
             ("NSG", _NSG),
             ("SPLIT", KEYS_PER_SPLIT),
@@ -260,7 +283,7 @@ def _attention_block(q, k, v, rel, sink, scale, left_padding):
             ("HALVES", halves),
             ("HQ", hq),
         ],
-        grid=(32 * _NSG, -(-nsplit // (_NSG // halves)), hkv),
+        grid=(32 * _NSG, -(-nsplit // (_NSG // halves)), hq // heads),
         threadgroup=(32 * _NSG, 1, 1),
         output_shapes=[(1, hq, length, nsplit, d + 2)],
         output_dtypes=[mx.float32],
