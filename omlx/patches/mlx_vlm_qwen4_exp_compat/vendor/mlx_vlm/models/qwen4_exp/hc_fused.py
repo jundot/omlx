@@ -32,6 +32,7 @@ from operator import is_
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
 from . import hc_prefill_nax
 from .hc_projection import _HEADER
@@ -1431,9 +1432,143 @@ def fused_forward(module, hyper_input, write=None):
         return None
 
 
+def _dense_ok(linear, dtype) -> bool:
+    return (
+        type(linear) is nn.Linear
+        and isinstance(getattr(linear, "weight", None), mx.array)
+        and linear.weight.dtype == dtype
+        and "bias" not in linear
+    )
+
+
+def _check_dense_static_layout(module):
+    hidden = getattr(module, "hidden_size", None)
+    lowrank = getattr(module, "hc_lowrank", None)
+    hc_count = getattr(module, "hc_count", None)
+    if not (
+        isinstance(hidden, int)
+        and isinstance(lowrank, int)
+        and isinstance(hc_count, int)
+        and hidden > 0
+        and lowrank > 0
+        and hc_count > 0
+        and hidden % 64 == 0
+        and lowrank % 64 == 0
+    ):
+        return False
+    norm = getattr(module, "hc_norm", None)
+    if not (
+        norm is not None
+        and getattr(norm, "group_size", None) == hidden
+        and isinstance(getattr(norm, "weight", None), mx.array)
+        and norm.weight.dtype in _DTYPES
+        and norm.weight.shape == (hc_count * hidden,)
+    ):
+        return False
+    dtype = norm.weight.dtype
+    if not (
+        _dense_ok(getattr(module, "input_mix_weight_down", None), dtype)
+        and _dense_ok(getattr(module, "input_mix_weight_up", None), dtype)
+    ):
+        return False
+    if "block_inject_weight" in module and not _dense_ok(
+        module.block_inject_weight, dtype
+    ):
+        return False
+    return dtype
+
+
+def _fused_down_inject_weight(down, inject):
+    ids = (id(down.weight), id(inject.weight))
+    cached = getattr(down, "_omlx_hc_dense_down_inject", None)
+    if cached is None or cached[0] != ids:
+        d_rows = down.weight.shape[0]
+        combined = mx.concatenate([down.weight, inject.weight], axis=0)
+        mx.eval(combined)
+        down.weight = combined[:d_rows]
+        inject.weight = combined[d_rows:]
+        mx.eval(down.weight, inject.weight)
+        mx.clear_cache()
+        cached = ((id(down.weight), id(inject.weight)), combined, d_rows)
+        down._omlx_hc_dense_down_inject = cached
+    return cached[1], cached[2]
+
+
+def dense_compatible(module, hyper_input: mx.array) -> bool:
+    rows = _rows_of(hyper_input)
+    if not enabled() or hyper_input.ndim != 3 or rows is None or rows <= 0:
+        return False
+    if mx.default_device() != mx.gpu:
+        return False
+    cached = getattr(module, "_omlx_hc_dense_layout", None)
+    if cached is None:
+        cached = _check_dense_static_layout(module)
+        module._omlx_hc_dense_layout = cached
+    if not cached:
+        return False
+    return (
+        hyper_input.dtype == cached
+        and hyper_input.shape[-1] == module.hc_count * module.hidden_size
+    )
+
+
+def dense_forward(module, hyper_input, write=None, target_verify=False):
+    global _FAILURE_LOGGED
+    try:
+        hc, hidden = module.hc_count, module.hidden_size
+        width = hc * hidden
+        dtype = hyper_input.dtype
+        rows = _rows_of(hyper_input)
+        flat = hyper_input.reshape(rows, width)
+        inject = module.block_inject_weight if "block_inject_weight" in module else None
+        if write is None:
+            normed = _kernel_norm(module, flat, rows, hc, hidden, dtype, precise=True)
+        else:
+            operands = _write_operands(hyper_input, write, hidden, hc)
+            if operands is None:
+                return None
+            written, normed = _kernel_write_norm(
+                module, flat, *operands, rows, hc, hidden, dtype, precise=True
+            )
+            hyper_input = written.reshape(hyper_input.shape)
+        normed = normed.reshape(hyper_input.shape)
+        down, up = module.input_mix_weight_down, module.input_mix_weight_up
+        if target_verify:
+            down_out = _target_verify_linear(down, normed)
+            mix = _act(hc)(down_out)
+            up_out = _target_verify_linear(up, mix)
+            inj_out = None if inject is None else _target_verify_linear(inject, normed)
+        elif inject is not None:
+            combined_w, d_rows = _fused_down_inject_weight(down, inject)
+            combined = mx.matmul(normed, combined_w.swapaxes(-1, -2))
+            mix = _act(hc)(combined[..., :d_rows])
+            up_out = up(mix)
+            inj_out = combined[..., d_rows:]
+        else:
+            mix = _act(hc)(down(normed))
+            up_out = up(mix)
+            inj_out = None
+        mixed = _tail(hc, hidden)(up_out, normed)
+        if inj_out is None:
+            return mixed if write is None else (mixed, hyper_input)
+        injection = 2 * mx.sigmoid(inj_out / hc)
+        return mixed, hyper_input, injection
+    except Exception as exc:  # noqa: BLE001
+        if not _FAILURE_LOGGED:
+            _FAILURE_LOGGED = True
+            logger.warning(
+                "Qwen4 fused hyper-connection kernels failed closed; using the "
+                "canonical path: %s",
+                exc,
+            )
+        return None
+
+
 __all__ = [
     "MAX_ROWS",
     "compatible",
+    "dense_compatible",
+    "dense_forward",
     "enabled",
     "fused_forward",
     "prefill_compatible",

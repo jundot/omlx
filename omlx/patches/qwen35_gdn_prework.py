@@ -42,7 +42,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
-from . import qwen35_gdn_verify_fused
+from . import qwen35_gdn_verify_fused, row_exact_gemv
 from .module_cache import cached_per_module
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -1034,9 +1034,10 @@ def _qwen4_prefill(module, inputs, cache):
         output_dtypes=[inputs.dtype] * 4,
     )
     cache[0] = next_conv
-    out, _ = q35.gated_delta_update(
-        q, k, v, a, b, module.A_log, module.dt_bias, cache=cache, use_kernel=True
+    out, next_state = q35.gated_delta_update(
+        q, k, v, a, b, module.A_log, module.dt_bias, state=cache[1], use_kernel=True
     )
+    cache[1] = next_state
     if hasattr(cache, "advance"):
         cache.advance(length)
         q35._qwen3_5_advance_lengths_info(cache, length)
@@ -1364,7 +1365,18 @@ def _qwen4_gdn_geometry_ok(module) -> bool:
     )
 
 
+def _canonical_dense_projection(linear, rows, dtype, in_dim):
+    return (
+        type(linear) is nn.Linear
+        and linear.weight.shape == (rows, in_dim)
+        and linear.weight.dtype == dtype
+        and "bias" not in linear
+    )
+
+
 def _canonical_projection(linear, rows, dtype, in_dim):
+    if _canonical_dense_projection(linear, rows, dtype, in_dim):
+        return True
     # The q4 prefill routing reclasses these projections to a QuantizedLinear
     # subclass; the fused decode reads their packed storage, not their forward.
     if not isinstance(linear, nn.QuantizedLinear) or linear.mode != "affine":
@@ -1494,6 +1506,46 @@ _QWEN4_IN_QMV_RPS = 2
 _QWEN4_OUT_QMV_RPS = 1
 
 
+def _one_row_fused_dense_projections(linears, dtype):
+    if not all(
+        type(linear) is nn.Linear
+        and linear.weight.dtype == dtype
+        and "bias" not in linear
+        for linear in linears
+    ):
+        return None
+    first = linears[0]
+    ids = tuple(id(linear.weight) for linear in linears)
+    cached = getattr(first, "_fused_dense_decode_linears", None)
+    if cached is None or cached[0] != ids:
+        weights = mx.concatenate([linear.weight for linear in linears], axis=0)
+        mx.eval(weights)
+        split_indices = []
+        offset = 0
+        for linear in linears:
+            rows = linear.weight.shape[0]
+            linear.weight = weights[offset : offset + rows]
+            offset += rows
+            split_indices.append(offset)
+        split_indices.pop()
+        mx.eval([linear.weight for linear in linears])
+        mx.clear_cache()
+        cached = (tuple(id(linear.weight) for linear in linears), weights, split_indices)
+        first._fused_dense_decode_linears = cached
+    _, weights, split_indices = cached
+    return (weights, None, None, split_indices, None, None, "dense")
+
+
+def _dense_verify_proj(weight):
+    weight_t = weight.swapaxes(-1, -2)
+
+    def run(x):
+        out = row_exact_gemv.linear(weight, x)
+        return out if out is not None else mx.matmul(x, weight_t)
+
+    return run
+
+
 def _build_qwen4_decode_plan(module):
     """Resolved operands of the fused B1/T1 decode, or None when ineligible."""
     if not _qwen4_decode_static_check(module):
@@ -1512,16 +1564,22 @@ def _build_qwen4_decode_plan(module):
         in_qmv = one_row_qmv(
             weights, scales, biases, bits, group_size, mode, dtype, _QWEN4_IN_QMV_RPS
         )
+    else:
+        fused = _one_row_fused_dense_projections(projections, dtype)
     out = module.out_proj
-    out_qmv = one_row_qmv(
-        out.weight,
-        out.scales,
-        out.biases,
-        out.bits,
-        out.group_size,
-        out.mode,
-        dtype,
-        _QWEN4_OUT_QMV_RPS,
+    out_qmv = (
+        one_row_qmv(
+            out.weight,
+            out.scales,
+            out.biases,
+            out.bits,
+            out.group_size,
+            out.mode,
+            dtype,
+            _QWEN4_OUT_QMV_RPS,
+        )
+        if isinstance(out, nn.QuantizedLinear)
+        else None
     )
     return (
         projections,
@@ -1638,33 +1696,39 @@ def _build_qwen4_verify_plan(module):
     out = module.out_proj
     fused = _one_row_fused_projections(projections, dtype)
     if fused is None:
-        return None
-    weights, scales, biases, _, group_size, bits, mode = fused
-    # 2..8-row projections use the unrolled row-exact tile for their row count.
-    in_rows = rows_qmv(
-        weights,
-        scales,
-        biases,
-        bits,
-        group_size,
-        mode,
-        dtype,
-        _qwen4_verify_in_tile,
-        unrolled=True,
-    )
-    out_rows = rows_qmv(
-        out.weight,
-        out.scales,
-        out.biases,
-        out.bits,
-        out.group_size,
-        out.mode,
-        dtype,
-        _qwen4_verify_out_tile,
-        unrolled=True,
-    )
-    if in_rows is None or out_rows is None:
-        return None
+        dense_fused = _one_row_fused_dense_projections(projections, dtype)
+        if dense_fused is None or type(out) is not nn.Linear:
+            return None
+        in_rows = _dense_verify_proj(dense_fused[0])
+        out_rows = _dense_verify_proj(out.weight)
+    else:
+        if not isinstance(out, nn.QuantizedLinear):
+            return None
+        weights, scales, biases, _, group_size, bits, mode = fused
+        in_rows = rows_qmv(
+            weights,
+            scales,
+            biases,
+            bits,
+            group_size,
+            mode,
+            dtype,
+            _qwen4_verify_in_tile,
+            unrolled=True,
+        )
+        out_rows = rows_qmv(
+            out.weight,
+            out.scales,
+            out.biases,
+            out.bits,
+            out.group_size,
+            out.mode,
+            dtype,
+            _qwen4_verify_out_tile,
+            unrolled=True,
+        )
+        if in_rows is None or out_rows is None:
+            return None
     return (
         in_rows,
         out_rows,
@@ -1799,10 +1863,13 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     elif fused is not None:
         weights, w_scales, w_biases, split, group_size, bits, mode = fused
-        proj = mx.quantized_matmul(
-            inputs, weights, scales=w_scales, biases=w_biases, transpose=True,
-            group_size=group_size, bits=bits, mode=mode,
-        )
+        if mode == "dense":
+            proj = mx.matmul(inputs, weights.swapaxes(-1, -2))
+        else:
+            proj = mx.quantized_matmul(
+                inputs, weights, scales=w_scales, biases=w_biases, transpose=True,
+                group_size=group_size, bits=bits, mode=mode,
+            )
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     else:
         mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
@@ -1978,7 +2045,9 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
         else:
             weights, w_scales, w_biases, split_indices, group_size, bits, mode = fused
-            if in_qmv is not None and _QWEN4_DECODE_QMV:
+            if mode == "dense":
+                projected = mx.matmul(inputs, weights.swapaxes(-1, -2))
+            elif in_qmv is not None and _QWEN4_DECODE_QMV:
                 projected = in_qmv(inputs)
             else:
                 projected = mx.quantized_matmul(

@@ -31,7 +31,7 @@ from omlx.memory_monitor import (
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
-from omlx.patches import row_exact_qmv
+from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -2481,8 +2481,14 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
             ):
                 return None
-        elif length != 1 or not (
-            mask is None or (isinstance(mask, str) and mask == "left_padded_decode")
+        elif not (
+            mask is None
+            or (isinstance(mask, str) and mask in ("causal", "left_padded_decode"))
+            or (
+                isinstance(mask, mx.array)
+                and mask.dtype == mx.bool_
+                and tuple(mask.shape) == (batch, 1, length, cache._idx + length)
+            )
         ):
             return None
         if position_ids is not None and not (
@@ -2884,7 +2890,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Whether ``_fused_prologue`` runs these rows: the grouped projection
         launch takes the four projections and the kernels this layout."""
         rotary = self.rotary_emb
-        return (
+        projs = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+        if not (
             self._prep_ready(x, 3 if position_ids is None else position_ids.ndim)
             and attn_fused.ready(
                 x.dtype,
@@ -2894,19 +2901,44 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 rotary.dim,
                 3 if position_ids is None else position_ids.ndim,
             )
-            # The grouped launch reads quantized weights; dense projections keep the MLX ops.
-            and all(
-                isinstance(proj, nn.QuantizedLinear)
-                for proj in (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+        ):
+            return False
+        if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
+            return (
+                row_exact_qmv._group_plan(
+                    projs,
+                    x,
+                    x.shape[0] * x.shape[1],
+                    _fused_tile(x.shape[0] * x.shape[1]),
+                )
+                is not None
             )
-            and row_exact_qmv._group_plan(
-                (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj),
-                x,
-                x.shape[0] * x.shape[1],
-                _fused_tile(x.shape[0] * x.shape[1]),
-            )
-            is not None
+        return all(
+            type(proj) is nn.Linear
+            and proj.weight.dtype == x.dtype
+            and "bias" not in proj
+            for proj in projs
         )
+
+    def _fused_dense_projs(self, projs):
+        ids = tuple(id(p.weight) for p in projs)
+        cached = getattr(self, "_omlx_fused_dense_qkv_index", None)
+        if cached is None or cached[0] != ids:
+            weights = mx.concatenate([p.weight for p in projs], axis=0)
+            mx.eval(weights)
+            splits = []
+            offset = 0
+            for p in projs:
+                n = p.weight.shape[0]
+                p.weight = weights[offset : offset + n]
+                offset += n
+                splits.append(offset)
+            splits.pop()
+            mx.eval([p.weight for p in projs])
+            mx.clear_cache()
+            cached = (tuple(id(p.weight) for p in projs), weights, splits)
+            self._omlx_fused_dense_qkv_index = cached
+        return cached[1], cached[2]
 
     def _fused_prologue(self, x: mx.array, past: int, position_ids: Optional[mx.array]):
         """The four projections in one launch, then the q/k norms and MRoPE in
@@ -2914,11 +2946,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         index_positions)``, each value as the MLX ops compute it."""
         rows = x.shape[1]
         indexer = self.indexer
-        q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
-            (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj),
-            x,
-            *_fused_tile(rows),
-        )
+        projs = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
+        if isinstance(self.q_proj, nn.QuantizedLinear):
+            q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
+                projs,
+                x,
+                *_fused_tile(rows),
+            )
+        else:
+            weights, splits = self._fused_dense_projs(projs)
+            projected = row_exact_gemv.linear(weights, x) if rows > 1 else None
+            if projected is None:
+                projected = mx.matmul(x, weights.swapaxes(-1, -2))
+            q_out, k_out, v_out, index_out = mx.split(projected, splits, axis=-1)
         if position_ids is None:
             # What the indexer and _prepare_projected_qkv build.
             index_positions = indexer._default_position_ids(1, past, rows)
@@ -2933,11 +2973,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
     def _fused_output(self, output: mx.array, rows: int) -> mx.array:
         """``o_proj`` of the gated rows in one launch (each row's one-row bits)."""
-        projected = row_exact_qmv.quantized_linears_tiled(
-            (self.o_proj,), output, *_fused_tile(rows)
-        )
-        if projected is not None:
-            return projected[0]
+        if isinstance(self.o_proj, nn.QuantizedLinear):
+            projected = row_exact_qmv.quantized_linears_tiled(
+                (self.o_proj,), output, *_fused_tile(rows)
+            )
+            if projected is not None:
+                return projected[0]
+        elif type(self.o_proj) is nn.Linear and "bias" not in self.o_proj:
+            if rows > 1:
+                projected = row_exact_gemv.linear(self.o_proj.weight, output)
+                if projected is not None:
+                    return projected
+            else:
+                return self.o_proj(output)
         return self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
 
     def _fused_forward(
@@ -3057,6 +3105,12 @@ class Qwen4ExpGatedResidual(nn.Module):
                 fused = hc_fused.fused_forward(self, hyper_input, write)
             elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
                 fused = hc_fused.prefill_forward(self, hyper_input, write)
+            elif hc_fused.write_enabled() and hc_fused.dense_compatible(
+                self, hyper_input
+            ):
+                fused = hc_fused.dense_forward(
+                    self, hyper_input, write, target_verify=target_verify
+                )
             if fused is not None:
                 return fused
             hyper_input = _hc_write(hyper_input, *write)
@@ -3068,6 +3122,12 @@ class Qwen4ExpGatedResidual(nn.Module):
                 return fused
         if not target_verify and hc_fused.prefill_compatible(self, hyper_input):
             fused = hc_fused.prefill_forward(self, hyper_input)
+            if fused is not None:
+                return fused
+        if hc_fused.dense_compatible(self, hyper_input):
+            fused = hc_fused.dense_forward(
+                self, hyper_input, target_verify=target_verify
+            )
             if fused is not None:
                 return fused
         compiled_forward = getattr(self, "_compiled_forward", None)
@@ -3998,6 +4058,39 @@ def _shard_gather_kernel(window: int):
     return kernel
 
 
+_DENSE_SHARD_GATHER_KERNELS: dict[int, Any] = {}
+
+
+def _dense_shard_gather_kernel(window: int):
+    kernel = _DENSE_SHARD_GATHER_KERNELS.get(window)
+    if kernel is None:
+        select = "\n".join(
+            f"        {'if' if k == 0 else 'else if'} "
+            f"({f'row < offsets[{k + 1}]' if k < window - 1 else 'true'}) "
+            f"{{ w = w{k}; local = row - offsets[{k}]; }}"
+            for k in range(window)
+        )
+        source = f"""
+        uint n = thread_position_in_grid.x;
+        int64_t row = idx[n];
+        const device T* w;
+        int64_t local;
+{select}
+        for (int j = 0; j < DIMS; ++j) {{
+            out[n * DIMS + j] = w[local * DIMS + j];
+        }}
+"""
+        names = [f"w{k}" for k in range(window)]
+        kernel = mx.fast.metal_kernel(
+            name=f"omlx_qwen4_ple_dense_shard_gather_{window}",
+            input_names=["idx", "offsets", *names],
+            output_names=["out"],
+            source=source,
+        )
+        _DENSE_SHARD_GATHER_KERNELS[window] = kernel
+    return kernel
+
+
 def _buffer_address(a: mx.array) -> int:
     return np.frombuffer(memoryview(a), dtype=np.uint8).ctypes.data
 
@@ -4096,7 +4189,10 @@ class ShardedEmbedding(nn.Module):
 
         layout = getattr(self, "_window_layout", None)
         if layout is None:
-            layout = self._window_layout = self._uniform_affine_layout()
+            layout = self._uniform_affine_layout()
+            if not layout:
+                layout = self._uniform_dense_layout()
+            self._window_layout = layout
             self._window_offsets = {}
         if (
             not layout
@@ -4113,18 +4209,46 @@ class ShardedEmbedding(nn.Module):
                 return None
             windows.append((start, stop))
 
-        words, groups = layout
-        first = self.shards[0]
         rows = indices.size // len(column_ranges)
         columns = mx.contiguous(
             indices.reshape(rows, len(column_ranges)).astype(mx.int64).T
         )
         offset_arrays = self._window_offsets
-        # Shard index -> (weight, then the weight, scales and biases views the
-        # launches bind); a replaced shard is bound anew.
         bound = getattr(self, "_bound_shards", None)
         if bound is None:
             bound = self._bound_shards = {}
+        if layout[0] == "dense":
+            weight_dtype = layout[1]
+            gathered_cols = []
+            for column, (start, stop) in enumerate(windows):
+                views = []
+                for index in range(start, stop):
+                    shard = self.shards[index]
+                    entry = bound.get(index)
+                    if entry is None or entry[0] is not shard.weight:
+                        entry = bound[index] = (shard.weight, _bound_rows(shard.weight))
+                    views.append(entry[1])
+                offsets = offset_arrays.get((start, stop))
+                if offsets is None:
+                    offsets = offset_arrays[start, stop] = mx.array(
+                        self.shard_offsets[start : stop + 1], dtype=mx.int64
+                    )
+                gathered = _dense_shard_gather_kernel(stop - start)(
+                    inputs=[columns[column], offsets, *views],
+                    template=[("T", weight_dtype), ("DIMS", self.dims)],
+                    grid=(rows, 1, 1),
+                    threadgroup=(min(rows, 64), 1, 1),
+                    output_shapes=[(rows, self.dims)],
+                    output_dtypes=[weight_dtype],
+                )[0]
+                gathered_cols.append(gathered)
+            values = mx.stack(gathered_cols, axis=1)
+            if weight_dtype == mx.uint8:
+                values = mx.from_fp8(values, dtype=mx.bfloat16)
+            return values.reshape(*indices.shape, self.dims)
+
+        words, groups = layout
+        first = self.shards[0]
         packed, scales, biases = [], [], []
         for column, (start, stop) in enumerate(windows):
             views = []
@@ -4200,6 +4324,23 @@ class ShardedEmbedding(nn.Module):
             ):
                 return False
         return words, groups
+
+    def _uniform_dense_layout(self) -> tuple[str, mx.Dtype] | bool:
+        shards = self.shards
+        if not shards or not all(type(shard) is nn.Embedding for shard in shards):
+            return False
+        first = shards[0]
+        dtype = first.weight.dtype
+        if dtype not in (mx.bfloat16, mx.float16, mx.float32, mx.uint8):
+            return False
+        for shard in shards:
+            if (
+                shard.weight.ndim != 2
+                or shard.weight.shape[1] != self.dims
+                or shard.weight.dtype != dtype
+            ):
+                return False
+        return ("dense", dtype)
 
     def fuse_quantized_shards(
         self, load_sources: Callable[[], list | None] | None = None

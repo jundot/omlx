@@ -7,7 +7,7 @@ from functools import wraps
 import mlx.nn as nn
 from mlx_vlm.speculative.ops import linear as verify_linear
 
-from .. import qwen35_packed_linear, qwen35_verify_qmm, row_exact_qmv
+from .. import qwen35_packed_linear, qwen35_verify_qmm, row_exact_gemv, row_exact_qmv
 
 
 def _routes_quantized_linear() -> bool:
@@ -31,6 +31,14 @@ def apply():
 
     original_linears = verify_linear._target_verify_linears
     original_quantized = verify_linear._target_verify_quantized_linear
+    original_weight = verify_linear._target_verify_weight
+
+    @wraps(original_weight)
+    def target_verify_weight(weight, x):
+        out = row_exact_gemv.linear(weight, x)
+        if out is not None:
+            return out
+        return original_weight(weight, x)
 
     @wraps(original_quantized)
     def target_verify_quantized(linear, x):
@@ -64,6 +72,7 @@ def apply():
                 language._target_verify_quantized_linear = target_verify_quantized
     verify_linear._target_verify_linears = target_verify_linears
     verify_linear._target_verify_quantized_linear = target_verify_quantized
+    verify_linear._target_verify_weight = target_verify_weight
     use_verify_dense._omlx_mtp_batch_linear = True
     verify_linear._use_target_verify_dense = use_verify_dense
 

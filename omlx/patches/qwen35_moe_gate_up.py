@@ -267,10 +267,10 @@ def _make_vlm_patched_call(original):
         if getattr(self, "gate_up_proj", None) is None:
             return original(self, x, indices, weights, shared, residual)
         if not self.training and x.ndim == 3 and 1 < x.shape[1] <= DECODE_BLOCK_SIZE:
-            if x.shape[0] * indices.shape[-1] >= 64:
-                return original(self, x, indices, weights, shared, residual)
-            # The upstream kernel would copy the strided gate/up views.
-            routed = _fused_verify_switch(self, x, indices)
+            if x.shape[0] * indices.shape[-1] < 64:
+                routed = _fused_verify_switch(self, x, indices)
+            else:
+                routed = fused_call(self, x, indices)
             return self._combine(routed, weights, shared, residual)
         if indices.size < 64:
             # fused_call's unsorted branch (decode rows) with cached operands.
