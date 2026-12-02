@@ -8900,7 +8900,9 @@ def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) ->
     # Release the deleted model's persisted settings (including its alias)
     # so they can be reused by another model.
     if settings_manager:
+        helper = settings_manager.get_settings(model_name).prefill_helper_node_id
         settings_manager.delete_settings(model_name)
+        _release_unused_helper(settings_manager, helper)
     engine_pool.discover_models(
         [str(d) for d in global_settings.get_effective_model_dirs()],
         pinned_models,

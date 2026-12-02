@@ -1224,3 +1224,19 @@ async def test_turning_a_helper_off_tells_that_mac_to_forget_this_one():
 async def test_a_helper_another_model_still_uses_keeps_its_record():
     others = {"other": ModelSettings(prefill_helper_node_id="m5")}
     assert await _drop_helper(others) == []
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_model_releases_its_helper():
+    manager = MagicMock()
+    manager.get_settings.return_value = ModelSettings(prefill_helper_node_id="m5")
+    manager.get_all_settings.return_value = {"other": ModelSettings()}
+    released = []
+    with (
+        patch("omlx.admin.routes._get_settings_manager", return_value=manager),
+        patch.object(admin_routes, "release_prefill_helper", released.append),
+    ):
+        admin_routes._refresh_pool_after_delete("ling", MagicMock(), MagicMock())
+        await asyncio.get_running_loop().shutdown_default_executor()
+    manager.delete_settings.assert_called_once_with("ling")
+    assert released == ["m5"]
