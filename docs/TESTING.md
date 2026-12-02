@@ -91,6 +91,8 @@ Run `python -m pytest -q tests/test_modernbert_attention.py tests/test_embedding
 
 Run `python -m pytest -q tests/test_transformers_engine.py` for embedding and reranker models served by Transformers on PyTorch MPS. Tiny random XLM-RoBERTa and Qwen3 checkpoints written to a temporary folder check that embeddings, token counts and rerank scores match the MLX engine on the same checkpoint. These cases skip when PyTorch with MPS is missing. Two more cases check that only embedding and reranker models accept the engine setting, and that a load without PyTorch fails with the reason instead of running on MLX. No model download is required.
 
+Run `python -m pytest -q tests/test_transformers_cache.py` for the prefix-cache adapter of the Transformers engine. Tiny random bf16 models built from configs (Qwen3.5 GDN, Gemma 3 sliding window, DeepSeek V3 MLA, LFM2 conv) store their cache through the real BlockAwarePrefixCache and SSD manager, restart the manager, restore at a partial and a full hit, and must resume prefill with bit-identical logits. The canary must pass on the same models and report a dropped recurrent state, and Mamba1, MiniMax's own cache class and hybrid layers must be refused. The cases skip when PyTorch is missing. No model download is required.
+
 # GGUF model tests
 
 Run `python -m pytest -q tests/test_model_discovery.py tests/test_splash_engine.py tests/test_hf_downloader.py -k "gguf or Gguf or nvfp4 or FileSelection or splash_package"` for GGUF models, Splash's checkpoint checks and file-selection downloads. The `write_gguf` fixture in `tests/conftest.py` writes a GGUF header with given metadata, so discovery, the generated model folder and its derived tokenizer, Splash's checks, and per-file deletion run without a model download.

@@ -21,7 +21,7 @@ import threading
 import time
 from array import array
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Container
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -2144,6 +2144,43 @@ class _ResumedStopSequences:
 
     def matcher(self) -> Any:
         return self._matcher
+
+
+def select_boundary_terminal(
+    snapshot_counts: Collection[int],
+    total_tokens: int,
+    block_size: int,
+    *,
+    stop_at: int,
+    shared_ends: Container[int],
+    system_tail: bool,
+) -> tuple[int, bool, list[int]] | None:
+    """Pick the boundary snapshot a store of ``total_tokens`` tokens ends on.
+
+    The newest snapshot wins, whether block-aligned or a tail off the block
+    grid. A tail at a shared end (system prefix or branch point) competes only
+    with ``system_tail``, any other tail only without it. A ``stop_at``
+    marker inside the sequence caps the count. Returns ``(token_count,
+    is_tail, aligned_counts)``, or None when no snapshot qualifies.
+    """
+    limit = stop_at if 0 < stop_at < total_tokens else total_tokens
+    aligned = sorted(
+        tc for tc in snapshot_counts if 0 < tc <= limit and tc % block_size == 0
+    )
+    tails = [
+        tc
+        for tc in snapshot_counts
+        if 0 < tc <= limit
+        and tc % block_size != 0
+        and (tc in shared_ends) == system_tail
+    ]
+    if not aligned and not tails:
+        return None
+    latest_aligned = aligned[-1] if aligned else 0
+    latest_tail = max(tails, default=0)
+    if latest_tail > latest_aligned:
+        return latest_tail, True, aligned
+    return latest_aligned, False, aligned
 
 
 class _BoundarySnapshotProvider:
@@ -10025,39 +10062,28 @@ class Scheduler:
             miss("invalid_block_size", len(snapshots))
             return None
 
-        # The newest tail competes with aligned snapshots for the terminal slot.
-        # Unless the template keeps the generation prompt, stop at the marker.
-        limit = total_tokens
         request = self.requests.get(request_id)
         marker = getattr(request, "generation_prompt_start", 0) or 0
-        if (
-            stop_at_generation_prompt
-            and 0 < marker < limit
-            and not getattr(request, "generation_prompt_persists", False)
-        ):
-            limit = marker
-        valid_counts = sorted(
-            tc for tc in snapshots if 0 < tc <= limit and tc % block_size == 0
+        terminal = select_boundary_terminal(
+            snapshots,
+            total_tokens,
+            block_size,
+            stop_at=(
+                marker
+                if stop_at_generation_prompt
+                and not getattr(request, "generation_prompt_persists", False)
+                else 0
+            ),
+            shared_ends={
+                getattr(request, "system_prefix_end", 0) or 0,
+                getattr(request, "junction_end", 0) or 0,
+            },
+            system_tail=system_tail,
         )
-        shared_ends = {
-            getattr(request, "system_prefix_end", 0) or 0,
-            getattr(request, "junction_end", 0) or 0,
-        }
-        tail_counts = [
-            tc
-            for tc in snapshots
-            if 0 < tc <= limit
-            and tc % block_size != 0
-            and (tc in shared_ends) == system_tail
-        ]
-        if not valid_counts and not tail_counts:
+        if terminal is None:
             miss("no_aligned_snapshots", len(snapshots))
             return None
-
-        latest_aligned = valid_counts[-1] if valid_counts else 0
-        latest_tail = max(tail_counts) if tail_counts else 0
-        tail_terminal = latest_tail > latest_aligned
-        latest_tc = latest_tail if tail_terminal else latest_aligned
+        latest_tc, tail_terminal, valid_counts = terminal
 
         # Load latest snapshot — may be on SSD (None marker) or in memory.
         #
