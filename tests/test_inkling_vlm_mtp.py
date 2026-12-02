@@ -20,6 +20,7 @@ except ImportError:
     HAS_MLX = False
 
 from omlx.affine4 import Affine8Codec, Affine8KVCache
+from omlx.lora_adapters import apply_adapter
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches.inkling2 import cache as windows
 from omlx.patches.inkling2 import fused, kernels, loopcd
@@ -1049,6 +1050,76 @@ def test_inkling2_restored_state_decodes_and_joins_like_the_live_one():
         if not isinstance(a, KVCache):
             a.extend(b)
             assert a.batch_size == 2
+
+
+def test_inkling2_lora_sidecar_disables_row_exact_verify(tmp_path):
+    model = _inkling2_tiny(**_TINY_PLAIN)
+    assert model._omlx_mtp_row_exact_verify
+    config = {"peft_type": "LORA", "r": 4, "lora_alpha": 8}
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    key = "base_model.model.model.language_model.layers.0.self_attn.q_proj.linear"
+    mx.save_safetensors(
+        str(tmp_path / "adapter_model.safetensors"),
+        {
+            f"{key}.lora_A.weight": mx.zeros((4, 128)),
+            f"{key}.lora_B.weight": mx.zeros((128, 4)),
+        },
+    )
+
+    assert apply_adapter(model, tmp_path) == 1
+    assert not model._omlx_mtp_row_exact_verify
+
+
+def _verify_and_rollback(model, ids):
+    cache = model.make_cache()
+    prefill = model(ids[:, :20], cache=cache)
+    verify = model(ids[:, 20:28], cache=cache)
+    assert model.mtp_partial_rollback(cache, 3, 7)
+    return prefill, verify, model(ids[:, 24:25], cache=cache)
+
+
+@pytest.mark.parametrize("dims", [_TINY_PLAIN, _TINY_LOOPCD], ids=["plain", "loopcd"])
+def test_inkling2_lora_adapter_matches_merged_weights(tmp_path, dims):
+    model = _inkling2_tiny(**dims)
+    merged = _inkling2_tiny(**dims)
+    mx.random.seed(1)
+    sliding_rows = {"q_proj": (0, 128), "k_proj": (128, 192), "v_proj": (192, 256)}
+    tensors = {}
+    for i, layer in enumerate(merged.layers):
+        attn = layer.attn
+        for segment, (start, end) in sliding_rows.items():
+            linear = attn.in_proj if attn.sliding else getattr(attn, segment)
+            if not attn.sliding:
+                start, end = 0, end - start
+            a = mx.random.normal((4, 128)) * 0.05
+            b = mx.random.normal((end - start, 4)) * 0.05
+            w = linear.weight
+            linear.weight = mx.concatenate(
+                [w[:start], w[start:end] + 2 * b @ a, w[end:]]
+            )
+            key = f"base_model.model.model.language_model.layers.{i}.self_attn.{segment}.linear"
+            tensors[f"{key}.lora_A.weight"] = a
+            tensors[f"{key}.lora_B.weight"] = b
+        a = mx.random.normal((4, 128)) * 0.05
+        b = mx.random.normal((128, 4)) * 0.05
+        attn.o_proj.weight = attn.o_proj.weight + 2 * b @ a
+        key = (
+            f"base_model.model.model.language_model.layers.{i}.self_attn.o_proj.linear"
+        )
+        tensors[f"{key}.lora_A.weight"] = a
+        tensors[f"{key}.lora_B.weight"] = b
+    config = {"peft_type": "LORA", "r": 4, "lora_alpha": 8}
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "adapter_model.safetensors"), tensors)
+    ids = mx.random.randint(0, _FIRST_CONTROL, (1, 40))
+    ids[0, 20] = _OPEN_THINKING
+    ids[0, 25] = _END_BLOCK
+
+    assert apply_adapter(model, tmp_path) == 4 * len(model.layers)
+    for got, want in zip(
+        _verify_and_rollback(model, ids), _verify_and_rollback(merged, ids), strict=True
+    ):
+        assert mx.abs(got[..., :300] - want[..., :300]).max().item() < 1e-3
 
 
 @pytest.mark.parametrize(
