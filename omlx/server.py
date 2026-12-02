@@ -1819,13 +1819,9 @@ def _serving_attribution(
     resolved_model: str | None,
     requested_model: str | None,
 ) -> str | None:
-    """Minefield 141: served model id when it differs from the requested one.
-
-    model_fallback serves the default engine while the response's `model`
-    still reports the requested name; this lets callers detect that another
-    engine answered.
-    """
-    return resolved_model if resolved_model and resolved_model != requested_model else None
+    if resolved_model == resolve_model_id(requested_model):
+        return None
+    return resolved_model
 
 
 async def get_embedding_engine(model: str) -> EmbeddingEngine:
@@ -4915,22 +4911,17 @@ async def create_completion(
                 ),
             ).model_dump_json(exclude_none=True)
 
+        completion_headers = None
+        if len(prompts) == 1:
+            completion_headers = {_REQUEST_ID_HEADER: inference_request_id}
+            serving_attribution = _serving_attribution(resolved_model, request.model)
+            if serving_attribution:
+                completion_headers["x-omlx-serving-model"] = serving_attribution
         return await _json_response_or_keepalive(
             http_request,
             _build_completion(),
             lease=lease,
-            headers=(
-                {
-                    _REQUEST_ID_HEADER: inference_request_id,
-                    **(
-                        {"x-omlx-serving-model": _serving_attribution(resolved_model, request.model)}
-                        if resolved_model != request.model
-                        else {}
-                    ),
-                }
-                if len(prompts) == 1
-                else None
-            ),
+            headers=completion_headers,
         )
     except BaseException:
         await lease.release()
