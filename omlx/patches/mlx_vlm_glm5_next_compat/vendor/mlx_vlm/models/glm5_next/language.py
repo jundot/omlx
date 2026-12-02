@@ -2149,8 +2149,9 @@ class Glm5NextMLP(nn.Module):
         self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
         self._fused_gu_ready = None
+        self._nax_gu_swiglu_ok = None
 
-    def _fused_gate_up(self, x: mx.array):
+    def _init_fused_gu(self) -> bool:
         if self._fused_gu_ready is None:
             g, u = self.gate_proj, self.up_proj
             if (
@@ -2187,7 +2188,10 @@ class Glm5NextMLP(nn.Module):
                 self._fused_gu_ready = True
             else:
                 self._fused_gu_ready = False
-        if not self._fused_gu_ready:
+        return bool(self._fused_gu_ready)
+
+    def _fused_gate_up(self, x: mx.array):
+        if not self._init_fused_gu():
             return None
         out = fused_quantized_matmul(
             x,
@@ -2198,6 +2202,69 @@ class Glm5NextMLP(nn.Module):
             group_size=self._gu_gs,
         )
         return mx.split(out, [self._gu_inter], axis=-1)
+
+    def _fused_gate_up_swiglu_nax(self, x: mx.array):
+        """Prefill NAX fused gate/up + clamped SwiGLU epilogue (1-expert view).
+
+        Eliminates the [M, 2 * inter] write/read and separate activation pass
+        for dense MLP layers and shared_experts on M5. Armed only after a
+        one-time bitwise canary matches fused_quantized_matmul + _clamped_swiglu.
+        """
+        if self.limit is None or self._nax_gu_swiglu_ok is False:
+            return None
+        if x.ndim < 2 or x.dtype not in (mx.bfloat16, mx.float16):
+            return None
+        M = x.size // x.shape[-1]
+        if M < 64 or not self._init_fused_gu():
+            return None
+        try:
+            from omlx.custom_kernels.nax import is_nax_available
+            from omlx.patches import m5_gather_qmm_nax as _nax
+        except Exception:
+            self._nax_gu_swiglu_ok = False
+            return None
+        if not is_nax_available():
+            self._nax_gu_swiglu_ok = False
+            return None
+        w3 = self._gu_w[None]
+        s3 = self._gu_s[None]
+        b3 = self._gu_b[None]
+        if self._nax_gu_swiglu_ok is None:
+            try:
+                xc = (mx.random.normal((64, x.shape[-1]), key=mx.random.key(0x5830)) * 0.5).astype(x.dtype)
+                idx_c = mx.zeros((64,), dtype=mx.uint32)
+                cand = _nax.sorted_gather_qmm_swiglu(
+                    xc[:, None, :], w3, s3, b3, idx_c,
+                    group_size=self._gu_gs, bits=self._gu_bits, mode="affine",
+                    limit=float(self.limit),
+                )
+                if cand is None:
+                    self._nax_gu_swiglu_ok = False
+                    return None
+                ref_gu = fused_quantized_matmul(
+                    xc, self._gu_w, self._gu_s, self._gu_b,
+                    bits=self._gu_bits, group_size=self._gu_gs,
+                )
+                rg, ru = mx.split(ref_gu, [self._gu_inter], axis=-1)
+                ref = _clamped_swiglu(ru, rg, float(self.limit))
+                view = mx.uint16
+                self._nax_gu_swiglu_ok = bool(
+                    mx.array_equal(cand.reshape(64, -1).view(view), ref.view(view)).item()
+                )
+            except Exception as e:
+                if "transformation" in str(e):
+                    return None
+                self._nax_gu_swiglu_ok = False
+                return None
+        if not self._nax_gu_swiglu_ok:
+            return None
+        idx = mx.zeros((M,), dtype=mx.uint32)
+        act = _nax.sorted_gather_qmm_swiglu(
+            x.reshape(M, 1, -1), w3, s3, b3, idx,
+            group_size=self._gu_gs, bits=self._gu_bits, mode="affine",
+            limit=float(self.limit),
+        )
+        return None if act is None else act.reshape(*x.shape[:-1], self._gu_inter)
 
     def __call__(self, x: mx.array) -> mx.array:
         if (
@@ -2212,6 +2279,9 @@ class Glm5NextMLP(nn.Module):
             )
             if act is not None:
                 return linear_forward(self.down_proj, act.reshape(1, 1, -1))
+        nax_act = self._fused_gate_up_swiglu_nax(x)
+        if nax_act is not None:
+            return linear_forward(self.down_proj, nax_act)
         fused = None if x.ndim < 2 or x.shape[-2] <= 1 else self._fused_gate_up(x)
         if fused is not None:
             gate, up = fused

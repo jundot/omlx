@@ -495,11 +495,14 @@ struct TileLoader {
   static_assert(kShort5 ? (kShorts * 16 == kVPT * kBits) : (kWords * 32 == kVPT * kBits), "whole words per thread");
   static_assert(kShort5 || (kWPG >= 1 && kNG * kWPG == kWords), "group split");
 
+  const device uint8_t* row_base;
   const device uint32_t* src;
   const device uint16_t* src16;
   Q q;
   const short row;
   const short col;
+  const uint lane;
+  const bool k_align64;
   uint32_t raw[kWords];
   uint16_t raw16[kShorts];
   P p[kNG];
@@ -512,16 +515,58 @@ struct TileLoader {
       const int half_n = 0) thread
       : q(q_),
         row(short(lid / G::kTPR)),
-        col(short((lid % G::kTPR) * kVPT)) {
+        col(short((lid % G::kTPR) * kVPT)),
+        lane(lid & 31u),
+        k_align64((K & 63) == 0) {
     const size_t w_off = PAIR ? size_t(pair_row(row, half_n)) : size_t(row);
-    const device uint8_t* base = w_tile + w_off * (K * kBits / 8) + col * kBits / 8;
+    row_base = w_tile + w_off * (K * kBits / 8);
+    const device uint8_t* base = row_base + col * kBits / 8;
     src = (const device uint32_t*)base;
     src16 = (const device uint16_t*)base;
     q.advance(w_off * (K / Q::kGroup));
   }
 
   METAL_FUNC void fetch(const int kb) thread {
-    if constexpr (kShort5) {
+    if constexpr (kShort5 && G::kTPR == 4 && kVPT == 16) {
+      if (k_align64) {
+        // 40 B/row (8B-aligned): 4 lanes issue 1x uint2 (32B) + 1x u16 (8B).
+        const device uint8_t* rb = row_base + size_t(kb) * 40;
+        const uint t = lane & 3u;
+        const ushort base = ushort(lane & ~3u);
+        const ushort next = ushort(base + ((t + 1u) & 3u));
+        const uint2 v2 = *(const device uint2*)(rb + t * 8);
+        const uint tail = uint(*(const device uint16_t*)(rb + 32 + t * 2));
+        const uint n1_0 = simd_shuffle(v2.x, next);
+        const uint n1_1 = simd_shuffle(v2.y, next);
+        const uint t0 = simd_shuffle(tail, base);
+        const uint t1 = simd_shuffle(tail, ushort(base + 1u));
+        const uint t2 = simd_shuffle(tail, ushort(base + 2u));
+        const uint t3 = simd_shuffle(tail, ushort(base + 3u));
+        if (t == 0u) {
+          raw16[0] = uint16_t(v2.x);       raw16[1] = uint16_t(v2.x >> 16);
+          raw16[2] = uint16_t(v2.y);       raw16[3] = uint16_t(v2.y >> 16);
+          raw16[4] = uint16_t(n1_0);
+        } else if (t == 1u) {
+          raw16[0] = uint16_t(v2.x >> 16); raw16[1] = uint16_t(v2.y);
+          raw16[2] = uint16_t(v2.y >> 16); raw16[3] = uint16_t(n1_0);
+          raw16[4] = uint16_t(n1_0 >> 16);
+        } else if (t == 2u) {
+          raw16[0] = uint16_t(v2.y);       raw16[1] = uint16_t(v2.y >> 16);
+          raw16[2] = uint16_t(n1_0);       raw16[3] = uint16_t(n1_0 >> 16);
+          raw16[4] = uint16_t(n1_1);
+        } else {
+          raw16[0] = uint16_t(v2.y >> 16); raw16[1] = uint16_t(t0);
+          raw16[2] = uint16_t(t1);         raw16[3] = uint16_t(t2);
+          raw16[4] = uint16_t(t3);
+        }
+      } else {
+        const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kShorts; i++) {
+          raw16[i] = ptr[i];
+        }
+      }
+    } else if constexpr (kShort5) {
       const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kShorts; i++) {
@@ -570,41 +615,89 @@ struct TileLoader {
     }
   }
 
+  template <bool FULL_K = false>
   METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
       thread {
     threadgroup WT* dst = Ws + row * kBKP + col;
     if constexpr (kShort5) {
+      const uint32_t w32[3] = {
+          uint32_t(raw16[0]) | (uint32_t(raw16[1]) << 16),
+          uint32_t(raw16[2]) | (uint32_t(raw16[3]) << 16),
+          uint32_t(raw16[4]),
+      };
       STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kVPT; ++i) {
-        if (col + i < k_valid) {
-          const short bit = i * 5;
-          const short word = bit / 16;
-          const short shift = bit % 16;
-          uint32_t code = uint32_t(raw16[word]) >> shift;
-          if (shift > 11 && word + 1 < kShorts) {
-            code |= uint32_t(raw16[word + 1]) << (16 - shift);
+      for (short g8 = 0; g8 < kVPT / 8; ++g8) {
+        if (FULL_K || col + g8 * 8 < k_valid) {
+          vec<WT, 8> v;
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < 8; ++j) {
+            const short i = g8 * 8 + j;
+            const short bit = i * 5;
+            const short word = bit / 32;
+            const short shift = bit % 32;
+            uint32_t code;
+            if (shift <= 27) {
+              code = metal::extract_bits(w32[word], uint(shift), 5u);
+            } else {
+              const short lo = 32 - shift;
+              const short hi = 5 - lo;
+              code = (w32[word] >> shift) |
+                  ((w32[word + 1 < 3 ? word + 1 : word] & ((1u << hi) - 1u)) << lo);
+            }
+            v[j] = Q::dq(p[i / kGV], code);
           }
-          dst[i] = Q::dq(p[i / kGV], code & kMask);
+          *(threadgroup vec<WT, 8>*)(dst + g8 * 8) = v;
+        }
+      }
+    } else if constexpr ((kBits == 3 || kBits == 5) && G::kThreads != 192) {
+      STEEL_PRAGMA_UNROLL
+      for (short g8 = 0; g8 < kVPT / 8; ++g8) {
+        if (FULL_K || col + g8 * 8 < k_valid) {
+          vec<WT, 8> v;
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < 8; ++j) {
+            const short i = g8 * 8 + j;
+            const short bit = i * kBits;
+            const short word = bit / 32;
+            const short shift = bit % 32;
+            uint32_t code;
+            if (shift <= 32 - kBits) {
+              code = metal::extract_bits(raw[word], uint(shift), uint(kBits));
+            } else {
+              const short lo = 32 - shift;
+              const short hi = kBits - lo;
+              code = (raw[word] >> shift) |
+                  ((raw[word + 1 < kWords ? word + 1 : word] & ((1u << hi) - 1u)) << lo);
+            }
+            v[j] = Q::dq(p[i / kGV], code);
+          }
+          *(threadgroup vec<WT, 8>*)(dst + g8 * 8) = v;
         }
       }
     } else if constexpr (kBits == 3 || kBits == 5) {
+      // BM=96 (6 simdgroups): keep low-register scalar stores to preserve AGX occupancy.
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kVPT; ++i) {
-        if (col + i < k_valid) {
+        if (FULL_K || col + i < k_valid) {
           const short bit = i * kBits;
           const short word = bit / 32;
           const short shift = bit % 32;
-          uint32_t code = raw[word] >> shift;
-          if (shift > 32 - kBits && word + 1 < kWords) {
-            code |= raw[word + 1] << (32 - shift);
+          uint32_t code;
+          if (shift <= 32 - kBits) {
+            code = metal::extract_bits(raw[word], uint(shift), uint(kBits));
+          } else {
+            const short lo = 32 - shift;
+            const short hi = kBits - lo;
+            code = (raw[word] >> shift) |
+                ((raw[word + 1 < kWords ? word + 1 : word] & ((1u << hi) - 1u)) << lo);
           }
-          dst[i] = Q::dq(p[i / kGV], code & kMask);
+          dst[i] = Q::dq(p[i / kGV], code);
         }
       }
     } else {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kWords; i++) {
-        if (col + i * kPer < k_valid) {
+        if (FULL_K || col + i * kPer < k_valid) {
           vec<WT, kPer> v;
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < kPer; j++) {
@@ -617,7 +710,7 @@ struct TileLoader {
   }
 
   METAL_FUNC void store(threadgroup WT* Ws) const thread {
-    store_words(Ws, G::kBK);
+    store_words<true>(Ws, G::kBK);
   }
 
   METAL_FUNC void zero(threadgroup WT* Ws) const thread {
@@ -883,21 +976,28 @@ METAL_FUNC void gather_seg(
   const threadgroup WT* ws = Ws + tn * BKP;
 
   dispatch_bool(sgp_sm == kSM, [&](auto kAlignedM) {
+    if (K_it > 0 && loads && row_live) {
+      loader.fetch(0);
+    }
     for (int k = 0; k < K_it; k++) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (k > 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
       if (loads) {
         if (row_live) {
-          loader.fetch(k);
           loader.store(Ws);
         } else {
           loader.zero(Ws);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (k + 1 < K_it && loads && row_live) {
+        loader.fetch(k + 1);
+      }
 
-      STEEL_PRAGMA_NO_UNROLL
-      for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
-        if (sg_active) {
+      if (sg_active) {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
           if constexpr (MAP) {
             sub_step_map<T, WT, BKP, kAlignedM.value>(
                 Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
@@ -911,20 +1011,22 @@ METAL_FUNC void gather_seg(
     }
 
     if (!ALIGN_K) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (K_it > 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
       if (loads) {
         if (row_live) {
           loader.fetch_tail(K_it, k_remain);
-          loader.store_words(Ws, k_remain);
+          loader.store_words<false>(Ws, k_remain);
         } else {
           loader.zero(Ws);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      STEEL_PRAGMA_NO_UNROLL
-      for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
-        if (sg_active) {
+      if (sg_active) {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
           if constexpr (MAP) {
             sub_step_map<T, WT, BKP, kAlignedM.value>(
                 Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
@@ -1078,7 +1180,9 @@ METAL_FUNC void gather_db(
     if (more && loads) {
       loader.store(Ws + ((kb + 1) & 1) * kTile);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (more) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
   }
 
   if constexpr (kPair) {
@@ -2236,7 +2340,7 @@ def sorted_gather_qmm_swiglu_oai(
 
 _SPLIT_AFFINE_PLAN = Plan(_SCHED_SEG, 64, 64, 0, 0)
 # Retain the existing gather for affine 4-bit g128, which regressed on short runs.
-_SPLIT_AFFINE_GROUPS = {2: (64,), 3: (64,), 4: (32, 64), 8: (32, 64, 128)}
+_SPLIT_AFFINE_GROUPS = {2: (64,), 3: (64,), 4: (32, 64), 5: (32, 64, 128), 8: (32, 64, 128)}
 
 
 def _check_split_affine(key):
