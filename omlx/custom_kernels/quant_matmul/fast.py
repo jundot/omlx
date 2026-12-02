@@ -658,6 +658,25 @@ def affine_gather_qmm_blocks(
     raise RuntimeError("affine_gather_qmm_blocks native kernel is unavailable")
 
 
+def nvfp4_gather_qmm_rhs(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    indices: mx.array,
+    *,
+    stream=None,
+) -> mx.array:
+    if _ext is not None and hasattr(_ext, "nvfp4_gather_qmm_rhs"):
+        return _ext.nvfp4_gather_qmm_rhs(
+            x,
+            weight,
+            scales,
+            indices,
+            **_native_stream_kwargs(stream),
+        )
+    raise RuntimeError("nvfp4_gather_qmm_rhs native kernel is unavailable")
+
+
 def affine_gather_qmm_pair_concat_blocks(
     x: mx.array,
     weight0: mx.array,

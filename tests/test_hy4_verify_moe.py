@@ -5,6 +5,9 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
+from omlx.custom_kernels.oqh import fast as oqh_fast  # noqa: E402
+from omlx.oqh.modules import OqhAffineSwitchLinear  # noqa: E402
+from omlx.oqh.runtime import _install_mlp  # noqa: E402
 from omlx.patches.deepseek_v4.switch_layers import SwitchGLU  # noqa: E402
 from omlx.patches.hy_v4 import (  # noqa: E402
     exact,
@@ -65,3 +68,64 @@ def test_fused_routed_experts_match_stock_slot_order(fast_gpu, bits, experts):
         return
     assert actual is not None
     assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("group_size", [64, 128])
+@pytest.mark.parametrize("block", [128, 256])
+@pytest.mark.parametrize("down_bits", [4, 5])
+def test_fused_oqh_affine_routed_experts_match_stock_slot_order(
+    fast_gpu, group_size, block, down_bits
+):
+    if not oqh_fast.is_native_available():
+        pytest.skip("oQh native extension unavailable")
+    mx.random.seed(317)
+    experts = 24
+    switch = SwitchGLU(1536, 1536, experts, activation=ClampedSwiGLU(10.0))
+    signs_gu = (
+        mx.where(mx.random.uniform(shape=(1536 // block, block)) > 0.5, 1.0, -1.0)
+        .astype(mx.bfloat16)
+    )
+    signs_d = (
+        mx.where(mx.random.uniform(shape=(1536 // block, block)) > 0.5, 1.0, -1.0)
+        .astype(mx.bfloat16)
+    )
+    for name, signs, bits in (
+        ("gate_proj", signs_gu, 4),
+        ("up_proj", signs_gu, 4),
+        ("down_proj", signs_d, down_bits),
+    ):
+        proj = switch[name]
+        w = proj.weight.astype(mx.bfloat16)
+        qw, qs, qb = mx.quantize(w, group_size=group_size, bits=bits, mode="affine")
+        oqh_mod = OqhAffineSwitchLinear(1536, 1536, experts, bits, group_size, block)
+        oqh_mod.weight = qw
+        oqh_mod.oqh_scales = qs
+        oqh_mod.oqh_biases = qb
+        oqh_mod.oqh_signs = signs
+        switch[name] = oqh_mod
+    _install_mlp(switch)
+    switch.eval()
+    mx.eval(switch.parameters())
+
+    routed = (mx.random.normal((6, 1536)) * 0.2).astype(mx.bfloat16)
+    indices = mx.argsort(mx.random.uniform(shape=(6, experts)), axis=-1)[..., :16]
+    scores = mx.softmax(mx.random.normal((6, 16)), axis=-1)
+
+    expected = switch(routed, indices, scores=scores, weighted_sum=True)
+    actual = verify_moe.routed_experts(
+        switch, routed, indices, scores, switch.activation.limit
+    )
+    assert actual is not None
+    assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
+
+    compiled = mx.compile(
+        lambda r, i, s: verify_moe.routed_experts(
+            switch, r, i, s, switch.activation.limit
+        ),
+        inputs=switch.state,
+    )
+    actual_compiled = compiled(routed, indices, scores)
+    mx.eval(actual_compiled)
+    assert mx.array_equal(
+        expected.view(mx.uint16), actual_compiled.view(mx.uint16)
+    ).item()

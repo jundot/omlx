@@ -24,6 +24,7 @@ from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
+from omlx.api.grammar import GrammarConstraintProcessor
 from omlx.model_settings import ModelSettings
 from omlx.patches import batched_decode_qmm, mlx_lm_mtp, qwen35_verify_qmm
 from omlx.patches.laguna import laguna_model
@@ -43,6 +44,8 @@ from omlx.utils.model_loading import (
     _is_mtp_compatible,
     maybe_apply_pre_load_patches,
 )
+from omlx.utils.sampling import make_sampler
+from test_scheduler_logits_processors import branchy_dfa, dfa_processor, forced_dfa
 
 # ---------------------------------------------------------------------------
 # Patch orchestrator + sub-modules
@@ -957,8 +960,7 @@ class TestBatchGeneratorDispatch:
         assert GenerationBatch.next(batch) == []
         assert calls[:3] == ["realign", "batch_eligible", "single_eligible"]
 
-    def test_realign_can_make_grammar_rows_disable_mtp(self, monkeypatch):
-        """If realignment reveals processors, MTP must not activate first."""
+    def test_realign_can_make_grammar_rows_disable_batch_mtp(self, monkeypatch):
         from mlx_lm.generate import GenerationBatch
 
         from omlx.patches.mlx_lm_mtp import batch_generator
@@ -968,16 +970,17 @@ class TestBatchGeneratorDispatch:
             mtp=object(),
             mtp_forward=lambda *_, **__: None,
             _omlx_mtp_decode_enabled=True,
+            _omlx_mtp_multi_request=True,
         )
         batch = SimpleNamespace(
             model=model,
-            uids=[1],
+            uids=[1, 2],
             logits_processors=[],
             _omlx_mtp_activation_safe=True,
         )
 
         def realign_rows():
-            batch.logits_processors = [[processor]]
+            batch.logits_processors = [[processor], []]
 
         batch._omlx_realign_rows = realign_rows
 
@@ -986,9 +989,15 @@ class TestBatchGeneratorDispatch:
             "_has_grammar_processors",
             lambda b: bool(b.logits_processors and b.logits_processors[0]),
         )
+        monkeypatch.setattr(batch_generator, "_batch_policy_for_next", lambda _: None)
         monkeypatch.setattr(
             batch_generator,
-            "_prepare_mtp_state_for_next",
+            "_batch_park_memory",
+            lambda _: SimpleNamespace(tick=lambda: None),
+        )
+        monkeypatch.setattr(
+            batch_generator,
+            "_prepare_mtp_batch_state_for_next",
             lambda _: pytest.fail("MTP activated before row realignment"),
         )
         monkeypatch.setattr(batch_generator, "_drop_mtp_state", lambda *_, **__: None)
@@ -999,7 +1008,7 @@ class TestBatchGeneratorDispatch:
         )
 
         assert GenerationBatch.next(batch) == []
-        assert batch.logits_processors == [[processor]]
+        assert batch.logits_processors == [[processor], []]
 
     def test_decode_eligibility_reads_model_instance_flag_not_global(self):
         from omlx.patches.mlx_lm_mtp import (
@@ -1116,11 +1125,9 @@ class TestBatchGeneratorDispatch:
             assert _is_mtp_eligible(_GenBatch(_MtpModel(), uids=[1, 2])) is False
             # Empty batch never triggers.
             assert _is_mtp_eligible(_GenBatch(_MtpModel(), uids=[])) is False
-            # Grammar-constrained decoding relies on GenerationBatch._step hooks,
-            # so MTP must stay off until it mirrors accept_token explicitly.
             with pytest.MonkeyPatch.context() as mp:
                 mp.setattr(batch_generator, "_has_grammar_processors", lambda _: True)
-                assert _is_mtp_eligible(_GenBatch(_MtpModel(), uids=[1])) is False
+                assert _is_mtp_eligible(_GenBatch(_MtpModel(), uids=[1])) is True
         finally:
             set_mtp_active(prior_active)
 
@@ -1759,6 +1766,12 @@ class TestBatchGeneratorDispatch:
                 states={1: batch_generator._MtpState(uid=1)}
             )
             assert batch_generator._is_mtp_batch_eligible(batch) is True
+
+            monkeypatch.setattr(
+                batch_generator, "_has_grammar_processors", lambda _: True
+            )
+            assert batch_generator._is_mtp_batch_eligible(batch) is False
+            assert "single-request" in batch_generator._ineligibility_reason(batch)
         finally:
             set_mtp_active(prior_active)
 
@@ -3361,6 +3374,7 @@ def generate(
     *,
     stop_tokens=None,
     late_join=False,
+    join_step=2,
     processors=None,
     samplers=None,
 ):
@@ -3384,7 +3398,7 @@ def generate(
         ):
             output[uid] = []
         for step in range(100):
-            if late_join and step == 2:
+            if late_join and step == join_step:
                 for uid in gen.insert(prompts[1:], max_tokens=limits[1:]):
                     output[uid] = []
             _, responses = gen.next()
@@ -3645,6 +3659,117 @@ def test_late_join_does_not_duplicate_or_skip_tokens():
     assert output[1] == list(range(13, 21))
 
 
+FORCED = [3, 4, 5, 20, 7, 40, 9, 50]
+
+
+def _grammar_processor(shape, kind):
+    if kind == "stand-in":
+        return dfa_processor(
+            branchy_dfa() if shape == "branchy" else forced_dfa(FORCED)
+        )
+    xgr = pytest.importorskip("xgrammar")
+    vocab = [f"{i:02d}" for i in range(64)]
+    vocab[0] = "</s>"
+    if shape == "forced":
+        rules = ["root ::= " + " ".join(f'"{t:02d}"' for t in FORCED)]
+    else:
+        length = 12
+        rules = ['root ::= "03" r1']
+        for i in range(1, length - 1):
+            rules.append(
+                f'r{i} ::= "{3 + i:02d}" r{i + 1} | "{4 + i:02d}" "62" r{i + 2}'
+            )
+        rules.append(f'r{length - 1} ::= "{2 + length:02d}"')
+        rules += [f'r{length} ::= ""', f'r{length + 1} ::= ""']
+    compiler = xgr.GrammarCompiler(
+        xgr.TokenizerInfo(vocab, xgr.VocabType.RAW, stop_token_ids=[0])
+    )
+    return GrammarConstraintProcessor(compiler.compile_grammar("\n".join(rules)), 64)
+
+
+class WrongDrafts(CountingModel):
+    first_draft_right = False
+
+    def mtp_forward(self, hidden, tokens, cache, return_hidden=False, **kwargs):
+        right = self.first_draft_right and "logits_keep" in kwargs
+        logits = self._logits(tokens + (not right))
+        return (
+            (logits, tokens[..., None].astype(mx.float32)) if return_hidden else logits
+        )
+
+
+class RightThenWrongDrafts(WrongDrafts):
+    first_draft_right = True
+
+
+GRAMMAR_KINDS = ["stand-in", "xgrammar"]
+
+
+@pytest.mark.parametrize("kind", GRAMMAR_KINDS)
+@pytest.mark.parametrize("handoff", ["park", "late_join"])
+def test_grammar_follows_committed_tokens_across_mtp_handoff(
+    monkeypatch, handoff, kind
+):
+    late_join = handoff == "late_join"
+    model = RightThenWrongDrafts() if late_join else WrongDrafts()
+    model._omlx_mtp_decode_enabled = False
+    expected, _ = generate(
+        model, [[1, 2]], [8], processors=[[_grammar_processor("branchy", kind)]]
+    )
+    assert expected[0] == list(range(3, 11))
+
+    model._omlx_mtp_decode_enabled = True
+    if handoff == "park":
+        monkeypatch.setattr(bg._DepthController, "should_exit", lambda self: True)
+    name = "_handoff_mtp_for_late_join" if late_join else "_park_mtp_to_standard"
+    handed_off = []
+    original = getattr(bg, name)
+
+    def record(*args):
+        handed_off.append(original(*args))
+        return handed_off[-1]
+
+    monkeypatch.setattr(bg, name, record)
+    output, _ = generate(
+        model,
+        [[1, 2], [10, 11, 12]] if late_join else [[1, 2]],
+        [8, 8] if late_join else [8],
+        late_join=late_join,
+        join_step=5,
+        processors=[[_grammar_processor("branchy", kind)]],
+    )
+    assert output[0] == expected[0]
+    assert handed_off == [True]
+
+
+@pytest.mark.parametrize("kind", GRAMMAR_KINDS)
+def test_grammar_masks_the_target_logits_of_verify_rows(kind):
+    model = WrongDrafts()
+    model._omlx_mtp_decode_enabled = False
+    expected, _ = generate(
+        model, [[1, 2]], [8], processors=[[_grammar_processor("forced", kind)]]
+    )
+    assert expected[0] == FORCED
+
+    model._omlx_mtp_decode_enabled = True
+    model.calls.clear()
+    output, _ = generate(
+        model, [[1, 2]], [8], processors=[[_grammar_processor("forced", kind)]]
+    )
+    assert output[0] == FORCED
+    assert any(n_confirmed == 1 for _, n_confirmed in model.calls)
+
+
+def test_grammar_singleton_stays_eligible_with_a_block_drafter():
+    model = SimpleNamespace(_omlx_drafter=object(), _omlx_mtp_decode_enabled=True)
+    batch = SimpleNamespace(
+        model=model,
+        uids=[1],
+        logits_processors=[[dfa_processor(forced_dfa(FORCED))]],
+    )
+    assert bg._is_mtp_eligible(batch)
+
+
 class CapturingCountingModel(CountingModel):
     """CountingModel whose forward honours layer captures like mlx-vlm."""
 
@@ -3852,6 +3977,41 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     # Copy cycles feed their committed rows without drafting a block.
     for uid in terminal:
         assert drafter.fed[uid] == len(output[uid])
+
+
+class IllegalThenLegalDrafter(TableDrafter):
+    def draft(self, jobs):
+        super().draft(jobs)
+        for _, state, _, committed, _ in jobs:
+            anchor = int(committed.reshape(-1)[-1].item())
+            if anchor not in FORCED:
+                continue
+            drafts = state.drafts.tolist()
+            drafts[1] = FORCED[(FORCED.index(anchor) + 1) % len(FORCED)]
+            state.drafts = mx.array(drafts, dtype=mx.uint32)
+            if state.draft_accept_lps:
+                state.draft_accept_lps = [
+                    mx.where(mx.arange(64) == token, 0.0, -float("inf"))
+                    for token in drafts
+                ]
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+@pytest.mark.parametrize("kind", GRAMMAR_KINDS)
+def test_block_drafter_proposals_are_verified_under_the_grammar(kind, sampled):
+    model = CapturingCountingModel()
+    model._omlx_mtp_depth = 2
+    model._omlx_drafter = IllegalThenLegalDrafter(2)
+    output, _ = generate(
+        model,
+        [[1, 2]],
+        [8],
+        processors=[[_grammar_processor("forced", kind)]],
+        samplers=[make_sampler(temp=0.7)] if sampled else None,
+    )
+    assert output[0] == FORCED
+    assert model._omlx_drafter.jobs > 0
+    assert any(n_confirmed == 1 for _, n_confirmed in model.calls)
 
 
 def test_block_drafter_serves_sampled_rows_with_draft_distribution():

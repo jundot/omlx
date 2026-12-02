@@ -38,18 +38,24 @@ class OffloadedInkling2Experts(nn.Module):
         super().__init__()
         self.cache = SlotCache(experts, capacity, view, projs=("w13", "w2"))
 
-    def _weighted(self, z: mx.array, inds: mx.array, weights: mx.array):
+    def _weighted(self, z, inds, weights, sorted_rows: bool):
         c = self.cache
         scale = c.global_scales.get("w2")
         if scale is not None and not c.glu.w2.scales_in_kernel(z.dtype):
             weights = weights * (scale[inds] * (1.0 / _NVFP4_DENOMINATOR))
-        return z, weights
+        return (z, weights, None) if sorted_rows else (z, weights)
 
     def unreduced(
-        self, x: mx.array, inds: mx.array, weights: mx.array, *, batched: bool = False
+        self,
+        x: mx.array,
+        inds: mx.array,
+        weights: mx.array,
+        sorted_rows: bool = False,
+        *,
+        batched: bool = False,
     ):
         """Expert outputs [N, K, H] and weights [N, K], as
-        ``Inkling2Experts.unreduced``."""
+        ``Inkling2Experts.unreduced``; the outputs are in route order."""
         c = self.cache
         n_tok, k = inds.shape
         call = (inds.size, n_tok, c.n_experts)
@@ -61,7 +67,7 @@ class OffloadedInkling2Experts(nn.Module):
         if fits:
             c.ensure(inds)
             z = c.glu.routes(x, mx.take(c.map, inds), call, batched=batched)
-            return self._weighted(z, inds, weights)
+            return self._weighted(z, inds, weights, sorted_rows)
 
         ids_np = np.asarray(ids, dtype=np.int64)
         resident = np.zeros(c.n_experts, dtype=bool)
@@ -81,7 +87,7 @@ class OffloadedInkling2Experts(nn.Module):
             outs.append(o)
         inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
         z = mx.take(mx.concatenate(outs), inverse, axis=0).reshape(n_tok, k, -1)
-        return self._weighted(z, inds, weights)
+        return self._weighted(z, inds, weights, sorted_rows)
 
 
 def _post_with_eager_moe(layer):

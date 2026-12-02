@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.quant_matmul import fast
 from omlx.patches import m5_gather_qmm, m5_gather_qmm_nax
 from omlx.patches.inkling2 import expert_mma, verify_experts
 from omlx.patches.inkling2 import model as inkling2
@@ -134,41 +135,46 @@ def test_verify_rows_keep_their_decode_step_bits(
     assert len(calls) == 2 * 2 * (1 + rows)
 
 
-@pytest.mark.parametrize("case", ["unarmed", "wide", "mxfp8", "fast_k"])
+@pytest.mark.parametrize("case", ["unarmed", "wide"])
 def test_other_blocks_keep_gather_qmm(case, monkeypatch):
-    # MXFP8 groups are 32 wide; K = 512 is MLX's fast one-row kernel.
-    hidden, inter = {"fast_k": (512, 144), "mxfp8": (320, 160)}.get(case, (304, 144))
-    mod = _experts(hidden, inter, "mxfp8" if case == "mxfp8" else "nvfp4")
+    mod = _experts(304, 144)
     calls = _count_gathers(monkeypatch)
     # Unarmed from four pairs per expert on (gather_qmm's batched kernel).
     rows = {
         "wide": verify_experts.MAX_ROWS + 1,
         "unarmed": verify_experts.PAIRS_PER_EXPERT * _EXPERTS // _TOP_K,
-    }.get(case, 3)
-    x, inds, weights = _block(rows, hidden, 5)
+    }[case]
+    x, inds, weights = _block(rows, 304, 5)
     if case == "unarmed":
         z, _ = mod.unreduced(x, inds, weights)
     else:
         z, _ = _armed(mod, x, inds, weights)
     mx.eval(z)
     assert not calls
-    assert z.shape == (rows, _TOP_K, hidden)
+    assert z.shape == (rows, _TOP_K, 304)
 
 
 @pytest.mark.parametrize("table", [True, False], ids=["threadgroup", "plain"])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16], ids=str)
-def test_both_code_decodes_keep_gather_qmm_bits(table, dtype, monkeypatch):
+@pytest.mark.parametrize(
+    "fmt, inter", [("nvfp4", 1152), ("mxfp8", 1120)], ids=["nvfp4", "mxfp8"]
+)
+def test_both_code_decodes_keep_gather_qmm_bits(table, dtype, fmt, inter, monkeypatch):
     # M1/M2 decode the codes through a threadgroup table, later GPUs one value
     # at a time; both must keep gather_qmm's bits on every host.
     monkeypatch.setattr(verify_experts, "_threadgroup_table", lambda: table)
     verify_experts._kernel.cache_clear()
     try:
-        mod = _experts(2304, 1152)
-        x, inds, weights = _block(3, 2304, 13, dtype)
+        mod = _experts(1024, inter, fmt)
+        x, inds, weights = _block(3, 1024, 13, dtype)
+        calls = _count_gathers(monkeypatch)
         z, _ = _armed(mod, x, inds, weights)
+        one, _ = mod.unreduced(x[:1], inds[:1], weights[:1])
         monkeypatch.setattr(verify_experts, "supported", lambda proj, dt: False)
         ref, _ = mod.unreduced(x, inds, weights)
+        assert len(calls) == 4
         assert mx.array_equal(z, ref)
+        assert mx.array_equal(one, ref[:1])
     finally:
         verify_experts._kernel.cache_clear()
 
@@ -224,6 +230,28 @@ def test_prefill_chunks_take_the_q3_kernel_with_gather_qmm_bits(monkeypatch):
     monkeypatch.setattr(expert_mma, "supported", lambda proj, dtype: False)
     ref, _ = mod.unreduced(x, inds, weights)
     assert len(calls) == 2
+    assert mx.array_equal(z, ref)
+
+
+@pytest.mark.skipif(
+    is_nax_available() or not fast.is_native_available(),
+    reason="needs the native kernels on a non-NAX GPU",
+)
+@pytest.mark.parametrize("rows, kernel_calls", [(40, 2), (39, 0)])
+def test_prefill_chunks_take_the_nvfp4_kernel_with_gather_qmm_bits(
+    rows, kernel_calls, monkeypatch
+):
+    mod = _experts(256, 128, experts=40)
+    x, inds, weights = _block(rows, 256, 17, experts=40)
+    calls = []
+    native = fast.nvfp4_gather_qmm_rhs
+    monkeypatch.setattr(
+        fast, "nvfp4_gather_qmm_rhs", lambda *a: calls.append(1) or native(*a)
+    )
+    z, _ = mod.unreduced(x, inds, weights)
+    monkeypatch.setattr(fast, "has_symbol", lambda name: False)
+    ref, _ = mod.unreduced(x, inds, weights)
+    assert len(calls) == kernel_calls
     assert mx.array_equal(z, ref)
 
 

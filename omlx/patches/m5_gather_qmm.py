@@ -327,6 +327,32 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
     )
 
 
+def sorted_gather_qmm_rows(
+    x_tok, row_map, w, scales, biases, indices, *, group_size, bits, mode
+):
+    """The sorted ``mx.gather_qmm`` of the rows ``x_tok[row_map]``
+    (``moe_routes.sort_routes``) on the NAX sorted kernel, which reads them
+    from ``x_tok`` in place (bit-identical). None when that kernel does not
+    take the call; the caller then runs ``mx.gather_qmm``."""
+    if not (
+        getattr(mx.gather_qmm, "_omlx_m5_reroute", False)
+        and _on_nax_host()
+        and _nax_rows_ok(int(row_map.shape[0]), w)
+    ):
+        return None
+    return _nax.sorted_gather_qmm(
+        x_tok,
+        w,
+        scales,
+        biases,
+        indices,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+        row_map=row_map,
+    )
+
+
 def split_gate_up_swiglu_oai(
     gate, up, x, indices, *, alpha, limit, beta, expert_scales
 ):
@@ -460,7 +486,8 @@ def inkling2_nax_experts(
     scale_denom: float,
     call: tuple[int, int, int],
     batched: bool = False,
-) -> mx.array | None:
+    sorted_rows: bool = False,
+):
     """Run Inkling 2's routed experts (w13 + softcapped SwiGLU + w2) on M5 NAX.
 
     Uses ``sort_routes`` + ``sorted_gather_qmm_inkling(..., row_map=...)`` to
@@ -507,6 +534,8 @@ def inkling2_nax_experts(
     )
     if z is None:
         return None
+    if sorted_rows:
+        return z, inv_order
     return mx.unflatten(z[inv_order], 0, indices.shape).squeeze(-2)
 
 

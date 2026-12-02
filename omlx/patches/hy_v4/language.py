@@ -12,6 +12,7 @@ import mlx.nn as nn
 from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
 from mlx_vlm.models.base import LanguageModelOutput, create_attention_mask
 
+from ...oqh.modules import OqhAffineSwitchLinear
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController
 from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
@@ -62,16 +63,27 @@ class DecoderLayer(nn.Module):
         ):
             return False
         switch = mlp.switch_mlp
-        return (
-            type(switch) is SwitchGLU
-            and "gate_up_proj" not in switch
-            and all(
+        if not isinstance(switch, SwitchGLU) or "gate_up_proj" in switch:
+            return False
+        projs = switch.projections()
+        if type(switch) is SwitchGLU:
+            return all(
                 type(proj) is QuantizedSwitchLinear
                 and proj.mode == "affine"
                 and proj.bits == 4
                 and proj.group_size == 64
-                for proj in switch.projections()
+                for proj in projs
             )
+        return (
+            hasattr(switch, "oqh_experts")
+            and all(
+                type(proj) is OqhAffineSwitchLinear
+                and proj.group_size in (32, 64, 128)
+                for proj in projs
+            )
+            and switch.gate_proj.bits == 4
+            and switch.up_proj.bits == 4
+            and switch.down_proj.bits in (4, 5, 6, 8)
         )
 
     def _mlp_forward(self, x):

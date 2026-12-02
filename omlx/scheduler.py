@@ -928,6 +928,7 @@ def _omlx_advance_grammar_rows(self) -> None:
     mx.eval(next_tokens)
     sampled = next_tokens.tolist()
     for e, proc in rows:
+        proc.sync(self._token_context[e].tokens)
         proc.accept_token(sampled[e])
 
 
@@ -1245,6 +1246,30 @@ _mlx_lm_generate_module._extend_cache = _patched_extend_cache
 PromptProcessingBatch.split = _patched_ppb_split
 
 
+class _EvalEachLayer(list):
+    # mlx-lm: GenerationBatch.filter filters every layer before anything evaluates.
+    def __iter__(self):
+        for layer in list.__iter__(self):
+            yield layer
+            _eval_cache_layer(layer)
+
+
+_original_generation_batch_filter = GenerationBatch.filter
+
+
+def _patched_generation_batch_filter(self, keep):
+    if len(keep) == len(self.uids):
+        return _original_generation_batch_filter(self, keep)
+    self.prompt_cache = _EvalEachLayer(self.prompt_cache)
+    try:
+        return _original_generation_batch_filter(self, keep)
+    finally:
+        self.prompt_cache = list(self.prompt_cache)
+
+
+GenerationBatch.filter = _patched_generation_batch_filter
+
+
 # Monkey-patch ChunkedKVCache for Llama-4 (Scout / Maverick): mlx_lm's
 # ChunkedKVCache lacks the batch-aware methods (`merge`, `filter`, `extract`,
 # `size`, `extend`) that BatchGenerator's continuous-batching code path
@@ -1458,6 +1483,35 @@ def _output_tokens_cacheable(request: "Request") -> bool:
     return not getattr(request, "needs_think_prefix", False) or bool(
         getattr(request, "preserve_reasoning", False)
     )
+
+
+def _detach(value, copies: list, seen: set, depth: int):
+    if isinstance(value, mx.array):
+        copy = mx.array(value)
+        copies.append(copy)
+        return copy
+    if depth > 4:
+        return value
+    if isinstance(value, list):
+        return [_detach(v, copies, seen, depth + 1) for v in value]
+    if isinstance(value, tuple):
+        items = [_detach(v, copies, seen, depth + 1) for v in value]
+        return type(value)(*items) if hasattr(value, "_fields") else tuple(items)
+    attrs = getattr(value, "__dict__", None)
+    if attrs is None or isinstance(value, type) or id(value) in seen:
+        return value
+    seen.add(id(value))
+    for key, item in list(attrs.items()):
+        if isinstance(item, (mx.array, list, tuple)) or hasattr(item, "__dict__"):
+            attrs[key] = _detach(item, copies, seen, depth + 1)
+    return value
+
+
+def _detach_finished_row(caches: list[Any]) -> list[Any]:
+    copies: list[mx.array] = []
+    out = [_detach(cache, copies, set(), 0) for cache in caches]
+    mx.eval(copies)
+    return out
 
 
 def _first_leaf_cache_offset(cache_obj: Any) -> int | None:
@@ -1880,6 +1934,7 @@ _DECODE_RATE_FLOOR_TPS = 10.0
 _DECODE_STALL_TARGET_MS = 500.0
 _CONTENDED_PREFILL_CHUNK = 512
 _CONTENDED_CHUNK_FLOOR = 256  # below this, per-chunk overheads dominate
+_HELPER_FIRST_CHUNK_HALVINGS = 2
 # A helper chunk is only taken once it has arrived; the timeout guards a take
 # that finds the frame queue empty after all.
 _HELPER_TAKE_TIMEOUT_S = 120.0
@@ -4181,8 +4236,10 @@ class Scheduler:
 
         if self._model_uses_mla():
             return False
-        if getattr(getattr(self, "model", None), "dense_kv_attention", False) is True:
-            # The model's own attention kernels read dense keys and values.
+        if (
+            getattr(getattr(self, "model", None), "affine8_kv_attention", False) is True
+            and getattr(self, "_turboquant_kv_scheme", "turboquant") != "affine8"
+        ):
             return False
         if (
             getattr(self, "_turboquant_kv_scheme", "turboquant")
@@ -5284,6 +5341,12 @@ class Scheduler:
             ratios.append(watermark / hard_limit)
         return max(0.0, min(1.0, *ratios))
 
+    def _cached_prefix_bytes(self, cached_tokens: int) -> int:
+        monitor = self.memory_monitor
+        if monitor is None or cached_tokens <= 0:
+            return 0
+        return int(monitor.estimate_resident_kv_bytes(cached_tokens))
+
     def _releasable_hot_cache_credit(self, own_prefix_bytes: int) -> int:
         """Limit the hot cache gives back once a request is admitted.
 
@@ -5915,8 +5978,9 @@ class Scheduler:
         into a new buffer, and each old copy stays in the MLX pool. Head
         shapes are known once a chunk has run, so the first call after that
         grows each cache once and later chunks write in place. Caches with a
-        ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache) are
-        sized the same way.
+        ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache, the
+        affine4/affine8 and Qwen4-Exp QSA caches) are sized the same way, with
+        the same decode headroom.
 
         Skipped unless the grown caches fit under the prefill peak target.
         While other requests are in flight, one admission charge chunk must
@@ -5932,9 +5996,12 @@ class Scheduler:
             plans, total = [], 0
             for c in _iter_leaf_caches(cache_list):
                 capacity, added = _kv_capacity_plan(c, tokens, headroom=headroom)
-                if not added:
-                    hook = getattr(c, "prefill_capacity_bytes", None)
-                    added = int(hook(tokens)) if callable(hook) else 0
+                hook = getattr(c, "prefill_capacity_bytes", None)
+                if not added and callable(hook):
+                    capacity = int(tokens) + (
+                        _kv_decode_headroom(tokens, _MLXKVCache.step) if headroom else 0
+                    )
+                    added = int(hook(capacity))
                 if added > 0:
                     plans.append((c, capacity))
                     total += added
@@ -5981,10 +6048,10 @@ class Scheduler:
                 return 0
         with mx.stream(self._stream):
             for c, capacity in plans:
-                if capacity:
+                if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
                     mx.eval(_grow_kv_capacity(c, capacity))
                 else:
-                    mx.eval(c.reserve_prefill_capacity(tokens))
+                    mx.eval(c.reserve_prefill_capacity(capacity))
                 # Return each replaced buffer before growing the next cache,
                 # so a large restored prefix is never held twice across all
                 # layers. Nothing later reuses these sizes.
@@ -7172,12 +7239,14 @@ class Scheduler:
         return True
 
     def _helper_chunk_grid(self, state: _PrefillState) -> list[int]:
-        """Chunk sizes for the whole prefill, as _plan_prefill_chunk cuts them
-        without the contended cap. The helper computes ahead on this grid."""
         grid, processed = [], 0
         remaining = int(state.tokens_remaining.shape[1])
         while remaining > 0:
-            n = min(self._base_prefill_step_size(processed, remaining), remaining)
+            step = self._base_prefill_step_size(processed, remaining)
+            if not self.config.moe_offload_active:
+                short = step >> max(0, _HELPER_FIRST_CHUNK_HALVINGS - len(grid))
+                step = min(max(short, _CONTENDED_CHUNK_FLOOR), step)
+            n = min(step, remaining)
             cache_tokens = state.base_size + processed
             if state.boundary_enabled and state.block_size > 0:
                 n = clamp_prefill_chunk_to_boundary(
@@ -13556,7 +13625,9 @@ class Scheduler:
 
             request_id = f"preflight-{_uuid.uuid4().hex[:8]}"
 
-        hot_cache_credit = self._releasable_hot_cache_credit(est.kv_exact)
+        hot_cache_credit = self._releasable_hot_cache_credit(
+            self._cached_prefix_bytes(cached_tokens)
+        )
         admission_limit = self._admission_limit_bytes()
         if est.estimated - hot_cache_credit > admission_limit:
             message = self._format_rejection_message(
@@ -13638,7 +13709,9 @@ class Scheduler:
             return None
 
         # Evict models only for what the hot cache cannot give back.
-        hot_cache_credit = self._releasable_hot_cache_credit(est.kv_exact)
+        hot_cache_credit = self._releasable_hot_cache_credit(
+            self._cached_prefix_bytes(cached_tokens)
+        )
         admission_limit = self._admission_limit_bytes()
         if est.estimated - hot_cache_credit > admission_limit:
             return PrefillEvictionRequest(
@@ -14939,6 +15012,9 @@ class Scheduler:
                 # Extract cache for future reuse.
                 # In the new API, prompt_cache is a direct value (not callable).
                 raw_cache = getattr(response, "prompt_cache", None)
+                if raw_cache is not None and len(self.uid_to_request_id) > 1:
+                    with mx.stream(self._stream):
+                        raw_cache = _detach_finished_row(raw_cache)
                 if raw_cache is not None:
                     try:
                         # Sparse or unsupported layouts cannot round-trip through

@@ -530,6 +530,21 @@ def test_helper_grid_stops_at_blocks_and_tails():
     assert Scheduler._helper_chunk_grid(sched, state) == [8, 3, 8, 5, 3, 3]
 
 
+def test_helper_grid_starts_with_short_chunks():
+    sched = _scheduler(MagicMock(), 2048)
+    state = SimpleNamespace(
+        tokens_remaining=mx.zeros((1, 6000), mx.int32),
+        base_size=0,
+        boundary_enabled=False,
+        block_size=0,
+        system_at=None,
+        tail_at=None,
+    )
+    assert Scheduler._helper_chunk_grid(sched, state) == [512, 1024, 2048, 2048, 368]
+    sched.config.moe_offload_active = True
+    assert Scheduler._helper_chunk_grid(sched, state) == [2048, 2048, 1904]
+
+
 def test_auto_split_balances_measured_speed():
     work = [1.0] * 20 + [0.1] + [0.0] * 19  # DeepSeek V4.1 with CED
     client = SimpleNamespace(info={"warm_seconds": 18.0, "warm_tokens": 1}, alive=True)

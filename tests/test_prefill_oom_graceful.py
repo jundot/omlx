@@ -1318,7 +1318,7 @@ def test_prefill_reserve_adds_decode_headroom_for_long_prompts():
         assert c.keys.shape[2] == c.values.shape[2] == 290_048 + 4352
         assert c.offset == 3
         assert bool(mx.array_equal(c.keys[..., :3, :], keys))
-    assert pool._pool_buf.shape[1] == 290_000 // 4
+    assert pool._pool_buf.shape[1] == (290_000 + 4352) // 4
     assert rotating.keys.shape[2] == 3
     per_token = (kv.keys.nbytes + kv.values.nbytes) // kv.keys.shape[2]
     assert sched_mod._reserved_spare_bytes([kv]) == (294_400 - 3) * per_token
@@ -1331,8 +1331,9 @@ def test_prefill_reserve_drops_decode_headroom_without_room_for_a_chunk():
     _, kv, _, _, _, caches = _filled_caches()
     per_token = (kv.keys.nbytes + kv.values.nbytes) // kv.keys.shape[2]
     exact = 2 * (290_048 - 256) * per_token
-    hook = caches[1].caches[1].prefill_capacity_bytes(290_000)
-    spare = 2 * 4352 * per_token
+    pool = caches[1].caches[1]
+    hook = pool.prefill_capacity_bytes(290_000)
+    spare = 2 * 4352 * per_token + pool.prefill_capacity_bytes(294_352) - hook
 
     for room, capacity in ((1024, 290_048), (8192, 290_048 + 4352)):
         _, kv, _, _, _, caches = _filled_caches()

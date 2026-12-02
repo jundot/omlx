@@ -518,6 +518,7 @@ class ChatCompletionResponse(BaseModel):
     model: str
     choices: List[ChatCompletionChoice]
     usage: Usage = Field(default_factory=Usage)
+    serving_model_id: Optional[str] = None
 
 
 # =============================================================================
