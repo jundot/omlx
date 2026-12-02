@@ -22,6 +22,9 @@ from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.embedding_loader import load_embedding_model
 from mlx_vlm.utils import load_audio, load_config, load_processor
 
+from ..patches.mlx_vlm_embedding_gemma2_compat import (
+    apply_mlx_vlm_embedding_gemma2_compat_patch,
+)
 from ..patches.modernbert_attention import patch_modernbert_attention
 from ..utils.image import _decode_input_audio_data, load_image, validate_image_data_uri
 from .base_model import (
@@ -480,6 +483,7 @@ class MLXEmbeddingModel:
         if not self.audio_enabled:
             config["audio_config"] = None
         model = load_embedding_model(model_path, config=config)
+        apply_mlx_vlm_embedding_gemma2_compat_patch()
         processor = load_processor(model_path, add_detokenizer=False)
         model.max_input_length = context_length
 

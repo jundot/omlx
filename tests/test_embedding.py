@@ -26,6 +26,9 @@ from mlx_vlm.models.embedding_gemma2 import Model as EmbeddingGemma2
 from mlx_vlm.models.embedding_gemma2 import ModelConfig as EmbeddingGemma2Config
 from PIL import Image
 from safetensors.numpy import save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
 
 from omlx.api.embedding_models import (
     EmbeddingData,
@@ -2548,6 +2551,51 @@ class TestMlxVlmEmbeddingGemma2:
         model.embed([{"text": "a cat", "image": IMAGE_DATA_URI}])
 
         assert "audio_kwargs" not in processor.apply_chat_template.call_args.kwargs
+
+    def test_checkpoint_processor_embeds_audio(self, model_dir):
+        special = {
+            "image_token": "<|image|>",
+            "boi_token": "<|image>",
+            "eoi_token": "<image|>",
+            "audio_token": "<|audio|>",
+            "boa_token": "<|audio>",
+            "eoa_token": "<audio|>",
+        }
+        backend = Tokenizer(WordLevel({"<pad>": 0, "<unk>": 1, "beep": 2}, "<unk>"))
+        backend.pre_tokenizer = Whitespace()
+        backend.add_special_tokens([*special.values(), "<|video|>"])
+        backend.save(str(model_dir / "tokenizer.json"))
+        files = {
+            "config.json": {**self._CONFIG, "audio_token_id": 6},
+            "tokenizer_config.json": {
+                "tokenizer_class": "PreTrainedTokenizerFast",
+                "pad_token": "<pad>",
+                "model_specific_special_tokens": special,
+            },
+            "processor_config.json": {
+                "processor_class": "EmbeddingGemma2Processor",
+                "feature_extractor": {
+                    "feature_extractor_type": "Gemma4AudioFeatureExtractor"
+                },
+                "image_processor": {"image_processor_type": "Gemma4ImageProcessor"},
+                "video_processor": {
+                    "video_processor_type": "EmbeddingGemma2VideoProcessor"
+                },
+            },
+        }
+        for name, content in files.items():
+            (model_dir / name).write_text(json.dumps(content))
+        (model_dir / "chat_template.jinja").write_text(
+            "{% for c in messages[0]['content'] %}"
+            "{{ c['text'] if c['type'] == 'text' else '<|audio|>' }}{% endfor %}"
+        )
+        model = MLXEmbeddingModel(str(model_dir), audio_enabled=True)
+        model.load()
+
+        output = model.embed([{"text": "beep", "audio": AUDIO_DATA_URI}])
+
+        assert output.total_tokens == 9
+        assert len(output.embeddings[0]) == 24
 
 
 
