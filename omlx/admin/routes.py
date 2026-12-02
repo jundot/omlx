@@ -1117,9 +1117,13 @@ def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list
     engine_type = model_info.get("engine_type")
     if engine_type not in TRANSFORMERS_ENGINE_TYPES or model_info.get("is_helper"):
         return []
+    global_settings = _get_global_settings()
     reason = transformers_engine_problem(
         engine_type,
-        _get_global_settings().integrations.transformers_engine_enabled,
+        bool(
+            global_settings
+            and global_settings.integrations.transformers_engine_enabled
+        ),
         model_info["model_path"],
     )
     engines = [
@@ -7180,8 +7184,7 @@ def _build_runtime_cache_observability(
         async_core = getattr(entry.engine, "_engine", None)
         core = getattr(async_core, "engine", None) if async_core is not None else None
         scheduler = getattr(core, "scheduler", None) if core is not None else None
-        if scheduler is None and async_core is None:
-            # Engines without an AsyncEngineCore may still expose a scheduler.
+        if scheduler is None:
             scheduler = getattr(entry.engine, "scheduler", None)
 
         runtime_stats = None
@@ -7968,6 +7971,8 @@ def _iter_loaded_engine_records():
             else None
         )
         scheduler = getattr(core, "scheduler", None) if core is not None else None
+        if scheduler is None:
+            scheduler = getattr(direct, "scheduler", None)
         if core is not None:
             yield model_id, scheduler, core
 

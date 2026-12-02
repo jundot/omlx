@@ -379,6 +379,13 @@ class LatestTransformers(_Download):
 
     def _resolve(self, version: str | None) -> tuple[str, list[Wheel], list[str]]:
         release = _pypi_json("transformers", version)
+        found = release["info"]["version"]
+        bundled = self.bundled_version()
+        if bundled is not None and Version(found) < Version(bundled):
+            raise ValueError(
+                f"transformers {found} is older than the bundled transformers "
+                f"{bundled}. oMLX needs {bundled} or newer"
+            )
         wheel = _best_wheel(release["urls"])
         if wheel is None:
             raise ValueError(f"transformers {release['info']['version']} has no wheel")

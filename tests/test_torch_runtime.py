@@ -197,16 +197,22 @@ def test_latest_transformers_downloads_only_what_the_bundle_lacks(tmp_path, pypi
 
 
 @pytest.mark.parametrize(
-    "init, sha, error",
+    "version, init, sha, error",
     [
-        ("", "0" * 64, "does not match its sha256"),
-        ("raise RuntimeError('broken build')", None, "RuntimeError: broken build"),
+        ("9.0", "", "0" * 64, "does not match its sha256"),
+        (
+            "9.0",
+            "raise RuntimeError('broken build')",
+            None,
+            "RuntimeError: broken build",
+        ),
+        ("1.0", "", None, "1.0 is older than the bundled transformers"),
     ],
 )
 async def test_failed_download_or_import_check_leaves_nothing_to_turn_on(
-    tmp_path, pypi, monkeypatch, init, sha, error
+    tmp_path, pypi, monkeypatch, version, init, sha, error
 ):
-    pypi("transformers", "9.0", {"transformers/__init__.py": init}, sha=sha)
+    pypi("transformers", version, {"transformers/__init__.py": init}, sha=sha)
     settings = GlobalSettings(base_path=tmp_path / "base")
     monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
     latest = latest_transformers(settings.base_path)
@@ -217,7 +223,7 @@ async def test_failed_download_or_import_check_leaves_nothing_to_turn_on(
     status = latest.status()
     assert status["state"] == "error"
     assert error in status["error"]
-    assert list(latest.root.iterdir()) == []
+    assert list(latest.root.glob("*")) == []
     switch = admin_routes.GlobalSettingsRequest(latest_transformers_enabled=True)
     with pytest.raises(HTTPException, match="passes the import check"):
         await admin_routes.update_global_settings(request=switch, is_admin=True)

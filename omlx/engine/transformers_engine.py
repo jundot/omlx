@@ -26,6 +26,7 @@ from ..model_discovery import (
 )
 from ..models.embedding import MLXEmbeddingModel
 from ..models.reranker import MLXRerankerModel
+from ..utils.metal_sync import record_torch_mps_bytes
 
 try:
     import torch
@@ -81,6 +82,12 @@ def transformers_engine_problem(
     return ""
 
 
+def record_mps_memory() -> None:
+    """Record the PyTorch MPS tensor bytes for the memory accounting; call it
+    on the PyTorch thread."""
+    record_torch_mps_bytes(torch.mps.current_allocated_memory())
+
+
 def transformers_engine_note(model_path: str) -> str:
     """A caveat to show next to the Transformers engine for the model at
     ``model_path``; empty when there is none."""
@@ -122,6 +129,7 @@ def _load_on_mps(
         trust_remote_code=trust_remote_code,
     ).to("mps")
     torch.mps.synchronize()
+    record_mps_memory()
     return model
 
 
@@ -176,6 +184,7 @@ class _OnMPS:
         self._loaded = False
         gc.collect()
         torch.mps.empty_cache()
+        record_mps_memory()
 
 
 class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):

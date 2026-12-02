@@ -38,13 +38,14 @@ from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
 from omlx.engine.transformers_llm import TransformersLLMEngine, _sample
 from omlx.engine.vlm import _patch_video_processor_bug
+from omlx.engine_core import get_mlx_executor
 from omlx.engine_pool import EngineEntry, EnginePool
-from omlx.exceptions import ModelLoadingError
+from omlx.exceptions import ModelLoadingError, ModelUnavailableError
 from omlx.model_settings import ModelSettings
 from omlx.request import SamplingParams
 from omlx.scheduler import SchedulerConfig
 from omlx.settings import GlobalSettings
-from omlx.torch_runtime import torch_runtime
+from omlx.torch_runtime import latest_transformers, torch_runtime
 from tests.test_transformers_cache import TINY_MODELS
 
 needs_torch = pytest.mark.skipif(
@@ -152,6 +153,31 @@ async def test_load_without_the_engine_fails_instead_of_falling_back_to_mlx(
 
     with pytest.raises(ModelLoadingError, match=reason):
         await pool.get_engine("emb")
+
+
+async def test_load_failure_with_latest_transformers_names_the_version(
+    tmp_path, monkeypatch, global_settings
+):
+    pool = _pool(tmp_path)
+    pool._settings_manager = MagicMock()
+    pool._settings_manager.get_settings.return_value = ModelSettings(
+        external_engine="transformers"
+    )
+    monkeypatch.setattr(transformers_engine, "torch", SimpleNamespace(__version__="2"))
+    latest = latest_transformers(global_settings.base_path)
+    monkeypatch.setattr(latest, "active_version", "5.24.1")
+
+    async def start(self):
+        raise AttributeError("no attribute 'cumulative_length_linear'")
+
+    monkeypatch.setattr(EmbeddingEngine, "start", start)
+
+    with pytest.raises(ModelUnavailableError) as error:
+        await pool.get_engine("emb")
+    assert (
+        "no attribute 'cumulative_length_linear'. The server runs the downloaded "
+        "transformers 5.24.1; turning off Use latest transformers"
+    ) in str(error.value)
 
 
 async def test_engine_switch_turns_on_only_with_a_pytorch_runtime(
@@ -515,6 +541,47 @@ async def test_engine_pool_sees_transformers_requests_and_skips_specprefill(
     await engine.stop()
 
     assert busy and draft is None and same_view
+
+
+@needs_mps
+async def test_admin_cache_stats_and_ssd_clear_reach_the_transformers_cache(
+    tmp_path, monkeypatch, global_settings
+):
+    path = _tiny_qwen3(tmp_path / "tiny")
+    cache_dir = global_settings.cache.get_ssd_cache_dir(global_settings.base_path)
+    engine = TransformersLLMEngine(
+        str(path),
+        scheduler_config=SchedulerConfig(paged_ssd_cache_dir=str(cache_dir)),
+    )
+    await engine.start()
+    await engine._engine.generate(
+        prompt=transformers_engine.torch.randint(len(_WORDS), (600,)).tolist(),
+        sampling_params=SamplingParams(max_tokens=4, temperature=0.0),
+    )
+    get_mlx_executor().submit(lambda: None).result()
+    engine.scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+    pool = SimpleNamespace(
+        _entries={"llm": SimpleNamespace(engine=engine)},
+        get_status=lambda: {"models": [{"id": "llm", "loaded": True}]},
+    )
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(
+        admin_routes, "_clear_cold_remote_cluster_cache_roots", lambda _: (0, 0)
+    )
+
+    def rows():
+        payload = admin_routes._build_runtime_cache_observability(global_settings)
+        return [
+            (m["id"], m["num_files"], m["indexed_blocks"]) for m in payload["models"]
+        ]
+
+    before = rows()
+    await admin_routes.clear_ssd_cache(is_admin=True)
+    after = rows()
+    await engine.stop()
+
+    assert before == [("llm", 2, 2)]
+    assert [row[:2] for row in after] == [("llm", 0)]
 
 
 @needs_mps

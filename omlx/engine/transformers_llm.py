@@ -19,7 +19,7 @@ from collections import deque
 from collections.abc import AsyncIterator
 from concurrent.futures import Future
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +89,7 @@ from ..utils.tokenizer import (
 )
 from .base import GenerationOutput
 from .batched import BatchedEngine
-from .transformers_engine import _load_on_mps
+from .transformers_engine import _load_on_mps, record_mps_memory
 from .vlm import _patch_video_processor_bug
 
 try:
@@ -228,6 +228,7 @@ class _PrefixCache:
         block_size: int,
     ) -> None:
         cache_dir = Path(config.paged_ssd_cache_dir)
+        self.config = replace(config, model_name=model_name)
         self.block_size = block_size
         self.ssd = PagedSSDCacheManager(
             cache_dir=cache_dir,
@@ -629,6 +630,7 @@ class _TorchRunner:
         with torch.inference_mode():
             outputs = self._step()
         torch.mps.synchronize()
+        record_mps_memory()
         return outputs
 
     def _step(self) -> list[RequestOutput]:
@@ -679,6 +681,7 @@ class _TorchRunner:
                 self._release(seq)
         self._aborts.clear()
         self._empty_cache_when_idle()
+        record_mps_memory()
         return failed
 
     def _release(self, seq: _Sequence) -> None:
@@ -1096,6 +1099,20 @@ class _SchedulerView:
             return set()
         return prefix_cache.active_block_hashes(self._runner.request_ids())
 
+    @property
+    def config(self) -> SchedulerConfig | None:
+        prefix_cache = self._runner.prefix_cache
+        return prefix_cache.config if prefix_cache is not None else None
+
+    def get_ssd_cache_stats(self) -> dict[str, int]:
+        prefix_cache = self._runner.prefix_cache
+        if prefix_cache is None:
+            return {}
+        return {
+            "block_size": prefix_cache.block_size,
+            "indexed_blocks": prefix_cache.paged.cold_block_count,
+        }
+
 
 class TransformersEngineCore(EngineCore):
     """EngineCore that runs requests on a Transformers model instead of the
@@ -1512,7 +1529,8 @@ class TransformersLLMEngine(BatchedEngine):
     async def _release_model(self) -> None:
         self._model = None
         await asyncio.get_running_loop().run_in_executor(
-            get_torch_executor(), lambda: (gc.collect(), torch.mps.empty_cache())
+            get_torch_executor(),
+            lambda: (gc.collect(), torch.mps.empty_cache(), record_mps_memory()),
         )
 
     async def stop(self) -> None:

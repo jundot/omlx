@@ -104,6 +104,7 @@ from .scheduler import SchedulerConfig
 from .settings import get_settings as get_global_settings
 from .specprefill.draft import attach_specprefill_draft
 from .speculative.dflash import context_bytes_per_row, load_dflash_drafter
+from .torch_runtime import latest_transformers
 from .utils.fatal import exit_if_gpu_submissions_ignored, is_command_buffer_error
 from .utils.generation_config import SAMPLING_SETTING_KEYS, load_sampling_defaults
 from .utils.metal_sync import unreleased_graphics_bytes
@@ -4549,6 +4550,16 @@ class EnginePool:
                 if isinstance(engine, SplashEngine):
                     await engine.stop()
                     raise
+                if transformers and (
+                    version := latest_transformers(
+                        get_global_settings().base_path
+                    ).active_version
+                ):
+                    raise RuntimeError(
+                        f"{start_error}. The server runs the downloaded transformers "
+                        f"{version}; turning off Use latest transformers in Settings "
+                        "> Integrations and restarting the server may fix this"
+                    ) from start_error
                 if hy4_engram_on_ssd or transformers:
                     raise
                 if force_lm and entry.engine_type == "vlm":
