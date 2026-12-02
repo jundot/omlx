@@ -150,10 +150,11 @@ def test_small_projections_keep_the_stock_path(m1_batched_decode, rows):
 
 
 def test_other_routes_stay_off_below_six_rows(monkeypatch, m1_batched_decode):
-    # No M1 kernel reads 6-bit weights; sg8 would, from four rows.
-    assert qwen35_verify_qmm._verify_route(4, K, N, 6, 64, mx.float16) == "sg8"
+    # 5-bit at four rows is past the M1 qmv window (2..3) and below m1_mma (5+);
+    # sg8 would take it. (6-bit no longer works here: #5304 gave m1 3..4 rows.)
+    assert qwen35_verify_qmm._verify_route(4, K, N, 5, 64, mx.float16) == "sg8"
     taken, _ = _routes_taken(
-        monkeypatch, _linear(6, mx.float16), mx.ones((4, 1, K), dtype=mx.float16)
+        monkeypatch, _linear(5, mx.float16), mx.ones((4, 1, K), dtype=mx.float16)
     )
     assert taken == []
 
