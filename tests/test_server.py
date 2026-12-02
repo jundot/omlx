@@ -2183,3 +2183,32 @@ def test_ignore_eos_reaches_the_engine(
     else:
         generated = (engine.chat if chat else engine.generate).call_args.kwargs
     assert generated.get("ignore_eos", False) is bool(ignore_eos)
+
+
+def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
+    """A tool call quoted in prompt-opened Qwen3 reasoning is not a failed call."""
+    from omlx.api.thinking import extract_thinking
+    from omlx.api.tool_calling import extract_tool_calls_with_thinking
+
+    tok = MagicMock(spec=[])
+    tok.tool_call_start = "<tool_call>"
+    tok.tool_call_end = "</tool_call>"
+    tok.think_start = "<think>"
+    tok.name_or_path = "Qwen/Qwen3.6-35B-A3B"
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+    text = (
+        'I could call <tool_call>\n{"name": "get_weather", "arguments": '
+        '{"city": "Par</think>\n\nIt is sunny in Paris.'
+    )
+    thinking, content = extract_thinking(
+        text, start_in_thinking=True, leading_only=True
+    )
+    extraction = extract_tool_calls_with_thinking(
+        thinking, content, tokenizer=tok, tools=tools, finish_reason="stop"
+    )
+    output = GenerationOutput(text=text, finish_reason="stop")
+
+    assert content == "It is sunny in Paris."
+    assert srv._nonstream_recovery_text(
+        extraction, content, output, tok, tools, start_in_thinking=True
+    ) == (None, False)
