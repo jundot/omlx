@@ -36,14 +36,13 @@ def repack(weight, scale):
     """
     if weight.dtype == mx.int8:
         return weight.view(mx.uint32), scale, mx.array(True)
-    exponent = mx.log2(scale)
-    ok = mx.all(
-        mx.isfinite(exponent)
-        & (exponent == mx.round(exponent))
-        & (mx.abs(exponent) <= 127)
-    )
+    # Read the exponent bits: Metal's fast log2 is 1 ULP off on some powers of two.
+    bits = scale.view(mx.uint32)
+    biased = bits >> 23
+    normal = ((bits & 0x7FFFFF) == 0) & (biased >= 1) & (biased <= 254)
+    ok = mx.all(normal | (bits == 0x400000))  # 0x400000 is 2**-127, E8M0 code 0
     rows, cols = weight.shape
-    scales = (exponent + 127).astype(mx.uint8)
+    scales = mx.where(normal, biased, 0).astype(mx.uint8)
     scales = mx.repeat(scales, _FP8_BLOCK, axis=0)[:rows]
     scales = mx.repeat(scales, _FP8_BLOCK // _MX_GROUP, axis=1)
     return weight.view(mx.uint32), scales[:, : cols // _MX_GROUP], ok
