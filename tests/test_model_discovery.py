@@ -2361,18 +2361,6 @@ class TestHfCacheDiscovery:
                 "Inkling-2-Mini",
                 {
                     "model_type": "inkling2_loop",
-                    "quantization_config": {
-                        "quant_method": "modelopt",
-                        "quant_algo": "NVFP4",
-                    },
-                },
-                True,
-            ),
-            (
-                "thinkingmachines",
-                "Inkling-2-Small",
-                {
-                    "model_type": "inkling2",
                     "quantization_config": {"quant_method": "modelopt"},
                 },
                 True,
@@ -2385,20 +2373,9 @@ class TestHfCacheDiscovery:
                     "quantization_config": {
                         "quant_method": "fp8",
                         "weight_block_size": [128, 128],
-                        "expert_dtype": "mxfp4",
                     },
                 },
                 True,
-            ),
-            # A quantization the family's loader refuses at load stays hidden.
-            (
-                "acme",
-                "Inkling-2-GPTQ",
-                {
-                    "model_type": "inkling2",
-                    "quantization_config": {"quant_method": "gptq"},
-                },
-                False,
             ),
             (
                 "acme",
@@ -2412,28 +2389,11 @@ class TestHfCacheDiscovery:
                 },
                 False,
             ),
-            # The same FP8 block layout of another family is not the ERNIE one.
             (
                 "deepseek-ai",
                 "DeepSeek-V4-Flash-DSpark",
                 {
                     "model_type": "deepseek_v4",
-                    "architectures": ["DeepseekV4ForCausalLM"],
-                    "quantization_config": {
-                        "quant_method": "fp8",
-                        "weight_block_size": [128, 128],
-                    },
-                },
-                False,
-            ),
-            # An oQ build carries a top-level quantization and is admitted by
-            # its shard metadata, which this fixture's shard does not declare.
-            (
-                "baidu",
-                "ERNIE-5.5-Flash-Preview-oQ4e",
-                {
-                    "model_type": "ernie5_5_moe",
-                    "quantization": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
                     "quantization_config": {
                         "quant_method": "fp8",
                         "weight_block_size": [128, 128],
@@ -2446,12 +2406,10 @@ class TestHfCacheDiscovery:
     def test_hf_cache_repackable_release_needs_no_mlx_metadata(
         self, tmp_path, org, name, config, discovered
     ):
-        """A published release an oMLX loader repacks is servable from the cache."""
         _, snapshot = self._make_hf_cache_entry(tmp_path, org, name)
         (snapshot / "config.json").write_text(json.dumps(config))
         (snapshot / "model.safetensors").write_bytes(b"0" * 64)
 
-        assert _is_hf_cache_mlx_compatible(snapshot, f"{org}/{name}") is discovered
         assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
 
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):

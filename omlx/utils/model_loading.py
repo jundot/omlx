@@ -13,14 +13,11 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from ..model_discovery import is_inkling2_release_config
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
 from ..patches.deepseek_v4 import apply_pooling_cache_support
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
-from ..patches.inkling2.loader import (
-    is_mlx_vlm_quantization,
-    is_repackable_config,
-    mlx_vlm_quantization,
-)
+from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantization
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.model import TextArgs
 from ..patches.mlx_vlm_minimax_m3_compat import adopt_expert_global_scales
@@ -499,7 +496,7 @@ def normalize_inkling2_modelopt_quant(cfg: dict) -> dict:
     The Inkling 2 loader builds the expert carriers itself, and mlx-lm's ModelOpt
     branch would otherwise infer a format for them and fail.
     """
-    if is_repackable_config(cfg):
+    if is_inkling2_release_config(cfg):
         del cfg["quantization_config"]
     return cfg
 

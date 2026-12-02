@@ -8,6 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from transformers import AutoTokenizer, PreTrainedConfig
 
+from ...model_discovery import is_ernie5_5_release_config
 from ..deepseek_v41.loading import _load_shard
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
 from .config import ModelConfig
@@ -125,27 +126,12 @@ def _load_oq_build(model, path, quantization, draft):
     model.load_weights(list(weights.items()), strict=True)
 
 
-def is_repackable_config(config: dict) -> bool:
-    """True for the FP4 or FP8 release this loader repacks to mxfp4 and mxfp8.
-
-    An oQ build carries a top-level ``quantization`` and loads another way.
-    """
-    quantization = config.get("quantization_config")
-    return (
-        config.get("model_type") == "ernie5_5_moe"
-        and config.get("quantization") is None
-        and isinstance(quantization, dict)
-        and quantization.get("quant_method") == "fp8"
-        and quantization.get("weight_block_size") == [_FP8_BLOCK, _FP8_BLOCK]
-    )
-
-
 def load(path, *, trust_remote_code=False, processor=True):
     """Load the FP4 or FP8 release repacked to mxfp4 and mxfp8, or an oQ build."""
     path = Path(path)
     raw_config = json.loads((path / "config.json").read_text())
     oq_build = raw_config.get("quantization")
-    if oq_build is None and not is_repackable_config(raw_config):
+    if oq_build is None and not is_ernie5_5_release_config(raw_config):
         raise ValueError(f"oMLX serves ERNIE 5.5 Flash Preview from {_RELEASES}")
     if processor and not trust_remote_code:
         raise ValueError(
