@@ -1633,6 +1633,28 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
     assert "thinking_budget" not in kwargs
 
 
+@pytest.mark.parametrize(
+    "output_config, thinking, expected",
+    [
+        ({"effort": "xhigh"}, None, {"reasoning_effort": "xhigh"}),
+        ({"effort": "high"}, {"type": "disabled"}, {"enable_thinking": False}),
+    ],
+)
+def test_anthropic_output_config_effort_reaches_template(
+    monkeypatch, output_config, thinking, expected
+):
+    body = {
+        "messages": [{"role": "user", "content": "Hello"}],
+        "output_config": output_config,
+    }
+    if thinking is not None:
+        body["thinking"] = thinking
+
+    kwargs = _anthropic_preflight_kwargs(monkeypatch, body)
+
+    assert kwargs["chat_template_kwargs"] == expected
+
+
 def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
     """Return the kwargs /v1/messages hands to engine.preflight_chat."""
     engine = MagicMock()

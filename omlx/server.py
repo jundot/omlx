@@ -7918,14 +7918,18 @@ async def _prepare_anthropic_prompt(
     ms = get_model_settings_for_request(request.model)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
+    effort = request.output_config.effort if request.output_config else None
+    if getattr(request.thinking, "type", None) == "disabled":
+        effort = None
     merged_ct_kwargs = merge_chat_template_request_kwargs(
         ms,
-        request.chat_template_kwargs,
+        merge_reasoning_effort_chat_template_kwargs(
+            request.chat_template_kwargs, effort
+        ),
     )
     forced_keys = forced_ct_keys(ms)
     _entry = get_engine_pool().get_entry(resolved_model)
 
-    # Pass Anthropic thinking config to chat template (except forced keys)
     if hasattr(request, "thinking") and request.thinking:
         if "enable_thinking" not in forced_keys:
             thinking_type = getattr(request.thinking, "type", None)
@@ -7933,7 +7937,6 @@ async def _prepare_anthropic_prompt(
                 merged_ct_kwargs["enable_thinking"] = True
             elif thinking_type == "disabled":
                 merged_ct_kwargs["enable_thinking"] = False
-            # MiniMax M3 templates have a separate adaptive thinking_mode.
             if (
                 thinking_type == "adaptive"
                 and "thinking_mode" not in forced_keys
@@ -8416,6 +8419,7 @@ async def count_anthropic_tokens(
             tools=request.tools,
             tool_choice=request.tool_choice,
             thinking=request.thinking,
+            output_config=request.output_config,
         )
         prompt = await _prepare_anthropic_prompt(temp_request, engine, resolved_model)
         input_tokens, _ = await _prepare_prompt_off_loop(
