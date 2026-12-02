@@ -8,18 +8,9 @@ These models define the request and response schemas for:
 - Tool calling in Anthropic format
 """
 
-import math
 from typing import Annotated, Any, Literal, get_args
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Discriminator,
-    Field,
-    Tag,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, model_validator
 
 from omlx.api.shared_models import IDPrefix, generate_id
 
@@ -227,18 +218,6 @@ class OutputConfig(BaseModel):
     """Output options sent in the Anthropic ``output_config`` field."""
 
     effort: str | int | float | None = None
-
-    @field_validator("effort", mode="before")
-    @classmethod
-    def _reject_unusable_effort(cls, value: object) -> object:
-        stripped = value.strip() if isinstance(value, str) else value
-        if (
-            isinstance(value, bool)
-            or stripped == ""
-            or (isinstance(value, float) and not math.isfinite(value))
-        ):
-            raise ValueError("effort must be a level name or a number")
-        return stripped
 
 
 # =============================================================================

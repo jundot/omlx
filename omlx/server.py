@@ -7904,45 +7904,6 @@ class _AnthropicPrompt:
     model_settings: object | None
 
 
-def _merge_anthropic_chat_template_kwargs(
-    request: AnthropicMessagesRequest,
-    ms,
-    entry,
-) -> dict:
-    """Return the chat template kwargs /v1/messages renders with.
-
-    An off effort turns the thinking channel off, and a disabled channel has
-    no effort, so thinking and effort cannot disagree in the template kwargs.
-    """
-    thinking_type = request.thinking.type if request.thinking else None
-    effort = request.output_config.effort if request.output_config else None
-    if thinking_type == "disabled":
-        effort = None
-    merged = merge_chat_template_request_kwargs(
-        ms,
-        merge_reasoning_effort_chat_template_kwargs(
-            request.chat_template_kwargs, effort
-        ),
-    )
-    forced_keys = forced_ct_keys(ms)
-
-    # Pass Anthropic thinking config to chat template (except forced keys)
-    if request.thinking and "enable_thinking" not in forced_keys:
-        if thinking_type in ("enabled", "adaptive"):
-            if merged.get("enable_thinking") is not False:
-                merged["enable_thinking"] = True
-        elif thinking_type == "disabled":
-            merged["enable_thinking"] = False
-        # MiniMax M3 templates have a separate adaptive thinking_mode.
-        if (
-            thinking_type == "adaptive"
-            and "thinking_mode" not in forced_keys
-            and getattr(entry, "config_model_type", None) in MINIMAX_M3_MODEL_TYPES
-        ):
-            merged.setdefault("thinking_mode", "adaptive")
-    return merged
-
-
 async def _prepare_anthropic_prompt(
     request: AnthropicMessagesRequest,
     engine: BaseEngine,
@@ -7957,8 +7918,32 @@ async def _prepare_anthropic_prompt(
     ms = get_model_settings_for_request(request.model)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
+    effort = request.output_config.effort if request.output_config else None
+    if getattr(request.thinking, "type", None) == "disabled":
+        effort = None
+    merged_ct_kwargs = merge_chat_template_request_kwargs(
+        ms,
+        merge_reasoning_effort_chat_template_kwargs(
+            request.chat_template_kwargs, effort
+        ),
+    )
+    forced_keys = forced_ct_keys(ms)
     _entry = get_engine_pool().get_entry(resolved_model)
-    merged_ct_kwargs = _merge_anthropic_chat_template_kwargs(request, ms, _entry)
+
+    if hasattr(request, "thinking") and request.thinking:
+        if "enable_thinking" not in forced_keys:
+            thinking_type = getattr(request.thinking, "type", None)
+            if thinking_type in ("enabled", "adaptive"):
+                merged_ct_kwargs["enable_thinking"] = True
+            elif thinking_type == "disabled":
+                merged_ct_kwargs["enable_thinking"] = False
+            if (
+                thinking_type == "adaptive"
+                and "thinking_mode" not in forced_keys
+                and getattr(_entry, "config_model_type", None)
+                in MINIMAX_M3_MODEL_TYPES
+            ):
+                merged_ct_kwargs.setdefault("thinking_mode", "adaptive")
 
     logger.debug(
         f"Tool result truncation config: max_tokens={max_tool_result_tokens}, "

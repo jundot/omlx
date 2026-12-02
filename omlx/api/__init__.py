@@ -85,7 +85,6 @@ from .anthropic_models import (
     AnthropicTool,
     ToolChoice,
     ThinkingConfig,
-    OutputConfig,
     # Request/Response
     MessagesRequest as AnthropicMessagesRequest,
     MessagesResponse as AnthropicMessagesResponse,
@@ -216,7 +215,6 @@ __all__ = [
     "AnthropicTool",
     "ToolChoice",
     "ThinkingConfig",
-    "OutputConfig",
     "AnthropicMessagesRequest",
     "AnthropicMessagesResponse",
     "AnthropicUsage",

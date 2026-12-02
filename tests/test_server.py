@@ -1637,16 +1637,6 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
     "output_config, thinking, expected",
     [
         ({"effort": "xhigh"}, None, {"reasoning_effort": "xhigh"}),
-        (
-            {"effort": "xhigh"},
-            {"type": "enabled"},
-            {"reasoning_effort": "xhigh", "enable_thinking": True},
-        ),
-        (
-            {"effort": "none"},
-            {"type": "adaptive"},
-            {"reasoning_effort": "none", "enable_thinking": False},
-        ),
         ({"effort": "high"}, {"type": "disabled"}, {"enable_thinking": False}),
     ],
 )
