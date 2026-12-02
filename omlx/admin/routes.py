@@ -55,6 +55,10 @@ from ..engine.splash import (
 from ..engine.splash import (
     scan_ssd_cache as scan_splash_ssd_cache,
 )
+from ..engine.transformers_engine import (
+    TRANSFORMERS_ENGINE,
+    transformers_engine_problem,
+)
 from ..exceptions import (
     InsufficientMemoryError,
     ModelBusyError,
@@ -3502,15 +3506,20 @@ async def update_model_settings(
         # Check only a change: a client may resend the stored value, and a
         # launcher or draft removed later must not block other fields.
         if engine_id is not None and engine_id != current_settings.external_engine:
-            if engine_id not in EXTERNAL_ENGINES:
+            if engine_id == TRANSFORMERS_ENGINE:
+                reason = transformers_engine_problem(entry.engine_type)
+                if reason:
+                    raise HTTPException(status_code=400, detail=reason)
+            elif engine_id not in EXTERNAL_ENGINES:
                 raise HTTPException(
                     status_code=400, detail=f"Unknown external engine: {engine_id}"
                 )
-            target, reason = await asyncio.to_thread(
-                engine_pool.splash_target, model_id, current_settings
-            )
-            if target is None:
-                raise HTTPException(status_code=400, detail=reason)
+            else:
+                target, reason = await asyncio.to_thread(
+                    engine_pool.splash_target, model_id, current_settings
+                )
+                if target is None:
+                    raise HTTPException(status_code=400, detail=reason)
         current_settings.external_engine = engine_id
     # DFlash settings
     if "dflash_enabled" in sent:

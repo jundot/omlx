@@ -1055,7 +1055,7 @@ class MLXEmbeddingModel:
         rows: list[list[float]] = []
         total_tokens: int | None = 0
         for batch in batches:
-            embeddings_array, batch_tokens = self._embed_batch(
+            batch_rows, batch_tokens = self._embed_batch(
                 processor,
                 [normalized_inputs[i] for i in batch],
                 max_length,
@@ -1063,10 +1063,8 @@ class MLXEmbeddingModel:
                 truncation,
                 uses_custom_embedding_inputs,
             )
-            # Evaluate per batch so peak memory stays at one batch.
-            mx.eval(embeddings_array)
             positions.extend(batch)
-            rows.extend(embeddings_array.tolist())
+            rows.extend(batch_rows)
             if total_tokens is not None and batch_tokens is not None:
                 total_tokens += batch_tokens
             else:
@@ -1106,7 +1104,7 @@ class MLXEmbeddingModel:
         padding: bool,
         truncation: bool,
         uses_custom_embedding_inputs: bool,
-    ) -> tuple[mx.array, int | None]:
+    ) -> tuple[list[list[float]], int | None]:
         """Run one padded batch and return its embeddings and token count."""
         embeddings_array = None
         total_tokens: int | None = None
@@ -1205,7 +1203,8 @@ class MLXEmbeddingModel:
                     )
                 embeddings_array = self._extract_embeddings_array(outputs, eager_mask)
 
-        return embeddings_array, total_tokens
+        mx.eval(embeddings_array)
+        return embeddings_array.tolist(), total_tokens
 
     def _count_tokens(
         self,

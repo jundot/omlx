@@ -87,6 +87,10 @@ Run `python -m pytest -q tests/test_cli.py tests/test_integrations.py` to check 
 
 Run `python -m pytest -q tests/test_modernbert_attention.py tests/test_embedding.py tests/test_mlx_embeddings_compat.py` to check finite padded attention, single-input equivalence, local-window masking, and embedding integration. The attention regression covers fp16, bf16, and fp32 at lengths around the affected SDPA tile boundaries.
 
+# Transformers engine tests
+
+Run `python -m pytest -q tests/test_transformers_engine.py` for embedding and reranker models served by Transformers on PyTorch MPS. Tiny random XLM-RoBERTa and Qwen3 checkpoints written to a temporary folder check that embeddings, token counts and rerank scores match the MLX engine on the same checkpoint. These cases skip when PyTorch with MPS is missing. Two more cases check that only embedding and reranker models accept the engine setting, and that a load without PyTorch fails with the reason instead of running on MLX. No model download is required.
+
 # GGUF model tests
 
 Run `python -m pytest -q tests/test_model_discovery.py tests/test_splash_engine.py tests/test_hf_downloader.py -k "gguf or Gguf or nvfp4 or FileSelection or splash_package"` for GGUF models, Splash's checkpoint checks and file-selection downloads. The `write_gguf` fixture in `tests/conftest.py` writes a GGUF header with given metadata, so discovery, the generated model folder and its derived tokenizer, Splash's checks, and per-file deletion run without a model download.

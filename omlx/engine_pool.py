@@ -53,6 +53,10 @@ from .engine.splash import (
 )
 from .engine.sts import STSEngine
 from .engine.stt import STTEngine
+from .engine.transformers_engine import (
+    TRANSFORMERS_ENGINE,
+    transformers_engine_problem,
+)
 from .engine.tts import TTSEngine
 from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
@@ -2402,12 +2406,14 @@ class EnginePool:
     def external_engine_id(
         self, model_id: str, model_settings: object | None
     ) -> str | None:
-        """The external engine that serves ``model_id``, else None.
+        """The out-of-process engine that serves ``model_id``, else None.
 
         A GGUF, which no in-process engine loads, falls back to the default
         external engine when its settings pick none.
         """
         engine_id = getattr(model_settings, "external_engine", None)
+        if engine_id == TRANSFORMERS_ENGINE:
+            return None
         if engine_id:
             return engine_id
         entry = self._entries.get(model_id)
@@ -2443,6 +2449,22 @@ class EnginePool:
                 entry.model_id, f"Splash cannot serve '{entry.model_id}': {reason}"
             )
         return target
+
+    def _uses_transformers(
+        self,
+        entry: EngineEntry,
+        model_settings: object | None,
+        effective_type: str,
+    ) -> bool:
+        if getattr(model_settings, "external_engine", None) != TRANSFORMERS_ENGINE:
+            return False
+        problem = transformers_engine_problem(effective_type)
+        if problem:
+            raise ModelLoadingError(
+                entry.model_id,
+                f"Transformers cannot serve '{entry.model_id}': {problem}",
+            )
+        return True
 
     def _external_engine_for(
         self,
@@ -3042,6 +3064,7 @@ class EnginePool:
             # Without a Splash target the size below falls back to the files'
             # in-process footprint, so report why Splash cannot serve first.
             self._selected_splash_target(entry, load_settings, entry.engine_type)
+            self._uses_transformers(entry, load_settings, entry.engine_type)
             admission_size = self._entry_runtime_resident_size(
                 entry,
                 load_settings,
@@ -4355,6 +4378,12 @@ class EnginePool:
 
             # An external engine replaces every in-process engine.
             engine = self._external_engine_for(entry, model_settings, effective_type)
+            transformers = self._uses_transformers(
+                entry, model_settings, effective_type
+            )
+            if transformers:
+                # mlx: mx.get_active_memory() does not count PyTorch MPS buffers.
+                entry.runtime_settle_size = 0
             deployment = deployment if effective_type in _CLUSTER_ENGINE_TYPES else None
             # Decision models never decode, so speculative decoding settings
             # saved for the same checkpoint do not apply.
@@ -4454,11 +4483,13 @@ class EnginePool:
                         audio_max_seconds=getattr(
                             model_settings, "embedding_audio_max_seconds", None
                         ),
+                        transformers=transformers,
                     )
                 elif effective_type == "reranker":
                     engine = RerankerEngine(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
+                        transformers=transformers,
                     )
                 elif effective_type == "decision":
                     engine = DecisionEngine(

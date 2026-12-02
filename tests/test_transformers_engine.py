@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi import HTTPException
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import (
+    PreTrainedTokenizerFast,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+    XLMRobertaConfig,
+    XLMRobertaForSequenceClassification,
+    XLMRobertaModel,
+)
+
+from omlx.admin import routes as admin_routes
+from omlx.engine import transformers_engine
+from omlx.engine.embedding import EmbeddingEngine
+from omlx.engine.reranker import RerankerEngine
+from omlx.engine.transformers_engine import transformers_engine_problem
+from omlx.engine_pool import EngineEntry, EnginePool
+from omlx.exceptions import ModelLoadingError
+from omlx.model_settings import ModelSettings
+
+needs_mps = pytest.mark.skipif(
+    bool(transformers_engine_problem("embedding"))
+    or not transformers_engine.torch.backends.mps.is_available(),
+    reason="needs PyTorch with MPS",
+)
+
+_WORDS = ["<s>", "<pad>", "</s>", "<unk>", "yes", "no", "the", "cat", "sat", "on"]
+_WORDS += ["a", "mat", "dog", "ran", "far", "away", "query", "document"]
+
+
+def _pool(tmp_path: Path) -> EnginePool:
+    pool = EnginePool()
+    for model_id, kind in (("emb", "embedding"), ("rr", "reranker"), ("llm", "llm")):
+        path = tmp_path / model_id
+        path.mkdir()
+        (path / "config.json").write_text("{}")
+        pool._entries[model_id] = EngineEntry(
+            model_id=model_id,
+            model_path=str(path),
+            model_type=kind,
+            engine_type="batched" if kind == "llm" else kind,
+            estimated_size=1,
+        )
+    return pool
+
+
+async def _put_engine(pool: EnginePool, model_id: str, engine_id: str) -> str:
+    manager = MagicMock()
+    manager.get_settings.return_value = ModelSettings()
+    with (
+        patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+        patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+        patch.object(admin_routes, "_get_server_state", return_value=MagicMock()),
+    ):
+        await admin_routes.update_model_settings(
+            model_id,
+            admin_routes.ModelSettingsRequest(external_engine=engine_id),
+            is_admin=True,
+        )
+    return manager.set_settings.call_args.args[1].external_engine
+
+
+async def test_settings_pick_transformers_for_embedding_and_reranker_only(
+    tmp_path, monkeypatch
+):
+    pool = _pool(tmp_path)
+    monkeypatch.setattr(transformers_engine, "torch", SimpleNamespace(__version__="2"))
+
+    assert await _put_engine(pool, "emb", "transformers") == "transformers"
+    assert await _put_engine(pool, "rr", "transformers") == "transformers"
+    with pytest.raises(HTTPException, match="embedding and reranker models only"):
+        await _put_engine(pool, "llm", "transformers")
+
+    monkeypatch.setattr(transformers_engine, "torch", None)
+    with pytest.raises(HTTPException, match="needs the PyTorch runtime"):
+        await _put_engine(pool, "emb", "transformers")
+
+
+async def test_load_without_pytorch_fails_instead_of_falling_back_to_mlx(
+    tmp_path, monkeypatch
+):
+    pool = _pool(tmp_path)
+    pool._settings_manager = MagicMock()
+    pool._settings_manager.get_settings.return_value = ModelSettings(
+        external_engine="transformers"
+    )
+    monkeypatch.setattr(transformers_engine, "torch", None)
+
+    with pytest.raises(ModelLoadingError, match="needs the PyTorch runtime"):
+        await pool.get_engine("emb")
+
+
+def _write_tokenizer(path: Path, **kwargs: str) -> None:
+    backend = Tokenizer(
+        models.WordLevel({w: i for i, w in enumerate(_WORDS)}, unk_token="<unk>")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<s>",
+        pad_token="<pad>",
+        eos_token="</s>",
+        unk_token="<unk>",
+        model_max_length=64,
+        **kwargs,
+    ).save_pretrained(path)
+
+
+def _xlm_roberta(path: Path, model_class: type, **config: int) -> Path:
+    model_class(
+        XLMRobertaConfig(
+            vocab_size=len(_WORDS),
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            intermediate_size=64,
+            max_position_embeddings=66,
+            pad_token_id=1,
+            **config,
+        )
+    ).save_pretrained(path)
+    _write_tokenizer(path)
+    return path
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    return dot / math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
+
+
+@needs_mps
+async def test_embeddings_match_the_mlx_engine(tmp_path):
+    path = _xlm_roberta(tmp_path / "tiny-embed", XLMRobertaModel)
+    (path / "1_Pooling").mkdir()
+    (path / "1_Pooling" / "config.json").write_text(
+        json.dumps({"pooling_mode_mean_tokens": True})
+    )
+    texts = ["the cat sat on a mat", "dog", "a dog ran far away " * 20]
+
+    outputs = []
+    for transformers in (False, True):
+        engine = EmbeddingEngine(str(path), batch_size=2, transformers=transformers)
+        await engine.start()
+        outputs.append(await engine.embed(texts))
+        await engine.stop()
+
+    mlx, hf = outputs
+    assert (hf.dimensions, hf.total_tokens) == (mlx.dimensions, mlx.total_tokens)
+    for a, b in zip(mlx.embeddings, hf.embeddings):
+        assert _cosine(a, b) > 0.9999
+
+
+@needs_mps
+async def test_rerank_matches_the_mlx_engine(tmp_path):
+    classifier = _xlm_roberta(
+        tmp_path / "tiny-classifier",
+        XLMRobertaForSequenceClassification,
+        num_labels=1,
+    )
+    causal = tmp_path / "tiny-reranker"
+    Qwen3ForCausalLM(
+        Qwen3Config(
+            vocab_size=len(_WORDS),
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            max_position_embeddings=256,
+            tie_word_embeddings=False,
+        )
+    ).save_pretrained(causal)
+    _write_tokenizer(
+        causal,
+        chat_template=(
+            "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n"
+            "{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"
+        ),
+    )
+    documents = ["the cat sat on a mat", "a dog ran far away", "dog", "the mat"]
+
+    for path in (classifier, causal):
+        outputs = []
+        for transformers in (False, True):
+            engine = RerankerEngine(str(path), transformers=transformers)
+            await engine.start()
+            outputs.append(await engine.rerank("query cat", documents))
+            await engine.stop()
+
+        mlx, hf = outputs
+        assert hf.scores == pytest.approx(mlx.scores, abs=1e-4)
