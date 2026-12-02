@@ -136,6 +136,46 @@ def test_dflash_taps_map_to_final_applications_when_repeated():
     assert [s.map_physical_to_final(p) for p in (5, 15, 25, 35, 45)] == [5, 15, 73, 83, 93]
 
 
+# -- visit plan (the host's single contract) ------------------------------------
+
+
+def test_flash_plan_is_ninety_six_visits_with_the_core_repeated():
+    plan = _flash().plan()
+    assert len(plan) == 96
+    assert [v.weight_layer for v in plan] == [_flash().weight_layer(a) for a in range(96)]
+    # visits are contiguous in app index
+    assert [v.app for v in plan] == list(range(96))
+
+
+def test_visit_carries_the_full_boundary_flags_at_a_pass_start():
+    v = _flash().visit(32)  # first layer of pass 1
+    assert v.weight_layer == 16 and v.pass_index == 1 and v.use_adapter
+    assert v.workspace_entry and v.rem_index == 2  # T-1-p = 4-1-1
+    assert not v.saves_m_prev and v.coda_index is None
+
+
+def test_visit_flags_the_core_end_stream_save():
+    v = _flash().visit(31)  # last core layer of pass 0
+    assert not v.use_adapter and v.saves_m_prev and not v.workspace_entry
+
+
+def test_coda_visit_names_its_ungated_slot():
+    v = _flash().visit(80)
+    assert v.coda_index == 0 and not v.use_adapter and v.weight_layer == 32
+
+
+def test_rem_index_counts_down_with_the_pass():
+    s = _flash()
+    assert [s.rem_index(p) for p in range(s.num_passes)] == [3, 2, 1, 0]
+
+
+def test_stock_plan_is_the_plain_forty_seven_layer_forward():
+    plan = _stock().plan()
+    assert [v.weight_layer for v in plan] == list(range(48))
+    assert not any(v.use_adapter or v.workspace_entry or v.runs_loop_cd or v.saves_m_prev or v.saves_anchor for v in plan)
+    assert all(v.coda_index is None for v in plan)
+
+
 # -- T=1 reduces to the plain stock forward ------------------------------------
 
 

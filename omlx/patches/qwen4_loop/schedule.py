@@ -18,6 +18,8 @@ The three spans are, per the PR header:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from .loader import LoopConfig
 
 # Qwen4ExpLayout constants (runtime/model/Qwen4Exp.hpp).
@@ -155,8 +157,73 @@ class LoopSchedule:
         idx = app - (self.core_start + self._core_span)
         return idx if idx < self.config.coda_lora_layers else None
 
+    def rem_index(self, pass_index: int) -> int:
+        """The remaining-pass count used to gate ``b_eff`` on a core visit.
+
+        Splash gated ``b_eff`` by a pass index and a remaining index; the .cpp is
+        no longer retrievable, so this is the pinned contract: the number of
+        passes still to run *after* ``pass_index`` (``T-1-pass``). Row-clamping to
+        the ``rem_delta`` height stays in :func:`fold_b_eff`, so out-of-range
+        never reads out of bounds.
+        """
+        return max(0, self.num_passes - 1 - pass_index)
+
+    def visit(self, app: int) -> "Visit":
+        """The full action set the host applies at application ``app``.
+
+        This is the single contract between :mod:`schedule` and the forward host:
+        one call gives every decision, so the host contains no schedule logic of
+        its own to get wrong.
+        """
+        return Visit(
+            app=app,
+            weight_layer=self.weight_layer(app),
+            pass_index=self.pass_index(app),
+            use_adapter=self.uses_core_adapter(app),
+            rem_index=self.rem_index(self.pass_index(app)),
+            workspace_entry=self.runs_workspace_entry(app),
+            saves_anchor=self.saves_anchor(app),
+            saves_m_prev=self.saves_m_prev(app),
+            runs_loop_cd=self.runs_loop_cd(app),
+            saves_cd_ref=self.saves_cd_ref(app),
+            coda_index=self.coda_index(app),
+        )
+
+    def plan(self) -> list["Visit"]:
+        """The full ordered list of visits the host runs, ``applications`` long.
+
+        T=1 gives ``[0..47]`` straight (the stock forward: every weight layer once,
+        no adapter/workspace/loop_cd). T>1 repeats the core span and raises the
+        boundary flags where the schedule says so. The host holds no schedule
+        logic; it just iterates this plan.
+        """
+        return [self.visit(app) for app in range(self.applications)]
+
     def map_physical_to_final(self, physical_layer: int) -> int:
         """Remap a physical draft-tap layer to its final application index."""
         if physical_layer < self.core_start:
             return physical_layer
         return physical_layer + self.extra_passes * self.core_count
+
+
+@dataclass(frozen=True)
+class Visit:
+    """Everything the host must decide for one application (layer visit).
+
+    ``weight_layer`` is the (repeating) weight layer to run; the boolean flags
+    say whether to fold+add the LoRA adapter, run the workspace entry, save the
+    anchor / m_prev / contrastive reference, apply the contrastive exit, and
+    ``coda_index`` is the ungated coda-LoRA slot or ``None``.
+    """
+
+    app: int
+    weight_layer: int
+    pass_index: int
+    use_adapter: bool
+    rem_index: int
+    workspace_entry: bool
+    saves_anchor: bool
+    saves_m_prev: bool
+    runs_loop_cd: bool
+    saves_cd_ref: bool
+    coda_index: int | None
