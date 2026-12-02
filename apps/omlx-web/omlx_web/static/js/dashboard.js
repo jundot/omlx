@@ -5083,8 +5083,6 @@
                 }
             },
 
-            // Rolling average of combined throughput across all live streams.
-            // Only non-zero samples count so idle time doesn't dilute it.
             recordThroughputSample() {
                 const now = Date.now();
                 let gen = 0;
