@@ -1530,9 +1530,11 @@ class EnginePool:
         self, entry: EngineEntry, runtime_settings: object | None
     ) -> str | None:
         """Return the draft these settings need on the loaded engine."""
-        if not hasattr(
-            entry.engine, "specprefill_draft_path"
-        ) or self._entry_is_diffusion_model(entry):
+        if (
+            not hasattr(entry.engine, "specprefill_draft_path")
+            or isinstance(entry.engine, TransformersLLMEngine)
+            or self._entry_is_diffusion_model(entry)
+        ):
             return None
         settings = runtime_settings
         if settings is None and self._settings_manager is not None:

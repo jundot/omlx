@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 import base64
+import functools
 import io
 import json
 import math
@@ -11,9 +13,11 @@ import numpy as np
 import pytest
 from fastapi import HTTPException
 from PIL import Image
+from safetensors.torch import save_file
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
     AutoConfig,
+    AutoModel,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
     AutoTokenizer,
@@ -28,7 +32,8 @@ from transformers import (
 )
 
 from omlx.admin import routes as admin_routes
-from omlx.engine import transformers_engine
+from omlx.cache import transformers_cache
+from omlx.engine import transformers_engine, transformers_llm
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
 from omlx.engine.transformers_llm import TransformersLLMEngine, _sample
@@ -40,6 +45,7 @@ from omlx.request import SamplingParams
 from omlx.scheduler import SchedulerConfig
 from omlx.settings import GlobalSettings
 from omlx.torch_runtime import torch_runtime
+from tests.test_transformers_cache import TINY_MODELS
 
 needs_torch = pytest.mark.skipif(
     transformers_engine.pytorch_version() is None, reason="needs PyTorch"
@@ -212,13 +218,69 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
 
 
-@needs_mps
-async def test_embeddings_match_the_mlx_engine(tmp_path):
-    path = _xlm_roberta(tmp_path / "tiny-embed", XLMRobertaModel)
+def _mean_pooled_xlm_roberta(path: Path) -> Path:
+    _xlm_roberta(path, XLMRobertaModel)
     (path / "1_Pooling").mkdir()
     (path / "1_Pooling" / "config.json").write_text(
         json.dumps({"pooling_mode_mean_tokens": True})
     )
+    return path
+
+
+def _gemma_with_dense_modules(path: Path) -> Path:
+    torch = transformers_engine.torch
+    torch.manual_seed(0)
+    config = AutoConfig.for_model(
+        "gemma3_text",
+        vocab_size=len(_WORDS),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        max_position_embeddings=64,
+        use_bidirectional_attention=True,
+    )
+    AutoModel.from_config(config).save_pretrained(path)
+    _write_tokenizer(path)
+    modules = ["Transformer", "Pooling", "Dense", "Dense", "Normalize"]
+    (path / "modules.json").write_text(
+        json.dumps(
+            [
+                {
+                    "path": f"{i}_{kind}" if i else "",
+                    "type": f"sentence_transformers.models.{kind}",
+                }
+                for i, kind in enumerate(modules)
+            ]
+        )
+    )
+    for name, (n_in, n_out) in (("2_Dense", (32, 128)), ("3_Dense", (128, 32))):
+        (path / name).mkdir()
+        (path / name / "config.json").write_text(
+            json.dumps(
+                {
+                    "in_features": n_in,
+                    "out_features": n_out,
+                    "bias": False,
+                    "activation_function": "torch.nn.modules.linear.Identity",
+                }
+            )
+        )
+        save_file(
+            {"linear.weight": torch.randn(n_out, n_in) / math.sqrt(n_in)},
+            str(path / name / "model.safetensors"),
+        )
+    return path
+
+
+@needs_mps
+@pytest.mark.parametrize(
+    "checkpoint", [_mean_pooled_xlm_roberta, _gemma_with_dense_modules]
+)
+async def test_embeddings_match_the_mlx_engine(tmp_path, checkpoint):
+    path = checkpoint(tmp_path / "tiny-embed")
     texts = ["the cat sat on a mat", "dog", "a dog ran far away " * 20]
 
     outputs = []
@@ -234,14 +296,7 @@ async def test_embeddings_match_the_mlx_engine(tmp_path):
         assert _cosine(a, b) > 0.9999
 
 
-@needs_mps
-async def test_rerank_matches_the_mlx_engine(tmp_path):
-    classifier = _xlm_roberta(
-        tmp_path / "tiny-classifier",
-        XLMRobertaForSequenceClassification,
-        num_labels=1,
-    )
-    causal = tmp_path / "tiny-reranker"
+def _tiny_qwen3(path: Path) -> Path:
     Qwen3ForCausalLM(
         Qwen3Config(
             vocab_size=len(_WORDS),
@@ -254,14 +309,25 @@ async def test_rerank_matches_the_mlx_engine(tmp_path):
             max_position_embeddings=256,
             tie_word_embeddings=False,
         )
-    ).save_pretrained(causal)
+    ).save_pretrained(path)
     _write_tokenizer(
-        causal,
+        path,
         chat_template=(
             "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n"
             "{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"
         ),
     )
+    return path
+
+
+@needs_mps
+async def test_rerank_matches_the_mlx_engine(tmp_path):
+    classifier = _xlm_roberta(
+        tmp_path / "tiny-classifier",
+        XLMRobertaForSequenceClassification,
+        num_labels=1,
+    )
+    causal = _tiny_qwen3(tmp_path / "tiny-reranker")
     documents = ["the cat sat on a mat", "a dog ran far away", "dog", "the mat"]
 
     for path in (classifier, causal):
@@ -276,30 +342,23 @@ async def test_rerank_matches_the_mlx_engine(tmp_path):
         assert hf.scores == pytest.approx(mlx.scores, abs=1e-4)
 
 
-@needs_mps
-async def test_llm_restores_its_prefix_cache_with_identical_output(tmp_path):
+def _tiny_causal_lm(path: Path, model_type: str, **overrides: object) -> Path:
     torch = transformers_engine.torch
     torch.manual_seed(0)
     config = AutoConfig.for_model(
-        "qwen3_5_text",
-        vocab_size=len(_WORDS),
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=4,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=16,
-        linear_num_key_heads=2,
-        linear_num_value_heads=2,
-        linear_key_head_dim=8,
-        linear_value_head_dim=8,
-        linear_conv_kernel_dim=4,
-        full_attention_interval=2,
+        model_type,
         initializer_range=1.0,
+        **{**TINY_MODELS[model_type], "vocab_size": len(_WORDS), **overrides},
     )
-    path = tmp_path / "tiny-gdn"
     AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16).save_pretrained(path)
     _write_tokenizer(path)
+    return path
+
+
+@needs_mps
+async def test_llm_restores_its_prefix_cache_with_identical_output(tmp_path):
+    torch = transformers_engine.torch
+    path = _tiny_causal_lm(tmp_path / "tiny-gdn", "qwen3_5_text")
     prompt = torch.randint(len(_WORDS), (2100,)).tolist()
     scheduler_config = SchedulerConfig(
         paged_ssd_cache_dir=str(tmp_path / "cache"), gdn_ssd_split_enabled=True
@@ -319,6 +378,143 @@ async def test_llm_restores_its_prefix_cache_with_identical_output(tmp_path):
 
     assert [cached for cached, _ in runs] == [0, 2099, 2099, 2099]
     assert [tokens for _, tokens in runs] == [runs[0][1]] * 4
+
+
+@needs_mps
+@pytest.mark.parametrize(
+    "model_type, overrides",
+    [
+        ("glm_moe_dsa", {}),
+        ("minimax_m3_vl_text", {}),
+        (
+            "qwen4_exp_text",
+            {"layer_types": ["indexed_attention"] * 4, "ple_layer_ids": []},
+        ),
+    ],
+)
+async def test_sliceable_caches_resume_an_exact_block_hit(
+    tmp_path, model_type, overrides
+):
+    path = _tiny_causal_lm(tmp_path / "tiny", model_type, **overrides)
+    prompt = transformers_engine.torch.randint(len(_WORDS), (600,)).tolist()
+    params = SamplingParams(max_tokens=8, temperature=0.0, ignore_eos=True)
+    cache = SchedulerConfig(
+        paged_ssd_cache_dir=str(tmp_path / "cache"), prefill_step_size=511
+    )
+
+    outputs = []
+    for scheduler_config, prompts in (
+        (cache, (prompt, prompt[:512])),
+        (None, (prompt[:512],)),
+    ):
+        engine = TransformersLLMEngine(str(path), scheduler_config=scheduler_config)
+        await engine.start()
+        for tokens in prompts:
+            outputs.append(
+                await engine._engine.generate(prompt=tokens, sampling_params=params)
+            )
+        await engine.stop()
+
+    first, hit, cold = outputs
+    assert (first.cached_tokens, hit.cached_tokens) == (0, 511)
+    assert hit.output_token_ids == cold.output_token_ids
+
+
+@needs_mps
+@pytest.mark.parametrize(
+    "checkpoint",
+    [_tiny_qwen3, functools.partial(_tiny_causal_lm, model_type="qwen3_5_text")],
+    ids=["store", "snapshot"],
+)
+async def test_a_failed_request_or_cache_store_leaves_other_requests_running(
+    tmp_path, monkeypatch, checkpoint
+):
+    path = checkpoint(tmp_path / "tiny")
+    engine = TransformersLLMEngine(
+        str(path),
+        scheduler_config=SchedulerConfig(paged_ssd_cache_dir=str(tmp_path / "cache")),
+    )
+    await engine.start()
+    runner = engine._engine.engine.runner
+    forward = runner._forward
+
+    def forward_failing_bad(seq, ids):
+        if seq.request.request_id == "bad":
+            raise RuntimeError("forward failed")
+        return forward(seq, ids)
+
+    def export_failing(*args, **kwargs):
+        raise ValueError("export failed")
+
+    monkeypatch.setattr(runner, "_forward", forward_failing_bad)
+    monkeypatch.setattr(transformers_llm, "export_cache_states", export_failing)
+    params = SamplingParams(max_tokens=8, temperature=0.0, ignore_eos=True, stop=[""])
+    outputs = await asyncio.gather(
+        *(
+            engine._engine.generate(
+                prompt=[4, 5, 6, 7], sampling_params=params, request_id=request_id
+            )
+            for request_id in ("a", "bad", "b")
+        ),
+        return_exceptions=True,
+    )
+    await engine.stop()
+
+    a, bad, b = outputs
+    assert isinstance(bad, Exception) and "forward failed" in str(bad)
+    assert [(o.finish_reason, len(o.output_token_ids)) for o in (a, b)] == [
+        ("length", 8),
+        ("length", 8),
+    ]
+
+
+@needs_mps
+async def test_llm_without_prefix_cache_skips_the_cache_layout_check(
+    tmp_path, monkeypatch
+):
+    path = _tiny_qwen3(tmp_path / "tiny")
+    monkeypatch.delitem(transformers_cache._LAYER_PARTS, "DynamicLayer")
+
+    engine = TransformersLLMEngine(str(path))
+    await engine.start()
+    output = await engine._engine.generate(
+        prompt=[4, 5, 6],
+        sampling_params=SamplingParams(max_tokens=4, temperature=0.0, ignore_eos=True),
+    )
+    await engine.stop()
+
+    assert len(output.output_token_ids) == 4
+
+
+@needs_mps
+async def test_engine_pool_sees_transformers_requests_and_skips_specprefill(
+    tmp_path,
+):
+    path = _tiny_qwen3(tmp_path / "tiny")
+    engine = TransformersLLMEngine(str(path))
+    await engine.start()
+    entry = EngineEntry(
+        model_id="llm",
+        model_path=str(path),
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1,
+    )
+    entry.engine = engine
+    pool = EnginePool()
+    core = engine._engine.engine
+    request_id = await core.add_request(
+        [4, 5, 6], SamplingParams(max_tokens=64, ignore_eos=True)
+    )
+    busy = pool._entry_has_scheduler_work(entry)
+    await core.abort_request(request_id)
+    draft = pool._wanted_specprefill_draft(
+        entry, ModelSettings(specprefill_enabled=True, specprefill_draft_model="d")
+    )
+    same_view = engine.scheduler is engine.scheduler
+    await engine.stop()
+
+    assert busy and draft is None and same_view
 
 
 @needs_mps

@@ -21,9 +21,9 @@ from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
+import transformers
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 from mlx_lm.utils import load_config, load_tokenizer
 from PIL import Image
@@ -36,7 +36,6 @@ from transformers import (
     PreTrainedModel,
     ProcessorMixin,
 )
-from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
 
 from ..adapter.output_parser import detect_output_parser, repair_tool_parser
@@ -49,6 +48,7 @@ from ..cache.stats import PrefixCacheStats
 from ..cache.transformers_cache import (
     CacheLayout,
     describe_cache_layout,
+    empty_cache_factory,
     export_cache_states,
     import_cache_states,
     numerics_revision,
@@ -73,7 +73,11 @@ from ..scheduler import (
     _BoundarySnapshotProvider,
     _output_tokens_cacheable,
     _ThinkTracker,
+    junction_end,
+    opened_think_end,
+    paged_cache_block_size,
     select_boundary_terminal,
+    system_prefix_end,
 )
 from ..utils.image import extract_images_from_messages, image_hash_prefixes
 from ..utils.metal_sync import _mx_buffer_access_lock
@@ -112,17 +116,6 @@ def _log_store_failure(request_id: str, future: Future) -> None:
         )
 
 
-def _cache_block_size(layout: CacheLayout, config: SchedulerConfig) -> int:
-    probe = Scheduler.__new__(Scheduler)
-    probe.model = SimpleNamespace(make_cache=layout.make_cache, model_type="")
-    probe.config = copy.copy(config)
-    probe._qwen35_prefill_floor = 0
-    probe._qwen4_wide_prefill_step = 0
-    probe._align_block_size_with_rotating_window()
-    probe._enlarge_block_size_for_arrays_cache()
-    return probe.config.paged_cache_block_size
-
-
 def _drain_to_mlx(states: list[dict[str, Any]]) -> list[dict[str, Any]]:
     converted = []
     while states:
@@ -134,25 +127,6 @@ def _encode_marker(tokenizer: TokenizerWrapper, text: str | None) -> tuple[int, 
     if not text:
         return ()
     return tuple(tokenizer.encode(text, add_special_tokens=False))
-
-
-def _opens_thinking(
-    prompt: list[int], start: tuple[int, ...], end: tuple[int, ...]
-) -> bool:
-    if not start:
-        return False
-    tail = list(prompt[-max(3, len(start) + 2) :])
-    for index in range(len(tail) - len(start), -1, -1):
-        if tuple(tail[index : index + len(start)]) == start:
-            after = tail[index + len(start) :]
-            return not (
-                end
-                and any(
-                    tuple(after[i : i + len(end)]) == end
-                    for i in range(len(after) - len(end) + 1)
-                )
-            )
-    return False
 
 
 def _sample(
@@ -303,7 +277,10 @@ class _PrefixCache:
             self.blocks._gdn_split_layout_supported(layout.layer_cache_types)
         )
         self.snapshots_needed = any(
-            name != "KVCache" for name in layout.layer_cache_types
+            not part.sliceable
+            for spec in layout.specs
+            if spec is not None
+            for part in spec.parts
         )
 
     def lookup(
@@ -560,6 +537,12 @@ class _TorchRunner:
             if parser is not None
             else (self._tokenizer.think_start or "") + "\n"
         )
+        self._think_pairs = {
+            self._tokenizer.convert_tokens_to_ids(start): (
+                self._tokenizer.convert_tokens_to_ids(end)
+            )
+            for start, end in (parser.thinking_marker_pairs if parser else ())
+        }
         self._incoming: deque[_Sequence] = deque()
         self._active: deque[_Sequence] = deque()
         self._aborts: set[str] = set()
@@ -601,11 +584,14 @@ class _TorchRunner:
         suffix = _encode_marker(self._tokenizer, request.generation_prompt_text)
         if 0 < len(suffix) < len(tokens) and tuple(tokens[-len(suffix) :]) == suffix:
             request.generation_prompt_start = len(tokens) - len(suffix)
-        if self.prefix_cache is not None and request.system_prefix_ids:
-            self._resolve_system_prefix_end(request)
-        request.needs_think_prefix = _opens_thinking(
-            tokens, self._think_start, self._think_end
+        if self.prefix_cache is not None:
+            request.system_prefix_end = system_prefix_end(
+                request, self.prefix_cache.block_size
+            )
+        think_end = opened_think_end(
+            tokens, self._think_start, self._think_end, self._think_pairs
         )
+        request.needs_think_prefix = think_end is not None
         seq = _Sequence(
             request,
             request.prompt if isinstance(request.prompt, _ImagePrompt) else None,
@@ -630,21 +616,11 @@ class _TorchRunner:
             seq.detokenizer.reset()
         if params.stop and params.stop_skips_reasoning and self._think_end:
             seq.think = _ThinkTracker(
-                self._think_start, self._think_end, request.needs_think_prefix
+                self._think_start,
+                think_end or self._think_end,
+                request.needs_think_prefix,
             )
         self._incoming.append(seq)
-
-    def _resolve_system_prefix_end(self, request: Request) -> None:
-        prefix = request.system_prefix_ids
-        tokens = request.prompt_token_ids
-        n = len(prefix)
-        if list(tokens[:n]) != list(prefix):
-            n = Scheduler._common_prefix_len(prefix, tokens)
-            if len(prefix) - n > 4:
-                return
-        limit = request.generation_prompt_start or len(tokens) - 1
-        if 0 < n < limit and n % self.prefix_cache.block_size:
-            request.system_prefix_end = n
 
     def abort(self, request_id: str) -> None:
         self._aborts.add(request_id)
@@ -664,7 +640,23 @@ class _TorchRunner:
             return []
         self._active.rotate(-1)
         seq = self._active[-1]
-        output = self._advance(seq)
+        try:
+            output = self._advance(seq)
+        except Exception as e:
+            logger.exception(
+                "Transformers engine request %s failed", seq.request.request_id
+            )
+            self._active.pop()
+            self._release(seq)
+            self._empty_cache_when_idle()
+            return [
+                RequestOutput(
+                    request_id=seq.request.request_id,
+                    finished=True,
+                    finish_reason="error",
+                    error=str(e),
+                )
+            ]
         if output is not None and output.finished:
             self._finish(seq)
             self._active.pop()
@@ -730,7 +722,16 @@ class _TorchRunner:
         if self.prefix_cache is None or not self.prefix_cache.snapshots_needed:
             return
         seq.snapshots = {}
-        request.junction_end = self._junction_end(request)
+        branch = max(
+            (
+                Scheduler._common_prefix_len(tokens, stored)
+                for stored in self._recent_stores
+            ),
+            default=0,
+        )
+        request.junction_end = junction_end(
+            request, branch, self.prefix_cache.block_size
+        )
         gen_start = request.generation_prompt_start
         if gen_start <= 0 or gen_start == seq.prefill_end:
             seq.end_tail = True
@@ -744,21 +745,6 @@ class _TorchRunner:
             ),
             None,
         )
-
-    def _junction_end(self, request: Request) -> int:
-        tokens = request.prompt_token_ids
-        branch = max(
-            (Scheduler._common_prefix_len(tokens, seq) for seq in self._recent_stores),
-            default=0,
-        )
-        limit = request.generation_prompt_start or len(tokens) - 1
-        if (
-            branch - request.cached_tokens < Scheduler._JUNCTION_MIN_TOKENS
-            or branch % self.prefix_cache.block_size == 0
-            or branch >= limit
-        ):
-            return 0
-        return branch
 
     def _forward(self, seq: _Sequence, ids: list[int]) -> torch.Tensor:
         start = seq.position
@@ -801,7 +787,9 @@ class _TorchRunner:
                 self.model.device
             )
             inputs["mm_encoder_outputs"] = {
-                "image": BaseModelOutputWithPooling(pooler_output=tuple(features))
+                "image": transformers.modeling_outputs.BaseModelOutputWithPooling(
+                    pooler_output=tuple(features)
+                )
             }
         return inputs
 
@@ -840,12 +828,18 @@ class _TorchRunner:
         request = seq.request
         if request.skip_cache_store or seq.position in seq.snapshots:
             return
-        host = export_cache_states(
-            seq.cache, self._layout, seq.position, include_kv=False
-        )
-        seq.snapshots[seq.position] = get_mlx_executor().submit(
-            self.prefix_cache.save_snapshot, request.request_id, seq.position, host
-        )
+        try:
+            host = export_cache_states(
+                seq.cache, self._layout, seq.position, include_kv=False
+            )
+            seq.snapshots[seq.position] = get_mlx_executor().submit(
+                self.prefix_cache.save_snapshot, request.request_id, seq.position, host
+            )
+        except (RuntimeError, ValueError) as e:
+            logger.warning(
+                "Prefix cache snapshot for %s failed: %s", request.request_id, e
+            )
+            request.skip_cache_store = True
 
     def _decode(self, seq: _Sequence) -> RequestOutput:
         request = seq.request
@@ -861,7 +855,7 @@ class _TorchRunner:
         token = _sample(
             logits,
             request.sampling_params,
-            (request.prompt_token_ids[-window:] + seq.sampled)[-window:],
+            (request.prompt_token_ids[-window:] + seq.sampled[-window:])[-window:],
             seq.generator,
         )
         seq.sampled.append(token)
@@ -939,7 +933,7 @@ class _TorchRunner:
         found = [
             pos
             for stop in seq.request.sampling_params.stop
-            if (pos := buffer.find(stop)) >= 0
+            if stop and (pos := buffer.find(stop)) >= 0
         ]
         if found:
             seq.held_text = ""
@@ -1001,7 +995,7 @@ class _TorchRunner:
             cuts = [
                 pos
                 for stop in request.sampling_params.stop
-                if (pos := request.output_text.find(stop, answer_start)) >= 0
+                if stop and (pos := request.output_text.find(stop, answer_start)) >= 0
             ]
             request.output_text = request.output_text[: min(cuts, default=None)]
         output.output_text = request.output_text
@@ -1015,7 +1009,13 @@ class _TorchRunner:
         elif request.skip_cache_store:
             self._release(seq)
         else:
-            self._store(seq)
+            try:
+                self._store(seq)
+            except (RuntimeError, ValueError) as e:
+                logger.warning(
+                    "Prefix cache store for %s failed: %s", request.request_id, e
+                )
+                self._release(seq)
         self._empty_cache_when_idle()
 
     def _store(self, seq: _Sequence) -> None:
@@ -1078,9 +1078,12 @@ class _TorchRunner:
         self.model = None
 
 
-class _EnforcerView:
+class _SchedulerView:
     def __init__(self, runner: _TorchRunner) -> None:
         self._runner = runner
+
+    def has_requests(self) -> bool:
+        return self._runner.has_work()
 
     @property
     def paged_ssd_cache_manager(self) -> PagedSSDCacheManager | None:
@@ -1106,6 +1109,7 @@ class TransformersEngineCore(EngineCore):
     def __init__(self, runner: _TorchRunner, config: EngineConfig) -> None:
         self.config = config
         self.runner = runner
+        self.scheduler_view = _SchedulerView(runner)
         self._engine_id = str(uuid.uuid4())
         self._owns_model = False
         self._closed = False
@@ -1326,11 +1330,12 @@ class TransformersLLMEngine(BatchedEngine):
         return None
 
     @property
-    def scheduler(self) -> _EnforcerView | None:
-        """Prefix-cache state for the process memory enforcer."""
+    def scheduler(self) -> _SchedulerView | None:
+        """Request and prefix-cache state for the engine pool and the process
+        memory enforcer."""
         if self._engine is None:
             return None
-        return _EnforcerView(self._engine.engine.runner)
+        return self._engine.engine.scheduler_view
 
     async def preflight_chat(
         self, messages: list[dict[str, Any]], *args: object, **kwargs: object
@@ -1466,13 +1471,18 @@ class TransformersLLMEngine(BatchedEngine):
 
     def _build_runner(self, config: SchedulerConfig) -> _TorchRunner:
         model = self._model
-        layout = describe_cache_layout(model)
-        mismatch = verify_cache_round_trip(model, layout, on_mlx_thread=_on_mlx_thread)
-        if mismatch is not None:
-            raise ValueError(
-                f"{model.config.model_type}: the prefix cache does not restore "
-                f"this model exactly ({mismatch})"
+        if config.paged_ssd_cache_dir:
+            layout = describe_cache_layout(model)
+            mismatch = verify_cache_round_trip(
+                model, layout, on_mlx_thread=_on_mlx_thread
             )
+            if mismatch is not None:
+                raise ValueError(
+                    f"{model.config.model_type}: the prefix cache does not restore "
+                    f"this model exactly ({mismatch})"
+                )
+        else:
+            layout = CacheLayout((), empty_cache_factory(model))
         runner = _TorchRunner(
             model,
             self._tokenizer,
@@ -1490,7 +1500,11 @@ class TransformersLLMEngine(BatchedEngine):
                     layout,
                     config,
                     self._model_name + _MODEL_NAME_SUFFIX,
-                    _cache_block_size(layout, config),
+                    paged_cache_block_size(
+                        layout.make_cache(),
+                        config.paged_cache_block_size,
+                        config.prefill_step_size,
+                    ),
                 )
             )
         return runner

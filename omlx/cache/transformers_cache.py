@@ -12,7 +12,7 @@ import functools
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -22,12 +22,13 @@ from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, RotatingKVCache
 from .type_handlers import SizedArraysCache
 from .type_registry import CacheTypeRegistry
 
+if TYPE_CHECKING:
+    from transformers import cache_utils as hf_cache
+
 try:
     import torch
-    from transformers import cache_utils as hf_cache
 except ImportError:
     torch = None
-    hf_cache = None
 
 MlxCache = KVCache | RotatingKVCache | ArraysCache | SizedArraysCache | CacheList
 HostStates = list[tuple["torch.Tensor", ...]]
@@ -284,13 +285,13 @@ class CacheLayout:
         return [spec.make() for spec in self.specs if spec is not None]
 
 
-def describe_cache_layout(model: transformers.PreTrainedModel) -> CacheLayout:
-    """Map each cache layer of a loaded Transformers model.
+def empty_cache_factory(
+    model: transformers.PreTrainedModel,
+) -> Callable[[], hf_cache.Cache]:
+    """Return the constructor of an empty cache for a loaded Transformers model.
 
-    Runs one token through the model to see which states each layer keeps.
-    Torch thread. Raises UnsupportedCacheLayoutError, with a reason a user can
-    read, for refused model families, custom cache classes and unmapped layer
-    kinds.
+    Raises UnsupportedCacheLayoutError, with a reason a user can read, for
+    refused model families and custom cache classes.
     """
     config = model.config
     text_config = config.get_text_config(decoder=True)
@@ -299,12 +300,12 @@ def describe_cache_layout(model: transformers.PreTrainedModel) -> CacheLayout:
             raise UnsupportedCacheLayoutError(
                 f"{model_type}: {_REFUSED_MODEL_TYPES[model_type]}"
             )
-    new_cache = functools.partial(hf_cache.DynamicCache, config=config)
+    new_cache = functools.partial(transformers.DynamicCache, config=config)
     for module_name in {type(module).__module__ for module in model.modules()}:
         for value in vars(sys.modules[module_name]).values():
             if not (
                 isinstance(value, type)
-                and issubclass(value, hf_cache.Cache)
+                and issubclass(value, transformers.Cache)
                 and value.__module__ == module_name
             ):
                 continue
@@ -313,7 +314,18 @@ def describe_cache_layout(model: transformers.PreTrainedModel) -> CacheLayout:
                     f"{config.model_type}: unsupported cache class {value.__name__}"
                 )
             new_cache = value
+    return new_cache
 
+
+def describe_cache_layout(model: transformers.PreTrainedModel) -> CacheLayout:
+    """Map each cache layer of a loaded Transformers model.
+
+    Runs one token through the model to see which states each layer keeps.
+    Torch thread. Raises UnsupportedCacheLayoutError, with a reason a user can
+    read, for the models ``empty_cache_factory`` refuses and unmapped layer
+    kinds.
+    """
+    new_cache = empty_cache_factory(model)
     cache = new_cache()
     with torch.inference_mode():
         model(
@@ -326,7 +338,7 @@ def describe_cache_layout(model: transformers.PreTrainedModel) -> CacheLayout:
         (
             index
             for index, layer in enumerate(cache.layers)
-            if isinstance(layer, hf_cache.DynamicIndexedLayer)
+            if isinstance(layer, transformers.DynamicIndexedLayer)
             and layer.indexer_position_ids is not None
         ),
         None,
@@ -341,7 +353,7 @@ def describe_cache_layout(model: transformers.PreTrainedModel) -> CacheLayout:
         name = type(layer).__name__
         if name not in _LAYER_PARTS:
             raise UnsupportedCacheLayoutError(
-                f"{config.model_type}: unsupported cache layer {name}"
+                f"{model.config.model_type}: unsupported cache layer {name}"
             )
         parts = _LAYER_PARTS[name](layer, positions_layer)
         specs.append(LayerSpec(parts) if parts else None)

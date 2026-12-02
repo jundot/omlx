@@ -125,6 +125,39 @@ def _load_on_mps(
     return model
 
 
+def _dense_modules(model_path: Path) -> list["torch.nn.Module"]:
+    modules_path = model_path / "modules.json"
+    if not modules_path.is_file():
+        return []
+    layers = []
+    for module in json.loads(modules_path.read_text()):
+        kind = module["type"].rpartition(".")[2]
+        if kind in ("Transformer", "Pooling", "Normalize"):
+            continue
+        if kind != "Dense":
+            raise ValueError(
+                f"The Transformers engine does not run sentence-transformers {kind} "
+                "modules"
+            )
+        path = model_path / module["path"]
+        config = json.loads((path / "config.json").read_text())
+        activation = config.get("activation_function", "torch.nn.Tanh")
+        package, _, name = activation.rpartition(".")
+        if not package.startswith("torch.nn") or not hasattr(torch.nn, name):
+            raise ValueError(
+                f"The Transformers engine does not run the Dense activation {activation}"
+            )
+        linear = torch.nn.Linear(
+            config["in_features"], config["out_features"], bias=config.get("bias", True)
+        )
+        with safe_open(str(path / "model.safetensors"), framework="pt") as fh:
+            linear.load_state_dict(
+                {key: fh.get_tensor(f"linear.{key}") for key in linear.state_dict()}
+            )
+        layers += [linear, getattr(torch.nn, name)()]
+    return layers
+
+
 def _pool(hidden: "torch.Tensor", mask: "torch.Tensor", mode: str | None):
     if mode == "cls":
         return hidden[:, 0]
@@ -139,6 +172,7 @@ class _OnMPS:
     def close(self) -> None:
         self.model = None
         self.processor = None
+        self._head = None
         self._loaded = False
         gc.collect()
         torch.mps.empty_cache()
@@ -148,7 +182,8 @@ class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):
     """Embedding model served by Hugging Face Transformers on PyTorch MPS.
 
     Pools the last hidden state with the checkpoint's declared mode (mean when
-    none is declared) and L2-normalizes it. Text inputs only.
+    none is declared), runs the sentence-transformers Dense modules listed in
+    ``modules.json`` and L2-normalizes the result. Text inputs only.
     """
 
     def load(self) -> None:
@@ -158,7 +193,9 @@ class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):
         self.processor = AutoTokenizer.from_pretrained(
             self.model_name, trust_remote_code=self.trust_remote_code
         )
+        head = torch.nn.Sequential(*_dense_modules(Path(self.model_name)))
         self.model = _load_on_mps(AutoModel, self.model_name, self.trust_remote_code)
+        self._head = head.to("mps")
         self._hidden_size = self.model.config.hidden_size
         self._loaded = True
         logger.info(
@@ -196,7 +233,7 @@ class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):
         mask = encoded["attention_mask"]
         with torch.inference_mode():
             hidden = self.model(**encoded).last_hidden_state
-            pooled = _pool(hidden, mask, self._pooling_mode).float()
+            pooled = self._head(_pool(hidden, mask, self._pooling_mode).float())
             rows = torch.nn.functional.normalize(pooled, dim=-1).tolist()
             tokens = int(mask.sum())
         torch.mps.synchronize()
