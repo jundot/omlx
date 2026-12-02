@@ -123,7 +123,6 @@ class TestPreflightOrRaise:
         )
         scheduler._memory_hard_limit_bytes = est.estimated - gb
         scheduler._memory_hot_cache_reserved_bytes = est.kv_exact + 4 * gb
-        # No cached prefix: every held hot-cache byte is releasable after admission.
         hot = [est.kv_exact + 2 * gb]
         monkeypatch.setattr(scheduler, "_hot_cache_cpu_bytes", lambda: hot[0])
 

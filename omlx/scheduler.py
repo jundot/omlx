@@ -5285,7 +5285,6 @@ class Scheduler:
         return max(0.0, min(1.0, *ratios))
 
     def _cached_prefix_bytes(self, cached_tokens: int) -> int:
-        """KV bytes of the request's own cached prefix, which admission keeps."""
         monitor = self.memory_monitor
         if monitor is None or cached_tokens <= 0:
             return 0
@@ -13656,7 +13655,7 @@ class Scheduler:
                 request_id=request_id,
                 model_id=getattr(self.config, "model_name", ""),
                 current_bytes=int(current),
-                target_cap_bytes=int(admission_limit),
+                target_cap_bytes=int(admission_limit + hot_cache_credit),
                 predicted_transient_bytes=int(est.kv_exact + est.transient),
                 requested_tokens=est.floor_chunk,
                 reason="prefill_preflight",
@@ -13675,7 +13674,7 @@ class Scheduler:
             request_id=request_id,
             model_id=getattr(self.config, "model_name", ""),
             current_bytes=int(current),
-            target_cap_bytes=int(safety_rejection.limit_bytes),
+            target_cap_bytes=int(safety_rejection.limit_bytes + hot_cache_credit),
             predicted_transient_bytes=max(
                 0, int(safety_rejection.estimated_bytes) - int(current)
             ),
