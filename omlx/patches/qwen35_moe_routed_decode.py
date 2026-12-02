@@ -106,7 +106,7 @@ logger = logging.getLogger(__name__)
 
 # Top-k widths whose k-sum order in the combine matches MLX's reduction.
 TOP_KS = (8, 10)
-_BITS = (4, 5, 6, 8)
+_BITS = (3, 4, 5, 6, 8)
 _GATE_UP_ROWS = 2  # gate rows (and as many up rows) per simdgroup
 _GATE_UP_SIMDGROUPS = 2
 _DOWN_ROWS = 4  # down rows per simdgroup unless tuned by window width
