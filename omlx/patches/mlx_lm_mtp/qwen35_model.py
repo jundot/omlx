@@ -52,8 +52,12 @@ import logging
 from types import SimpleNamespace
 from typing import Any, Optional
 
+import mlx.core as mx
 from mlx_lm.models.base import gather_last_axis
 
+from .. import qwen35_gdn_prework as _gdn_prework
+from .. import qwen35_gdn_verify_fused as _gdn_verify_fused
+from .. import qwen35_tree_verify as _tree_verify
 from . import prompt_priming
 
 logger = logging.getLogger(__name__)
@@ -102,6 +106,7 @@ def apply() -> bool:
     _patch_text_model(q35)
     _patch_outer_model(q35)
     _patch_qwen3_5_moe()
+    _tree_verify.apply_mlx_lm_qwen35_tree_verify_patch()
 
     if not hasattr(q35.TextModel, "_omlx_mtp_patched"):
         q35.TextModel._omlx_mtp_patched = "patch"
@@ -320,7 +325,48 @@ def _patch_gated_delta_net(q35: Any) -> None:
         if mask is not None:
             qkv = mx.where(mask[..., None], qkv, 0)
 
-        if n_confirmed > 0 and n_confirmed < S:
+        tree = _tree_verify.get_active_tree()
+        if (
+            tree is not None
+            and S == tree.tree_size
+            and mask is None
+            and inputs.dtype in (mx.bfloat16, mx.float16)
+            and self.conv_kernel_size == 4
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+        ):
+            inv = self.head_k_dim**-0.5
+            q_scale = mx.array(inv * inv, dtype=inputs.dtype)
+            k_scale = mx.array(inv, dtype=inputs.dtype)
+            q_t, k_t, v_t = _gdn_prework.gdn_prework_tree_fused(
+                qkv,
+                conv_state,
+                self.conv1d.weight,
+                q_scale,
+                k_scale,
+                tree.parents,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+                l2=False,
+            )
+            out, start_ssm, norm_fused = _gdn_verify_fused.tree_scan_norm_gate(
+                self, cache, q_t, k_t, v_t, a, b, z, ssm_state, tree.ancestors
+            )
+            conv_f = conv_state
+            ssm_f = start_ssm
+            if cache is not None:
+                cache.rollback_state = (conv_state, start_ssm)
+                cache._mtp_draft_stash = (qkv, a, b)
+                cache._mtp_tree_kvab = (
+                    k_t,
+                    v_t,
+                    a.reshape(B, S, self.num_v_heads),
+                    b.reshape(B, S, self.num_v_heads),
+                )
+        elif n_confirmed > 0 and n_confirmed < S:
+            norm_fused = False
             # MTP verify forward. Unlike PR 990 (which processes the
             # confirmed prefix and draft suffix as two chunks, snapshotting
             # in between), run the whole window as ONE chunk — measured
@@ -337,6 +383,7 @@ def _patch_gated_delta_net(q35: Any) -> None:
                 cache.rollback_state = (conv_state, ssm_state)
                 cache._mtp_draft_stash = (qkv, a, b)
         else:
+            norm_fused = False
             lengths = cache.lengths if cache is not None else None
             out, conv_f, ssm_f = self._process_chunk(
                 qkv, a, b, conv_state, ssm_state, mask, lengths=lengths
@@ -347,8 +394,10 @@ def _patch_gated_delta_net(q35: Any) -> None:
             cache[1] = ssm_f
             cache.advance(S)
 
-        out = self.norm(out, z)
-        out = self.out_proj(out.reshape(B, S, -1))
+        if not norm_fused:
+            out = self.norm(out, z)
+            out = out.reshape(B, S, -1)
+        out = self.out_proj(out)
 
         if self.sharding_group is not None:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
@@ -432,8 +481,14 @@ def _patch_qwen3_5_text_model(q35: Any) -> None:
 
         fa_mask = None
         ssm_mask = None
+        tree = _tree_verify.get_active_tree()
         if self.fa_idx is not None:
-            fa_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
+            if tree is not None and hidden_states.shape[1] == tree.tree_size:
+                fa_mask = _tree_verify.build_tree_attention_mask(
+                    cache[self.fa_idx], tree
+                )
+            else:
+                fa_mask = create_attention_mask(hidden_states, cache[self.fa_idx])
         if self.ssm_idx is not None:
             ssm_mask = create_ssm_mask(hidden_states, cache[self.ssm_idx])
 
@@ -672,16 +727,34 @@ def _patch_text_model(q35: Any) -> None:
             if getattr(layer, "is_linear", False):
                 conv_0, ssm_0 = c.rollback_state
                 qkv_s, a_s, b_s = c._mtp_draft_stash
-                _, conv_m, ssm_m = layer.linear_attn._process_chunk(
-                    qkv_s[:, :keep],
-                    a_s[:, :keep],
-                    b_s[:, :keep],
-                    conv_0,
-                    ssm_0,
-                    None,
-                )
-                c[0] = conv_m
-                c[1] = ssm_m
+                tree_kvab = getattr(c, "_mtp_tree_kvab", None)
+                if tree_kvab is not None:
+                    width = layer.linear_attn.conv_kernel_size - 1
+                    if keep >= width:
+                        conv_m = qkv_s[:, keep - width : keep]
+                    else:
+                        conv_m = mx.concatenate(
+                            [conv_0[:, keep:], qkv_s[:, :keep]], axis=1
+                        )
+                    keep_arr = mx.full((conv_0.shape[0],), keep, dtype=mx.int32)
+                    ssm_m = _gdn_verify_fused.replay_state(
+                        layer.linear_attn, ssm_0, tree_kvab, keep_arr
+                    )
+                    c[0] = conv_m
+                    c[1] = ssm_m
+                    c._omlx_gdn_pending = (ssm_m, ssm_0, tree_kvab, keep_arr)
+                    c._mtp_tree_kvab = None
+                else:
+                    _, conv_m, ssm_m = layer.linear_attn._process_chunk(
+                        qkv_s[:, :keep],
+                        a_s[:, :keep],
+                        b_s[:, :keep],
+                        conv_0,
+                        ssm_0,
+                        None,
+                    )
+                    c[0] = conv_m
+                    c[1] = ssm_m
                 c.rollback_state = None
                 c._mtp_draft_stash = None
             else:

@@ -43,6 +43,8 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.models.switch_layers import EXPERT_WEIGHT_SUFFIXES
 
+from .. import qwen35_tree_verify
+
 logger = logging.getLogger(__name__)
 
 _APPLIED = False
@@ -68,6 +70,7 @@ def apply() -> bool:
 
     qwen35_verify_linear.apply()
     qwen35_verify_attention.apply(q35_lang)
+    qwen35_tree_verify.apply_qwen35_tree_verify_patch()
     _patch_text_config(q35moe_config)
     _register_mtp_classes_for_vlm(q35moe_lang)
     _patch_vlm_language_model(q35moe_lang)

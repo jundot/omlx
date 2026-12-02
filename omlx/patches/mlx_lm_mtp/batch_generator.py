@@ -26,6 +26,9 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from omlx.prefill_progress import get_prefill_tracker
 
+from ...speculative.dflash import tree_verify as _dflash_tree_verify
+from .. import qwen35_gdn_verify_fused as _gdn_verify_fused
+from .. import qwen35_tree_verify as _tree_verify
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
@@ -873,6 +876,8 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
+    verify_tree: Optional[Any] = None
+    _last_tree_path: Optional[List[int]] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
     # from verify-forward hidden rows so the head sees a dense, committed-only
@@ -2205,19 +2210,20 @@ def _call_backbone_captured(
     cache: List[Any],
     n_confirmed: int = 0,
     capture_layer_ids: Optional[List[int]] = None,
+    tree: Optional[Tuple[Any, Any, Any]] = None,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """``_call_backbone`` plus the drafter's layer captures as a 4th entry.
 
     Without a capture request this defers to ``_call_backbone`` so the
     plain forward keeps one entry point.
     """
-    if not capture_layer_ids:
+    if not capture_layer_ids and tree is None:
         if n_confirmed:
             plain = _call_backbone(model, inputs, cache, n_confirmed=n_confirmed)
         else:
             plain = _call_backbone(model, inputs, cache)
         return (*plain, None)
-    return _call_backbone_impl(model, inputs, cache, n_confirmed, capture_layer_ids)
+    return _call_backbone_impl(model, inputs, cache, n_confirmed, capture_layer_ids, tree)
 
 
 def _call_backbone_impl(
@@ -2226,6 +2232,7 @@ def _call_backbone_impl(
     cache: List[Any],
     n_confirmed: int,
     capture_layer_ids: Optional[List[int]],
+    tree: Optional[Tuple[Any, Any, Any]] = None,
 ) -> Tuple[Any, Any, Optional[list], Optional[List[Any]]]:
     """Run the backbone with ``return_hidden=True`` and normalise the result.
 
@@ -2271,7 +2278,11 @@ def _call_backbone_impl(
     )
     _set_dspark_target_verify(model, exact_verify)
     try:
-        result = model(inputs, **kwargs)
+        if tree is not None:
+            with _tree_verify.tree_verify_context(*tree):
+                result = model(inputs, **kwargs)
+        else:
+            result = model(inputs, **kwargs)
     finally:
         if exact_verify:
             _set_dspark_target_verify(model, False)
@@ -3254,6 +3265,7 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
         if copied or depth <= 0:
             _chain_next_drafts(gen_batch, state, hidden_rows, committed, prev_buf, depth=0 if copied else None)
             if copied:
+                state.verify_tree = None
                 state.drafts = mx.array(copied, dtype=mx.uint32)
                 state.draft_lps = []
                 state.draft_accept_lps = (
@@ -3798,7 +3810,7 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         and not copied
         and tuple(gen_batch.uids) == policy.uids
         and len(set(depths)) == 1
-        and depths[0] > 0
+        and 0 < depths[0] <= policy.max_depth
         and all(
             state.stats.cycles == cycles + 1
             for state, (cycles, _) in zip(states, previous)
@@ -4260,7 +4272,11 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
     with its draft distributions is a complete proposal.
     """
     drafts = state.drafts
-    if drafts is None or limit >= int(drafts.shape[0]):
+    if (
+        drafts is None
+        or state.verify_tree is not None
+        or limit >= int(drafts.shape[0])
+    ):
         return
     state.drafts = drafts[:limit]
     if state.draft_lps:
@@ -4279,6 +4295,8 @@ def _clip_to_shared_window(states: List[_MtpState]) -> None:
     lengths verify per row from extracted caches, and merging those back copies
     the whole batch KV. A chain or copy prefix is still a complete proposal.
     """
+    if any(state.verify_tree is not None for state in states):
+        return
     lengths = [
         int(state.drafts.shape[0])
         for state in states
@@ -4630,6 +4648,7 @@ def _run_verify_cycle_chain(
     defer_commit=False,
     greedy_result=None,
     stochastic_result=None,
+    tree_result=None,
     draft_jobs=None,
 ) -> None:
     """One depth-k verify cycle.
@@ -4658,8 +4677,10 @@ def _run_verify_cycle_chain(
     procs = _proc_list(gen_batch)
     is_greedy = _is_greedy(gen_batch)
     drafter = _drafter_for(gen_batch.model)
+    tree = state.verify_tree if procs is None and not is_greedy and not follower else None
     if (
         drafter is not None
+        and tree is None
         and verify_result is None
         and not (state.copy_drafts and int(state.drafts.shape[0]) > drafter.depth)
     ):
@@ -4671,11 +4692,15 @@ def _run_verify_cycle_chain(
         )
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
-    k = int(state.drafts.shape[0])
+    k = int(tree.tokens.shape[0]) - 1 if tree is not None else int(state.drafts.shape[0])
     copy_cycle = state.copy_drafts
     cycle_t0 = time.perf_counter()
 
-    inputs = mx.concatenate([state.next_main, state.drafts])  # (k+1,)
+    inputs = (
+        tree.tokens.astype(mx.uint32)
+        if tree is not None
+        else mx.concatenate([state.next_main, state.drafts])
+    )
 
     # Token buffer per input position (mirrors PR 990 _step_backbone). Row j's
     # processor prefix is everything before that input position.
@@ -4694,12 +4719,18 @@ def _run_verify_cycle_chain(
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
     if verify_result is None:
+        tree_spec = (
+            (tree.parents[None, :], tree.depths[None, :], tree.ancestors[None, :])
+            if tree is not None
+            else None
+        )
         verify_result = _call_backbone_captured(
             gen_batch.model,
             inputs[None, :],
             gen_batch.prompt_cache,
             n_confirmed=1,
             capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+            tree=tree_spec,
         )
     logits, hidden, gdn_states = verify_result[:3]
     captured = verify_result[3] if len(verify_result) > 3 else None
@@ -4732,6 +4763,7 @@ def _run_verify_cycle_chain(
         and commit_cache is None
         and not defer_commit
     )
+    tree_path: Optional[List[int]] = None
     predrafted = False
     prepared_block = None
     dspark = None
@@ -4800,6 +4832,32 @@ def _run_verify_cycle_chain(
         t0 = time.perf_counter()
         emit_last_id = target_ids[m] if m < k else target_ids[k]
         emit_last_lp = combined_lp[m if m < k else k]
+    elif tree is not None:
+        if tree_result is None:
+            tree_size = k + 1
+            acc_arr, path_arr, emit_arr = _dflash_tree_verify.verify_tree_accept_gpu(
+                combined_lp[None, :, :], [tree], [sampler]
+            )
+            packet_arr = mx.concatenate([acc_arr[:, None], path_arr, emit_arr], axis=-1)
+            if can_predraft:
+                m_arr = acc_arr[:1]
+                anchor = mx.take(emit_arr[0], m_arr)
+                keep_idx = path_arr[0, : drafter.block_size]
+                gathered_cap = [c[:, keep_idx] for c in captured]
+                predrafted = _predraft(
+                    gen_batch, state, drafter, gathered_cap, packet_arr, m_arr, anchor
+                )
+            packet = packet_arr.tolist()[0]
+            m = int(packet[0])
+            tree_path = [int(x) for x in packet[1 : 1 + m + 1]]
+            emitted_ids = [int(x) for x in packet[1 + tree_size : 1 + tree_size + m + 1]]
+        else:
+            m, tree_path, emitted_ids = tree_result
+        draft_ids = emitted_ids[:m]
+        emit_last_id = emitted_ids[m]
+        emit_last_lp = combined_lp[tree_path[m]]
+        state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
+        t0 = time.perf_counter()
     else:
         # Stochastic: batched Leviathan/Chen acceptance computed in-graph —
         # per-position ratios of the filtered target rows (p) against the
@@ -4905,7 +4963,10 @@ def _run_verify_cycle_chain(
     if limit < m:
         m = limit
         emit_last_id = draft_ids[m]
-        emit_last_lp = combined_lp[m]
+        emit_last_lp = combined_lp[tree_path[m] if tree_path is not None else m]
+    if tree_path is not None:
+        tree_path = tree_path[: m + 1]
+    state._last_tree_path = tree_path
 
     if sync is not None:
         m, emit_last_id, seed = sync.share_cycle_result(m, emit_last_id)
@@ -4995,7 +5056,11 @@ def _run_verify_cycle_chain(
         elif drafter is not None:
             if predrafted:
                 drafter.discard_predraft()
-            rows_hidden = [c[:, : m + 1] for c in captured]
+            if tree_path is not None:
+                path_idx = mx.array(tree_path, dtype=mx.int32)
+                rows_hidden = [c[:, path_idx] for c in captured]
+            else:
+                rows_hidden = [c[:, : m + 1] for c in captured]
             job = (gen_batch, state, rows_hidden, committed, prev_buf)
             if copied:
                 drafter.extend_context(state, rows_hidden)
@@ -5017,6 +5082,7 @@ def _run_verify_cycle_chain(
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
         if copied:
+            state.verify_tree = None
             state.drafts = mx.array(copied, dtype=mx.uint32)
             state.draft_lps = []
             # A copy is a deterministic proposer: q puts all its mass on
@@ -5060,15 +5126,23 @@ def _run_verify_cycle_chain(
         t0 = time.perf_counter()
         if commit_cache is not None:
             gen_batch.prompt_cache = commit_cache(m)
-        elif m == k and gdn_states is None:
+        elif m == k and gdn_states is None and tree_path is None:
             _clear_rollback(gen_batch.prompt_cache)
-        elif not _chain_rollback(
-            gen_batch.model, gen_batch.prompt_cache, m, k, gdn_states
-        ):
-            if sync is not None:
-                # Falling back on this rank alone would desync the cluster.
-                raise RuntimeError("cluster rank could not roll back its MTP cache")
-            raise _MtpStepFallback("cache layer rejects chain rollback")
+        else:
+            if tree_path is not None:
+                _tree_verify.compact_tree_kv_caches(
+                    gen_batch.prompt_cache, [tree_path], k + 1
+                )
+                _gdn_verify_fused.remap_tree_gdn_records(
+                    gen_batch.prompt_cache, [tree_path], k + 1
+                )
+                _tree_verify.remap_tree_mlx_lm_stash(gen_batch.prompt_cache, tree_path)
+            if not _chain_rollback(
+                gen_batch.model, gen_batch.prompt_cache, m, k, gdn_states
+            ):
+                if sync is not None:
+                    raise RuntimeError("cluster rank could not roll back its MTP cache")
+                raise _MtpStepFallback("cache layer rejects chain rollback")
         state.stats.cache_ops_ms += (time.perf_counter() - t0) * 1000 + shared_commit_ms
         if not draft_first:
             draft_next()

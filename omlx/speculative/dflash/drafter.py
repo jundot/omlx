@@ -13,9 +13,10 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...patches import qwen35_tree_verify
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
-from . import kernels, selection, variants
+from . import kernels, selection, tree_verify, variants
 
 # Finished requests whose drafter context stays available for prefix hits.
 _KEPT_REQUESTS = 8
@@ -180,6 +181,13 @@ class DFlashDrafter:
 
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
+        if isinstance(accept_lps, selection.VerifyTree):
+            state.verify_tree = accept_lps
+            state.drafts = accept_lps.tokens[1:].reshape(-1).astype(mx.uint32)
+            state.draft_lps = []
+            state.draft_accept_lps = []
+            return
+        state.verify_tree = None
         if isinstance(tokens, list):
             # DSpark keeps one lazy token per position; only the prefix the
             # row's depth controller verifies next is evaluated.
@@ -455,17 +463,39 @@ class DFlashDrafter:
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
             rows.append((state, row, context, anchor, sampler))
+        tree_size = qwen35_tree_verify.select_tree_size(
+            max(len(rows), len(self._rows))
+        )
+        use_tree = (
+            tree_size >= 2
+            and self.kind == "dflash2"
+            and bool(jobs)
+            and all(
+                gb is not None
+                and bg._proc_list(gb) is None
+                and (
+                    hasattr(gb.model, "rollback_speculative_cache")
+                    or hasattr(gb.model, "mtp_partial_rollback")
+                )
+                and tree_verify.tree_sampler_supported(sampler)
+                for (gb, *_), (*_, sampler) in zip(jobs, rows)
+            )
+            and qwen35_tree_verify.ensure_tree_verify_patches()
+        )
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
         started = time.perf_counter()
         set_verify_qmm_armed(True)
         try:
-            proposals = self._draft_batched(rows)
+            proposals = self._draft_batched(rows, tree_size=tree_size if use_tree else 0)
         finally:
             set_verify_qmm_armed(False)
         for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
             self._commit_proposals(state, tokens, accept_lps)
-            mx.async_eval(state.drafts)
+            if isinstance(accept_lps, selection.VerifyTree):
+                mx.async_eval(*accept_lps.arrays())
+            else:
+                mx.async_eval(state.drafts)
         # Dispatch time shared across the rows; the GPU work overlaps the
         # next verify like the MTP head's async draft.
         share = (time.perf_counter() - started) * 1000 / max(1, len(rows))
@@ -494,12 +524,26 @@ class DFlashDrafter:
         sampler = None
         if gen_batch is not None and not bg._is_greedy(gen_batch):
             sampler = bg._resolve_draft_sampler(gen_batch, state)
+        tree_size = qwen35_tree_verify.select_tree_size(max(1, len(self._rows)))
+        use_tree = (
+            tree_size >= 2
+            and self.kind == "dflash2"
+            and gen_batch is not None
+            and bg._proc_list(gen_batch) is None
+            and (
+                hasattr(gen_batch.model, "rollback_speculative_cache")
+                or hasattr(gen_batch.model, "mtp_partial_rollback")
+            )
+            and tree_verify.tree_sampler_supported(sampler)
+            and qwen35_tree_verify.ensure_tree_verify_patches()
+        )
         set_verify_qmm_armed(True)
         try:
             proposals = self._draft_batched(
                 [(state, row, context, anchor.reshape(1).astype(mx.int32), sampler)],
                 counts=[count.reshape(1) + unfed],
                 commit=False,
+                tree_size=tree_size if use_tree else 0,
             )
         finally:
             set_verify_qmm_armed(False)
@@ -597,7 +641,9 @@ class DFlashDrafter:
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
-    def _draft_batched(self, rows: Sequence[tuple], counts=None, commit=True):
+    def _draft_batched(
+        self, rows: Sequence[tuple], counts=None, commit=True, tree_size: int = 0
+    ):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
         ``counts`` optionally gives each row's committed context rows as a lazy
@@ -876,15 +922,28 @@ class DFlashDrafter:
         elif selector is not None and selection.fused_select_eligible(
             selector, draft_hidden
         ):
-            proposals = selection.select_fused(
-                selector,
-                draft_hidden,
-                logits,
-                anchors,
-                samplers,
-                post_softcap=self.post_softcap,
-                valid_vocab_size=self.valid_vocab_size,
-            )
+            if tree_size >= 2:
+                trees = selection.select_tree_fused(
+                    selector,
+                    draft_hidden,
+                    logits,
+                    anchors,
+                    samplers,
+                    tree_size=tree_size,
+                    post_softcap=self.post_softcap,
+                    valid_vocab_size=self.valid_vocab_size,
+                )
+                proposals = [(t.tokens[1:][None], t) for t in trees]
+            else:
+                proposals = selection.select_fused(
+                    selector,
+                    draft_hidden,
+                    logits,
+                    anchors,
+                    samplers,
+                    post_softcap=self.post_softcap,
+                    valid_vocab_size=self.valid_vocab_size,
+                )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:
                 search_logits = (

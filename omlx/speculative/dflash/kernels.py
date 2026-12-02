@@ -186,3 +186,222 @@ def select_kernel():
             source=_SELECT_SOURCE,
         )
     return _SELECT_KERNEL
+
+
+_SELECT_TREE_SOURCE = """
+    constexpr int C = 16;
+    constexpr int MAX_K = 4;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint b = threadgroup_position_in_grid.x;
+
+    threadgroup float scores[C];
+    threadgroup int tokens_tg[T];
+    threadgroup int parents_tg[T];
+    threadgroup int depths_tg[T];
+    threadgroup uint ancestors_tg[T];
+    threadgroup float est_tg[T];
+    threadgroup float node_q_tg[T * C];
+    threadgroup int cand_draws_tg[T * MAX_K];
+    threadgroup float draw_score_tg[T * MAX_K];
+    threadgroup int open_child_tg[T];
+    threadgroup float open_score_tg[T];
+
+    float temp = params[b * 5 + 0];
+    float post_softcap = params[b * 5 + 4];
+
+    if (sg == 0 && int(lane) < T) {
+        int r = int(lane);
+        tokens_tg[r] = 0;
+        parents_tg[r] = -1;
+        depths_tg[r] = 0;
+        ancestors_tg[r] = 1u;
+        est_tg[r] = 0.0f;
+        open_child_tg[r] = MAX_K;
+        open_score_tg[r] = -1.0f;
+        for (int k = 0; k < MAX_K; ++k) {
+            cand_draws_tg[r * MAX_K + k] = -1;
+            draw_score_tg[r * MAX_K + k] = -1.0f;
+            draws[(int(b) * T + r) * MAX_K + k] = -1;
+        }
+        for (int c = 0; c < C; ++c) {
+            node_q_tg[r * C + c] = 0.0f;
+            node_q[(int(b) * T + r) * C + c] = 0.0f;
+        }
+    }
+    if (sg == 0 && lane == 0) {
+        tokens_tg[0] = anchors[b];
+        parents_tg[0] = -1;
+        depths_tg[0] = 0;
+        ancestors_tg[0] = 1u;
+        est_tg[0] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int r = 0; r < T; ++r) {
+        int d = depths_tg[r];
+        if (d < P && r < T - 1 && est_tg[r] > 0.0f) {
+            int row = int(b) * P + d;
+            int pred = tokens_tg[r];
+            int cid = cand[row * C + int(sg)];
+            auto pc = pcb + long(pred) * R;
+            auto sc = scb + long(cid) * R;
+            auto pj = proj + long(row) * R;
+            float acc = 0.0f;
+            for (int i = 0; i < R / 32; ++i) {
+                int idx = int(lane) + i * 32;
+                acc += float(pc[idx]) * float(pj[idx]) * float(sc[idx]);
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) {
+                float score = float(unary[row * C + int(sg)]) + acc;
+                if (post_softcap > 0.0f)
+                    score = post_softcap * metal::precise::tanh(score / post_softcap);
+                scores[sg] = score;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0) {
+                bool live = int(lane) < C;
+                float s = live ? scores[lane] : -INFINITY;
+                float m = simd_max(s);
+                float q_val = 0.0f;
+                if (temp <= 0.0f) {
+                    int pick = simd_min((live && s == m) ? int(lane) : C);
+                    q_val = (int(lane) == pick) ? 1.0f : 0.0f;
+                    if (live) {
+                        node_q_tg[r * C + int(lane)] = q_val;
+                        node_q[(int(b) * T + r) * C + int(lane)] = q_val;
+                    }
+                    if (lane == 0 && pick < C) {
+                        cand_draws_tg[r * MAX_K + 0] = pick;
+                        draw_score_tg[r * MAX_K + 0] = est_tg[r];
+                        open_child_tg[r] = 0;
+                        open_score_tg[r] = est_tg[r];
+                    }
+                } else {
+                    float scaled = live ? ((s - m) / temp) : -INFINITY;
+                    float e = live ? exp(scaled) : 0.0f;
+                    float total = simd_sum(e);
+                    q_val = (live && total > 0.0f) ? (e / total) : 0.0f;
+                    if (live) {
+                        node_q_tg[r * C + int(lane)] = q_val;
+                        node_q[(int(b) * T + r) * C + int(lane)] = q_val;
+                    }
+                    float key = -INFINITY;
+                    if (live && q_val > 0.0f) {
+                        float u = uniforms[(int(b) * T + r) * C + int(lane)];
+                        u = metal::clamp(u, 1e-7f, 1.0f - 1e-7f);
+                        float gumbel = -log(-log(u));
+                        key = log(q_val) + gumbel;
+                    }
+                    for (int k = 0; k < MAX_K; ++k) {
+                        float best_k = simd_max(key);
+                        if (best_k == -INFINITY)
+                            break;
+                        int pick = simd_min((live && key == best_k) ? int(lane) : C);
+                        if (int(lane) == pick)
+                            key = -INFINITY;
+                        if (lane == 0 && pick < C)
+                            cand_draws_tg[r * MAX_K + k] = pick;
+                    }
+                    if (lane == 0 && cand_draws_tg[r * MAX_K + 0] >= 0) {
+                        float left = 1.0f;
+                        float bound = est_tg[r];
+                        for (int k = 0; k < MAX_K; ++k) {
+                            int ck = cand_draws_tg[r * MAX_K + k];
+                            if (ck < 0)
+                                break;
+                            float qk = node_q_tg[r * C + ck];
+                            float cal = metal::pow(metal::max(qk, 1e-6f), 0.75f);
+                            float own = metal::min(cal, left);
+                            left = metal::max(0.0f, left - own);
+                            bound = metal::min(bound, est_tg[r] * own);
+                            draw_score_tg[r * MAX_K + k] = bound;
+                        }
+                        open_child_tg[r] = 0;
+                        open_score_tg[r] = draw_score_tg[r * MAX_K + 0];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (r + 1 < T) {
+            if (sg == 0 && lane == 0) {
+                int best_p = -1;
+                float best_s = -1.0f;
+                for (int p = 0; p <= r; ++p) {
+                    if (open_child_tg[p] < MAX_K && open_score_tg[p] > best_s) {
+                        best_s = open_score_tg[p];
+                        best_p = p;
+                    }
+                }
+                int next_r = r + 1;
+                if (best_p >= 0 && best_s > 0.0f) {
+                    int k_idx = open_child_tg[best_p];
+                    int c_idx = cand_draws_tg[best_p * MAX_K + k_idx];
+                    int nd = depths_tg[best_p] + 1;
+                    int cand_row = int(b) * P + (nd - 1);
+                    tokens_tg[next_r] = cand[cand_row * C + c_idx];
+                    parents_tg[next_r] = best_p;
+                    depths_tg[next_r] = nd;
+                    ancestors_tg[next_r] = ancestors_tg[best_p] | (1u << next_r);
+                    est_tg[next_r] = best_s;
+                    draws[(int(b) * T + best_p) * MAX_K + k_idx] = c_idx;
+                    int next_k = k_idx + 1;
+                    open_child_tg[best_p] = next_k;
+                    if (next_k < MAX_K && cand_draws_tg[best_p * MAX_K + next_k] >= 0) {
+                        open_score_tg[best_p] = draw_score_tg[best_p * MAX_K + next_k];
+                    } else {
+                        open_score_tg[best_p] = -1.0f;
+                    }
+                } else {
+                    tokens_tg[next_r] = tokens_tg[0];
+                    parents_tg[next_r] = 0;
+                    depths_tg[next_r] = 1;
+                    ancestors_tg[next_r] = 1u | (1u << next_r);
+                    est_tg[next_r] = 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (sg == 0 && int(lane) < T) {
+        int r = int(lane);
+        tokens[int(b) * T + r] = tokens_tg[r];
+        parents[int(b) * T + r] = parents_tg[r];
+        depths[int(b) * T + r] = depths_tg[r];
+        ancestors[int(b) * T + r] = ancestors_tg[r];
+    }
+"""
+_SELECT_TREE_KERNEL = None
+
+
+def select_tree_kernel():
+    global _SELECT_TREE_KERNEL
+    if _SELECT_TREE_KERNEL is None:
+        _SELECT_TREE_KERNEL = mx.fast.metal_kernel(
+            name="omlx_dflash2_select_tree",
+            input_names=[
+                "cand",
+                "unary",
+                "proj",
+                "anchors",
+                "pcb",
+                "scb",
+                "params",
+                "uniforms",
+            ],
+            output_names=[
+                "tokens",
+                "parents",
+                "depths",
+                "ancestors",
+                "draws",
+                "node_q",
+            ],
+            source=_SELECT_TREE_SOURCE,
+        )
+    return _SELECT_TREE_KERNEL

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 
 import mlx.core as mx
@@ -10,7 +11,30 @@ import mlx.core as mx
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.mlx_lm_mtp import batched_head
 from ...utils.sampling import top_k_indices
-from .kernels import select_kernel
+from .kernels import select_kernel, select_tree_kernel
+
+
+@dataclass
+class VerifyTree:
+    tokens: mx.array
+    parents: mx.array
+    depths: mx.array
+    ancestors: mx.array
+    draws: mx.array
+    cand: mx.array
+    node_q: mx.array
+    vocab: int
+
+    def arrays(self) -> list[mx.array]:
+        return [
+            self.tokens,
+            self.parents,
+            self.depths,
+            self.ancestors,
+            self.draws,
+            self.cand,
+            self.node_q,
+        ]
 
 
 def greedy_proposals(logits: mx.array) -> mx.array:
@@ -193,9 +217,92 @@ def select_fused(
 
 
 def q_arrays(accept_lps) -> list:
-    if isinstance(accept_lps, bg.SparseDraftQ):
+    if isinstance(accept_lps, (bg.SparseDraftQ, VerifyTree)):
         return accept_lps.arrays()
     return list(accept_lps)
+
+
+def select_tree_fused(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    *,
+    tree_size: int = 16,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+) -> list[VerifyTree]:
+    batch, length, vocab = logits.shape
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
+    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    projected = selector.hidden_projection(hidden)
+    cap = float(post_softcap or 0.0)
+    params = mx.array(
+        [
+            (
+                [0.0, 0.0, 0.0, 0.0, cap]
+                if sampler is None
+                else [
+                    float(getattr(sampler, "temp", 1.0) or 1.0),
+                    float(getattr(sampler, "top_p", 0.0) or 0.0),
+                    float(int(getattr(sampler, "top_k", 0) or 0)),
+                    float(getattr(sampler, "min_p", 0.0) or 0.0),
+                    cap,
+                ]
+            )
+            for sampler in samplers
+        ],
+        dtype=mx.float32,
+    )
+    pcb = selector.predecessor_codebook.weight
+    tokens, parents, depths, ancestors, draws, node_q = select_tree_kernel()(
+        inputs=[
+            candidates,
+            unary,
+            projected,
+            anchors.reshape(-1).astype(mx.int32),
+            pcb,
+            selector.successor_codebook.weight,
+            params,
+            mx.random.uniform(shape=(batch, tree_size, selector.top_k)),
+        ],
+        template=[("P", length), ("R", pcb.shape[-1]), ("T", tree_size)],
+        grid=(32 * selector.top_k * batch, 1, 1),
+        threadgroup=(32 * selector.top_k, 1, 1),
+        output_shapes=[
+            (batch, tree_size),
+            (batch, tree_size),
+            (batch, tree_size),
+            (batch, tree_size),
+            (batch, tree_size, 4),
+            (batch, tree_size, selector.top_k),
+        ],
+        output_dtypes=[
+            mx.int32,
+            mx.int32,
+            mx.int32,
+            mx.uint32,
+            mx.int32,
+            mx.float32,
+        ],
+    )
+    return [
+        VerifyTree(
+            tokens=tokens[index],
+            parents=parents[index],
+            depths=depths[index],
+            ancestors=ancestors[index],
+            draws=draws[index],
+            cand=candidates[index],
+            node_q=node_q[index],
+            vocab=vocab,
+        )
+        for index in range(batch)
+    ]
 
 
 def select_sampled(

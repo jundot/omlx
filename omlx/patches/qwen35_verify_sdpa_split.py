@@ -70,6 +70,29 @@ def _log_engaged(q_len: int) -> None:
         )
 
 
+def _chunked_tree_sdpa(queries, keys, values, scale, limit: int, mask):
+    q_len = queries.shape[-2]
+    kv_len = keys.shape[-2]
+    outs = []
+    c0 = 0
+    while c0 < q_len:
+        c1 = min(c0 + limit, q_len)
+        kv_end = kv_len - (q_len - c1)
+        outs.append(
+            mx.fast.scaled_dot_product_attention(
+                queries[..., c0:c1, :],
+                keys[..., :kv_end, :],
+                values[..., :kv_end, :],
+                scale=scale,
+                mask=mask[..., c0:c1, :kv_end],
+            )
+        )
+        c0 = c1
+    if len(outs) == 1:
+        return outs[0]
+    return mx.concatenate(outs, axis=-2)
+
+
 def _chunked_causal_sdpa(queries, keys, values, scale, limit: int):
     q_len = queries.shape[-2]
     kv_len = keys.shape[-2]
@@ -673,6 +696,292 @@ def _gqa_causal_sdpa(queries, keys, values, scale):
     return out
 
 
+_GQA_TREE_PARTIAL = """
+    constexpr int D = 256;
+    constexpr int N = 64;
+    constexpr int M_TILE = 8 * G;
+    constexpr int M_ALL = 16 * G;
+    constexpr int KPL = N / 4;
+    uint tid = thread_position_in_threadgroup.x;
+    int h = int(threadgroup_position_in_grid.x);
+    int split = int(threadgroup_position_in_grid.y);
+    int T = int(params[0]);
+    int L = int(params[1]);
+    int chunk = int(params[2]);
+    float scale = as_type<float>(params[4]);
+    int t_begin = split * chunk;
+    int t_end = min(t_begin + chunk, T);
+    int prefix_len = T - L;
+
+    threadgroup float scores[M_TILE * N];
+    threadgroup T_ probs[M_TILE * N];
+    threadgroup float row_max0[M_TILE];
+    threadgroup float row_sum0[M_TILE];
+    threadgroup float row_scale0[M_TILE];
+    threadgroup float row_max1[M_TILE];
+    threadgroup float row_sum1[M_TILE];
+    threadgroup float row_scale1[M_TILE];
+    if (tid < uint(M_TILE)) {
+        row_max0[tid] = -INFINITY;
+        row_sum0[tid] = 0.0f;
+        row_max1[tid] = -INFINITY;
+        row_sum1[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto qt0 = tensor(
+        const_cast<device T_*>(q) + h * M_ALL * D,
+        dextents<int, 2>{D, M_TILE},
+        array<int, 2>{1, D});
+    auto qt1 = tensor(
+        const_cast<device T_*>(q) + (h * M_ALL + M_TILE) * D,
+        dextents<int, 2>{D, M_TILE},
+        array<int, 2>{1, D});
+    auto st = tensor((threadgroup float*)scores, dextents<int, 2>{N, M_TILE}, array<int, 2>{1, N});
+    auto pt = tensor((threadgroup T_*)probs, dextents<int, 2>{N, M_TILE}, array<int, 2>{1, N});
+    auto q0 = qt0.template slice<D, M_TILE>(0, 0);
+    auto q1 = qt1.template slice<D, M_TILE>(0, 0);
+    auto p0 = pt.template slice<N, M_TILE>(0, 0);
+    int kst = int(k_strides[2]);
+    int vst = int(v_strides[2]);
+    device T_* kh = const_cast<device T_*>(k) + h * k_strides[1];
+    device T_* vh = const_cast<device T_*>(v) + h * v_strides[1];
+    constexpr auto qk_desc = matmul2d_descriptor(
+        M_TILE, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(
+        M_TILE, D, N, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroups<8>> qk;
+    matmul2d<pv_desc, execution_simdgroups<8>> pv;
+    auto v_first = tensor(vh, dextents<int, 2>{D, N}, array<int, 2>{1, vst}).template slice<D, N>(0, 0);
+    auto running0 = pv.template get_destination_cooperative_tensor<
+        decltype(p0), decltype(v_first), float>();
+    auto running1 = pv.template get_destination_cooperative_tensor<
+        decltype(p0), decltype(v_first), float>();
+    for (ushort i = 0; i < running0.get_capacity(); ++i) {
+        if (running0.is_valid_element(i))
+            running0[i] = 0.0f;
+        if (running1.is_valid_element(i))
+            running1[i] = 0.0f;
+    }
+
+    int f = int(tid) / 4;
+    int col = (int(tid) % 4) * KPL;
+    for (int t0 = t_begin; t0 < t_end; t0 += N) {
+        int ts = min(t0, T - N);
+        auto ks = tensor(kh + ts * kst, dextents<int, 2>{D, N}, array<int, 2>{1, kst})
+            .template slice<D, N>(0, 0);
+        auto vs = tensor(vh + ts * vst, dextents<int, 2>{D, N}, array<int, 2>{1, vst})
+            .template slice<D, N>(0, 0);
+
+        auto sc0 = qk.template get_destination_cooperative_tensor<
+            decltype(q0), decltype(ks), float>();
+        qk.run(q0, ks, sc0);
+        sc0.store(st.template slice<N, M_TILE>(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (f < M_TILE) {
+            int r = f / G;
+            uint anc = r < L ? ancestors[r] : 0u;
+            float sv[KPL];
+            float lmax = -INFINITY;
+            for (int j = 0; j < KPL; ++j) {
+                int key = ts + col + j;
+                bool ok = r < L && key >= t0 && key < t_end && (
+                    key < prefix_len || (key < T && ((anc >> (key - prefix_len)) & 1u) != 0)
+                );
+                sv[j] = ok ? scores[f * N + col + j] * scale : -INFINITY;
+                lmax = max(lmax, sv[j]);
+            }
+            lmax = max(lmax, simd_shuffle_xor(lmax, ushort(1)));
+            lmax = max(lmax, simd_shuffle_xor(lmax, ushort(2)));
+            float pmax = row_max0[f];
+            float nmax = max(pmax, lmax);
+            float lsum = 0.0f;
+            for (int j = 0; j < KPL; ++j) {
+                float p = nmax == -INFINITY ? 0.0f : exp(sv[j] - nmax);
+                lsum += p;
+                probs[f * N + col + j] = T_(p);
+            }
+            lsum += simd_shuffle_xor(lsum, ushort(1));
+            lsum += simd_shuffle_xor(lsum, ushort(2));
+            if (col == 0) {
+                float a = (nmax == -INFINITY || nmax == pmax) ? 1.0f : exp(pmax - nmax);
+                row_scale0[f] = a;
+                row_sum0[f] = row_sum0[f] * a + lsum;
+                row_max0[f] = nmax;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (ushort i = 0; i < running0.get_capacity(); ++i) {
+            if (!running0.is_valid_element(i))
+                continue;
+            auto c = running0.get_multidimensional_index(i);
+            running0[i] *= row_scale0[c[1]];
+        }
+        pv.run(p0, vs, running0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (L > 8) {
+            auto sc1 = qk.template get_destination_cooperative_tensor<
+                decltype(q1), decltype(ks), float>();
+            qk.run(q1, ks, sc1);
+            sc1.store(st.template slice<N, M_TILE>(0, 0));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (f < M_TILE) {
+                int r = 8 + f / G;
+                uint anc = r < L ? ancestors[r] : 0u;
+                float sv[KPL];
+                float lmax = -INFINITY;
+                for (int j = 0; j < KPL; ++j) {
+                    int key = ts + col + j;
+                    bool ok = r < L && key >= t0 && key < t_end && (
+                        key < prefix_len || (key < T && ((anc >> (key - prefix_len)) & 1u) != 0)
+                    );
+                    sv[j] = ok ? scores[f * N + col + j] * scale : -INFINITY;
+                    lmax = max(lmax, sv[j]);
+                }
+                lmax = max(lmax, simd_shuffle_xor(lmax, ushort(1)));
+                lmax = max(lmax, simd_shuffle_xor(lmax, ushort(2)));
+                float pmax = row_max1[f];
+                float nmax = max(pmax, lmax);
+                float lsum = 0.0f;
+                for (int j = 0; j < KPL; ++j) {
+                    float p = nmax == -INFINITY ? 0.0f : exp(sv[j] - nmax);
+                    lsum += p;
+                    probs[f * N + col + j] = T_(p);
+                }
+                lsum += simd_shuffle_xor(lsum, ushort(1));
+                lsum += simd_shuffle_xor(lsum, ushort(2));
+                if (col == 0) {
+                    float a = (nmax == -INFINITY || nmax == pmax) ? 1.0f : exp(pmax - nmax);
+                    row_scale1[f] = a;
+                    row_sum1[f] = row_sum1[f] * a + lsum;
+                    row_max1[f] = nmax;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (ushort i = 0; i < running1.get_capacity(); ++i) {
+                if (!running1.is_valid_element(i))
+                    continue;
+                auto c = running1.get_multidimensional_index(i);
+                running1[i] *= row_scale1[c[1]];
+            }
+            pv.run(p0, vs, running1);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    auto target0 = tensor(
+        o_part + (split * KVH + h) * M_ALL * D,
+        dextents<int, 2>{D, M_TILE},
+        array<int, 2>{1, D});
+    running0.store(target0.template slice<D, M_TILE>(0, 0));
+    if (L > 8) {
+        auto target1 = tensor(
+            o_part + ((split * KVH + h) * M_ALL + M_TILE) * D,
+            dextents<int, 2>{D, M_TILE},
+            array<int, 2>{1, D});
+        running1.store(target1.template slice<D, M_TILE>(0, 0));
+    }
+    if (tid < uint(M_TILE)) {
+        ml_part[((split * KVH + h) * M_ALL + int(tid)) * 2] = row_max0[tid];
+        ml_part[((split * KVH + h) * M_ALL + int(tid)) * 2 + 1] = row_sum0[tid];
+        ml_part[((split * KVH + h) * M_ALL + M_TILE + int(tid)) * 2] = row_max1[tid];
+        ml_part[((split * KVH + h) * M_ALL + M_TILE + int(tid)) * 2 + 1] = row_sum1[tid];
+    }
+"""
+
+_GQA_TREE_COMBINE = """
+    constexpr int D = 256;
+    constexpr int M = 16 * G;
+    uint d = thread_position_in_threadgroup.x;
+    int f = int(threadgroup_position_in_grid.y);
+    int h = int(threadgroup_position_in_grid.z);
+    int L = int(params[1]);
+    int n = int(params[3]);
+    int r = f / G;
+    if (r >= L)
+        return;
+    float Mx = -INFINITY;
+    for (int s = 0; s < n; ++s)
+        Mx = max(Mx, ml_part[((s * KVH + h) * M + f) * 2]);
+    float total = 0.0f, acc = 0.0f;
+    for (int s = 0; s < n; ++s) {
+        int idx = (s * KVH + h) * M + f;
+        float m = ml_part[idx * 2];
+        if (m == -INFINITY)
+            continue;
+        float w = exp(m - Mx);
+        total += w * ml_part[idx * 2 + 1];
+        acc += w * o_part[idx * D + d];
+    }
+    out[((h * G + f % G) * L + r) * D + d] = T_(acc / total);
+"""
+
+
+def gqa_tree_sdpa(queries, keys, values, scale, ancestors):
+    if (
+        queries.shape[0] != 1
+        or queries.shape[-1] != 256
+        or queries.shape[-2] > 16
+        or keys.shape[-2] < _GQA_MIN_KEYS
+        or queries.shape[1] // keys.shape[1] > _GQA_MAX_GROUP
+        or not _gqa_ready()
+    ):
+        return None
+    _, heads, q_len, dim = queries.shape
+    kv_heads, kv_len = keys.shape[1], keys.shape[2]
+    group = heads // kv_heads
+    rows = queries[0]
+    if q_len < 16:
+        pad = mx.zeros((heads, 16 - q_len, dim), dtype=queries.dtype)
+        rows = mx.concatenate([rows, pad], axis=1)
+    fused = mx.contiguous(
+        rows.reshape(kv_heads, group, 16, dim).transpose(0, 2, 1, 3)
+    )
+    chunk = _gqa_chunk(kv_len, kv_heads)
+    if kv_len > 16384:
+        chunk = max(chunk, (-(-kv_len // 32) + 63) // 64 * 64)
+    n_splits = -(-kv_len // chunk)
+    scale_bits = struct.unpack("<I", struct.pack("<f", float(scale)))[0]
+    params = mx.array([kv_len, q_len, chunk, n_splits, scale_bits], dtype=mx.uint32)
+    if "tree_partial" not in _GQA_KERNELS:
+        _GQA_KERNELS["tree_partial"] = mx.fast.metal_kernel(
+            name="omlx_verify_attn_gqa_tree_partial",
+            input_names=["q", "k", "v", "params", "ancestors"],
+            output_names=["o_part", "ml_part"],
+            source=_GQA_TREE_PARTIAL,
+            header=_GQA_HEADER,
+            ensure_row_contiguous=False,
+        )
+        _GQA_KERNELS["tree_combine"] = mx.fast.metal_kernel(
+            name="omlx_verify_attn_gqa_tree_combine",
+            input_names=["o_part", "ml_part", "params"],
+            output_names=["out"],
+            source=_GQA_TREE_COMBINE,
+        )
+    template = [("T_", queries.dtype), ("G", group), ("KVH", kv_heads)]
+    anc_1d = ancestors.reshape(-1)[:q_len].astype(mx.uint32)
+    o_part, ml_part = _GQA_KERNELS["tree_partial"](
+        inputs=[fused, keys, values, params, anc_1d],
+        template=template,
+        grid=(kv_heads * 256, n_splits, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[
+            (n_splits, kv_heads, 16 * group, dim),
+            (n_splits, kv_heads, 16 * group, 2),
+        ],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    (out,) = _GQA_KERNELS["tree_combine"](
+        inputs=[o_part, ml_part, params],
+        template=template,
+        grid=(256, 16 * group, kv_heads),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, heads, q_len, dim)],
+        output_dtypes=[queries.dtype],
+    )
+    return out
+
+
 _GQA_READY = None
 
 
@@ -1000,6 +1309,15 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
         scale,
         mask,
     ):
+        if isinstance(mask, mx.array) and mask.dtype == mx.bool_ and mask.ndim == 4:
+            limit = _eligible(queries, keys, cache)
+            if (
+                limit
+                and getattr(cache, "left_padding", None) is None
+                and mask.shape[-2] == queries.shape[-2]
+                and mask.shape[-1] == keys.shape[-2]
+            ):
+                return _chunked_tree_sdpa(queries, keys, values, scale, limit, mask)
         # Only the batch-1 dense-cache shape is ours; a batch with real left
         # padding (or anything unexpected) keeps the original behavior.
         if mask is None or (isinstance(mask, str) and mask == "causal"):

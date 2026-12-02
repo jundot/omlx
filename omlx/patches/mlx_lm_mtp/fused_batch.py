@@ -20,6 +20,9 @@ except ImportError:
     vlm_cache = None
     SpeculativeCacheTransaction = ()
 
+from ...speculative.dflash import tree_verify as _dflash_tree_verify
+from .. import qwen35_gdn_verify_fused as _gdn_verify_fused
+from .. import qwen35_tree_verify as _tree_verify
 from . import batch_generator as bg
 from . import batched_head
 
@@ -210,6 +213,8 @@ def advance(batch, batch_state):
             for state in states
         )
         and len({int(state.drafts.shape[0]) for state in states}) == 1
+        and len({getattr(state, "verify_tree", None) is not None for state in states})
+        == 1
     ):
         # The complete batch already has the required row order and padding.
         # Keep it intact until acceptance determines each committed cache.
@@ -250,6 +255,7 @@ def advance(batch, batch_state):
                 and state.chain
                 and state.next_main is not None
                 and state.drafts is not None
+                and getattr(state, "verify_tree", None) is None
             ):
                 by_width[int(state.drafts.shape[0])].append(index)
         for width, members in by_width.items():
@@ -271,9 +277,11 @@ def advance(batch, batch_state):
             continue
         if state.next_main is None or state.drafts is None:
             raise bg._MtpStepFallback(f"missing draft state for uid={uid}")
-        groups[int(state.drafts.shape[0])].append((index, row, state))
+        groups[
+            (int(state.drafts.shape[0]), getattr(state, "verify_tree", None) is not None)
+        ].append((index, row, state))
 
-    for depth, rows in groups.items():
+    for (depth, _), rows in groups.items():
         _advance_group(batch, depth, rows, replacements)
 
     bg._replace_cache_rows(batch, replacements)
@@ -359,9 +367,26 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         _align_mixed_rows_if_needed(cache)
     uids = [state.uid for _, _, state in rows]
     bg._set_batched_mrope_deltas(batch, uids)
-    inputs = mx.stack(
-        [mx.concatenate([state.next_main, state.drafts]) for _, _, state in rows]
+    all_tree = depth > 0 and all(
+        state.verify_tree is not None
+        and not bg._is_greedy(row)
+        and bg._proc_list(row) is None
+        for _, row, state in rows
     )
+    if all_tree:
+        trees = [state.verify_tree for _, _, state in rows]
+        inputs = mx.stack([t.tokens.astype(mx.uint32) for t in trees])
+        tree_spec = (
+            mx.stack([t.parents for t in trees]),
+            mx.stack([t.depths for t in trees]),
+            mx.stack([t.ancestors for t in trees]),
+        )
+    else:
+        trees = None
+        tree_spec = None
+        inputs = mx.stack(
+            [mx.concatenate([state.next_main, state.drafts]) for _, _, state in rows]
+        )
     logger.debug("Lightning MTP shared verify: rows=%d depth=%d", len(rows), depth)
     started = time.perf_counter()
     logits, hidden, gdn, captured = bg._call_backbone_captured(
@@ -370,10 +395,17 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         cache,
         n_confirmed=1,
         capture_layer_ids=bg._drafter_capture_ids(batch.model),
+        tree=tree_spec,
     )
     greedy_results = None
     stochastic_results = None
-    if depth > 0 and all(
+    tree_results = None
+    if all_tree:
+        samplers = [bg._resolve_sampler(row) for _, row, _ in rows]
+        tree_results = _dflash_tree_verify.verify_tree_accept(
+            bg._logprobs(logits), trees, samplers
+        )
+    elif depth > 0 and all(
         bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
         # Resolve all acceptance counts and token IDs in one host transfer.
@@ -405,20 +437,41 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     else:
         mx.eval(logits, hidden)
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
-    vector_rollback = isinstance(gdn, SpeculativeCacheTransaction) or (
-        whole_batch
-        and gdn is not None
+    mlx_lm_tree_batch = (
+        all_tree
+        and whole_batch
+        and gdn is None
         and all(_supports_batch_rollback(layer) for layer in cache)
-        and any(
-            getattr(host, "_omlx_mtp_batch_rollback", False)
-            for host in (batch.model, getattr(batch.model, "_language_model", None))
-            if host is not None
+        and hasattr(batch.model, "mtp_partial_rollback")
+    )
+    vector_rollback = (
+        mlx_lm_tree_batch
+        or isinstance(gdn, SpeculativeCacheTransaction)
+        or (
+            whole_batch
+            and gdn is not None
+            and all(_supports_batch_rollback(layer) for layer in cache)
+            and any(
+                getattr(host, "_omlx_mtp_batch_rollback", False)
+                for host in (batch.model, getattr(batch.model, "_language_model", None))
+                if host is not None
+            )
         )
     )
     deferred = []
     committed = {depth: cache}
 
     def commit(accepted, row_index):
+        if all_tree:
+            tree_path = rows[row_index][2]._last_tree_path
+            result = [layer.extract(row_index) for layer in cache]
+            if tree_path is not None:
+                _tree_verify.compact_tree_kv_caches(result, [tree_path], depth + 1)
+                _tree_verify.remap_tree_mlx_lm_stash(result, tree_path)
+            if not bg._chain_rollback(batch.model, result, accepted, depth, None):
+                raise bg._MtpStepFallback("batched cache rejects tree rollback")
+            bg._clear_rollback(result)
+            return result
         if accepted not in committed:
             view = copy.deepcopy(cache)
             if not bg._chain_rollback(batch.model, view, accepted, depth, gdn):
@@ -460,6 +513,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             stochastic_result=(
                 None if stochastic_results is None else stochastic_results[row_index]
             ),
+            tree_result=None if tree_results is None else tree_results[row_index],
         )
         if vector_rollback:
             deferred.append(result)
@@ -471,8 +525,20 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         # place. No extraction or merge is needed for the next target call.
         started = time.perf_counter()
         accepted_rows = [accepted for accepted, _ in deferred]
-        with _ragged_trim_rows(cache, accepted_rows, depth):
-            batch.model.rollback_speculative_cache(cache, gdn, accepted_rows, depth + 1)
+        if mlx_lm_tree_batch:
+            tree_paths = [state._last_tree_path for _, _, state in rows]
+            with _ragged_trim_rows(cache, accepted_rows, depth):
+                if not _tree_verify.commit_mlx_lm_batch_tree(
+                    batch.model, cache, tree_paths, depth + 1
+                ):
+                    raise bg._MtpStepFallback("batched cache rejects mlx-lm tree commit")
+        else:
+            if all_tree:
+                tree_paths = [state._last_tree_path for _, _, state in rows]
+                _tree_verify.compact_tree_kv_caches(cache, tree_paths, depth + 1)
+                _gdn_verify_fused.remap_tree_gdn_records(cache, tree_paths, depth + 1)
+            with _ragged_trim_rows(cache, accepted_rows, depth):
+                batch.model.rollback_speculative_cache(cache, gdn, accepted_rows, depth + 1)
         if _ragged_mixed_with_plain_kv(cache):
             _align_mixed_rows_if_needed(cache)
         commit_ms = (time.perf_counter() - started) * 1000 / len(rows)

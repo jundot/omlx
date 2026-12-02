@@ -189,6 +189,236 @@ _MAIN = """
     }
 """
 
+_TREE_TRANSFORM = """
+    constexpr int NK = Dk / 32;
+    uint lane = thread_position_in_threadgroup.x;
+    uint r = thread_position_in_grid.y;
+    uint n = thread_position_in_grid.z;
+    uint b_idx = n / Hv;
+    uint hv = n % Hv;
+    uint hk = hv / (Hv / Hk);
+
+    float neg_a = -metal::precise::exp(static_cast<float>(A_log[hv]));
+    InT dtb = dt_bias[hv];
+    float lane_g = 0.0f, lane_b = 0.0f;
+    if (int(lane) < T) {
+        int gi = (b_idx * T + int(lane)) * Hv + hv;
+        lane_g = gdn_decay(a[gi], dtb, neg_a);
+        lane_b = gdn_beta(b[gi]);
+    }
+
+    float z[NK];
+    auto qp = q + ((b_idx * T + r) * Hk + hk) * Dk + lane * NK;
+    for (int i = 0; i < NK; ++i)
+        z[i] = static_cast<float>(qp[i]);
+
+    uint anc = ancestors[b_idx * T + r];
+    uint c_base = (n * T + r) * T;
+    if (int(lane) < T)
+        c_out[c_base + lane] = 0.0f;
+
+    for (int j = int(r); j >= 0; --j) {
+        if (!((anc >> j) & 1u))
+            continue;
+        float gj = simd_shuffle(lane_g, ushort(j));
+        float bj = simd_shuffle(lane_b, ushort(j));
+        auto kp = k + ((b_idx * T + j) * Hk + hk) * Dk + lane * NK;
+        float kv = 0.0f;
+        for (int i = 0; i < NK; ++i)
+            kv += static_cast<float>(kp[i]) * z[i];
+        kv = simd_sum(kv);
+        float cj = bj * kv;
+        if (lane == 0)
+            c_out[c_base + j] = cj;
+        for (int i = 0; i < NK; ++i)
+            z[i] = gj * (z[i] - cj * static_cast<float>(kp[i]));
+    }
+
+    auto zp = z_out + (n * T + r) * Dk + lane * NK;
+    for (int i = 0; i < NK; ++i)
+        zp[i] = z[i];
+"""
+
+_TREE_APPLY = """
+    for (int r = 0; r < T; ++r) {
+        auto zp = z_in + (n * T + r) * Dk + lane * NK;
+        float acc = 0.0f;
+        for (int i = 0; i < NK; ++i)
+            acc += st[i] * zp[i];
+        acc = simd_sum(acc);
+        if (lane == 0) {
+            uint anc = ancestors[b_idx * T + r];
+            uint c_base = (n * T + r) * T;
+            for (int j = 0; j <= r; ++j) {
+                if ((anc >> j) & 1u) {
+                    acc += c_in[c_base + j]
+                        * static_cast<float>(v[((b_idx * T + j) * Hv + hv) * Dv + dv]);
+                }
+            }
+            y[((b_idx * T + r) * Hv + hv) * Dv + dv] = static_cast<InT>(acc);
+        }
+    }
+"""
+
+_TREE_FUSED_PROLOGUE = """
+    constexpr int NK = Dk / 32;
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg = thread_position_in_threadgroup.y;
+    uint n = threadgroup_position_in_grid.z;
+    uint b_idx = n / Hv;
+    uint hv = n % Hv;
+    uint hk = hv / (Hv / Hk);
+
+    threadgroup InT y_tg[T * 128];
+
+    float neg_a = -metal::precise::exp(static_cast<float>(A_log[hv]));
+    InT dtb = dt_bias[hv];
+"""
+
+_TREE_FUSED_BODY_NO_REPLAY = """
+    for (uint dv0 = sg * 16; dv0 < sg * 16 + 16; dv0 += 2) {
+        uint dv1 = dv0 + 1;
+        float st0[NK], st1[NK];
+        auto s0 = state_in + (n * Dv + dv0) * Dk + lane * NK;
+        auto s1 = state_in + (n * Dv + dv1) * Dk + lane * NK;
+        for (int i = 0; i < NK; ++i) {
+            st0[i] = static_cast<float>(s0[i]);
+            st1[i] = static_cast<float>(s1[i]);
+        }
+        for (int r = 0; r < T; ++r) {
+            auto zp = z_in + (n * T + r) * Dk + lane * NK;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (int i = 0; i < NK; ++i) {
+                float zv = zp[i];
+                acc0 += st0[i] * zv;
+                acc1 += st1[i] * zv;
+            }
+            acc0 = simd_sum(acc0);
+            acc1 = simd_sum(acc1);
+            if (lane == 0) {
+                uint anc = ancestors[b_idx * T + r];
+                uint c_base = (n * T + r) * T;
+                for (int j = 0; j <= r; ++j) {
+                    if ((anc >> j) & 1u) {
+                        float cj = c_in[c_base + j];
+                        uint vbase = ((b_idx * T + j) * Hv + hv) * Dv;
+                        acc0 += cj * static_cast<float>(v[vbase + dv0]);
+                        acc1 += cj * static_cast<float>(v[vbase + dv1]);
+                    }
+                }
+                y_tg[r * 128 + dv0] = static_cast<InT>(acc0);
+                y_tg[r * 128 + dv1] = static_cast<InT>(acc1);
+            }
+        }
+    }
+"""
+
+_TREE_FUSED_BODY_REPLAY = """
+    int keep = keep_rows[b_idx];
+    float lane_g = 0.0f, lane_b = 0.0f;
+    if (int(lane) < keep) {
+        int gi = (b_idx * P + int(lane)) * Hv + hv;
+        lane_g = gdn_decay(pa[gi], dtb, neg_a);
+        lane_b = gdn_beta(pb[gi]);
+    }
+    for (uint dv0 = sg * 16; dv0 < sg * 16 + 16; dv0 += 2) {
+        uint dv1 = dv0 + 1;
+        float st0[NK], st1[NK];
+        auto s0 = state_in + (n * Dv + dv0) * Dk + lane * NK;
+        auto s1 = state_in + (n * Dv + dv1) * Dk + lane * NK;
+        for (int i = 0; i < NK; ++i) {
+            st0[i] = static_cast<float>(s0[i]);
+            st1[i] = static_cast<float>(s1[i]);
+        }
+        for (int t = 0; t < keep; ++t) {
+            float gt = simd_shuffle(lane_g, ushort(t));
+            float bt = simd_shuffle(lane_b, ushort(t));
+            auto kp = pk + ((b_idx * P + t) * Hk + hk) * Dk + lane * NK;
+            float kv0 = 0.0f, kv1 = 0.0f;
+            for (int i = 0; i < NK; ++i) {
+                float kvi = static_cast<float>(kp[i]);
+                st0[i] = st0[i] * gt;
+                st1[i] = st1[i] * gt;
+                kv0 += st0[i] * kvi;
+                kv1 += st1[i] * kvi;
+            }
+            kv0 = simd_sum(kv0);
+            kv1 = simd_sum(kv1);
+            uint pvbase = ((b_idx * P + t) * Hv + hv) * Dv;
+            float d0 = (static_cast<float>(pv[pvbase + dv0]) - kv0) * bt;
+            float d1 = (static_cast<float>(pv[pvbase + dv1]) - kv1) * bt;
+            for (int i = 0; i < NK; ++i) {
+                float kvi = static_cast<float>(kp[i]);
+                st0[i] = st0[i] + kvi * d0;
+                st1[i] = st1[i] + kvi * d1;
+            }
+        }
+        auto o0 = state_out + (n * Dv + dv0) * Dk + lane * NK;
+        auto o1 = state_out + (n * Dv + dv1) * Dk + lane * NK;
+        for (int i = 0; i < NK; ++i) {
+            o0[i] = st0[i];
+            o1[i] = st1[i];
+        }
+        for (int r = 0; r < T; ++r) {
+            auto zp = z_in + (n * T + r) * Dk + lane * NK;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (int i = 0; i < NK; ++i) {
+                float zv = zp[i];
+                acc0 += st0[i] * zv;
+                acc1 += st1[i] * zv;
+            }
+            acc0 = simd_sum(acc0);
+            acc1 = simd_sum(acc1);
+            if (lane == 0) {
+                uint anc = ancestors[b_idx * T + r];
+                uint c_base = (n * T + r) * T;
+                for (int j = 0; j <= r; ++j) {
+                    if ((anc >> j) & 1u) {
+                        float cj = c_in[c_base + j];
+                        uint vbase = ((b_idx * T + j) * Hv + hv) * Dv;
+                        acc0 += cj * static_cast<float>(v[vbase + dv0]);
+                        acc1 += cj * static_cast<float>(v[vbase + dv1]);
+                    }
+                }
+                y_tg[r * 128 + dv0] = static_cast<InT>(acc0);
+                y_tg[r * 128 + dv1] = static_cast<InT>(acc1);
+            }
+        }
+    }
+"""
+
+_TREE_FUSED_EPILOGUE = """
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = int(sg); r < T; r += 8) {
+        auto yp = y_tg + r * 128 + lane * 4;
+        float x[4];
+        float ss = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            x[i] = static_cast<float>(yp[i]);
+            ss += x[i] * x[i];
+        }
+        ss = simd_sum(ss);
+        float inv = metal::precise::rsqrt(ss / 128.0f + EPS);
+        uint row_id = (b_idx * uint(T) + uint(r)) * uint(Hv) + hv;
+        auto zp = z + row_id * 128 + lane * 4;
+        auto op = out + row_id * 128 + lane * 4;
+        float part = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            InT normed = norm_w[lane * 4 + i] * static_cast<InT>(x[i] * inv);
+            float g = static_cast<float>(zp[i]);
+            float sy = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
+            float sig = (g < 0) ? sy : 1 - sy;
+            InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
+            op[i] = o;
+            part += float(o);
+        }
+        for (int off = 1; off < 16; off <<= 1)
+            part += simd_shuffle_xor(part, ushort(off));
+        if ((lane & 15) == 0)
+            xs[row_id * 2 + lane / 16] = part;
+    }
+"""
+
 # One simdgroup per (row, head) of 128 values: MLX rms_norm then the
 # fp32 SiLU gate of ``_precise_swiglu``.
 _NORM_GATE = """
@@ -434,6 +664,321 @@ def verify_block(layer, cache, q, k, v, a, b, z):
     return out
 
 
+def _tree_transform_kernel():
+    key = ("tree_transform",)
+    kernel = _KERNELS.get(key)
+    if kernel is None:
+        kernel = mx.fast.metal_kernel(
+            name="omlx_gdn_tree_transform",
+            input_names=["q", "k", "a", "b", "A_log", "dt_bias", "ancestors"],
+            output_names=["z_out", "c_out"],
+            source=_TREE_TRANSFORM,
+            header=_HELPERS,
+        )
+        _KERNELS[key] = kernel
+    return kernel
+
+
+def _tree_apply_kernel(replay: bool):
+    key = ("tree_apply", replay)
+    kernel = _KERNELS.get(key)
+    if kernel is not None:
+        return kernel
+    inputs = ["state_in", "A_log", "dt_bias"]
+    outputs = ["y"]
+    body = _PROLOGUE
+    if replay:
+        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        outputs.append("state_out")
+        body += _REPLAY
+    inputs += ["z_in", "c_in", "v", "ancestors"]
+    body += _TREE_APPLY
+    name = "omlx_gdn_tree_apply" + ("_replay" if replay else "")
+    kernel = mx.fast.metal_kernel(
+        name=name,
+        input_names=inputs,
+        output_names=outputs,
+        source=body,
+        header=_HELPERS,
+    )
+    _KERNELS[key] = kernel
+    return kernel
+
+
+def _tree_fused_kernel(replay: bool, eps: float):
+    key = ("tree_fused", replay, float(eps))
+    kernel = _KERNELS.get(key)
+    if kernel is not None:
+        return kernel
+    inputs = ["state_in", "A_log", "dt_bias"]
+    outputs = ["out", "xs"]
+    body = _TREE_FUSED_PROLOGUE
+    if replay:
+        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        outputs.append("state_out")
+        body += _TREE_FUSED_BODY_REPLAY
+    else:
+        body += _TREE_FUSED_BODY_NO_REPLAY
+    inputs += ["z_in", "c_in", "v", "ancestors", "z", "norm_w"]
+    body += _TREE_FUSED_EPILOGUE.replace("EPS", f"{float(eps)!r}f").replace(
+        "SIGMOID_EXP", _sigmoid_exp()
+    )
+    name = (
+        "omlx_gdn_tree_fused"
+        + ("_replay" if replay else "")
+        + "_eps"
+        + f"{eps:.0e}".replace("-", "m")
+    )
+    kernel = mx.fast.metal_kernel(
+        name=name,
+        input_names=inputs,
+        output_names=outputs,
+        source=body,
+        header=_HELPERS,
+    )
+    _KERNELS[key] = kernel
+    return kernel
+
+
+def tree_scan_norm_gate(layer, cache, q, k, v, a, b, z, state, ancestors):
+    batch, length = q.shape[:2]
+    geo = _geometry(layer, batch)
+    sig_exp = _sigmoid_exp()
+    if (
+        sig_exp is not None
+        and geo["Dv"] == 128
+        and length <= 16
+        and hasattr(layer.norm, "weight")
+        and layer.norm.weight.dtype == q.dtype
+    ):
+        if state is None:
+            state = mx.zeros(
+                (batch, geo["Hv"], geo["Dv"], geo["Dk"]), dtype=mx.float32
+            )
+        pending = (
+            getattr(cache, "_omlx_gdn_pending", None) if cache is not None else None
+        )
+        replay = pending is not None and pending[0] is state
+        a_r = a.reshape(batch, length, geo["Hv"])
+        b_r = b.reshape(batch, length, geo["Hv"])
+        z_r = z.reshape(batch, length, geo["Hv"], geo["Dv"])
+        ancestors_u = ancestors.reshape(batch, length).astype(mx.uint32)
+        z_tr, c_tr = _tree_transform_kernel()(
+            inputs=[q, k, a_r, b_r, layer.A_log, layer.dt_bias, ancestors_u],
+            template=[
+                ("InT", q.dtype),
+                ("Hk", geo["Hk"]),
+                ("Hv", geo["Hv"]),
+                ("Dk", geo["Dk"]),
+                ("T", length),
+            ],
+            grid=(32, length, batch * geo["Hv"]),
+            threadgroup=(32, 1, 1),
+            output_shapes=[
+                (batch * geo["Hv"], length, geo["Dk"]),
+                (batch * geo["Hv"], length, length),
+            ],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        width = geo["Hv"] * geo["Dv"]
+        inputs = [state, layer.A_log, layer.dt_bias]
+        template = [
+            ("InT", q.dtype),
+            ("Hk", geo["Hk"]),
+            ("Hv", geo["Hv"]),
+            ("Dk", geo["Dk"]),
+            ("Dv", geo["Dv"]),
+            ("T", length),
+        ]
+        output_shapes = [(batch, length, width), (batch * length, width // 64)]
+        output_dtypes = [q.dtype, mx.float32]
+        if replay:
+            _, base, rows, keep = pending
+            inputs = [base, layer.A_log, layer.dt_bias, *rows, keep]
+            template.append(("P", rows[0].shape[1]))
+            output_shapes.append(base.shape)
+            output_dtypes.append(mx.float32)
+        inputs += [z_tr, c_tr, v, ancestors_u, z_r, layer.norm.weight]
+        outs = _tree_fused_kernel(replay, layer.norm.eps)(
+            inputs=inputs,
+            template=template,
+            grid=(32, 8, batch * geo["Hv"]),
+            threadgroup=(32, 8, 1),
+            output_shapes=output_shapes,
+            output_dtypes=output_dtypes,
+        )
+        qwen35_verify_qmm.register_group_sums(outs[0], outs[1])
+        start = outs[2] if replay else state
+        return outs[0], start, True
+    y, start = tree_scan_with_pending(layer, cache, q, k, v, a, b, state, ancestors)
+    return y, start, False
+
+
+def tree_scan_with_pending(layer, cache, q, k, v, a, b, state, ancestors):
+    batch, length = q.shape[:2]
+    geo = _geometry(layer, batch)
+    if state is None:
+        state = mx.zeros((batch, geo["Hv"], geo["Dv"], geo["Dk"]), dtype=mx.float32)
+    pending = getattr(cache, "_omlx_gdn_pending", None) if cache is not None else None
+    replay = pending is not None and pending[0] is state
+    a_r = a.reshape(batch, length, geo["Hv"])
+    b_r = b.reshape(batch, length, geo["Hv"])
+    ancestors = ancestors.reshape(batch, length).astype(mx.uint32)
+    z_tr, c_tr = _tree_transform_kernel()(
+        inputs=[q, k, a_r, b_r, layer.A_log, layer.dt_bias, ancestors],
+        template=[
+            ("InT", q.dtype),
+            ("Hk", geo["Hk"]),
+            ("Hv", geo["Hv"]),
+            ("Dk", geo["Dk"]),
+            ("T", length),
+        ],
+        grid=(32, length, batch * geo["Hv"]),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (batch * geo["Hv"], length, geo["Dk"]),
+            (batch * geo["Hv"], length, length),
+        ],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    inputs = [state, layer.A_log, layer.dt_bias]
+    template = [
+        ("InT", q.dtype),
+        ("Hk", geo["Hk"]),
+        ("Hv", geo["Hv"]),
+        ("Dk", geo["Dk"]),
+        ("Dv", geo["Dv"]),
+        ("T", length),
+    ]
+    output_shapes = [(batch, length, geo["Hv"], geo["Dv"])]
+    output_dtypes = [q.dtype]
+    if replay:
+        _, base, rows, keep = pending
+        inputs = [base, layer.A_log, layer.dt_bias, *rows, keep]
+        template.append(("P", rows[0].shape[1]))
+        output_shapes.append(base.shape)
+        output_dtypes.append(mx.float32)
+    inputs += [z_tr, c_tr, v, ancestors]
+    outs = _tree_apply_kernel(replay)(
+        inputs=inputs,
+        template=template,
+        grid=geo["grid"],
+        threadgroup=(32, 4, 1),
+        output_shapes=output_shapes,
+        output_dtypes=output_dtypes,
+    )
+    start = outs[1] if replay else state
+    return outs[0], start
+
+
+def verify_tree_block(layer, cache, q, k, v, a, b, z, ancestors):
+    batch, length = q.shape[:2]
+    geo = _geometry(layer, batch)
+    state = cache[1]
+    if state is None:
+        state = mx.zeros((batch, geo["Hv"], geo["Dv"], geo["Dk"]), dtype=mx.float32)
+    pending = getattr(cache, "_omlx_gdn_pending", None)
+    replay = pending is not None and pending[0] is state
+    a = a.reshape(batch, length, geo["Hv"])
+    b = b.reshape(batch, length, geo["Hv"])
+    z = z.reshape(batch, length, geo["Hv"], geo["Dv"])
+    ancestors = ancestors.reshape(batch, length).astype(mx.uint32)
+
+    z_tr, c_tr = _tree_transform_kernel()(
+        inputs=[q, k, a, b, layer.A_log, layer.dt_bias, ancestors],
+        template=[
+            ("InT", q.dtype),
+            ("Hk", geo["Hk"]),
+            ("Hv", geo["Hv"]),
+            ("Dk", geo["Dk"]),
+            ("T", length),
+        ],
+        grid=(32, length, batch * geo["Hv"]),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (batch * geo["Hv"], length, geo["Dk"]),
+            (batch * geo["Hv"], length, length),
+        ],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+
+    inputs = [state, layer.A_log, layer.dt_bias]
+    template = [
+        ("InT", q.dtype),
+        ("Hk", geo["Hk"]),
+        ("Hv", geo["Hv"]),
+        ("Dk", geo["Dk"]),
+        ("Dv", geo["Dv"]),
+        ("T", length),
+    ]
+    output_shapes = [(batch, length, geo["Hv"], geo["Dv"])]
+    output_dtypes = [q.dtype]
+    if replay:
+        _, base, rows, keep = pending
+        inputs = [base, layer.A_log, layer.dt_bias, *rows, keep]
+        template.append(("P", rows[0].shape[1]))
+        output_shapes.append(base.shape)
+        output_dtypes.append(mx.float32)
+    inputs += [z_tr, c_tr, v, ancestors]
+    outs = _tree_apply_kernel(replay)(
+        inputs=inputs,
+        template=template,
+        grid=geo["grid"],
+        threadgroup=(32, 4, 1),
+        output_shapes=output_shapes,
+        output_dtypes=output_dtypes,
+    )
+    rows_total = batch * length * geo["Hv"]
+    width = geo["Hv"] * geo["Dv"]
+    out, sums = _norm_gate_kernel(layer.norm.eps)(
+        inputs=[outs[0], z, layer.norm.weight],
+        template=[("InT", q.dtype)],
+        grid=(32, rows_total, 1),
+        threadgroup=(32, 8, 1),
+        output_shapes=[(batch, length, width), (batch * length, width // 64)],
+        output_dtypes=[q.dtype, mx.float32],
+    )
+    qwen35_verify_qmm.register_group_sums(out, sums)
+    start = outs[1] if replay else state
+    rows = (k, v, a, b)
+    record_block(cache, 1, layer, start, rows, length)
+    return out
+
+
+def remap_tree_gdn_records(caches, paths: list[list[int]], tree_size: int) -> None:
+    if not paths or all(path == list(range(len(path))) for path in paths):
+        return
+    padded = [path + [path[-1]] * (tree_size - len(path)) for path in paths]
+    batch = len(paths)
+    if batch == 1:
+        idx_1d = mx.array(padded[0], dtype=mx.int32)
+    else:
+        idx_2d = mx.array(padded, dtype=mx.int32)
+
+    def _gather(arr: mx.array) -> mx.array:
+        if batch == 1:
+            return arr[:, idx_1d]
+        idx = idx_2d.reshape(batch, tree_size, *([1] * (arr.ndim - 2)))
+        return mx.take_along_axis(arr, idx, axis=1)
+
+    for cache in caches:
+        transaction = getattr(cache, "_speculation", None)
+        if transaction is None:
+            continue
+        records = transaction.get("records")
+        if not records:
+            continue
+        win = records.get(0)
+        if win is not None and win[0] == "window_pair":
+            _, previous, rows, width = win
+            records[0] = ("window_pair", previous, _gather(rows), width)
+        rep = records.get(1)
+        if rep is not None and rep[0] == "replay":
+            _, start, rows, length, layer, _final = rep
+            gathered = tuple(_gather(t) for t in rows)
+            records[1] = ("replay", start, gathered, length, layer, None)
+
+
 def record_block(cache, index, layer, start, rows, length):
     """Record a replayable block; the slot holds its lazy final state."""
     full = mx.full((start.shape[0],), length, dtype=mx.int32)
@@ -484,7 +1029,7 @@ def _commit_replay(cache, index, record, lengths):
     if all(value == 0 for value in lengths):
         cache[index] = start
         return
-    if all(value == length for value in lengths):
+    if all(value == length for value in lengths) and final is not None:
         cache[index] = final
         return
     keep = mx.array(lengths, dtype=mx.int32)
