@@ -9873,6 +9873,16 @@ async def start_benchmark(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
             )
+        # The bench sends exact token-id prompts; a cluster deployment takes text
+        # only. Refuse here, before the run's first phase unloads every model.
+        if engine_pool._distributed_deployment_for_entry(entry) is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model {bench_request.model_id} is a cluster deployment; the "
+                    "throughput benchmark runs only on models served by this Mac."
+                ),
+            )
 
     if queue_busy() or get_active_run() is not None:
         queue_id = add_to_queue(bench_request)
