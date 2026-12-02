@@ -859,7 +859,10 @@ class BatchedEngine(BaseEngine):
         cancelled = False
         engine = self._engine
         if engine:
-            await engine.stop()
+            try:
+                await engine.stop()
+            except asyncio.CancelledError:
+                cancelled = True
 
         # ANE procedure banks retain native mapped weights and IOSurfaces on
         # the model modules. Release them after the engine has stopped, but

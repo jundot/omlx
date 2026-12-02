@@ -438,6 +438,31 @@ class TestBatchedEngineInitialization:
         assert engine._engine is None
 
     @pytest.mark.asyncio
+    async def test_stop_cancelled_while_the_loop_stops_still_closes(self):
+        """A cancel during the loop stop still drops refs and closes the core."""
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._model = object()
+        engine._engine = MagicMock()
+        engine._engine.stop = AsyncMock(side_effect=asyncio.CancelledError)
+        engine._engine.engine._mlx_executor = None
+        closed_with_model = []
+        engine._engine.engine.close.side_effect = lambda: closed_with_model.append(
+            engine._model
+        )
+
+        with patch(
+            "omlx.patches.qwen35_ane_prefill.release_qwen35_ane_prefill",
+            return_value=(0, 0),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await engine.stop()
+
+        assert closed_with_model == [None]
+        assert engine._engine is None
+
+    @pytest.mark.asyncio
     async def test_stop_continues_when_ane_state_release_fails(self):
         """An optional ANE release failure does not block wrapper teardown."""
         from omlx.engine.batched import BatchedEngine
