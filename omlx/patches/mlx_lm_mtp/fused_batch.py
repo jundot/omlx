@@ -373,6 +373,13 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     )
     greedy_results = None
     stochastic_results = None
+    batch_predrafted = False
+    can_batch_predraft = (
+        drafter is not None
+        and captured is not None
+        and callable(getattr(drafter, "predraft_batch", None))
+        and not getattr(drafter, "context_copy", False)
+    )
     if depth > 0 and all(
         bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
@@ -382,20 +389,62 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         drafts = inputs[:, 1:].astype(mx.int32)
         matches = (targets[:, :-1] == drafts).astype(mx.int32)
         accepted = mx.cumprod(matches, axis=1).sum(axis=1, keepdims=True)
-        greedy_results = mx.concatenate([accepted, targets, drafts], axis=1).tolist()
+        host_arr = mx.concatenate([accepted, targets, drafts], axis=1)
+        if can_batch_predraft:
+            mx.async_eval(host_arr)
+            predraft_items = [
+                (
+                    row,
+                    state,
+                    bg._slice_captured(captured, row_i),
+                    accepted[row_i, :1] + 1,
+                    mx.take(targets[row_i], accepted[row_i, :1]),
+                )
+                for row_i, (_, row, state) in enumerate(rows)
+            ]
+            batch_predrafted = bool(drafter.predraft_batch(predraft_items))
+        greedy_results = host_arr.tolist()
     elif depth > 0 and all(
         not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
         samplers = [bg._resolve_sampler(row) for _, row, _ in rows]
         lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
-        stochastic_results = mx.stack(
+        host_arr = mx.stack(
             [
                 bg._verify_stochastic(
-                    samplers[index], lps[index], state.drafts, state.draft_accept_lps
+                    samplers[index],
+                    lps[index],
+                    state.drafts,
+                    state.draft_accept_lps,
+                    allow_nucleus=not can_batch_predraft,
                 )
                 for index, (_, _, state) in enumerate(rows)
             ]
-        ).tolist()
+        )
+        if can_batch_predraft:
+            mx.async_eval(host_arr)
+            predraft_items = []
+            for row_i, (_, row, state) in enumerate(rows):
+                m_arr = host_arr[row_i, :1]
+                anchor = mx.where(
+                    m_arr < depth,
+                    mx.take(
+                        host_arr[row_i, depth + 1 : 2 * depth + 1],
+                        mx.minimum(m_arr, depth - 1),
+                    ),
+                    host_arr[row_i, 2 * depth + 1 : 2 * depth + 2],
+                )
+                predraft_items.append(
+                    (
+                        row,
+                        state,
+                        bg._slice_captured(captured, row_i),
+                        m_arr + 1,
+                        anchor,
+                    )
+                )
+            batch_predrafted = bool(drafter.predraft_batch(predraft_items))
+        stochastic_results = host_arr.tolist()
         stochastic_results = [
             bg._settled_verify(
                 host, samplers[index], lps[index], state.drafts, state.draft_accept_lps
@@ -487,8 +536,30 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             batch.prompt_cache = cache
     if draft_jobs is not None:
         if drafter is not None:
-            drafter.draft(draft_jobs)
+            if batch_predrafted and len(draft_jobs) == len(rows):
+                gpu_counts = (
+                    [int(r[0]) + 1 for r in greedy_results]
+                    if greedy_results is not None
+                    else [int(r[0]) + 1 for r in stochastic_results]
+                )
+                actual_counts = [
+                    int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs
+                ]
+                job_uids = [job[1].uid for job in draft_jobs]
+                if job_uids == uids and actual_counts == gpu_counts:
+                    drafter.adopt_predraft_batch(
+                        [job[1] for job in draft_jobs], actual_counts
+                    )
+                else:
+                    drafter.discard_predraft()
+                    drafter.draft(draft_jobs)
+            else:
+                if batch_predrafted:
+                    drafter.discard_predraft()
+                drafter.draft(draft_jobs)
         else:
             batched_head.draft(batch, draft_jobs)
+    elif batch_predrafted and drafter is not None:
+        drafter.discard_predraft()
     bg._clear_rollback(cache)
     return vector_rollback and whole_batch and not replacements

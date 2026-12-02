@@ -209,6 +209,163 @@ def make_no_repeat_ngram_processor(
     return no_repeat_ngram_processor
 
 
+_FUSED_TOPK_SAMPLE_SOURCE = """
+    uint lane = thread_position_in_threadgroup.x;
+    uint row = threadgroup_position_in_grid.y;
+    float temp = params[0];
+    float top_p = params[1];
+    float min_p = params[2];
+    threadgroup float sv[64];
+    threadgroup int si[64];
+    for (int i = int(lane); i < K; i += 32) {
+        sv[i] = float(vals[row * K + i]);
+        si[i] = int(idx[row * K + i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (K <= 32) {
+        bool live = int(lane) < K;
+        float lp = live ? sv[lane] : -INFINITY;
+        int id = live ? si[lane] : 0;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float mass_above = 0.0f;
+            for (int j = 0; j < K; ++j) {
+                float o = simd_shuffle(lp, ushort(j));
+                if (o > lp || (o == lp && j < int(lane)))
+                    mass_above += exp(o);
+            }
+            if (!(mass_above < top_p))
+                lp = -INFINITY;
+        }
+        if (min_p > 0.0f) {
+            float floor_ = simd_max(lp) + log(min_p);
+            if (lp < floor_)
+                lp = -INFINITY;
+        }
+        float scaled = lp == -INFINITY ? -INFINITY : lp / temp;
+        float sm = simd_max(scaled);
+        float e = scaled == -INFINITY ? 0.0f : exp(scaled - sm);
+        float total = simd_sum(e);
+        float log_z = total > 0.0f ? (sm + log(total)) : sm;
+        if (int(lane) < K)
+            out_density[row * uint(K) + lane] = scaled == -INFINITY ? -INFINITY : (scaled - log_z);
+        float cdf = total > 0.0f ? simd_prefix_inclusive_sum(e) / total : 0.0f;
+        float u = uniforms[row];
+        int first = simd_min((e > 0.0f && cdf > u) ? int(lane) : K);
+        int last = simd_max(e > 0.0f ? int(lane) : -1);
+        int pick = first < K ? first : (last >= 0 ? last : 0);
+        int chosen = simd_shuffle(id, ushort(pick));
+        if (lane == 0)
+            out[row] = chosen;
+    } else {
+        float lp0 = sv[lane];
+        float lp1 = (int(lane) + 32 < K) ? sv[lane + 32] : -INFINITY;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float m0 = 0.0f, m1 = 0.0f;
+            for (int j = 0; j < K; ++j) {
+                float o = sv[j];
+                float eo = exp(o);
+                if (o > lp0 || (o == lp0 && j < int(lane)))
+                    m0 += eo;
+                if (int(lane) + 32 < K && (o > lp1 || (o == lp1 && j < int(lane) + 32)))
+                    m1 += eo;
+            }
+            if (!(m0 < top_p))
+                lp0 = -INFINITY;
+            if (!(m1 < top_p))
+                lp1 = -INFINITY;
+        }
+        if (min_p > 0.0f) {
+            float mx = simd_max(max(lp0, lp1));
+            float floor_ = mx + log(min_p);
+            if (lp0 < floor_) lp0 = -INFINITY;
+            if (lp1 < floor_) lp1 = -INFINITY;
+        }
+        float s0 = lp0 == -INFINITY ? -INFINITY : lp0 / temp;
+        float s1 = lp1 == -INFINITY ? -INFINITY : lp1 / temp;
+        float sm = simd_max(max(s0, s1));
+        float e0 = s0 == -INFINITY ? 0.0f : exp(s0 - sm);
+        float e1 = s1 == -INFINITY ? 0.0f : exp(s1 - sm);
+        float sum0 = simd_sum(e0);
+        float total = sum0 + simd_sum(e1);
+        float log_z = total > 0.0f ? (sm + log(total)) : sm;
+        out_density[row * uint(K) + lane] = s0 == -INFINITY ? -INFINITY : (s0 - log_z);
+        if (int(lane) + 32 < K)
+            out_density[row * uint(K) + lane + 32] = s1 == -INFINITY ? -INFINITY : (s1 - log_z);
+        float u = uniforms[row] * total;
+        if (u < sum0) {
+            float cdf = simd_prefix_inclusive_sum(e0);
+            int first = simd_min((e0 > 0.0f && cdf > u) ? int(lane) : 32);
+            int last = simd_max(e0 > 0.0f ? int(lane) : -1);
+            int pick = first < 32 ? first : (last >= 0 ? last : 0);
+            if (lane == 0)
+                out[row] = si[pick];
+        } else {
+            float cdf = sum0 + simd_prefix_inclusive_sum(e1);
+            int first = simd_min((e1 > 0.0f && cdf > u) ? int(lane) : 32);
+            int last = simd_max(e1 > 0.0f ? int(lane) : -1);
+            int pick = first < 32 ? first : (last >= 0 ? last : 0);
+            if (lane == 0)
+                out[row] = si[pick + 32];
+        }
+    }
+"""
+
+_FUSED_TOPK_KERNEL = None
+
+
+def _get_fused_topk_kernel():
+    global _FUSED_TOPK_KERNEL
+    if _FUSED_TOPK_KERNEL is None:
+        _FUSED_TOPK_KERNEL = mx.fast.metal_kernel(
+            name="omlx_fused_topk_sample",
+            input_names=["vals", "idx", "params", "uniforms"],
+            output_names=["out", "out_density"],
+            source=_FUSED_TOPK_SAMPLE_SOURCE,
+        )
+    return _FUSED_TOPK_KERNEL
+
+
+def _fused_topk_with_density(
+    vals: mx.array,
+    idx: mx.array,
+    params: mx.array,
+    uniforms: mx.array,
+) -> tuple[mx.array, mx.array]:
+    lead = vals.shape[:-1]
+    k = int(vals.shape[-1])
+    rows = int(vals.size // k)
+    out, density_k = _get_fused_topk_kernel()(
+        inputs=[vals.reshape(rows, k), idx.reshape(rows, k), params, uniforms],
+        template=[("K", k)],
+        grid=(32, rows, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(rows,), (rows, k)],
+        output_dtypes=[mx.uint32, mx.float32],
+    )
+    return out.reshape(lead), density_k.reshape(*lead, k)
+
+
+def fused_topk_sample(
+    logprobs: mx.array,
+    temp: float,
+    top_p: float,
+    top_k: int,
+    min_p: float = 0.0,
+    *,
+    params: mx.array | None = None,
+) -> mx.array:
+    vocab = logprobs.shape[-1]
+    k = min(int(top_k), vocab)
+    idx = top_k_indices(logprobs, k).astype(mx.int32)
+    vals = mx.take_along_axis(logprobs, idx, axis=-1)
+    rows = int(vals.size // k)
+    if params is None:
+        params = mx.array([float(temp), float(top_p), float(min_p)], dtype=mx.float32)
+    uniforms = mx.random.uniform(shape=(rows,))
+    out, _ = _fused_topk_with_density(vals, idx, params, uniforms)
+    return out
+
+
 def categorical_sampling(logits: mx.array, temp: float) -> mx.array:
     """Sample a token id from the categorical distribution defined by
     ``logits / temp``. RNG state is advanced through ``mx.random.categorical``."""
@@ -254,20 +411,65 @@ def make_sampler(
             if top_k > 0:
                 sampling_methods.append(lambda x: apply_top_k(x, top_k))
 
-        def sampler(logprobs: mx.array) -> mx.array:
-            for method in sampling_methods:
-                logprobs = method(logprobs)
-            return categorical_sampling(logprobs, temp)
+        use_fused_topk = (
+            0 < top_k <= 64
+            and xtc_probability <= 0.0
+            and min_tokens_to_keep == 1
+        )
+        fused_params = (
+            mx.array([float(temp), float(top_p), float(min_p)], dtype=mx.float32)
+            if use_fused_topk
+            else None
+        )
+        if use_fused_topk:
+            def sampler(logprobs: mx.array) -> mx.array:
+                if top_k >= logprobs.shape[-1]:
+                    for method in sampling_methods:
+                        logprobs = method(logprobs)
+                    return categorical_sampling(logprobs, temp)
+                return fused_topk_sample(
+                    logprobs, temp, top_p, top_k, min_p, params=fused_params
+                )
+        else:
+            def sampler(logprobs: mx.array) -> mx.array:
+                for method in sampling_methods:
+                    logprobs = method(logprobs)
+                return categorical_sampling(logprobs, temp)
 
     if temp > 0 and xtc_probability == 0:
 
         def sampling_logits(logprobs: mx.array):
+            if use_fused_topk and top_k < logprobs.shape[-1]:
+                idx = top_k_indices(logprobs, top_k).astype(mx.int32)
+                vals = mx.take_along_axis(logprobs, idx, axis=-1)
+                rows = int(vals.size // top_k)
+                _, density_k = _fused_topk_with_density(
+                    vals, idx, fused_params, mx.zeros((rows,), dtype=mx.float32)
+                )
+                out = mx.full(logprobs.shape, -float("inf"), dtype=mx.float32)
+                return mx.put_along_axis(out, idx, density_k, axis=-1)
             for method in sampling_methods:
                 logprobs = method(logprobs)
             return logprobs * (1 / temp)
 
         def sample_with_logprobs(logprobs: mx.array, *, rowwise: bool = False):
             # Draft sampling and its acceptance density share the same filters.
+            if use_fused_topk and top_k < logprobs.shape[-1]:
+                idx = top_k_indices(logprobs, top_k).astype(mx.int32)
+                vals = mx.take_along_axis(logprobs, idx, axis=-1)
+                rows = int(vals.size // top_k)
+                if rowwise:
+                    uniforms = mx.concatenate(
+                        [mx.random.uniform(shape=(1,)) for _ in range(rows)]
+                    )
+                else:
+                    uniforms = mx.random.uniform(shape=(rows,))
+                token, density_k = _fused_topk_with_density(
+                    vals, idx, fused_params, uniforms
+                )
+                density = mx.full(logprobs.shape, -float("inf"), dtype=mx.float32)
+                density = mx.put_along_axis(density, idx, density_k, axis=-1)
+                return token, density
             scaled = sampling_logits(logprobs)
             if rowwise:
                 token = mx.concatenate(
@@ -283,6 +485,8 @@ def make_sampler(
             return token, density
 
         sampler._mtp_sampling_logits = sampling_logits
+        if use_fused_topk:
+            sampler._mtp_sampling_density = sampling_logits
         sampler.sample_with_logprobs = sample_with_logprobs
         if 0 < top_p < 1 or min_p > 0 or top_k > 0:
             sampler._mtp_batch_sampling_key = (
