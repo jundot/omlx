@@ -8,6 +8,7 @@ Note: Configuration validation tests are in test_config.py.
 
 import argparse
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from omlx._version import __version__
-from omlx.cli import _migrate_saved_network_auth
+from omlx.cli import _migrate_saved_network_auth, serve_command
 from omlx.settings import GlobalSettings
 
 
@@ -36,6 +37,34 @@ class TestCLIModule:
 
         # The module should have the main entry point
         assert callable(cli.main)
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1"),
+            ("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "1000"),
+        ],
+    )
+    def test_package_import_sets_metal_env_defaults(self, name, value):
+        code = f"import os, omlx; print(os.environ.get({name!r}))"
+        env = {k: v for k, v in os.environ.items() if k != name}
+        default = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        explicit = subprocess.run(
+            [sys.executable, "-c", code],
+            env={**env, name: "0"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        expected = value if sys.platform == "darwin" else "None"
+        assert default.stdout.strip() == expected
+        assert explicit.stdout.strip() == "0"
 
 
 class TestCLIHelp:
@@ -548,7 +577,17 @@ class TestLaunchCommandFunction:
         ctx = integration.launch.call_args.args[0]
         assert ctx.cross_session is True
 
-    def test_launch_command_skips_picker_when_integration_registers_catalog(self):
+    @pytest.mark.parametrize(
+        ("tool", "setting"),
+        [
+            ("dsh", "dsh_model"),
+            ("codex_app", "codex_model"),
+            ("copilot", "copilot_model"),
+        ],
+    )
+    def test_launch_command_skips_picker_when_integration_registers_catalog(
+        self, tool, setting
+    ):
         """Tools with requires_model_selection=False never prompt.
 
         The model comes from the saved per-tool default (or --model) and
@@ -563,6 +602,7 @@ class TestLaunchCommandFunction:
 
         health_response = MagicMock()
         health_response.raise_for_status.return_value = None
+        health_response.json.return_value = {"default_model": "server-default"}
 
         status_response = MagicMock()
         status_response.ok = True
@@ -572,10 +612,10 @@ class TestLaunchCommandFunction:
         settings.server.host = "127.0.0.1"
         settings.server.port = 8000
         settings.claude_code = None
-        settings.integrations.dsh_model = "Qwen3.8-27B-oQ5e-mtp"
+        setattr(settings.integrations, setting, "Qwen3.8-27B-oQ5e-mtp")
 
         args = argparse.Namespace(
-            tool="dsh",
+            tool=tool,
             host=None,
             port=None,
             api_key="test-key",
@@ -595,6 +635,7 @@ class TestLaunchCommandFunction:
         integration.launch.assert_called_once()
         ctx = integration.launch.call_args.args[0]
         assert ctx.model == "Qwen3.8-27B-oQ5e-mtp"
+        assert ctx.default_model == "server-default"
 
     def test_launch_command_resolves_alias_status_metadata(self):
         """Alias model IDs should keep status metadata from the real model."""
@@ -1140,6 +1181,7 @@ class TestServeCommandFunctions:
             enabled=False,
             ane_compile_cache=False,
             get_ssd_cache_dir=lambda base_path: tmp_path / "cache",
+            is_ssd_cache_dir_unavailable=lambda: False,
             get_ssd_cache_max_size_bytes=lambda base_path: 0,
             get_hot_cache_max_size_bytes=lambda: 0,
         )
@@ -1311,6 +1353,45 @@ class TestServeCommandFunctions:
             if previous_server is not None:
                 sys.modules["omlx.server"] = previous_server
 
+    def test_serve_logs_cli_flags_saved_to_settings(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        listener = self._reserve_port()
+        host, port = listener.getsockname()
+        settings = self._make_settings(tmp_path, host=host, port=port)
+        change = "cache.enabled: True -> False"
+        settings.save_cli_overrides = MagicMock(return_value=[change])
+        args = self._make_serve_args(tmp_path, host=host, port=port)
+        previous_server = sys.modules.pop("omlx.server", None)
+
+        def reported():
+            return [
+                record
+                for record in caplog.records
+                if record.name == "omlx.cli" and change in record.getMessage()
+            ]
+
+        reported_before_file_logging = []
+        monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
+        monkeypatch.setattr(
+            "omlx.logging_config.configure_file_logging",
+            lambda **kwargs: reported_before_file_logging.extend(reported()),
+        )
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        try:
+            with (
+                caplog.at_level("INFO", logger="omlx.cli"),
+                pytest.raises(SystemExit),
+            ):
+                serve_command(args)
+
+            assert reported_before_file_logging == []
+            assert len(reported()) == 1
+        finally:
+            listener.close()
+            if previous_server is not None:
+                sys.modules["omlx.server"] = previous_server
+
     def test_offline_secondary_bind_address_is_detected(self):
         from omlx.cli import _is_local_address
 
@@ -1377,6 +1458,7 @@ class TestServeCommandFunctions:
             events.append("run")
             captured["socket_name"] = sockets[0].getsockname()
             captured["socket_count"] = len(sockets)
+            captured["shutdown"] = self.config.timeout_graceful_shutdown
 
         monkeypatch.setattr("uvicorn.Config.bind_socket", tracking_bind_socket)
         monkeypatch.setattr("uvicorn.Server.run", fake_run)
@@ -1385,6 +1467,7 @@ class TestServeCommandFunctions:
 
         fake_server.init_server.assert_called_once()
         assert events == ["bind", "init", "1" if headless else None, "run"]
+        assert captured["shutdown"] == 5
         assert captured["socket_count"] == 1
         assert captured["socket_name"][0] == host
         assert captured["socket_name"][1] > 0
@@ -1718,7 +1801,6 @@ class TestLaunchClaudeTierPrecedence:
         assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "haiku-cfg"
         assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "haiku-cfg"
         assert env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS") == expected_window
-        assert env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected_window
 
 
 class TestSavedNetworkAuthMigration:

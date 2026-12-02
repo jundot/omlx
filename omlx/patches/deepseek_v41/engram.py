@@ -9,6 +9,7 @@ import numpy as np
 
 from .gemv import mxfp8_gemv_each
 from .quantization import QuantizedProjection, quantize_activation
+from .storage import DECODE_ROWS, dedupe_tuple_ids
 
 
 def build_compressed_token_map(tokenizer) -> tuple[list[int], int]:
@@ -134,15 +135,16 @@ class NgramHash:
 
 
 # Inputs of up to this many rows (batched decode, MTP verify) are projected row by row.
-_ROWWISE_ROWS = 8
-
-
 def _project_each(p, flat):
     """p applied to each row of flat ([count, k]) on its own, with one weight read for all
     rows (mxfp8_gemv_each), or None if p is not an MXFP8 projection."""
     if not (isinstance(p, QuantizedProjection) and p.mode == "mxfp8" and p.group_size == 32):
         return None
-    return mxfp8_gemv_each(quantize_activation(flat) if p.quantize_input else flat, p.weight, p.scales)
+    x = quantize_activation(flat) if p.quantize_input else flat
+    parts = [mxfp8_gemv_each(x[i : i + 8], p.weight, p.scales) for i in range(0, x.shape[0], 8)]
+    if any(part is None for part in parts):
+        return None
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, 0)
 
 
 class Engram(nn.Module):
@@ -162,11 +164,14 @@ class Engram(nn.Module):
         self.k_weight = mx.ones((config.hc_mult, config.dim))
         self._config = config
 
-    def __call__(self, h, ids, image_mask=None):
+    def __call__(self, h, ids, image_mask=None, verify=False):
         c = self._config
-        rows = self.embed(mx.array(ids)).flatten(-2)
-        count = rows.shape[0] * rows.shape[1] if rows.ndim == 3 else 1
-        if 1 < count <= _ROWWISE_ROWS:
+        ids_np = np.asarray(ids, dtype=np.int64)
+        ids_host, inverse = dedupe_tuple_ids(ids_np, verify)
+        rows = self.embed(mx.array(ids_host)).flatten(-2)
+        count = math.prod(ids_np.shape[:-1]) if ids_np.ndim >= 2 else 1
+        requests = ids_np.shape[0] if ids_np.ndim >= 2 else 1
+        if 1 < count <= 8 or ((requests > 1 or verify) and count <= DECODE_ROWS):
             # Decode-sized inputs (one token for each of B requests, or an MTP verify block
             # of one request): project each row on its own, exactly as a single-token
             # decode does. A multi-row quantized_matmul runs a different MLX kernel whose
@@ -179,6 +184,8 @@ class Engram(nn.Module):
             kv = kv.reshape(*rows.shape[:2], -1)
         else:
             kv = self.wkv(rows)
+        if inverse is not None:
+            kv = kv[mx.array(inverse, dtype=mx.int32)]
         key, value = mx.split(kv, [c.dim * c.hc_mult], axis=-1)
         key = key.astype(mx.float32).reshape(*h.shape)
         x = h.astype(mx.float32)

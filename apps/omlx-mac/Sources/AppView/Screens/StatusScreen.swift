@@ -25,6 +25,7 @@ struct StatusScreen: View {
             // expose port/host editors, so Restart just bounces the cached
             // endpoint.
             ServerHeroCard()
+            PrefillLendingBanner()
 
             SectionHeader(String(localized: "status.session_stats",
                                   defaultValue: "Serving Stats",
@@ -246,7 +247,12 @@ private struct RuntimeCacheSection: View {
             if let dir = cache?.ssdCacheDir, !dir.isEmpty {
                 Row(label: String(localized: "status.runtime_cache.location",
                                   defaultValue: "Location",
-                                  comment: "Row label for the SSD cache directory path")) {
+                                  comment: "Row label for the SSD cache directory path"),
+                    warning: cache?.ssdCacheUnavailable == true
+                        ? String(localized: "status.runtime_cache.location.unavailable",
+                                 defaultValue: "SSD cache is off because this directory was not available when the server started. Restart the server after reconnecting the drive.",
+                                 comment: "Warning under the SSD cache location when it was unavailable at server start")
+                        : nil) {
                     Text(dir)
                         .font(.omlxMono(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textSecondary)
@@ -335,13 +341,13 @@ private struct StatTilesRow: View {
                 label: String(localized: "status.tile.total",
                               defaultValue: "Total Prefill Tokens",
                               comment: "Stat tile label for total prefill tokens processed"),
-                value: stats.map { CountFormat.compact($0.totalPromptTokens) } ?? "—"
+                value: stats.map { CountFormat.count($0.totalPromptTokens) } ?? "—"
             )
             StatTile(
                 label: String(localized: "status.tile.cached",
                               defaultValue: "Cached Tokens",
                               comment: "Stat tile label for cached tokens"),
-                value: stats.map { CountFormat.compact($0.totalCachedTokens) } ?? "—"
+                value: stats.map { CountFormat.count($0.totalCachedTokens) } ?? "—"
             )
             StatTile(
                 label: String(localized: "status.tile.cache_efficiency",
@@ -634,11 +640,24 @@ private struct UpdatesSection: View {
                 ))
             }
             Row(
+                label: String(localized: "status.updates.background_download",
+                              defaultValue: "Download Automatically",
+                              comment: "Row label for the toggle that downloads found updates in the background"),
+                sublabel: String(localized: "status.updates.background_download.sub",
+                                 defaultValue: "Download in the background, then ask before installing",
+                                 comment: "Sublabel for the background update download toggle")
+            ) {
+                RowSwitch(isOn: Binding(
+                    get: { updates.backgroundDownload },
+                    set: { updates.backgroundDownload = $0 }
+                ))
+            }
+            Row(
                 label: String(localized: "status.updates.auto_download",
                               defaultValue: "Notify About Updates",
                               comment: "Row label for the automatic update notification toggle"),
                 sublabel: String(localized: "status.updates.auto_download.sub",
-                                 defaultValue: "Show release notes before downloading in the background",
+                                 defaultValue: "Show the release notes when an update is found",
                                  comment: "Sublabel for the automatic update notification toggle"),
                 isLast: true
             ) {
@@ -694,11 +713,17 @@ private struct UpdatesSection: View {
                 .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.textSecondary)
         case .available(let upd):
-            Text(String(localized: "status.updates.available_secondary",
-                        defaultValue: "Ready to download · \(upd.sizeText ?? "—")",
-                        comment: "Secondary update status line when a new version is available; placeholder is the download size or em dash"))
-                .font(.omlxText(DesignTokens.FontSize.subheadline))
-                .foregroundStyle(theme.textSecondary)
+            if let error = updates.lastError {
+                Text(error)
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(theme.redDot)
+            } else {
+                Text(String(localized: "status.updates.available_secondary",
+                            defaultValue: "Ready to download · \(upd.sizeText ?? "—")",
+                            comment: "Secondary update status line when a new version is available; placeholder is the download size or em dash"))
+                    .font(.omlxText(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(theme.textSecondary)
+            }
         case .downloading(let pct):
             Text(String(localized: "status.updates.downloading_secondary",
                         defaultValue: "Downloading · \(pct)%",
@@ -769,5 +794,64 @@ private struct UpdatesSection: View {
         return String(localized: "status.updates.last_checked_date",
                       defaultValue: "Last checked \(formatter.string(from: date))",
                       comment: "Last-checked text when the last check was before today; placeholder is the formatted date and time")
+    }
+}
+
+/// Shown while this Mac runs another Mac's Prefill Accelerator helper.
+private struct PrefillLendingBanner: View {
+    @Environment(AppServices.self) private var services
+    @Environment(\.omlxTheme) private var theme
+    @State private var lending: PrefillLendingDTO?
+    @State private var stopping = false
+
+    var body: some View {
+        Group {
+            if let lending, lending.active {
+                HStack(spacing: 12) {
+                    Image(systemName: "bolt.horizontal.circle")
+                        .foregroundStyle(theme.warningText)
+                    Text(text(lending))
+                        .font(.omlxText(12.5))
+                        .foregroundStyle(theme.warningText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button(String(localized: "status.prefill_lending.stop",
+                                  defaultValue: "Stop",
+                                  comment: "Button that stops lending this Mac to another Mac's prefill")) {
+                        Task { await stop() }
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(stopping)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.warningBg))
+                .padding(.horizontal, 28)
+                .padding(.top, 12)
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                // The endpoint exists only while the cluster setting is on.
+                lending = try? await services.client.prefillLending()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private func text(_ lending: PrefillLendingDTO) -> String {
+        let host = lending.host ?? "another Mac"
+        let layers = lending.layers ?? 0
+        let model = (lending.model ?? "").split(separator: "/").last.map(String.init) ?? ""
+        return String(localized: "status.prefill_lending.text",
+                      defaultValue: "This Mac is helping \(host) with prompt prefill: \(layers) layers of \(model). It stops when \(host) unloads the model.",
+                      comment: "Banner shown while this Mac runs another Mac's prefill helper")
+    }
+
+    private func stop() async {
+        stopping = true
+        defer { stopping = false }
+        _ = try? await services.client.stopPrefillLending()
+        lending = nil
     }
 }

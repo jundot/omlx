@@ -2,7 +2,9 @@
 """Tests for the Splash external engine and its pool, settings and API wiring."""
 
 import asyncio
+import contextlib
 import copy
+import fcntl
 import json
 import os
 import re
@@ -73,6 +75,17 @@ FLASH_NEXT_TEXT = {
     "num_experts": 512,
     "num_experts_per_tok": 10,
 }
+INKLING2_TEXT = {
+    "model_type": "inkling2_loop_text",
+    "hidden_size": 2304,
+    "num_hidden_layers": 24,
+    "vocab_size": 201024,
+    "n_routed_experts": 128,
+    "num_experts_per_tok": 8,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+}
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
 GIB = 1024**3
@@ -92,7 +105,7 @@ def _write_model(path: Path, text_config=None, quantization=None) -> Path:
     return path
 
 
-def _write_draft(path: Path, text=None) -> Path:
+def _write_draft(path: Path, text=None, *, target_layers=None) -> Path:
     text = QWEN38_TEXT if text is None else text
     path.mkdir(parents=True)
     config = {
@@ -100,7 +113,7 @@ def _write_draft(path: Path, text=None) -> Path:
         "model_type": "qwen3",
         "hidden_size": text["hidden_size"],
         "vocab_size": text["vocab_size"],
-        "num_target_layers": text["num_hidden_layers"],
+        "num_target_layers": target_layers or text["num_hidden_layers"],
         "dflash_config": {"block_size": 8},
     }
     (path / "config.json").write_text(json.dumps(config))
@@ -164,6 +177,187 @@ def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
         log_dir=tmp_path / "logs",
         options=SplashOptions(**options),
     )
+
+
+def _disk_cache(root):
+    folder = root / ("a" * 32)
+    folder.mkdir(parents=True)
+    files = [
+        folder / name
+        for name in ("kv.slots", "kv.records", "state.slots", "state.records")
+    ]
+    for path in files:
+        path.write_bytes(b"cached")
+    (folder / "lock").touch()
+    return files
+
+
+class TestDiskCache:
+    def test_clear_removes_cache_data_and_keeps_lock_and_other_files(self, tmp_path):
+        root = tmp_path / "splash"
+        files = _disk_cache(root / "model")
+        folder = files[0].parent
+        (folder / "notes.txt").write_text("keep")
+        lock_inode = (folder / "lock").stat().st_ino
+        sparse = files[0]
+        with sparse.open("wb") as stream:
+            stream.truncate(1024**3)
+        expected = sum(path.stat().st_blocks * 512 for path in files)
+
+        assert splash_mod.scan_ssd_cache(root) == (4, expected)
+        assert splash_mod.scan_ssd_cache(root, clear=True) == (4, expected)
+        assert not any(path.exists() for path in files)
+        assert (folder / "lock").stat().st_ino == lock_inode
+        assert (folder / "notes.txt").read_text() == "keep"
+        assert splash_mod.scan_ssd_cache(root) == (0, 0)
+
+    def test_clear_refuses_a_locked_namespace(self, tmp_path):
+        root = tmp_path / "splash"
+        files = _disk_cache(root / "model")
+        with (files[0].parent / "lock").open("r+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(RuntimeError, match="in use by another process"):
+                splash_mod.scan_ssd_cache(root, clear=True)
+        assert all(path.exists() for path in files)
+
+    @pytest.mark.parametrize("level", ["root", "model", "namespace", "file"])
+    def test_scan_and_clear_preserve_symlink_targets(self, tmp_path, level):
+        root = tmp_path / "splash"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        target = outside / "kv.slots"
+        target.write_text("keep")
+        link = root
+        if level != "root":
+            root.mkdir()
+            link = root / "model"
+        if level in ("namespace", "file"):
+            link.mkdir()
+            link /= "a" * 32
+        if level == "file":
+            link.mkdir()
+            link /= "kv.slots"
+        link.symlink_to(target if level == "file" else outside)
+
+        if level == "root":
+            with pytest.raises(OSError):
+                splash_mod.scan_ssd_cache(root, clear=True)
+        else:
+            assert splash_mod.scan_ssd_cache(root) == (0, 0)
+            assert splash_mod.scan_ssd_cache(root, clear=True) == (0, 0)
+        assert target.read_text() == "keep"
+
+    @pytest.mark.parametrize("custom", [False, True])
+    async def test_api_clears_unloaded_splash_cache_and_usage(
+        self, tmp_path, monkeypatch, custom
+    ):
+        settings = GlobalSettings(base_path=tmp_path)
+        if custom:
+            settings.cache.ssd_cache_dir = str(tmp_path / "custom-cache")
+        root = settings.cache.get_ssd_cache_dir(tmp_path)
+        files = _disk_cache(root / "splash" / "model")
+        pool = EnginePool()
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        monkeypatch.setattr(
+            admin_routes, "_clear_cold_remote_cluster_cache_roots", lambda _: (0, 0)
+        )
+
+        before = admin_routes._build_runtime_cache_observability(settings)
+        assert before["total_num_files"] == 4
+        assert before["total_size_bytes"] > 0
+        with patch.dict(
+            srv.app.dependency_overrides, {admin_routes.require_admin: lambda: True}
+        ):
+            response = TestClient(srv.app).post("/admin/api/ssd-cache/clear")
+        assert response.status_code == 200
+        assert response.json()["total_deleted"] == 4
+        assert not any(path.exists() for path in files)
+        after = admin_routes._build_runtime_cache_observability(settings)
+        assert after["total_num_files"] == after["total_size_bytes"] == 0
+
+    def test_usage_counts_cold_cache_without_counting_a_loaded_cache_twice(
+        self, tmp_path, monkeypatch
+    ):
+        settings = GlobalSettings(base_path=tmp_path)
+        root = tmp_path / "cache" / "splash"
+        _disk_cache(root / "loaded")
+        cold = _disk_cache(root / "unloaded")
+        pool, entry = _pool(tmp_path)
+        engine = _engine(tmp_path, cache_dir=root / "loaded", cache_disk_bytes=GIB)
+        entry.engine = engine
+        engine._status = {"disk": {"used_bytes": 123, "capacity_bytes": GIB}}
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        stats = admin_routes._build_runtime_cache_observability(settings)
+        assert stats["total_num_files"] == 5
+        assert stats["total_size_bytes"] == 123 + sum(
+            path.stat().st_blocks * 512 for path in cold
+        )
+
+    async def test_clear_also_reaches_a_loaded_models_previous_cache_root(
+        self, tmp_path
+    ):
+        root = tmp_path / "cache" / "splash"
+        old_root = tmp_path / "old-cache" / "splash"
+        files = _disk_cache(root / "unloaded") + _disk_cache(old_root / "loaded")
+        pool, entry = _pool(tmp_path)
+        engine = _engine(tmp_path, cache_dir=old_root / "loaded", cache_disk_bytes=GIB)
+        entry.engine = engine
+        engine.stop = AsyncMock()
+        assert await pool.clear_splash_ssd_cache(root) == 8
+        assert not any(path.exists() for path in files)
+
+    async def test_api_unloads_idle_splash_before_deleting_its_cache(
+        self, tmp_path, monkeypatch
+    ):
+        settings = GlobalSettings(base_path=tmp_path)
+        root = tmp_path / "cache" / "splash"
+        files = _disk_cache(root / "model")
+        pool, entry = _pool(tmp_path)
+        engine = _engine(tmp_path, cache_dir=root / "model", cache_disk_bytes=GIB)
+        entry.engine = engine
+        entry.is_pinned = True
+
+        async def stop():
+            assert all(path.exists() for path in files)
+            assert (
+                pool._acquire_loaded_engine(entry.model_id, False, True, None) is None
+            )
+
+        engine.stop = AsyncMock(side_effect=stop)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        monkeypatch.setattr(
+            admin_routes, "_clear_cold_remote_cluster_cache_roots", lambda _: (0, 0)
+        )
+        response = await admin_routes.clear_ssd_cache(is_admin=True)
+
+        assert response["total_deleted"] == 4
+        engine.stop.assert_awaited_once()
+        assert entry.engine is None
+        assert entry.is_pinned
+        assert not any(path.exists() for path in files)
+
+    @pytest.mark.parametrize("busy", ["lease", "request", "loading", "pending"])
+    async def test_api_refuses_to_clear_busy_splash(self, tmp_path, monkeypatch, busy):
+        settings = GlobalSettings(base_path=tmp_path)
+        root = tmp_path / "cache" / "splash"
+        files = _disk_cache(root / "model")
+        pool, entry = _pool(tmp_path)
+        engine = _engine(tmp_path, cache_dir=root / "model", cache_disk_bytes=GIB)
+        entry.engine = engine
+        engine.stop = AsyncMock()
+        entry.in_use = int(busy == "lease")
+        engine._active = int(busy == "request")
+        entry.is_loading = busy == "loading"
+        entry.pending_unload_reason = "manual unload" if busy == "pending" else None
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        with pytest.raises(HTTPException) as error:
+            await admin_routes.clear_ssd_cache(is_admin=True)
+        assert error.value.status_code == 409
+        engine.stop.assert_not_awaited()
+        assert all(path.exists() for path in files)
 
 
 # -- binary ---------------------------------------------------------------------
@@ -238,6 +432,34 @@ class TestBinary:
 
 class TestCompatibility:
 
+    def test_inkling2_uses_its_loop_draft_on_splash_1_7_3(self, tmp_path, launchers):
+        model = _write_model(tmp_path / "Inkling-2-Mini", INKLING2_TEXT)
+        wrong = _write_draft(tmp_path / "24-layers", INKLING2_TEXT)
+        draft = _write_draft(tmp_path / "48-visits", INKLING2_TEXT, target_layers=48)
+
+        launchers("splash", version="1.7.2")
+        assert resolve_splash_target(model, None, [str(draft)]) == (
+            None,
+            "Inkling-2-Mini needs Splash 1.7.3 or later",
+        )
+
+        launchers("splash", version="1.7.3")
+        assert splash_mod.splash_draft_to_download(model, None, [str(wrong)]) == (
+            "incoai/Inkling-2-Mini-DFlash2"
+        )
+        target, reason = resolve_splash_target(model, None, [str(wrong), str(draft)])
+        assert reason == ""
+        assert target.draft_path == draft
+        assert target.max_context == target.native_context == 1010000
+        assert splash_mod.splash_has_vision(
+            {"text_config": INKLING2_TEXT, "vision_config": {}}
+        )
+
+        def estimate(context):
+            return splash_memory_estimate(model, draft, context, "bf16")
+
+        assert estimate(2) - estimate(1) == 8 * 2 * 8 * 128 * 2
+
     def test_flash_next_mlx_checkpoint_explains_gguf_requirement(
         self, tmp_path, launchers
     ):
@@ -250,15 +472,20 @@ class TestCompatibility:
         assert "Qwen3.8-Flash-Next needs a GGUF" in reason
         assert splash_mod.splash_draft_to_download(model, None, []) is None
 
-    def test_supported_checkpoint_resolves_with_its_draft(self, tmp_path, launchers):
+    def test_supported_checkpoint_resolves_with_its_draft(
+        self, tmp_path, launchers, monkeypatch
+    ):
         launchers("splash")
+        monkeypatch.setenv("HOME", str(tmp_path))
         model = _write_model(tmp_path / "Qwen3.8-27B-4bit")
         other = _write_draft(
             tmp_path / "other-draft", text={**QWEN38_TEXT, "hidden_size": 1}
         )
         draft = _write_draft(tmp_path / "z-lab" / "Qwen3.8-27B-DFlash2")
 
-        target, reason = resolve_splash_target(model, None, [str(other), str(draft)])
+        target, reason = resolve_splash_target(
+            model, None, [str(other), "~/z-lab/Qwen3.8-27B-DFlash2"]
+        )
 
         assert reason == ""
         assert target.family == "Qwen3.8-27B"
@@ -291,6 +518,12 @@ class TestCompatibility:
         assert resolve_splash_target(model, None, [str(draft)])[0] is None
         launchers("splash", version="1.3.1")
         assert resolve_splash_target(model, None, [str(draft)])[0] is not None
+        # The oQh variant of the same level keeps its rotated tensors out of Splash.
+        config = json.loads((model / "config.json").read_text())
+        config["omlx_oqh"] = {"version": 1, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert target is None and "oQh" in reason
 
     @pytest.mark.parametrize(
         "quantization_config",
@@ -350,6 +583,48 @@ class TestCompatibility:
         _, reason = resolve_splash_target(model, None, [])
         assert "tokenizer.json" in reason
 
+    def test_qwen35_122b_checkpoint_needs_splash_1_4_1_and_its_draft(
+        self, tmp_path, launchers
+    ):
+        text = dict(splash_mod.SPLASH_FAMILIES["Qwen3.5-122B-A10B"])
+        model = _write_model(tmp_path / "Ornith-1.5-122B-MLX-4bit", text)
+        draft = _write_draft(tmp_path / "incoai" / "Ornith-1.5-122B-DFlash2", text)
+
+        launchers("splash", version="1.4.0")
+        _, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == "Qwen3.5-122B-A10B needs Splash 1.4.1 or later"
+
+        launchers("splash", version="1.4.1")
+        assert (
+            splash_mod.splash_draft_to_download(model, None, [])
+            == "incoai/Ornith-1.5-122B-DFlash2"
+        )
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target.draft_path == draft
+
+    def test_flint_mlx_checkpoint_explains_gguf_requirement(self, tmp_path, launchers):
+        launchers("splash", version="1.4.1")
+        # Flint's own config.json is flat: no text_config.
+        model = _write_model(tmp_path / "flint-4bit")
+        config = {**splash_mod.SPLASH_FAMILIES["Flint"], "quantization": MLX_4BIT}
+        (model / "config.json").write_text(json.dumps(config))
+
+        _, reason = resolve_splash_target(model, None, [])
+
+        assert reason == "Flint needs a GGUF; Splash cannot load its MLX checkpoints"
+
+    def test_pruned_mlx_checkpoint_explains_the_expert_count(self, tmp_path, launchers):
+        launchers("splash", version="1.4.1")
+        text = {**splash_mod.SPLASH_FAMILIES["Qwen3.6-35B-A3B"], "num_experts": 128}
+        model = _write_model(tmp_path / "Qwen3.6-35B-A3B-REAP-4bit", text)
+
+        _, reason = resolve_splash_target(model, None, [])
+
+        assert reason == (
+            "Splash serves Qwen3.6-35B-A3B MLX checkpoints with all 256 routed experts"
+        )
+
 
 # -- staging --------------------------------------------------------------------------
 
@@ -385,6 +660,44 @@ def _qwen38_gguf(vocab: list[str]) -> dict:
 
 
 class TestGguf:
+
+    @pytest.mark.parametrize("arch, layers", [("inkling2", 48), ("inkling2_loop", 24)])
+    def test_inkling2_gguf_discovers_and_resolves(
+        self, tmp_path, launchers, write_gguf, arch, layers
+    ):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
+        metadata = {
+            key: value
+            for key, value in _qwen38_gguf(vocab).items()
+            if key.startswith("tokenizer.")
+        }
+        metadata["tokenizer.ggml.pre"] = "inkling2"
+        fields = {
+            "block_count": layers,
+            "embedding_length": 2304,
+            "attention.head_count": [24] * layers,
+            "attention.head_count_kv": [8] * layers,
+            "attention.key_length": 128,
+            "expert_count": 128,
+            "expert_used_count": 8,
+            "vocab_size": 201024,
+        }
+        if arch == "inkling2":
+            fields.update({"loop.core_start": 6, "loop.core_end": 18, "num_loops": 3})
+        metadata.update({f"{arch}.{key}": value for key, value in fields.items()})
+        metadata["general.architecture"] = arch
+        source = write_gguf(tmp_path / "models" / "Inkling-2-Mini-Q4.gguf", metadata)
+        draft = _write_draft(tmp_path / "draft", INKLING2_TEXT, target_layers=48)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        folder = Path(models[source.stem].model_path)
+        launchers("splash", version="1.7.3")
+        target, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == ""
+        assert target.family == "Inkling-2-Mini"
+
+        tokenizer = AutoTokenizer.from_pretrained(folder)
+        assert tokenizer.encode("123") == [vocab.index("123")]
 
     @pytest.mark.parametrize("layout", ["single", "split", "variant"])
     def test_flash_next_gguf_discovery_draft_and_engine(
@@ -534,6 +847,125 @@ class TestGguf:
         assert tokenizer.encode("<|im_end|>") == [vocab.index("<|im_end|>")]
         assert tokenizer.eos_token == "<|im_end|>"
 
+    def test_flint_gguf_serves_text_only_on_splash_1_4_1(
+        self, tmp_path, monkeypatch, launchers, write_gguf
+    ):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|end_of_text|>"]
+        monkeypatch.setitem(
+            splash_mod.SPLASH_FAMILIES["Flint"], "vocab_size", len(vocab)
+        )
+        # Layers 0, 1, 48 and every fourth from 5 attend every key; the rest
+        # slide over 513 tokens.
+        sliding = [2 <= layer < 48 and layer % 4 != 1 for layer in range(49)]
+        metadata = {
+            "general.architecture": "flint",
+            "flint.block_count": 49,
+            "flint.context_length": 262144,
+            "flint.embedding_length": 2048,
+            "flint.attention.head_count": 32,
+            "flint.attention.head_count_kv": 4,
+            "flint.attention.key_length": 128,
+            "flint.expert_count": 256,
+            "flint.expert_used_count": 6,
+            "flint.attention.sliding_window": 513,
+            "flint.attention.sliding_window_pattern": sliding,
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.pre": "flint",
+            "tokenizer.ggml.tokens": vocab,
+            "tokenizer.ggml.token_type": [1] * (len(vocab) - 1) + [3],
+            "tokenizer.ggml.merges": [],
+        }
+        repo = tmp_path / "models" / "unsloth" / "flint-GGUF"
+        write_gguf(repo / "flint-UD-Q4_K_XL.gguf", metadata, size=4096)
+        # A projector beside it does not give Flint a vision tower.
+        write_gguf(repo / "mmproj-BF16.gguf", {"general.architecture": "clip"}, 512)
+        text = {**splash_mod.SPLASH_FAMILIES["Flint"], "vocab_size": len(vocab)}
+        draft = _write_draft(tmp_path / "models" / "incoai" / "Flint-DFlash2", text)
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        folder = Path(models["flint-UD-Q4_K_XL"].model_path)
+
+        launchers("splash", version="1.4.0")
+        _, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == "Flint needs Splash 1.4.1 or later"
+        launchers("splash", version="1.4.1")
+        target, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == ""
+
+        engine = SplashEngine(
+            model_name=str(folder),
+            model_id="flint-UD-Q4_K_XL",
+            target=target,
+            hub_dir=tmp_path / "hub",
+            log_dir=tmp_path / "logs",
+            options=SplashOptions(),
+        )
+        assert "--language-only" in engine._serve_command(9000)
+        gguf_bytes = (repo / "flint-UD-Q4_K_XL.gguf").stat().st_size
+        assert splash_mod._weight_bytes(folder) == gguf_bytes
+        # Only the 14 full-attention layers' KV grows with the context.
+        text_config = json.loads((folder / "config.json").read_text())["text_config"]
+        kv = splash_mod._kv_bytes_per_token(text_config, "bf16")
+        assert kv == 14 * 2 * 4 * 128 * 2
+
+        # Flint's own tokenizer splits digits in runs of up to three and does
+        # not NFC-normalize text.
+        backend = AutoTokenizer.from_pretrained(folder).backend_tokenizer
+        assert backend.normalizer is None
+        pieces = backend.pre_tokenizer.pre_tokenize_str("1234567")
+        assert [piece for piece, _ in pieces] == ["123", "456", "7"]
+
+    def test_pruned_moe_gguf_serves_on_splash_1_4_1(
+        self, tmp_path, monkeypatch, launchers, write_gguf
+    ):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>"]
+        family = splash_mod.SPLASH_FAMILIES["Qwen3.8-Flash-Next"]
+        monkeypatch.setitem(family, "vocab_size", len(vocab))
+
+        def flash_next(experts: int) -> dict:
+            return {
+                "general.architecture": "qwen4exp",
+                "qwen4exp.block_count": 48,
+                "qwen4exp.context_length": 262144,
+                "qwen4exp.embedding_length": 2560,
+                "qwen4exp.attention.head_count": 24,
+                "qwen4exp.attention.head_count_kv": 2,
+                "qwen4exp.attention.key_length": 256,
+                "qwen4exp.full_attention_interval": 4,
+                "qwen4exp.expert_count": experts,
+                "qwen4exp.expert_used_count": 10,
+                "tokenizer.ggml.model": "gpt2",
+                "tokenizer.ggml.pre": "qwen35",
+                "tokenizer.ggml.tokens": vocab,
+                "tokenizer.ggml.token_type": [1] * (len(vocab) - 1) + [3],
+                "tokenizer.ggml.merges": [],
+            }
+
+        # ISTA's Coder release keeps 256 of Flash-Next's 512 routed experts.
+        repo = tmp_path / "models" / "ISTA-DASLab" / "Flash-Next-Coder-GGUF"
+        write_gguf(repo / "Flash-Next-Coder-IQ1_M.gguf", flash_next(256))
+        write_gguf(repo / "Flash-Next-Odd-Q2_0.gguf", flash_next(260))
+        draft = _write_draft(
+            tmp_path / "draft", {**FLASH_NEXT_TEXT, "vocab_size": len(vocab)}
+        )
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        pruned = models["Flash-Next-Coder-IQ1_M"].model_path
+        odd = models["Flash-Next-Odd-Q2_0"].model_path
+
+        launchers("splash", version="1.4.0")
+        assert resolve_splash_target(pruned, None, [str(draft)]) == (
+            None,
+            "GGUFs pruned to fewer routed experts need Splash 1.4.1 or later",
+        )
+        launchers("splash", version="1.4.1")
+        target, reason = resolve_splash_target(pruned, None, [str(draft)])
+        assert reason == ""
+        assert target.family == "Qwen3.8-Flash-Next"
+        _, reason = resolve_splash_target(odd, None, [str(draft)])
+        assert reason == (
+            "Splash serves Qwen3.8-Flash-Next GGUFs with a multiple of 8 routed "
+            "experts up to 512, not 260"
+        )
+
 
 class TestStaging:
     def test_alike_model_ids_stage_apart(self):
@@ -597,6 +1029,15 @@ class TestStaging:
         staged = stage_model(snapshot, "omlx/m", tmp_path / "hub")
 
         assert (staged / "config.json").resolve().parent == blobs.resolve()
+
+    def test_inkling2_vision_checkpoint_stages_without_a_processor_file(self, tmp_path):
+        model = _write_model(tmp_path / "m", INKLING2_TEXT)
+        config = json.loads((model / "config.json").read_text())
+        (model / "config.json").write_text(json.dumps({**config, "vision_config": {}}))
+
+        snapshot = stage_model(model, "omlx/m", tmp_path / "hub")
+
+        assert not (snapshot / "preprocessor_config.json").exists()
 
     def test_optiq_layout_stages_as_splash_reads_it(self, tmp_path):
         # Splash refuses index shards outside the snapshot root and a vision
@@ -712,10 +1153,45 @@ class TestRequestTranslation:
         assert value("--draft-model") == str((tmp_path / "draft").resolve())
         assert value("--idle-release") == "off"
         assert value("--kv-format") == "bf16"
-        assert value("--max-context") == str(splash_mod.SPLASH_MAX_CONTEXT)
+        assert value("--max-context") == "1000000"
         assert value("--max-memory") == str(24 * GIB)
         assert value("--max-cache-disk") == str(5 * GIB)
         assert value("--cache-dir") == str(tmp_path / "ssd")
+
+    def test_serve_command_sends_activations_when_supported(self, tmp_path):
+        engine = _engine(tmp_path, version="1.6.1", activations="bf16")
+
+        command = engine._serve_command(9000)
+
+        assert command[command.index("--activations") + 1] == "bf16"
+
+    def test_serve_command_skips_activations_for_older_launchers(self, tmp_path):
+        # Splash < 1.6.1 rejects --activations, so it must not be passed there.
+        engine = _engine(tmp_path, version="1.6.0", activations="bf16")
+
+        assert "--activations" not in engine._serve_command(9000)
+
+    def test_serve_command_leaves_auto_activations_to_splash(self, tmp_path):
+        engine = _engine(tmp_path, version="1.6.1", activations="auto")
+
+        assert "--activations" not in engine._serve_command(9000)
+
+    def test_default_activation_precision_keeps_bf16(self):
+        assert SplashOptions().activations == "bf16"
+
+    @pytest.mark.parametrize(
+        ("version", "limit", "sent"),
+        [("1.7.1", 6, "6"), ("1.7.0", 6, None), ("1.7.1", None, None)],
+    )
+    def test_serve_command_max_concurrent_requests(
+        self, tmp_path, version, limit, sent
+    ):
+        engine = _engine(tmp_path, version=version, max_concurrent_requests=limit)
+
+        command = engine._serve_command(9000)
+
+        flag = "--max-concurrent-requests"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
 
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
@@ -723,10 +1199,19 @@ class TestRequestTranslation:
         for flag in (
             "--max-context",
             "--max-memory",
-            "--max-cache-disk",
             "--disable-ane",
         ):
             assert flag not in command
+
+    def test_serve_command_turns_ssd_cache_off_without_omlx_ssd_cache(self, tmp_path):
+        # Cache disabled, hot cache only and a Splash SSD size of 0 all reach
+        # Splash as cache_disk_bytes == 0.
+        command = _engine(tmp_path)._serve_command(9000)
+
+        assert command[command.index("--max-cache-disk") + 1] == "0"
+        # Splash rejects --persistent-cache next to --max-cache-disk 0.
+        assert "--persistent-cache" not in command
+        assert "--cache-dir" not in command
 
     def test_request_body_passes_sampling_through(self, tmp_path):
         body = _engine(tmp_path)._request_body(
@@ -856,6 +1341,24 @@ class TestStreaming:
         assert body["stream"] is True and body["return_progress"] is True
         assert engine.has_active_requests() is False
 
+    async def test_active_request_count_follows_streaming_request(self, tmp_path):
+        seen = {}
+
+        def handler(request):
+            seen["active"] = engine.active_request_count()
+            return httpx.Response(
+                200, content=_sse({"choices": [{"delta": {"content": "x"}}]})
+            )
+
+        engine = _engine_with_transport(tmp_path, handler)
+        assert engine.active_request_count() == 0
+
+        async for _ in engine.stream_chat([{"role": "user", "content": "hi"}]):
+            pass
+
+        assert seen["active"] == 1
+        assert engine.active_request_count() == 0
+
     @pytest.mark.parametrize(
         "kwargs, expected",
         [
@@ -963,9 +1466,58 @@ class TestStreaming:
                 pass
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
 
-    async def test_plain_completions_are_rejected(self, tmp_path):
-        with pytest.raises(InvalidRequestError, match="chat requests only"):
-            await _engine(tmp_path).generate("Once upon a time")
+    async def test_text_completions_go_to_splash_completions(self, tmp_path):
+        seen = {}
+
+        def handler(request):
+            seen["path"] = request.url.path
+            seen["body"] = json.loads(request.content)
+            progress = {"total": 5, "cache": 4, "processed": 5, "time_ms": 1.0}
+            usage = {
+                "prompt_tokens": 5,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            }
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {"choices": [{"text": ""}], "prompt_progress": progress},
+                    {"choices": [{"text": " 4"}]},
+                    {"choices": [{"text": "2"}]},
+                    {"choices": [{"text": "", "finish_reason": "length"}]},
+                    {"choices": [], "usage": usage},
+                ),
+            )
+
+        engine = _engine(tmp_path, version="1.3.2")
+        engine._client = httpx.AsyncClient(
+            base_url="http://splash", transport=httpx.MockTransport(handler)
+        )
+        outputs = [
+            o
+            async for o in engine.stream_generate(
+                "12 + 30 =",
+                max_tokens=2,
+                stop=["\n"],
+                ignore_eos=True,
+                thinking_budget=512,
+            )
+        ]
+
+        assert [o.new_text for o in outputs] == [" 4", "2", ""]
+        final = outputs[-1]
+        assert (final.text, final.finish_reason) == (" 42", "length")
+        assert (final.prompt_tokens, final.completion_tokens, final.cached_tokens) == (
+            5,
+            2,
+            4,
+        )
+        assert seen["path"] == "/v1/completions"
+        body = seen["body"]
+        assert body["prompt"] == "12 + 30 =" and "messages" not in body
+        assert body["max_tokens"] == 2 and body["stop"] == ["\n"]
+        assert body["ignore_eos"] is True
+        assert "thinking_token_budget" not in body
 
 
 # -- process lifecycle -------------------------------------------------------------
@@ -975,7 +1527,8 @@ class TestStreaming:
 # that carry the key from SPLASH_API_KEY.
 FAKE_SERVER = textwrap.dedent("""\
     import json, os, sys
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import TCPServer
     args = sys.argv[1:]
     model, port = args[args.index("--model") + 1], int(args[args.index("--port") + 1])
     assert os.environ["HF_HUB_OFFLINE"] == "1"
@@ -996,13 +1549,15 @@ FAKE_SERVER = textwrap.dedent("""\
             self.wfile.write(json.dumps(data).encode())
         def log_message(self, *a):
             pass
-    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    # HTTPServer resolves the host name, which a broken resolver holds for 35 s.
+    TCPServer(("127.0.0.1", port), Handler).serve_forever()
     """)
 
 
 @pytest.fixture
 def lifecycle(tmp_path, monkeypatch, launchers):
     monkeypatch.setattr(splash_mod, "STARTUP_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(splash_mod, "WATCHDOG_POLL_SECONDS", 0.05)
     monkeypatch.setattr(
         SplashEngine,
         "_load_tokenizer",
@@ -1068,25 +1623,67 @@ class TestLifecycle:
     async def test_stop_waits_for_splash_and_kills_a_stuck_one(
         self, tmp_path, monkeypatch
     ):
-        monkeypatch.setattr(splash_mod, "STOP_TIMEOUT_SECONDS", 1)
+        monkeypatch.setattr(splash_mod, "STOP_TIMEOUT_SECONDS", 0.5)
+        ready = tmp_path / "ready"
         # A Splash stand-in that outlives SIGTERM; the watchdog shell does not.
         stuck = [
             sys.executable,
             "-c",
-            "import signal, time\n"
+            "import pathlib, signal, sys, time\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
             "while True: time.sleep(0.1)",
+            str(ready),
         ]
         engine = _engine(tmp_path)
         engine._process = subprocess.Popen(
             splash_mod._watchdog_command(stuck), start_new_session=True
         )
         group = engine._process.pid
-        await asyncio.sleep(0.5)
+        for _ in range(500):
+            if ready.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert ready.exists()
 
         await engine.stop()
 
         assert not _group_alive(group)
+
+    async def test_stop_signals_a_process_that_missed_the_first_sigterm(
+        self, tmp_path, caplog
+    ):
+        # Stands in for a process the watchdog forks while SIGTERM is in
+        # flight: the first signal never reaches it, a second one ends it.
+        ready = tmp_path / "ready"
+        late = [
+            sys.executable,
+            "-c",
+            "import pathlib, signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: signal.signal(signal.SIGTERM, signal.SIG_DFL))\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "while True: time.sleep(0.1)",
+            str(ready),
+        ]
+        engine = _engine(tmp_path)
+        engine._process = subprocess.Popen(
+            splash_mod._watchdog_command(late), start_new_session=True
+        )
+        group = engine._process.pid
+        try:
+            for _ in range(100):
+                if ready.exists():
+                    break
+                await asyncio.sleep(0.1)
+            assert ready.exists()
+
+            await asyncio.wait_for(engine.stop(), timeout=10)
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(group, signal.SIGKILL)
+
+        assert not _group_alive(group)
+        assert "ignored SIGTERM" not in caplog.text
 
     async def test_dead_splash_is_reported_and_not_relaunched(self, tmp_path):
         engine = _engine(tmp_path)
@@ -1151,6 +1748,41 @@ def _pool(tmp_path, with_draft=True) -> tuple[EnginePool, EngineEntry]:
 
 
 class TestEnginePool:
+
+    async def test_cancelled_start_stops_splash_without_waiting_for_readiness(
+        self, tmp_path, lifecycle, monkeypatch
+    ):
+        engine = lifecycle("exec sleep 60\n")
+        pool, entry = _pool(tmp_path / "pool")
+        pool._get_final_ceiling = lambda: 0
+        monkeypatch.setattr(pool, "_external_engine_for", lambda *args: engine)
+        waiting = asyncio.Event()
+        finish_readiness = asyncio.Event()
+
+        async def wait_until_ready():
+            waiting.set()
+            await finish_readiness.wait()
+
+        monkeypatch.setattr(engine, "_wait_until_ready", wait_until_ready)
+        loading = asyncio.create_task(pool.get_engine(entry.model_id))
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            group = engine._process.pid
+            loading.cancel()
+            done, _ = await asyncio.wait({loading}, timeout=5)
+            assert loading in done
+            with pytest.raises(asyncio.CancelledError):
+                await loading
+            assert not _group_alive(group)
+            assert not pool._lock.locked()
+            assert not entry.is_loading
+            assert entry.engine is None
+            assert entry.model_id not in pool._starting_external
+        finally:
+            finish_readiness.set()
+            await asyncio.gather(loading, return_exceptions=True)
+            await engine.stop()
+
     def test_models_without_the_setting_stay_in_process(self, tmp_path):
         pool, entry = _pool(tmp_path)
 
@@ -1182,6 +1814,18 @@ class TestEnginePool:
         launchers("splash")
         engine = pool._external_engine_for(entry, ModelSettings(), "vlm")
         assert isinstance(engine, SplashEngine)
+
+    async def test_gguf_over_the_ceiling_reports_why_splash_cannot_serve(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash")
+        pool, entry = _pool(tmp_path, with_draft=False)
+        entry.model_format = "gguf"
+        entry.estimated_size = 55 * GIB
+        pool._get_final_ceiling = lambda: 32 * GIB
+
+        with pytest.raises(ModelLoadingError, match="DFlash2 draft"):
+            await pool.get_engine(entry.model_id)
 
     def test_options_follow_omlx_settings(self, tmp_path, launchers, global_settings):
         launchers("splash")
@@ -1290,6 +1934,36 @@ class TestEnginePool:
         assert engine._options.max_memory_bytes == 4 * GIB
         assert engine._options.max_context is None
 
+    def test_context_past_the_native_window_needs_room_and_yarn(
+        self, tmp_path, launchers, global_settings, caplog
+    ):
+        launchers("splash", version="1.4.0")
+        pool, entry = _pool(tmp_path)
+        pool._get_final_ceiling = lambda: 0
+        settings = ModelSettings(external_engine="splash", max_context_window=2 * 10**6)
+        engine = pool._external_engine_for(entry, settings, "vlm")
+        draft = engine._target.draft_path
+
+        def estimate(context):
+            return splash_memory_estimate(entry.model_path, draft, context, "int8")
+
+        assert engine._options.max_context == 1010000
+        assert engine._options.max_memory_bytes == estimate(1010000)
+        assert "YaRN is on" in caplog.text
+
+        # No room for the longer window: the budget of the native one.
+        caplog.clear()
+        pool._get_final_ceiling = lambda: estimate(1010000) - 1
+        engine = pool._external_engine_for(entry, settings, "vlm")
+        assert engine._options.max_context is None
+        assert engine._options.max_memory_bytes == estimate(262144)
+        assert "YaRN is on" not in caplog.text
+
+        launchers("splash", version="1.3.2")
+        engine = pool._external_engine_for(entry, settings, "vlm")
+        assert engine._options.max_context == 262144
+        assert SplashTarget(_binary("1.7.1"), "Flint", draft).max_context == 262144
+
     async def test_load_counts_the_planned_budget_and_unload_skips_mlx_barrier(
         self, tmp_path, launchers, global_settings
     ):
@@ -1320,6 +1994,43 @@ class TestEnginePool:
         mx.get_active_memory.assert_not_called()
         assert entry.engine is None
         assert pool._current_model_memory == 0
+
+    async def test_load_restarts_splash_when_its_plan_spills_the_context(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash")
+        pool, entry = _pool(tmp_path)
+        manager = MagicMock()
+        manager.get_settings.return_value = ModelSettings(external_engine="splash")
+        pool._settings_manager = manager
+        budgets = []
+
+        async def fake_start(self):
+            self._tokenizer = MagicMock()
+            budgets.append(self._options.max_memory_bytes)
+            resident = 212977 if len(budgets) == 1 else 262144
+            self._status = {
+                "memory_plan": {
+                    "budget": {
+                        "hard_budget_bytes": self._options.max_memory_bytes,
+                        "kv_page_tokens": 32,
+                        "kv_extent_pages": 256,
+                        "kv_extent_bytes": 108527616,
+                        "kv_capacity_pages": (resident + 15) // 32,
+                        "context_bounds": {"window": 262144, "resident": resident},
+                    }
+                }
+            }
+
+        with (
+            patch.object(SplashEngine, "start", fake_start),
+            patch.object(SplashEngine, "stop", AsyncMock()) as stop,
+        ):
+            await pool._load_engine(entry.model_id)
+
+        stop.assert_awaited_once()
+        assert budgets[1:] == [budgets[0] + 7 * (108527616 + 8192 * 89)]
+        assert pool._current_model_memory == budgets[1]
 
     def test_runtime_signature_reloads_on_engine_change_only(self, tmp_path):
         pool, entry = _pool(tmp_path)
@@ -1423,6 +2134,8 @@ class TestAdminAPI:
             splash_max_memory_gb=24,
             splash_ssd_cache_gb=0,
             splash_ane_prefill=False,
+            splash_activations="auto",
+            splash_max_concurrent_requests=6,
         )
 
         assert "integrations" in result["runtime_applied"]
@@ -1432,10 +2145,14 @@ class TestAdminAPI:
             24,
         )
         assert (restored.splash_ssd_cache_gb, restored.splash_ane_prefill) == (0, False)
+        assert restored.splash_activations == "auto"
+        assert restored.splash_max_concurrent_requests == 6
         for fields in (
             {"splash_kv_format": "fp8"},
+            {"splash_activations": "fp8"},
             {"splash_max_memory_gb": 0},
             {"splash_ssd_cache_gb": -1},
+            {"splash_max_concurrent_requests": 9},
         ):
             with pytest.raises(HTTPException):
                 await _post_global(settings, **fields)
@@ -1456,6 +2173,7 @@ class TestAdminAPI:
         assert status["path"] == str(launcher)
         assert (status["version"], status["auto_detected"]) == ("1.3.1", True)
         assert response["integrations"]["splash_kv_format"] == "int8"
+        assert response["integrations"]["splash_activations"] == "bf16"
 
     async def test_model_external_engine_is_validated(
         self, tmp_path, launchers, global_settings
@@ -1517,6 +2235,42 @@ class TestAdminAPI:
         (row,) = admin_routes._external_engines_for_model(pool, info, None)
         assert row["draft_repo"] is None
 
+    @pytest.mark.parametrize("engine, expected", [("splash", False), (None, True)])
+    def test_model_list_marks_mtp_unused_on_an_external_engine(
+        self, tmp_path, engine, expected
+    ):
+        model = _write_model(tmp_path / "models" / "Qwen3.8-27B-4bit-mtp")
+        config = json.loads((model / "config.json").read_text())
+        config["text_config"]["mtp_num_hidden_layers"] = 1
+        (model / "config.json").write_text(json.dumps(config))
+        (model / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"mtp.fc.weight": "model.safetensors"}})
+        )
+        pool = MagicMock()
+        pool.get_status.return_value = {
+            "models": [{"id": "Qwen3.8-27B-4bit-mtp", "model_path": str(model)}]
+        }
+        manager = MagicMock()
+        manager.get_all_settings.return_value = {
+            "Qwen3.8-27B-4bit-mtp": ModelSettings(external_engine=engine)
+        }
+
+        with (
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+            patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+            patch.object(
+                admin_routes,
+                "_get_server_state",
+                return_value=MagicMock(default_model=None),
+            ),
+            patch.object(admin_routes, "_get_global_settings", return_value=None),
+        ):
+            row = asyncio.run(admin_routes.list_models(is_admin=True))["models"][0]
+
+        assert row["mtp_compatible"] is expected
+        if not expected:
+            assert "external engine" in row["mtp_compatibility_reason"]
+
 
 # -- native response_format ---------------------------------------------------
 
@@ -1559,6 +2313,8 @@ class TestNativeResponseFormat:
             engine.start = AsyncMock()
             engine.count_chat_tokens.return_value = 10
             pool = MagicMock()
+            # A mock cache dir makes lifespan create MagicMock/ dirs in CWD.
+            pool._scheduler_config.paged_ssd_cache_dir = None
             pool.preload_pinned_models = AsyncMock()
             pool.check_ttl_expirations = AsyncMock()
             pool.shutdown = AsyncMock()
@@ -1682,9 +2438,8 @@ class TestMemoryEstimate:
         assert int8 - fixed == 33_280 * 262144
         bf16 = splash_memory_estimate(model, draft, 65536, "bf16")
         assert bf16 - fixed == 65_536 * 65536
-        # Splash caps context at 256K, and no limit means the whole window.
+        # No limit means the whole native window.
         assert splash_memory_estimate(model, draft, None, "int8") == int8
-        assert splash_memory_estimate(model, draft, 10**6, "int8") == int8
 
     def test_counts_a_vision_tower_in_a_subdirectory(self, tmp_path):
         model = _write_model(tmp_path / "m")
@@ -1694,6 +2449,60 @@ class TestMemoryEstimate:
         _add_optiq_vision(model)
 
         assert splash_memory_estimate(model, draft, 1024, "int8") == before + 512
+
+    def test_flash_next_gguf_counts_ple_table_as_row_cache(
+        self, tmp_path, monkeypatch, write_gguf
+    ):
+        vocab = ["a", "b", "c"]
+        metadata = {
+            "general.architecture": "qwen4exp",
+            "qwen4exp.block_count": 48,
+            "qwen4exp.context_length": 262144,
+            "qwen4exp.embedding_length": 2560,
+            "qwen4exp.attention.head_count": 24,
+            "qwen4exp.attention.head_count_kv": 2,
+            "qwen4exp.attention.key_length": 256,
+            "qwen4exp.expert_used_count": 10,
+            "tokenizer.ggml.tokens": vocab,
+        }
+        source = tmp_path / "models" / "Flash-Next"
+        write_gguf(source / "Flash-Next-00001-of-00002.gguf", metadata)
+        write_gguf(
+            source / "Flash-Next-00002-of-00002.gguf",
+            {},
+            tensors=[
+                ("output_norm.weight", (8,)),
+                ("per_layer_token_embd.weight", (1024, 64)),
+            ],
+        )
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        folder = Path(models["Flash-Next"].model_path)
+        monkeypatch.setitem(
+            splash_mod.SPLASH_FAMILIES["Qwen3.8-Flash-Next"], "vocab_size", len(vocab)
+        )
+        monkeypatch.setattr(splash_mod, "PLE_ROW_CACHE_BYTES", 64 * 1024)
+        draft = _write_draft(tmp_path / "draft", FLASH_NEXT_TEXT)
+
+        full = splash_memory_estimate(folder, draft, 1024, "int8", "1.6.0")
+        streamed = 64 * 1024 - 1024 * 64 * 4
+        assert (
+            splash_memory_estimate(folder, draft, 1024, "int8", "1.6.1")
+            == full + streamed
+        )
+
+        engine = SplashEngine(
+            model_name=str(folder),
+            model_id="Flash-Next",
+            target=SplashTarget(_binary("1.6.1"), "Qwen3.8-Flash-Next", draft),
+            hub_dir=tmp_path / "hub",
+            log_dir=tmp_path / "logs",
+            options=SplashOptions(),
+        )
+        engine._process = MagicMock(pid=4200, **{"poll.return_value": None})
+        monkeypatch.setattr(splash_mod, "list_process_group_pids", lambda pgid: [4200])
+        monkeypatch.setattr(splash_mod, "get_phys_footprint", lambda pid: 0)
+        parts = sum(path.stat().st_size for path in source.iterdir())
+        assert engine.process_memory_bytes() == parts + streamed
 
 
 class TestProcessMemory:
@@ -1737,7 +2546,7 @@ class TestProcessMemory:
             "base_url": "http://127.0.0.1:8123/v1",
             "api_key": "secret",
             "model": REPO_ID,
-            "extra_body": {"reasoning_effort": "none"},
+            "extra_body": {"reasoning_effort": "none", "ignore_eos": True},
         }
 
 
@@ -1773,7 +2582,13 @@ class TestSplashBenchmark:
         assert bench.overhead == 0
         assert bench.prompt(100) == "tokens:100"
 
-    async def test_run_benchmark_against_splash_endpoint(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("saved_window", "launch_window"),
+        [(None, None), (1024, 1024 + 128), (131072, None)],
+    )
+    async def test_run_benchmark_against_splash_endpoint(
+        self, monkeypatch, saved_window, launch_window
+    ):
         stats = StreamStats(
             prompt_tokens=1000,
             completion_tokens=100,
@@ -1798,6 +2613,11 @@ class TestSplashBenchmark:
         pool.get_entry.return_value = SimpleNamespace(
             model_type="qwen3_5", model_settings=None, model_path=Path("/tmp/model")
         )
+        settings = ModelSettings(
+            external_engine="splash", max_context_window=saved_window
+        )
+        pool._settings_manager.get_settings.return_value = settings
+        pool.external_engine_id.return_value = "splash"
         run = BenchmarkRun(
             bench_id="splash-run-1",
             request=BenchmarkRequest(
@@ -1808,6 +2628,10 @@ class TestSplashBenchmark:
         await run_benchmark(run, pool)
 
         client.aclose.assert_awaited_once()
+        # Only a saved window shorter than the run grows, and only for this launch.
+        runtime_settings = pool.get_engine.await_args.kwargs["runtime_settings"]
+        assert getattr(runtime_settings, "max_context_window", None) == launch_window
+        assert settings.max_context_window == saved_window
         results = {r["test_type"]: r for r in run.results}
         assert (results["single"]["requested_pp"], results["single"]["pp"]) == (
             1024,
@@ -1845,12 +2669,32 @@ class TestSplashRuntimeCache:
         await engine.stop()
         assert engine._status_task is None
 
+    async def test_status_refresh_keeps_a_cancel_raised_as_timeout(self, tmp_path):
+        # Older anyio raises the request timeout in place of a cancel that
+        # lands with the deadline.
+        fetching = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            fetching.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                raise httpx.ReadTimeout("timed out", request=request) from None
+
+        engine = _engine_with_transport(tmp_path, handler)
+        task = asyncio.create_task(engine._refresh_status())
+        await fetching.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
     def test_cache_dashboard_lists_splash_next_to_mlx(self, tmp_path):
         settings = SimpleNamespace(
             base_path=tmp_path,
             cache=SimpleNamespace(
                 ssd_cache_max_size="auto",
                 get_ssd_cache_dir=lambda base_path: tmp_path / "ssd_cache",
+                is_ssd_cache_dir_unavailable=lambda: False,
                 get_ssd_cache_max_size_bytes=lambda base_path: 0,
             ),
         )

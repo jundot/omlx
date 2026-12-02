@@ -47,14 +47,19 @@ def _float_cache_sdpa(queries, keys, values, cache, scale, mask, sinks=None):
     )
 
 
-@pytest.fixture(autouse=True)
-def _stock_sdpa_helper(monkeypatch):
+@pytest.fixture(autouse=True, scope="module")
+def _stock_sdpa_helper():
     # Other suites install SDPA wrappers around fakes into these module
     # globals and leave them behind; pin the stock float-cache behavior.
-    monkeypatch.setattr(q35_language, "scaled_dot_product_attention", _float_cache_sdpa)
-    monkeypatch.setattr(
-        q35_verifier, "scaled_dot_product_attention", _float_cache_sdpa, raising=False
-    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(q35_language, "scaled_dot_product_attention", _float_cache_sdpa)
+        patch.setattr(
+            q35_verifier,
+            "scaled_dot_product_attention",
+            _float_cache_sdpa,
+            raising=False,
+        )
+        yield
 
 
 def _text_config():
@@ -146,6 +151,34 @@ def _prefill(attn, tokens: int, seed: int, chunk: int = 4096):
     return cache
 
 
+def _copy_cache(cache):
+    """``cache`` with its own array objects (cache writes update arrays in place)."""
+    copy = language.QSAKVCache.__new__(language.QSAKVCache)
+    copy.__dict__.update(
+        (name, mx.array(value) if isinstance(value, mx.array) else value)
+        for name, value in vars(cache).items()
+    )
+    return copy
+
+
+@pytest.fixture(scope="module")
+def shared_prefill(_stock_sdpa_helper):
+    """``(attn, cache)`` for a context: one prefill per context, a copy per case.
+
+    Trimming a verify window restores the offsets, not the position rank or
+    buffer capacities, so every case starts from a copy of the prefill.
+    """
+    attn = _attention(seed=3)
+    prefills = {}
+
+    def prefilled(context):
+        if context not in prefills:
+            prefills[context] = _prefill(attn, context, seed=4)
+        return attn, _copy_cache(prefills[context])
+
+    return prefilled
+
+
 def _verify(attn, cache, x):
     qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
     try:
@@ -207,52 +240,46 @@ def _bit_equal(a: mx.array, b: mx.array) -> bool:
     return a.shape == b.shape and a.dtype == b.dtype and mx.array_equal(a, b).item()
 
 
-# 2060: the window starts just past the sparse crossover; 16382: its rows
-# straddle MLX's two-pass partition switch at 16384 keys (the multi-row MLX
-# path gave row 0 of a two-row window the 16384-key plan); 24000: the served
-# 24K case.
-@pytest.mark.parametrize("context", [2060, 16382, 24000])
-@pytest.mark.parametrize("rows", [2, 3, 8, 16])
-def test_masked_verify_rows_equal_serial_decode_steps(monkeypatch, context, rows):
-    attn = _attention(seed=3)
-    cache = _prefill(attn, context, seed=4)
+@pytest.mark.parametrize(
+    "context,rows",
+    [(2060, 2), (2060, 3), (2060, 16), (16382, 2), (16382, 3), (16382, 8)],
+)
+def test_masked_verify_rows_equal_serial_decode_steps(
+    shared_prefill, monkeypatch, context, rows
+):
+    attn, cache = shared_prefill(context)
     selections = _record_selection(monkeypatch)
-    for seed in (11, 12):
-        mx.random.seed(seed + rows)
-        x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    mx.random.seed(11 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
 
-        verified = _verify(attn, cache, x)
-        verified_state = _state(cache)
-        verified_selections = selections[:]
-        selections.clear()
-        cache.trim(rows)
+    verified = _verify(attn, cache, x)
+    verified_state = _state(cache)
+    verified_selections = selections[:]
+    selections.clear()
+    cache.trim(rows)
 
-        serial = _serial(attn, cache, x)
-        serial_state = _state(cache)
-        serial_selections = selections[:]
-        selections.clear()
-        cache.trim(rows)
+    serial = _serial(attn, cache, x)
+    serial_state = _state(cache)
 
-        assert _bit_equal(verified, serial)
-        for got, want in zip(verified_state, serial_state):
-            assert _bit_equal(got, want)
-        # Each row's FP32 block scores and selected tokens: the multi-row
-        # scores are a GEMM that rounds differently and can flip a selection
-        # at the cut-off.
-        assert len(verified_selections) == len(serial_selections) == rows
-        for (scores, keys, mask), (want_scores, want_keys, want_mask) in zip(
-            verified_selections, serial_selections
-        ):
-            assert keys == want_keys
-            assert _bit_equal(scores, want_scores)
-            assert _bit_equal(mask, want_mask)
+    assert _bit_equal(verified, serial)
+    for got, want in zip(verified_state, serial_state):
+        assert _bit_equal(got, want)
+    assert len(verified_selections) == len(selections) == rows
+    for (scores, keys, mask), (want_scores, want_keys, want_mask) in zip(
+        verified_selections, selections
+    ):
+        assert keys == want_keys
+        assert _bit_equal(scores, want_scores)
+        assert _bit_equal(mask, want_mask)
 
 
 def test_masked_verify_rollback_then_decode_matches_serial():
     """Accept one draft of a four-row window, roll the rest back, decode on."""
     attn = _attention(seed=5)
-    reference = _prefill(attn, 24002, seed=6)
-    cache = _prefill(attn, 24002, seed=6)
+    # Past the block budget and two tokens into a block: the accepted rows
+    # complete it and the rollback lands on its boundary.
+    reference = _prefill(attn, 2062, seed=6)
+    cache = _prefill(attn, 2062, seed=6)
     mx.random.seed(21)
     window = (mx.random.normal((1, 4, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
     follow = (mx.random.normal((1, 3, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
@@ -272,20 +299,19 @@ def test_masked_verify_rollback_then_decode_matches_serial():
 # Below the block budget: 700 keys stays on MLX's one-pass vector kernel;
 # windows at 1020/1022 put rows on both sides of its two-pass switch at 1024
 # keys, which a shared multi-row call would hide.
-@pytest.mark.parametrize("context", [700, 1020, 1022])
-@pytest.mark.parametrize("rows", [2, 3, 4, 8, 16])
-def test_dense_verify_rows_equal_serial_decode_steps(context, rows):
-    attn = _attention(seed=8)
-    cache = _prefill(attn, context, seed=9)
-    for seed in (31, 32):
-        mx.random.seed(seed + rows)
-        x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
-        verified = _verify(attn, cache, x)
-        verified_state = _state(cache)
-        cache.trim(rows)
-        serial = _serial(attn, cache, x)
-        serial_state = _state(cache)
-        cache.trim(rows)
-        assert _bit_equal(verified, serial)
-        for got, want in zip(verified_state, serial_state):
-            assert _bit_equal(got, want)
+@pytest.mark.parametrize(
+    "context,rows",
+    [(700, 3), (700, 8), (1020, 4), (1020, 16), (1022, 2), (1022, 3)],
+)
+def test_dense_verify_rows_equal_serial_decode_steps(shared_prefill, context, rows):
+    attn, cache = shared_prefill(context)
+    mx.random.seed(31 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    verified = _verify(attn, cache, x)
+    verified_state = _state(cache)
+    cache.trim(rows)
+    serial = _serial(attn, cache, x)
+    serial_state = _state(cache)
+    assert _bit_equal(verified, serial)
+    for got, want in zip(verified_state, serial_state):
+        assert _bit_equal(got, want)

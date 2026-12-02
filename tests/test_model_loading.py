@@ -7,10 +7,14 @@ import sys
 import types
 from unittest.mock import MagicMock
 
+import mlx.core as mx
+import mlx_lm.utils as mlx_lm_utils
+import mlx_vlm.utils as mlx_vlm_utils
 import pytest
 
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
+    dflash_draft_for,
     ensure_model_code_trusted,
     maybe_apply_pre_load_patches,
     maybe_load_custom_quantization,
@@ -60,6 +64,23 @@ class TestRemoteCodePreflight:
                 model_path=tmp_path,
                 trust_remote_code=False,
             )
+
+    @pytest.mark.parametrize(
+        "trusted, error", [(False, ValueError), (True, AttributeError)]
+    )
+    def test_vlm_load_runs_the_model_file_only_when_trusted(
+        self, tmp_path, trusted, error
+    ):
+        (tmp_path / "config.json").write_text(
+            '{"model_type": "custom_vlm", "model_file": "arch.py", "vision_config": {}}'
+        )
+        (tmp_path / "arch.py").write_text(
+            "import pathlib\npathlib.Path(__file__).with_name('ran').touch()\n"
+        )
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), {"w": mx.zeros(1)})
+        with pytest.raises(error):
+            mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
+        assert (tmp_path / "ran").exists() is trusted
 
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch
@@ -461,6 +482,24 @@ class TestVlmMtpPreLoadDispatch:
         attach_mock.assert_called_once_with(False)
         assert calls == ["attach=False", "sanitize", "runtime"]
 
+    def test_vlm_attach_follows_weights_outside_mtp_branch(self, tmp_path, monkeypatch):
+        # MiniCPM-V 4.7 builds its language model from the patched Qwen3.5
+        # MoE classes but is not an MTP-compatible model_type. Without a
+        # reset it reuses the attach flag of the previous VLM load.
+        _, _, runtime_mock, attach_mock = self._stub_patches(monkeypatch)
+        path = _write_config(
+            tmp_path,
+            '{"model_type": "minicpmv4_7", "vision_config": {}, '
+            '"text_config": {"model_type": "qwen3_5_moe_text", '
+            '"mtp_num_hidden_layers": 1}}',
+        )
+        _write_mtp_index(tmp_path, has_mtp=False)
+
+        maybe_apply_pre_load_patches(path, for_vlm=True)
+
+        attach_mock.assert_called_once_with(False)
+        runtime_mock.assert_not_called()
+
     def test_vlm_patches_skipped_when_not_for_vlm(self, tmp_path, monkeypatch):
         # BatchedEngine / LLM loader paths must NOT touch
         # mlx-vlm classes even when the model declares MTP heads. for_vlm
@@ -599,6 +638,30 @@ class TestVlmMtpPreLoadDispatch:
         stub = sys.modules["omlx.patches.mlx_lm_mtp"]
         stub.set_mtp_depth.assert_called_once_with(expected)
 
+    @pytest.mark.parametrize(
+        ("model_type", "depth", "expected"),
+        [("deepseek_v41", None, 5), ("deepseek_v41", 3, 3), ("ernie5_5_moe", None, 5)],
+    )
+    def test_dspark_default_depth_is_the_dspark_block(
+        self, tmp_path, monkeypatch, model_type, depth, expected
+    ):
+        self._stub_patches(monkeypatch)
+        monkeypatch.setitem(
+            sys.modules, "omlx.patches.deepseek_v41", MagicMock(apply_patch=MagicMock())
+        )
+        text = {"num_nextn_predict_layers": 3, "dspark_block_size": 5}
+        path = _write_config(
+            tmp_path,
+            json.dumps({"model_type": model_type, "vision_config": {}, "text_config": text}),
+        )
+        _write_mtp_index(tmp_path, has_mtp=True)
+        settings = types.SimpleNamespace(mtp_enabled=True, mtp_adaptive_max_depth=depth)
+
+        maybe_apply_pre_load_patches(path, model_settings=settings, for_vlm=True)
+
+        stub = sys.modules["omlx.patches.mlx_lm_mtp"]
+        stub.set_mtp_depth.assert_called_once_with(expected)
+
     @pytest.mark.parametrize("nax", [True, False])
     @pytest.mark.parametrize("for_vlm", [True, False])
     @pytest.mark.parametrize("depth", [None, 3, 4, 5, 6])
@@ -628,7 +691,8 @@ class TestVlmMtpPreLoadDispatch:
 
     def test_gemma4_without_mtp_heads_skips_mtp_patches(self, tmp_path, monkeypatch):
         # Plain gemma4 VLMs (no merged assistant) must stay untouched by
-        # the MTP dispatch — no declared heads, no runtime patch.
+        # the MTP dispatch — no declared heads, no runtime patch. The attach
+        # flag is still reset so a previous load cannot leak into this one.
         calls, sanitize_mock, runtime_mock, attach_mock = self._stub_patches(
             monkeypatch
         )
@@ -641,7 +705,7 @@ class TestVlmMtpPreLoadDispatch:
         maybe_apply_pre_load_patches(path, model_settings=settings, for_vlm=True)
 
         runtime_mock.assert_not_called()
-        attach_mock.assert_not_called()
+        attach_mock.assert_called_once_with(False)
         assert "runtime" not in calls
 
     def test_qwen36_moe_vlm_sanitize_when_no_mtp_heads(self, tmp_path, monkeypatch):
@@ -662,7 +726,7 @@ class TestVlmMtpPreLoadDispatch:
 
         sanitize_mock.assert_called_once()
         runtime_mock.assert_not_called()
-        assert calls == ["sanitize"]
+        assert calls == ["attach=False", "sanitize"]
 
     def test_qwen36_moe_vlm_sanitize_skipped_without_for_vlm(
         self, tmp_path, monkeypatch
@@ -1133,6 +1197,40 @@ class TestExpandPerLayerQuantKeys:
             )
 
 
+def test_mlx_lm_load_config_drops_minimax_expert_global_scale_flags(monkeypatch):
+    # Cluster ranks load MiniMax M3.1 NVFP4 experts through mlx-lm.
+    switch = "language_model.model.layers.3.block_sparse_moe.switch_mlp.gate_proj"
+    monkeypatch.setattr(
+        mlx_lm_utils,
+        "load_config",
+        lambda _model_path: {
+            "model_type": "minimax_m3_vl",
+            "text_config": {"n_shared_experts": 1},
+            "quantization": {
+                "bits": 4,
+                "group_size": 64,
+                "mode": "affine",
+                switch: {
+                    "bits": 4,
+                    "group_size": 16,
+                    "mode": "nvfp4",
+                    "global_scale": True,
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(model_loading, "_MLX_LM_LOAD_CONFIG_PATCHED", False)
+
+    model_loading._patch_mlx_lm_load_config()
+    config = mlx_lm_utils.load_config("unused")
+
+    spec = {"bits": 4, "group_size": 16, "mode": "nvfp4"}
+    assert config["quantization"][switch] == spec
+    assert config["quantization"][f"inner.{switch}"] == spec
+    assert config["text_config"]["routed_expert_scales"] is True
+    assert config["text_config"]["pack_shared_expert"] is False
+
+
 class TestMaterializeLazyState:
     def test_evaluates_arrays_in_bounded_chunks(self, monkeypatch):
         import mlx.core as mx
@@ -1392,3 +1490,11 @@ class TestMoondreamCompatibility:
             token="test-token",
         )
         assert processor.tokenizer.convert_tokens_to_ids("<|md_reserved_2|>") == 3
+
+
+def test_dflash_draft_for_expands_a_home_relative_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    settings = types.SimpleNamespace(dflash_enabled=True, dflash_draft_model="~/d")
+    assert dflash_draft_for(settings, None) == str(tmp_path / "d")
+    settings.dflash_draft_model = "z-lab/d"
+    assert dflash_draft_for(settings, None) == "z-lab/d"

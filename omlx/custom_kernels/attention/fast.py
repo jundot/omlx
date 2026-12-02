@@ -41,9 +41,11 @@ def sparse_mla_attention(
     topk_length: mx.array | None = None,
     causal_prefix_rows: int = 0,
     *,
+    sinks: mx.array | None = None,
     stream=None,
 ) -> mx.array:
     if _ext is not None:
+        extra = {} if sinks is None else {"sinks": sinks}
         return _ext.sparse_mla_attention(
             q_latent,
             q_pe,
@@ -56,6 +58,7 @@ def sparse_mla_attention(
             causal_prefix_indices=causal_prefix_indices,
             topk_length=topk_length,
             causal_prefix_rows=causal_prefix_rows,
+            **extra,
             **_native_stream_kwargs(stream),
         )
     raise RuntimeError("sparse_mla_attention native kernel is unavailable")
@@ -70,9 +73,11 @@ def block_mask_attention(
     scale: float,
     causal: bool = True,
     *,
+    sinks: mx.array | None = None,
     stream=None,
 ) -> mx.array:
     if _ext is not None and hasattr(_ext, "block_mask_attention"):
+        extra = {} if sinks is None else {"sinks": sinks}
         return _ext.block_mask_attention(
             q,
             k,
@@ -81,6 +86,7 @@ def block_mask_attention(
             block_token_mask,
             scale,
             causal=causal,
+            **extra,
             **_native_stream_kwargs(stream),
         )
     raise RuntimeError("block_mask_attention native kernel is unavailable")
@@ -176,6 +182,27 @@ def sparse_gqa_attention(
         q_offset,
         key_tile,
         dimension_tile,
+        **_native_stream_kwargs(stream),
+    )
+
+
+def roll_rows(
+    x: mx.array,
+    shifts: mx.array,
+    axis: int,
+    length: int,
+    max_shift: int,
+    *,
+    stream=None,
+) -> mx.array:
+    if _ext is None or not hasattr(_ext, "roll_rows"):
+        raise RuntimeError("roll_rows native kernel is unavailable")
+    return _ext.roll_rows(
+        x,
+        shifts,
+        axis,
+        length,
+        max_shift,
         **_native_stream_kwargs(stream),
     )
 

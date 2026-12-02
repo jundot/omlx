@@ -11,6 +11,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -138,6 +139,7 @@ def test_distributed_minimax_protocol_replaces_generic_tool_and_thinking_markers
         _think_end = "</think>"
         _think_start_tokens = (54,)
         _think_end_tokens = (55,)
+        chat_template = "{%- set think_begin_token = '<mm:think>' -%}"
 
         @staticmethod
         def encode(text, add_special_tokens=False):
@@ -151,6 +153,7 @@ def test_distributed_minimax_protocol_replaces_generic_tool_and_thinking_markers
 
     tokenizer = Tokenizer()
     assert _install_distributed_model_protocol(tokenizer, model) == "minimax_m3"
+    assert "thinking_mode == 'disabled'" in tokenizer.chat_template
     assert tokenizer._tool_call_start == "]<]minimax[>[<tool_call>"
     assert tokenizer._tool_call_end == "]<]minimax[>[</tool_call>"
     assert tokenizer._tool_call_start_tokens == (58, 52)
@@ -930,8 +933,6 @@ def _run_rank(
         "decode_worker_path_map",
         lambda _plan: {},
     )
-    # Likewise its stage links: none, so ranks keep MLX's own send and receive.
-    monkeypatch.setattr(inference_worker, "decode_worker_stage_links", lambda _plan: ())
 
     def fake_guard_rank_load(item, *, rank, **kwargs):
         record["order"].append("guard")
@@ -953,6 +954,15 @@ def _run_rank(
         yield None
 
     monkeypatch.setattr(inference_worker, "watch_rank_load", fake_watch)
+
+    @contextlib.contextmanager
+    def fake_progressive_loader(_server, **kwargs):
+        record["progressive_loader_kwargs"] = kwargs
+        yield None
+
+    monkeypatch.setattr(
+        inference_worker, "install_progressive_loader", fake_progressive_loader
+    )
 
     @contextlib.contextmanager
     def fake_pipeline_compat(_assignments):
@@ -1219,6 +1229,19 @@ def test_the_wired_limit_is_not_raised_before_anything_admits_the_rank(
         "the rank called mx.set_wired_limit directly, bypassing the sysctl-unset "
         "skip and the 5% OS margin the engine honours"
     )
+
+
+@pytest.mark.parametrize("ssd_weight_bytes", [0, 4 * GiB])
+def test_the_rank_loads_engram_from_ssd_only_when_its_plan_offloads_it(
+    monkeypatch, tmp_path, ssd_weight_bytes
+):
+    plan = _uneven_plan()
+    assignments = (replace(plan[0], ssd_weight_bytes=ssd_weight_bytes), plan[1])
+
+    record = _run_rank(monkeypatch, tmp_path, assignments=assignments)
+
+    offload = record["progressive_loader_kwargs"]["engram_ssd_offload"]
+    assert offload is (ssd_weight_bytes > 0)
 
 
 def test_the_wired_limit_asks_for_the_admission_budget_not_apples_maximum(

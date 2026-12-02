@@ -18,10 +18,12 @@ from typing import Any, Callable, Dict, Optional
 
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
+    RENAMED_FIELDS,
     UNIVERSAL_FIELDS_SET,
     filter_profile_fields,
     filter_universal_fields,
     normalize_turboquant_kv_bits,
+    rename_legacy_fields,
     slugify_profile_api_name,
     validate_profile_name,
     utcnow,
@@ -30,7 +32,7 @@ from .model_profiles import (
 logger = logging.getLogger(__name__)
 
 # Current settings file format version
-SETTINGS_VERSION = 1
+SETTINGS_VERSION = 3
 
 # The Lightning MTP runtime clamps deeper requests to this global ceiling.
 # Keep API validation and runtime normalization on the same contract.
@@ -40,7 +42,50 @@ MAX_LIGHTNING_MTP_DRAFT_TOKENS = 8
 # qwen4_exp (Qwen3.8-Flash-Next) drafts from its embedded native head, whose
 # experts the generic SwitchGLU adapter leaves resident (see
 # apply_moe_expert_offload's mtp_resident).
-MOE_OFFLOAD_MTP_MODEL_TYPES = ("deepseek_v41", "glm5_next", "qwen4_exp")
+MOE_OFFLOAD_MTP_MODEL_TYPES = (
+    "deepseek_v41",
+    "glm5_next",
+    "qwen4_exp",
+    "inkling2_loop",
+)
+
+
+# Paths that run the targeted projections from the checkpoint weights, or
+# bypass the model forward, so an adapter would be skipped without notice.
+_LORA_CONFLICTS = (
+    ("dflash_enabled", "DFlash"),
+    ("vlm_mtp_enabled", "VLM MTP"),
+    ("qwen35_ane_prefill_enabled", "ANE prefill"),
+    ("moe_expert_offload_enabled", "MoE expert offload"),
+    ("prefill_helper_node_id", "a Prefill Accelerator"),
+    ("external_engine", "an external engine"),
+)
+
+
+def lora_adapter_conflict(settings: dict) -> str | None:
+    """Name the first enabled setting that cannot run with a LoRA adapter."""
+    for key, label in _LORA_CONFLICTS:
+        if settings.get(key):
+            return label
+    return None
+
+
+def resolve_lora_conflicts(data: dict) -> tuple:
+    """Clear the settings a LoRA adapter cannot run with; returns (data, names).
+
+    The adapter wins because it shapes output content while the others change
+    speed or placement. Used for profile merges and persisted files so
+    ``ModelSettings.__post_init__`` does not reject the whole blob.
+    """
+    if not data.get("lora_adapter"):
+        return data, []
+    names = [key for key, _ in _LORA_CONFLICTS if data.get(key)]
+    if not names:
+        return data, []
+    resolved = dict(data)
+    for key in names:
+        resolved[key] = False if key.endswith("_enabled") else None
+    return resolved, names
 
 
 def validate_moe_expert_offload(settings: dict, model_type: str | None = None) -> None:
@@ -53,6 +98,12 @@ def validate_moe_expert_offload(settings: dict, model_type: str | None = None) -
         raise ValueError("moe_expert_offload_resident_fraction must be in (0, 1]")
     if not settings.get("moe_expert_offload_enabled"):
         return
+    # Offload slots live outside the module tree, so the recast leaves them bf16.
+    if settings.get("activation_fp16_enabled"):
+        raise ValueError(
+            "MoE expert offload cannot be combined with the float16 activation "
+            "recast; disable one of them first."
+        )
     # VLM MTP and DFlash have no offload-aware draft path at all.
     if any(settings.get(key) for key in ("vlm_mtp_enabled", "dflash_enabled")):
         raise ValueError(
@@ -179,7 +230,7 @@ def resolve_vlm_mtp_conflicts(data: dict) -> tuple:
 
 
 def resolve_qwen35_prefill_conflicts(data: dict) -> tuple:
-    """Clear ``qwen35_oq_a8_enabled`` when ANE prefill is also on.
+    """Clear ``a8_prefill_enabled`` when ANE prefill is also on.
 
     Both wrap ``Qwen3_5MLP.__call__`` and claim the same projections, so
     enabling both leaves whichever patched last in charge -- with the other
@@ -188,15 +239,68 @@ def resolve_qwen35_prefill_conflicts(data: dict) -> tuple:
     dicts that predate the exclusivity rule so ``__post_init__`` does not
     reject the whole blob.
     """
-    if not (data.get("qwen35_oq_a8_enabled") and data.get("qwen35_ane_prefill_enabled")):
+    if not (data.get("a8_prefill_enabled") and data.get("qwen35_ane_prefill_enabled")):
         return data, []
     resolved = dict(data)
-    resolved["qwen35_oq_a8_enabled"] = False
+    resolved.pop("a8_prefill_enabled")
     return resolved, ["qwen35_ane_prefill_enabled"]
 
 
-PROFILES_VERSION = 1
-TEMPLATES_VERSION = 1
+def _setting(settings: Any, name: str) -> Any:
+    if settings is None:
+        return None
+    if isinstance(settings, dict):
+        return settings.get(name)
+    return getattr(settings, name, None)
+
+
+def specprefill_draft(settings: Any) -> str | None:
+    """Return the SpecPrefill draft path, or None while SpecPrefill is off."""
+    if not _setting(settings, "specprefill_enabled"):
+        return None
+    return _setting(settings, "specprefill_draft_model") or None
+
+
+def a8_prefill_on(settings: Any) -> bool:
+    """A8 prefill only when it was saved on: it changes numerics."""
+    return bool(_setting(settings, "a8_prefill_enabled"))
+
+
+_A8_EXACT_MODEL_TYPES = ("qwen4_exp", "deepseek_v41", "minimax_m3", "minimax_m3_vl")
+
+
+def oq_a8_model_supported(config_type: str | None) -> bool:
+    """True for the model families the A8 prefill paths can route.
+
+    Qwen3.5/3.6/3.8 match by prefix. Qwen3.8-Flash-Next (``qwen4_exp``),
+    DeepSeek V4.1 and MiniMax M3/M3.1 match exactly: only those validated
+    checkpoint families have routed-expert A8, so a ``qwen4`` prefix would
+    admit unvalidated models.
+    """
+    config_type = str(config_type or "").lower().replace("-", "_")
+    return config_type in _A8_EXACT_MODEL_TYPES or config_type.startswith(
+        ("qwen3_5", "qwen3_6", "qwen3_8")
+    )
+
+
+def ced_prefill_on(settings: Any) -> bool:
+    """DeepSeek V4.1 CED prefill unless it was saved off."""
+    return _setting(settings, "deepseek_v41_ced_prefill_enabled") is not False
+
+
+PROFILES_VERSION = 2
+TEMPLATES_VERSION = 2
+
+
+def _drop_ui_default_mtp_depth(settings: dict) -> bool:
+    """Drop the mtp_adaptive_max_depth 3 that the UIs saved for "Default" before
+    settings v3 and profiles / templates v2, so the model's own default applies."""
+    if settings.get("mtp_adaptive_max_depth") != 3:
+        return False
+    del settings["mtp_adaptive_max_depth"]
+    return True
+
+
 _LEGACY_TURBOQUANT_PROFILE_FIELDS = frozenset(
     {"turboquant_kv_enabled", "turboquant_kv_bits"}
 )
@@ -252,6 +356,8 @@ class ModelSettings:
         enable_thinking: Explicit toggle for thinking/reasoning mode (None = auto).
         thinking_budget_enabled: Whether a thinking token budget is active.
         thinking_budget_tokens: Max tokens for thinking/reasoning.
+        gpu_power_limit_w: System-wide GPU power cap in watts while this model
+            generates (None = no cap).
         reasoning_parser: xgrammar builtin name: "qwen", "harmony", "llama", etc.
         guided_grammar_enabled: Whether a default guided grammar is active.
         guided_grammar: Default EBNF grammar for constrained decoding.
@@ -287,17 +393,23 @@ class ModelSettings:
             (zero lets Accelerate choose).
         qwen35_ane_prefill_cpu_shared_resource: Use dispatch_apply's
             shared-resource scheduling attributes for manually sharded CPU work.
-        qwen35_oq_a8_enabled: Route eligible Qwen3.5/3.6/3.8 prefill matmuls
-            through the oQ mixed-bit INT8-activation (QxA8) tensor kernels.
+        a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1 and
+            MiniMax M3 prefill matmuls through the INT8-activation (QxA8)
+            tensor kernels.
             Prefill only, and only a speed-up on hardware with native INT8
-            tensor operations -- M5-series and newer. On anything older the
-            kernels do not load and the setting is refused. Decode is
-            unaffected. Changes numerics: activations are quantized to INT8.
+            tensor operations -- M5-series and newer. On anything older it
+            applies only to a Prefill Accelerator Mac's layers. Off unless
+            saved on. Decode is unaffected. Changes numerics: activations
+            are quantized to INT8.
             Also covers the routed-expert gate/up of Qwen3.8-Flash-Next
             (affine Q4 / GS64 experts); the MTP draft layer and the down
-            projection stay on the A16 path.
+            projection stay on the A16 path. DeepSeek V4.1 covers its affine
+            GS64 routed experts, shared expert and dense projections. MiniMax
+            M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
+            on the A16 path), shared expert and dense projections except the
+            sparse-attention indexer.
             Mutually exclusive with qwen35_ane_prefill_enabled.
-        qwen35_oq_a8_min_tokens: Shortest sequence routed to the kernels.
+        a8_prefill_min_tokens: Shortest sequence routed to the kernels.
         moe_expert_offload_enabled: Stream MoE expert weights from the
             checkpoint on demand instead of keeping them all resident (fits
             models larger than memory; costs decode speed). Requires reload.
@@ -384,10 +496,21 @@ class ModelSettings:
     # fused one-row decode route, not only the oQe allow-list.
     qwen4_gdn_decode_wide_proj: bool = False
     deepseek_v41_engram_ssd_offload: bool = False
+    hy4_engram_ssd_offload: bool = False
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the
     # last window-size tokens; decoder global KV is the encoder-final
     # projection already produced by the midpoint CSA2 layer.
-    deepseek_v41_ced_prefill_enabled: bool = False
+    # None (never saved) means on; only a saved False turns it off.
+    deepseek_v41_ced_prefill_enabled: Optional[bool] = None
+    # Prefill Accelerator: the paired Mac (cluster node id) that runs the
+    # first layers of each prompt chunk, and how many (None picks them from
+    # measured speed). Applied without reloading the model.
+    prefill_helper_node_id: Optional[str] = None
+    prefill_helper_layers: Optional[int] = None
+    # Recast the checkpoint's bfloat16 leaves (scales, norms, embeddings) to
+    # float16 after load, so the forward runs on the GPU's native float16 path
+    # instead of the emulated bfloat16 one. Quantized payloads are untouched.
+    activation_fp16_enabled: bool = False
     preserve_thinking: Optional[bool] = (
         None  # Keep <think> blocks in historical turns (None = auto, True when template supports it)
     )
@@ -396,6 +519,7 @@ class ModelSettings:
     )
     thinking_budget_enabled: bool = False
     thinking_budget_tokens: Optional[int] = None
+    gpu_power_limit_w: Optional[int] = None
     reasoning_parser: Optional[str] = (
         None  # xgrammar builtin name: "qwen", "harmony", "llama", etc.
     )
@@ -444,8 +568,9 @@ class ModelSettings:
     # The kernel reads the checkpoint's own packed weight stream, so a routed
     # projection costs no extra weight memory and the module's arrays stay
     # readable by the decode path.
-    qwen35_oq_a8_enabled: bool = False
-    qwen35_oq_a8_min_tokens: int = 128
+    # None (never saved) means off.
+    a8_prefill_enabled: Optional[bool] = None
+    a8_prefill_min_tokens: int = 128
 
     # MoE expert offload (stream non-resident experts from the checkpoint)
     moe_expert_offload_enabled: bool = False
@@ -500,6 +625,13 @@ class ModelSettings:
         None  # Tokens per draft round (None = mlx-vlm default)
     )
 
+    # LoRA adapter folder applied on top of the weights at load (PEFT or mlx).
+    # The adapter is never served on its own; profiles can expose a variant.
+    lora_adapter: Optional[str] = None
+
+    loopcd_enabled: bool = False
+    loopcd_skip_thinking: bool = False
+
     # Model management flags
     is_pinned: bool = False
     is_default: bool = False  # Only one model can be default
@@ -536,16 +668,16 @@ class ModelSettings:
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
-        if self.qwen35_oq_a8_enabled and self.qwen35_oq_a8_min_tokens < 1:
-            raise ValueError("qwen35_oq_a8_min_tokens must be at least 1")
+        if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
+            raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping
         # Qwen3_5MLP.__call__, so enabling both leaves whichever patched last
         # in charge and the other silently inert -- with different numerics
         # depending on which won. Rejected at construction time so the clash
         # surfaces in the admin UI / API rather than as a silent no-op.
-        if self.qwen35_oq_a8_enabled and self.qwen35_ane_prefill_enabled:
+        if self.a8_prefill_enabled and self.qwen35_ane_prefill_enabled:
             raise ValueError(
-                "qwen35_oq_a8_enabled and qwen35_ane_prefill_enabled cannot "
+                "a8_prefill_enabled and qwen35_ane_prefill_enabled cannot "
                 "both be True; choose one Qwen3.5 prefill accelerator per model"
             )
         # Legacy TurboQuant bit values stay loadable; see normalize_turboquant_kv_bits.
@@ -595,6 +727,13 @@ class ModelSettings:
                     "vlm_mtp decode path does not apply"
                 )
         validate_moe_expert_offload(self.to_dict())
+        if self.lora_adapter:
+            conflict = lora_adapter_conflict(self.to_dict())
+            if conflict:
+                raise ValueError(
+                    f"A LoRA adapter cannot be combined with {conflict}; "
+                    "turn it off or remove the adapter"
+                )
 
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.
@@ -625,7 +764,9 @@ class ModelSettings:
         valid_fields = {f.name for f in fields(cls)}
 
         # Filter to only valid keys
-        filtered_data = {k: v for k, v in data.items() if k in valid_fields}
+        filtered_data = {
+            k: v for k, v in rename_legacy_fields(data).items() if k in valid_fields
+        }
 
         return cls(**filtered_data)
 
@@ -680,9 +821,10 @@ class ModelSettingsManager:
                     document = json.loads(originals[path])
                 else:
                     document = {"version": version, key: {}}
+                # Older versions load unchanged; only a newer build's format is skipped.
                 if (
                     not isinstance(document, dict)
-                    or document.get("version", 1) != version
+                    or document.get("version", 1) > version
                 ):
                     raise ValueError(f"Unsupported profile storage format: {path.name}")
                 records = document.get(key, {})
@@ -800,8 +942,12 @@ class ModelSettingsManager:
             # Load model settings
             models_data = data.get("models", {})
             self._settings = {}
+            ui_default_depth = isinstance(version, int) and version < 3
 
             for model_id, model_data in models_data.items():
+                model_data = rename_legacy_fields(model_data)
+                if ui_default_depth:
+                    _drop_ui_default_mtp_depth(model_data)
                 # Settings saved before the vlm_mtp exclusivity rule may
                 # combine vlm_mtp_enabled with processor-backed settings;
                 # __post_init__ would raise and the except below would drop
@@ -821,11 +967,19 @@ class ModelSettingsManager:
                 )
                 if prefill_conflicts:
                     logger.warning(
-                        "Model '%s': qwen35_oq_a8_enabled disabled on load; it "
+                        "Model '%s': a8_prefill_enabled disabled on load; it "
                         "cannot be combined with %s. Unset that setting to "
-                        "re-enable the oQ A8 prefill kernels.",
+                        "re-enable A8 prefill.",
                         model_id,
                         ", ".join(prefill_conflicts),
+                    )
+                model_data, lora_conflicts = resolve_lora_conflicts(model_data)
+                if lora_conflicts:
+                    logger.warning(
+                        "Model '%s': %s turned off on load; it cannot be "
+                        "combined with the LoRA adapter.",
+                        model_id,
+                        ", ".join(lora_conflicts),
                     )
                 try:
                     self._settings[model_id] = ModelSettings.from_dict(model_data)
@@ -1069,6 +1223,7 @@ class ModelSettingsManager:
                     f"Profiles file version {version} differs from current {PROFILES_VERSION}"
                 )
             self._profiles = data.get("profiles", {}) or {}
+            ui_default_depth = isinstance(version, int) and version < 2
             # Migration: strip ttl_seconds from existing profile settings and
             # add api_name for exposed-model IDs without changing internal keys.
             changed = False
@@ -1086,6 +1241,11 @@ class ModelSettingsManager:
                         del settings["ttl_seconds"]
                         changed = True
                         model_changed = True
+                    if settings and ui_default_depth:
+                        changed |= _drop_ui_default_mtp_depth(settings)
+                    if settings and settings.keys() & RENAMED_FIELDS.keys():
+                        profile["settings"] = settings = rename_legacy_fields(settings)
+                        changed = True
                     if settings:
                         normalized = _profile_settings_with_legacy_kv_scheme(settings)
                         if normalized is not settings:
@@ -1246,6 +1406,7 @@ class ModelSettingsManager:
         merged.update(filter_profile_fields(profile.get("settings", {}) or {}))
         merged, _ = resolve_vlm_mtp_conflicts(merged)
         merged, _ = resolve_qwen35_prefill_conflicts(merged)
+        merged, _ = resolve_lora_conflicts(merged)
         return ModelSettings.from_dict(merged)
 
     def get_exposed_profile_source_model_id(self, model_id: str) -> Optional[str]:
@@ -1624,9 +1785,11 @@ class ModelSettingsManager:
         overlay = filter_profile_fields(profile_settings)
         merged.update(overlay)
         # A profile that sets the Lightning MTP toggle also owns the depth
-        # choice; no fixed depth there selects adaptive depth.
-        if "mtp_enabled" in overlay and "mtp_fixed_depth" not in overlay:
-            merged["mtp_fixed_depth"] = None
+        # choice; a depth it leaves out is adaptive up to the model default.
+        if "mtp_enabled" in overlay:
+            for key in ("mtp_adaptive_max_depth", "mtp_fixed_depth"):
+                if key not in overlay:
+                    merged[key] = None
         merged["active_profile_name"] = name
         if settings_sanitizer is not None:
             settings_sanitizer(merged)
@@ -1727,11 +1890,14 @@ class ModelSettingsManager:
                     f"Templates file version {version} differs from current {TEMPLATES_VERSION}"
                 )
             self._templates = data.get("templates", {}) or {}
+            ui_default_depth = isinstance(version, int) and version < 2
             # Migration: strip ttl_seconds from existing template settings
             for name, template in self._templates.items():
                 settings = template.get("settings")
                 if settings and "ttl_seconds" in settings:
                     del settings["ttl_seconds"]
+                if settings and ui_default_depth:
+                    _drop_ui_default_mtp_depth(settings)
         except Exception as e:
             logger.error(f"Failed to load templates file: {e}")
             self._templates = {}

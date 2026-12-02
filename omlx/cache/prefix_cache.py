@@ -13,6 +13,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..utils.fatal import is_command_buffer_error
@@ -27,6 +28,7 @@ except ImportError:
 
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
 from .deepseek_v41_delta import compact_state as compact_v41_state
+from .deepseek_v41_delta import is_delta as is_v41_delta
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
 from .interface import CacheManager
@@ -814,6 +816,8 @@ class BlockAwarePrefixCache(CacheManager):
         extra_keys: tuple[Any, ...] | None = None,
         extra_key_token_start: int | None = None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+        *,
+        record_stats: bool = True,
     ) -> tuple[BlockTable | None, list[int]]:
         """
         Find cached prefix blocks for the given tokens.
@@ -822,6 +826,9 @@ class BlockAwarePrefixCache(CacheManager):
             request_id: Unique request identifier
             tokens: Input token sequence
             extra_keys: Additional keys for hash (e.g., VLM image hash)
+            record_stats: Count the index match immediately. Serving callers
+                pass False and call record_cache_result after restoring KV and
+                applying any generation-kickoff or minimum-prefix guards.
 
         Returns:
             Tuple of (block_table, remaining_tokens)
@@ -863,12 +870,8 @@ class BlockAwarePrefixCache(CacheManager):
             if block_table.block_ids:
                 num_prefix_tokens = block_table.num_tokens
                 remaining = tokens[num_prefix_tokens:]
-                self._hits += 1
-                if num_prefix_tokens % self.block_size != 0:
-                    self._tail_block_hits += 1
-                self._tokens_saved += num_prefix_tokens
-                self._tokens_matched_total += num_prefix_tokens
-                self._tokens_requested_total += len(tokens)
+                if record_stats:
+                    self.record_cache_result(len(tokens), num_prefix_tokens)
 
                 logger.debug(
                     f"Cache hit for {request_id}: "
@@ -915,10 +918,8 @@ class BlockAwarePrefixCache(CacheManager):
 
                 matched_tokens = block_table.num_tokens
                 remaining = tokens[matched_tokens:]
-                self._hits += 1
-                self._tokens_saved += matched_tokens
-                self._tokens_matched_total += matched_tokens
-                self._tokens_requested_total += len(tokens)
+                if record_stats:
+                    self.record_cache_result(len(tokens), matched_tokens)
 
                 logger.debug(
                     f"Prefix index hit for {request_id}: "
@@ -928,10 +929,52 @@ class BlockAwarePrefixCache(CacheManager):
                 return block_table, remaining
 
         # No cache hit
-        self._misses += 1
-        self._tokens_requested_total += len(tokens)
+        if record_stats:
+            self.record_cache_result(len(tokens), 0)
         logger.debug(f"Cache miss for {request_id}")
         return None, tokens
+
+    def ssd_prefetch_candidates(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+    ) -> list[tuple[Path, int]]:
+        """Return the SSD block files that fetch_cache() would read for ``tokens``.
+
+        Uses the same two lookups as fetch_cache(), but acquires no block and
+        creates no block table.
+        """
+        if self.paged_ssd_cache is None or not tokens:
+            return []
+        _ids, hashes, _ = self.paged_cache.find_shared_prefix(
+            tokens,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+        )
+        if not hashes:
+            best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+            if best_match is None:
+                return []
+            _prefix_len, _block_ids, num_blocks, chain_hashes = best_match
+            hashes = chain_hashes[:num_blocks]
+        return self.paged_ssd_cache.prefetch_candidates(list(hashes))
+
+    def record_cache_result(self, num_tokens: int, cached_tokens: int) -> None:
+        """Record one lookup using the tokens the caller can actually reuse."""
+        if not num_tokens:
+            return
+        self._tokens_requested_total += num_tokens
+        if cached_tokens > 0:
+            self._hits += 1
+            self._tokens_saved += cached_tokens
+            self._tokens_matched_total += cached_tokens
+            if cached_tokens % self.block_size:
+                self._tail_block_hits += 1
+        else:
+            self._misses += 1
 
     def store_cache(
         self,
@@ -946,6 +989,7 @@ class BlockAwarePrefixCache(CacheManager):
         hot_cache_write_back: bool = True,
         _store_exact_terminal: bool = False,
         _store_tail_terminal: bool = False,
+        _store_shared_tail: bool = False,
     ) -> BlockTable | None:
         """
         Store computed cache for future reuse.
@@ -973,6 +1017,8 @@ class BlockAwarePrefixCache(CacheManager):
                 ordinary prefix matching.
             _store_tail_terminal: Persist the trailing partial block as a tail
                 block; ``tokens`` must end on a snapshot in ``boundary_snapshots``.
+            _store_shared_tail: The tail serves many conversations, so keep it
+                out of the tip lineage that discards superseded tails.
 
         Returns:
             BlockTable for the stored cache, or None on failure
@@ -1360,6 +1406,13 @@ class BlockAwarePrefixCache(CacheManager):
                     block_table.block_ids.append(existing_block.block_id)
                     block_table.num_tokens += len(block_tokens)
                     if is_tail_terminal:
+                        # The tail can age out of the index while still cached.
+                        self.paged_cache.register_tail_block(
+                            parent_hash,
+                            existing_block.block_hash,
+                            len(block_tokens),
+                            shared=_store_shared_tail,
+                        )
                         tail_in_table = True
                     continue
 
@@ -1632,7 +1685,10 @@ class BlockAwarePrefixCache(CacheManager):
                             tip_block_saved = True
                         if is_tail_terminal:
                             self.paged_cache.register_tail_block(
-                                parent_hash, block.block_hash, len(block_tokens)
+                                parent_hash,
+                                block.block_hash,
+                                len(block_tokens),
+                                shared=_store_shared_tail,
                             )
                             self._tail_hashes.add(block.block_hash)
                             if len(self._tail_hashes) > _TIP_LINEAGE_MAX_ENTRIES:
@@ -1679,7 +1735,8 @@ class BlockAwarePrefixCache(CacheManager):
             CacheTypeRegistry.is_rotating_family(t) for t in layer_cache_types
         )
         if (
-            tip_block_saved
+            not _store_shared_tail
+            and tip_block_saved
             and first_new_block_idx is not None
             and first_new_block_idx < len(block_table.block_ids)
             and (rotating_layout or tail_in_table)
@@ -2005,7 +2062,7 @@ class BlockAwarePrefixCache(CacheManager):
         for layer in cache_data:
             if layer.get("class_name") == "DeepseekV41Cache":
                 state = layer.get("state", ())
-                if len(state) in (7, 8) and state[0].shape == (1,):
+                if len(state) in (7, 8, 11, 12) and state[0].shape == (1,):
                     return int(state[0].item())
 
         # Non-sliceable cache types use sliding window or have no sequence dimension
@@ -2097,6 +2154,41 @@ class BlockAwarePrefixCache(CacheManager):
             except Exception:
                 continue
 
+        # Step 3: CacheList fallback — check sub-states for seq_len
+        # This handles all-CacheList models (e.g., deepseek_v32) and Hy4 Flash,
+        # whose CacheList layers hold the whole sequence next to a window.
+        window_seq_len = 0
+        for layer_state in cache_data:
+            if (
+                layer_state.get("cache_type") != "CacheList"
+                and layer_state.get("class_name") != "CacheList"
+            ):
+                continue
+            names = layer_state.get("sub_class_names") or []
+            meta = layer_state.get("meta_state")
+            if (
+                not names
+                and isinstance(meta, (list, tuple))
+                and meta
+                and isinstance(meta[0], (list, tuple))
+            ):
+                names = meta[0]
+            for idx, sub_state in enumerate(layer_state.get("state", [])):
+                if not isinstance(sub_state, (list, tuple)) or len(sub_state) < 2:
+                    continue
+                sub_keys = sub_state[0]
+                if not hasattr(sub_keys, "shape") or len(sub_keys.shape) != 4:
+                    continue
+                seq_len = sub_keys.shape[2]
+                if idx < len(names) and CacheTypeRegistry.is_rotating_family(
+                    str(names[idx])
+                ):
+                    window_seq_len = window_seq_len or seq_len
+                    continue
+                logger.debug(f"Using CacheList sub-cache seq_len={seq_len}")
+                return max(seq_len, max_seq_len)
+        max_seq_len = max(max_seq_len, window_seq_len)
+
         if max_seq_len > 0:
             # Normal result for all-non-sliceable-KVCache models
             # (e.g. DeepSeek V4 with RotatingKVCache + PoolingCache).
@@ -2109,22 +2201,6 @@ class BlockAwarePrefixCache(CacheManager):
                 f"(window={max_seq_len})"
             )
             return max_seq_len
-
-        # Step 3: CacheList fallback — check sub-states for seq_len
-        # This handles all-CacheList models (e.g., deepseek_v32)
-        for layer_state in cache_data:
-            if (
-                layer_state.get("cache_type") == "CacheList"
-                or layer_state.get("class_name") == "CacheList"
-            ):
-                sub_states = layer_state.get("state", [])
-                for sub_state in sub_states:
-                    if isinstance(sub_state, (list, tuple)) and len(sub_state) >= 2:
-                        sub_keys = sub_state[0]
-                        if hasattr(sub_keys, "shape") and len(sub_keys.shape) == 4:
-                            seq_len = sub_keys.shape[2]
-                            logger.debug(f"Using CacheList sub-cache seq_len={seq_len}")
-                            return seq_len
 
         return 0
 
@@ -2238,6 +2314,7 @@ class BlockAwarePrefixCache(CacheManager):
                 layer_cache_types=types or None,
                 layer_meta_states=meta.get("layer_meta_states"),
                 hot_cache_write_back=hot_cache_write_back,
+                parent_hash=meta.get("parent_hash"),
             )
             if saved:
                 logger.debug(
@@ -2424,6 +2501,7 @@ class BlockAwarePrefixCache(CacheManager):
                 layer_cache_types=types or None,
                 layer_meta_states=new_meta,
                 hot_cache_write_back=hot_cache_write_back,
+                parent_hash=meta.get("parent_hash"),
             )
             if not saved:
                 return False
@@ -2943,7 +3021,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 start_idx,
                                 end_idx,
                             )
-                            if len(state) == 8:
+                            if is_v41_delta(state):
                                 marker_class = V41_DELTA_CLASS
                         # Any arity but the legacy (conv, ssm) pair rides the
                         # N-tuple marker, including LFM2's lone conv state.
@@ -3886,7 +3964,11 @@ class BlockAwarePrefixCache(CacheManager):
                         )
                         return None
                     from ..affine4 import Affine4KVCache, Affine8KVCache
-                    from ..turboquant_kv import _concat_state_token_axis, _state_length
+                    from ..turboquant_kv import (
+                        _join_state_token_axis,
+                        _spare_capacity,
+                        _state_length,
+                    )
 
                     cache_class = (
                         Affine8KVCache if expected_scheme == "affine8" else Affine4KVCache
@@ -3929,8 +4011,12 @@ class BlockAwarePrefixCache(CacheManager):
                             )
                             return None
                         parts.append((ks, vs))
-                    keys = _concat_state_token_axis([ks for ks, _ in parts])
-                    values = _concat_state_token_axis([vs for _, vs in parts])
+                    # Leave room so the first appended token does not regrow.
+                    capacity = _spare_capacity(
+                        sum(_state_length(ks) for ks, _ in parts)
+                    )
+                    keys = _join_state_token_axis([ks for ks, _ in parts], capacity)
+                    values = _join_state_token_axis([vs for _, vs in parts], capacity)
                     cache = cache_class()
                     cache.meta_state = (str(block_table.num_tokens), *affine_meta[1:])
                     cache.rebuild_codecs(keys, values)
@@ -5508,10 +5594,19 @@ class BlockAwarePrefixCache(CacheManager):
         if tip is None or snapshot is None:
             return False
         with self._mtp_prefix_snapshot_lock:
-            self._mtp_prefix_snapshots[tip] = (int(boundary_tokens), snapshot)
-            self._mtp_prefix_snapshots.move_to_end(tip)
-            while len(self._mtp_prefix_snapshots) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES:
-                self._mtp_prefix_snapshots.popitem(last=False)
+            snapshots = self._mtp_prefix_snapshots
+            snapshots[tip] = (int(boundary_tokens), snapshot)
+            snapshots.move_to_end(tip)
+            # As in the tail index, sidecars of shared tails have their own cap.
+            while len(snapshots) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES:
+                shared = [t for t in snapshots if self.paged_cache.is_shared_tail(t)]
+                if len(snapshots) - len(shared) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES:
+                    victim = next(t for t in snapshots if t not in shared)
+                elif len(shared) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES // 2:
+                    victim = shared[0]
+                else:
+                    break
+                del snapshots[victim]
         return True
 
     def restore_mtp_prefix_snapshot(

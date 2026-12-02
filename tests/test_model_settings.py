@@ -7,10 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from omlx.model_profiles import filter_profile_fields, rename_legacy_fields
 from omlx.model_settings import (
     SETTINGS_VERSION,
     ModelSettings,
     ModelSettingsManager,
+    a8_prefill_on,
+    ced_prefill_on,
+    resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
 )
@@ -75,6 +79,11 @@ class TestModelSettings:
             ModelSettings(moe_expert_offload_resident_fraction=0.0)
         with pytest.raises(ValueError, match="resident_fraction"):
             ModelSettings(moe_expert_offload_resident_fraction=1.5)
+
+    def test_moe_expert_offload_rejects_fp16_recast(self):
+        """The recast cannot reach the offload slots, so the combo is rejected."""
+        with pytest.raises(ValueError, match="float16 activation recast"):
+            ModelSettings(moe_expert_offload_enabled=True, activation_fp16_enabled=True)
 
     def test_guided_grammar_defaults(self):
         """Test guided grammar defaults to disabled."""
@@ -885,11 +894,19 @@ class TestVlmMtpProcessorExclusivity:
 # --------------------------------------------------------------------------
 
 
-def test_oq_a8_defaults_to_off():
-    """It changes inference numerics, so it must be opt-in."""
+def test_ced_is_on_until_saved_off_and_a8_off_until_saved_on():
+    """CED stays on unless saved off. A8 changes numerics, so it runs only
+    when saved on."""
     settings = ModelSettings()
-    assert settings.qwen35_oq_a8_enabled is False
-    assert settings.qwen35_oq_a8_min_tokens == 128
+    assert settings.a8_prefill_enabled is None and not a8_prefill_on(settings)
+    assert settings.deepseek_v41_ced_prefill_enabled is None
+    assert ced_prefill_on(settings) and ced_prefill_on(None)
+    assert settings.a8_prefill_min_tokens == 128
+    assert a8_prefill_on({"a8_prefill_enabled": True})
+    assert not a8_prefill_on({"a8_prefill_enabled": False})
+    assert not ced_prefill_on({"deepseek_v41_ced_prefill_enabled": False})
+    # Unset values are not written, so they stay distinguishable.
+    assert "a8_prefill_enabled" not in settings.to_dict()
 
 
 def test_oq_a8_and_ane_prefill_cannot_both_be_enabled():
@@ -897,10 +914,10 @@ def test_oq_a8_and_ane_prefill_cannot_both_be_enabled():
     whichever patches first rather than two accelerators stacking. Constructing
     the combination has to raise so the clash reaches the caller."""
     with pytest.raises(ValueError, match="cannot"):
-        ModelSettings(qwen35_oq_a8_enabled=True, qwen35_ane_prefill_enabled=True)
+        ModelSettings(a8_prefill_enabled=True, qwen35_ane_prefill_enabled=True)
 
     # Either one alone is fine.
-    assert ModelSettings(qwen35_oq_a8_enabled=True).qwen35_oq_a8_enabled is True
+    assert ModelSettings(a8_prefill_enabled=True).a8_prefill_enabled is True
     assert (
         ModelSettings(qwen35_ane_prefill_enabled=True).qwen35_ane_prefill_enabled
         is True
@@ -913,30 +930,61 @@ def test_prefill_conflict_resolution_keeps_ane_and_reports_it():
     than turning the losing accelerator off and saying so."""
     resolved, conflicts = resolve_qwen35_prefill_conflicts(
         {
-            "qwen35_oq_a8_enabled": True,
+            "a8_prefill_enabled": True,
             "qwen35_ane_prefill_enabled": True,
             "max_tokens": 4096,
         }
     )
-    assert resolved["qwen35_oq_a8_enabled"] is False
+    assert "a8_prefill_enabled" not in resolved
     assert resolved["qwen35_ane_prefill_enabled"] is True
     assert resolved["max_tokens"] == 4096
     assert conflicts == ["qwen35_ane_prefill_enabled"]
     # The resolved dict has to be constructible -- that is the whole point.
-    assert ModelSettings.from_dict(resolved).qwen35_oq_a8_enabled is False
+    assert not a8_prefill_on(ModelSettings.from_dict(resolved))
 
 
 def test_prefill_conflict_resolution_leaves_clean_dicts_alone():
     for data in (
         {},
-        {"qwen35_oq_a8_enabled": True},
+        {"a8_prefill_enabled": True},
         {"qwen35_ane_prefill_enabled": True},
-        {"qwen35_oq_a8_enabled": False, "qwen35_ane_prefill_enabled": True},
+        {"a8_prefill_enabled": False, "qwen35_ane_prefill_enabled": True},
     ):
         resolved, conflicts = resolve_qwen35_prefill_conflicts(data)
         assert conflicts == []
         # Unchanged dicts are returned as-is, not copied.
         assert resolved is data
+
+
+def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
+    """Paths that skip the wrapped projections cannot run with an adapter; a
+    profile merged over such a base keeps the adapter and drops the others."""
+    with pytest.raises(ValueError, match="DFlash"):
+        ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    resolved, names = resolve_lora_conflicts(
+        {
+            "lora_adapter": "/a",
+            "dflash_enabled": True,
+            "prefill_helper_node_id": "m5",
+            "max_tokens": 4,
+        }
+    )
+    assert names == ["dflash_enabled", "prefill_helper_node_id"]
+    settings = ModelSettings.from_dict(resolved)
+    assert (settings.dflash_enabled, settings.prefill_helper_node_id) == (False, None)
+    assert (settings.lora_adapter, settings.max_tokens) == ("/a", 4)
+
+    # A hand-edited file keeps the model's other settings.
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps(
+            {
+                "version": SETTINGS_VERSION,
+                "models": {"m": {"lora_adapter": "/a", "dflash_enabled": True}},
+            }
+        )
+    )
+    loaded = ModelSettingsManager(tmp_path).get_settings("m")
+    assert (loaded.lora_adapter, loaded.dflash_enabled) == ("/a", False)
 
 
 def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):
@@ -949,9 +997,9 @@ def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):
                 "version": SETTINGS_VERSION,
                 "models": {
                     "clash/model": {
-                        "qwen35_oq_a8_enabled": True,
+                        "a8_prefill_enabled": True,
                         "qwen35_ane_prefill_enabled": True,
-                        "qwen35_oq_a8_min_tokens": 512,
+                        "a8_prefill_min_tokens": 512,
                     }
                 },
             }
@@ -960,9 +1008,72 @@ def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):
     manager = ModelSettingsManager(tmp_path)
     settings = manager.get_settings("clash/model")
     assert settings.qwen35_ane_prefill_enabled is True
-    assert settings.qwen35_oq_a8_enabled is False
+    assert not a8_prefill_on(settings)
     # The rest of the blob survives the downgrade.
-    assert settings.qwen35_oq_a8_min_tokens == 512
+    assert settings.a8_prefill_min_tokens == 512
+
+
+def test_old_a8_setting_names_still_load(tmp_path):
+    """Earlier releases stored the setting as qwen35_oq_a8_*; the rename must
+    not turn a saved opt-in off in settings, profiles or uploaded recipes."""
+    legacy = {"qwen35_oq_a8_enabled": True, "qwen35_oq_a8_min_tokens": 512}
+    current = {"a8_prefill_enabled": True, "a8_prefill_min_tokens": 512}
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": SETTINGS_VERSION, "models": {"m": legacy}})
+    )
+    profile = {
+        "name": "fast",
+        "display_name": "Fast",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-01T00:00:00+00:00",
+        "settings": dict(legacy),
+    }
+    profiles_file = tmp_path / "model_profiles.json"
+    profiles_file.write_text(
+        json.dumps({"version": 1, "profiles": {"m": {"fast": profile}}})
+    )
+
+    settings = ModelSettingsManager(tmp_path).get_settings("m")
+    assert (settings.a8_prefill_enabled, settings.a8_prefill_min_tokens) == (True, 512)
+    persisted = json.loads(profiles_file.read_text())["profiles"]["m"]["fast"]
+    assert persisted["settings"] == current
+    assert filter_profile_fields(legacy) == current
+    # A record holding both names keeps the current one.
+    both = {"qwen35_oq_a8_enabled": True, "a8_prefill_enabled": False}
+    assert rename_legacy_fields(both) == {"a8_prefill_enabled": False}
+
+
+@pytest.mark.parametrize(("version", "expected"), [(2, None), (SETTINGS_VERSION, 3)])
+def test_ui_default_mtp_depth_loads_as_the_model_default(tmp_path, version, expected):
+    """UIs before settings v3 saved depth 3 for "Default"; it loads unset so the
+    model's own ceiling applies, while a 3 saved since then is a real choice."""
+    depth = {"mtp_enabled": True, "mtp_adaptive_max_depth": 3}
+    models = {"m": depth, "deep": {**depth, "mtp_adaptive_max_depth": 5}}
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    record = {
+        "name": "p",
+        "display_name": "P",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-01T00:00:00+00:00",
+        "settings": dict(depth),
+    }
+    store_version = 1 if version < SETTINGS_VERSION else 2
+    (tmp_path / "model_profiles.json").write_text(
+        json.dumps({"version": store_version, "profiles": {"m": {"p": record}}})
+    )
+    (tmp_path / "global_templates.json").write_text(
+        json.dumps({"version": store_version, "templates": {"t": record}})
+    )
+
+    manager = ModelSettingsManager(tmp_path)
+    assert manager.get_settings("m").mtp_adaptive_max_depth == expected
+    assert manager.get_settings("deep").mtp_adaptive_max_depth == 5
+    profile = manager.get_profile("m", "p")["settings"]
+    assert profile.get("mtp_adaptive_max_depth") == expected
+    template = manager.get_template("t")["settings"]
+    assert template.get("mtp_adaptive_max_depth") == expected
 
 
 def test_oq_a8_exposes_no_kernel_choice():
@@ -983,36 +1094,36 @@ def test_a_stale_saved_variant_is_ignored_rather_than_fatal():
     """
     restored = ModelSettings.from_dict(
         {
-            "qwen35_oq_a8_enabled": True,
+            "a8_prefill_enabled": True,
             "qwen35_oq_a8_variant": 706,
-            "qwen35_oq_a8_min_tokens": 512,
+            "a8_prefill_min_tokens": 512,
         }
     )
-    assert restored.qwen35_oq_a8_enabled is True
-    assert restored.qwen35_oq_a8_min_tokens == 512
+    assert restored.a8_prefill_enabled is True
+    assert restored.a8_prefill_min_tokens == 512
     assert not hasattr(restored, "qwen35_oq_a8_variant")
 
 
 @pytest.mark.parametrize("value", [0, -1])
 def test_oq_a8_rejects_non_positive_min_tokens(value):
-    with pytest.raises(ValueError, match="qwen35_oq_a8_min_tokens"):
-        ModelSettings(qwen35_oq_a8_enabled=True, qwen35_oq_a8_min_tokens=value)
+    with pytest.raises(ValueError, match="a8_prefill_min_tokens"):
+        ModelSettings(a8_prefill_enabled=True, a8_prefill_min_tokens=value)
 
 
 def test_oq_a8_round_trips_through_dict():
     settings = ModelSettings(
-        qwen35_oq_a8_enabled=True,
-        qwen35_oq_a8_min_tokens=1024,
+        a8_prefill_enabled=True,
+        a8_prefill_min_tokens=1024,
     )
     restored = ModelSettings.from_dict(settings.to_dict())
-    assert restored.qwen35_oq_a8_enabled is True
-    assert restored.qwen35_oq_a8_min_tokens == 1024
+    assert restored.a8_prefill_enabled is True
+    assert restored.a8_prefill_min_tokens == 1024
 
 
 def test_oq_a8_is_a_model_specific_profile_field():
     """Never a template field: it is tied to one checkpoint's quantization."""
     from omlx.model_profiles import MODEL_SPECIFIC_PROFILE_FIELDS, UNIVERSAL_FIELDS_SET
 
-    for name in ("qwen35_oq_a8_enabled", "qwen35_oq_a8_min_tokens"):
+    for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET

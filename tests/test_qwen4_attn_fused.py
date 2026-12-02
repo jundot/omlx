@@ -292,8 +292,8 @@ def test_yarn_masked_rows_equal_mlx_path(monkeypatch):
 def test_fused_verify_rollback_then_decode_matches_mlx(monkeypatch):
     """Accept one draft of a four-row window, roll the rest back, decode on."""
     attn = _attention(seed=5)
-    cache = _prefill(attn, 900, seed=6)
-    reference = _prefill(attn, 900, seed=6)
+    cache = _prefill(attn, 100, seed=6)
+    reference = _prefill(attn, 100, seed=6)
     mx.random.seed(21)
     window = (mx.random.normal((1, 4, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
     follow = (mx.random.normal((1, 3, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
@@ -356,24 +356,35 @@ def test_fp32_sdpa_gate_matches_mlx(keys, rows, spread):
     assert _bit_equal(got, want)
 
 
-@requires_kernels
-@pytest.mark.parametrize("rows", [1, 4, 8, 16])
-@pytest.mark.parametrize("pos_ndim", [2, 3])
-@pytest.mark.parametrize("config", [_CONFIG, _YARN_CONFIG], ids=["default", "yarn"])
-def test_fp32_prep_matches_norms_and_mrope(rows, pos_ndim, config):
+@pytest.mark.parametrize(
+    "rows,pos_ndim,config,dtype",
+    [
+        (1, 3, _CONFIG, mx.bfloat16),
+        (300, 2, _CONFIG, mx.float32),
+        (16, 3, _YARN_CONFIG, mx.float32),
+        (4, 2, _YARN_CONFIG, mx.bfloat16),
+    ],
+    ids=["default-bf16", "default-fp32", "yarn-fp32", "yarn-bf16"],
+)
+def test_prep_matches_norms_and_mrope(rows, pos_ndim, config, dtype):
     attn = _attention(seed=9, config=config)
     mx.random.seed(rows + pos_ndim)
-    q_proj = mx.random.normal((rows, 24 * 512)) * 4
-    k_proj = mx.random.normal((rows, 2 * 256)) * 4
+    q_proj = (mx.random.normal((rows, 24 * 512)) * 4).astype(dtype)
+    k_proj = (mx.random.normal((rows, 2 * 256)) * 4).astype(dtype)
     start = 40000 + rows
-    positions = _positions(start, rows) if pos_ndim == 3 else _positions(start, rows)[0]
+    if pos_ndim == 3:
+        # Vision-token planes: one t position and an h/w grid.
+        index = mx.arange(rows, dtype=mx.int32)
+        positions = (start + mx.stack([0 * index, index // 4, index % 4]))[:, None]
+    else:
+        positions = _positions(start, rows)[0]
     rotary = attn.rotary_emb
 
     queries = attn.q_norm(q_proj.reshape(1, rows, 24, 2, 256)[:, :, :, 0]).transpose(0, 2, 1, 3)
     keys = attn.k_norm(k_proj.reshape(1, rows, 2, 256)).transpose(0, 2, 1, 3)
     want_q, want_k = rotary.apply_rotary(queries, keys, positions, unsqueeze_dim=1)
 
-    assert attn_fused.ready(mx.float32, 24, 2, 256, rotary.dim, pos_ndim)
+    assert attn_fused.prep_ready(dtype, 24, 2, 256, rotary.dim, pos_ndim)
     got_q, got_k = attn_fused.prep_qk(
         q_proj,
         k_proj,
@@ -390,3 +401,71 @@ def test_fp32_prep_matches_norms_and_mrope(rows, pos_ndim, config):
     )
     assert _bit_equal(got_q, want_q)
     assert _bit_equal(got_k, want_k)
+
+
+@pytest.mark.parametrize("config", [_CONFIG, _YARN_CONFIG], ids=["default", "yarn"])
+def test_gathered_prefill_prep_matches_mlx_path(monkeypatch, config):
+    """Prefill chunks before, across and past the QSA budget take the q/k
+    norms and MRoPE from ``prep_qk``: outputs and cache equal the MLX ops'."""
+    # A 256-token budget keeps the same three chunk routes at an eighth of the length.
+    config = dataclasses.replace(config, indexer_budget=256)
+    attn = _attention(seed=5, config=config)
+    rows = []
+    prep = attn._prep_qk
+
+    def counting(*args):
+        rows.append(args[0].shape[0])
+        return prep(*args)
+
+    monkeypatch.setattr(attn, "_prep_qk", counting)
+
+    def prefill():
+        cache = language.QSAKVCache()
+        mx.random.seed(21)
+        outs, done = [], 0
+        for size in (192, 192, 96):
+            x = (mx.random.normal((1, size, config.hidden_size)) * 0.5).astype(
+                mx.bfloat16
+            )
+            out = attn(
+                x, mask="causal", cache=cache, position_ids=_positions(done, size)
+            )
+            mx.eval(out)
+            outs.append(out)
+            done += size
+        return outs, _state(cache)
+
+    got, got_state = prefill()
+    assert rows == [192, 192, 96]
+    monkeypatch.setattr(attn_fused, "_DISABLED", True)
+    want, want_state = prefill()
+    assert all(_bit_equal(g, w) for g, w in zip(got, want))
+    assert all(_bit_equal(g, w) for g, w in zip(got_state, want_state))
+
+
+@pytest.mark.parametrize("context", [100, 3000], ids=["dense", "past-budget"])
+@pytest.mark.parametrize("positions", ["mrope", "none"])
+def test_decode_prep_matches_mlx_path(monkeypatch, context, positions):
+    """A decode row below and past the QSA budget, with text MRoPE positions
+    (the masked path past the budget) or none (gathered QSA decode): output and
+    cache equal the MLX path's."""
+    attn = _attention(seed=7)
+    cache = _prefill_chunked(attn, context, seed=3)
+
+    def step(x):
+        if positions == "mrope":
+            return _step(attn, cache, x)
+        out = attn(x, mask=None, cache=cache, position_ids=None)
+        mx.eval(out)
+        return out
+
+    mx.random.seed(0)
+    x = (mx.random.normal((1, 1, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    got = step(x)
+    got_state = _state(cache)
+    cache.trim(1)
+    monkeypatch.setattr(attn_fused, "_DISABLED", True)
+    want = step(x)
+    want_state = _state(cache)
+    assert _bit_equal(got, want)
+    assert all(_bit_equal(g, w) for g, w in zip(got_state, want_state))

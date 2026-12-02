@@ -15,6 +15,7 @@ from mlx_lm.models.activations import swiglu
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches.m5_gather_qmm import fused_gate_up_activation
+from omlx.patches.m5_gather_qmm_nax import split_affine_swiglu
 from omlx.patches.moe_routes import sort_routes
 
 _DEEPSEEK_MXFP4_SMALL_BLOCK_BM = 16
@@ -500,10 +501,18 @@ class SwitchGLU(nn.Module):
 
         block_plan = None
         native_kinds = None
-        use_f16_moe = original_dtype == mx.bfloat16 and all(
-            isinstance(p, QuantizedSwitchLinear)
-            and p._has_affine_metadata_dtype(mx.float16)
-            for p in projections
+        # A bfloat16 activation against float16 affine metadata promotes the
+        # matmul to float32, which the MXFP4 kernels reject. MXFP4 projections
+        # take float16 too, so a stack that mixes them with float16 affine
+        # projections (oQ3.5e keeps an MXFP4 source down_proj) runs in float16.
+        use_f16_moe = (
+            original_dtype == mx.bfloat16
+            and all(isinstance(p, QuantizedSwitchLinear) for p in projections)
+            and any(p._has_affine_metadata_dtype(mx.float16) for p in projections)
+            and all(
+                p._has_affine_metadata_dtype(mx.float16) or p.mode == "mxfp4"
+                for p in projections
+            )
         )
         if do_sort and all(isinstance(p, QuantizedSwitchLinear) for p in projections):
             native_kinds = tuple(p._native_block_kind(x, do_sort) for p in projections)
@@ -512,8 +521,10 @@ class SwitchGLU(nn.Module):
                     p._native_block_kind(x, do_sort, dtype=mx.float16)
                     for p in projections
                 )
-                if all(kind == "mxfp4" for kind in f16_native_kinds) or all(
-                    kind == "affine" for kind in f16_native_kinds
+                if (
+                    use_f16_moe
+                    or all(kind == "mxfp4" for kind in f16_native_kinds)
+                    or all(kind == "affine" for kind in f16_native_kinds)
                 ):
                     native_kinds = f16_native_kinds
                     use_f16_moe = True
@@ -559,7 +570,40 @@ class SwitchGLU(nn.Module):
             and quant_fast.has_symbol("affine_gather_qmm_pair_concat_blocks")
         )
         x_act = None
-        if fused_gate_up:
+        if (
+            getattr(self, "_split_affine_prefill", False)
+            and mx.default_device() == mx.gpu
+            and not fused_gate_up
+            and not self.training
+            and block_plan is None
+            and token_rows is not None
+            and _nax_prefers_stock(idx.size)
+            and all(
+                isinstance(proj, QuantizedSwitchLinear)
+                and proj._has_affine_metadata_dtype(x.dtype)
+                for proj in (self.gate_proj, self.up_proj)
+            )
+            and self.gate_proj.bits == self.up_proj.bits
+            and self.gate_proj.group_size == self.up_proj.group_size
+        ):
+            original_rows, row_map = token_rows
+            gate, up = (
+                tuple(proj[name] for name in ("weight", "scales", "biases"))
+                for proj in (self.gate_proj, self.up_proj)
+            )
+            x_act = split_affine_swiglu(
+                original_rows,
+                gate,
+                up,
+                idx.astype(mx.uint32),
+                row_map.astype(mx.uint32),
+                getattr(self.activation, "limit", None),
+                bits=self.gate_proj.bits,
+                group_size=self.gate_proj.group_size,
+            )
+        if x_act is not None:
+            x = x_act
+        elif fused_gate_up:
             if (
                 do_sort
                 and block_plan is None
@@ -657,7 +701,8 @@ class SwitchGLU(nn.Module):
             weighted_sum
             and scores is not None
             and do_sort
-            and scores.shape[-1] in (6, 8)
+            and scores.shape[-1] in (6, 8, 16)
+            and scores.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
             and scores.dtype == mx.float32
             and x.dtype in (mx.float16, mx.bfloat16)
             and quant_fast.has_symbol("moe_weighted_sum")

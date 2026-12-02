@@ -7,6 +7,7 @@ from statistics import median
 # Four decisions in a row with MTP below this fraction of ordinary decode
 # (expected tokens per ms) park at once instead of after 16 losing ones.
 _CLEAR_LOSS = 0.9
+_PRIOR = 0.8
 
 
 class BatchPolicy:
@@ -28,7 +29,8 @@ class BatchPolicy:
         self.standard = deque(maxlen=8)
         self.standard_warmup = 2
         self.costs = {}
-        self.acceptance = [0.6] * self.max_depth
+        self.acceptance = [_PRIOR] * self.max_depth
+        self.reached = [0] * self.max_depth
         self.losing = 0
         self.clear_losing = 0
         self.cooldown = 128
@@ -74,7 +76,8 @@ class BatchPolicy:
             if not self.remaining:
                 self.costs.clear()
                 self.last_seen.clear()
-                self.acceptance = [0.6] * self.max_depth
+                self.acceptance = [_PRIOR] * self.max_depth
+                self.reached = [0] * self.max_depth
                 self.cur = self.max_depth
                 self.losing = 0
 
@@ -96,7 +99,9 @@ class BatchPolicy:
             if not reached:
                 break
             rate = sum(count > position for count in accepted) / reached
-            self.acceptance[position] += 0.08 * (rate - self.acceptance[position])
+            self.reached[position] += 1
+            weight = max(0.08, 1.0 / (self.reached[position] + 1))
+            self.acceptance[position] += weight * (rate - self.acceptance[position])
         if milliseconds is None or self.fixed:
             return
         self.elapsed_ms += milliseconds
@@ -166,7 +171,9 @@ class ParkMemory:
     per row as rows are added) for what is left of that park. The park runs
     on one clock per model, counted in batched decode steps of any cohort,
     so cohorts that come and go neither restart nor extend it: once it
-    expires, the next cohort measures MTP again. A cohort where MTP held up
+    expires, the next cohort measures MTP again, and if MTP loses again it
+    parks for the doubled cooldown the verdict recorded, so the backoff
+    grows across cohorts as it does within one. A cohort where MTP held up
     for 32 measured decisions clears the verdicts it contradicts (those at
     its row count or fewer).
     """
@@ -184,16 +191,15 @@ class ParkMemory:
         if policy.fixed:
             return
         rows = len(policy.uids)
-        live = [
-            verdict
-            for k, verdict in self._verdicts.items()
-            if k <= rows and verdict[0] > self.clock
-        ]
-        if live:
-            policy.start_parked(
-                max(until for until, _ in live) - self.clock,
-                next_cooldown=max(cooldown for _, cooldown in live),
-            )
+        verdicts = [verdict for k, verdict in self._verdicts.items() if k <= rows]
+        if not verdicts:
+            return
+        until = max(until for until, _ in verdicts)
+        cooldown = max(cooldown for _, cooldown in verdicts)
+        if until > self.clock:
+            policy.start_parked(until - self.clock, next_cooldown=cooldown)
+        else:
+            policy.cooldown = cooldown
 
     def parked(self, policy):
         self._verdicts[len(policy.uids)] = (

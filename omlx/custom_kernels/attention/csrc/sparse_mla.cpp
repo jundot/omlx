@@ -58,14 +58,16 @@ class SparseMlaAttentionPrimitive : public Primitive {
       bool topk_valid_prefix,
       bool causal_prefix_indices,
       bool has_topk_length,
-      int causal_prefix_rows)
+      int causal_prefix_rows,
+      bool has_sinks)
       : Primitive(stream),
         scale_(scale),
         do_causal_(do_causal),
         topk_valid_prefix_(topk_valid_prefix),
         causal_prefix_indices_(causal_prefix_indices),
         has_topk_length_(has_topk_length),
-        causal_prefix_rows_(causal_prefix_rows) {}
+        causal_prefix_rows_(causal_prefix_rows),
+        has_sinks_(has_sinks) {}
 
   static bool unsupported(
       const array& q_latent,
@@ -104,8 +106,10 @@ class SparseMlaAttentionPrimitive : public Primitive {
         topk_indices.shape(1) != 1) {
       return true;
     }
+    // Rope parts are 64 wide, or 0 wide for NoPE attention (GLM-5.3).
     if (q_latent.shape(3) != 512 || kv_latent.shape(3) != 512 ||
-        q_pe.shape(3) != 64 || k_pe.shape(3) != 64) {
+        (q_pe.shape(3) != 64 && q_pe.shape(3) != 0) ||
+        k_pe.shape(3) != q_pe.shape(3)) {
       return true;
     }
     if (q_latent.shape(2) <= 1 || topk_indices.shape(3) < 16 ||
@@ -133,6 +137,18 @@ class SparseMlaAttentionPrimitive : public Primitive {
     return false;
   }
 
+  static bool rows_vec_aligned(const array& a) {
+    if (a.offset() % 16) {
+      return false;
+    }
+    for (int i = 0; i < a.ndim() - 1; ++i) {
+      if (a.shape(i) > 1 && a.strides(i) % 8) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void eval_cpu(
       const std::vector<array>& /* inputs */,
       std::vector<array>& /* outputs */) override {
@@ -151,28 +167,23 @@ class SparseMlaAttentionPrimitive : public Primitive {
     const auto& kv_latent = inputs[2];
     const auto& k_pe = inputs[3];
     const auto& topk = inputs[4];
-    const bool has_topk_length = inputs.size() > 5;
+    const bool has_topk_length = has_topk_length_;
     const array& topk_length = has_topk_length ? inputs[5] : topk;
+    const bool has_sinks = has_sinks_;
     auto& o = outputs[0];
 
-    // BK sets the key-tile size AND the threadgroup-memory footprint (KV slab
-    // ~= BK*(DC+pad)*2B). At BK=256 the 32-head variant uses ~24KB -> only ONE
-    // threadgroup resident per core on Apple GPUs, so its ~500 barrier-separated
-    // staging phases serialize with nothing to hide behind. BK=128 halves the
-    // slab -> 2 resident threadgroups -> measured 100.3 -> 83.2 ms per layer-call
-    // at S=131k (real top-k index patterns, M3 Ultra), 85.4 ms at S=303k; output
-    // differs from BK=256 only in bf16 summation-order rounding (identical error
-    // vs fp32 ground-truth attention). BK=64 over-fragments (102 ms). The 64-head
-    // variant keeps BK=256, and not because its slab is smaller: at ~26KB it is
-    // in the same one-threadgroup-per-core situation. It just runs wm=8, so a
-    // single threadgroup already holds 256 threads and fills the core, and
-    // halving BK only fragments the K tile into more barrier-separated phases
-    // (measured 2-9% slower at BK=128 and 10-29% slower at BK=64, across
-    // qL=512..8192 and four top-k index layouts on an M3 Ultra).
-    const int bk = (q_latent.shape(1) == 32) ? 128 : 256;
-    constexpr int dc = 32;
+    const int bk = 128;
+    // DC only chunks the staging of the QK and V tiles: every score and
+    // output keeps its MMA chain over D (resp. the K tile) in order, so the
+    // output is bitwise the same for any DC. The 64-head variant stages
+    // 16-wide chunks: about 16KB of threadgroup memory instead of ~26KB,
+    // 5-6% faster per call (qL=2048 at kL=4096..16384, M3 Ultra).
+    const int dc = 16;
     constexpr int d_latent = 512;
-    constexpr int d_pe = 64;
+    // 0: NoPE, scores over the latent part only. Zero rope parts would add
+    // exactly +0 to every score (which starts at +0, so is never -0): the
+    // same output without their 64 dims of staging and MMAs.
+    const int d_pe = q_pe.shape(3);
 
     const int B = q_latent.shape(0);
     const int H = q_latent.shape(1);
@@ -207,8 +218,13 @@ class SparseMlaAttentionPrimitive : public Primitive {
         flags);
 
     const bool do_causal = do_causal_;
+    const bool rows_aligned = rows_vec_aligned(q_latent) &&
+        rows_vec_aligned(kv_latent) &&
+        (!d_pe || (rows_vec_aligned(q_pe) && rows_vec_aligned(k_pe)));
     metal::MTLFCList func_consts = {
         {&do_causal, MTL::DataType::DataTypeBool, 301},
+        {&has_sinks, MTL::DataType::DataTypeBool, 302},
+        {&rows_aligned, MTL::DataType::DataTypeBool, 310},
     };
 
     std::string base_name;
@@ -234,7 +250,11 @@ class SparseMlaAttentionPrimitive : public Primitive {
         hash_name,
         base_name,
         "_do_causal_",
-        (do_causal ? 't' : 'n'));
+        (do_causal ? 't' : 'n'),
+        "_sinks_",
+        (has_sinks ? 't' : 'n'),
+        "_aligned_",
+        (rows_aligned ? 't' : 'n'));
 
     auto lib = d.get_library("omlx_attention_kernels", binary_dir());
     auto& compute_encoder = metal::get_command_encoder(s);
@@ -273,13 +293,17 @@ class SparseMlaAttentionPrimitive : public Primitive {
             o.strides(0), o.strides(1), o.strides(2)}};
 
     compute_encoder.set_input_array(q_latent, 0);
-    compute_encoder.set_input_array(q_pe, 1);
+    // A NoPE kernel never reads its rope buffers: bind the latent ones.
+    compute_encoder.set_input_array(d_pe ? q_pe : q_latent, 1);
     compute_encoder.set_input_array(kv_latent, 2);
-    compute_encoder.set_input_array(k_pe, 3);
+    compute_encoder.set_input_array(d_pe ? k_pe : kv_latent, 3);
     compute_encoder.set_input_array(topk, 4);
     compute_encoder.set_input_array(topk_length, 5);
     compute_encoder.set_output_array(o, 6);
     compute_encoder.set_bytes(params, 7);
+    if (has_sinks) {
+      compute_encoder.set_input_array(inputs.back(), 8);
+    }
 
     MTL::Size grid_dims = MTL::Size(qL, B, 1);
     MTL::Size group_dims = MTL::Size(32, wm, 1);
@@ -295,7 +319,8 @@ class SparseMlaAttentionPrimitive : public Primitive {
         topk_valid_prefix_ == rhs.topk_valid_prefix_ &&
         causal_prefix_indices_ == rhs.causal_prefix_indices_ &&
         has_topk_length_ == rhs.has_topk_length_ &&
-        causal_prefix_rows_ == rhs.causal_prefix_rows_;
+        causal_prefix_rows_ == rhs.causal_prefix_rows_ &&
+        has_sinks_ == rhs.has_sinks_;
   }
   auto state() const {
     return std::make_tuple(
@@ -305,7 +330,8 @@ class SparseMlaAttentionPrimitive : public Primitive {
         topk_valid_prefix_,
         causal_prefix_indices_,
         has_topk_length_,
-        causal_prefix_rows_);
+        causal_prefix_rows_,
+        has_sinks_);
   }
 
  private:
@@ -315,6 +341,7 @@ class SparseMlaAttentionPrimitive : public Primitive {
   bool causal_prefix_indices_;
   bool has_topk_length_;
   int causal_prefix_rows_;
+  bool has_sinks_;
 };
 
 } // namespace
@@ -331,6 +358,7 @@ array sparse_mla_attention(
     bool causal_prefix_indices,
     const std::optional<array>& topk_length,
     int causal_prefix_rows,
+    const std::optional<array>& sinks,
     StreamOrDevice s) {
   for (const auto& tensor : {q_latent, q_pe, kv_latent, k_pe}) {
     if (tensor.ndim() != 4) {
@@ -422,6 +450,15 @@ array sparse_mla_attention(
   if (topk_length.has_value()) {
     inputs.push_back(*topk_length);
   }
+  if (sinks.has_value()) {
+    if (sinks->ndim() != 1 || sinks->shape(0) != ql.shape(1)) {
+      std::ostringstream msg;
+      msg << "[attention.sparse_mla_attention] sinks with shape "
+          << sinks->shape() << " expected [H].";
+      throw std::invalid_argument(msg.str());
+    }
+    inputs.push_back(astype(*sinks, float32, stream));
+  }
   if (SparseMlaAttentionPrimitive::unsupported(
           ql,
           qp,
@@ -449,7 +486,8 @@ array sparse_mla_attention(
           topk_valid_prefix,
           causal_prefix_indices,
           topk_length.has_value(),
-          causal_prefix_rows),
+          causal_prefix_rows,
+          sinks.has_value()),
       std::move(inputs));
 }
 

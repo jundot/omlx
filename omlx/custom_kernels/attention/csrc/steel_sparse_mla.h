@@ -7,6 +7,21 @@
 
 using namespace mlx::steel;
 
+constant bool rows_aligned [[function_constant(310)]];
+
+template <typename T>
+METAL_FUNC uint4 load_row8(const device T* src) {
+  if (rows_aligned) {
+    return *reinterpret_cast<const device uint4*>(src);
+  }
+  uint4 raw;
+  thread T* vals = reinterpret_cast<thread T*>(&raw);
+  for (short i = 0; i < 8; ++i) {
+    vals[i] = src[i];
+  }
+  return raw;
+}
+
 
 struct SparseMlaMaxOp {
   template <typename T>
@@ -106,6 +121,7 @@ template <
     const device uint* TopkLength [[buffer(5)]],
     device T* O [[buffer(6)]],
     const constant GlmDsaSparseMlaParams* params [[buffer(7)]],
+    const device float* Sinks [[buffer(8), function_constant(has_sinks)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]]) { // clang-format on
@@ -176,6 +192,16 @@ template <
   for (short i = 0; i < rows_per_thread; ++i) {
     max_score[i] = Limits<AccumType>::finite_min;
   }
+  // A sink is one extra logit per head with a zero value: it seeds the
+  // running max and adds exp(sink - max) to the denominator. Row i of this
+  // thread's tile is head tm + i * kFragSize + sm (the Otile store layout).
+  if (has_sinks) {
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < rows_per_thread; ++i) {
+      max_score[i] = M_LOG2E_F * AccumType(Sinks[tm + i * kFragSize + sm]);
+      sum_score[i] = 1;
+    }
+  }
 
   const device T* q_latent_base = Q_latent +
       size_t(b) * params->Q_latent_strides[0] +
@@ -205,8 +231,13 @@ template <
       params->topk_valid_prefix &&
       (prefix_row || (q_abs < params->topk && length_limit >= q_abs + 1));
   const int n_tiles = (topk_limit + BK - 1) / BK;
+  // A last tile whose slots below topk_limit all sit in its first key
+  // fragment (3 of 256 for a 2051-slot selection) runs after the loop.
+  const bool one_frag_tail =
+      n_tiles > 0 && topk_limit - (n_tiles - 1) * BK <= kFragSize;
+  const int loop_tiles = one_frag_tail ? n_tiles - 1 : n_tiles;
 
-  for (int ktile = 0; ktile < n_tiles; ++ktile) {
+  for (int ktile = 0; ktile < loop_tiles; ++ktile) {
     const int topk_off = ktile * BK;
 
     for (int k = lane; k < BK; k += tgp_size) {
@@ -229,28 +260,31 @@ template <
     for (short dchunk = 0; dchunk < D_CHUNKS; ++dchunk) {
       const int dbase = int(dchunk) * DC;
 
-      for (int elem = lane; elem < H * DC; elem += tgp_size) {
-        const int h = elem / DC;
-        const int d = elem - h * DC;
-        Qs[h * LDQ + d] = dbase < D_LATENT
-            ? q_latent_base[size_t(h) * params->Q_latent_strides[1] + dbase + d]
-            : q_pe_base[size_t(h) * params->Q_pe_strides[1] +
-                        (dbase - D_LATENT) + d];
+      for (int vi = lane; vi < H * (DC / 8); vi += tgp_size) {
+        const int h = vi / (DC / 8);
+        const int d = (vi - h * (DC / 8)) * 8;
+        const device T* src = dbase < D_LATENT
+            ? q_latent_base + size_t(h) * params->Q_latent_strides[1] + dbase + d
+            : q_pe_base + size_t(h) * params->Q_pe_strides[1] + (dbase - D_LATENT) + d;
+        *reinterpret_cast<threadgroup uint4*>(&Qs[h * LDQ + d]) = load_row8(src);
       }
 
-      for (int elem = lane; elem < BK * DC; elem += tgp_size) {
-        const int k = elem / DC;
-        const int d = elem - k * DC;
+      for (int vi = lane; vi < BK * (DC / 8); vi += tgp_size) {
+        const int k = vi / (DC / 8);
+        const int d = (vi - k * (DC / 8)) * 8;
         const int k_pos = selected[k];
-        T value = T(0);
+        uint4 raw = uint4(0);
         if (k_pos >= 0) {
-          value = dbase < D_LATENT
-              ? kv_latent_base[size_t(k_pos) * params->KV_latent_strides[2] +
-                               dbase + d]
-              : k_pe_base[size_t(k_pos) * params->K_pe_strides[2] +
-                          (dbase - D_LATENT) + d];
+          const device T* src = dbase < D_LATENT
+              ? kv_latent_base + size_t(k_pos) * params->KV_latent_strides[2] + dbase + d
+              : k_pe_base + size_t(k_pos) * params->K_pe_strides[2] + (dbase - D_LATENT) + d;
+          raw = load_row8(src);
         }
-        KVs[k + d * LDK] = value;
+        const thread T* vals = reinterpret_cast<const thread T*>(&raw);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 8; ++i) {
+          KVs[k + (d + i) * LDK] = vals[i];
+        }
       }
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -323,14 +357,14 @@ template <
     for (short vchunk = 0; vchunk < V_CHUNKS; ++vchunk) {
       const int dbase = int(vchunk) * DC;
 
-      for (int elem = lane; elem < BK * DC; elem += tgp_size) {
-        const int k = elem / DC;
-        const int d = elem - k * DC;
+      for (int vi = lane; vi < BK * (DC / 8); vi += tgp_size) {
+        const int k = vi / (DC / 8);
+        const int d = (vi - k * (DC / 8)) * 8;
         const int k_pos = selected[k];
-        KVs[k * LDV + d] = k_pos >= 0
-            ? kv_latent_base[size_t(k_pos) * params->KV_latent_strides[2] +
-                             dbase + d]
-            : T(0);
+        *reinterpret_cast<threadgroup uint4*>(&KVs[k * LDV + d]) = k_pos >= 0
+            ? load_row8(
+                  kv_latent_base + size_t(k_pos) * params->KV_latent_strides[2] + dbase + d)
+            : uint4(0);
       }
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -355,6 +389,113 @@ template <
       }
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if (one_frag_tail) {
+    // The tile's MMA chains for its first key fragment, read straight from
+    // device memory: the same values, in the same order, as the loop's
+    // staged tiles. Its other fragments are masked (finite_min scores), so
+    // they change neither the row max nor the sum (exp2 underflows to 0
+    // once a row has a valid key; a row without one outputs 0 either way)
+    // and add only zero products to O.
+    const int topk_off = loop_tiles * BK;
+    auto tail_pos = [&](int k) {
+      const int slot = topk_off + k;
+      int k_pos = -1;
+      if (slot < topk_limit) {
+        k_pos = implicit_causal_prefix ? slot : int(topk_base[slot]);
+        if (k_pos < 0 || k_pos >= params->kL || (do_causal && k_pos > q_abs)) {
+          k_pos = -1;
+        }
+      }
+      return k_pos;
+    };
+    auto key_at = [&](int k_pos, int d) {
+      return k_pos < 0 ? AccumType(0)
+          : d < D_LATENT
+          ? static_cast<AccumType>(
+                kv_latent_base[size_t(k_pos) * params->KV_latent_strides[2] + d])
+          : static_cast<AccumType>(
+                k_pe_base[size_t(k_pos) * params->K_pe_strides[2] + d - D_LATENT]);
+    };
+    // This thread's score columns (slots sn, sn + 1) and value row (slot sm).
+    const int kp0 = tail_pos(sn);
+    const int kp1 = tail_pos(sn + 1);
+    const int kpv = tail_pos(sm);
+
+    MMATile<AccumType, TQ, 1, MMAFragAcc> S0;
+    S0.clear();
+    typename MMAFragAcc::frag_type kfrag;
+    STEEL_PRAGMA_UNROLL
+    for (short f = 0; f < D_TOTAL / kFragSize; ++f) {
+      const int d = f * kFragSize;
+      STEEL_PRAGMA_UNROLL
+      for (short iq = 0; iq < TQ; ++iq) {
+        const int h = tm + iq * kFragSize + sm;
+        STEEL_PRAGMA_UNROLL
+        for (short e = 0; e < 2; ++e) {
+          const int dim = d + sn + e;
+          Qtile.frag_at(iq, 0)[e] = dim < D_LATENT
+              ? static_cast<AccumType>(
+                    q_latent_base[size_t(h) * params->Q_latent_strides[1] + dim])
+              : static_cast<AccumType>(
+                    q_pe_base[size_t(h) * params->Q_pe_strides[1] + dim - D_LATENT]);
+        }
+      }
+      kfrag[0] = key_at(kp0, d + sm);
+      kfrag[1] = key_at(kp1, d + sm);
+      STEEL_PRAGMA_UNROLL
+      for (short iq = 0; iq < TQ; ++iq) {
+        MMAFragAcc::mma(S0.frag_at(iq, 0), Qtile.frag_at(iq, 0), kfrag, S0.frag_at(iq, 0));
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short ii = 0; ii < decltype(S0)::kElemsPerTile; ++ii) {
+      S0.elems()[ii] *= scale;
+    }
+    constexpr auto neg_inf = Limits<AccumType>::finite_min;
+    STEEL_PRAGMA_UNROLL
+    for (short iq = 0; iq < TQ; ++iq) {
+      if (kp0 < 0) {
+        S0.frag_at(iq, 0)[0] = neg_inf;
+      }
+      if (kp1 < 0) {
+        S0.frag_at(iq, 0)[1] = neg_inf;
+      }
+    }
+
+    AccumType new_max[rows_per_thread];
+    AccumType factor[rows_per_thread];
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < rows_per_thread; ++i) {
+      new_max[i] = max_score[i];
+    }
+    S0.template row_reduce<SparseMlaMaxOp>(new_max);
+    S0.template row_bin_op<SparseMlaExpSubOp>(new_max);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < rows_per_thread; ++i) {
+      factor[i] = fast::exp2(max_score[i] - new_max[i]);
+      max_score[i] = new_max[i];
+    }
+    AccumType sum_score_tmp[rows_per_thread] = {0};
+    S0.template row_reduce<SparseMlaSumOp>(sum_score_tmp);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < rows_per_thread; ++i) {
+      sum_score[i] = sum_score[i] * factor[i] + sum_score_tmp[i];
+    }
+
+    Otile.template row_bin_op<SparseMlaMulOp>(factor);
+
+    STEEL_PRAGMA_UNROLL
+    for (short f = 0; f < TD_LATENT; ++f) {
+      kfrag[0] = key_at(kpv, f * kFragSize + sn);
+      kfrag[1] = key_at(kpv, f * kFragSize + sn + 1);
+      STEEL_PRAGMA_UNROLL
+      for (short iq = 0; iq < TQ; ++iq) {
+        MMAFragAcc::mma(Otile.frag_at(iq, f), S0.frag_at(iq, 0), kfrag, Otile.frag_at(iq, f));
+      }
     }
   }
 

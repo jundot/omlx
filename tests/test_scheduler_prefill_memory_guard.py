@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import pytest
 
+from omlx import memory_monitor as mm
 from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
@@ -22,6 +23,12 @@ from omlx.exceptions import PrefillMemoryExceededError
 from omlx.memory_monitor import MemoryMonitor
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+
+
+@pytest.fixture(autouse=True)
+def _no_bounded_sdpa_routes(monkeypatch):
+    # A route installed earlier in the worker would replace the unpriced fallback.
+    monkeypatch.setattr(mm, "_SDPA_TILED_PREFILL_HEAD_DIMS", {})
 
 
 class _ModelConfig:
@@ -1067,6 +1074,32 @@ def test_deepseek_v4_200k_native_admission_avoids_81_gib_dense_charge(
     old_peak = old_kv + (old_sdpa + old_chunk_kv) * 1.3
     assert old_peak / gib == pytest.approx(81.25, abs=0.02)
     assert current + old_peak > limit
+
+
+def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size():
+    cached = 32768
+    scheduler = _make_scheduler()
+    scheduler._prefill_min_chunk_tokens = 32
+    scheduler.model = SimpleNamespace(config=_ModelConfig(), layers=[])
+    scheduler._set_model_info_for_monitor()
+    scheduler._prefill_transient_tracker = None
+    baseline = scheduler._predicted_chunk_transient(512, cached)
+    reserve = 225 * 1024**2
+    scheduler.model._language_model = SimpleNamespace(
+        _omlx_prefill_scratch_bytes=reserve, _omlx_prefill_scratch_min_tokens=512
+    )
+    scheduler._set_model_info_for_monitor()
+
+    assert scheduler._predicted_chunk_transient(512, cached) == pytest.approx(
+        baseline + reserve * Scheduler._PREFILL_TRANSIENT_SAFETY
+    )
+    headroom = baseline + reserve / 2
+    fitting = scheduler._largest_fitting_prefill_chunk(
+        4096, 32, headroom, cached, gathered_core=False
+    )
+    assert fitting == 480
+    assert scheduler._predicted_chunk_transient(fitting, cached) <= headroom
+    assert scheduler._predicted_chunk_transient(fitting + 32, cached) > headroom
 
 
 def test_preflight_charges_observed_max_transient():

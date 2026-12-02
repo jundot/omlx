@@ -2129,10 +2129,11 @@ class TestArraysCacheLastBlockOnly:
         """Hybrid tails follow the same tip lineage as rotating models.
 
         The previous turn's tail stays as the edited-turn fallback; the tail
-        two turns back is deleted when the chain is extended again."""
+        two turns back is deleted when the chain is extended again. A shared
+        tail the conversation started from is never part of that lineage."""
         cache, paged_cache, _, config = self._tail_fixture(mx)
 
-        def turn(request_id, tokens):
+        def turn(request_id, tokens, **kwargs):
             n = len(tokens)
             boundary = (n // 4) * 4
             cache.fetch_cache(request_id, tokens)
@@ -2146,10 +2147,12 @@ class TestArraysCacheLastBlockOnly:
                     n: self._hybrid_state(mx, n, float(n)),
                 },
                 _store_tail_terminal=True,
+                **kwargs,
             )
             paged_cache.release_for_eviction(table.block_ids)
             return paged_cache.allocated_blocks[table.block_ids[-1]].block_hash
 
+        shared = turn("system", list(range(6)), _store_shared_tail=True)
         tail1 = turn("turn-1", list(range(7)))
         turn("turn-2", list(range(11)))
         assert paged_cache.cached_block_hash_to_block.get_block(tail1) is not None
@@ -2157,6 +2160,8 @@ class TestArraysCacheLastBlockOnly:
 
         assert paged_cache.cached_block_hash_to_block.get_block(tail1) is None
         assert tail1 not in cache._tail_hashes
+        assert paged_cache.cached_block_hash_to_block.get_block(shared) is not None
+        assert paged_cache.is_shared_tail(shared)
         assert paged_cache.cached_block_hash_to_block.get_block(tail3) is not None
         table, remaining = cache.fetch_cache(
             "turn-3-edited", list(range(11)) + [90, 91]
@@ -2164,7 +2169,8 @@ class TestArraysCacheLastBlockOnly:
         assert table.num_tokens == 11 and remaining == [90, 91]
 
     def test_store_cache_tail_dedup_reuses_existing_block(self, mx):
-        """An identical tail under the same parent is reused, not re-saved."""
+        """An identical tail under the same parent is reused, not re-saved, and
+        indexed again after it aged out of the tail index."""
         cache, paged_cache, mock_ssd, config = self._tail_fixture(mx)
         snapshots = {
             4: self._hybrid_state(mx, 4, 4.0),
@@ -2178,6 +2184,7 @@ class TestArraysCacheLastBlockOnly:
             boundary_snapshots=snapshots,
             _store_tail_terminal=True,
         )
+        paged_cache._tail_index.clear()
         second = cache.store_cache(
             "req-c",
             list(range(7)),
@@ -2192,6 +2199,8 @@ class TestArraysCacheLastBlockOnly:
         tail = paged_cache.allocated_blocks[second.block_ids[-1]]
         assert tail.ref_count == 2
         assert cache.get_stats().tail_blocks_stored == 1
+        parent = paged_cache.allocated_blocks[second.block_ids[0]].block_hash
+        assert tail.block_hash in paged_cache._tail_index[parent]
 
     def test_attaching_ssd_manager_seeds_tail_index(self):
         """Tails from earlier runs are indexed when the SSD tier is attached later."""
@@ -2458,6 +2467,62 @@ class TestArraysCacheLastBlockOnly:
         expected_values = values[:, :, 4:8, :]
         assert saved_keys.tolist() == expected_keys.tolist()
         assert saved_values.tolist() == expected_values.tolist()
+
+    def test_store_cache_slices_full_members_after_window_cache_list(self, mx):
+        block_size = 4
+        paged_cache = PagedCacheManager(
+            block_size=block_size,
+            max_blocks=100,
+            model_name="test-model",
+            initial_blocks=100,
+        )
+        mock_ssd = MagicMock()
+        mock_ssd.save_block.return_value = True
+        cache = BlockAwarePrefixCache(
+            model=MockModel(num_layers=2),
+            paged_cache_manager=paged_cache,
+            paged_ssd_cache_manager=mock_ssd,
+        )
+
+        existing_tokens = [10, 11, 12, 13]
+        block_table = paged_cache.create_block_table("req-001")
+        existing_block = paged_cache.allocate_block()
+        existing_block.block_hash = compute_block_hash(
+            None, existing_tokens, model_name="test-model"
+        )
+        existing_block.token_count = block_size
+        block_table.block_ids.append(existing_block.block_id)
+        block_table.num_tokens = block_size
+        paged_cache.register_block_hash(existing_block, existing_tokens, None)
+
+        full = mx.arange(8, dtype=mx.float32).reshape(1, 1, 8, 1)
+        window = full[:, :, 6:, :]
+        cache_data = [
+            {
+                "state": [(window, window), (None, None, mx.zeros((1, 2, 1)))],
+                "meta_state": (
+                    ["RotatingKVCache", "PoolingCache"],
+                    [("0", "2", "8", "2"), 4],
+                ),
+                "cache_type": "CacheList",
+                "class_name": "CacheList",
+            },
+            {
+                "state": [(full, full), (full, full)],
+                "meta_state": (["KVCache", "KVCache"], [(), ()]),
+                "sub_class_names": ["KVCache", "KVCache"],
+                "cache_type": "CacheList",
+                "class_name": "CacheList",
+            },
+        ]
+
+        result = cache.store_cache(
+            "req-001", existing_tokens + [20, 21, 22, 23], cache_data
+        )
+
+        assert result is not None
+        _, members = mock_ssd.save_block.call_args.kwargs["cache_data"][1]
+        assert members[0][0][0, 0, :, 0].tolist() == [4.0, 5.0, 6.0, 7.0]
 
     def test_store_cache_rolls_back_when_ssd_save_fails(self, mx):
         """Failed SSD save should not retain block metadata in paged cache."""
@@ -3003,6 +3068,28 @@ class TestPrefixCacheCacheList:
         # Step 1 skips RotatingKVCache; Step 2 must still recover seq_len.
         seq_len = prefix_cache._get_cache_seq_len(cache_data)
         assert seq_len == 96
+
+    def test_get_cache_seq_len_cache_list_wins_over_rotating_window(
+        self, prefix_cache, mx
+    ):
+        """hy_v4_flash: CacheList layers hold the sequence, rotating layers a window."""
+        full_keys = mx.zeros((1, 1, 2048, 64))
+        rot_keys = mx.zeros((1, 8, 512, 64))
+
+        cache_data = [
+            {
+                "state": [(full_keys, full_keys), (full_keys, full_keys)],
+                "cache_type": "CacheList",
+                "class_name": "CacheList",
+            },
+            {
+                "state": (rot_keys, rot_keys),
+                "cache_type": "RotatingKVCache",
+                "class_name": "RotatingKVCache",
+            },
+        ]
+
+        assert prefix_cache._get_cache_seq_len(cache_data) == 2048
 
     def test_extract_block_tensor_slice_cache_list_last_block(self, prefix_cache, mx):
         """Test _extract_block_tensor_slice for CacheList on last block."""

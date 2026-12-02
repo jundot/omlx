@@ -3,7 +3,8 @@
 
 import mlx.core as mx
 
-from . import growth
+from . import decode_fused, growth
+from .head import project_logits
 
 
 class AcceptanceDepthController:
@@ -34,9 +35,15 @@ class AcceptanceDepthController:
 class DSparkMixin:
     _omlx_mtp_multi_request = True
 
-    def _omlx_prefill(self, input_ids, cache=None, **kwargs):
+    def _omlx_prefill(self, input_ids, cache=None, next_prefill_tokens=0, **kwargs):
         """Scheduler cache-only entry; normal forward retains full logits."""
-        return self(input_ids, cache=cache, _ced_prefill=True, **kwargs)
+        return self(
+            input_ids,
+            cache=cache,
+            _ced_prefill=True,
+            next_prefill_tokens=next_prefill_tokens,
+            **kwargs,
+        )
 
     @property
     def args(self):
@@ -85,6 +92,27 @@ class DSparkMixin:
         self.dspark_append_context(main_hidden, cache)
         return proposal_forward(self, anchor_ids, cache, draft_length)
 
+    def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
+        """The hidden dspark_forward returns, for several requests in one pass over the
+        stages: [B, L, D]. Each request appends its own committed rows to its own context
+        rings, which may differ in length."""
+        from .dspark import proposal_hidden
+
+        first = self.mtp[0]
+        projected = first.main_norm(first.main_proj(mx.concatenate(main_hiddens, axis=1)))
+        parts, at = [], 0
+        for hidden in main_hiddens:
+            parts.append(projected[:, at : at + hidden.shape[1]])
+            at += hidden.shape[1]
+        by_stage = [[cache[s] for cache in caches] for s in range(len(self.mtp))]
+        for stage, items in zip(self.mtp, by_stage):
+            stage.attn.append_context_rows(parts, items)
+        return proposal_hidden(self, mx.concatenate(anchor_ids, axis=0), by_stage, draft_length)
+
+    def dspark_logits(self, hidden):
+        """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
+        return project_logits(self.mtp[-1].norm(hidden), self.head.weight)
+
     def dspark_markov(self, token_ids):
         return self.mtp[-1].markov_head(token_ids)
 
@@ -100,6 +128,53 @@ class DSparkMixin:
         from ..mlx_lm_mtp.deepseek_v4_dspark import take_primed
 
         return take_primed(self, cache, main_token)
+
+    def mtp_shared_verify_rows(self):
+        """Rows one mtp_verify_rows forward holds, or 0 when requests cannot verify together
+        (layers off the fused kernels, tensor ranks). Pipeline ranks vote on the first call,
+        which every rank's batch generator makes at the same step."""
+        if self._stage()[0][1]._tensor_group is not None:
+            return 0
+        return decode_fused.MAX_BATCH if self._stages_decode_fused() else 0
+
+    @property
+    def _omlx_mtp_max_verify_rows(self):
+        # Invariant: read between forwards, where pipeline ranks cannot vote on stages.
+        if self.pipeline_size > 1:
+            return None
+        return decode_fused.MAX_BATCH if self._stages_decode_fused() else None
+
+    def mtp_cluster_batch_ok(self):
+        """Whether cluster ranks may run batched Lightning MTP: pipeline ranks verify the
+        requests' blocks together (mtp_verify_rows); tensor ranks do not."""
+        return self._stage()[0][1]._tensor_group is None
+
+    def mtp_verify_rows_ok(self, row_caches, width):
+        """Whether mtp_verify_rows can verify these requests' blocks of `width` tokens."""
+        if len(row_caches) < 2:
+            return False
+        merged = [type(row_caches[0][i]).merge([rc[i] for rc in row_caches]) for i in range(len(row_caches[0]))]
+        ids = mx.zeros((len(row_caches), width), mx.int32)
+        return self._batched_verify_ok(ids, merged, merged[0].make_mask(width), None, {})
+
+    def mtp_verify_rows(self, inputs, row_caches):
+        """Verify B requests' MTP blocks (inputs: [B, R]) in one forward.
+
+        row_caches holds each request's cache. Returns (logits [B, R, V], DSpark target
+        hidden [B, R, taps * dim], the requests' advanced caches): each request's cache
+        and rollback record are those of its own verify forward, so mtp_partial_rollback
+        then runs on each request alone.
+        """
+        merged = [type(row_caches[0][i]).merge([rc[i] for rc in row_caches]) for i in range(len(row_caches[0]))]
+        logits, hidden = self(inputs, cache=merged, return_hidden=True, n_confirmed=1)
+        stashes = merged[0]._mtp_row_stashes
+        merged[0]._mtp_row_stashes = None
+        out = []
+        for r, stash in enumerate(stashes):
+            rc = [item.extract(r) for item in merged]
+            rc[0]._mtp_draft_stash = stash
+            out.append(rc)
+        return logits, hidden, out
 
     def mtp_partial_rollback(self, cache, accepted, num_drafts):
         if not 0 <= accepted <= num_drafts:
@@ -164,18 +239,30 @@ class DSparkMixin:
         # A verify-only rank may not hold the target layers the taps come from.
         capture = (return_hidden or bool(capture_dspark)) and not verify_only
         if kwargs.get("_ced_prefill", False) and self._config.ced_prefill:
-            if input_ids.shape[0] != 1:
+            if input_ids.shape[0] != 1 and self._stage()[0][1]._tensor_group is None:
                 raise ValueError("CED scheduler prefill requires one request row")
             if capture or verify:
                 raise ValueError("CED prefill cannot supply full hidden/verify states")
         prime = active and not capture and not verify and input_ids.shape[0] == 1
         verify_states = None
+        rows = input_ids.shape[0]
         if verify:
-            if input_ids.shape[0] != 1 or inputs_embeds is not None:
-                raise ValueError("DSpark verification requires one text decode row")
-            before = cache[0].size()
-            snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in cache]
-            verify_states = [{} for _ in cache]
+            if inputs_embeds is not None:
+                raise ValueError("DSpark verification requires text decode rows")
+            if rows == 1:
+                before = cache[0].size()
+                snapshots = [(list(c.cache), c.left_padding, c.lengths) for c in cache]
+                verify_states = [{} for _ in cache]
+            else:
+                # Several requests' blocks in one forward: each row keeps the rollback
+                # record its own verify forward would leave (see mtp_verify_rows).
+                row_caches = [[c.extract(r) for c in cache] for r in range(rows)]
+                before = [rc[0].size() for rc in row_caches]
+                snapshots = [
+                    [(list(c.cache), c.left_padding, c.lengths) for c in rc]
+                    for rc in row_caches
+                ]
+                verify_states = [[{} for _ in cache] for _ in range(rows)]
         result = self._forward(
             input_ids,
             cache=cache,
@@ -183,15 +270,25 @@ class DSparkMixin:
             token_types=token_types,
             return_dspark_hidden=capture or prime,
             mtp_verify_states=verify_states,
+            _dspark_prime=prime,
             **kwargs,
         )
-        if verify:
+        if verify and rows == 1:
             cache[0]._mtp_draft_stash = (input_ids, snapshots, before, verify_states)
+        elif verify:
+            cache[0]._mtp_row_stashes = [
+                (input_ids[r : r + 1], snapshots[r], before[r], verify_states[r])
+                for r in range(rows)
+            ]
         if prime:
             logits, hidden = result
             # The draft ring retains one window; reset across omitted spans
             # using the existing absolute-position prompt-capture contract.
-            capture_prompt(self, input_ids[:, -hidden.shape[1] :], hidden, cache)
+            # A chunk that skipped its decoder layers returns no hidden. The
+            # rows may start before input_ids when a skipped window was replayed;
+            # the capture only reads their count.
+            if hidden is not None:
+                capture_prompt(self, hidden[..., 0], hidden, cache)
             return logits
         if verify_only and return_hidden:
             return result, None

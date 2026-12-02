@@ -118,7 +118,9 @@ final class DTOFixtureTests: XCTestCase {
             textOnly: false,
             dtype: "bfloat16",
             preserveMtp: false,
+            preserveNgramTable: true,
             enhanced: true,
+            hadamard: false,
             imatrixCachePath: "/Users/test/cache/imatrix.npz",
             imatrixReuseCache: true,
             imatrixStrict: true
@@ -127,6 +129,7 @@ final class DTOFixtureTests: XCTestCase {
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let body = try JSONSerialization.jsonObject(with: encoder.encode(request)) as? [String: Any]
 
+        XCTAssertEqual(body?["preserve_ngram_table"] as? Bool, true)
         XCTAssertEqual(body?["enhanced"] as? Bool, true)
         XCTAssertEqual(body?["imatrix_cache_path"] as? String, "/Users/test/cache/imatrix.npz")
         XCTAssertEqual(body?["imatrix_reuse_cache"] as? Bool, true)
@@ -144,8 +147,8 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertNotNil(stats.port)
         XCTAssertNotNil(stats.cliPrefix,
                         "Stats must carry cli_prefix so Integrations can render `omlx launch …` commands.")
-        XCTAssertNotNil(stats.apiKey,
-                        "Stats must surface api_key (empty string allowed) so the Welcome-skip path can recover it.")
+        XCTAssertNotNil(stats.apiKeySet,
+                        "Stats must surface api_key_set so Integrations can mask the Claude env recipe.")
 
         // active_models is the structure Status renders; nested fields can
         // be nil but the wrapper must always decode.
@@ -177,6 +180,19 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertNotNil(settings.integrations,  "integrations block missing")
         XCTAssertEqual(settings.scheduler?.embeddingBatchSize, 32)
         XCTAssertEqual(settings.huggingface?.hfCacheEnabled, true)
+        XCTAssertEqual(settings.integrations?.markitdownEnabled, true)
+        XCTAssertEqual(settings.integrations?.markitdownExposeModel, false)
+        XCTAssertEqual(settings.integrations?.markitdownMaxFileSizeMb, 25)
+        XCTAssertEqual(settings.integrations?.markitdownMaxFilesPerRequest, 5)
+        XCTAssertEqual(settings.integrations?.markitdownPdfProcessingEngine, "markitdown")
+        XCTAssertEqual(settings.integrations?.webSearchProvider, "ddgs")
+        XCTAssertEqual(settings.integrations?.webSearchBraveApiKey, "")
+        XCTAssertEqual(settings.integrations?.webSearchSearxngUrl, "")
+        XCTAssertEqual(settings.integrations?.webSearchDdgsBackends, "")
+        XCTAssertEqual(settings.integrations?.webSearchMaxResults, 3)
+        XCTAssertEqual(settings.integrations?.webSearchContentMode, "snippet")
+        XCTAssertEqual(settings.integrations?.webSearchContentTruncate, true)
+        XCTAssertEqual(settings.integrations?.webSearchContentMaxChars, 20000)
     }
 
     // MARK: - Models list
@@ -252,7 +268,7 @@ final class DTOFixtureTests: XCTestCase {
             taskId: "t1", repoId: "mlx-community/model", status: "downloading",
             progress: 45.5, totalSize: 100, downloadedSize: 50,
             speedBps: 0, etaSeconds: nil, error: "", createdAt: 1.0, startedAt: 1.0,
-            completedAt: 0.0, retryCount: 0, files: nil
+            completedAt: 0.0, retryCount: 0, files: nil, ggufFiles: nil
         )
         XCTAssertEqual(stopped.speedText, "0 B/s")
         XCTAssertNil(stopped.etaText)
@@ -261,7 +277,7 @@ final class DTOFixtureTests: XCTestCase {
             taskId: "t2", repoId: "mlx-community/model", status: "downloading",
             progress: 45.5, totalSize: 100, downloadedSize: 50,
             speedBps: 512, etaSeconds: 125, error: "", createdAt: 1.0, startedAt: 1.0,
-            completedAt: 0.0, retryCount: 0, files: nil
+            completedAt: 0.0, retryCount: 0, files: nil, ggufFiles: nil
         )
         XCTAssertEqual(active.speedText, "512 B/s")
         XCTAssertEqual(active.etaText, "2m 5s")

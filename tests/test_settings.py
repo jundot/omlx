@@ -92,6 +92,7 @@ class TestServerSettings:
             "max_request_body_size": "512MB",
             "max_image_side_length": 2048,
             "gpu_keep_warm_interval": 0.5,
+            "gpu_keep_warm_idle_window": 300.0,
         }
 
     def test_from_dict_distributed_inference_is_opt_in(self):
@@ -384,16 +385,23 @@ class TestSchedulerSettings:
             "embedding_batch_size": 32,
             "chunked_prefill": False,
             "prefill_priority": "context",
+            "concurrent_priority": "balanced",
             "decode_fairness": True,
         }
 
-    def test_decode_fairness_from_dict(self):
-        """Defaults on; explicit false round-trips."""
-        assert SchedulerSettings.from_dict({}).decode_fairness is True
-        assert (
-            SchedulerSettings.from_dict({"decode_fairness": False}).decode_fairness
-            is False
-        )
+    def test_concurrent_priority_from_dict(self):
+        """Valid values pass through; older files map the on/off switch."""
+
+        def priority(data):
+            return SchedulerSettings.from_dict(data).concurrent_priority
+
+        assert priority({}) == "balanced"
+        assert priority({"decode_fairness": False}) == "prefill"
+        assert priority({"decode_fairness": True}) == "balanced"
+        assert priority({"concurrent_priority": "decode"}) == "decode"
+        assert priority({"concurrent_priority": "fast"}) == "balanced"
+        legacy_off = SchedulerSettings.from_dict({"decode_fairness": False})
+        assert legacy_off.decode_fairness is False
 
     def test_prefill_priority_from_dict(self):
         """Valid values pass through; anything else falls back to context."""
@@ -1538,26 +1546,50 @@ class TestGlobalSettings:
             assert custom_cache.exists()
             assert custom_logs.exists()
 
-    def test_ensure_directories_unavailable_model_dir(self):
-        """Test that unavailable model dirs are skipped instead of crashing."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            base = Path(tmpdir) / "omlx"
-            valid_models = Path(tmpdir) / "valid_models"
-            unavailable = Path("/Volumes/NonExistentDrive/Models")
+    def test_ensure_directories_unavailable_ssd_cache_dir(self, tmp_path):
+        """An unavailable cache dir turns the SSD cache off without a fallback dir."""
+        not_a_dir = tmp_path / "not-a-dir"
+        not_a_dir.write_text("")
+        configured = not_a_dir / "cache"
+        settings = GlobalSettings(base_path=tmp_path / "omlx")
+        settings.cache.ssd_cache_dir = str(configured)
+        settings.cache.ssd_cache_max_size = "180GB"
 
-            settings = GlobalSettings(base_path=base)
-            settings.model.model_dirs = [str(valid_models), str(unavailable)]
-            settings.ensure_directories()
+        settings.ensure_directories()
+        settings.ensure_directories()  # e.g. save() keeps the SSD cache off
 
-            assert base.exists()
-            assert valid_models.exists()
-            # Unavailable path should be removed from model_dirs
-            resolved_dirs = settings.model.get_model_dirs(base)
-            assert len(resolved_dirs) == 1
-            assert resolved_dirs[0] == valid_models.resolve()
+        assert not (tmp_path / "omlx" / "cache").exists()
+        assert settings.cache.to_dict()["ssd_cache_dir"] == str(configured)
+        assert settings.cache.is_ssd_cache_dir_unavailable()
+        assert settings.to_scheduler_config().paged_ssd_cache_dir is None
 
-    def test_ensure_directories_unreadable_model_dir(self, tmp_path, monkeypatch):
-        """Test that existing but unreadable model dirs are skipped."""
+        # A newly configured dir is used as is.
+        settings.cache.ssd_cache_dir = str(tmp_path / "other")
+        config = settings.to_scheduler_config()
+        assert config.paged_ssd_cache_dir == str((tmp_path / "other").resolve())
+        assert config.paged_ssd_cache_max_size == 180 * 1024**3
+        assert config.paged_ssd_cache_auto_size is False
+
+    def test_ensure_directories_keeps_unavailable_model_dir(
+        self, tmp_path, monkeypatch
+    ):
+        """Unavailable model dirs stay configured and are stored resolved."""
+        base = tmp_path / "omlx"
+        unavailable = Path("/Volumes/NonExistentDrive/Models")
+        monkeypatch.chdir(tmp_path)
+
+        settings = GlobalSettings(base_path=base)
+        settings.model.model_dirs = ["valid_models", str(unavailable)]
+        settings.ensure_directories()
+
+        assert (tmp_path / "valid_models").exists()
+        expected = [str((tmp_path / "valid_models").resolve()), str(unavailable)]
+        assert settings.model.model_dirs == expected
+        # The admin API reports resolved dirs; a mismatch reloads all models.
+        assert [str(d) for d in settings.model.get_model_dirs(base)] == expected
+
+    def test_ensure_directories_keeps_unreadable_model_dir(self, tmp_path, monkeypatch):
+        """Existing but unreadable model dirs stay configured."""
         base = tmp_path / "omlx"
         valid_models = tmp_path / "valid_models"
         unreadable = tmp_path / "unreadable_models"
@@ -1576,8 +1608,10 @@ class TestGlobalSettings:
         settings.model.model_dirs = [str(valid_models), str(unreadable)]
         settings.ensure_directories()
 
-        resolved_dirs = settings.model.get_model_dirs(base)
-        assert resolved_dirs == [valid_models.resolve()]
+        assert settings.model.model_dirs == [
+            str(valid_models.resolve()),
+            str(unreadable.resolve()),
+        ]
 
     def test_validate_valid_settings(self):
         """Test validation with valid settings."""
@@ -2181,6 +2215,34 @@ class TestGlobalSettings:
             assert persisted.auth.api_key == "stored-key"
             assert persisted.cache.enabled is True
 
+    def test_save_cli_overrides_reports_changed_settings(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_path = Path(tmpdir)
+            stored = GlobalSettings(base_path=base_path)
+            stored.save()
+
+            args = Namespace(no_cache=True, port=stored.server.port)
+            runtime = GlobalSettings.load(base_path=base_path, cli_args=args)
+
+            assert runtime.save_cli_overrides(args) == [
+                "cache.enabled: True -> False",
+                "cache.gdn_ssd_split_enabled: True -> False",
+            ]
+            assert runtime.save_cli_overrides(args) == []
+
+    def test_save_cli_overrides_hides_credential_values(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = Namespace(
+                http_proxy="http://user:secret@proxy.example:8080",
+                hf_endpoint="https://user:secret@mirror.example",
+            )
+            runtime = GlobalSettings.load(base_path=tmpdir, cli_args=args)
+
+            assert runtime.save_cli_overrides(args) == [
+                "huggingface.endpoint: (value hidden)",
+                "network.http_proxy: (value hidden)",
+            ]
+
     def test_cli_override_initial_cache_blocks(self):
         """Test CLI override for initial_cache_blocks."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2276,8 +2338,11 @@ class TestGlobalSettings:
         settings = GlobalSettings()
         settings.scheduler.max_concurrent_requests = 128
         settings.scheduler.embedding_batch_size = 12
+        settings.scheduler.concurrent_priority = "decode"
 
         scheduler_config = settings.to_scheduler_config()
+        assert scheduler_config.decode_fairness is True
+        assert scheduler_config.adaptive_decode_share is False
         assert scheduler_config.max_num_seqs == 128
         assert scheduler_config.completion_batch_size == 128
         assert scheduler_config.embedding_batch_size == 12
@@ -3105,7 +3170,11 @@ class TestUISettings:
 
         layout = {"version": 1, "width": "wide", "blocks": []}
         result = UISettings(language="ko", dashboard_layout=layout).to_dict()
-        assert result == {"language": "ko", "dashboard_layout": layout}
+        assert result == {
+            "language": "ko",
+            "dashboard_layout": layout,
+            "custom_theme": None,
+        }
 
     def test_from_dict_legacy_without_layout(self):
         from omlx.settings import UISettings
@@ -3132,6 +3201,46 @@ class TestUISettings:
 
         restored = GlobalSettings.load(base_path=tmp_path)
         assert restored.ui.dashboard_layout == layout
+
+
+class TestCustomThemeRoute:
+    """/api/global-settings validates and persists ui_custom_theme."""
+
+    def _post(self, gs, monkeypatch, body):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        request = admin_routes.GlobalSettingsRequest.model_validate(body)
+        return asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+
+    def test_post_persists_and_null_restores(self, tmp_path, monkeypatch):
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        theme = {"light": {"bg-primary": "#FDF6E3"}, "dark": {}}
+        self._post(gs, monkeypatch, {"ui_custom_theme": theme})
+        saved = {"light": {"bg-primary": "#fdf6e3"}, "dark": {}}
+        assert GlobalSettings.load(base_path=tmp_path).ui.custom_theme == saved
+        assert admin_routes.configured_custom_theme() == saved
+
+        self._post(gs, monkeypatch, {"ui_custom_theme": None})
+        assert gs.ui.custom_theme is None
+
+    @pytest.mark.parametrize(
+        "colors",
+        [{"bg-primary": "red"}, {"text-primary": "#00000000"}, {"Bad Key": "#000000"}],
+    )
+    def test_rejects_malformed_colors(self, colors):
+        from pydantic import ValidationError
+
+        from omlx.admin.routes import CustomThemeRequest
+
+        with pytest.raises(ValidationError):
+            CustomThemeRequest.model_validate({"light": colors})
 
 
 class TestDashboardLayoutRoute:

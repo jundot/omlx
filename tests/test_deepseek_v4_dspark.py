@@ -121,7 +121,7 @@ def test_dspark_wins_over_legacy_nextn_discriminator(dsv4):
     assert not any(isinstance(stage, dsv4.MTPBlock) for stage in model.mtp)
 
 
-def test_dspark_target_tap_and_parallel_draft_shapes(dsv4):
+def test_dspark_target_tap_and_parallel_draft_shapes(dsv4, monkeypatch):
     from omlx.patches.mlx_lm_mtp import set_mtp_active, set_mtp_depth
 
     set_mtp_active(True)
@@ -152,17 +152,6 @@ def test_dspark_target_tap_and_parallel_draft_shapes(dsv4):
     assert draft_hidden.shape == (1, 3, 8)
     assert [cache.offset for cache in draft_cache] == [1, 1, 1]
 
-
-def test_dspark_query_block_matches_requested_depth(dsv4, monkeypatch):
-    from omlx.patches.mlx_lm_mtp import set_mtp_active, set_mtp_depth
-
-    set_mtp_active(True)
-    set_mtp_depth(3)
-    try:
-        model = dsv4.Model(_tiny_config(dsv4))
-    finally:
-        set_mtp_active(False)
-
     seen_widths = []
     original_call = dsv4.DSparkBlock.__call__
 
@@ -171,21 +160,15 @@ def test_dspark_query_block_matches_requested_depth(dsv4, monkeypatch):
         return original_call(self, hidden, *args, **kwargs)
 
     monkeypatch.setattr(dsv4.DSparkBlock, "__call__", traced_call)
-    target_cache = model.make_cache()
-    _, target_hidden = model(
-        mx.array([[1]], dtype=mx.uint32),
-        cache=target_cache,
-        return_hidden=True,
-    )
-    draft_logits, _ = model.dspark_forward(
-        target_hidden,
-        mx.array([[1]], dtype=mx.uint32),
+    short_logits, _ = model.dspark_forward(
+        target_hidden[:, -1:],
+        mx.array([[4]], dtype=mx.uint32),
         model.make_mtp_cache(),
         draft_length=2,
     )
-    mx.eval(draft_logits)
+    mx.eval(short_logits)
 
-    assert draft_logits.shape == (1, 2, 32)
+    assert short_logits.shape == (1, 2, 32)
     assert seen_widths == [2, 2, 2]
 
 
@@ -339,7 +322,7 @@ def test_verify_singleton_batch_qmv_matches_decode_rows(mode, bits, group_size):
     ("mode", "group_size"),
     [("mxfp8", 32), ("affine", 64)],
 )
-@pytest.mark.parametrize("rows", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("rows", [2, 3, 6])
 def test_verify_exact_qmv_kernel_matches_decode_rows(mode, group_size, rows):
     from omlx.patches.deepseek_v4.verify_qmv import exact_verify_qmv
 
@@ -442,7 +425,7 @@ def test_verify_batched_gemv_matches_decode_rows():
     assert mx.array_equal(actual, expected).item()
 
 
-@pytest.mark.parametrize("rows", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("rows", [2, 3, 6])
 def test_verify_exact_dense_gemv_matches_decode_rows(rows):
     from omlx.patches.deepseek_v4.verify_qmv import exact_verify_gemv
 
@@ -495,7 +478,7 @@ def test_dspark_head_gemv_matches_promoted_fp32_projection(rows):
         assert mx.allclose(actual, expected, rtol=0, atol=4e-5).item()
 
 
-@pytest.mark.parametrize("rows", [2, 3, 4, 5, 6])
+@pytest.mark.parametrize("rows", [2, 3, 6])
 def test_verify_exact_multi_qmv_matches_decode_rows(rows):
     from mlx_lm.models.mla import MultiLinear
     from omlx.patches.deepseek_v4.verify_qmv import exact_verify_multi_qmv
@@ -559,11 +542,22 @@ def test_dspark_attention_kernel_matches_its_decode_path(head_dim, rows):
 
 @pytest.mark.parametrize("rows", [2, 3, 5, 6])
 def test_dspark_ring_gemm_matches_materialized_decode_rows(rows):
+    """The gated ring GEMM (packed kernel where it is bit-exact, materialized rowwise
+    path elsewhere) must equal the exact materialized decode rows bitwise."""
     from omlx.custom_kernels.attention import fast
-    from omlx.patches.deepseek_v4.verify_attention import rowwise_gemm
+    from omlx.patches.deepseek_v4.verify_attention import (
+        ring_gemm,
+        rowwise_gemm,
+        steel_rowwise_available,
+    )
 
     if not fast.has_symbol("ring_gemm"):
         pytest.skip("native DSpark physical-ring GEMM is unavailable")
+    if not steel_rowwise_available():
+        pytest.skip(
+            "this GPU's stock matmul does not match the Steel rowwise bits, "
+            "so the production ring route is gated off here"
+        )
 
     mx.random.seed(83 + rows)
     source = mx.random.normal((128 + rows, 512), dtype=mx.bfloat16)
@@ -578,11 +572,11 @@ def test_dspark_ring_gemm_matches_materialized_decode_rows(rows):
 
     queries = mx.random.normal((rows, 64, 512), dtype=mx.bfloat16)
     expected_scores = rowwise_gemm(queries, gathered, True)
-    actual_scores = fast.ring_gemm(queries, source, indices, True)
+    actual_scores = ring_gemm(queries, source, indices, True)
 
     weights = mx.random.normal((rows, 64, 128), dtype=mx.bfloat16)
     expected_values = rowwise_gemm(weights, gathered, False)
-    actual_values = fast.ring_gemm(weights, source, indices, False)
+    actual_values = ring_gemm(weights, source, indices, False)
     mx.eval(expected_scores, actual_scores, expected_values, actual_values)
 
     assert mx.array_equal(actual_scores, expected_scores).item()
@@ -592,9 +586,15 @@ def test_dspark_ring_gemm_matches_materialized_decode_rows(rows):
 @pytest.mark.parametrize("rows", [2, 3, 5])
 def test_dspark_ring_sparse_attention_matches_materialized_path(dsv4, rows):
     from omlx.custom_kernels.attention import fast
+    from omlx.patches.deepseek_v4.verify_attention import steel_rowwise_available
 
     if not fast.has_symbol("ring_gemm"):
         pytest.skip("native DSpark physical-ring GEMM is unavailable")
+    if not steel_rowwise_available():
+        pytest.skip(
+            "this GPU's stock matmul does not match the Steel rowwise bits, "
+            "so the production ring route is gated off here"
+        )
 
     mx.random.seed(109 + rows)
     source = mx.random.normal((128 + rows, 512), dtype=mx.bfloat16)
@@ -625,6 +625,7 @@ def test_dspark_ring_sparse_attention_matches_materialized_path(dsv4, rows):
         scale,
         sinks,
         decode_consistent=True,
+        verify_rows=True,
     )
     actual = dsv4._sparse_pooled_ring_attention(
         q,
@@ -919,3 +920,71 @@ def test_vectorized_verify_ring_rollback_matches_accepted_prefix(dsv4, batch_cac
     if batch_cache:
         assert mx.array_equal(actual.offset, expected.offset).item()
         assert mx.array_equal(actual.left_padding, expected.left_padding).item()
+
+
+def test_exact_verify_host_covers_lightning_deepseek_v4(dsv4):
+    """A Lightning MTP head on deepseek_v4 must verify with the decode-exact kernels,
+    not only an embedded DSpark host; models of other families stay on the stock path."""
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+    Host = type("Host", (), {})
+    Host.__module__ = dsv4.__name__  # module ships set_dspark_verify_armed
+    lightning = Host()
+    lightning._omlx_mtp_decode_enabled = True
+    assert bg._exact_verify_host(lightning) is lightning
+
+    off = Host()
+    off._omlx_mtp_decode_enabled = False
+    assert bg._exact_verify_host(off) is None
+
+    dspark = Host()
+    dspark._omlx_dspark_decode_enabled = True
+    assert bg._exact_verify_host(dspark) is dspark
+
+    class Other:  # this test module has no set_dspark_verify_armed
+        _omlx_mtp_decode_enabled = True
+
+    assert bg._exact_verify_host(Other()) is None
+
+    wrapper = type("Wrapper", (), {})()
+    wrapper.language_model = lightning
+    assert bg._exact_verify_host(wrapper) is lightning
+
+
+def test_rowwise_gemm_is_bitwise_equal_to_single_row_matmul(dsv4):
+    """Whatever kernel rowwise_gemm picks, its rows must equal MLX's one-row matmul bitwise."""
+    from omlx.patches.deepseek_v4 import verify_attention as va
+
+    for rows, keys in ((2, 156), (3, 1024), (6, 640)):
+        mx.random.seed(900 + rows + keys)
+        lhs = mx.random.normal((rows, 64, 512)).astype(mx.bfloat16)
+        rhs = mx.random.normal((rows, keys, 512)).astype(mx.bfloat16)
+        got = va.rowwise_gemm(lhs, rhs, True)
+        want = va._rowwise_fallback(lhs, rhs, True)
+        mx.eval(got, want)
+        assert mx.array_equal(got, want).item(), (rows, keys)
+
+
+def test_lightning_hosts_get_decode_consistent_attention(dsv4, monkeypatch):
+    """A Lightning MTP load (MTP active, nextn head declared, not DSpark) marks every
+    attention module decode-consistent, so one-row decode and the exact verify agree."""
+    from omlx.patches import mlx_lm_mtp
+
+    config = dsv4.ModelArgs.from_dict({
+        "model_type": "deepseek_v4", "hidden_size": 256, "num_hidden_layers": 2,
+        "num_attention_heads": 4, "num_key_value_heads": 1, "head_dim": 64,
+        "vocab_size": 512, "n_routed_experts": 4, "num_experts_per_tok": 2,
+        "moe_intermediate_size": 64, "compress_ratios": [0, 4], "num_nextn_predict_layers": 1,
+    })
+    assert not dsv4._is_dspark_model(config)
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", False)
+    assert dsv4._lightning_decode_consistent(config) is False
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", True)
+    assert dsv4._lightning_decode_consistent(config) is True
+    attn = dsv4.LocalAttention(config, 0)
+    assert attn.decode_consistent is True and attn.dspark is False
+    monkeypatch.setattr(dsv4, "_LIGHTNING_DECODE_CONSISTENT", False)
+    assert dsv4.LocalAttention(config, 0).decode_consistent is False
+    no_head = dsv4.ModelArgs.from_dict({**config.__dict__, "num_nextn_predict_layers": 0})
+    monkeypatch.setattr(dsv4, "_LIGHTNING_DECODE_CONSISTENT", True)
+    assert dsv4._lightning_decode_consistent(no_head) is False

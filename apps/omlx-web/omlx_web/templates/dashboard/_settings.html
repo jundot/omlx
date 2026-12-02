@@ -1,7 +1,7 @@
 {% import "components/ui.html" as ui %}
             <div x-show="mainTab === 'settings'" x-cloak role="tabpanel" id="panel-settings" aria-labelledby="tab-settings">
             <div class="page-tabs mb-6 animate-fade-in-up" :class="activeTab === 'global' ? 'page-tabs--settings-rail' : ''">
-                {{ ui.segmented([('global', t('settings.tab.global')), ('models', t('settings.tab.models')), ('integrations', t('settings.tab.integrations'))],
+                {{ ui.segmented([('global', t('settings.tab.global')), ('models', t('settings.tab.models')), ('integrations', t('settings.tab.integrations')), ('theme', t('settings.tab.theme'))],
                                 'activeTab', "setSettingsTab('{value}')", aria_label=t('navbar.tab.settings')) }}
             </div>
 
@@ -60,7 +60,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.language.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-language')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-language' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-language' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-language'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-language'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -74,6 +74,7 @@
                                             @change="if (!globalDefaultsPending) saveLanguage(globalSettings.ui.language)"
                                             class="px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="en">{{ t('settings.language.en') }}</option>
+                                        <option value="de">{{ t('settings.language.de') }}</option>
                                         <option value="zh">{{ t('settings.language.zh') }}</option>
                                         <option value="zh-TW">{{ t('settings.language.zh-TW') }}</option>
                                         <option value="ko">{{ t('settings.language.ko') }}</option>
@@ -83,6 +84,7 @@
                                         <option value="fr">{{ t('settings.language.fr') }}</option>
                                         <option value="pt-BR">{{ t('settings.language.pt-BR') }}</option>
                                         <option value="cs">{{ t('settings.language.cs') }}</option>
+                                        <option value="it">{{ t('settings.language.it') }}</option>
                                     </select>
                                 </div>
                             </div>
@@ -96,7 +98,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.sections.appearance') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-appearance')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-appearance' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-appearance' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-appearance'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-appearance'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -141,7 +143,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.auth.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-auth')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-auth' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-auth' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-auth'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-auth'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -163,10 +165,11 @@
                                     </div>
                                     <div class="flex items-center gap-2">
                                         <input :type="showApiKey ? 'text' : 'password'"
-                                               x-model="globalSettings.auth.api_key"
+                                               :value="apiKeyInputDisplay"
+                                               @input="globalSettings.auth.api_key = $event.target.value; revealedStoredApiKey = ''"
                                                placeholder="{{ t('settings.auth.api_key_placeholder') }}"
                                                class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
-                                        <button type="button" @click="showApiKey = !showApiKey"
+                                        <button type="button" @click="toggleShowApiKey()"
                                                 class="p-2 rounded-lg hover:bg-neutral-100 transition-colors text-neutral-400 hover:text-neutral-600"
                                                 title="{{ t('settings.auth.toggle_visibility_tooltip') }}">
                                             <template x-if="!showApiKey">
@@ -188,10 +191,10 @@
                                     <button type="button"
                                             @click="if (isLoopbackBindHost(globalSettings.server.host)) globalSettings.auth.skip_api_key_verification = !globalSettings.auth.skip_api_key_verification"
                                             :disabled="!isLoopbackBindHost(globalSettings.server.host)"
-                                            :class="!isLoopbackBindHost(globalSettings.server.host) ? 'bg-neutral-200 opacity-50 cursor-not-allowed' : (globalSettings.auth.skip_api_key_verification ? 'bg-black' : 'bg-neutral-200')"
+                                            :class="!isLoopbackBindHost(globalSettings.server.host) ? 'bg-neutral-200 opacity-50 cursor-not-allowed' : (globalSettings.auth.skip_api_key_verification ? 'bg-red-600' : 'bg-neutral-200')"
                                             role="switch"
                                             :aria-checked="isLoopbackBindHost(globalSettings.server.host) && globalSettings.auth.skip_api_key_verification ? 'true' : 'false'"
-                                            class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                            class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500">
                                         <span :class="isLoopbackBindHost(globalSettings.server.host) && globalSettings.auth.skip_api_key_verification ? 'translate-x-5' : 'translate-x-0'"
                                               class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                     </button>
@@ -297,7 +300,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.server.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-server')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-server' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-server' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-server'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-server'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -374,7 +377,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.model.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-model')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-model' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-model' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-model'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-model'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -467,7 +470,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.resource.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-resource')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-resource' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-resource' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-resource'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-resource'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -659,21 +662,18 @@
                                               class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                     </button>
                                 </div>
-                                <!-- Prioritize Decoding During Prefill -->
+                                <!-- Concurrent Request Priority -->
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
                                     <div class="flex-1 min-w-0">
-                                        <label class="text-sm text-neutral-700">{{ t('settings.resource.decode_fairness') }}</label>
-                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.resource.decode_fairness_description') }}</p>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.resource.concurrent_priority.label') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.resource.concurrent_priority.description') }}</p>
                                     </div>
-                                    <button type="button"
-                                            @click="globalSettings.scheduler.decode_fairness = !globalSettings.scheduler.decode_fairness"
-                                            :class="globalSettings.scheduler.decode_fairness ? 'bg-black' : 'bg-neutral-200'"
-                                            role="switch"
-                                            :aria-checked="globalSettings.scheduler.decode_fairness ? 'true' : 'false'"
-                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                        <span :class="globalSettings.scheduler.decode_fairness ? 'translate-x-5' : 'translate-x-0'"
-                                              class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                    </button>
+                                    <select x-model="globalSettings.scheduler.concurrent_priority"
+                                            class="flex-shrink-0 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        <option value="prefill">{{ t('settings.resource.concurrent_priority.prefill') }}</option>
+                                        <option value="balanced">{{ t('settings.resource.concurrent_priority.balanced') }}</option>
+                                        <option value="decode">{{ t('settings.resource.concurrent_priority.decode') }}</option>
+                                    </select>
                                 </div>
                                 <!-- Prefill Priority -->
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
@@ -727,7 +727,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.cache.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-cache')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-cache' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-cache' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-cache'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-cache'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -768,8 +768,9 @@
                                     </button>
                                 </div>
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
-                                    <div class="flex items-center gap-2">
+                                    <div>
                                         <label class="text-sm text-neutral-700">{{ t('settings.cache.ssd_directory') }}</label>
+                                        <p x-show="globalSettings.cache.ssd_cache_unavailable" x-cloak class="text-xs text-amber-700 mt-1">{{ t('settings.cache.ssd_directory_unavailable') }}</p>
                                     </div>
                                     <input type="text" x-model="globalSettings.cache.ssd_cache_dir"
                                            class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
@@ -785,7 +786,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.generation.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-generation')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-generation' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-generation' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-generation'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-generation'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -871,7 +872,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.mcp.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-mcp')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-mcp' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-mcp' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-mcp'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-mcp'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -913,7 +914,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.usage.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-usage')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-usage' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-usage' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-usage'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-usage'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -965,7 +966,7 @@
                                     <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.network.section_label') }}</span>
                                     <button type="button" @click="settingsCopyAnchor('settings-network')"
                                             class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
-                                            :title="settingsCopiedAnchor === 'settings-network' ? window.t('cluster.v2.common.copied') : window.t('settings.sections.copy_link')"
+                                            :title="settingsCopiedAnchor === 'settings-network' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
                                             :aria-label="window.t('settings.sections.copy_link')">
                                         <i x-show="settingsCopiedAnchor !== 'settings-network'" data-lucide="link" class="w-3.5 h-3.5"></i>
                                         <i x-show="settingsCopiedAnchor === 'settings-network'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
@@ -1091,6 +1092,26 @@
                                                 <span :class="globalSettings.server.preserve_mid_system_cache ? 'translate-x-5' : 'translate-x-0'"
                                                       class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                             </button>
+                                        </div>
+                                        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                            <div class="flex-1">
+                                                <label class="text-sm text-neutral-700">{{ t('settings.advanced.gpu_keep_warm_idle_window') }}</label>
+                                                <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.advanced.gpu_keep_warm_idle_window_hint') }}</p>
+                                            </div>
+                                            <select x-model.number="globalSettings.server.gpu_keep_warm_idle_window"
+                                                    class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                                <option value="0">{{ t('settings.advanced.gpu_keep_warm_idle_window_off') }}</option>
+                                                <option value="300">{{ t('settings.advanced.gpu_keep_warm_idle_window_default') }}</option>
+                                                <option value="900">{{ t('settings.model.idle_timeout_15m') }}</option>
+                                                <option value="1800">{{ t('settings.model.idle_timeout_30m') }}</option>
+                                                <option value="3600">{{ t('settings.model.idle_timeout_1h') }}</option>
+                                                <option value="7200">{{ t('settings.model.idle_timeout_2h') }}</option>
+                                                <!-- A settings.json value outside the presets. "selected" is needed because x-model runs before x-if inserts this option. -->
+                                                <template x-if="![0, 300, 900, 1800, 3600, 7200].includes(globalSettings.server.gpu_keep_warm_idle_window)">
+                                                    <option :value="globalSettings.server.gpu_keep_warm_idle_window" selected
+                                                            x-text="window.t('settings.advanced.gpu_keep_warm_idle_window_custom').replace('{seconds}', globalSettings.server.gpu_keep_warm_idle_window)"></option>
+                                                </template>
+                                            </select>
                                         </div>
                                     </div>
 
@@ -1409,6 +1430,18 @@
                                 </div>
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
                                     <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.splash.activations') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.splash.activations_hint') }}</p>
+                                    </div>
+                                    <select x-model="globalSettings.integrations.splash_activations"
+                                            @change="saveIntegrationSettings()"
+                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        <option value="bf16">bf16</option>
+                                        <option value="auto">auto</option>
+                                    </select>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                    <div>
                                         <label class="text-sm text-neutral-700">{{ t('settings.integrations.splash.max_memory') }}</label>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.splash.max_memory_hint') }}</p>
                                     </div>
@@ -1425,6 +1458,7 @@
                                     <div>
                                         <label class="text-sm text-neutral-700">{{ t('settings.integrations.splash.ssd_cache') }}</label>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.splash.ssd_cache_hint') }}</p>
+                                        <p class="text-xs text-amber-700 mt-1">{{ t('settings.integrations.splash.ssd_cache_warning') }}</p>
                                     </div>
                                     <div class="flex items-center gap-2">
                                         <input type="number" min="0" step="1"
@@ -1434,6 +1468,18 @@
                                                class="w-24 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
                                         <span class="text-sm text-neutral-400">GB</span>
                                     </div>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.splash.max_concurrent') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.splash.max_concurrent_hint') }}</p>
+                                    </div>
+                                    <select :value="globalSettings.integrations.splash_max_concurrent_requests ?? ''"
+                                            @change="globalSettings.integrations.splash_max_concurrent_requests = optionalNumber($event.target.value); saveIntegrationSettings()"
+                                            class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        <option value="">{{ t('settings.integrations.splash.auto') }}</option>
+                                        {% for n in range(1, 9) %}<option value="{{ n }}">{{ n }}</option>{% endfor %}
+                                    </select>
                                 </div>
                                 <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
                                     <div>
@@ -1555,6 +1601,31 @@
                                             <option :value="model.id" x-text="model.id"></option>
                                         </template>
                                     </select>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                                <div class="flex items-center gap-3">
+                                    <i data-lucide="audio-lines" class="w-4 h-4 text-neutral-500"></i>
+                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.integrations.macos_say.section_label') }}</span>
+                                </div>
+                                <span class="badge bg-neutral-200 text-neutral-600 border-neutral-300 font-mono">macos-say</span>
+                            </div>
+                            <div class="divide-y divide-neutral-100">
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.integrations.macos_say.enabled') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.macos_say.enabled_hint') }}</p>
+                                    </div>
+                                    <button type="button" role="switch"
+                                            :aria-checked="globalSettings.integrations.macos_say_enabled ? 'true' : 'false'"
+                                            @click="globalSettings.integrations.macos_say_enabled = !globalSettings.integrations.macos_say_enabled; saveIntegrationSettings()"
+                                            :class="globalSettings.integrations.macos_say_enabled ? 'bg-black' : 'bg-neutral-200'"
+                                            class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                        <span :class="globalSettings.integrations.macos_say_enabled ? 'translate-x-5' : 'translate-x-0'"
+                                              class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                    </button>
                                 </div>
                             </div>
                         </div>
@@ -2098,7 +2169,229 @@
                     </div>
                 </div>
             </div>
+
+            <!-- Custom Theme Tab -->
+            <div x-show="activeTab === 'theme'" x-cloak>
+                <div class="animate-fade-in-up">
+                    <!-- Header -->
+                    <div class="mb-8">
+                        <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('settings.theme.section_label') }}</h2>
+                        <div class="flex items-center gap-3">
+                            <h3 class="text-2xl font-bold tracking-tight text-neutral-900">{{ t('settings.theme.heading') }}</h3>
+                            <span x-show="customThemeActive" x-cloak class="badge bg-emerald-50 text-emerald-700 border-emerald-200">{{ t('settings.theme.active_badge') }}</span>
+                        </div>
+                        <p class="text-sm text-neutral-500 mt-2">{{ t('settings.theme.description') }}</p>
+                    </div>
+
+                    <div class="theme-editor">
+                        <!-- Live preview -->
+                        <div class="theme-editor__aside">
+                            <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                                <div class="flex items-center gap-3 px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                                    <i data-lucide="eye" class="w-4 h-4 text-neutral-500"></i>
+                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.theme.preview') }}</span>
+                                    <label title="{{ t('settings.theme.load_image_hint') }}"
+                                           class="ml-auto -my-2 inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap px-3 py-1.5 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50 focus-within:ring-2 focus-within:ring-neutral-900">
+                                        <i data-lucide="image-up" class="w-3.5 h-3.5"></i>{{ t('settings.theme.load_image') }}
+                                        <input type="file" accept="image/png" class="sr-only" @change="loadThemeImage($event)">
+                                    </label>
+                                    <button type="button" @click="saveThemePreviewImage({{ version | tojson | forceescape }})"
+                                            :disabled="themeImageBusy"
+                                            title="{{ t('settings.theme.image_hint') }}"
+                                            class="-my-2 inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-1.5 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <i data-lucide="image-down" class="w-3.5 h-3.5"></i>{{ t('settings.theme.save_image') }}
+                                    </button>
+                                </div>
+                                <template x-if="themeImageError">
+                                    <p class="px-4 pt-3 text-xs text-red-600" x-text="themeImageError"></p>
+                                </template>
+                                <div class="p-4 space-y-3">
+                                    <div class="theme-previews">
+                                        <template x-for="mode in ['light', 'dark']" :key="mode">
+                                            <div class="min-w-0 space-y-2">
+                                                <div class="flex h-7 items-center gap-1.5 text-xs font-semibold text-neutral-500">
+                                                    <i x-show="mode === 'light'" data-lucide="sun" class="w-3.5 h-3.5"></i>
+                                                    <i x-show="mode === 'dark'" data-lucide="moon" class="w-3.5 h-3.5"></i>
+                                                    <span x-text="window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')"></span>
+                                                    <button type="button" x-show="mode === 'dark'" @click="generateDarkCustomTheme()"
+                                                            title="{{ t('settings.theme.generate_dark_hint') }}"
+                                                            class="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50">
+                                                        <i data-lucide="wand-sparkles" class="w-3.5 h-3.5"></i>{{ t('settings.theme.generate_dark') }}
+                                                    </button>
+                                                </div>
+                                                <canvas class="theme-preview" aria-hidden="true" data-version="{{ version }}"
+                                                        x-effect="drawThemePreview($el, mode)"
+                                                        @click="focusThemeToken(mode, $event)"
+                                                        @mousemove="hoverThemePreview($el, mode, $event)"
+                                                        @mouseleave="hoverThemePreview($el, mode, null)"></canvas>
+                                            </div>
+                                        </template>
+                                    </div>
+                                    <p class="text-caption text-neutral-400 pt-3 border-t border-neutral-100">{{ t('settings.theme.preview_click_hint') }}</p>
+                                </div>
+                            </div>
+
+                            <!-- Theme JSON -->
+                            <details class="mt-4 bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                                <summary class="cursor-pointer px-6 py-4 bg-neutral-100 border-b border-neutral-200 text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.theme.json.summary') }}</summary>
+                                <div class="px-6 py-4">
+                                    <p class="text-xs text-neutral-500">{{ t('settings.theme.json.hint') }}</p>
+                                    <textarea x-model="customThemeJson" x-ref="customThemeJsonField" rows="5" spellcheck="false"
+                                              aria-label="{{ t('settings.theme.json.summary') }}"
+                                              class="mt-2 w-full rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 font-mono text-xs text-neutral-700"
+                                              placeholder='{"light": {"bg-primary": "#ffffff"}, "dark": {}}'></textarea>
+                                    <div class="mt-2 flex flex-wrap items-center gap-2">
+                                        <button type="button" @click="copyCustomThemeJson()"
+                                                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:bg-neutral-50">
+                                            <i x-show="customThemeJsonCopied" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
+                                            <span x-text="customThemeJsonCopied ? window.t('settings.theme.json.copied') : window.t('settings.theme.json.copy')">{{ t('settings.theme.json.copy') }}</span>
+                                        </button>
+                                        <button type="button" @click="importCustomThemeJson()"
+                                                class="px-3 py-1.5 rounded-full bg-neutral-900 text-white text-xs font-semibold hover:bg-neutral-800">
+                                            {{ t('settings.theme.json.load') }}
+                                        </button>
+                                        <span x-show="customThemeJsonError" x-cloak class="text-xs text-red-600" x-text="customThemeJsonError"></span>
+                                        <span x-show="customThemeJsonCopyBlocked" x-cloak class="text-xs text-neutral-500">{{ t('settings.theme.json.copy_blocked') }}</span>
+                                    </div>
+                                </div>
+                            </details>
+
+                            <!-- Actions -->
+                            <div class="mt-4 space-y-3">
+                                <div class="space-y-1">
+                                    <span x-show="customThemeSaved" x-cloak class="flex items-center gap-2 text-sm text-neutral-700">
+                                        <i data-lucide="check-circle" class="w-4 h-4 shrink-0"></i>{{ t('settings.theme.applied') }}
+                                    </span>
+                                    <span x-show="customThemeError" x-cloak class="flex items-center gap-2 text-sm text-red-600">
+                                        <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i><span x-text="customThemeError"></span>
+                                    </span>
+                                    <div x-show="!customThemeInputsValid" x-cloak role="status" class="text-sm text-red-600">
+                                        <span class="flex items-center gap-2">
+                                            <i data-lucide="alert-circle" class="w-4 h-4 shrink-0"></i>
+                                            <span x-text="window.t(themeContrastFailures.length ? 'settings.theme.contrast.failed' : 'settings.theme.invalid')"></span>
+                                        </span>
+                                        <ul class="mt-1 ml-6 space-y-0.5 text-xs">
+                                            <template x-for="failure in themeContrastFailures" :key="failure.mode + failure.foreground + failure.background">
+                                                <li x-text="themeContrastMessage(failure)"></li>
+                                            </template>
+                                        </ul>
+                                    </div>
+                                </div>
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <button type="button" @click="resetCustomTheme()"
+                                            :disabled="customThemeSaving || (!customThemeActive && !customThemeDirty)"
+                                            class="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white text-neutral-700 text-sm font-semibold
+                                                   border border-neutral-300 rounded-full hover:bg-neutral-50 focus:outline-none focus:ring-2
+                                                   focus:ring-neutral-300 focus:ring-offset-2 transition-all duration-200
+                                                   disabled:opacity-50 disabled:cursor-not-allowed">
+                                        <i data-lucide="rotate-ccw" class="w-4 h-4 shrink-0"></i>
+                                        {{ t('settings.theme.restore_defaults') }}
+                                    </button>
+                                    <div class="flex items-center gap-2">
+                                        <button type="button" @click="discardCustomThemeDraft()" x-show="customThemeDirty" x-cloak
+                                                :disabled="customThemeSaving"
+                                                class="px-4 py-2.5 bg-white text-neutral-700 text-sm font-semibold border border-neutral-300 rounded-full hover:bg-neutral-50 transition-all duration-200 disabled:opacity-50">
+                                            {{ t('settings.theme.discard') }}
+                                        </button>
+                                        <button type="button" @click="applyCustomTheme()"
+                                                :disabled="customThemeSaving || !customThemeDirty || !customThemeInputsValid"
+                                                class="px-5 py-2.5 bg-neutral-900 text-white text-sm font-semibold
+                                                       rounded-full hover:bg-neutral-800 focus:outline-none focus:ring-2
+                                                       focus:ring-neutral-900 focus:ring-offset-2 transition-all duration-200
+                                                       transform hover:scale-105 active:scale-95
+                                                       disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none">
+                                            {{ t('settings.theme.apply') }}
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Token fields -->
+                        <div class="space-y-4 min-w-0">
+                            <template x-for="group in customThemeGroups" :key="group.id">
+                                <div class="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                                    <div class="theme-token-row theme-token-row--head bg-neutral-100">
+                                        <span class="theme-token-label text-xs font-bold uppercase tracking-wider text-neutral-600"
+                                              x-text="window.t('settings.theme.group.' + group.id)"></span>
+                                        <div class="theme-mode-cell" :style="themeModeCellStyle('light', 'bg-tertiary')">
+                                            <span class="theme-token-cell theme-mode-head text-xs font-semibold"
+                                                  :style="themeModeHeadStyle('light')">
+                                                <i data-lucide="sun" class="w-3.5 h-3.5"></i>{{ t('settings.theme.light') }}
+                                            </span>
+                                        </div>
+                                        <div class="theme-mode-cell" :style="themeModeCellStyle('dark', 'bg-tertiary')">
+                                            <span class="theme-token-cell theme-mode-head text-xs font-semibold"
+                                                  :style="themeModeHeadStyle('dark')">
+                                                <i data-lucide="moon" class="w-3.5 h-3.5"></i>{{ t('settings.theme.dark') }}
+                                            </span>
+                                        </div>
+                                    </div>
+                                    <div class="theme-token-rows">
+                                        <template x-for="token in group.tokens" :key="token">
+                                            <div class="theme-token-row">
+                                                <div class="theme-token-label min-w-0">
+                                                    <div class="text-sm text-neutral-700" x-text="window.t('settings.theme.token.' + token)"></div>
+                                                    <code class="text-caption text-neutral-400" x-text="'--' + token"></code>
+                                                </div>
+                                                <template x-for="mode in ['light', 'dark']" :key="mode">
+                                                    <div class="theme-token-cell theme-mode-cell" :style="themeModeCellStyle(mode)">
+                                                        <button type="button" @click="resetThemeToken(mode, token)"
+                                                                :style="themeTokenChanged(mode, token) ? '' : 'visibility: hidden'"
+                                                                class="theme-cell-reset p-1.5 rounded-lg transition-colors"
+                                                                :title="window.t('settings.theme.reset_token')"
+                                                                :aria-label="window.t('settings.theme.reset_token')">
+                                                            <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                                                        </button>
+                                                        <label class="theme-swatch" :title="window.t('settings.theme.pick_color')">
+                                                            <span class="theme-swatch__fill" :style="'background:' + themeTokenColor(mode, token)"></span>
+                                                            <input type="color" :value="themeTokenColor(mode, token)"
+                                                                   @input="customThemeDraft[mode][token] = $event.target.value"
+                                                                   :aria-label="window.t('settings.theme.pick_color')">
+                                                        </label>
+                                                        <input type="text" :id="'theme-token-' + mode + '-' + token"
+                                                               x-model="customThemeDraft[mode][token]"
+                                                               @blur="normalizeThemeInput(mode, token)"
+                                                               @keydown.enter.prevent="normalizeThemeInput(mode, token)"
+                                                               :placeholder="customThemeDefaults[mode][token]"
+                                                               :aria-label="window.t('settings.theme.token.' + token) + ' · ' + window.t(mode === 'light' ? 'settings.theme.light' : 'settings.theme.dark')"
+                                                               :aria-invalid="themeTokenFlagged(mode, token) ? 'true' : 'false'"
+                                                               spellcheck="false" autocomplete="off" maxlength="7"
+                                                               class="theme-hex-input px-2.5 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all"
+                                                               :class="themeTokenFlagged(mode, token) ? 'theme-hex-input--invalid' : ''"
+                                                               :style="'--theme-cell-danger:' + themeModeColor(mode, 'text-danger')">
+                                                    </div>
+                                                </template>
+                                            </div>
+                                        </template>
+                                    </div>
+                                </div>
+                            </template>
+                        </div>
+                    </div>
+
+                </div>
             </div>
+            </div>
+
+            <dialog x-effect="showCustomThemeRestoreConfirm ? $el.showModal() : $el.close()" x-cloak
+                    class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
+                    aria-modal="true" aria-labelledby="theme-restore-title" aria-describedby="theme-restore-message"
+                    @keydown.tab="trapDialogFocus($event)" @cancel.prevent="cancelCustomThemeRestore()">
+                <div class="fixed inset-0 bg-black/50" @click="cancelCustomThemeRestore()"></div>
+                <div class="flex min-h-full items-center justify-center p-4">
+                    <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop>
+                        <h4 id="theme-restore-title" class="text-lg font-bold text-neutral-900 mb-3">{{ t('settings.theme.restore_defaults') }}</h4>
+                        <p id="theme-restore-message" class="text-sm text-neutral-600">{{ t('settings.theme.restore_confirm') }}</p>
+                        <div class="flex justify-end gap-3 mt-6">
+                            <button type="button" autofocus @click="cancelCustomThemeRestore()"
+                                    class="px-5 py-2.5 text-sm font-medium text-neutral-600 rounded-full hover:bg-neutral-100">{{ t('settings.global.reset_cancel') }}</button>
+                            <button type="button" @click="confirmCustomThemeRestore()"
+                                    class="px-5 py-2.5 text-sm font-medium text-white bg-neutral-900 rounded-full hover:bg-neutral-700">{{ t('settings.theme.restore_ok') }}</button>
+                        </div>
+                    </div>
+                </div>
+            </dialog>
 
             <dialog x-effect="showGlobalResetNotice ? $el.showModal() : $el.close()" x-cloak
                     class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"

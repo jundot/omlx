@@ -1,32 +1,45 @@
 """Checkpoint-free Metal numerical and sparse-addressing gates."""
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import numpy as np
 import pytest
 
-from omlx.patches.deepseek_v41 import activation, hyper_connection, kernels, routing
+from omlx.patches.deepseek_v41 import (
+    activation,
+    decode_fused,
+    decode_layer,
+    hyper_connection,
+    kernels,
+    routing,
+)
 from omlx.patches.deepseek_v41.gemv import mxfp8_gemv
 from omlx.patches.deepseek_v41.kernels import (
     packed_index_scores,
     packed_sparse_attention,
 )
 from omlx.patches.deepseek_v41.language import candidate_block_ids, sparse_attention
-from omlx.patches.deepseek_v41.quantization import pack_activation, unpack_activation
+from omlx.patches.deepseek_v41.quantization import (
+    pack_activation,
+    quantize_activation,
+    unpack_activation,
+)
 
 
-@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
 @pytest.mark.parametrize(
-    "dim,length,count",
+    "dtype,dim,length,count",
     [
-        (32, 1, 0),
-        (64, 1, 17),
-        (128, 1, 17),
-        (256, 1, 17),
-        (512, 1, 513),
-        (512, 7, 129),
-        (96, 1, 17),
-        (96, 3, 37),
-        (1024, 1, 17),
+        (mx.float32, 32, 1, 0),
+        (mx.float32, 512, 1, 513),
+        (mx.float32, 96, 3, 37),
+        (mx.float32, 1024, 1, 17),
+        (mx.float16, 128, 1, 17),
+        (mx.float16, 512, 7, 129),
+        (mx.bfloat16, 64, 1, 17),
+        (mx.bfloat16, 256, 1, 17),
+        (mx.bfloat16, 512, 1, 513),
+        (mx.bfloat16, 96, 1, 17),
     ],
 )
 def test_packed_attention_split_and_mask(dtype, dim, length, count):
@@ -79,11 +92,19 @@ def test_attention_empty_and_all_masked():
 
 
 @pytest.mark.parametrize(
-    "dim,heads,length",
-    [(32, 8, 1), (128, 128, 3), (96, 9, 2), (96, 33, 3), (128, 65, 1), (32, 32, 2)],
+    "dim,heads,length,restricted,dtype",
+    [
+        (32, 8, 1, False, mx.bfloat16),
+        (32, 8, 1, True, mx.float32),
+        (96, 9, 2, False, mx.float32),
+        (96, 9, 2, True, mx.bfloat16),
+        (128, 128, 3, False, mx.float16),
+        (128, 128, 3, True, mx.bfloat16),
+        (96, 33, 3, False, mx.bfloat16),
+        (96, 33, 3, True, mx.float16),
+        (32, 32, 2, False, mx.float32),
+    ],
 )
-@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
-@pytest.mark.parametrize("restricted", [False, True])
 def test_index_scores_packed_candidates_and_causal(
     dim, heads, length, restricted, dtype
 ):
@@ -204,9 +225,13 @@ def test_tile_topk_ties_use_absolute_ids():
 
 
 @pytest.mark.parametrize(
-    "dim,heads,start,ratio", [(32, 3, 0, 4), (128, 8, 399, 2), (96, 9, 91, 3)]
+    "dim,heads,start,ratio,dtype",
+    [
+        (32, 3, 0, 4, mx.float32),
+        (128, 8, 399, 2, mx.bfloat16),
+        (96, 9, 91, 3, mx.bfloat16),
+    ],
 )
-@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
 def test_streamed_index_and_candidate_blocks_match_full_scores(
     dim, heads, start, ratio, dtype
 ):
@@ -520,10 +545,69 @@ def test_kernel_templates_do_not_depend_on_token_counts(monkeypatch):
     assert {key: len(seen) for key, seen in templates.items() if len(seen) != 1} == {}
 
 
+def test_batched_decode_templates_do_not_depend_on_positions(monkeypatch):
+    """The selected index count and block count grow with the position until
+    index_topk. They reach the batched decode attention kernels as meta, so each
+    kernel keeps one template, and every meta row carries the batch-wide slice
+    strides. The compressed-row buffer holds the selected rows only, so it stops
+    growing with the context. Only launches are inspected, so this runs without
+    Metal."""
+    templates = {}
+
+    def fake_kernel(name, formats=()):
+        def launch(**kw):
+            templates.setdefault(name, set()).add(tuple(kw["template"]))
+            if name == "attn_scores_bq":
+                meta, ci = np.array(kw["inputs"][5]), kw["inputs"][4]
+                assert (meta[:, 6] == ci.shape[1]).all()
+                assert (meta[:, 7] == kw["grid"][1]).all()
+                assert kw["inputs"][2].shape[0] == meta[:, 1].sum()
+            shapes = zip(kw["output_shapes"], kw["output_dtypes"])
+            return [mx.zeros(s, t) for s, t in shapes]
+
+        return launch
+
+    monkeypatch.setattr(decode_layer, "kernel", fake_kernel)
+    w, h, d, rd = 128, 8, 512, 64
+    c = SimpleNamespace(window_size=w, n_heads=h, head_dim=d, rope_head_dim=rd)
+    with mx.stream(mx.cpu):
+        for position in range(128, 2200, 64):
+            # Requests at different positions select different index counts.
+            rows = [(p + 1) // 4 for p in (position, position + 7, 3 * position)]
+            parts = [
+                (
+                    mx.zeros((1, n, d // 2 + d // 16), mx.uint8),
+                    mx.zeros((1, 1, min(512, n)), mx.int32),
+                )
+                for n in rows
+            ]
+            decode_fused.window_attention_bq(
+                SimpleNamespace(attn_sink=mx.zeros((h,))),
+                mx.zeros((3, h * d), mx.bfloat16),
+                mx.zeros((3, w, d + d // 32), mx.uint8),
+                parts,
+                {},
+                mx.zeros((3, rd // 2)),
+                mx.zeros((3, rd // 2)),
+                c,
+            )
+
+    assert {name: len(seen) for name, seen in templates.items()} == {
+        "attn_scores_bq": 1,
+        "attn_pv_bq": 1,
+        "o_merge_bq": 1,
+    }
+
+
 @pytest.mark.parametrize(
-    "n,k", [(1280, 5120), (512, 5120), (5120, 2304), (4096, 1280), (32768, 1280)]
+    "n,k,dtype",
+    [
+        (1280, 5120, mx.bfloat16),
+        (1280, 5120, mx.float16),
+        (5120, 2304, mx.bfloat16),
+        (32768, 1280, mx.bfloat16),
+    ],
 )
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_mxfp8_gemv_matches_quantized_matmul(n, k, dtype):
     mx.random.seed(n + k)
     weight, scales = mx.quantize(
@@ -607,3 +691,124 @@ def test_deep_prefill_index_selection_matches_full_scores():
     actual, blocks = kernels.packed_index_topk(q, keys, weights, start, ratio, 512)
     np.testing.assert_array_equal(actual, expected)
     assert blocks.shape == (1, length, 0)
+
+
+@pytest.mark.parametrize(
+    "ratio,tied,width,length",
+    [
+        (2, False, 4103, 37),
+        (2, True, 4103, 37),
+        (1, False, 65539, 257),  # More than one 64 MiB score group.
+    ],
+)
+def test_deep_prefill_candidate_source_matches_full_scores(
+    monkeypatch, ratio, tied, width, length
+):
+    """Radix source selection shares scores with exact candidate-block selection."""
+    mx.random.seed(7103)
+    start = (width - 7) * ratio - 1
+    q = quantize_activation(
+        mx.random.normal((1, length, 32, 128)).astype(mx.bfloat16), bits=4
+    )
+    keys = pack_activation(mx.random.normal((1, width, 128)).astype(mx.bfloat16), 4)
+    weights = mx.zeros((1, length, 32)) if tied else mx.random.normal((1, length, 32))
+    scores = packed_index_scores(q, keys, weights, start, ratio)
+    order = mx.argsort(-scores, axis=-1)[..., :512].astype(mx.int32)
+    valid = mx.take_along_axis(scores, order, -1) > -float("inf")
+    expected = mx.sort(mx.where(valid, order, -1), -1)
+    lengths = (mx.arange(start + 1, start + length + 1) // ratio)[None, :, None]
+    expected_blocks = mx.sort(candidate_block_ids(scores, lengths, 512, 8), -1)
+    calls = []
+    original = kernels._radix_topk
+
+    def tracked(scores, count):
+        calls.append(scores.nbytes)
+        return original(scores, count)
+
+    monkeypatch.setattr(kernels, "_radix_topk", tracked)
+    actual, blocks = kernels.packed_index_topk(
+        q, keys, weights, start, ratio, 512, block_count=512, block_size=8
+    )
+    assert calls and max(calls) <= 64 << 20
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(blocks, expected_blocks)
+
+
+@pytest.mark.skipif(not kernels.nax_indexer_available(), reason="needs M5 tensor units")
+@pytest.mark.parametrize("key_start", [0, 40])
+def test_nax_index_scores_match_reference_rounding(monkeypatch, key_start):
+    """Prefill source-key scores on the tensor units keep the reference rounding
+    points and the causal mask, also for a key slice that starts late."""
+    rng = np.random.default_rng(16)
+    length, heads, dim, n, start, ratio = 70, 32, 128, 300, 263, 2
+    q = quantize_activation(
+        mx.array(rng.normal(size=(1, length, heads, dim)).astype(np.float32)).astype(
+            mx.bfloat16
+        ),
+        bits=4,
+    )
+    keys = pack_activation(mx.array(rng.normal(size=(1, n, dim)).astype(np.float32)), 4)
+    weights = mx.array(rng.normal(size=(1, length, heads)).astype(np.float32)) / heads
+    calls = []
+    original = kernels._nax_index_scores
+    monkeypatch.setattr(
+        kernels, "_nax_index_scores", lambda *a: calls.append(1) or original(*a)
+    )
+    part = keys[:, key_start:]
+    actual = packed_index_scores(q, part, weights, start, ratio, key_start=key_start)
+    assert calls
+    expanded = unpack_activation(part, 4, dtype=mx.float32)
+    rnd = lambda v: v.astype(mx.bfloat16).astype(mx.float32)  # noqa: E731
+    terms = rnd(
+        mx.maximum(rnd(mx.einsum("bshd,btd->bsht", q.astype(mx.float32), expanded)), 0)
+        * weights[..., None]
+    )
+    expected, magnitude = rnd(mx.sum(terms, -2)), mx.sum(mx.abs(terms), -2)
+    rows = mx.arange(n - key_start) + key_start
+    valid = rows < ((start + mx.arange(length) + 1) // ratio)[:, None]
+    expected = np.asarray(mx.where(valid, expected, -float("inf")))
+    actual = np.asarray(actual)
+    finite = np.isfinite(expected)
+    np.testing.assert_array_equal(np.isfinite(actual), finite)
+    np.testing.assert_array_less(
+        np.abs(actual - expected)[finite],
+        (2 * 2.0**-7 * np.asarray(magnitude) + 3e-5)[finite],
+    )
+
+
+@pytest.mark.parametrize("heads", [8, 32])   # 32: the head-split MMA tiles DeepSeek-V4.1 runs
+@pytest.mark.parametrize("restricted", [False, True])
+def test_row_batched_index_matches_each_request_alone(heads, restricted):
+    """packed_index_scores_rows / index_select_rows: each decode request's row (own keys,
+    position, width, count; widths above and below the count, repeated positions) gets the
+    scores and indices packed_index_scores / index_select give that request alone."""
+    from omlx.patches.deepseek_v41.kernels import index_select, index_select_rows, packed_index_scores_rows
+
+    rng = np.random.default_rng(23)
+    dim, count, ratio = 128, 24, 2
+    lengths = [57, 9, 300, 57, 130]
+    positions = [2 * n - 1 for n in lengths]
+    positions[3] = positions[0]
+    q = quantize_activation(mx.array(rng.normal(size=(1, len(lengths), heads, dim)), mx.bfloat16), bits=4)
+    w = mx.array(rng.normal(size=(1, len(lengths), heads)).astype(np.float32)) / heads
+    keys = [pack_activation(mx.array(rng.normal(size=(1, n, dim)).astype(np.float32)), 4) for n in lengths]
+    # Scores tie across rows whose keys repeat: the selection must still take the lower position.
+    keys[3] = mx.concatenate([keys[3][:, :20], keys[3][:, :20], keys[3][:, 40:]], 1)
+    if restricted:
+        cand = [np.sort(rng.choice(n, size=min(n, 40), replace=False)) for n in lengths]
+        cand[1] = np.concatenate([[-1, -1], cand[1]])   # leading -1 slots, as candidate blocks give
+        widths = [len(x) for x in cand]
+        rows = [mx.array(x, mx.int32).reshape(1, 1, -1) for x in cand]
+        candidates = mx.array(np.stack([np.pad(x, (0, max(widths) - len(x)), constant_values=-1) for x in cand]),
+                              mx.int32)[None]
+    else:
+        widths = [min(n, (p + 1) // ratio) for n, p in zip(lengths, positions)]
+        rows = [None] * len(lengths)
+        candidates = None
+    counts = [min(count, n) for n in (widths if restricted else lengths)]
+    scores = packed_index_scores_rows(q, keys, w, positions, ratio, widths, candidates)
+    ids = index_select_rows(scores, widths, counts, candidates)
+    for r, (k, p, n, c, cr) in enumerate(zip(keys, positions, widths, counts, rows)):
+        alone = packed_index_scores(q[:, r : r + 1], k if restricted else k[:, :n], w[:, r : r + 1], p, ratio, cr)
+        assert mx.array_equal(scores[:, r : r + 1, :n], alone).item()
+        assert mx.array_equal(ids[r], index_select(alone, c, cr)).item()

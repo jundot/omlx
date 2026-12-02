@@ -1,5 +1,5 @@
 // AppView shell. NavigationSplitView backed by the `AppSection` enum, one
-// sidebar row per screen, grouped into Server / Models / Benchmark / General
+// sidebar row per screen, grouped into Server / App / Models / Benchmark / General
 // sections. Sized close to the minimum comfortable settings window so the
 // first open does not feel oversized, while still surviving a resize.
 //
@@ -13,6 +13,10 @@ import SwiftUI
 struct AppView: View {
     @State private var selection: AppSection? = .status
     @State private var presentedUpdate: AvailableUpdate?
+    @State private var settingsQuery = ""
+    @State private var highlightedSettingID: String?
+    @FocusState private var settingsSearchFocused: Bool
+    @FocusState private var settingsResultsFocused: Bool
 
     @AppStorage(EnhancedReadability.enabledKey) private var enhancedReadability = false
 
@@ -24,13 +28,23 @@ struct AppView: View {
             for: scheme, enhancedReadability: enhancedReadability
         )
         let section = selectedSection
+        let searchResults = SettingsSearch.results(for: settingsQuery)
 
         // The sidebar is the only way to switch screens, so it must never
         // collapse: pin visibility to `.all` and remove the toolbar toggle,
         // matching System Settings.
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            SettingsSidebar(selection: bindingForSelection())
-                .toolbar(removing: .sidebarToggle)
+            Group {
+                if settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    SettingsSidebar(selection: bindingForSelection())
+                } else {
+                    SettingsSearchResults(results: searchResults, selection: $highlightedSettingID,
+                                          activate: openSetting)
+                        .focused($settingsResultsFocused)
+                }
+            }
+            .toolbar(removing: .sidebarToggle)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 195, max: 215)
         } detail: {
             ContentScaffold(
                 section: section,
@@ -40,6 +54,22 @@ struct AppView: View {
             ) {
                 screen(for: section)
             }
+        }
+        .searchable(text: $settingsQuery, placement: .sidebar,
+                    prompt: Text(String(localized: "settings.search.prompt", defaultValue: "Search Settings",
+                                        comment: "Placeholder for the global settings search field")))
+        .searchFocused($settingsSearchFocused)
+        .onSubmit(of: .search) {
+            openHighlightedSetting()
+        }
+        // Sidebar search can consume Return before onSubmit; scope key handling to search and its results.
+        .onKeyPress(.return) {
+            guard settingsSearchFocused || settingsResultsFocused else { return .ignored }
+            openHighlightedSetting()
+            return .handled
+        }
+        .onChange(of: settingsQuery) { _, _ in
+            highlightedSettingID = nil
         }
         .navigationSplitViewStyle(.balanced)
         // Fixed width, like System Settings: the sidebar plus the 720 pt
@@ -59,6 +89,7 @@ struct AppView: View {
             // the menubar while AppView had never been opened).
             if let requested {
                 if requested != .models { services.modelDetailID = nil }
+                if requested != .askAI { services.askAIPage = nil }
                 selection = requested
                 services.requestedSection = nil
             }
@@ -81,11 +112,27 @@ struct AppView: View {
                 },
                 onConfirm: {
                     services.updates.confirmUpdate(update)
-                    presentedUpdate = nil
+                    if services.updates.confirmationUpdate == nil {
+                        presentedUpdate = nil
+                    }
                 }
             )
                 .environment(\.omlxTheme, theme)
         }
+    }
+
+    private func openHighlightedSetting() {
+        let results = SettingsSearch.results(for: settingsQuery)
+        if let entry = results.first(where: { $0.id == highlightedSettingID }) ?? results.first {
+            openSetting(entry)
+        }
+    }
+
+    private func openSetting(_ entry: SettingsSearchEntry) {
+        highlightedSettingID = entry.id
+        services.requestedServerAnchor = nil
+        bindingForSelection().wrappedValue = entry.section
+        services.askAIPage = entry.askAIPage
     }
 
     /// Drilling out of ModelSettingsScreen via the sidebar (changing section)
@@ -97,6 +144,7 @@ struct AppView: View {
             set: { newValue in
                 guard let newValue else { return }
                 if newValue != .models { services.modelDetailID = nil }
+                if newValue != .askAI { services.askAIPage = nil }
                 selection = newValue
             }
         )
@@ -110,11 +158,18 @@ struct AppView: View {
         if selectedSection == .models, let id = services.modelDetailID, !id.isEmpty {
             return services.modelDetailPage?.title ?? id
         }
+        if selectedSection == .askAI, let page = services.askAIPage {
+            return page.title
+        }
         return nil
     }
 
-    /// A model settings sub-page keeps the model id visible under its title.
+    /// A sub-page keeps its parent visible under its title: the section on
+    /// Ask AI pages, the model id on model settings pages.
     private var detailSubtitle: String? {
+        if selectedSection == .askAI, let page = services.askAIPage {
+            return page.sectionTitle
+        }
         guard selectedSection == .models, services.modelDetailPage != nil else { return nil }
         return services.modelDetailID
     }
@@ -126,6 +181,7 @@ struct AppView: View {
         case .appearance:   AppearanceScreen()
         case .network:      NetworkScreen()
         case .performance:  PerformanceScreen()
+        case .askAI:        AskAIScreen()
         case .status:       StatusScreen()
         case .logs:         LogsScreen()
         case .models:
@@ -195,9 +251,13 @@ private struct UpdateConfirmationSheet: View {
                             comment: "Update confirmation sheet title; placeholder is the version"))
                     .font(.omlxText(DesignTokens.FontSize.title2, weight: .semibold))
                     .foregroundStyle(theme.text)
-                Text(String(localized: "update.confirm.subtitle",
-                            defaultValue: "Review the release notes before downloading and relaunching.",
-                            comment: "Subtitle for the update confirmation sheet"))
+                Text(isStaged
+                     ? String(localized: "update.confirm.subtitle_ready",
+                              defaultValue: "The update is downloaded. Review the release notes before relaunching.",
+                              comment: "Subtitle for the update confirmation sheet when the update is already downloaded")
+                     : String(localized: "update.confirm.subtitle",
+                              defaultValue: "Review the release notes before downloading and relaunching.",
+                              comment: "Subtitle for the update confirmation sheet"))
                     .font(.omlxText(DesignTokens.FontSize.callout))
                     .foregroundStyle(theme.textSecondary)
             }
@@ -255,9 +315,18 @@ private struct UpdateConfirmationSheet: View {
     private var footer: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(String(localized: "update.confirm.size",
-                            defaultValue: "Download size: \(update.sizeText ?? "Unknown")",
-                            comment: "Update confirmation download size line; placeholder is a formatted byte size or Unknown"))
+                if let error = updates.lastError {
+                    Text(error)
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.redDot)
+                }
+                Text(isStaged
+                     ? String(localized: "update.confirm.downloaded",
+                              defaultValue: "Downloaded and ready to install",
+                              comment: "Update confirmation footer line when the update is already downloaded")
+                     : String(localized: "update.confirm.size",
+                              defaultValue: "Download size: \(update.sizeText ?? "Unknown")",
+                              comment: "Update confirmation download size line; placeholder is a formatted byte size or Unknown"))
                     .font(.omlxText(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textSecondary)
                 Text(String(localized: "update.confirm.restart_notice",
@@ -468,7 +537,6 @@ private struct SettingsSidebar: View {
         List(selection: $selection) {
             Section {
                 SidebarRow(section: .status)
-                SidebarRow(section: .appearance)
                 SidebarRow(section: .server)
                 SidebarRow(section: .network)
                 SidebarRow(section: .performance)
@@ -477,6 +545,14 @@ private struct SettingsSidebar: View {
                 Text(String(localized: "sidebar.group.server",
                             defaultValue: "Server",
                             comment: "Sidebar group heading for server-related screens"))
+            }
+            Section {
+                SidebarRow(section: .appearance)
+                SidebarRow(section: .askAI)
+            } header: {
+                Text(String(localized: "sidebar.group.app",
+                            defaultValue: "App",
+                            comment: "Sidebar group heading for settings stored by the Mac app itself"))
             }
             Section {
                 SidebarRow(section: .models)
@@ -507,7 +583,49 @@ private struct SettingsSidebar: View {
             }
         }
         .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 180, ideal: 195, max: 215)
+    }
+}
+
+private struct SettingsSearchResults: View {
+    let results: [SettingsSearchEntry]
+    @Binding var selection: String?
+    let activate: (SettingsSearchEntry) -> Void
+
+    var body: some View {
+        List(selection: $selection) {
+            ForEach(results) { entry in
+                Button {
+                    activate(entry)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.title())
+                            .font(.body)
+                        Text(entry.breadcrumb())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .tag(entry.id)
+                .help("\(entry.title()) — \(entry.breadcrumb())")
+                .accessibilityLabel("\(entry.title()), \(entry.breadcrumb())")
+                .accessibilityIdentifier("settings-search-result-\(entry.id)")
+            }
+        }
+        .listStyle(.sidebar)
+        .overlay {
+            if results.isEmpty {
+                Text(String(localized: "settings.search.empty", defaultValue: "No settings found",
+                            comment: "Empty state for global settings search results"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding()
+            }
+        }
     }
 }
 

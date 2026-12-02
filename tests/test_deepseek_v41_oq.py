@@ -2,13 +2,14 @@
 
 import json
 import math
+import shutil
 import struct
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
-from omlx.patches.deepseek_v41.oq import quantize_engram, source_budget
+from omlx.patches.deepseek_v41.oq import copy_engram, quantize_engram, source_budget
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding, EngramPrefetch
 
 
@@ -58,6 +59,95 @@ def _declared_format(path):
     with open(path, "rb") as handle:
         length = struct.unpack("<Q", handle.read(8))[0]
         return json.loads(handle.read(length)).get("__metadata__")
+
+
+def _write_raw_safetensors(path, tensors):
+    """Write (dtype, shape, bytes) entries under their safetensors dtype tags."""
+    header, offset = {}, 0
+    for key, (dtype, shape, data) in tensors.items():
+        header[key] = {
+            "dtype": dtype,
+            "shape": list(shape),
+            "data_offsets": [offset, offset + len(data)],
+        }
+        offset += len(data)
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    body = b"".join(data for _, _, data in tensors.values())
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + body)
+
+
+def _tensor_bytes(path, key):
+    data = path.read_bytes()
+    length = struct.unpack("<Q", data[:8])[0]
+    start, end = json.loads(data[8 : 8 + length])[key]["data_offsets"]
+    return data[8 + length + start : 8 + length + end]
+
+
+def test_copied_fp8_engram_keeps_source_bytes_and_rows(tmp_path):
+    rng = np.random.default_rng(3)
+    rows, width = 40, 64
+    values = rng.integers(0, 256, (rows, width), dtype=np.uint8)
+    values[(values & 0x7F) == 0x7F] = 0  # E4M3 NaN encodings
+    scales = rng.integers(118, 136, (rows, width // 32), dtype=np.uint8)
+    source = {
+        "layers.1.engram.embed.weight": ("F8_E4M3", values.shape, values.tobytes()),
+        "layers.1.engram.embed.scale": ("F8_E8M0", scales.shape, scales.tobytes()),
+        "layers.1.attn_norm.weight": ("BF16", (width,), bytes(2 * width)),
+    }
+    _write_raw_safetensors(tmp_path / "source.safetensors", source)
+    table = {
+        "weight_file": "source.safetensors",
+        "weight_key": "layers.1.engram.embed.weight",
+        "scale_key": "layers.1.engram.embed.scale",
+    }
+    module = "language_model.layers.1.engram.embed"
+    spec = copy_engram(
+        tmp_path,
+        tmp_path / "engram.safetensors",
+        table,
+        module_name=module,
+        chunk_bytes=100,
+    )
+
+    assert spec == {
+        "weight_file": "engram.safetensors",
+        "weight_key": f"{module}.weight",
+        "scale_file": "engram.safetensors",
+        "scale_key": f"{module}.scales",
+        "group_size": 32,
+        "mode": "mxfp8",
+    }
+    copied = tmp_path / "engram.safetensors"
+    assert _declared_format(copied) == {"format": "mlx"}
+    assert _tensor_bytes(copied, spec["weight_key"]) == values.tobytes()
+    assert _tensor_bytes(copied, spec["scale_key"]) == scales.tobytes()
+    original = DiskEngramEmbedding(
+        tmp_path / "source.safetensors", table["weight_key"], table["scale_key"]
+    )
+    exported = DiskEngramEmbedding(copied, spec["weight_key"], spec["scale_key"])
+    try:
+        ids = mx.array([[0, 7, 39], [12, 12, 3]])
+        np.testing.assert_array_equal(
+            original(ids).astype(mx.float32), exported(ids).astype(mx.float32)
+        )
+    finally:
+        original.close()
+        exported.close()
+    budget = source_budget(
+        tmp_path,
+        {},
+        dict.fromkeys(source, "source.safetensors"),
+        preserve_mtp=False,
+        engram_bits=None,
+    )
+    assert budget["engram"] == {
+        "logical_parameters": rows * width,
+        "tensor_bytes": len(values.tobytes()) + len(scales.tobytes()),
+        "effective_bpw": 8.25,
+        "precision": "source",
+    }
+    assert budget["remaining_weights"]["tensor_bytes"] == 2 * width
 
 
 def test_exported_shards_declare_mlx_format(tmp_path):
@@ -345,6 +435,79 @@ def test_unified_index_engram_and_mixed_shard_offload(tmp_path, monkeypatch):
         resident.close()
 
 
+def test_preserved_ngram_table_changes_only_engram_shards(tmp_path):
+    from mlx.utils import tree_flatten
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx.patches.deepseek_v41.loading import load
+    from omlx.patches.deepseek_v41.oq import quantize
+    from omlx.patches.deepseek_v41.residency import deepseek_v41_residency_estimate
+
+    source, original = write_checkpoint(
+        tmp_path,
+        vision=False,
+        engram_layer_ids=(1, 3),
+        engram_num_embeddings=(72, 204),
+        engram_vocab_size=5,
+        engram_max_ngram_size=4,
+        engram_n_heads=2,
+        engram_head_dim=32,
+        engram_compressed_vocab_size=64,
+    )
+    outputs = {}
+    for preserve in (False, True):
+        outputs[preserve] = tmp_path / f"preserve-{preserve}"
+        quantize(
+            source,
+            outputs[preserve],
+            enhanced=True,
+            target_bpw=32,
+            hard_cap_bpw=32,
+            preserve_ngram_table=preserve,
+        )
+    configs = {
+        preserve: json.loads((path / "config.json").read_text())["omlx_deepseek_v41"]
+        for preserve, path in outputs.items()
+    }
+    maps = {
+        preserve: json.loads((path / "model.safetensors.index.json").read_text())[
+            "weight_map"
+        ]
+        for preserve, path in outputs.items()
+    }
+    tables = configs[True]["engram_tables"]
+    table_files = {table["weight_file"] for table in tables.values()}
+    assert table_files == {
+        table["weight_file"] for table in configs[False]["engram_tables"].values()
+    }
+    assert configs[True]["quantized_modules"] == configs[False]["quantized_modules"]
+    assert {k: v for k, v in maps[True].items() if v not in table_files} == {
+        k: v for k, v in maps[False].items() if v not in table_files
+    }
+    for name in set(maps[True].values()) - table_files:
+        assert (outputs[True] / name).read_bytes() == (
+            outputs[False] / name
+        ).read_bytes()
+
+    report = configs[True]["quantization_report"]
+    assert report["engram"]["precision"] == "source"
+    estimate = deepseek_v41_residency_estimate(outputs[True])
+    assert estimate.engram_bytes == report["engram"]["tensor_bytes"]
+    expected = dict(tree_flatten(original.parameters()))
+    model, _ = load(outputs[True], engram_ssd_offload=True)
+    try:
+        for layer, rows in ((1, 72), (3, 204)):
+            ids = mx.arange(rows)
+            np.testing.assert_array_equal(
+                model.language_model.layers[layer].engram.embed(ids).astype(mx.float32),
+                expected[f"language_model.layers.{layer}.engram.embed.weight"][ids]
+                .astype(mx.bfloat16)
+                .astype(mx.float32),
+            )
+    finally:
+        model.close()
+
+
 @pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])
 @pytest.mark.parametrize("rank", [2, 3])
 def test_requantize_projection_uses_weighted_oq_arithmetic(bits, rank):
@@ -479,6 +642,10 @@ def test_official_oq3_streams_affine_weights_and_unified_engram(
         assert not (output / "engram").exists()
         report = json.loads((output / "quantization_report.json").read_text())
         assert report["imatrix_applied_modules"] == ([name] if enhanced else [])
+        assert report["tensor_bytes"] == (
+            report["remaining_weights"]["tensor_bytes"]
+            + report["engram"]["tensor_bytes"]
+        )
         loaded, _ = load(output, engram_ssd_offload=True)
         try:
             projection = loaded.language_model.layers[0].attn.wq_a
@@ -528,6 +695,10 @@ def test_v41_estimate_uses_independent_engram_budget(tmp_path, level):
         == result["engram_size_bytes"] + result["remaining_size_bytes"]
     )
     assert result["memory_streaming_bytes"] > 0
+    kept = estimate_bpw_and_size(str(source), level, preserve_ngram_table=True)
+    # The BF16 fixture table keeps its stored bytes; nothing else moves.
+    assert kept["engram_size_bytes"] == 8192 * 2
+    assert kept["remaining_size_bytes"] == result["remaining_size_bytes"]
 
 
 @pytest.mark.parametrize("level", [2.5, 3])
@@ -592,6 +763,67 @@ def test_official_oq3_reuses_signed_imatrix_and_applies_real_plan(
         saved = json.loads((output / "config.json").read_text())["omlx_deepseek_v41"]
         assert saved["quantized_modules"][name]["bits"] in (2, 3, 4, 6, 8)
         assert all(table["bits"] == 4 for table in saved["engram_tables"].values())
+
+
+def test_official_oq3_refines_routed_expert_codes_in_place(tmp_path, monkeypatch):
+    """oQ3e re-picks the routed experts' codes and leaves every other tensor alone."""
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx import oq
+    from omlx.patches.deepseek_v41 import oq as converter
+    from omlx.patches.deepseek_v41.loading import load
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+    real_refine = converter.refine_experts
+
+    def keep_unrefined_copy(source, destination, *args, **kwargs):
+        shutil.copytree(destination, tmp_path / "plain")
+        return real_refine(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(converter, "refine_experts", keep_unrefined_copy)
+    refined = tmp_path / "refined"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(refined),
+        3,
+        enhanced=True,
+        target_bpw=32,
+        hard_cap_bpw=32,
+        imatrix_num_samples=2,
+        imatrix_seq_length=8,
+        sensitivity_map_override={i: 1.0 for i in range(5)},
+    )
+
+    def tensors(output):
+        loaded = {}
+        for shard in output.glob("*.safetensors"):
+            loaded.update(mx.load(str(shard)))
+        return loaded
+
+    after, before = tensors(refined), tensors(tmp_path / "plain")
+    report = json.loads((refined / "quantization_report.json").read_text())["refine"]
+    assert report["status"] == "done" and report["tensors"] > 0
+    assert report["after"] < report["before"]
+    assert after.keys() == before.keys()
+    codes = {
+        key
+        for key in after
+        if key.startswith("language_model.layers.")
+        and ".ffn.experts." in key
+        and key.endswith(".weight")
+    }
+    assert any(not mx.array_equal(after[key], before[key]).item() for key in codes)
+    for key in after.keys() - codes:
+        assert mx.array_equal(after[key], before[key]).item(), key
+
+    model, _ = load(refined)
+    try:
+        assert mx.isfinite(model(mx.array([[3, 4, 5, 6, 7]]))).all().item()
+    finally:
+        model.close()
 
 
 def test_expert_requantization_cancellation_does_not_process_remaining_experts():

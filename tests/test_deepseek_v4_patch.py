@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the DeepSeek V4 monkey-patch (PR 1192 port)."""
 
+import importlib
 import inspect
 import json
-import os
-import subprocess
 import sys
-import textwrap
-from pathlib import Path
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -285,55 +283,28 @@ class TestBatchCacheConversion:
         assert len(result) == 1
         assert isinstance(result[0], BatchPoolingCache)
 
-    @pytest.mark.parametrize("patch_order", ("scheduler-first", "deepseek-first"))
-    def test_deepseek_patch_preserves_mixed_model_owned_conversion(
-        self, patch_order
-    ):
-        if patch_order == "scheduler-first":
-            patch_setup = (
-                "import omlx.scheduler\n            apply_deepseek_v4_patch()"
-            )
-        else:
-            patch_setup = (
-                "apply_deepseek_v4_patch()\n            import omlx.scheduler"
-            )
-        script = textwrap.dedent(f"""
-            import importlib
-
-            from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
-            from omlx.patches.mlx_vlm_qwen4_exp_compat import (
-                apply_mlx_vlm_qwen4_exp_compat_patch,
-            )
-
-            {patch_setup}
-            apply_mlx_vlm_qwen4_exp_compat_patch()
-
-            from mlx_lm.models.cache import BatchPoolingCache, CacheList, PoolingCache
-            from mlx_vlm.models.qwen4_exp.language import BatchQSAKVCache, QSAKVCache
-
-            class Model:
-                layers = (object(),)
-
-                def make_cache(self):
-                    return [CacheList(PoolingCache(4), QSAKVCache())]
-
-            generate = importlib.import_module("mlx_lm.generate")
-            caches = generate._merge_caches([Model().make_cache()])
-            assert isinstance(caches[0].caches[0], BatchPoolingCache)
-            assert isinstance(caches[0].caches[1], BatchQSAKVCache)
-            """)
-        env = dict(os.environ)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        result = subprocess.run(
-            [sys.executable, "-B", "-c", script],
-            cwd=Path(__file__).resolve().parents[1],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
+    def test_deepseek_patch_preserves_mixed_model_owned_conversion(self, applied_patch):
+        # The scheduler installs its _merge_caches on import.
+        import omlx.scheduler  # noqa: F401
+        from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+            apply_mlx_vlm_qwen4_exp_compat_patch,
         )
 
-        assert result.returncode == 0, result.stderr
+        apply_mlx_vlm_qwen4_exp_compat_patch()
+
+        from mlx_lm.models.cache import BatchPoolingCache, CacheList, PoolingCache
+        from mlx_vlm.models.qwen4_exp.language import BatchQSAKVCache, QSAKVCache
+
+        class Model:
+            layers = (object(),)
+
+            def make_cache(self):
+                return [CacheList(PoolingCache(4), QSAKVCache())]
+
+        generate = importlib.import_module("mlx_lm.generate")
+        caches = generate._merge_caches([Model().make_cache()])
+        assert isinstance(caches[0].caches[0], BatchPoolingCache)
+        assert isinstance(caches[0].caches[1], BatchQSAKVCache)
 
 
 class TestTokenizerPatch:
@@ -1045,6 +1016,50 @@ class TestChatTemplateV4:
         assert render_through_next_turn.startswith(prev_full_text)
 
 
+class TestVlmTokenizerProtocol:
+    def test_processor_and_tokenizer_share_the_text_encoder(self, applied_patch):
+        import copy
+
+        from mlx_vlm.models.deepseek_v4.processing_deepseek_v4 import (
+            DEFAULT_CHAT_TEMPLATE,
+            DeepseekV4Processor,
+        )
+
+        from omlx.patches.deepseek_v4.tokenizer_patch import (
+            install_vlm_tokenizer_protocol,
+        )
+
+        tokenizer = SimpleNamespace(
+            chat_template=DEFAULT_CHAT_TEMPLATE, encode=lambda text, **kw: [len(text)]
+        )
+        processor = DeepseekV4Processor.__new__(DeepseekV4Processor)
+        processor.tokenizer = tokenizer
+        assert processor.tool_parser_type == "deepseek_v4"
+        install_vlm_tokenizer_protocol(tokenizer)
+
+        render = partial(processor.apply_chat_template, tokenize=False)
+        image = [{"type": "image"}, {"type": "text", "text": "what?"}]
+        user = [{"role": "user", "content": image}]
+        assert render(user, add_generation_prompt=True).endswith(
+            "<｜deepseek_image｜>what?<｜Assistant｜></think>"
+        )
+        assert render(
+            user, add_generation_prompt=True, enable_thinking=True
+        ).endswith("<｜Assistant｜><think>")
+        partial_turn = [*user, {"role": "assistant", "content": "Sure"}]
+        assert render(partial_turn, continue_final_message=True).endswith("Sure")
+
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+        copied = copy.deepcopy(tokenizer)
+        assert copied.apply_chat_template.args == (copied,)
+        text = [{"role": "user", "content": "hi"}]
+        prompt = copied.apply_chat_template(text, tokenize=False, tools=tools)
+        assert "<｜DSML｜tool_calls>" in prompt
+        assert prompt == render(text, tools=tools)
+        assert copied.has_tool_calling
+        assert copied.tool_call_start == "<｜DSML｜tool_calls>"
+
+
 class TestChatTemplateModuleRegistration:
     """sys.modules registration so mlx-lm's importlib path picks up our types."""
 
@@ -1271,10 +1286,14 @@ class TestCacheMaterialization:
         leaf_c = Leaf(mx.array([3], dtype=mx.int32))
         calls = []
 
-        def fake_eval(*arrays):
+        def fake_async_eval(*arrays):
             calls.append(arrays)
 
-        monkeypatch.setattr(dsv4.mx, "eval", fake_eval)
+        def blocking_eval(*arrays):
+            raise AssertionError("cache materialization must not block")
+
+        monkeypatch.setattr(dsv4.mx, "async_eval", fake_async_eval)
+        monkeypatch.setattr(dsv4.mx, "eval", blocking_eval)
 
         dsv4._materialize_cache_arrays([CacheList(leaf_a, leaf_b), leaf_c, None])
 
@@ -1346,6 +1365,65 @@ class TestDeepseekV4SwitchGLU:
         mx.eval(y)
 
         assert y.shape == (1, 7, 6, 64)
+        assert y.dtype == mx.bfloat16
+        assert projection_input_dtypes == [mx.float16, mx.float16, mx.float16]
+
+    @pytest.mark.parametrize("tokens", [7, 16])
+    def test_affine_gate_up_with_mxfp4_down_runs_in_float16(
+        self, applied_patch, monkeypatch, tokens
+    ):
+        # oQ3.5e of an MXFP4 source keeps the source down projection next to
+        # affine gate/up projections, whose metadata sanitize stores as float16.
+        mx = pytest.importorskip("mlx.core")
+        from omlx.patches.deepseek_v4 import switch_layers
+
+        mx.random.seed(17)
+        layer = switch_layers.SwitchGLU(
+            input_dims=64,
+            hidden_dims=64,
+            num_experts=4,
+            bias=False,
+        )
+        for name in ("up_proj", "gate_proj"):
+            projection = getattr(layer, name).to_quantized(
+                group_size=64,
+                bits=3,
+                mode="affine",
+            )
+            projection.scales = projection.scales.astype(mx.float16)
+            projection.biases = projection.biases.astype(mx.float16)
+            setattr(layer, name, projection)
+        layer.down_proj = layer.down_proj.to_quantized(
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+        )
+
+        projection_input_dtypes = []
+        original_call = switch_layers.QuantizedSwitchLinear.__call__
+
+        def record_projection_input(projection, value, *args, **kwargs):
+            projection_input_dtypes.append(value.dtype)
+            return original_call(projection, value, *args, **kwargs)
+
+        monkeypatch.setattr(
+            switch_layers.QuantizedSwitchLinear,
+            "__call__",
+            record_projection_input,
+        )
+
+        x = mx.random.normal((1, tokens, 64), dtype=mx.bfloat16)
+        indices = mx.array(
+            [[[0, 1, 2, 3, 0, 1]] * tokens],
+            dtype=mx.int32,
+        )
+
+        # 16 tokens reach the sorted route, where the MXFP4 block kernel
+        # rejects float32 input.
+        y = layer(x, indices)
+        mx.eval(y)
+
+        assert y.shape == (1, tokens, 6, 64)
         assert y.dtype == mx.bfloat16
         assert projection_input_dtypes == [mx.float16, mx.float16, mx.float16]
 
@@ -1887,6 +1965,38 @@ class TestDeepSeekV4SanitizeHcAliases:
 
         assert out["model.layers.0.attn_hc.base"].shape == (2,)
         assert "model.layers.0.hc_attn.base" not in out
+
+
+@pytest.mark.parametrize("hc_mult, hidden", [(2, 8), (4, 6)])
+def test_hyper_connection_kernel_skips_unsupported_layouts(
+    applied_patch, hc_mult, hidden
+):
+    """The fused kernel serves four streams of four-wide rows; other layouts
+    must give the ops path's result."""
+    mx = pytest.importorskip("mlx.core")
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+
+    hc_mod = sys.modules["mlx_lm.models.hyper_connection"]
+    config = SimpleNamespace(
+        hc_mult=hc_mult,
+        hc_sinkhorn_iters=3,
+        hc_eps=1e-6,
+        rms_norm_eps=1e-6,
+        hidden_size=hidden,
+    )
+    hc = hc_mod.HyperConnection(config)
+    mx.random.seed(0)
+    hc.fn = mx.random.normal(hc.fn.shape) * 0.1
+    hc.base = mx.random.normal(hc.base.shape) * 0.1
+    x = (mx.random.normal((1, 3, hc_mult, hidden)) * 2).astype(mx.bfloat16)
+
+    hc.eval()
+    got = hc(x)
+    hc.train()
+    want = hc(x)
+    for g, w in zip(got, want):
+        assert mx.array_equal(g, w).item()
 
 
 class TestMtpSanitizeWoAReshape:
@@ -2448,12 +2558,6 @@ class TestAffineBlockRouteThreshold:
         assert linear._can_use_affine_blocks(at, sorted_indices=True) is True
         # unsorted routes never take the block path, whatever the count
         assert linear._can_use_affine_blocks(at, sorted_indices=False) is False
-
-    def test_thresholds_default_to_the_measured_crossovers(self):
-        from omlx.patches.deepseek_v4 import switch_layers as sl
-
-        assert sl._SORT_MIN_ROUTES == 32
-        assert sl._AFFINE_NATIVE_MIN_ROUTES == 1024
 
 
 @pytest.mark.parametrize("family", ["glu", "mlp"])

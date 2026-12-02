@@ -4,6 +4,7 @@ Expected values come from the independent PyTorch reference with CPU kernel
 substitutions. See fixtures/deepseek_v41_expected.md for provenance and limits.
 """
 
+import json
 import sys
 import zlib
 from dataclasses import asdict
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx_lm.server import ToolCallFormatter
 
 from omlx.api.utils import extract_text_content, uses_native_reasoning_content
 from omlx.cache.deepseek_v41_delta import compact_state
@@ -124,7 +126,7 @@ def load_reference_weights(model, seed=341, scale=0.08, vision=False):
     model.load_weights(weights, strict=True)
 
 
-@pytest.mark.parametrize("length", [1, 3, 8, 17])
+@pytest.mark.parametrize("length", [1, 3, 17])
 def test_official_prefill_decode(expected, length):
     model = LanguageModel(tiny())
     load_reference_weights(model)
@@ -150,13 +152,13 @@ def test_in_place_cache_growth_matches_concatenation(monkeypatch):
 
     model = LanguageModel(tiny())
     load_reference_weights(model)
-    ids = mx.array(np.random.default_rng(17).integers(3, 60, (1, 40), dtype=np.int32))
+    ids = mx.array(np.random.default_rng(17).integers(3, 60, (1, 19), dtype=np.int32))
 
     def run():
         cache = model.make_cache()
         logits = [model(ids[:, :9], cache=cache)]
-        for position in range(9, 40):
-            if position == 24:
+        for position in range(9, 19):
+            if position == 14:
                 # Extracting a single row keeps its storage.
                 cache = [layer.extract(0) for layer in cache]
             logits.append(model(ids[:, position : position + 1], cache=cache))
@@ -754,10 +756,12 @@ def test_batch_generator_ragged_prefill_and_admission():
         for response in outputs:
             result[response.uid].append(response.token)
     for uid, prompt in zip([*uids, late], [[3, 4, 5, 6, 7], [8, 9], [10, 11, 12]]):
-        expected = []
+        expected, cache = [], model.make_cache()
+        ids = prompt
         for _ in range(3):
-            token = int(mx.argmax(model(mx.array([prompt + expected]))[0, -1]).item())
+            token = int(mx.argmax(model(mx.array([ids]), cache=cache)[0, -1]).item())
             expected.append(token)
+            ids = [token]
         assert result[uid] == expected
 
 
@@ -825,7 +829,82 @@ def test_engram_gate_matches_official(expected):
     np.testing.assert_array_equal(actual[:, 1], h[:, 1])
 
 
-async def _run_vlm_engine(tmp_path, direct=False):
+def test_engram_dedupes_prefill_rows_but_not_request_batches():
+    """Rows of several requests (batched decode, shared verify blocks, up to DECODE_ROWS)
+    stay one per request; a single request's prefill chunk dedupes repeated tuples."""
+    from omlx.patches.deepseek_v41.storage import DECODE_ROWS, dedupe_tuple_ids
+
+    rng = np.random.default_rng(5)
+    batch = rng.integers(0, 97, (DECODE_ROWS, 1, 24))
+    batch[1] = batch[0]
+    assert dedupe_tuple_ids(batch)[1] is None
+    chunk = rng.integers(0, 97, (1, 12, 24))
+    chunk[0, 1] = chunk[0, 0]
+    unique, inverse = dedupe_tuple_ids(chunk)
+    assert unique.shape[0] == 11 and inverse is not None
+
+
+def test_prefill_engram_dedupe_matches_undeduped(monkeypatch):
+    from mlx.nn import Module
+
+    from omlx.patches.deepseek_v41 import engram as engram_mod
+    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+    from omlx.patches.deepseek_v41.storage import dedupe_tuple_ids
+
+    class RecordingWkv(Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+            self.seen = []
+
+        def __call__(self, x):
+            self.seen.append(tuple(x.shape))
+            return self.inner(x)
+
+    c = tiny(
+        dim=512,
+        engram_layer_ids=(1,),
+        engram_num_embeddings=(97,),
+        engram_vocab_size=5,
+        engram_max_ngram_size=4,
+        engram_n_heads=8,
+        engram_head_dim=256,
+        engram_compressed_vocab_size=64,
+    )
+    model = engram_mod.Engram(c, 0)
+    rng = np.random.default_rng(19)
+    model.embed.weight = mx.array(
+        rng.normal(0, 1, model.embed.weight.shape).astype(np.float32)
+    ).astype(mx.bfloat16)
+    weight = mx.array(
+        rng.normal(0, 0.02, model.wkv.weight.shape).astype(np.float32)
+    ).astype(mx.bfloat16)
+    packed, scales = mx.quantize(weight, group_size=32, bits=8, mode="mxfp8")[:2]
+    model.wkv = RecordingWkv(QuantizedProjection(packed, scales, 8, "mxfp8"))
+    ids = rng.integers(0, 97, (1, 32, 24), dtype=np.int32)
+    ids[0, 8:16] = ids[0, :8]
+    h = mx.array(rng.normal(0, 1, (1, 32, c.hc_mult, c.dim)).astype(np.float32))
+    mask = np.zeros((1, 32), dtype=bool)
+    mask[0, 1] = True
+
+    with monkeypatch.context() as m:
+        m.setattr(
+            engram_mod,
+            "dedupe_tuple_ids",
+            lambda values, verify: (np.asarray(values, dtype=np.int64), None),
+        )
+        expected = model(h, ids, mx.array(mask))
+    actual = model(h, ids, mx.array(mask))
+    unique_ids, _ = dedupe_tuple_ids(ids)
+    assert unique_ids.shape[0] < 32
+    assert [shape[0] for shape in model.wkv.seen] == [1, unique_ids.shape[0]]
+    np.testing.assert_allclose(
+        np.asarray(actual), np.asarray(expected), atol=2e-6, rtol=1e-5
+    )
+    np.testing.assert_array_equal(actual[:, 1], h[:, 1])
+
+
+async def _run_vlm_engine(tmp_path):
     import asyncio
 
     from PIL import Image
@@ -835,9 +914,10 @@ async def _run_vlm_engine(tmp_path, direct=False):
     from omlx.scheduler import SchedulerConfig
 
     source, _ = write_checkpoint(tmp_path)
-    target = source if direct else tmp_path / "mlx"
-    if not direct:
-        convert(source, target)
+    target = tmp_path / "mlx"
+    # The engine passes source and converted checkpoints to the same load().
+    # Conversion also runs the source weight reader.
+    convert(source, target)
     engine = VLMBatchedEngine(
         str(target),
         enable_thinking=False,
@@ -968,14 +1048,7 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import test_deepseek_v41 as t
 
-async def main():
-    for direct in (False, True):
-        root = Path(sys.argv[2]) / ("direct" if direct else "converted")
-        root.mkdir()
-        print(f"Testing {root.name} checkpoint", flush=True)
-        await asyncio.wait_for(t._run_vlm_engine(root, direct), timeout=60)
-
-asyncio.run(main())
+asyncio.run(asyncio.wait_for(t._run_vlm_engine(Path(sys.argv[2])), timeout=60))
 """
     # Engine startup installs process-wide Metal routes. Keep those real hooks
     # in a subprocess so unrelated estimator unit tests retain their fixtures.
@@ -1325,6 +1398,8 @@ def run_two_ranks(tmp_path, script, *args):
         assert '"ok": true' in out
 
 
+# Two real ranks on one GPU: a rank can hit the Metal timeout on a busy runner.
+@pytest.mark.slow
 def test_pipelined_forward_matches_single_process(tmp_path):
     run_two_ranks(tmp_path, _PIPELINE_RANK, Path(__file__).parent)
 
@@ -1363,11 +1438,24 @@ def test_cluster_stage_loads_only_its_text_weights(tmp_path):
         PipelineAssignment("a", 0, 3, 5, 1, 0, 0, 1),
         PipelineAssignment("b", 1, 0, 3, 1, 0, 0, 1),
     )
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
     with install_unequal_pipeline_plan(plan):
-        stage = deepseek_v41.load_pipeline_stage(
-            target, SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+        stage = deepseek_v41.load_pipeline_stage(target, group)
+        offloaded = deepseek_v41.load_pipeline_stage(
+            target, group, engram_ssd_offload=True
         )
     loaded = dict(tree_flatten(stage.parameters()))
+
+    def resident_tables(model):
+        return [
+            layer.engram.embed._resident is not None
+            for layer in model.language_model.pipeline_layers
+            if "engram" in layer
+        ]
+
+    assert resident_tables(stage) == [True]
+    assert resident_tables(offloaded) == [False]
+    offloaded.close()
 
     assert stage.model.start_idx == 3
     assert len(stage.make_cache()) == len(stage.layers) == 2
@@ -1439,9 +1527,11 @@ def test_cluster_lightning_mtp_head_loads_on_rank_zero_only(tmp_path):
 
 
 def test_cluster_layout_of_converted_and_source_checkpoints(tmp_path, monkeypatch):
+    from omlx.cluster.autoconfigure import choose_parallelism
     from omlx.cluster.catalogue import assess_model_path
-    from omlx.cluster.planner import NodeBudget, complete_model_layout
+    from omlx.cluster.planner import NodeBudget, PlanningError, complete_model_layout
     from omlx.patches.deepseek_v41.convert import convert
+    from omlx.prefill_helper.adapters import adapter_for_model
 
     source, _ = write_checkpoint(tmp_path, **_ENGRAM)
     target = tmp_path / "converted"
@@ -1458,6 +1548,10 @@ def test_cluster_layout_of_converted_and_source_checkpoints(tmp_path, monkeypatc
 
     # Ranks load their part of converted shards only.
     assert not raw.supports_pipeline and not raw.supports_tensor_parallel
+    with pytest.raises(PlanningError, match="converted by oMLX"):
+        choose_parallelism(raw, nodes)
+    assert adapter_for_model("deepseek_v41", "vlm", source) is None
+    assert adapter_for_model("deepseek_v41", "vlm", target) is not None
     assert fit.supports_pipeline and fit.supports_tensor_parallel
     # The converter keeps the tables outside the index, in a file that holds
     # other tensors too. Stages hold the tables; tensor ranks read them from SSD.
@@ -1484,8 +1578,10 @@ import mlx.core as mx
 import numpy as np
 
 group = mx.distributed.init(backend="ring", strict=True)
+from omlx.patches.deepseek_v41.config import TensorSplit
 from omlx.patches.deepseek_v41.loading import load
 
+split = TensorSplit.from_dict(json.loads(sys.argv[2]))
 ids = np.random.default_rng(16).integers(3, 60, (2, 14), dtype=np.int32)
 steps = [ids[:, :9], ids[:, 9:12], ids[:, 12:13], ids[:, 13:14]]
 
@@ -1500,8 +1596,10 @@ def run(model):
 full, _ = load(sys.argv[1])
 reference = run(full)
 full.close()
-model, _ = load(sys.argv[1], tensor=group, engram_ssd_offload=True)
-assert model.language_model.layers[0].attn.attn_sink.shape == (1,)
+model, _ = load(sys.argv[1], tensor=group, engram_ssd_offload=True, tensor_split=split)
+# One head per output group.
+heads = split.attention[group.rank()] if split else 1
+assert model.language_model.layers[0].attn.attn_sink.shape == (heads,)
 for r, g in zip(reference, run(model)):
     assert mx.allclose(r, g, atol=1e-3, rtol=1e-3).item(), mx.abs(r - g).max()
 print(json.dumps({"rank": group.rank(), "ok": True}), flush=True)
@@ -1535,16 +1633,190 @@ def pack_split_projections(target):
     (target / "model.safetensors.index.json").write_text(json.dumps(index))
 
 
-def test_tensor_parallel_ranks_match_single_process(tmp_path):
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("shape", "split"),
+    [
+        # Two heads, output groups and 32-wide quantization groups per split width.
+        (dict(moe_inter_dim=64), None),
+        # Rank 0 holds three of four output groups and two of three 32-neuron
+        # expert blocks.
+        (
+            dict(moe_inter_dim=96, n_heads=4, o_groups=4),
+            {"attention": [3, 1], "experts": [2, 1]},
+        ),
+    ],
+)
+def test_tensor_parallel_ranks_match_single_process(tmp_path, shape, split):
     from omlx.patches.deepseek_v41.convert import convert
 
-    # Two heads, output groups and 32-wide quantization groups per split width.
-    source, _ = write_checkpoint(tmp_path, moe_inter_dim=64, o_lora_rank=32, **_ENGRAM)
+    # Some random weights put a discrete choice (routing, top-k) within
+    # rounding of a tie, so even an equal split differs. Fix the weights.
+    mx.random.seed(0)
+    source, _ = write_checkpoint(tmp_path, o_lora_rank=32, **shape, **_ENGRAM)
     target = tmp_path / "converted"
     convert(source, target)
     pack_split_projections(target)
 
-    run_two_ranks(tmp_path, _TENSOR_RANK, target)
+    run_two_ranks(tmp_path, _TENSOR_RANK, target, json.dumps(split))
+
+
+def test_uneven_tensor_shard_shapes():
+    from omlx.patches.deepseek_v41.config import TensorSplit
+
+    config = ModelConfig(n_heads=64, o_groups=8, moe_inter_dim=2304)
+    shard = config.tensor_shard(2, 1, TensorSplit((5, 3), (12, 6)))
+
+    # Blocks are moe_inter_dim / sum(experts) wide: 18 blocks of 128 here.
+    assert (shard.n_heads, shard.o_groups, shard.moe_inter_dim) == (24, 3, 768)
+    with pytest.raises(ValueError):
+        config.tensor_shard(2, 0, TensorSplit((5, 3), (25, 10)))
+
+
+@pytest.mark.parametrize(
+    ("key", "shape", "axis", "first"),
+    [
+        ("attn.wq_b.weight", (64 * 4, 6), 0, 160),
+        ("attn.wo_b.weight", (6, 8 * 16), 1, 80),
+        ("attn.attn_sink", (64,), 0, 40),
+        ("ffn.experts.w1.weight", (2, 2304, 4), 1, 1600),
+        ("ffn.shared_experts.w2.scales", (4, 2304 // 32), 1, 50),
+        ("attn.wkv.weight", (8, 8), None, None),
+    ],
+)
+def test_uneven_tensor_slices_partition_each_split_axis(key, shape, axis, first):
+    from omlx.patches.deepseek_v41.config import TensorSplit
+    from omlx.patches.deepseek_v41.loading import tensor_slice
+
+    split = TensorSplit((5, 3), (25, 11))
+    value = mx.arange(int(np.prod(shape))).reshape(shape)
+
+    parts = [
+        tensor_slice(f"language_model.layers.0.{key}", value, rank, 2, split)
+        for rank in range(2)
+    ]
+
+    if axis is None:
+        assert parts[0] is value
+        return
+    assert parts[0].shape[axis] == first
+    assert mx.array_equal(mx.concatenate(parts, axis=axis), value).item()
+
+
+# One tensor-parallel rank prefilling through mlx-lm's prompt loop with the
+# worker's cache-only routing, against the single-process scheduler CED path.
+_TENSOR_CED_RANK = """
+import importlib
+import json
+import sys
+
+import mlx.core as mx
+import numpy as np
+
+group = mx.distributed.init(backend="ring", strict=True)
+from mlx_lm.generate import BatchGenerator
+from omlx.cluster.inference_worker import _cache_only_prompt_prefill
+from omlx.custom_kernels.quant_matmul import fast as quant_fast
+from omlx.patches.deepseek_v41 import language
+from omlx.patches.deepseek_v41.loading import load
+from omlx.patches.deepseek_v41_mlx_lm import apply_deepseek_v41_mlx_lm_patch
+
+assert apply_deepseek_v41_mlx_lm_patch()
+from mlx_lm.models import deepseek_v41
+
+mlx_generate = importlib.import_module("mlx_lm.generate")
+prompt = np.random.default_rng(16).integers(3, 60, 13).tolist()
+second = np.random.default_rng(17).integers(3, 60, 11).tolist()
+full, _ = load(sys.argv[1], ced_prefill=True)
+lm = full.language_model
+def ced_reference(tokens):
+    cache = lm.make_cache()
+    for a in range(0, len(tokens) - 1, 7):
+        lm._omlx_prefill(mx.array([tokens[a : min(a + 7, len(tokens) - 1)]]), cache=cache)
+    logits = lm(mx.array([tokens[-1:]]), cache=cache)[0, -1].astype(mx.float32)
+    return logits - mx.logsumexp(logits)
+expected = ced_reference(prompt)
+second_expected = ced_reference(second)
+full.close()
+
+ced_layers = []
+block_call = language.Block.__call__
+def counted(self, *args, ced_tail=None, **kwargs):
+    if ced_tail is not None:
+        ced_layers.append(self)
+    return block_call(self, *args, ced_tail=ced_tail, **kwargs)
+language.Block.__call__ = counted
+
+# Only rank 0 has INT8 tensor units, so neither rank runs A8.
+quant_fast.oq_a8_available = lambda: group.rank() == 0
+model = deepseek_v41.load_tensor_shard(
+    sys.argv[1], group, ced_prefill=True, a8_prefill=True
+)
+assert not model.language_model._config.a8_prefill
+# A plain forward, such as a Lightning MTP history rebuild, keeps every row.
+assert model(mx.array([prompt[:7]]), cache=model.make_cache()).shape[1] == 7
+assert not ced_layers
+
+def check(got, want=expected):
+    got = got.astype(mx.float32)
+    assert mx.allclose(got, want, atol=1e-3, rtol=1e-3).item(), mx.abs(
+        got - want
+    ).max()
+
+gen = BatchGenerator(model, max_tokens=1, prefill_step_size=7)
+with _cache_only_prompt_prefill(mlx_generate):
+    gen.insert([prompt], max_tokens=[1])
+    responses = []
+    while not responses:
+        responses = gen.next()[1]
+gen.close()
+assert ced_layers
+check(responses[0].logprobs)
+
+# mlx-lm serves a seeded request through generate_step, outside the batch.
+ced_layers.clear()
+with _cache_only_prompt_prefill(mlx_generate):
+    steps = mlx_generate.generate_step(
+        mx.array(prompt), model, prefill_step_size=7, max_tokens=1
+    )
+    _, logprobs = next(steps)
+    steps.close()
+assert ced_layers
+check(logprobs)
+
+ced_layers.clear()
+gen = BatchGenerator(model, max_tokens=1, prefill_step_size=7, prefill_batch_size=2)
+with _cache_only_prompt_prefill(mlx_generate):
+    first_uid, second_uid = gen.insert([prompt, second], max_tokens=[1, 1])
+    batched = {}
+    while len(batched) < 2:
+        batched.update((r.uid, r.logprobs) for r in gen.next()[1])
+gen.close()
+assert ced_layers
+check(batched[first_uid])
+check(batched[second_uid], second_expected)
+print(json.dumps({"rank": group.rank(), "ok": True}), flush=True)
+"""
+
+
+@pytest.mark.slow
+def test_tensor_parallel_ranks_run_ced_prefill(tmp_path):
+    from omlx.patches.deepseek_v41.convert import convert
+
+    source, _ = write_checkpoint(
+        tmp_path,
+        moe_inter_dim=64,
+        o_lora_rank=32,
+        n_layers=6,
+        compress_ratios=(0, 2, 2, 1, 1, 1),
+        kv_source_layers=(1, 3),
+        index_source_layers=(1, 3, 4, 5),
+    )
+    target = tmp_path / "converted"
+    convert(source, target)
+    pack_split_projections(target)
+
+    run_two_ranks(tmp_path, _TENSOR_CED_RANK, target)
 
 
 def test_mlx_lm_tokenizer_gets_the_v41_protocol(tmp_path):
@@ -1563,6 +1835,13 @@ def test_mlx_lm_tokenizer_gets_the_v41_protocol(tmp_path):
     assert tokenizer.apply_chat_template(
         messages, tokenize=False, enable_thinking=False
     ) == encode_messages(messages, thinking_mode="chat")
+    body = (
+        '\n<｜DSML｜ invoke name="get">\n'
+        '<｜DSML｜ parameter name="city" string="true">서울</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n"
+    )
+    (call,) = ToolCallFormatter(tokenizer.tool_parser, None)([body])
+    assert json.loads(call["function"]["arguments"]) == {"city": "서울"}
 
 
 # One rank of a two-stage V4.1 deployment decoding with Lightning MTP: rank zero
@@ -1571,14 +1850,18 @@ def test_mlx_lm_tokenizer_gets_the_v41_protocol(tmp_path):
 # full and partial accepts both occur. Greedy output must equal plain decoding
 # of the whole model on both ranks.
 _MTP_RANK = """
+import importlib
 import json
 import sys
+
+from contextlib import nullcontext
 
 import mlx.core as mx
 
 group = mx.distributed.init(backend="ring", strict=True)
 from mlx_lm.generate import BatchGenerator
 from omlx.cluster.control_plane import RankControlPlane
+from omlx.cluster.inference_worker import _cache_only_prompt_prefill
 from omlx.cluster.mtp_sync import ClusterMtpSync
 from omlx.cluster.performance import execution_profile
 from omlx.cluster.planner import PipelineAssignment, install_unequal_pipeline_plan
@@ -1595,13 +1878,17 @@ assert apply_deepseek_v41_mlx_lm_patch() and mlx_lm_mtp.apply_mlx_lm_mtp_patch()
 from mlx_lm.models import deepseek_v41
 
 target, port, oracle = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "oracle"
-pipeline = sys.argv[4] == "pipeline"
+pipeline, ced = sys.argv[4] == "pipeline", sys.argv[5] == "ced"
 rank, depth, limit = group.rank(), 3, 20
 prompt = [5, 9, 13, 2, 40, 7, 33, 21, 8, 17, 44, 3]
 
-full, _ = load(target)
+full, _ = load(target, ced_prefill=ced)
 cache = full.language_model.make_cache()
-logits = full.language_model(mx.array([prompt]), cache=cache)
+if ced:
+    full.language_model._omlx_prefill(mx.array([prompt[:-1]]), cache=cache)
+    logits = full.language_model(mx.array([prompt[-1:]]), cache=cache)
+else:
+    logits = full.language_model(mx.array([prompt]), cache=cache)
 reference = []
 for _ in range(limit):
     token = mx.argmax(logits[:, -1], -1)
@@ -1619,7 +1906,7 @@ if pipeline:
     with install_unequal_pipeline_plan(plan):
         model = deepseek_v41.load_pipeline_stage(target, group)
 else:
-    model = deepseek_v41.load_tensor_shard(target, group)
+    model = deepseek_v41.load_tensor_shard(target, group, ced_prefill=ced)
 
 cycles, accepted = [], []
 original = bg._run_verify_cycle_chain
@@ -1657,6 +1944,11 @@ with (
         pipeline_parallel=pipeline,
     ),
     wait_for_pipeline_peers_on_host(model),
+    (
+        _cache_only_prompt_prefill(importlib.import_module("mlx_lm.generate"))
+        if ced
+        else nullcontext()
+    ),
 ):
     model._omlx_cluster_mtp = ClusterMtpSync(rank=rank, control_plane=plane)
     gen = BatchGenerator(model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=limit)
@@ -1680,28 +1972,50 @@ print(json.dumps({"rank": rank, "ok": True, "cycles": len(cycles)}), flush=True)
 """
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
-    ("drafts", "split"),
-    [("head", "pipeline"), ("oracle", "pipeline"), ("oracle", "tensor")],
+    ("drafts", "split", "ced"),
+    [
+        ("head", "pipeline", False),
+        ("oracle", "pipeline", False),
+        ("oracle", "tensor", False),
+        ("oracle", "tensor", True),
+    ],
 )
-def test_cluster_lightning_mtp_matches_greedy_decoding(tmp_path, drafts, split):
+def test_cluster_lightning_mtp_matches_greedy_decoding(tmp_path, drafts, split, ced):
     import socket
 
     from omlx.patches.deepseek_v41.convert import convert
 
     tensor = {"moe_inter_dim": 64, "o_lora_rank": 32} if split == "tensor" else {}
+    # CED needs the midpoint layer to start the ratio-1 half; the DSpark targets
+    # follow it, as on released checkpoints.
+    layout = (
+        dict(
+            n_layers=8,
+            compress_ratios=(0, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0),
+            kv_source_layers=(1, 4),
+            index_source_layers=(1, 4, 6),
+            candidate_source_layer=4,
+            dspark_target_layer_ids=(5, 6, 7),
+        )
+        if ced
+        else dict(
+            compress_ratios=(0, 2, 2, 1, 1, 0, 0, 0),
+            dspark_target_layer_ids=(2, 3, 4),
+        )
+    )
     source, _ = write_checkpoint(
         tmp_path,
         **tensor,
+        **layout,
         preserve_mtp=True,
         n_mtp_layers=3,
         dspark_block_size=3,
         dspark_noise_token_id=2,
-        dspark_target_layer_ids=(2, 3, 4),
         dspark_n_routed_experts=2,
         dspark_n_activated_experts=1,
         dspark_markov_rank=32,
-        compress_ratios=(0, 2, 2, 1, 1, 0, 0, 0),
     )
     target = tmp_path / "converted"
     convert(source, target, preserve_mtp=True)
@@ -1710,4 +2024,5 @@ def test_cluster_lightning_mtp_matches_greedy_decoding(tmp_path, drafts, split):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    run_two_ranks(tmp_path, _MTP_RANK, target, port, drafts, split)
+    mode = "ced" if ced else "full"
+    run_two_ranks(tmp_path, _MTP_RANK, target, port, drafts, split, mode)

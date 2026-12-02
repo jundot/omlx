@@ -73,7 +73,23 @@ struct ModelSettingsScreen: View {
             )
             .padding(.top, 14)
         case .acceleration:
-            EnginePage(vm: vm) { AccelerationSection(vm: vm, client: services.client) }
+            EnginePage(vm: vm) {
+                VStack(alignment: .leading, spacing: 16) {
+                    AccelerationSection(vm: vm, client: services.client)
+                    if vm.prefillHelperSupported {
+                        PrefillAcceleratorGroup(vm: vm, client: services.client) {
+                            // Pairing lives in the web dashboard's Cluster tab.
+                            let config = services.config
+                            if let url = MenubarController.webAdminURL(
+                                host: config.host, port: config.port, apiKey: config.apiKey,
+                                redirect: "/admin/dashboard?tab=cluster"
+                            ) {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                    }
+                }
+            }
         case .memory:
             EnginePage(vm: vm) { MemorySavingSection(vm: vm, client: services.client) }
         case .advanced:
@@ -113,7 +129,7 @@ private struct Header: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Squircle(systemSymbol: "cpu", size: 44, gradient: SquircleGradient.models)
+            ModelIconTile(modelType: model?.modelType, size: 44)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(model?.displayTitle ?? "—")
@@ -126,8 +142,10 @@ private struct Header: View {
                     }
                 }
                 if let m = model {
-                    Text("\(m.id) · \(m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize))")
-                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                    Text([m.idNotInTitle, m.estimatedSizeFormatted ?? formatBytes(m.estimatedSize)]
+                        .compactMap { $0 }
+                        .joined(separator: " · "))
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -999,13 +1017,17 @@ private struct BasicSection: View {
                     )
                 }
             }
-            if vm.showsEmbeddingContextWindow {
+            if vm.showsEmbeddingContextWindow || vm.showsRerankerContextWindow {
                 Row(label: String(localized: "settings.basic.context_window.label",
                                   defaultValue: "Context Window",
                                   comment: "Row label for the context window field"),
-                    sublabel: String(localized: "settings.basic.embedding_context_window.sub",
-                                     defaultValue: "Longer inputs are truncated to this length when a request does not set max_length.",
-                                     comment: "Sublabel for the context window field of an embedding model")) {
+                    sublabel: vm.showsRerankerContextWindow
+                        ? String(localized: "settings.basic.reranker_context_window.sub",
+                                 defaultValue: "Used when a request does not set max_length. Jina rerankers read documents together up to this many tokens, other rerankers cut each query-document pair to this length.",
+                                 comment: "Sublabel for the context window field of a reranker model")
+                        : String(localized: "settings.basic.embedding_context_window.sub",
+                                 defaultValue: "Longer inputs are truncated to this length when a request does not set max_length.",
+                                 comment: "Sublabel for the context window field of an embedding model")) {
                     TextInput(text: vm.bindProfile($vm.contextLength), mono: true, suffix: "tk", width: .controlCompact)
                 }
             }
@@ -1214,11 +1236,24 @@ private struct AdvancedPage: View {
                 sublabel: String(localized: "settings.advanced.trust_remote_code.sub",
                                  defaultValue: "Execute HuggingFace custom model code. Only enable for models you trust. Per-model only — never inherited from profiles.",
                                  comment: "Sublabel describing the security implications of trust-remote-code"),
-                isLast: !showsLLMRows) {
+                isLast: !vm.isLLMLike) {
                 RowSwitch(isOn: vm.bind($vm.trustRemoteCode, save: {
                     Task { await vm.save(.trustRemoteCode, client: client) }
                 }))
                 .tint(theme.redDot)
+            }
+            if showsLLMRows && vm.model?.activationFp16Supported == true {
+                Row(label: String(localized: "settings.advanced.activation_fp16.label",
+                                  defaultValue: "Float16 Activations",
+                                  comment: "Row label for the load-time bfloat16 to float16 recast toggle"),
+                    sublabel: vm.activationFp16ConflictReason ?? String(localized: "settings.advanced.activation_fp16.sub",
+                                     defaultValue: "Converts the bfloat16 scales, norms and embeddings of this model to float16 at load. M1 and M2 GPUs emulate bfloat16, so prefill and decode run faster. Output can differ slightly from bfloat16.",
+                                     comment: "Sublabel for the load-time bfloat16 to float16 recast toggle")) {
+                    RowSwitch(isOn: vm.bind($vm.activationFp16Enabled, save: {
+                        Task { await vm.save(.activationFp16, client: client) }
+                    }))
+                    .disabled(vm.activationFp16ConflictReason != nil && !vm.activationFp16Enabled)
+                }
             }
             if showsLLMRows {
                 Row(label: String(localized: "settings.advanced.thinking_budget.label",
@@ -1235,6 +1270,33 @@ private struct AdvancedPage: View {
                         RowSwitch(isOn: vm.bindProfile($vm.thinkingBudgetEnabled))
                     }
                 }
+            }
+            // The cap applies to every generating engine, diffusion included.
+            if vm.isLLMLike {
+                Row(label: String(localized: "settings.advanced.gpu_power_limit.label",
+                                  defaultValue: "GPU Power Limit",
+                                  comment: "Row label for the per-model GPU power limit"),
+                    sublabel: vm.gpuPowerLimitSupported
+                        ? String(localized: "settings.advanced.gpu_power_limit.sub",
+                                 defaultValue: "Caps GPU power for the whole Mac while this model generates, from 2 to 1000 W. It only helps below the usual draw. For example, an M5 Max uses about 25 W to generate an answer: 10 W saves about 40% energy per token and 5 W about half.",
+                                 comment: "Sublabel for the per-model GPU power limit")
+                        : GPUPowerGuide.unsupportedText,
+                    isLast: !showsLLMRows) {
+                    HStack(spacing: 8) {
+                        if vm.limitGpuPower {
+                            TextInput(text: vm.bindProfile($vm.gpuPowerLimitWatts),
+                                      placeholder: "2-1000", mono: true, isNumeric: true,
+                                      range: 2...1000, step: 1, suffix: "W",
+                                      width: .controlCompact)
+                        }
+                        GPUPowerGuideButton()
+                        // Unsupported GPUs can still turn an existing limit off.
+                        RowSwitch(isOn: vm.bindProfile($vm.limitGpuPower))
+                            .disabled(!vm.gpuPowerLimitSupported && !vm.limitGpuPower)
+                    }
+                }
+            }
+            if showsLLMRows {
                 Row(label: String(localized: "settings.advanced.tool_result_limit.label",
                                   defaultValue: "Limit Tool Result Tokens",
                                   comment: "Row label for the tool-result token limit field"),
@@ -1297,6 +1359,30 @@ private struct AdvancedPage: View {
                                  comment: "Subtitle for the chat-template kwargs section")
             )
             ChatTemplateKwargsEditor(vm: vm, client: client)
+        }
+
+        if showsLLMRows {
+            SectionHeader(
+                String(localized: "settings.advanced.lora_adapter.section",
+                       defaultValue: "LoRA Adapter",
+                       comment: "Section header above the LoRA adapter picker"),
+                subtitle: String(localized: "settings.advanced.lora_adapter.subtitle",
+                                 defaultValue: "Apply a LoRA adapter from the model folders on top of these weights.",
+                                 comment: "Subtitle for the LoRA adapter section")
+            )
+            ListGroup {
+                Row(label: String(localized: "settings.advanced.lora_adapter.label",
+                                  defaultValue: "Adapter",
+                                  comment: "Row label for the LoRA adapter picker"),
+                    sublabel: vm.loraAdapterDetail,
+                    isLast: true) {
+                    Popup(
+                        selection: vm.bindProfile($vm.loraAdapter),
+                        width: .controlWide,
+                        options: vm.loraAdapterOptions()
+                    )
+                }
+            }
         }
 
         if vm.embeddingAudioSupported {
@@ -1385,6 +1471,311 @@ private struct EnginePage<Content: View>: View {
                 .disabled(!vm.effectiveExternalEngine.isEmpty)
         }
         .padding(.top, 14)
+    }
+}
+
+// MARK: - Prefill Accelerator
+
+private struct PrefillAcceleratorGroup: View {
+    @Bindable var vm: ModelSettingsScreenVM
+    let client: OMLXClient
+    let openCluster: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        ListGroup {
+            Row(label: String(localized: "settings.acceleration.prefill_helper.label",
+                              defaultValue: "Prefill Accelerator",
+                              comment: "Row label for choosing the Mac that helps prefill"),
+                sublabel: String(localized: "settings.acceleration.prefill_helper.sub",
+                                 defaultValue: "Another Mac runs the first layers of long prompts, so prefill finishes sooner. Decoding stays on this Mac.",
+                                 comment: "Sublabel for the Prefill Accelerator picker"),
+                warning: takeoverWarning ?? batteryWarning,
+                isLast: !vm.prefillHelperAvailable ? false : vm.prefillHelperNodeID.isEmpty && statusText == nil) {
+                if vm.prefillHelperAvailable {
+                    Popup(selection: Binding(
+                              get: { vm.prefillHelperNodeID },
+                              set: { node in
+                                  guard node != vm.prefillHelperNodeID else { return }
+                                  vm.prefillHelperNodeID = node
+                                  save()
+                              }),
+                          width: .controlWide, options: macOptions)
+                }
+            }
+            if !vm.prefillHelperAvailable {
+                FreeRow(isLast: true) {
+                    HStack(spacing: 10) {
+                        HintLine(text: String(localized: "settings.acceleration.prefill_helper.needs_cluster",
+                                              defaultValue: "In the web dashboard, turn on Global Settings > Advanced > Enable Distributed Inference on both Macs and restart oMLX, then pair a Mac in the Cluster tab.",
+                                              comment: "Hint when no Mac can be paired for the Prefill Accelerator"))
+                        Spacer(minLength: 8)
+                        Button(String(localized: "settings.acceleration.prefill_helper.open_cluster",
+                                      defaultValue: "Open Cluster Tab",
+                                      comment: "Button opening the web dashboard's Cluster tab"),
+                               action: openCluster)
+                            .buttonStyle(.omlx(.normal, size: .small))
+                    }
+                }
+            } else {
+                if !vm.prefillHelperNodeID.isEmpty {
+                    Row(label: String(localized: "settings.acceleration.prefill_helper.layers.label",
+                                      defaultValue: "Layers on the helper",
+                                      comment: "Row label for the number of layers the helper Mac runs"),
+                        sublabel: String(localized: "settings.acceleration.prefill_helper.layers.sub",
+                                         defaultValue: "Auto splits the work by the measured speed of both Macs.",
+                                         comment: "Sublabel for the Prefill Accelerator layer count"),
+                        isLast: statusText == nil) {
+                        Popup(selection: vm.bind($vm.prefillHelperLayers, save: save),
+                              width: .controlCompact, options: layerOptions)
+                    }
+                }
+                if let text = statusText {
+                    FreeRow(isLast: true) {
+                        HStack(spacing: 10) {
+                            StatusPill(status: pill, compact: true)
+                            Text(text)
+                                .font(.omlxText(11.5))
+                                .foregroundStyle(theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            actionButtons
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: vm.modelID) {
+            await vm.loadPrefillHelperCandidates(client: client)
+            var checked = false
+            while !Task.isCancelled {
+                await vm.refreshPrefillHelperStatus(client: client)
+                // A saved helper of an unloaded model: see whether its files
+                // are already there (nothing is copied).
+                if !checked, vm.prefillHelperStatus?.state == "unloaded",
+                   !vm.prefillHelperNodeID.isEmpty {
+                    checked = true
+                    await vm.prefillHelperAction("check", client: client)
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func save() {
+        Task { await vm.save(.prefillHelper, client: client) }
+    }
+
+    private var macOptions: [(String, String)] {
+        var options = [("", String(localized: "settings.acceleration.prefill_helper.off",
+                                   defaultValue: "Off",
+                                   comment: "Picker option that turns the Prefill Accelerator off"))]
+        for device in vm.prefillHelperCandidates {
+            options.append((device.nodeId, describe(device)))
+        }
+        if !vm.prefillHelperNodeID.isEmpty,
+           !vm.prefillHelperCandidates.contains(where: { $0.nodeId == vm.prefillHelperNodeID }) {
+            options.append((vm.prefillHelperNodeID, vm.prefillHelperStatus?.name ?? vm.prefillHelperNodeID))
+        }
+        return options
+    }
+
+    private func describe(_ device: PrefillHelperCandidatesDTO.Device) -> String {
+        var parts = [device.name]
+        if !device.online {
+            parts.append(String(localized: "settings.acceleration.prefill_helper.offline",
+                                defaultValue: "offline",
+                                comment: "Picker suffix for a paired Mac that does not answer"))
+        } else if device.versionOk != true {
+            parts.append(String(localized: "settings.acceleration.prefill_helper.update",
+                                defaultValue: "needs an update",
+                                comment: "Picker suffix for a paired helper that needs an update"))
+        } else if let fit = device.layersFit, fit > 0 {
+            parts.append(String(localized: "settings.acceleration.prefill_helper.fits",
+                                defaultValue: "\(fit) layers fit",
+                                comment: "Picker suffix with how many layers fit on the helper Mac"))
+        } else {
+            parts.append(String(localized: "settings.acceleration.prefill_helper.no_memory",
+                                defaultValue: "not enough memory",
+                                comment: "Picker suffix for a paired Mac without room for one layer"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var layerOptions: [(Int?, String)] {
+        [(nil, String(localized: "settings.acceleration.prefill_helper.auto",
+                      defaultValue: "Auto",
+                      comment: "Layer count option that splits by measured speed"))]
+            + vm.prefillHelperLayerChoices.map { (Optional($0), "\($0)") }
+    }
+
+    private var takeoverWarning: String? {
+        guard let device = vm.prefillHelperCandidates.first(where: { $0.nodeId == vm.prefillHelperNodeID }),
+              let lending = device.lending else { return nil }
+        let name = device.name
+        return String(localized: "settings.acceleration.prefill_helper.takes_over",
+                      defaultValue: "\(name) is helping \(lending.host ?? "another Mac") with \(lending.model ?? "another model"). Using it here stops that.",
+                      comment: "Warning when the chosen helper Mac already helps another model")
+    }
+
+    private var batteryWarning: String? {
+        let device = vm.prefillHelperCandidates.first { $0.nodeId == vm.prefillHelperNodeID }
+        guard device?.onBattery == true || vm.prefillHelperStatus?.onBattery == true else { return nil }
+        let name = device?.name ?? vm.prefillHelperStatus?.name ?? ""
+        return String(localized: "settings.acceleration.prefill_helper.battery",
+                      defaultValue: "\(name) is on battery power. Prefill drains its battery quickly.",
+                      comment: "Warning when the helper Mac runs on battery")
+    }
+
+    private var pill: StatusPill.Status {
+        switch vm.prefillHelperStatus?.state {
+        case "ready", "working": return .running
+        case "connecting", "starting", "copying", "needs_files": return .starting
+        case "offline", "stopped": return .custom(color: theme.amberDot, label: "", fillBg: true)
+        case "error": return .error
+        default: return .stopped
+        }
+    }
+
+    private var statusText: String? {
+        guard !vm.prefillHelperNodeID.isEmpty, let status = vm.prefillHelperStatus else { return nil }
+        let name = status.name ?? ""
+        let size = { (bytes: Int64?) in
+            ByteCountFormatter.string(fromByteCount: bytes ?? 0, countStyle: .file)
+        }
+        switch status.state {
+        case "connecting":
+            return String(localized: "settings.acceleration.prefill_helper.state.connecting",
+                          defaultValue: "Connecting to \(name)...",
+                          comment: "Prefill Accelerator status while connecting")
+        case "starting":
+            let layers = status.layers ?? 0
+            return String(localized: "settings.acceleration.prefill_helper.state.starting",
+                          defaultValue: "Loading \(layers) layers on \(name)...",
+                          comment: "Prefill Accelerator status while the helper loads layers")
+        case "needs_files":
+            let need = size(status.bytes), left = size(status.left)
+            if status.prompt == "make_room" {
+                let copies = (status.delete ?? [])
+                    .map { "\($0.name) (\(size($0.bytes)))" }
+                    .joined(separator: ", ")
+                return String(localized: "settings.acceleration.prefill_helper.state.make_room",
+                              defaultValue: "\(name) needs \(need) of model files. To keep 50 GB free, copying first deletes these older model copies: \(copies). \(left) stays free.",
+                              comment: "Prefill Accelerator status asking to delete older model copies on the helper Mac before copying")
+            }
+            return String(localized: "settings.acceleration.prefill_helper.state.low_space",
+                          defaultValue: "\(name) is low on disk space. Copying \(need) of model files leaves only \(left) free.",
+                          comment: "Prefill Accelerator status asking to copy model files to a nearly full helper Mac")
+        case "copying":
+            let done = size(status.done), total = size(status.bytes)
+            let text = String(localized: "settings.acceleration.prefill_helper.state.copying",
+                              defaultValue: "Copying model files to \(name): \(done) of \(total)",
+                              comment: "Prefill Accelerator status while copying files")
+            guard let seconds = status.secondsLeft else { return text }
+            let left = seconds < 90
+                ? String(localized: "settings.acceleration.prefill_helper.state.seconds_left",
+                         defaultValue: "about \(seconds) s left",
+                         comment: "Prefill Accelerator copy time left, in seconds")
+                : String(localized: "settings.acceleration.prefill_helper.state.minutes_left",
+                         defaultValue: "about \((seconds + 59) / 60) min left",
+                         comment: "Prefill Accelerator copy time left, in minutes")
+            return text + " · " + left
+        case "files_missing":
+            let held = status.held ?? 0, need = size(status.bytes)
+            return String(localized: "settings.acceleration.prefill_helper.state.files_missing",
+                          defaultValue: "\(name) needs \(need) of model files for \(held) layers. They are copied when this model loads, or copy them now.",
+                          comment: "Prefill Accelerator status when the helper Mac lacks model files before the model is loaded")
+        case "files_ready":
+            let held = status.held ?? 0
+            return String(localized: "settings.acceleration.prefill_helper.state.files_ready",
+                          defaultValue: "Model files for \(held) layers are ready on \(name). The Prefill Accelerator starts when this model is loaded.",
+                          comment: "Prefill Accelerator status after copying files before the model is loaded")
+        case "ready", "working":
+            let held = status.held ?? 0
+            var text = String(localized: "settings.acceleration.prefill_helper.state.ready",
+                              defaultValue: "Ready on \(name) with \(held) layers",
+                              comment: "Prefill Accelerator status when the helper is ready")
+            if let last = status.lastPrompt {
+                let seconds = String(format: "%.1f", last.seconds)
+                text += " · " + String(localized: "settings.acceleration.prefill_helper.state.last_prompt",
+                                       defaultValue: "last prompt \(last.tokens) tokens in \(seconds)s",
+                                       comment: "Prefill Accelerator status suffix with the last prompt timing")
+            }
+            if status.outOfMemory == true {
+                text += " · " + String(localized: "settings.acceleration.prefill_helper.state.out_of_memory",
+                                       defaultValue: "ran out of GPU memory for a prompt",
+                                       comment: "Prefill Accelerator status suffix after a prompt went past the helper's GPU memory and ran on this Mac")
+            }
+            return text
+        case "offline":
+            let reason = status.reason ?? ""
+            return String(localized: "settings.acceleration.prefill_helper.state.offline",
+                          defaultValue: "\(name) is unreachable (\(reason)). Retrying.",
+                          comment: "Prefill Accelerator status while the helper is unreachable")
+        case "stopped":
+            return status.reason.map { $0 + "." } ?? String(
+                localized: "settings.acceleration.prefill_helper.state.stopped",
+                defaultValue: "Stopped.",
+                comment: "Prefill Accelerator status after Stop")
+        case "error":
+            return status.reason ?? ""
+        case "unloaded":
+            return String(localized: "settings.acceleration.prefill_helper.state.unloaded",
+                          defaultValue: "Starts when this model is loaded.",
+                          comment: "Prefill Accelerator status while the model is not loaded")
+        default:
+            return nil
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        let state = vm.prefillHelperStatus?.state ?? ""
+        if state == "needs_files" {
+            Button(vm.prefillHelperStatus?.prompt == "make_room"
+                   ? String(localized: "settings.acceleration.prefill_helper.delete_and_copy",
+                            defaultValue: "Delete and Copy",
+                            comment: "Button that deletes older model copies on the helper Mac, then copies model files")
+                   : String(localized: "settings.acceleration.prefill_helper.copy_anyway",
+                            defaultValue: "Copy Anyway",
+                            comment: "Button that copies model files to a nearly full helper Mac")) {
+                Task { await vm.prefillHelperAction("copy", client: client) }
+            }
+            .buttonStyle(.omlx(.primary, size: .small))
+            .disabled(vm.prefillHelperBusy)
+        }
+        if state == "files_missing" {
+            Button(String(localized: "settings.acceleration.prefill_helper.copy_now",
+                          defaultValue: "Copy Files Now",
+                          comment: "Button that copies model files to the helper Mac before the model is loaded")) {
+                save()
+            }
+            .buttonStyle(.omlx(.normal, size: .small))
+            .disabled(vm.prefillHelperBusy)
+        }
+        if ["offline", "error", "stopped"].contains(state) {
+            Button(state == "stopped"
+                   ? String(localized: "settings.acceleration.prefill_helper.start",
+                            defaultValue: "Start Again",
+                            comment: "Button that restarts a stopped helper")
+                   : String(localized: "settings.acceleration.prefill_helper.retry",
+                            defaultValue: "Retry",
+                            comment: "Button that retries starting the helper")) {
+                Task { await vm.prefillHelperAction("retry", client: client) }
+            }
+            .buttonStyle(.omlx(.normal, size: .small))
+            .disabled(vm.prefillHelperBusy)
+        }
+        if ["connecting", "needs_files", "copying", "starting", "ready", "working", "offline"].contains(state) {
+            Button(String(localized: "settings.acceleration.prefill_helper.stop",
+                          defaultValue: "Stop",
+                          comment: "Button that stops the helper")) {
+                Task { await vm.prefillHelperAction("stop", client: client) }
+            }
+            .buttonStyle(.omlx(.normal, size: .small))
+            .disabled(vm.prefillHelperBusy)
+        }
     }
 }
 
@@ -2004,7 +2395,7 @@ private struct AccelerationSection: View {
                     sublabel: String(localized: "settings.acceleration.ced_prefill.sub",
                                      defaultValue: "Improves prefill speed by approximately 74–79% in tested configurations. Uses the model’s Causal Encoder–Decoder architecture to reduce decoder prefill computation.",
                                      comment: "Sublabel for the DeepSeek V4.1 CED prefill toggle"),
-                    isLast: !vm.isQwen4Exp && !vm.showsQwenOqA8) {
+                    isLast: !vm.isQwen4Exp && !vm.showsA8Prefill) {
                     RowSwitch(isOn: vm.bind($vm.deepseekV41CedPrefillEnabled, save: {
                         Task { await vm.save(.deepseekV41CedPrefill, client: client) }
                     }))
@@ -2015,27 +2406,29 @@ private struct AccelerationSection: View {
                                   defaultValue: "Qwen4 Extended Fused Decode",
                                   comment: "Row label for the Qwen4 extended fused decode toggle"),
                     sublabel: String(localized: "settings.acceleration.qwen4_wide_decode.sub",
-                                     defaultValue: "Speeds up decode on Qwen4 oQ2.5e, oQ2.7e, oQ6e, oQ8e and 8-bit community models (about 3-6% on an 8-bit model, up to 1.5 GiB more memory). No effect on oQ3e to oQ4e or fp16 builds, and little effect with Lightning MTP on.",
+                                     defaultValue: "Speeds up decode on Qwen4 oQ8e and other GDN layouts, such as some older oQ downloads and community models (up to 1.5 GiB more memory). No effect on current oQ2.5e to oQ6e or fp16 builds, and little effect with Lightning MTP on.",
                                      comment: "Sublabel for the Qwen4 extended fused decode toggle"),
-                    isLast: !vm.showsQwenOqA8) {
+                    isLast: !vm.showsA8Prefill) {
                     RowSwitch(isOn: vm.bind($vm.qwen4GdnDecodeWideProj, save: {
                         Task { await vm.save(.qwen4GdnDecodeWideProj, client: client) }
                     }))
                 }
             }
-            // The oQ A8 rows do not depend on an ANE backend: Qwen3.8
-            // Flash-Next has none, but still supports oQ A8.
-            if vm.showsQwenOqA8 {
+            // The A8 rows do not depend on an ANE backend, which several A8 families lack.
+            if vm.showsA8Prefill {
                 Row(label: String(localized: "settings.experimental.qwen_oq_a8.label",
-                                  defaultValue: "Qwen INT8 Activation Prefill",
+                                  defaultValue: "INT8 Activation Prefill",
                                   comment: "Row label for the oQ INT8-activation prefill kernels"),
-                    sublabel: qwenOqA8Sublabel,
-                    isLast: !vm.qwen35OqA8Enabled) {
-                    RowSwitch(isOn: vm.bindProfile($vm.qwen35OqA8Enabled))
-                        .disabled(vm.qwen35OqA8ConflictReason != nil)
-                        .help(vm.qwen35OqA8ConflictReason ?? "")
+                    sublabel: a8PrefillSublabel,
+                    warning: String(localized: "settings.experimental.qwen_oq_a8.quality_warning",
+                                    defaultValue: "May reduce quality",
+                                    comment: "Warning on the INT8 prefill row: INT8 activations can lower output quality"),
+                    isLast: !vm.a8PrefillEnabled) {
+                    RowSwitch(isOn: vm.bindProfile($vm.a8PrefillEnabled))
+                        .disabled(vm.a8PrefillConflictReason != nil)
+                        .help(vm.a8PrefillConflictReason ?? "")
                 }
-                if vm.qwen35OqA8Enabled {
+                if vm.a8PrefillEnabled {
                     Row(label: String(localized: "settings.experimental.qwen_oq_a8.min_tokens.label",
                                       defaultValue: "Minimum Prompt Tokens",
                                       comment: "Row label for the oQ A8 minimum prompt length"),
@@ -2043,7 +2436,7 @@ private struct AccelerationSection: View {
                                          defaultValue: "Shorter prompts stay on the existing path, where the activation-quantization pass costs more than the faster matmul saves.",
                                          comment: "Sublabel explaining the oQ A8 minimum prompt length"),
                         isLast: true) {
-                        TextInput(text: vm.bindProfile($vm.qwen35OqA8MinTokens),
+                        TextInput(text: vm.bindProfile($vm.a8PrefillMinTokens),
                                   placeholder: "128", mono: true,
                                   isNumeric: true, range: 1...262_144,
                                   step: 64, width: .controlCompact)
@@ -2054,14 +2447,20 @@ private struct AccelerationSection: View {
     }
 
     private var hasFamilyRows: Bool {
-        vm.isDeepseekV41 || vm.isQwen4Exp || vm.showsQwenOqA8
+        vm.isDeepseekV41 || vm.isQwen4Exp || vm.showsA8Prefill
     }
 
-    private var qwenOqA8Sublabel: String {
-        if let reason = vm.qwen35OqA8ConflictReason { return reason }
-        return String(localized: "settings.experimental.qwen_oq_a8.sub",
-                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, and routed expert gate/up projections on Qwen3.8 Flash-Next. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
+    private var a8PrefillSublabel: String {
+        if let reason = vm.a8PrefillConflictReason { return reason }
+        let text = String(localized: "settings.experimental.qwen_oq_a8.sub",
+                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, and the expert and attention projections of DeepSeek V4.1 and MiniMax M3. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
                       comment: "Sublabel describing the oQ INT8-activation prefill kernels")
+        guard vm.model?.a8PrefillSupported != true, !vm.prefillHelperNodeID.isEmpty else {
+            return text
+        }
+        return text + " " + String(localized: "settings.experimental.qwen_oq_a8.helper_only",
+                                   defaultValue: "This Mac has no INT8 tensor units, so only the layers on the Prefill Accelerator Mac use INT8 activations.",
+                                   comment: "Added to the INT8 prefill sublabel when only the Prefill Accelerator Mac can run it")
     }
 
     private var mtpToggleDisabled: Bool {
@@ -2153,7 +2552,7 @@ private struct ExperimentalSection: View {
                 }
             }
             if vm.model?.anePrefillBackend != nil {
-                if vm.isQwenOqA8Model {
+                if vm.isA8PrefillModel {
                     Row(label: String(localized: "settings.experimental.qwen_ane.label",
                                       defaultValue: "Qwen ANE Prefill",
                                       comment: "Row label for private Qwen ANE/GPU prefill acceleration"),
@@ -2440,6 +2839,27 @@ private struct ExperimentalSection: View {
                 }
             }
 
+            if vm.loopcdSupported {
+                Row(label: String(localized: "settings.experimental.loopcd.label",
+                                  defaultValue: "LoopCD",
+                                  comment: "Row label for the LoopCD toggle"),
+                    sublabel: String(localized: "settings.experimental.loopcd.sub",
+                                     defaultValue: "Contrast the last loop pass with the first to choose tokens. Can improve answers, but is slower and uses more memory.",
+                                     comment: "Sublabel describing LoopCD")) {
+                    RowSwitch(isOn: vm.bindProfile($vm.loopcdEnabled))
+                }
+                if vm.loopcdEnabled {
+                    Row(label: String(localized: "settings.experimental.loopcd.skip_thinking.label",
+                                      defaultValue: "Exclude Thinking Blocks",
+                                      comment: "Row label for the toggle that keeps LoopCD out of thinking blocks"),
+                        sublabel: String(localized: "settings.experimental.loopcd.skip_thinking.sub",
+                                         defaultValue: "Apply LoopCD only to the answer and tool calls. Recommended by its authors for coding agents.",
+                                         comment: "Sublabel for the toggle that keeps LoopCD out of thinking blocks")) {
+                        RowSwitch(isOn: vm.bindProfile($vm.loopcdSkipThinking))
+                    }
+                }
+            }
+
             // SpecPrefill
             Row(label: String(localized: "settings.experimental.specprefill.label",
                               defaultValue: "SpecPrefill",
@@ -2630,5 +3050,125 @@ enum SamplingValidator {
         }
         if let msg = check(v) { return .failure(.init(message: msg)) }
         return .success(v)
+    }
+}
+
+// MARK: - GPU power limit guide
+
+/// M5 Max measurements that show what a GPU power limit costs and saves.
+/// Shared by the model settings and Ask AI rows.
+struct GPUPowerGuide: View {
+    static var unsupportedText: String {
+        String(localized: "settings.gpu_power_guide.unsupported",
+               defaultValue: "This Mac's GPU does not support a power limit.",
+               comment: "Shown instead of the GPU power limit description when the GPU rejects a power cap")
+    }
+
+    /// Limit, answer speed, energy per token, prompt speed.
+    private static let rows: [(String, String, String, String)] = [
+        ("30-40 W", "0%", "0%", "-14 ~ -30%"),
+        ("20 W", "-3 ~ -4%", "-11 ~ -12%", "-38 ~ -44%"),
+        ("15 W", "-6 ~ -7%", "-25 ~ -29%", "-49 ~ -53%"),
+        ("10 W", "-14 ~ -18%", "-37 ~ -43%", "-59 ~ -64%"),
+        ("5 W", "-36 ~ -48%", "-49 ~ -52%", "-75 ~ -78%"),
+        ("2 W", "-67 ~ -78%", "-47 ~ -52%", "-90 ~ -91%"),
+    ]
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(String(localized: "settings.gpu_power_guide.title",
+                        defaultValue: "Measured on M5 Max (other chips differ)",
+                        comment: "Title of the GPU power limit guide popover"))
+                .font(.omlxText(DesignTokens.FontSize.callout, weight: .semibold))
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                GridRow {
+                    Text(String(localized: "settings.gpu_power_guide.limit",
+                                defaultValue: "Limit",
+                                comment: "GPU power guide column: the power limit"))
+                    Text(String(localized: "settings.gpu_power_guide.answer",
+                                defaultValue: "Answer speed",
+                                comment: "GPU power guide column: change in token generation speed"))
+                    Text(String(localized: "settings.gpu_power_guide.energy",
+                                defaultValue: "Energy per token",
+                                comment: "GPU power guide column: change in energy used per generated token"))
+                    Text(String(localized: "settings.gpu_power_guide.prompt",
+                                defaultValue: "Prompt speed",
+                                comment: "GPU power guide column: change in prompt processing speed"))
+                }
+                .foregroundStyle(theme.textSecondary)
+                GridRow {
+                    Text(String(localized: "settings.gpu_power_guide.none",
+                                defaultValue: "No limit",
+                                comment: "GPU power guide row for running without a power limit"))
+                    Text(verbatim: "GPU 23-27 W")
+                    Text(verbatim: "-")
+                    Text(verbatim: "GPU 67-76 W")
+                }
+                ForEach(Self.rows, id: \.0) { row in
+                    GridRow {
+                        Text(verbatim: row.0)
+                        Text(verbatim: row.1)
+                        Text(verbatim: row.2)
+                        Text(verbatim: row.3)
+                    }
+                }
+            }
+            .font(.omlxText(DesignTokens.FontSize.subheadline).monospacedDigit())
+            Text(String(localized: "settings.gpu_power_guide.note",
+                        defaultValue: "30 W or more barely changes answer speed. Below 5 W, energy per token stops falling and answers only get slower. The minimum is 2 W. Other requests and apps also slow down while the limit is active. Benchmarks run without it.",
+                        comment: "Footnote of the GPU power limit guide popover"))
+                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(width: 400, alignment: .leading)
+    }
+}
+
+struct GPUPowerGuideButton: View {
+    @State private var isShown = false
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        Button {
+            isShown.toggle()
+        } label: {
+            Image(systemName: "info.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.textSecondary)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(String(localized: "settings.gpu_power_guide.button",
+                     defaultValue: "How much does a limit save?",
+                     comment: "Tooltip on the info button that opens the GPU power limit guide"))
+        .popover(isPresented: $isShown, arrowEdge: .bottom) {
+            GPUPowerGuide()
+        }
+    }
+}
+
+/// Shown under a benchmark model picker: benchmarks never take a model's
+/// GPU power limit, so their numbers are full-power numbers.
+struct GPUPowerBenchNotice: View {
+    let model: ModelDTO?
+
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        if let watts = model?.settings?.gpuPowerLimitW, watts > 0 {
+            FreeRow {
+                Label(String(localized: "bench.gpu_power_limit_note",
+                             defaultValue: "This model's \(watts) W GPU power limit does not apply to benchmarks.",
+                             comment: "Note under a benchmark model picker when the model has a GPU power limit; placeholder is the watt value"),
+                      systemImage: "info.circle")
+                    .font(.omlxText(DesignTokens.FontSize.callout))
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }

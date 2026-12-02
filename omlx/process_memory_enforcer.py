@@ -45,6 +45,7 @@ from .utils.image import clear_image_decode_cache
 from .utils.metal_sync import unreleased_graphics_bytes
 from .utils.proc_memory import (
     get_graphics_footprint,
+    get_graphics_footprint_compressed,
     get_phys_footprint,
     release_free_malloc_memory,
 )
@@ -145,6 +146,10 @@ def _spend(ledger: deque[list[float]], amount: float) -> float:
         if ledger[0][1] <= 0:
             ledger.popleft()
     return amount
+
+
+# Re-reading the Metal cap shells out to sysctl, so do it at most this often.
+_METAL_CAP_RESAMPLE_INTERVAL_S = 60.0
 
 
 def _format_gb(b: int) -> str:
@@ -487,9 +492,8 @@ class ProcessMemoryEnforcer:
         # or the call failed). Used by the admin dashboard to surface a
         # warning when the kernel iogpu.wired_limit_mb is below this.
         self._metal_wired_limit_request: int = 0
-        # Cached Metal cap used by the background poll loop. Reading the Apple
-        # default cap falls back to mx.device_info(), so keep it out of active
-        # decode ticks once the enforcer is running.
+        # Cached Metal cap. The poll loop re-reads it at most every
+        # _METAL_CAP_RESAMPLE_INTERVAL_S.
         self._effective_metal_cap_bytes: int | None = None
         # Last (time, oMLX usage, free + inactive) a dynamic ceiling read saw.
         self._last_release_sample: tuple[float, int, int] | None = None
@@ -497,6 +501,8 @@ class ProcessMemoryEnforcer:
         self._release_credits: deque[list[float]] = deque()
         # [expires_at, bytes] of free-memory rises seen before their release.
         self._early_free_rises: deque[list[float]] = deque()
+        # Monotonic time of the last poll-loop re-read of the Metal cap.
+        self._metal_cap_resampled_at: float = 0.0
         # Engine types we've already complained about in
         # ``_propagate_memory_limit``'s "scheduler unreachable" path.
         # Prevents the per-poll warning from spamming logs while keeping
@@ -866,6 +872,8 @@ class ProcessMemoryEnforcer:
         graphics = get_graphics_footprint()
         if graphics <= 0:
             return 0
+        # Compressed Metal pages leave the graphics ledger but stay in phys.
+        graphics += get_graphics_footprint_compressed()
         return max(0, get_phys_footprint() - graphics)
 
     def get_final_ceiling(self) -> int:
@@ -1047,7 +1055,7 @@ class ProcessMemoryEnforcer:
         return self._over_ceiling_polls >= _EMERGENCY_OVER_CEILING_POLLS
 
     def _refresh_effective_metal_cap_bytes(self) -> int:
-        """Refresh the cached effective Metal cap outside the poll hot path."""
+        """Re-read the effective Metal cap into the cache."""
         self._effective_metal_cap_bytes = get_effective_metal_cap_bytes()
         return self._effective_metal_cap_bytes
 
@@ -1056,6 +1064,21 @@ class ProcessMemoryEnforcer:
         if self._effective_metal_cap_bytes is None:
             return self._refresh_effective_metal_cap_bytes()
         return self._effective_metal_cap_bytes
+
+    def _resample_metal_cap_if_due(self) -> None:
+        """Re-sample the cached Metal cap so a runtime sysctl raise lands (#4849)."""
+        now = time.monotonic()
+        if now - self._metal_cap_resampled_at < _METAL_CAP_RESAMPLE_INTERVAL_S:
+            return
+        self._metal_cap_resampled_at = now
+        previous = self._effective_metal_cap_bytes
+        current = self._refresh_effective_metal_cap_bytes()
+        if previous and current and current != previous:
+            logger.info(
+                "Memory guard: kernel Metal cap changed at runtime, %s -> %s",
+                _format_gb(previous),
+                _format_gb(current),
+            )
 
     def _has_active_requests(self) -> bool:
         """Best-effort active-request detection without touching MLX."""
@@ -1729,6 +1752,9 @@ class ProcessMemoryEnforcer:
         """
         # Always propagate so the scheduler sees the latest ceiling /
         # admission_paused, even when usage stays below the soft mark.
+        if self._prefill_memory_guard:
+            # Re-read first so a changed cap reaches the schedulers in this tick.
+            self._resample_metal_cap_if_due()
         self._propagate_memory_limit()
 
         ceiling = self._get_hard_limit_bytes()
