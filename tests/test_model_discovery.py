@@ -2666,6 +2666,24 @@ class TestGgufDiscovery:
                 Path(model.model_path) / "split" / name
             ).resolve() == repo / "Q4-PLE8" / name
 
+    def test_split_variant_links_the_projector_beside_the_weights(
+        self, tmp_path, write_gguf
+    ):
+        repo = tmp_path / "models" / "ukisai" / "Swift-GGUF"
+        for index in (1, 2):
+            write_gguf(
+                repo / "Q8_0" / f"S-Q8_0-{index:05d}-of-00002.gguf",
+                {"general.architecture": "qwen4exp"},
+            )
+        write_gguf(repo / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+
+        (folder,) = models.values()
+        assert (
+            Path(folder.model_path) / "split" / "mmproj-BF16.gguf"
+        ).resolve() == repo / "mmproj-BF16.gguf"
+
     @pytest.mark.parametrize(
         "names",
         [

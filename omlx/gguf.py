@@ -82,7 +82,7 @@ _HF_MODEL_TYPES = {
 CONFIG_FILE = "config.json"
 _CHAT_TEMPLATE_FILE = "chat_template.jinja"
 _GENERATION_CONFIG_FILE = "generation_config.json"
-_FOLDER_LAYOUT = 6
+_FOLDER_LAYOUT = 7
 
 # The qwen35 pre-tokenizer: Qwen2's letter class extended to combining
 # marks, then byte-level BPE.
@@ -702,6 +702,10 @@ def prepare_model_folder(model: GgufModel, root: Path) -> Path:
         link.symlink_to(part.resolve())
     for path in model.projectors:
         (partial / path.name).symlink_to(path.resolve())
+        # Splash finds the projector beside the weights: for a split model
+        # the weights are under split/, so the link must be there too.
+        if len(model.parts) > 1:
+            (partial / SPLIT_VARIANT / path.name).symlink_to(path.resolve())
     (partial / CONFIG_FILE).write_text(json.dumps(config, indent=2))
     template = metadata.get("tokenizer.chat_template")
     if isinstance(template, str) and template.strip():
