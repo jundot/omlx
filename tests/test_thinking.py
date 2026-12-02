@@ -2,8 +2,13 @@
 """Tests for thinking/reasoning content parser."""
 
 import pytest
+from types import SimpleNamespace
 
-from omlx.api.thinking import ThinkingParser, extract_thinking
+from omlx.api.thinking import (
+    ThinkingParser,
+    extract_thinking,
+    leading_thinking_only,
+)
 
 class TestExtractThinking:
     """Tests for non-streaming extract_thinking()."""
@@ -537,3 +542,17 @@ def test_prompt_opened_complete_text_matches_stream(text, truncated):
     assert (
         extract_thinking(text, truncated=truncated, start_in_thinking=True) == streamed
     )
+
+
+def test_leading_thinking_only_covers_single_block_families():
+    # MiniMax M3 marks itself through its think tag.
+    assert leading_thinking_only(SimpleNamespace(think_start="<mm:think>"))
+    # Qwen-family templates render one leading think block per turn, so
+    # think tags quoted later in the answer must stay content (#5714).
+    for model_type in ("qwen3", "qwen3_moe", "qwen3_next", "qwen3_8_flash_next"):
+        assert leading_thinking_only(SimpleNamespace(), model_type)
+    # Channel-protocol and interleaved-thinking families keep multi-block
+    # extraction.
+    for model_type in ("muse_glimmer", "glm5_next", "deepseek_v4", None):
+        assert not leading_thinking_only(SimpleNamespace(), model_type)
+    assert not leading_thinking_only(SimpleNamespace(think_start="<think>"))

@@ -5523,6 +5523,7 @@ async def create_chat_completion(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    model_type=getattr(engine, "model_type", None),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -6463,7 +6464,10 @@ def _render_chat_prompt_for_thinking_detection(
 
 
 def _leading_thinking_only(engine: BaseEngine) -> bool:
-    return leading_thinking_only(getattr(engine, "tokenizer", None))
+    return leading_thinking_only(
+        getattr(engine, "tokenizer", None),
+        getattr(engine, "model_type", None),
+    )
 
 
 def _chat_prompt_opens_thinking(
@@ -6601,6 +6605,7 @@ def _nonstream_recovery_text(
     output: GenerationOutput,
     tokenizer: object,
     tools: object,
+    model_type: str | None = None,
 ) -> tuple[str | None, bool]:
     """Return (recovered answer, withheld_payload).
 
@@ -6619,7 +6624,7 @@ def _nonstream_recovery_text(
     _, generated = extract_thinking(
         output.text or "",
         truncated=output.finish_reason == "length",
-        leading_only=leading_thinking_only(tokenizer),
+        leading_only=leading_thinking_only(tokenizer, model_type),
     )
     probe = ToolCallStreamFilter(tokenizer, tools=tools)
     probe.feed(generated)
@@ -8352,6 +8357,7 @@ async def create_anthropic_message(
                     output,
                     engine.tokenizer,
                     internal_tools,
+                    model_type=getattr(engine, "model_type", None),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -9181,6 +9187,7 @@ async def create_response(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    model_type=getattr(engine, "model_type", None),
                 )
                 if recovered is not None:
                     cleaned_text = recovered

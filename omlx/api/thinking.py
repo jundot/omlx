@@ -102,15 +102,25 @@ def _think_end_token_ids(tokenizer) -> list[int] | None:
     return None
 
 
-def leading_thinking_only(tokenizer) -> bool:
+# Model families whose chat template wraps each turn's reasoning in one
+# leading think block, so think tags later in the output are answer text
+# (prefix match on config ``model_type``).
+_LEADING_THINKING_MODEL_TYPES = ("qwen",)
+
+
+def leading_thinking_only(tokenizer, model_type: str | None = None) -> bool:
     """Whether the model only thinks in one block at the start of its output.
 
     MiniMax M3 wraps the reasoning of a turn in one ``<mm:think>`` block
     before the response and starts a new turn to think again, so a think tag
     later in the output is text the model wrote (code that handles such tags,
-    for example), not a reasoning boundary.
+    for example), not a reasoning boundary. Qwen-family models follow the
+    same contract through the standard ``<think>`` tag.
     """
-    return _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG
+    if _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG:
+        return True
+    family = (model_type or "").replace("-", "_").lower()
+    return family.startswith(_LEADING_THINKING_MODEL_TYPES)
 
 
 def prompt_opens_thinking(
