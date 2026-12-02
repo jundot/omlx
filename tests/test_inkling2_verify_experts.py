@@ -178,6 +178,32 @@ def test_both_code_decodes_keep_gather_qmm_bits(table, dtype, fmt, inter, monkey
         verify_experts._kernel.cache_clear()
 
 
+@pytest.mark.parametrize("table", [True, False], ids=["threadgroup", "plain"])
+@pytest.mark.parametrize(
+    "fmt, hidden, inter, dtype",
+    [
+        ("nvfp4", 2304, 1152, mx.bfloat16),
+        ("nvfp4", 1024, 1152, mx.float16),
+        ("mxfp8", 1024, 1120, mx.bfloat16),
+    ],
+    ids=["nvfp4", "nvfp4-fast-f16", "mxfp8"],
+)
+def test_grouped_pairs_keep_gather_qmm_bits(
+    table, fmt, hidden, inter, dtype, monkeypatch
+):
+    monkeypatch.setattr(verify_experts, "_threadgroup_table", lambda: table)
+    verify_experts._kernel.cache_clear()
+    try:
+        mod = _experts(hidden, inter, fmt)
+        x, inds, weights = _block(verify_experts.GROUP_ROWS * 2, hidden, 19, dtype)
+        z, _ = _armed(mod, x, inds, weights)
+        monkeypatch.setattr(verify_experts, "supported", lambda proj, dt: False)
+        ref, _ = mod.unreduced(x, inds, weights)
+        assert mx.array_equal(z, ref)
+    finally:
+        verify_experts._kernel.cache_clear()
+
+
 # 40 experts, 4 per row: 3 rows run unsorted, 39 rows sorted, both one pair
 # at a time in gather_qmm (under four pairs per expert).
 @pytest.mark.parametrize("rows", [3, 39])
@@ -213,6 +239,22 @@ def _affine_experts(bits, dtype):
         q, s, b = mx.quantize(w, group_size=64, bits=bits)
         proj.weight, proj.scales, proj.biases = q, s.astype(dtype), b.astype(dtype)
     return mod
+
+
+@pytest.mark.parametrize("rows", [4, 16])
+def test_affine_verify_rows_keep_their_decode_step_bits(rows, monkeypatch):
+    mod = _affine_experts(4, mx.bfloat16)
+    calls = _count_gathers(monkeypatch)
+    x, inds, weights = _block(rows, 2304, 17, mx.bfloat16)
+    z, _ = _armed(mod, x, inds, weights)
+    alone = mx.concatenate(
+        [
+            mod.unreduced(x[r : r + 1], inds[r : r + 1], weights[r : r + 1])[0]
+            for r in range(rows)
+        ]
+    )
+    assert len(calls) == 2
+    assert mx.array_equal(z, alone)
 
 
 def _prefill_block(dtype):
