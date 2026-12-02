@@ -1511,13 +1511,14 @@ class TestGrammarCompilerLazyInit:
         engine = BatchedEngine(model_name="test-model")
         engine._model = SimpleNamespace(config={"model_type": "k2_horizon"})
         engine._tokenizer = object()
+        engine._engine = MagicMock()
 
         sentinel = object()
         calls: list[int] = []
         results: list[Any] = []
         start = threading.Barrier(8)
 
-        def fake_create(tokenizer, model, cache_limit_bytes=-1):
+        def fake_create(tokenizer, model, **kwargs):
             calls.append(1)
             time.sleep(0.05)
             return sentinel
@@ -1547,8 +1548,13 @@ class TestGrammarCompilerLazyInit:
         engine = BatchedEngine(model_name="test-model")
         engine._model = SimpleNamespace(config={"model_type": model_type})
         engine._tokenizer = object()
+        engine._engine = MagicMock()
+        stop_tokens = engine._engine.engine.scheduler._get_stop_tokens.return_value
 
         with patch("omlx.api.grammar.create_grammar_compiler") as create:
             assert engine.grammar_compiler is create.return_value
 
-        assert create.call_args.kwargs == {"cache_limit_bytes": limit}
+        assert create.call_args.kwargs == {
+            "stop_token_ids": stop_tokens,
+            "cache_limit_bytes": limit,
+        }

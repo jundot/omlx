@@ -1930,7 +1930,9 @@ class VLMBatchedEngine(BaseEngine):
             from ..api.grammar import create_grammar_compiler
 
             self._grammar_compiler = create_grammar_compiler(
-                self._tokenizer, self._vlm_model
+                self._tokenizer,
+                self._vlm_model,
+                stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
             )
             logger.info("GrammarCompiler initialized for %s", self._model_name)
         except Exception:

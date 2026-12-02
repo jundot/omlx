@@ -999,9 +999,31 @@ class TestCreateGrammarCompiler:
         xgr = pytest.importorskip("xgrammar")
         info = xgr.TokenizerInfo([f"<tok_{i}>" for i in range(8)])
         with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-            compiler = create_grammar_compiler(object(), SimpleNamespace())
+            compiler = create_grammar_compiler(
+                object(), SimpleNamespace(), stop_token_ids={_STOP_TOKEN_ID}
+            )
 
         assert compiler.cache_limit_bytes == GRAMMAR_CACHE_LIMIT_BYTES
+
+    def test_completed_grammar_allows_every_stop_token(self):
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [f"<tok_{i}>" for i in range(8)]
+        vocab[5] = "ok"
+
+        def from_huggingface(tokenizer, **kwargs):
+            return xgr.TokenizerInfo(vocab, stop_token_ids=kwargs["stop_token_ids"])
+
+        with patch.object(xgr.TokenizerInfo, "from_huggingface", from_huggingface):
+            compiler = create_grammar_compiler(
+                object(), SimpleNamespace(), stop_token_ids={2, 3}
+            )
+        proc = GrammarConstraintProcessor(
+            compiler.compile_grammar('root ::= "ok"'), len(vocab)
+        )
+
+        proc.accept_token(5)
+        logits = proc(mx.array([]), mx.zeros((1, len(vocab))))
+        assert logits[0, 2:4].tolist() == [0, 0]
 
 
 # =========================================================================

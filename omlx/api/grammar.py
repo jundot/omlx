@@ -38,7 +38,7 @@ GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
 
 
 def create_grammar_compiler(
-    tokenizer, model, *, cache_limit_bytes=GRAMMAR_CACHE_LIMIT_BYTES
+    tokenizer, model, *, stop_token_ids, cache_limit_bytes=GRAMMAR_CACHE_LIMIT_BYTES
 ):
     """Create an xgrammar GrammarCompiler for the given tokenizer and model.
 
@@ -52,7 +52,7 @@ def create_grammar_compiler(
 
     hf_tokenizer = unwrap_tokenizer(tokenizer)
     vocab_size = resolve_vocab_size(model)
-    kwargs = {}
+    kwargs = {"stop_token_ids": sorted(stop_token_ids)}
     if vocab_size is not None:
         kwargs["vocab_size"] = vocab_size
 
