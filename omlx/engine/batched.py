@@ -883,6 +883,9 @@ class BatchedEngine(BaseEngine):
                         released,
                         programs,
                     )
+            except asyncio.CancelledError:
+                # Finish teardown and close first, as _close_engine_core does.
+                cancelled = True
             except Exception:
                 # ANE is optional; a release failure must not prevent the
                 # normal wrapper teardown from clearing all other references.
@@ -912,7 +915,7 @@ class BatchedEngine(BaseEngine):
         # wrapper still held would survive it (same order as VLMBatchedEngine).
         if engine and getattr(engine, "engine", None) is not None:
             try:
-                cancelled = await _close_engine_core(engine.engine)
+                cancelled = await _close_engine_core(engine.engine) or cancelled
             except Exception as e:
                 logger.warning(f"Error closing engine: {e}")
         logger.info("BatchedEngine stopped")
