@@ -82,10 +82,11 @@ _SELECT_SOURCE = """
     threadgroup int pred_tg;
     if (sg == 0 && lane == 0)
         pred_tg = anchors[b];
-    float temp = params[b * 4 + 0];
-    float top_p = params[b * 4 + 1];
-    int top_k = int(params[b * 4 + 2]);
-    float min_p = params[b * 4 + 3];
+    float temp = params[b * 5 + 0];
+    float top_p = params[b * 5 + 1];
+    int top_k = int(params[b * 5 + 2]);
+    float min_p = params[b * 5 + 3];
+    float post_softcap = params[b * 5 + 4];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int p = 0; p < P; ++p) {
         int row = int(b) * P + p;
@@ -100,8 +101,12 @@ _SELECT_SOURCE = """
             acc += float(pc[d]) * float(pj[d]) * float(sc[d]);
         }
         acc = simd_sum(acc);
-        if (lane == 0)
-            scores[sg] = float(unary[row * C + int(sg)]) + acc;
+        if (lane == 0) {
+            float score = float(unary[row * C + int(sg)]) + acc;
+            if (post_softcap > 0.0f)
+                score = post_softcap * tanh(score / post_softcap);
+            scores[sg] = score;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
             bool live = int(lane) < C;
