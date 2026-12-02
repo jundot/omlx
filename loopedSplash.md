@@ -184,6 +184,8 @@ Slice B2 - role-mapping + folds in `mapping.py`: header roles -> adapter
 
 Slice C - loop host in the qwen4 forward: a `layer_schedule()`-style visit
   list, per-pass isolated caches. Only after B. Checkpoint required.
+  Done so far (checkpoint-free, on Mac): C1 schedule (27) + C2 materialize (5).
+  Remaining C: the forward host itself (needs the vendored `Qwen4ExpTextModel`).
 
 Slice D - settings/engine wiring: the `loop_adapter_enabled` flag (default off,
   loopcd pattern) + `loop_adapter_path`/passes/omega, family guard (qwen4_exp
@@ -202,3 +204,24 @@ build on the same adapter.
 This sandbox runs no Python (Apple `python3` fails on a blocked `libxcrun`).
 Tests therefore run on the Mac (`pytest tests/test_qwen4_loop_*.py`). The math
 is deterministic and constructively faithful to the Metal kernels.
+
+## b_eff fold is per-application, not per-weight-layer (open, must verify vs
+## LoopedQwen4Exp.cpp before writing the host)
+
+Splash folds `b_eff` **per application**: a core weight layer visited on pass p
+uses `b_eff` gated by that visit's `pass_index` and remaining-pass index, so a
+layer has up to T distinct effective B matrices across the run. MLX holds one
+shared weight tensor per weight layer across all its visits, so the host cannot
+just fold once at load. Two viable strategies, both requiring the exact
+pass/rem semantics from the .cpp (NOT yet verified, so left to the host):
+
+1. Fold `b_eff` on demand inside the loop per application (schedule supplies
+   `(pass_index, rem_index)`); `CoreLoRA.b_eff(alpha, p, r)` already supports it.
+   Cheapest memory, one dot per visit.
+2. Materialize T folded copies per layer and index by pass. More memory, one
+   dot per visit, simplest host indexing.
+
+`materialize.py` deliberately stages raw `lora_b` + gate deltas instead of a
+single `b_eff` for the gated core so the host can choose; only the ungated coda
+(has no pass/rem dependence) is pre-folded. Do not fix this strategy until the
+.cpp pass/rem index is read.
