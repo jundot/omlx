@@ -283,9 +283,8 @@ def test_finish_of_the_longest_row_drops_the_padding_in_place(backend):
     equal(a, b)
 
 
-def test_held_extract_does_not_make_the_padding_drop_copy_the_bank(backend):
-    """The prefix cache holds a finished row's extract while the batch filters."""
-    stock, patched = backend
+def test_held_extract_does_not_make_the_padding_drop_copy_the_bank():
+    stock, patched = pristine(lm_cache), lm_cache
 
     def rows(module):
         out = []
@@ -301,7 +300,6 @@ def test_held_extract_does_not_make_the_padding_drop_copy_the_bank(backend):
 
     a, b = rows(stock), rows(patched)
     expected, held = arrays(a.extract(1)), arrays(b.extract(1))
-    # The longest row finishes; the survivor drops its 41 columns of padding.
     a.filter([0])
     mx.eval(a.keys, a.values, b.keys, b.values, expected, held)
     gc.collect()
@@ -309,7 +307,6 @@ def test_held_extract_does_not_make_the_padding_drop_copy_the_bank(backend):
     b.filter([0])
     mx.eval(b.keys, b.values)
     gc.collect()
-    # A copy keeps the old bank alive next to the new one while the row is held.
     assert mx.get_active_memory() - before < b.nbytes // 2
     width = b._logical_width()
     assert b._idx == a._idx and width == a.keys.shape[2]

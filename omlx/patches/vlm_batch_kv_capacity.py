@@ -14,7 +14,7 @@ patched in place. Capacity layout adapted from PR #4030.
 import weakref
 
 import mlx.core as mx
-from mlx_lm.generate import GenerationBatch
+from mlx_lm.generate import BatchGenerator, GenerationBatch
 from mlx_lm.models.cache import BatchKVCache as LMBatchKVCache
 from mlx_lm.models.cache import KVCache as LMKVCache
 from mlx_vlm.models.cache import BatchKVCache, KVCache
@@ -263,6 +263,7 @@ class _CapacityMethods:
             if isinstance(batch_indices, mx.array)
             else list(batch_indices)
         )
+        self._settle_extracts()
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
         if self._right_padding is not None and not isinstance(self, LMBatchKVCache):
@@ -542,16 +543,11 @@ class _CapacityMethods:
         row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
         row_values = self.values[idx : idx + 1, :, padding : self._idx, :]
         if isinstance(self, LMBatchKVCache):
-            # mlx-lm KVCache.state exposes the whole buffer, so the row keeps the
-            # exact width. A zero buffer filled to its full width ends up sharing
-            # the bank, and while the prefix cache holds the finished row every
-            # in-place shift of the surviving rows copies the bank. Stock mlx-lm
-            # copies the row with mx.contiguous, which can still share a slice
-            # that is already contiguous; `* 1` always gives the row its own
-            # buffer, bit for bit.
             cache = LMKVCache()
-            cache.keys = row_keys * 1
-            cache.values = row_values * 1
+            cache.keys = row_keys
+            cache.values = row_values
+            views = self.__dict__.setdefault("_views", [])
+            views += [weakref.ref(row_keys), weakref.ref(row_values)]
         else:
             capacity = _ladder_capacity(length + self.step, self.step)
             cache = KVCache()
@@ -577,10 +573,18 @@ class _CapacityMethods:
         MLX copies a buffer instead of writing it in place while a pending read still uses it.
         mlx-lm extracts a finished row and filters at once.
         """
+        self._own_views()
         pending = self.__dict__.pop("_extracts", None)
         arrays = [a for a in (ref() for ref in pending or ()) if a is not None]
         if arrays:
             mx.eval(arrays)
+
+    def _own_views(self) -> None:
+        views = self.__dict__.pop("_views", None)
+        for a in (ref() for ref in views or ()):
+            if a is not None:
+                # mlx: item assignment rebinds the held array to its own copy.
+                a[...] = a * 1
 
     @property
     def nbytes(self):
@@ -609,6 +613,13 @@ def _refill_order(keep):
     return [row if row in kept else later.pop() for row in range(count)]
 
 
+def _own_rows(caches) -> None:
+    for c in caches:
+        if hasattr(c, "_own_views"):
+            c._own_views()
+        _own_rows(getattr(c, "caches", ()))
+
+
 def _install_refill_order() -> None:
     """Let a finished row's slot take a later row instead of shifting every row."""
     if getattr(GenerationBatch, "_omlx_refill_order", False):
@@ -617,12 +628,29 @@ def _install_refill_order() -> None:
 
     def filter(self, keep, *args, **kwargs):
         keep = list(keep)
-        if keep == sorted(keep):
+        if not keep:
+            _own_rows(self.prompt_cache)
+        elif keep == sorted(keep):
             keep = _refill_order(keep)
         return original(self, keep, *args, **kwargs)
 
     GenerationBatch.filter = filter
     GenerationBatch._omlx_refill_order = True
+
+
+def _install_owned_extracts() -> None:
+    if getattr(BatchGenerator, "_omlx_owned_extracts", False):
+        return
+    original = BatchGenerator.extract_cache
+
+    def extract_cache(self, uids):
+        results = original(self, uids)
+        _own_rows(self._prompt_batch.prompt_cache)
+        _own_rows(self._generation_batch.prompt_cache)
+        return results
+
+    BatchGenerator.extract_cache = extract_cache
+    BatchGenerator._omlx_owned_extracts = True
 
 
 def install_capacity_methods(cls) -> None:
@@ -646,4 +674,5 @@ def apply_batch_kv_capacity_patch() -> bool:
     for cls in (BatchKVCache, LMBatchKVCache):
         install_capacity_methods(cls)
     _install_refill_order()
+    _install_owned_extracts()
     return True
