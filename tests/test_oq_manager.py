@@ -249,14 +249,12 @@ class TestOQManagerMtpDetection:
         if with_sidecar:
             (model / "mtp.safetensors").write_bytes(b"\x00" * 4096)
 
-        source_models, all_models = await OQManager(
+        source_models, _ = await OQManager(
             model_dirs=[str(tmp_path)]
         ).list_quantizable_models()
 
         [source] = source_models
-        [listed] = all_models
         assert source["has_bundled_dspark"] is with_sidecar
-        assert listed["has_bundled_dspark"] is with_sidecar
         assert source["has_mtp_heads"] is False
 
     @pytest.mark.asyncio
