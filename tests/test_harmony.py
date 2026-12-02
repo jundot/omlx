@@ -502,3 +502,32 @@ class TestParseToolCallsFromTokens:
         )
         assert tool_calls == []
         assert "maybe I should read the file" in analysis_text
+
+    def test_tool_header_missing_constrain_and_message_is_recovered(self, encoding):
+        """A header cut to "to=functions.grep>" still yields its tool call (#5224)."""
+        tokens = encoding.encode(
+            "<|channel|>analysis<|message|>Need to search.<|end|>"
+            "<|start|>assistant<|channel|>commentary to=functions.grep>"
+            '{"pattern":"refresh"}<|call|>',
+            allowed_special="all",
+        )
+        output_text, analysis_text, tool_calls = parse_tool_calls_from_tokens(
+            tokens, prepend_start=True
+        )
+        assert tool_calls == [{"name": "grep", "arguments": '{"pattern":"refresh"}'}]
+        assert analysis_text == "Need to search."
+        assert output_text == ""
+
+    def test_tool_header_missing_message_with_prose_is_not_a_tool_call(self, encoding):
+        """Only a JSON object after the cut header is taken as arguments."""
+        tokens = encoding.encode(
+            "<|channel|>analysis<|message|>ok<|end|>"
+            "<|start|>assistant<|channel|>commentary to=functions.grep>"
+            "search for refresh<|call|>",
+            allowed_special="all",
+        )
+        _, analysis_text, tool_calls = parse_tool_calls_from_tokens(
+            tokens, prepend_start=True
+        )
+        assert tool_calls == []
+        assert analysis_text == "ok"
