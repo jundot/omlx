@@ -28,9 +28,9 @@
 # The weights-as-MMA-operand layout with masked fields against pre-scaled
 # inputs is mlx-dspark's (which credits TensorFold's simd_qmm and llama.cpp's
 # pre-scaled-input dot product). oMLX adds fp16 inputs (mlx-dspark reads bf16
-# bit patterns only), 5-, 6- and 8-bit weights, the applegpu_g13 gate and the verify
+# bit patterns only), 3-, 5-, 6- and 8-bit weights, the applegpu_g13 gate and the verify
 # routing.
-"""Verify-width (5-16 rows) 4-, 5-, 6- and 8-bit quantized matmul on simdgroup matrices, M1.
+"""Verify-width (5-16 rows) 3-, 4-, 5-, 6- and 8-bit quantized matmul on simdgroup matrices, M1.
 
 Speculative verify on M1 multiplies 5-16 rows against every projection; the
 multi-row qmv (``m1_verify_qmv``) stops paying from 5 rows, and sg8 / mma land
@@ -54,8 +54,9 @@ which straddles the two, shifted out (pre-scale 1). 6-bit chunks are 6 bytes,
 so a lane's two are 12 word-aligned bytes: fields 0..4 in place in the low
 word, field 5 shifted out, fields 6 and 7 in place in the high half. 8-bit
 chunks are two words each, field s in place in byte s mod 4 of word s / 4.
-Only the row stride, the weight load and the per-step field extraction differ
-(``_UNPACK``).
+3-bit chunks are 3 bytes, so a lane's two are 6 bytes: all eight fields
+masked in place in the 24-bit chunk. Only the row stride, the weight load and
+the per-step field extraction differ (``_UNPACK``).
 
 Numerics: fp32 accumulation; row-count invariant; not bit-identical to the
 one-row decode (same class as the other verify kernels).
@@ -207,6 +208,38 @@ _SRC = r"""
 # Per-bit-width pieces of _SRC: row stride, weight load, step pre-scale and
 # field extraction.
 _UNPACK = {
+    3: {
+        "@STRIDE@": r"""
+  constexpr int FIELDS = 8;                   // 3-bit fields per chunk = MMA steps
+  constexpr int WPR = K * 3 / 32;             // packed words per weight row
+""",
+        "@LOAD@": r"""
+    // Chunks fn and fn + 1 of group g (6 bytes at byte 3 * fn of the
+    // group's 24) from two aligned words. The group starts 8-byte aligned;
+    // for fn = 2 and 6 the run starts 2 bytes into its first word.
+    uint lo[NT], hi[NT];
+    const int wfirst = (3 * fn) / 4;            // 0, 1, 3, 4
+    const int sh = ((3 * fn) % 4) * 8;          // 0 or 16 bits
+    for (int t = 0; t < NT; ++t) {
+      const device uint* p = (const device uint*)Wq + size_t(nrow[t]) * WPR + 6 * g + wfirst;
+      const uint w0 = p[0], w1 = p[1];
+      // The 6 bytes as b[0..5]: a = bytes 0..3, b = bytes 4..5.
+      const uint a = sh ? ((w0 >> 16) | (w1 << 16)) : w0;
+      const uint b = sh ? (w1 >> 16) : (w1 & 0xFFFFu);
+      lo[t] = a & 0xFFFFFFu;
+      hi[t] = (a >> 24) | (b << 8);
+    }
+""",
+        "@PRE@": r"""
+      // 2^-(3s) for every field; all eight sit in place in the 24-bit chunk.
+      const float pre = as_type<float>(uint(127 - 3 * s) << 23);
+""",
+        "@FIELD@": r"""
+        const uint mask = 0x7u << (3 * s);
+        a.thread_elements()[0] = float(lo[t] & mask);
+        a.thread_elements()[1] = float(hi[t] & mask);
+""",
+    },
     4: {
         "@STRIDE@": r"""
   constexpr int FIELDS = 8;                   // 4-bit fields per word = MMA steps
@@ -348,7 +381,7 @@ def enabled() -> bool:
     on = get_apple_gpu_generation() == 13
     if on:
         logger.info(
-            "M1 verify MMA enabled (4/5/6/8-bit rows %d..%d)", MIN_ROWS, MAX_ROWS
+            "M1 verify MMA enabled (3/4/5/6/8-bit rows %d..%d)", MIN_ROWS, MAX_ROWS
         )
     return on
 
