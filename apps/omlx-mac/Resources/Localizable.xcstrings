@@ -16182,7 +16182,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Experimental. Runs embedding and reranker models with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced."
+            "value" : "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced."
           }
         }
       }

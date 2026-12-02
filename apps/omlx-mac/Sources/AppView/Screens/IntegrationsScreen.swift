@@ -275,7 +275,7 @@ private struct TransformersEngineSection: View {
         SectionHeader(
             "Transformers",
             subtitle: String(localized: "integrations.transformers.sub",
-                             defaultValue: "Experimental. Runs embedding and reranker models with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced.",
+                             defaultValue: "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced.",
                              comment: "Subtitle for the Transformers engine section")
         )
 
