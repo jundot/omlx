@@ -357,7 +357,9 @@ class TestBatchedEngineInitialization:
 
     @pytest.mark.asyncio
     async def test_stop_releases_ane_state_before_dropping_model(self):
-        """stop() releases ANE banks while the model is still reachable."""
+        """stop() releases ANE banks on the engine thread, after a step in flight."""
+        import concurrent.futures
+
         from omlx.engine.batched import BatchedEngine
 
         engine = BatchedEngine(model_name="test-model")
@@ -365,11 +367,27 @@ class TestBatchedEngineInitialization:
         events = []
         engine._model = model
         engine._engine = MagicMock()
-        engine._engine.stop = AsyncMock(side_effect=lambda: events.append("stop"))
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        engine._engine.engine._mlx_executor = executor
+        step_running = threading.Event()
+
+        def step():
+            step_running.set()
+            time.sleep(0.05)
+            events.append("step done")
+
+        def stop_loop():
+            # EngineCore.stop() cancels the await, not the step on the worker.
+            executor.submit(step)
+            step_running.wait()
+            events.append("stop")
+
+        engine._engine.stop = AsyncMock(side_effect=stop_loop)
         engine._engine.engine.close.side_effect = lambda: events.append("close")
 
         def release_ane_state(value):
-            events.append(("release", value is model, engine._model is model))
+            on_worker = threading.current_thread() is not threading.main_thread()
+            events.append(("release", value is model, engine._model is model, on_worker))
             return 2, 4
 
         with patch(
@@ -377,8 +395,9 @@ class TestBatchedEngineInitialization:
             side_effect=release_ane_state,
         ):
             await engine.stop()
+        executor.shutdown()
 
-        assert events == ["stop", ("release", True, True), "close"]
+        assert events == ["stop", "step done", ("release", True, True, True), "close"]
         assert engine._model is None
 
     @pytest.mark.asyncio

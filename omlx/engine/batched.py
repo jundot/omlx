@@ -864,12 +864,18 @@ class BatchedEngine(BaseEngine):
         # ANE procedure banks retain native mapped weights and IOSurfaces on
         # the model modules. Release them after the engine has stopped, but
         # before dropping the wrapper's model reference, so unload does not
-        # depend on a later GC pass to reclaim the ANE allocation.
+        # depend on a later GC pass to reclaim the ANE allocation. Run it on
+        # the engine thread: engine.stop() only cancels the await on a step
+        # still running there, which could rebuild the state mid-release.
         if self._model is not None:
             try:
                 from ..patches.qwen35_ane_prefill import release_qwen35_ane_prefill
 
-                released, programs = release_qwen35_ane_prefill(self._model)
+                released, programs = await asyncio.get_running_loop().run_in_executor(
+                    getattr(getattr(engine, "engine", None), "_mlx_executor", None),
+                    release_qwen35_ane_prefill,
+                    self._model,
+                )
                 if released:
                     logger.info(
                         "Released %d ANE prefill module state(s) (%d program(s)) "
