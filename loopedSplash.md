@@ -1,42 +1,44 @@
 # Looped Qwen3.8 Flash-Next in oMLX (native, no Splash)
 
-Doel: **Looped Qwen3.8 Flash-Next** (`qwen4_exp`, 48-laags Sparse-MoE + PLE +
-4-stream Hyper-Connections) recursief-diep serveren in **oMLX' eigen MLX-engine**,
-in het adapter-model van splash PR #921: een stock checkpoint + een losse
-`loop_adapter.safetensors` die erbovenop ligt. Geen Splash-proces: de recurrence
-leeft in `omlx/`.
+Goal: serve **Looped Qwen3.8 Flash-Next** (`qwen4_exp`, 48-layer sparse MoE +
+PLE + 4-stream Hyper-Connections) with recurrent depth in **oMLX's own MLX
+engine**, using splash PR #921's adapter model: a stock checkpoint plus a
+standalone `ckpt_final.safetensors` adapter laid on top. No Splash process: the
+recurrence lives in `omlx/`.
 
-## Waarom dit kan: de onderdelen bestaan al
+## Why this is feasible: the parts already exist
 
-| Principe | Status in deze repo | Bron |
+| Principle | Status in this repo | Source |
 |---|---|---|
-| Hyper-Connections (4-stream) | staat al in de qwen4_exp-forward | `vendor/mlx_vlm/models/qwen4_exp/language.py` (`hc_count`, `hc_fused`, "residual streams ... `[B,L,hc_count*hidden]`") |
-| Multi-pass over kern-lagen + per-pass state | patroon bestaat (andere familie) | `omlx/patches/inkling2/model.py` (`layer_schedule()`, `loop_core`) |
-| LoopCD contrastive exit | bestaat (Logits) | `omlx/patches/inkling2/loopcd.py` |
-| Adapter = `base(x)+B.A(x)`, safetensors laden | bestaat | `omlx/lora_adapters.py` |
+| Hyper-Connections (4-stream) | already in the qwen4_exp forward | `vendor/mlx_vlm/models/qwen4_exp/language.py` (`hc_count`, `hc_fused`, "residual streams ... `[B,L,hc_count*hidden]`") |
+| Multi-pass over core layers + per-pass state | pattern exists (other family) | `omlx/patches/inkling2/model.py` (`layer_schedule()`, `loop_core`) |
+| LoopCD contrastive exit | exists (logits variant) | `omlx/patches/inkling2/loopcd.py` |
+| Adapter = `base(x)+B.A(x)`, safetensors loading | exists | `omlx/lora_adapters.py` |
 
-De wiskunde van de adapter-projecties kijken we af uit de PR-kernels
-(`runtime/metal/kernels/shared/looped_qwen.metal`, `runtime/ops/LoopedQwen.{hpp,cpp}`).
-Zij zijn puur elementwise + kleine low-rank — dus in MLX uit te drukken zonder
-custom Metal-kernel. We kopiëren niet de Metal-structuur maar vertalen de semantiek,
-en bewijzen gelijkenis met een CPU-vs-GPU-pariteitstest (analoog Splash maxErr 1.19e-7).
+The adapter math is read off splash PR #921's kernels
+(`runtime/metal/kernels/shared/looped_qwen.metal`,
+`runtime/ops/LoopedQwen.{hpp,cpp}`, `runtime/model/LoopedQwen4Exp.{hpp,cpp}`).
+They are purely elementwise + small low-rank, so they translate to plain MLX
+without a custom Metal kernel. We copy the semantics, not the thread layout,
+and prove equivalence with a CPU-reference parity test (analogous to Splash's
+maxErr 1.19e-7 parity check).
 
-## Exacte gerefereerde formules (uit de Metal-kernels)
+## Exact referenced formulas (from the Metal kernels)
 
-`hc` = aantal streams (Flash-Next: 4), `hidden` = 2560, `streamWidth = hc*hidden`.
+`hc` = stream count (Flash-Next: 4), `hidden` = 2560, `streamWidth = hc*hidden`.
 
 1. WorkspaceEntry prep (`looped_rms_norm_concat_bf16` / `_f32`), per stream.
-   De veldvolgorde komt uit `LoopedQwen.h` (`norm_eps` vóór `match_eps`) en de
-   bf16-invulling uit `LoopedQwen.cpp` (`{rows, hidden, 1e-5F, 1e-6F}`), dus
+   Field order from `LoopedQwen.h` (`norm_eps` before `match_eps`); the bf16
+   fill from `LoopedQwen.cpp` is `{rows, hidden, 1e-5F, 1e-6F}`, so
    `norm_eps=1e-5`, `match_eps=1e-6`:
    ```
    ns    = rms_norm(s_prev, norm_s, norm_eps)
    na    = rms_norm(anchor,  norm_a, norm_eps)
    s_hat = ns * sqrt(mean(anchor^2)+match_eps) / sqrt(mean(ns^2)+match_eps)
-   concat = [ns, na]              # ingang van de entry-LoRA
+   concat = [ns, na]              # the entry-LoRA's input
    ```
-   HC-f32-variant (`LoopedHcNormParams`, één gedeelde `eps=1e-6`):
-   `s_hat = ns * rms_a` met `rms_a = sqrt(mean_a2+eps)`.
+   HC-f32 variant (`LoopedHcNormParams`, one shared `eps=1e-6`):
+   `s_hat = ns * rms_a` with `rms_a = sqrt(mean_a2+eps)`.
 2. WorkspaceEntry combine (`..._combine_bf16/_f32`):
    `out = anchor + gs_eff*(s_hat-anchor) + gm_eff*delta`,
    `delta = (concat @ entryA^T) @ entryB^T`.
@@ -45,107 +47,158 @@ en bewijzen gelijkenis met een CPU-vs-GPU-pariteitstest (analoog Splash maxErr 1
    `out = x * one_plus_dk + g_eff * delta`.
 4. LoopCD-Hidden (`looped_cd_hidden_*`), ratio-preserving:
    `h = m_final + omega*(m_final - m_ref)`;
-   als rms_match: `h *= sqrt(mean(m_final^2)+1e-6)/sqrt(mean(h^2)+1e-6)`.
-5. LoRA-slice in-place optellen (`looped_lora_b_add_*`):
-   `dst[:, off:off+w] += (x @ a^T) @ b_eff^T` (b_eff al geschaald met alpha/rank,
-   bij core-pass ook met de pass/remaining-gate `1+pass_delta+rem_delta`).
-6. GDN tiled-head herordening: `linear_attn.out_proj.lora_a` kolommen Grouped->Tiled;
-   vals = stil verkeerde outputs. Referentie in de PR-target-laag.
-7. MoE shared-expert gate: `extract_shared_gate` haalt de shared-slot uit
-   `routing_weights` en nult die; stock-MoE telt alleen routed, de LoRA-shared-expert
-   wordt apart opgeteld met `* shared_gate_out[row]` (`looped_scaled_add_bf16`).
+   if rms_match: `h *= sqrt(mean(m_final^2)+1e-6)/sqrt(mean(h^2)+1e-6)`.
+5. LoRA slice add (`looped_lora_b_add_*`):
+   `dst[:, off:off+w] += (x @ a^T) @ b_eff^T` (b_eff pre-scaled by alpha/rank
+   and, on core passes, by `1 + pass_delta + rem_delta`).
+6. GDN tiled-head reorder: `linear_attn.out_proj.lora_a` columns Grouped->Tiled;
+   wrong = silently wrong outputs. Reference in `LoopedQwen4Exp.cpp`.
+7. MoE shared-expert gate: `extract_shared_gate` pulls the shared slot from
+   `routing_weights` and zeroes it; stock MoE accumulates routed experts only
+   and the LoRA'd shared expert is added separately scaled by that gate
+   (`looped_scaled_add_bf16`).
 
-Gates per pass p (T=passes, r=remaining):
-`gs_eff = tanh(g_state_base + g_state_pass[p] + g_state_rem[r])`,
-`gm_eff = g_mix_base + ...`, `one_plus_dk = 1 + delta_kappa + ...`, `g_eff = gamma + ...`.
-
-## Geverifieerde adapter-config (uit HF `ckpt_final.json`, geen gok)
+## Verified adapter config (HF `ckpt_final.json`, not a guess)
 
 Flash-Next (`alesha-pro/Looped-Qwen3.8-Flash-Next`, arch `qwen4_exp`):
 
-| veld | waarde | consequentie |
+| field | value | consequence |
 |---|---|---|
-| `core_start`/`core_end` | 16 / 32 | alleen lagen [16,32) worden geloopt |
-| `num_passes` | **4** (niet 2) | de PR-docs toonden T=2 als voorbeeld; de getrainde adapter is T=4 |
-| `mixer_rank`/`entry_rank` | 128 / 128 | `_low_rank` werkt met elke rank; vastgelegd |
-| `lora_rank`/`lora_alpha` | 16 / 32.0 | `b_eff`-schaal = alpha/rank = **2.0** |
-| `lora_targets` | `routing_and_out` + `lora_moe_router` | LoRA op `mlp.gate` (router) en `linear_attn.out_proj` |
-| `coda_lora_rank`/`layers` | 16 / 8 | extra coda-LoRA op de laatste 8 lagen |
-| `loop_cd_omega` | **0.0** (`ref=prev`, `rms_match=true`) | default staat de contrastive exit feitelijk UIT |
-| `per_pass_conditioning` | true | de per-pass gate-tensors bestaan (pass[p]+rem[r]) |
-| `enable_dflash_bridges` | true | **n.v.t. in native** (eigen draft/MTP) |
+| `core_start`/`core_end` | 16 / 32 | only layers [16,32) are looped |
+| `num_passes` | **4** (not 2) | the PR docs show T=2 as an example; the trained adapter is T=4 |
+| `mixer_rank`/`entry_rank` | 128 / 128 | `_low_rank` works with any rank; recorded |
+| `lora_rank`/`lora_alpha` | 16 / 32.0 | `b_eff` scale = alpha/rank = **2.0** |
+| `lora_targets` | `routing_and_out` + `lora_moe_router` | LoRA on `mlp.gate` (router) and `linear_attn.out_proj` |
+| `coda_lora_rank`/`layers` | 16 / 8 | extra coda LoRA on the first 8 tail layers |
+| `loop_cd_omega` | **0.0** (`ref=prev`, `rms_match=true`) | the contrastive exit is effectively OFF in the default config |
+| `per_pass_conditioning` | true | per-pass gate tensors exist (pass[p]+rem[r]) |
+| `enable_dflash_bridges` | true | **N/A natively** (own draft/MTP) |
 
-27B (`sliderforthewin`, referentie): `core 24..40`, `num_passes=4`, `omega` niet gezet
-(de PR-docs zeggen auto 0.25 voor 27B). We bouwen voor Flash-Next.
+27B (`sliderforthewin`, reference): `core 24..40`, `num_passes=4`, `omega` unset
+(the PR docs auto-select 0.25 for 27B). We build for Flash-Next.
 
-**Vertrouwensregel voor de settings:** default `num_passes`, `omega`, `core`-waaier
-komen uit `ckpt_final.json`, niet hard coded.
+**Defaults rule:** `num_passes`, `omega` and the core span are read from
+`ckpt_final.json`, never hard coded.
 
-## Open: tensor-sleutelnamen in `ckpt_final.safetensors`
+## Decoded adapter structure (from the real header dump, 863 tensors)
 
-De 281 MB safetensors is LFS-back; de interne sleutelnamen zijn via de HF-API niet te
-zien. De PR-structs (`LoopedQwen.hpp`) geven de **vormen** (normS/normA `[hidden]`,
-entryA `[rank,2*hidden]`, entryB `[hidden,rank]`, mixA `[rank,hidden]`, mixB
-`[hidden,rank]`, lora a `[rank,in]`, bEff `[out,rank]`), niet de **naamconventie**.
-De loader leest daarom de echte header (eerste bytes, stdlib) vóórdat roles worden
-getoetst; role-mapping (Slice B2) wordt vastgezet op een header-dump van de Mac, niet
-gegokt. Geen valse groen: ontbrekende roles falen expliciet.
+All F32. Stream width = `hc_count*hidden` = 4*2560 = **10240**; LoRAs operate
+on `hidden` = 2560.
 
-## Aannames die nog geverifieerd moeten worden (eerlijk)
+| Family (key pattern) | role -> math function | note |
+|---|---|---|
+| `workspace_entry.{norm_s,norm_a}.weight [10240]`, `entry_a [128,20480]`, `entry_b [10240,128]`, `g_state_{base,pass,rem}`, `g_mix_{base,pass,rem}` | `math.workspace_entry` (HC fp32) | **global, one set** (not per layer); entry_a eats the `[ns,na]` concat of width 2*10240 |
+| `core_steps.N.mixer.{norm.weight,mix_a[128,10240],mix_b[10240,128],delta_kappa,dkappa_{pass,rem},gamma,gamma_{pass,rem}}` | `math.cross_pass_mixer` | one mixer per core step N=0..15 |
+| `core_steps.N.layer.{linear_attn|self_attn,mlp.*}.{lora_a[16,in],lora_b[out,16],pass_delta[7,16],rem_delta[7,16]}` | `math.lora_slice_add` (gated b_eff) | pass/remaining gating on core passes |
+| `coda.N.{linear_attn|self_attn,mlp.*}.{lora_a,lora_b}` (N=0..7) | `math.lora_slice_add` (b_eff = lora_b*alpha/rank) | **no** pass/rem gating (coda = tail layers) |
+| `dflash_bridges.layer_{25,35,45}.{norm,proj_a[64,2560],proj_b}` | **ignored** natively | own draft/MTP; logged |
 
-- Adapter-tensorstructuur: exacte safetensors-sleutelnamen/-ranks komen uit het echte
-  checkpoint (`alesha-pro/Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors`, ~268 MB)
-  zodra beschikbaar. Slice A definieert een verwachting uit de PR-structs.
-- Per-pass cache-isolatie (KV/GDN/QSA pending-keys, 48->64) tegenover streaming-experts
-  en de PLE-tabel: het risicovolste deel, in de vendored qwen4-forward, niet in de
-  wiskunde. Vraagt een checkpoint om correct te valideren.
+Key findings that corrected earlier assumptions:
+- WorkspaceEntry is **global** (one set at stream width 10240), not per layer.
+- `core_steps` count = 16 (= core_end-core_start = 32-16); core_step N maps to
+  weight layer 16+N.
+- Interleaving per core step: steps 0,1,2,4,5,6,8,9,12,13,14 carry `linear_attn`
+  (GDN), steps 3,7,11,15 carry `self_attn` (every 4th layer is full attention).
+  Only `linear_attn.out_proj.lora_a [16,6144]` needs the Grouped->Tiled reorder;
+  `self_attn.o_proj.lora_a` does not.
+- The `7` dimension on every `*_pass/*_rem/pass_delta/rem_delta` is
+  `max_passes-1`; the arrays support up to 8 passes, T=4 uses a prefix.
 
-## Aan/uit-schakelaar (opt-in, altijd om te zetten)
+**`b_eff` fold (VALIDATED from `LoopedQwen4Exp.cpp::loadLoraPair`, not a guess):**
+```
+scale        = (alpha>0 && rank>0) ? alpha/rank : 1.0
+rankScale[r] = scale * (1 + pass_delta[pi,r] + rem_delta[ri,r])   # only with pass/rem
+b_eff[o,r]   = lora_b[o,r] * rankScale[r]
+```
+Coda pairs (no pIdx/remIdx) get `b_eff = lora_b * alpha/rank` (ungated). A LoRA
+pair exists only when `.lora_a` exists.
 
-De loop staat standaard **UIT**; zonder vlag draait de stock qwen4-forward met nul
-overhead en wordt de adapter niet eens geladen. Dit volgt het bestaande patroon in
-`omlx/patches/inkling2/loopcd.py` (`if not getattr(settings, "loopcd_enabled", False):
-return`). Contract:
+**Per-pass gates, p = 1..T-1 (`LoopedQwen4Exp.cpp`, not a guess):**
+`pIdx=p-1`, `remIdx=T-1-p`, `clampSlot(x,rows)=min(x,rows-1)`:
+```
+gs_eff    = tanh(gs_base + g_state_pass[pi] + g_state_rem[ri])
+gm_eff    = gm_base + g_mix_pass[pi]  + g_mix_rem[ri]
+onePlusDk = 1 + delta_kappa + dkappa_pass[pi] + dkappa_rem[ri]
+g_eff     = gamma     + gamma_pass[pi]  + gamma_rem[ri]
+```
+Pass 0 has NO gates and NO LoRAs -> stock forward (proves `T=1 == stock`).
 
-- instellingsveld `loop_adapter_enabled: bool = False` (global en per-model, naar
-  voorbeeld van `loopcd_enabled`), + `loop_adapter_path` en `loop_passes`/`loop_omega`.
-- De loop-host (Slice C) vraagt die vlag af vóór elke extra werk: uit => de huidige
-  forward, bit-identiek aan vandaag (T=1 == stock is het acceptcriterium).
-- De wiskunde-kern (Slice A) is stateless en los van de vlag; de vlag leeft op de
-  engine-/settings-laag (Slice D), zodat uitschakelen niets aan `math.py` raakt.
-- Guard: alleen familias `qwen4_exp`; een pad gezet zonder vlag, of een onbekende
-  familie, negeert de adapter met een logregel (nooit stil falen op verkeerde output).
+**GDN Grouped->Tiled reorder (`loadLoraPair`, constants from `Qwen4Exp.hpp`):**
+only when `inDims == gdnValueHeads*gdnHeadDimension == 48*128 == 6144`; per row
+`dstHead = (h%3)*16 + (h//3)`, keyHeads=16, hpk=3, headDim=128. Only
+`linear_attn.out_proj.lora_a [16,6144]` qualifies; `self_attn.o_proj` does not.
 
-## Uitvoering in slices
+**Schedule (validated from `LoopedQwen4Exp.hpp`, the contract for Slice C):**
+- prelude `[0,16)` once (incl. PLE@1), core `[16,32)` T=4x, coda `[32,48)` once.
+- `applications = 48 + (T-1)*16 = 96` (T=4); `weightLayer(app)` maps app->weight.
+- `runsWorkspaceEntry`: in core, pass>0, coreIndex==0 (first layer of each pass).
+- `savesMPrev`: in core, coreIndex==coreLayers-1, pass+1<T (last core layer,
+  except the final pass).
+- `runsLoopCd`/`savesCdRef`: `omega==0 => NEVER` (Flash-Next config). The
+  contrastive exit is off here; the loop is gated-workspace + cross-pass mixers.
 
-Slice A - gedocumenteerde wiskunde-kern + pariteitstest (NU gebouwd).
-  `omlx/patches/qwen4_loop/math.py` met de formules hierboven, als zuivere mx-functies.
-  Deterministische unit-tests met een naakte numpy-CPU-referentie, dus pariteit is nu
-  bewijsbaar zonder model of GPU. Geen aanraking van bestaande paden -> geen regressie.
+## Open assumptions (honest)
 
-Slice B1 - `loader.py`: `ckpt_final.json`-parser (LoopConfig), stdlib
-  safetensors-header-lezer, en de `b_eff`-schaal (alpha/rank). Gefundeerd op de echte
-  HF-config, getest zonder GPU. **Geverifieerd: 8/8 (met Slice A: 22/22) op Mac.**
-Slice B2 - role-mapping + GDN tiled-head-remap: safetensors-sleutels -> LoopAdapter
-  rollen. Vastgezet op een header-dump van de echte ckpt (geen gok), test met
-  synthetische fixtures die die conventie nabootsen. Alleen na B1.
+- Per-pass cache isolation (KV/GDN/QSA pending keys, 48->96) against streaming
+  experts and the PLE table: the riskiest part, inside the vendored qwen4
+  forward, not in the math. Requires a checkpoint to validate end to end.
+- oMLX's stock qwen4_exp HC mixing vs Splash's HC stream semantics: Slice C
+  must reconcile where m_prev/anchor (the 4-stream state) lives.
 
-Slice C - loop-host in de qwen4-forward: `layer_schedule()`- achtige visitlijst,
-  per-pass geisoleerde caches. Alleen na B. Checkpoint vereist.
+## On/off toggle (opt-in, always switchable)
 
-Slice D - settings/engine-draadje: de `loop_adapter_enabled`-vlag (default uit,
-  loopcd-patroon) + `loop_adapter_path`/passes/omega, familie-guard (alleen
-  qwen4_exp), en de aan/uit-contracttest: uit == stock-forward bit-identiek,
-  aan == geladen adapter. End-to-end pariteit vs een gemergde Splash-build.
+The loop is OFF by default; without the flag the stock qwen4 forward runs with
+zero overhead and the adapter is never loaded. This follows the existing
+pattern in `omlx/patches/inkling2/loopcd.py` (`if not getattr(settings,
+"loopcd_enabled", False): return`). Contract:
 
-## Verificatie-hi'erarchie
+- settings field `loop_adapter_enabled: bool = False` (global and per-model,
+  modeled on `loopcd_enabled`), plus `loop_adapter_path` and
+  `loop_passes`/`loop_omega`.
+- The loop host (Slice C) checks the flag before any extra work: off => today's
+  forward, bit-identical (T=1 == stock is the acceptance criterion).
+- The math core (Slice A) is stateless and independent of the flag; the flag
+  lives on the engine/settings layer (Slice D), so disabling never touches
+  `math.py`.
+- Guard: family `qwen4_exp` only; a path set without the flag, or a wrong
+  family, ignores the adapter with a log line (never silently wrong output).
 
-A pure-math pariteit (nu) -> B loader rondereis -> C CPU-vs-GPU per-pass
-state-identiteit + end-to-end logit-pariteit vs stock (T=1 == stock) -> D
-token-pariteit vs Splash-build op dezelfde adapter.
+## Execution in slices
 
-## Sandbox-beperking
+Slice A - documented math core + parity test (BUILT).
+  `omlx/patches/qwen4_loop/math.py`: pure mx functions for the formulas above.
+  Deterministic unit tests against a bare numpy CPU reference, so parity is
+  provable without a model or GPU. No existing code paths touched -> no
+  regression. **Verified: 14/14 on Mac.**
 
-Deze sandbox draait geen Python (Apple `python3` faalt op geblokkeerde `libxcrun`).
-Slice A-tests worden op de Mac uitgevoerd (`pytest tests/test_qwen4_loop_math.py`).
-De wiskunde is deterministisch en constructief-getrouw aan de Metal-kernels.
+Slice B1 - `loader.py`: `ckpt_final.json` parser (LoopConfig), stdlib
+  safetensors-header reader, and the `b_eff` scale (alpha/rank). Grounded in
+  the real HF config, tested without GPU. **Verified: 8/8 (with Slice A: 22/22)
+  on Mac.**
+
+Slice B2 - role-mapping + folds in `mapping.py`: header roles -> adapter
+  structure (global workspace, per-core-step mixers, gated core LoRAs, ungated
+  coda LoRAs, dflash ignored), the `b_eff` fold, gate composition and the GDN
+  reorder ported from the PR source. Tests use synthetic fixtures following the
+  real name convention. **Verified: 12/12 (with A+B1: 34/34) on Mac.**
+
+Slice C - loop host in the qwen4 forward: a `layer_schedule()`-style visit
+  list, per-pass isolated caches. Only after B. Checkpoint required.
+
+Slice D - settings/engine wiring: the `loop_adapter_enabled` flag (default off,
+  loopcd pattern) + `loop_adapter_path`/passes/omega, family guard (qwen4_exp
+  only), and the on/off contract test: off == stock forward bit-identical,
+  on == adapter loaded. End-to-end parity vs a merged Splash build.
+
+## Verification hierarchy
+
+A pure-math parity (done) -> B loader round trip (done) + fold/reorder parity
+(done, 34/34) -> C schedule parity + CPU-vs-GPU per-pass state identity +
+end-to-end logit parity vs stock (T=1 == stock) -> D token parity vs a Splash
+build on the same adapter.
+
+## Sandbox constraint
+
+This sandbox runs no Python (Apple `python3` fails on a blocked `libxcrun`).
+Tests therefore run on the Mac (`pytest tests/test_qwen4_loop_*.py`). The math
+is deterministic and constructively faithful to the Metal kernels.
