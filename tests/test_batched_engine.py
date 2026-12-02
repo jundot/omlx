@@ -329,6 +329,33 @@ class TestBatchedEngineInitialization:
         inner_engine.close.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_stop_drops_wrapper_refs_before_inner_close(self):
+        """EngineCore.close() reclaims MLX memory only after the wrapper lets go."""
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        events = []
+        seen_at_close = []
+        engine._engine = MagicMock()
+        engine._engine.stop = AsyncMock(side_effect=lambda: events.append("stop"))
+
+        def close():
+            events.append("close")
+            seen_at_close.append(
+                (engine._engine, engine._model, engine._tokenizer, engine._loaded)
+            )
+
+        engine._engine.engine.close.side_effect = close
+        engine._model = object()
+        engine._tokenizer = object()
+        engine._loaded = True
+
+        await engine.stop()
+
+        assert events == ["stop", "close"]
+        assert seen_at_close == [(None, None, None, False)]
+
+    @pytest.mark.asyncio
     async def test_stop_releases_ane_state_before_dropping_model(self):
         """stop() releases ANE banks while the model is still reachable."""
         from omlx.engine.batched import BatchedEngine
@@ -351,7 +378,7 @@ class TestBatchedEngineInitialization:
         ):
             await engine.stop()
 
-        assert events == ["stop", "close", ("release", True, True)]
+        assert events == ["stop", ("release", True, True), "close"]
         assert engine._model is None
 
     @pytest.mark.asyncio

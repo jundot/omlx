@@ -857,13 +857,9 @@ class BatchedEngine(BaseEngine):
     async def stop(self) -> None:
         """Stop the engine and cleanup resources."""
         cancelled = False
-        if self._engine:
-            await self._engine.stop()
-            if hasattr(self._engine, "engine") and self._engine.engine is not None:
-                try:
-                    cancelled = await _close_engine_core(self._engine.engine)
-                except Exception as e:
-                    logger.warning(f"Error closing engine: {e}")
+        engine = self._engine
+        if engine:
+            await engine.stop()
 
         # ANE procedure banks retain native mapped weights and IOSurfaces on
         # the model modules. Release them after the engine has stopped, but
@@ -904,6 +900,15 @@ class BatchedEngine(BaseEngine):
             false_attrs=("_grammar_compiler_init_attempted",),
         )
         self._loaded = False
+
+        # Close after the wrapper drops its model reference: EngineCore.close()
+        # runs the final MLX reclaim on the engine thread, and weights this
+        # wrapper still held would survive it (same order as VLMBatchedEngine).
+        if engine and getattr(engine, "engine", None) is not None:
+            try:
+                cancelled = await _close_engine_core(engine.engine)
+            except Exception as e:
+                logger.warning(f"Error closing engine: {e}")
         logger.info("BatchedEngine stopped")
         if cancelled:
             raise asyncio.CancelledError
