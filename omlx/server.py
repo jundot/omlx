@@ -1266,9 +1266,37 @@ async def prefill_memory_exceeded_handler(
     return JSONResponse(status_code=status_code, content=content)
 
 
+def _metal_compiler_daemon_down(exc: BaseException | None) -> bool:
+    """True when the exception chain reports a dead MTLCompilerService.
+
+    That failure is macOS-level: MLX cannot compile a Metal kernel again
+    in-process, so every request repeats it until the server restarts.
+    """
+    while exc is not None:
+        if "MTLCompilerService" in str(exc):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: FastAPIRequest, exc: Exception):
     """Log unhandled exceptions as 500 errors."""
+    if _metal_compiler_daemon_down(exc):
+        logger.error(
+            "%s %s → 503 (Metal compiler daemon unreachable): %s",
+            request.method,
+            request.url.path,
+            exc,
+            exc_info=exc,
+        )
+        content = _error_body_for(
+            request,
+            "Apple's Metal shader compiler service is unreachable; "
+            "restart the oMLX server, and restart the Mac if it recurs.",
+            503,
+        )
+        return JSONResponse(status_code=503, content=content)
     logger.error(
         "%s %s → 500 (unhandled): %s",
         request.method,
