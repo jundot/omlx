@@ -461,6 +461,37 @@ class TestGetSamplingParams:
         assert isinstance(result, tuple)
         assert len(result) == 10
 
+    def test_models_status_reports_ocr_default_and_profile_override(self, tmp_path):
+        pool = srv.EnginePool()
+        pool._entries["glm-ocr"] = EngineEntry(
+            model_id="glm-ocr",
+            model_path=str(tmp_path / "glm-ocr"),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=0,
+            config_model_type="glm_ocr",
+        )
+        manager = ModelSettingsManager(tmp_path)
+        pool.apply_settings_overrides(manager)
+        manager.save_profile(
+            model_id="glm-ocr",
+            name="short",
+            display_name="Short",
+            description=None,
+            settings={"max_tokens": 1024},
+            expose_as_model=True,
+        )
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+
+        response = TestClient(app).get("/v1/models/status")
+
+        assert response.status_code == 200
+        limits = {
+            model["id"]: model["max_tokens"] for model in response.json()["models"]
+        }
+        assert limits == {"glm-ocr": 4096, "glm-ocr:short": 1024}
+
     def test_defaults(self):
         """Test default values with no request or model params."""
         (
