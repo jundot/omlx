@@ -49,8 +49,8 @@
 #   OMLX_EXPORT_DIR=/path/to/_export    # override the venvstacks export tree
 #                                       (release builds set this per macOS target)
 #   OMLX_NEXT_OUT=/path/to/output_dir   # final stage location
-#   PYTHON_BIN=/path/to/python3         # Python 3.11+ with packaging; default
-#                                       # selects the newest compatible PATH entry
+#   PYTHON_BIN=/path/to/python3         # python used for venvstacks driver
+#                                       (default: PATH lookup of python3)
 #   OMLX_WITH_CUSTOM_KERNEL=1           # same as --with-custom-kernel
 #   OMLX_CUSTOM_KERNEL_DEPLOYMENT_TARGET=15.0
 #                                       # macOS min version for custom kernels
@@ -191,24 +191,7 @@ fi
 
 # --- Resolve donor: pick a layer source and (re)build via venvstacks if stale
 
-_find_build_python() {
-    local candidate path
-    for candidate in python3.14 python3.13 python3.12 python3.11 python3; do
-        path="$(command -v "$candidate" 2>/dev/null || true)"
-        [ -n "$path" ] || continue
-        if "$path" -c 'import sys, packaging; raise SystemExit(sys.version_info < (3, 11))' 2>/dev/null; then
-            printf "%s\n" "$path"
-            return 0
-        fi
-    done
-    return 1
-}
-
-PYTHON_BIN="${PYTHON_BIN:-$(_find_build_python || true)}"
-if [ -n "$PYTHON_BIN" ]; then
-    "$PYTHON_BIN" -c 'import packaging' 2>/dev/null \
-        || die "Build Python needs the packaging module — run: $PYTHON_BIN -m pip install 'packaging>=24,<27'."
-fi
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
 
 # Returns 0 if the local _export/ exists and its stored fingerprint matches
 # the current pyproject/venvstacks/lockfile state.

@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -770,53 +771,6 @@ def _install_mlx_audio(export_dir: Path):
     print("  ✓ mlx-audio installed")
 
 
-def _paroquant_version() -> str:
-    """Return the one strict ParoQuant pin applicable to bundled CPython 3.11."""
-    from packaging.requirements import Requirement
-    from packaging.utils import canonicalize_name
-
-    # Match packaging/venvstacks.toml's runtime target, not the host Python or
-    # host macOS release. The bundle supports multiple macOS releases, so the
-    # two release-specific marker values are deliberately empty and stable.
-    environment = {
-        "python_version": "3.11",
-        "python_full_version": "3.11.10",
-        "implementation_name": "cpython",
-        "implementation_version": "3.11.10",
-        "platform_python_implementation": "CPython",
-        "platform_system": "Darwin",
-        "platform_release": "",
-        "platform_version": "",
-        "sys_platform": "darwin",
-        "os_name": "posix",
-        "platform_machine": "arm64",
-        "extra": "",
-    }
-    matches: list[str] = []
-    for raw in _read_pyproject_requirements().get("paroquant", []):
-        requirement = Requirement(raw)
-        if canonicalize_name(requirement.name) != "paroquant":
-            continue
-        if requirement.marker is not None and not requirement.marker.evaluate(environment):
-            continue
-        if requirement.url is not None:
-            raise RuntimeError("pyproject.toml: paroquant must use an exact == pin")
-        specifiers = list(requirement.specifier)
-        if (
-            len(specifiers) != 1
-            or specifiers[0].operator != "=="
-            or "*" in specifiers[0].version
-        ):
-            raise RuntimeError("pyproject.toml: paroquant must use one exact == pin")
-        matches.append(specifiers[0].version)
-    if len(matches) != 1:
-        raise RuntimeError(
-            "pyproject.toml: expected exactly one paroquant pin for CPython 3.11, "
-            f"found {len(matches)}"
-        )
-    return matches[0]
-
-
 def _install_paroquant(export_dir: Path):
     """Build paroquant wheel from PyPI and install --no-deps into framework."""
     print("\n  Building paroquant wheel...")
@@ -828,7 +782,7 @@ def _install_paroquant(export_dir: Path):
     run_cmd([
         sys.executable, "-m", "pip", "wheel",
         "--no-deps", "--wheel-dir", str(paro_wheels),
-        f"paroquant=={_paroquant_version()}",
+        *_read_pyproject_requirements()["paroquant"],
     ])
 
     fw_site = (
@@ -965,37 +919,7 @@ _SPACY_MODEL_URL = (
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}/"
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}-py3-none-any.whl"
 )
-# SHA-256 of that exact wheel. The archive is extracted straight into the
-# app bundle, so a tampered or truncated download must fail here, not at
-# runtime. Recompute with `shasum -a 256 <wheel>` when bumping the version.
 _SPACY_MODEL_SHA256 = "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
-
-
-def _verify_sha256(path: Path, expected: str, label: str) -> None:
-    """Fail loudly if *path* does not hash to *expected* (hex, sha256)."""
-    import hashlib
-
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    actual = h.hexdigest()
-    if actual != expected.lower():
-        raise RuntimeError(
-            f"{label}: sha256 mismatch\n  expected {expected}\n  actual   {actual}\n"
-            "Refusing to extract; delete the cached wheel and check the release URL."
-        )
-
-
-def _spacy_install_complete(package_dir: Path, dist_info_dir: Path) -> bool:
-    """Return whether both required halves of the bundled model are usable."""
-    metadata_file = dist_info_dir / "METADATA"
-    return (
-        package_dir.is_dir()
-        and (package_dir / "__init__.py").is_file()
-        and metadata_file.is_file()
-        and metadata_file.stat().st_size > 0
-    )
 
 
 def _install_spacy_model(export_dir: Path):
@@ -1014,56 +938,24 @@ def _install_spacy_model(export_dir: Path):
         print(f"  ✗ site-packages not found: {fw_site}")
         return
 
-    package_dir = fw_site / _SPACY_MODEL
-    dist_info_dir = fw_site / f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}.dist-info"
-
-    # Skip only a complete install. A package directory left by an interrupted
-    # extraction is not a valid success marker.
-    if _spacy_install_complete(package_dir, dist_info_dir):
+    # Skip if already installed
+    if (fw_site / _SPACY_MODEL).exists():
         print(f"  ✓ {_SPACY_MODEL} already installed, skipping")
         return
-    if package_dir.exists():
-        shutil.rmtree(package_dir)
-    if dist_info_dir.exists():
-        shutil.rmtree(dist_info_dir)
 
     print(f"\n  Installing {_SPACY_MODEL}-{_SPACY_MODEL_VERSION}...")
     whl_path = SCRIPT_DIR / f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}.whl"
 
     try:
         urllib.request.urlretrieve(_SPACY_MODEL_URL, whl_path)
-        _verify_sha256(whl_path, _SPACY_MODEL_SHA256, f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}")
-        import tempfile
-
-        with tempfile.TemporaryDirectory(
-            dir=fw_site, prefix=f".{_SPACY_MODEL}-staging-"
-        ) as stage_raw:
-            stage = Path(stage_raw)
-            with zipfile.ZipFile(whl_path) as zf:
-                zf.extractall(stage)
-            staged_package = stage / _SPACY_MODEL
-            staged_dist_info = stage / dist_info_dir.name
-            if not _spacy_install_complete(staged_package, staged_dist_info):
-                raise RuntimeError(
-                    f"{_SPACY_MODEL}: wheel is missing package or dist-info metadata"
-                )
-            # Two sibling directories cannot be switched atomically. The
-            # exception path removes either half, and the preflight above
-            # detects and removes a process-interrupted partial install on the
-            # next build before it can be treated as complete.
-            try:
-                # Publish metadata first and the importable package last. A
-                # process interruption can leave harmless dist-info alone,
-                # never an importable package without its metadata.
-                os.replace(staged_dist_info, dist_info_dir)
-                os.replace(staged_package, package_dir)
-            except Exception:
-                if package_dir.exists():
-                    shutil.rmtree(package_dir)
-                if dist_info_dir.exists():
-                    shutil.rmtree(dist_info_dir)
-                raise
-        print(f"  ✓ {_SPACY_MODEL} installed (sha256 verified)")
+        digest = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+        if digest != _SPACY_MODEL_SHA256:
+            raise RuntimeError(
+                f"{whl_path.name}: sha256 {digest}, expected {_SPACY_MODEL_SHA256}"
+            )
+        with zipfile.ZipFile(whl_path) as zf:
+            zf.extractall(fw_site)
+        print(f"  ✓ {_SPACY_MODEL} installed")
     finally:
         whl_path.unlink(missing_ok=True)
 

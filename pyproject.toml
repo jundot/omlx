@@ -218,7 +218,6 @@ dev = [
     "ruff>=0.1.0",
     "mypy>=1.0.0",
     "mcp>=2.0.0,<3",
-    "packaging>=24,<27",
     "venvstacks>=0.7.0",
     # The torch-stub smoke test (tests/test_torch_stub.py) gates
     # xgrammar / tvm-ffi version bumps. It skips when these aren't
