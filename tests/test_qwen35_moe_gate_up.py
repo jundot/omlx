@@ -335,7 +335,7 @@ def test_vlm_fused_short_block_matches_native_references_without_copying_views(
     assert mx.array_equal(verified, expected_verify).item()
 
 
-@pytest.mark.parametrize("bits", [3, 4, 5, 6, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_expert_ordered_verify_gather_matches_gather_qmm(bits):
     from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
 
