@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
 import json
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import zipfile
@@ -115,6 +117,33 @@ def test_checksum_mismatch_leaves_nothing_behind(tmp_path, wheels, monkeypatch):
     assert status["state"] == "error"
     assert "sympy-1.0-py3-none-any.whl does not match" in status["error"]
     assert list(runtime.path.parent.iterdir()) == []
+
+
+def test_download_built_for_another_python_is_refused(tmp_path, monkeypatch):
+    files = {"torch/__init__.py": ""}
+    torch = _wheel(tmp_path, "torch", files, tag="cp310-cp310-macosx_14_0_arm64")
+    monkeypatch.setattr(runtime_module, "WHEELS", (torch,))
+    runtime = TorchRuntime(tmp_path / "base")
+
+    runtime.start_install()
+    runtime._thread.join()
+
+    status = runtime.status()
+    assert status["state"] == "error"
+    assert "Install omlx[transformers] with pip instead" in status["error"]
+    assert not (tmp_path / "base").exists()
+
+
+def test_runtime_of_another_python_is_not_activated(tmp_path, wheels, monkeypatch):
+    TorchRuntime(tmp_path / "base").install()
+    monkeypatch.setattr(runtime_module, "interpreter_version", lambda: "399")
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(sys, "path", [str(tmp_path / "empty")])
+
+    runtime = TorchRuntime(tmp_path / "base")
+
+    assert not runtime.activate()
+    assert runtime.status()["state"] == "not_installed"
 
 
 def test_activate_appends_once_and_defers_to_an_importable_torch(
@@ -281,3 +310,38 @@ def test_stop_before_the_server_is_ready_is_not_a_failure(tmp_path, pypi, signum
 
     assert stopped.returncode == -signum
     assert LatestTransformers(base).activate(True) == ""
+
+
+@pytest.mark.parametrize(
+    "case, reverted",
+    [("port_in_use", False), ("invalid_port", False), ("import_error", True)],
+)
+def test_only_a_start_that_dies_importing_transformers_switches_it_off(
+    tmp_path, pypi, case, reverted
+):
+    pypi("transformers", "9.0", {"transformers/__init__.py": ""})
+    base = tmp_path / "base"
+    LatestTransformers(base).install()
+    package = base / "runtimes" / "transformers-9.0" / "site-packages" / "transformers"
+    if reverted:
+        (package / "__init__.py").write_text("raise RuntimeError('broken')")
+    else:
+        shutil.rmtree(package)
+    saved = {"integrations": {"latest_transformers_enabled": True}}
+    (base / "settings.json").write_text(json.dumps(saved))
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = 70000 if case == "invalid_port" else listener.getsockname()[1]
+    if case == "import_error":
+        listener.close()
+
+    with listener:
+        subprocess.run(
+            [sys.executable, "-m", "omlx.cli", "serve", "--base-path", str(base)]
+            + ["--host", "127.0.0.1", "--port", str(port)],
+            cwd=Path(__file__).parents[1],
+            capture_output=True,
+            timeout=120,
+        )
+
+    failure = LatestTransformers(base).activate(True)
+    assert failure.startswith("oMLX could not start with transformers 9.0") is reverted

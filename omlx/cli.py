@@ -491,6 +491,7 @@ def serve_command(args):
             api_key=settings.auth.api_key,
             global_settings=settings,
         )
+        latest_transformers(settings.base_path).finish_boot()
 
         for h in bind_hosts:
             print(f"Starting server at http://{bracket_host(h)}:{settings.server.port}")

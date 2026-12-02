@@ -258,7 +258,6 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
-from .torch_runtime import latest_transformers
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 
@@ -758,9 +757,6 @@ async def lifespan(app: FastAPI):
             await _server_state.ms_downloader.restore_tasks()
         except Exception as exc:  # pragma: no cover - never block startup
             logger.warning("MS download queue restore failed: %s", exc)
-
-    if _server_state.global_settings is not None:
-        latest_transformers(_server_state.global_settings.base_path).finish_boot()
 
     yield
 

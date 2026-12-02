@@ -3,12 +3,13 @@
 
 The macOS app bundle ships no PyTorch. :class:`TorchRuntime` downloads pinned
 wheels from PyPI, checks their sha256, unpacks them into
-``<base_path>/runtimes/torch-<version>-cp311/site-packages`` and, at startup,
-appends that folder to ``sys.path``.
+``<base_path>/runtimes/torch-<version>-<python tag>/site-packages`` and, at
+startup, appends that folder to ``sys.path``.
 """
 
 from __future__ import annotations
 
+import atexit
 import functools
 import hashlib
 import http.client
@@ -32,7 +33,7 @@ from types import FrameType
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
-from packaging.tags import Tag, sys_tags
+from packaging.tags import Tag, interpreter_name, interpreter_version, sys_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
@@ -50,6 +51,10 @@ class Wheel:
     url: str
     sha256: str
     size: int
+
+    @property
+    def filename(self) -> str:
+        return self.url.rsplit("/", 1)[-1]
 
 
 _PYPI = "https://files.pythonhosted.org/packages"
@@ -164,8 +169,7 @@ class _Download:
                 out.write(chunk)
                 self._downloaded += len(chunk)
         if digest.hexdigest() != wheel.sha256:
-            name = wheel.url.rsplit("/", 1)[-1]
-            raise ValueError(f"{name} does not match its sha256")
+            raise ValueError(f"{wheel.filename} does not match its sha256")
 
 
 class TorchRuntime(_Download):
@@ -173,7 +177,8 @@ class TorchRuntime(_Download):
 
     def __init__(self, base_path: Path) -> None:
         super().__init__()
-        self.path = Path(base_path) / "runtimes" / f"torch-{TORCH_VERSION}-cp311"
+        python = interpreter_name() + interpreter_version()
+        self.path = Path(base_path) / "runtimes" / f"torch-{TORCH_VERSION}-{python}"
         self.site_packages = self.path / "site-packages"
         self._marker = self.path / "installed.json"
         self.active = False
@@ -210,6 +215,13 @@ class TorchRuntime(_Download):
     def install(self) -> None:
         """Download every wheel, check it and unpack it, then mark the runtime
         complete. Nothing stays on disk when a step fails."""
+        tags = _tag_ranks().keys()
+        if any(tags.isdisjoint(parse_wheel_filename(w.filename)[3]) for w in WHEELS):
+            raise ValueError(
+                "The PyTorch runtime download does not run on Python "
+                f"{sys.version_info.major}.{sys.version_info.minor}. Install "
+                "omlx[transformers] with pip instead."
+            )
         runtimes = self.path.parent
         runtimes.mkdir(parents=True, exist_ok=True)
         for stale in runtimes.glob(".torch-*"):
@@ -504,7 +516,13 @@ class LatestTransformers(_Download):
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous = signal.getsignal(signum)
             signal.signal(signum, functools.partial(self._stop_before_ready, previous))
+        atexit.register(self._exit_before_ready)
         return ""
+
+    def _exit_before_ready(self) -> None:
+        # Python: sys.last_value is set only when an unhandled exception ends the program.
+        if not hasattr(sys, "last_value"):
+            self._boot.unlink(missing_ok=True)
 
     def _stop_before_ready(
         self, previous: Callable | int, signum: int, frame: FrameType | None
@@ -514,7 +532,8 @@ class LatestTransformers(_Download):
         signal.raise_signal(signum)
 
     def finish_boot(self) -> None:
-        """Record that the server started with the downloaded transformers."""
+        """Record that the server imported and initialized with the downloaded
+        transformers."""
         if self.active_version is not None:
             self._boot.unlink(missing_ok=True)
 
