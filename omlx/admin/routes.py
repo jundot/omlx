@@ -57,6 +57,8 @@ from ..engine.splash import (
 )
 from ..engine.transformers_engine import (
     TRANSFORMERS_ENGINE,
+    TRANSFORMERS_ENGINE_TYPES,
+    pytorch_version,
     transformers_engine_problem,
 )
 from ..exceptions import (
@@ -107,6 +109,7 @@ from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
+from ..torch_runtime import torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
     SPLASH_ACTIVATIONS,
@@ -920,6 +923,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_ssd_cache_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
+    transformers_engine_enabled: bool | None = None
 
     # UI settings
     ui_language: str | None = None
@@ -1107,7 +1111,22 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
 
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
     """Each external engine and whether it can serve this model."""
-    if model_info.get("engine_type") not in ("batched", "vlm"):
+    engine_type = model_info.get("engine_type")
+    if engine_type in TRANSFORMERS_ENGINE_TYPES:
+        reason = transformers_engine_problem(
+            engine_type,
+            _get_global_settings().integrations.transformers_engine_enabled,
+        )
+        return [
+            {
+                "id": TRANSFORMERS_ENGINE,
+                "label": "Transformers",
+                "compatible": not reason,
+                "reason": reason,
+                "draft_repo": None,
+            }
+        ]
+    if engine_type not in ("batched", "vlm"):
         return []
     if model_info.get("is_helper"):
         return []
@@ -3507,7 +3526,10 @@ async def update_model_settings(
         # launcher or draft removed later must not block other fields.
         if engine_id is not None and engine_id != current_settings.external_engine:
             if engine_id == TRANSFORMERS_ENGINE:
-                reason = transformers_engine_problem(entry.engine_type)
+                reason = transformers_engine_problem(
+                    entry.engine_type,
+                    _get_global_settings().integrations.transformers_engine_enabled,
+                )
                 if reason:
                     raise HTTPException(status_code=400, detail=reason)
             elif engine_id not in EXTERNAL_ENGINES:
@@ -4978,6 +5000,65 @@ def _splash_status(global_settings) -> dict:
     }
 
 
+def _transformers_status(global_settings) -> dict:
+    runtime = torch_runtime(global_settings.base_path)
+    enabled = global_settings.integrations.transformers_engine_enabled
+    loaded = pytorch_version()
+    return {
+        "torch_version": loaded,
+        "restart_required": (enabled and loaded is None and runtime.installed())
+        or (not enabled and runtime.active),
+        "runtime": runtime.status(),
+    }
+
+
+def _require_global_settings():
+    global_settings = _get_global_settings()
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+    return global_settings
+
+
+@router.get("/api/transformers-runtime")
+async def get_transformers_runtime(is_admin: bool = Depends(require_admin)):
+    """Status of the PyTorch runtime the Transformers engine runs on."""
+    return _transformers_status(_require_global_settings())
+
+
+@router.post("/api/transformers-runtime/download")
+async def download_transformers_runtime(is_admin: bool = Depends(require_admin)):
+    """Start downloading the PyTorch runtime; poll the status for progress."""
+    global_settings = _require_global_settings()
+    torch_runtime(global_settings.base_path).start_install()
+    return _transformers_status(global_settings)
+
+
+@router.delete("/api/transformers-runtime")
+async def remove_transformers_runtime(is_admin: bool = Depends(require_admin)):
+    """Delete the PyTorch runtime, and turn the engine off when no PyTorch is
+    left to run it."""
+    global_settings = _require_global_settings()
+    runtime = torch_runtime(global_settings.base_path)
+    if runtime.installing():
+        raise HTTPException(
+            status_code=409, detail="The PyTorch runtime is still downloading"
+        )
+    if runtime.active:
+        raise HTTPException(
+            status_code=409,
+            detail="The server is using the PyTorch runtime. Turn off the "
+            "Transformers engine and restart the server before removing it",
+        )
+    await asyncio.to_thread(runtime.remove)
+    if (
+        global_settings.integrations.transformers_engine_enabled
+        and pytorch_version() is None
+    ):
+        global_settings.integrations.transformers_engine_enabled = False
+        await _save_global_settings_async(global_settings)
+    return _transformers_status(global_settings)
+
+
 def _global_settings_response(global_settings):
     from ..settings import get_auto_ssd_cache_size
 
@@ -5154,8 +5235,12 @@ def _global_settings_response(global_settings):
             "splash_ssd_cache_gb": global_settings.integrations.splash_ssd_cache_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
+            "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
         },
-        "external_engines": {"splash": _splash_status(global_settings)},
+        "external_engines": {
+            "splash": _splash_status(global_settings),
+            "transformers": _transformers_status(global_settings),
+        },
         "system": {
             "total_memory_bytes": memory_info["total_bytes"],
             "total_memory": memory_info["total_formatted"],
@@ -6123,6 +6208,21 @@ async def update_global_settings(
                 f"{SPLASH_MAX_CONCURRENT_REQUESTS}",
             )
         global_settings.integrations.splash_max_concurrent_requests = concurrent
+        integrations_changed = True
+    if "transformers_engine_enabled" in request.model_fields_set:
+        enabled = bool(request.transformers_engine_enabled)
+        if (
+            enabled
+            and not global_settings.integrations.transformers_engine_enabled
+            and pytorch_version() is None
+            and not torch_runtime(global_settings.base_path).installed()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Download the PyTorch runtime before turning on the "
+                "Transformers engine",
+            )
+        global_settings.integrations.transformers_engine_enabled = enabled
         integrations_changed = True
     if "markitdown_enabled" in request.model_fields_set:
         global_settings.integrations.markitdown_enabled = bool(

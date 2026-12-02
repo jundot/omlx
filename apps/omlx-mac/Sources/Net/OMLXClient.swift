@@ -87,6 +87,18 @@ final class OMLXClient: ObservableObject {
         try await post("/admin/api/global-settings", body: patch)
     }
 
+    func getTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await get(AdminAPI.transformersRuntime)
+    }
+
+    func downloadTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await postEmpty(AdminAPI.transformersRuntimeDownload)
+    }
+
+    func removeTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await delete(AdminAPI.transformersRuntime)
+    }
+
     func testWebSearch(_ settings: WebSearchTestRequest) async throws -> WebSearchTestResponse {
         try await post("/admin/api/web-search/test", body: settings, timeout: 60)
     }

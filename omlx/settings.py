@@ -1028,6 +1028,7 @@ class IntegrationSettings:
     splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size
     splash_ane_prefill: bool = True
     splash_max_concurrent_requests: int | None = None  # None = Splash's default
+    transformers_engine_enabled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -1062,6 +1063,7 @@ class IntegrationSettings:
             "splash_ssd_cache_gb": self.splash_ssd_cache_gb,
             "splash_ane_prefill": self.splash_ane_prefill,
             "splash_max_concurrent_requests": self.splash_max_concurrent_requests,
+            "transformers_engine_enabled": self.transformers_engine_enabled,
         }
 
     @classmethod
@@ -1106,6 +1108,7 @@ class IntegrationSettings:
             splash_ssd_cache_gb=data.get("splash_ssd_cache_gb"),
             splash_ane_prefill=data.get("splash_ane_prefill", True),
             splash_max_concurrent_requests=data.get("splash_max_concurrent_requests"),
+            transformers_engine_enabled=data.get("transformers_engine_enabled", False),
         )
 
 

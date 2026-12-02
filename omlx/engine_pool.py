@@ -2458,7 +2458,10 @@ class EnginePool:
     ) -> bool:
         if getattr(model_settings, "external_engine", None) != TRANSFORMERS_ENGINE:
             return False
-        problem = transformers_engine_problem(effective_type)
+        problem = transformers_engine_problem(
+            effective_type,
+            get_global_settings().integrations.transformers_engine_enabled,
+        )
         if problem:
             raise ModelLoadingError(
                 entry.model_id,

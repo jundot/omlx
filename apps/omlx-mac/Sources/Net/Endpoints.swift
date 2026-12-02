@@ -43,6 +43,8 @@ enum AdminAPI {
     static func modelGenerationConfig(_ id: String) -> String { "\(models)/\(id)/generation_config" }
     static func modelLoRAAdapters(_ id: String) -> String { "\(models)/\(id)/lora-adapters" }
     static let reloadModels    = "\(prefix)/reload"
+    static let transformersRuntime = "\(prefix)/transformers-runtime"
+    static let transformersRuntimeDownload = "\(transformersRuntime)/download"
 
     static func modelProfiles(_ id: String) -> String { "\(models)/\(id)/profiles" }
     static func modelProfile(_ id: String, _ name: String) -> String {

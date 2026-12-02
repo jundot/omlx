@@ -1223,7 +1223,7 @@ private struct AdvancedPage: View {
         // server excludes them from profiles) and save on commit. The other
         // rows are profile fields that auto-save after a short pause.
         ListGroup {
-            if showsLLMRows, let engines = vm.model?.externalEngines, !engines.isEmpty {
+            if !vm.isDiffusionModel, let engines = vm.model?.externalEngines, !engines.isEmpty {
                 ExternalEngineRow(vm: vm, client: client, engines: engines)
             }
             // Security-sensitive row — flagged red to match the HTML
@@ -1910,6 +1910,11 @@ private struct ExternalEngineRow: View {
         }
         if usableEngine == nil, let reason = engines.first?.reason, !reason.isEmpty {
             return reason
+        }
+        if engines.contains(where: { $0.id == "transformers" }) {
+            return String(localized: "settings.advanced.external_engine.transformers",
+                          defaultValue: "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first.",
+                          comment: "Sublabel for the engine toggle of an embedding or reranker model")
         }
         if isGGUF {
             return String(localized: "settings.advanced.external_engine.gguf",

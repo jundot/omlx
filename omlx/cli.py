@@ -22,6 +22,7 @@ import socket
 import sys
 
 from ._version import __version__
+from .torch_runtime import torch_runtime
 
 
 def _positive_float(value: str) -> float:
@@ -210,6 +211,9 @@ def serve_command(args):
 
     # Initialize global settings first (to get log_level from file if not specified)
     settings = init_settings(base_path=args.base_path, cli_args=args)
+    runtime = torch_runtime(settings.base_path)
+    if settings.integrations.transformers_engine_enabled and runtime.activate():
+        print(f"PyTorch runtime: {runtime.site_packages}", flush=True)
 
     # The native ANE compile-cache gate reads this env var once, at the first
     # compile, so it must be exported before any engine loads. setdefault

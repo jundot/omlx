@@ -132,6 +132,9 @@ grammar = [
 mcp = [
     "mcp>=2.0.0,<3",
 ]
+transformers = [
+    "torch==2.15.0",
+]
 cluster = [
     # mDNS advertise/browse for cluster peer discovery (_omlx._tcp.local.).
     # Pure-Python; works in launchd agents. Absence disables mDNS only — the

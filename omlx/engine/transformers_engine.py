@@ -33,21 +33,30 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 TRANSFORMERS_ENGINE = "transformers"
-_ENGINE_TYPES = ("embedding", "reranker")
+TRANSFORMERS_ENGINE_TYPES = ("embedding", "reranker")
 _SAFETENSORS_FLOAT_DTYPES = {"BF16": "bfloat16", "F16": "float16", "F32": "float32"}
 
 
-def transformers_engine_problem(engine_type: str) -> str:
+def pytorch_version() -> str | None:
+    """The PyTorch version this process runs the engine with, else None."""
+    if torch is None or torch.__version__.endswith("+omlx-stub"):
+        return None
+    return torch.__version__
+
+
+def transformers_engine_problem(engine_type: str, enabled: bool) -> str:
     """Why the Transformers engine cannot serve a model of ``engine_type``.
 
     Empty when it can.
     """
-    if engine_type not in _ENGINE_TYPES:
+    if engine_type not in TRANSFORMERS_ENGINE_TYPES:
         return "The Transformers engine serves embedding and reranker models only"
-    if torch is None or torch.__version__.endswith("+omlx-stub"):
+    if not enabled:
+        return "The Transformers engine is turned off in Settings > Integrations"
+    if pytorch_version() is None:
         return (
-            "The Transformers engine needs the PyTorch runtime, which is not "
-            "installed"
+            "The Transformers engine needs the PyTorch runtime. Download it in "
+            "Settings > Integrations, then restart the server"
         )
     return ""
 

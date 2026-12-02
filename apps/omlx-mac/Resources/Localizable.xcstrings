@@ -15887,6 +15887,174 @@
         }
       }
     },
+    "integrations.transformers.download" : {
+      "comment" : "Button that downloads the PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download"
+          }
+        }
+      }
+    },
+    "integrations.transformers.enabled" : {
+      "comment" : "Row label for the Transformers engine switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable Transformers Engine"
+          }
+        }
+      }
+    },
+    "integrations.transformers.enabled.needs_runtime" : {
+      "comment" : "Sublabel for the Transformers engine switch before the runtime is downloaded",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download the PyTorch runtime first."
+          }
+        }
+      }
+    },
+    "integrations.transformers.enabled.sub" : {
+      "comment" : "Sublabel for the Transformers engine switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch loads when the server starts."
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove" : {
+      "comment" : "Button that deletes the PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.in_use" : {
+      "comment" : "Tooltip on the disabled Remove button while the server uses the PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server is using it. Turn off the engine and restart the server to remove it."
+          }
+        }
+      }
+    },
+    "integrations.transformers.restart" : {
+      "comment" : "Button that restarts the server to apply the Transformers engine switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Server"
+          }
+        }
+      }
+    },
+    "integrations.transformers.restart_notice" : {
+      "comment" : "Warning after the Transformers engine switch or runtime changes",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart the server to apply this change."
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime" : {
+      "comment" : "Row label for the downloadable PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch Runtime"
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime.downloading" : {
+      "comment" : "PyTorch runtime download progress; placeholders are downloaded and total sizes",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading %1$@ of %2$@…"
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime.installed" : {
+      "comment" : "PyTorch runtime row when installed; placeholders are the version and disk size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ installed, %2$@ on disk."
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime.not_installed" : {
+      "comment" : "PyTorch runtime row before download; placeholders are the version and download size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ is not included in the app. The download is %2$@."
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime.system" : {
+      "comment" : "PyTorch runtime row when the server already has PyTorch; placeholder is its version",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uses PyTorch %@ from this Python environment."
+          }
+        }
+      }
+    },
+    "integrations.transformers.sub" : {
+      "comment" : "Subtitle for the Transformers engine section",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental. Runs embedding and reranker models with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced."
+          }
+        }
+      }
+    },
     "logs.empty" : {
       "comment" : "Empty-state text shown inside the log pane when the server has no log entries",
       "extractionState" : "manual",
@@ -37404,6 +37572,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "GGUF 模型只能在外部引擎上运行。"
+          }
+        }
+      }
+    },
+    "settings.advanced.external_engine.transformers" : {
+      "comment" : "Sublabel for the engine toggle of an embedding or reranker model",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first."
           }
         }
       }

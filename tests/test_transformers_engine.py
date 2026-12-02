@@ -21,13 +21,14 @@ from omlx.admin import routes as admin_routes
 from omlx.engine import transformers_engine
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
-from omlx.engine.transformers_engine import transformers_engine_problem
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import ModelLoadingError
 from omlx.model_settings import ModelSettings
+from omlx.settings import GlobalSettings
+from omlx.torch_runtime import torch_runtime
 
 needs_mps = pytest.mark.skipif(
-    bool(transformers_engine_problem("embedding"))
+    transformers_engine.pytorch_version() is None
     or not transformers_engine.torch.backends.mps.is_available(),
     reason="needs PyTorch with MPS",
 )
@@ -52,6 +53,15 @@ def _pool(tmp_path: Path) -> EnginePool:
     return pool
 
 
+@pytest.fixture
+def global_settings(tmp_path, monkeypatch):
+    settings = GlobalSettings(base_path=tmp_path / "omlx")
+    settings.integrations.transformers_engine_enabled = True
+    monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
+    monkeypatch.setattr("omlx.engine_pool.get_global_settings", lambda: settings)
+    return settings
+
+
 async def _put_engine(pool: EnginePool, model_id: str, engine_id: str) -> str:
     manager = MagicMock()
     manager.get_settings.return_value = ModelSettings()
@@ -69,7 +79,7 @@ async def _put_engine(pool: EnginePool, model_id: str, engine_id: str) -> str:
 
 
 async def test_settings_pick_transformers_for_embedding_and_reranker_only(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, global_settings
 ):
     pool = _pool(tmp_path)
     monkeypatch.setattr(transformers_engine, "torch", SimpleNamespace(__version__="2"))
@@ -84,18 +94,51 @@ async def test_settings_pick_transformers_for_embedding_and_reranker_only(
         await _put_engine(pool, "emb", "transformers")
 
 
-async def test_load_without_pytorch_fails_instead_of_falling_back_to_mlx(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "enabled, torch, reason",
+    [(True, None, "needs the PyTorch runtime"), (False, "2", "is turned off")],
+)
+async def test_load_without_the_engine_fails_instead_of_falling_back_to_mlx(
+    tmp_path, monkeypatch, global_settings, enabled, torch, reason
 ):
     pool = _pool(tmp_path)
     pool._settings_manager = MagicMock()
     pool._settings_manager.get_settings.return_value = ModelSettings(
         external_engine="transformers"
     )
-    monkeypatch.setattr(transformers_engine, "torch", None)
+    global_settings.integrations.transformers_engine_enabled = enabled
+    monkeypatch.setattr(
+        transformers_engine, "torch", torch and SimpleNamespace(__version__=torch)
+    )
 
-    with pytest.raises(ModelLoadingError, match="needs the PyTorch runtime"):
+    with pytest.raises(ModelLoadingError, match=reason):
         await pool.get_engine("emb")
+
+
+async def test_engine_switch_turns_on_only_with_a_pytorch_runtime(
+    monkeypatch, global_settings
+):
+    global_settings.integrations.transformers_engine_enabled = False
+    monkeypatch.setattr(transformers_engine, "torch", None)
+    switch = admin_routes.GlobalSettingsRequest(transformers_engine_enabled=True)
+
+    with pytest.raises(HTTPException, match="Download the PyTorch runtime"):
+        await admin_routes.update_global_settings(request=switch, is_admin=True)
+
+    runtime = torch_runtime(global_settings.base_path)
+    runtime.path.mkdir(parents=True)
+    (runtime.path / "installed.json").write_text('{"size_bytes": 1}')
+    await admin_routes.update_global_settings(request=switch, is_admin=True)
+    status = admin_routes._transformers_status(global_settings)
+    assert (status["runtime"]["state"], status["restart_required"]) == (
+        "installed",
+        True,
+    )
+
+    await admin_routes.remove_transformers_runtime(is_admin=True)
+    assert not GlobalSettings.load(
+        base_path=global_settings.base_path
+    ).integrations.transformers_engine_enabled
 
 
 def _write_tokenizer(path: Path, **kwargs: str) -> None:
