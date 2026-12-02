@@ -1043,8 +1043,6 @@ class TestGrammarConstraintProcessor:
         assert np.any(result_np[:vocab_size] == -np.inf), "Should mask some tokens"
 
     def test_verify_rows_follow_the_prefix_they_are_called_with(self, compiler):
-        """A rejected draft is replaced by the target's token at its position,
-        so the next call has the same length and a different last token."""
         comp, vocab_size = compiler
         proc = GrammarConstraintProcessor(
             comp.compile_grammar('root ::= "{" (":" "}" | "," "\\"")'), vocab_size
@@ -1061,7 +1059,6 @@ class TestGrammarConstraintProcessor:
         assert allowed([7, ord("{"), ord(",")]) == {'"'}
 
     def test_speculative_stop_token_is_rolled_back(self):
-        """A draft that ends the grammar is undone when the target disagrees."""
         xgr = pytest.importorskip("xgrammar")
         vocab = [f"<tok_{i}>" for i in range(256)]
         vocab[2] = "</s>"

@@ -1047,7 +1047,6 @@ def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
 
 
 def _has_grammar_processors(gen_batch: Any) -> bool:
-    """True when a row carries a grammar processor."""
     processors_by_seq = getattr(gen_batch, "logits_processors", None)
     if not processors_by_seq:
         return False

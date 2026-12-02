@@ -149,12 +149,6 @@ class GrammarConstraintProcessor:
     # ------------------------------------------------------------------
 
     def __call__(self, tokens, logits: mx.array) -> mx.array:
-        """Sync the matcher to ``tokens``, then fill the bitmask and apply it.
-
-        The standard step accepts the sampled token in the monkey-patched
-        GenerationBatch._step(); this call records that a token is now in
-        flight for this row (see :attr:`pending`).
-        """
         self.sync(tokens)
         if self._terminated:
             return logits

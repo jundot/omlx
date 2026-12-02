@@ -44,6 +44,7 @@ from omlx.utils.model_loading import (
     _is_mtp_compatible,
     maybe_apply_pre_load_patches,
 )
+from omlx.utils.sampling import make_sampler
 from test_scheduler_logits_processors import branchy_dfa, dfa_processor, forced_dfa
 
 # ---------------------------------------------------------------------------
@@ -960,7 +961,6 @@ class TestBatchGeneratorDispatch:
         assert calls[:3] == ["realign", "batch_eligible", "single_eligible"]
 
     def test_realign_can_make_grammar_rows_disable_batch_mtp(self, monkeypatch):
-        """If realignment reveals processors, batch MTP must not activate first."""
         from mlx_lm.generate import GenerationBatch
 
         from omlx.patches.mlx_lm_mtp import batch_generator
@@ -3663,10 +3663,6 @@ FORCED = [3, 4, 5, 20, 7, 40, 9, 50]
 
 
 def _grammar_processor(shape, kind):
-    """A processor over CountingModel's vocabulary, built on ``DfaMatcher`` or on
-    xgrammar. ``branchy``: position i is 3+i, or 4+i followed by 62. ``forced``:
-    exactly the tokens of ``FORCED``, whose illegal natural successors are 6, 21,
-    8 and 41."""
     if kind == "stand-in":
         return dfa_processor(
             branchy_dfa() if shape == "branchy" else forced_dfa(FORCED)
@@ -3692,9 +3688,6 @@ def _grammar_processor(shape, kind):
 
 
 class WrongDrafts(CountingModel):
-    """The head drafts a token the target does not pick; a verify cycle emits
-    one token, so the queue is empty at the next hand-over."""
-
     first_draft_right = False
 
     def mtp_forward(self, hidden, tokens, cache, return_hidden=False, **kwargs):
@@ -3706,9 +3699,6 @@ class WrongDrafts(CountingModel):
 
 
 class RightThenWrongDrafts(WrongDrafts):
-    """The first draft is the target's token and the second is not, so a verify
-    cycle emits two tokens and one is still queued at the next hand-over."""
-
     first_draft_right = True
 
 
@@ -3720,8 +3710,6 @@ GRAMMAR_KINDS = ["stand-in", "xgrammar"]
 def test_grammar_follows_committed_tokens_across_mtp_handoff(
     monkeypatch, handoff, kind
 ):
-    """Each verify cycle runs the matcher past the committed tokens on a legal
-    but wrong draft, whose branch needs a different continuation."""
     late_join = handoff == "late_join"
     model = RightThenWrongDrafts() if late_join else WrongDrafts()
     model._omlx_mtp_decode_enabled = False
@@ -3756,8 +3744,6 @@ def test_grammar_follows_committed_tokens_across_mtp_handoff(
 
 @pytest.mark.parametrize("kind", GRAMMAR_KINDS)
 def test_grammar_masks_the_target_logits_of_verify_rows(kind):
-    """From position 3 on the target's highest logit is illegal, so an unmasked
-    verify row would emit the natural successor instead of the grammar's token."""
     model = WrongDrafts()
     model._omlx_mtp_decode_enabled = False
     expected, _ = generate(
@@ -3775,7 +3761,6 @@ def test_grammar_masks_the_target_logits_of_verify_rows(kind):
 
 
 def test_grammar_singleton_stays_eligible_with_a_block_drafter():
-    """A block drafter's tokens are only proposals; the verify rows are masked."""
     model = SimpleNamespace(_omlx_drafter=object(), _omlx_mtp_decode_enabled=True)
     batch = SimpleNamespace(
         model=model,
@@ -3995,10 +3980,6 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
 
 
 class IllegalThenLegalDrafter(TableDrafter):
-    """Proposes the successor, then the grammar's token for that position, so from
-    the fourth token on an illegal draft is followed by a token that is legal at
-    the last valid prefix."""
-
     def draft(self, jobs):
         super().draft(jobs)
         for _, state, _, committed, _ in jobs:
@@ -4018,10 +3999,6 @@ class IllegalThenLegalDrafter(TableDrafter):
 @pytest.mark.parametrize("sampled", [False, True])
 @pytest.mark.parametrize("kind", GRAMMAR_KINDS)
 def test_block_drafter_proposals_are_verified_under_the_grammar(kind, sampled):
-    """An attached block drafter does not apply the processors, so only the
-    verify rows keep an illegal proposal out of the output."""
-    from omlx.utils.sampling import make_sampler
-
     model = CapturingCountingModel()
     model._omlx_mtp_depth = 2
     model._omlx_drafter = IllegalThenLegalDrafter(2)

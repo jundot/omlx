@@ -99,8 +99,6 @@ def _bare_grammar_processor(*, pending, allowed=None, vocab_size=64):
 
 
 class DfaMatcher:
-    """GrammarMatcher stand-in over fixed transitions, with xgrammar's rollback."""
-
     stop_token_ids = (0,)
 
     def __init__(self, transitions, terminal=()):
@@ -140,7 +138,6 @@ def _apply_bitmask(bitmask, logits, vocab_size):
 
 
 def dfa_processor(transitions, terminal=(), vocab_size=64):
-    """A GrammarConstraintProcessor over ``DfaMatcher``; needs no xgrammar."""
     proc = _bare_grammar_processor(pending=False, vocab_size=vocab_size)
     proc._matcher = DfaMatcher(transitions, terminal)
     proc._apply_mask = _apply_bitmask
@@ -148,12 +145,10 @@ def dfa_processor(transitions, terminal=(), vocab_size=64):
 
 
 def forced_dfa(tokens):
-    """Exactly one legal token at each position."""
     return {i: {token: i + 1} for i, token in enumerate(tokens)}
 
 
 def branchy_dfa(length=12):
-    """Position i is 3+i, or 4+i followed by 62 (CountingModel's vocabulary)."""
     transitions = {0: {3: ("p", 1)}}
     for i in range(1, length - 1):
         transitions[("p", i)] = {3 + i: ("p", i + 1), 4 + i: ("f", i + 1)}
@@ -163,8 +158,6 @@ def branchy_dfa(length=12):
 
 
 class Unreadable:
-    """Token history that has a length and fails when it is read."""
-
     def __init__(self, size):
         self.size = size
 
@@ -216,9 +209,6 @@ class TestGrammarRowAdvance:
         assert proc.pending is False
 
     def test_committed_history_is_not_read(self):
-        """Standard decoding must not wait on the token history: a read would
-        force the previous step before the next one is dispatched."""
-
         proc = _bare_grammar_processor(pending=True)
         batch = _grammar_batch([[proc]], mx.array([7], dtype=mx.uint32))
         batch._token_context[0].tokens = Unreadable(4)
@@ -231,8 +221,6 @@ class TestGrammarRowAdvance:
             assert proc._matcher.accepted == expected
 
     def test_matcher_ahead_of_the_committed_history_is_rewound(self):
-        """A verify cycle leaves rejected drafts in the matcher; the sampled
-        token is accepted after the matcher is back at the committed history."""
         proc = _bare_grammar_processor(pending=True)
         proc.sync(mx.array([1, 2], dtype=mx.int32))
         proc.sync(mx.array([1, 2, 5, 6], dtype=mx.int32))
@@ -245,8 +233,6 @@ class TestGrammarRowAdvance:
         assert proc._matcher.accepted == [5, 7]
 
     def test_verify_rows_are_masked_from_their_own_prefix(self):
-        """A rejected draft is replaced by the target's token at its position,
-        so the next call has the same length and a different last token."""
         proc = dfa_processor({0: {10: 1}, 1: {11: 2, 12: 3}, 2: {13: 4}, 3: {14: 4}})
         logits = mx.zeros((64,))
 
@@ -261,8 +247,6 @@ class TestGrammarRowAdvance:
         assert allowed([7, 10]) == {11, 12}
 
     def test_committed_stop_token_ends_history_reads(self):
-        """A request that keeps decoding past a committed end of grammar must not
-        read its history again."""
         proc = dfa_processor({0: {10: 1}, 1: {0: 2}}, terminal=(2,))
         proc.sync(mx.array([7], dtype=mx.int32))
         proc.accept_token(10)
@@ -274,8 +258,6 @@ class TestGrammarRowAdvance:
         proc.sync(Unreadable(12))
 
     def test_matcher_stops_at_a_token_the_grammar_rejects(self):
-        """A block drafter's proposals are not masked; the rows after an illegal
-        draft are discarded by the verifier and must not advance the matcher."""
         proc = dfa_processor({0: {10: 1}, 1: {11: 2}, 2: {12: 3}})
         logits = mx.zeros((64,))
 
@@ -288,7 +270,6 @@ class TestGrammarRowAdvance:
         assert allowed([7, 10, 11]) == {12}
 
     def test_speculative_stop_token_is_rolled_back(self):
-        """A draft that ends the grammar is undone when the target disagrees."""
         proc = dfa_processor({0: {10: 1}, 1: {0: 2, 11: 3}}, terminal=(2,))
         logits = mx.zeros((64,))
 
