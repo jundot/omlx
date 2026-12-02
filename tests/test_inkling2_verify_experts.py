@@ -72,10 +72,10 @@ def _block(rows, hidden, seed, dtype=mx.bfloat16, experts=_EXPERTS):
     return x, inds, weights
 
 
-def _armed(mod, x, inds, weights):
+def _armed(mod, x, *routed):
     set_verify_qmm_armed(True, row_exact=True)
     try:
-        z, w = mod.unreduced(x, inds, weights)
+        z, w = mod.unreduced(x, *routed)
         mx.eval(z, w)
     finally:
         set_verify_qmm_armed(False)
@@ -195,6 +195,26 @@ def test_short_blocks_take_the_kernel_with_gather_qmm_bits(rows, dtype, monkeypa
     assert len(calls) == 2
     assert mx.array_equal(z, ref_z)
     assert mx.array_equal(w, ref_w)
+
+
+# A decode row, an armed verify block, and a block gather_qmm sorts.
+@pytest.mark.parametrize("rows, armed", [(1, False), (3, True), (39, False)])
+def test_router_tensor_scales_keep_the_gathered_bits(rows, armed):
+    from omlx.patches.inkling2 import kernels
+
+    mod = _experts(304, 144, experts=32)
+    x, _, _ = _block(rows, 304, 17, experts=32)
+    logits = mx.random.normal((rows, 32)) * 2
+    bias = mx.random.normal((32,)) * 0.05
+    plain = kernels.route_topk(logits, bias, _TOP_K, 8.0)
+    scaled = kernels.route_topk(logits, bias, _TOP_K, 8.0, mod.tensor_scales(x.dtype))
+    assert mx.array_equal(scaled[0], plain[0])
+    run = (lambda *a: _armed(mod, *a)) if armed else mod.unreduced
+    ref_z, ref_w = run(x, *plain)
+    z, w = run(x, *scaled)
+    assert mx.array_equal(z, ref_z)
+    assert mx.array_equal(w, ref_w)
+    assert mod.tensor_scales(mx.float16) is None
 
 
 def _affine_experts(bits, dtype):

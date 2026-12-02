@@ -45,6 +45,10 @@ class OffloadedInkling2Experts(nn.Module):
             weights = weights * (scale[inds] * (1.0 / _NVFP4_DENOMINATOR))
         return (z, weights, None) if sorted_rows else (z, weights)
 
+    def tensor_scales(self, dtype):
+        """None: the slots apply their own tensor scales."""
+        return None
+
     def unreduced(
         self,
         x: mx.array,

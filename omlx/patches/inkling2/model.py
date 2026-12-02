@@ -30,13 +30,14 @@ import numpy as np
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from ...custom_kernels import nax_skinny_qmm
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from .. import row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from ..moe_verify_gather import pair_order
-from ..qwen35_verify_qmm import is_row_exact_armed
+from ..qwen35_verify_qmm import is_row_exact_armed, row_exact_armed, verify_qmm_armed
 from . import cache as windows
 from . import expert_mma, fused, kernels, loopcd, verify_experts
 from .loader import sanitize_weights
@@ -426,21 +427,34 @@ class Inkling2Experts(nn.Module):
         activation dtype (the MLP conv kernel does, on read)."""
         return moe_sum(*self.unreduced(x, inds, weights))
 
+    def tensor_scales(self, dtype):
+        """The (w13, w2) NVFP4 tensor scales the router applies for ``dtype``
+        activations (``route_topk``), or None."""
+        if not self.w13.mode == self.w2.mode == "nvfp4":
+            return None
+        if self.w13.scales_in_kernel(dtype):
+            return None
+        return self.w13.global_scale, self.w2.global_scale, 1.0 / _NVFP4_DENOMINATOR
+
     def unreduced(
         self,
         x: mx.array,
         inds: mx.array,
         weights: mx.array,
+        s13: mx.array | None = None,
         sorted_rows: bool = False,
     ):
         """The routed expert outputs [N, K, H] and their FP32 weights [N, K]
         (NVFP4 tensor scale included), before ``moe_sum``. With
         ``sorted_rows`` also the row of each route in the outputs (see
-        ``routes``)."""
-        z = self.routes(x, inds, sorted_rows=sorted_rows)
+        ``routes``). With ``s13`` (each route's w13 tensor scale) ``weights``
+        already carry the w2 one."""
+        z = self.routes(x, inds, sorted_rows=sorted_rows, s13=s13)
         rows = None
         if sorted_rows:
             z, rows = z
+        if s13 is not None:
+            return (z, weights, rows) if sorted_rows else (z, weights)
         s2 = self.w2.post_scale(inds, z.dtype)
         if s2 is not None:
             weights = weights * s2
@@ -452,6 +466,7 @@ class Inkling2Experts(nn.Module):
         inds: mx.array,
         call: tuple[int, int, int] | None = None,
         sorted_rows: bool = False,
+        s13: mx.array | None = None,
     ):
         """Unweighted per-route outputs ``[..., k, H]`` (before the w2 post-scale).
 
@@ -507,7 +522,8 @@ class Inkling2Experts(nn.Module):
             ).reshape(*inds.shape, 1, -1)
         else:
             y = self.w13(xe, idx, do_sort, token_rows)
-        s13 = self.w13.post_scale(idx, xe.dtype)
+        if s13 is None or do_sort:
+            s13 = self.w13.post_scale(idx, xe.dtype)
         if s13 is not None:
             s13 = s13[..., None, None].astype(y.dtype)
         act = _softcapped_swiglu(
@@ -543,12 +559,18 @@ class Inkling2MoE(nn.Module):
         self.router_bias = mx.zeros((args.n_routed_experts,), dtype=mx.float32)
         self.experts = Inkling2Experts(args, w13_spec, w2_spec)
 
-    def route(self, x: mx.array, x32: mx.array | None = None):
+    def route(self, x: mx.array, x32: mx.array | None = None, tensor_scales=None):
         if x32 is None:
             x32 = x.astype(mx.float32)
-        logits = _row_matmul(x32, self.router_weight.T)
+        if x32.shape[0] > 1 and is_row_exact_armed():
+            # A batch of one-row products over the broadcast weight runs the
+            # decode gemv for every row in one launch; MLX folds a row batch
+            # with a broadcast right operand into one GEMM.
+            logits = (self.router_weight @ x32[:, :, None])[..., 0]
+        else:
+            logits = x32 @ self.router_weight.T
         return kernels.route_topk(
-            logits, self.router_bias, self.top_k, self.route_scale
+            logits, self.router_bias, self.top_k, self.route_scale, tensor_scales
         )
 
     def __call__(self, x: mx.array, x32: mx.array | None = None) -> mx.array:
@@ -566,8 +588,8 @@ class Inkling2MoE(nn.Module):
         flat = x.reshape(-1, shape[-1])
         if x32 is not None:
             x32 = x32.reshape(-1, shape[-1])
-        inds, w = self.route(flat, x32)
-        out = self.experts.unreduced(flat, inds, w, sorted_rows=sorted_rows)
+        routed = self.route(flat, x32, self.experts.tensor_scales(x.dtype))
+        out = self.experts.unreduced(flat, *routed, sorted_rows=sorted_rows)
         z, w = out[:2]
         w = w.reshape(*shape[:-1], -1)
         if sorted_rows and out[2] is not None:
@@ -676,8 +698,9 @@ def _mix_messages_normed(
     if norm_w is None or not kernels.loop_messages_supported(mixed, messages):
         return None
     hidden = mixed.shape[-1]
-    rows = mixed.shape[0] * mixed.shape[1]
-    if bf16_weights is not None and rows <= _COMPILED_MAX_TOKENS:
+    # Per-row kernels for decode and verify rows: the matmuls below switch
+    # kernels with the row count, so a verify would round apart from decode.
+    if bf16_weights is not None and mixed.shape[1] <= _COMPILED_MAX_TOKENS:
         down_t, gf_t = bf16_weights
         low = kernels.loop_message_down_bf16(mixed, messages, down_t, m0)
         gates = kernels.loop_message_gates_bf16(low, gf_t)
@@ -712,10 +735,10 @@ def _dense(weight: mx.array, x: mx.array) -> mx.array:
 
 def _linear(proj: nn.Module, x: mx.array) -> mx.array:
     """``proj(x)`` for the bias-free projections; a plain Linear goes through
-    ``_dense`` (QuantizedLinear has its own row-exact patch)."""
+    ``_dense``, a QuantizedLinear through ``_rows_linear``."""
     if type(proj) is nn.Linear:
         return _dense(proj.weight, x)
-    return proj(x)
+    return _rows_linear(proj, x)
 
 
 def _project_slice(
@@ -723,8 +746,48 @@ def _project_slice(
 ) -> mx.array:
     """Output rows ``[start:end]`` of a bias-free Linear or QuantizedLinear."""
     if type(proj) is nn.QuantizedLinear:
-        return _row_slice(proj, start, end)(x)
+        return _rows_linear(_row_slice(proj, start, end), x)
     return _dense(proj.weight[start:end], x)
+
+
+def _rows_linear(proj: nn.Module, x: mx.array) -> mx.array:
+    """``proj(x)``. Decode and verify rows (row-exact armed) of an affine
+    group-64 QuantizedLinear run the tensor-unit skinny kernel, whose K split
+    depends on the shape only, so a row has the same bits at every batch size
+    and block length."""
+    k = x.shape[-1]
+    if not (
+        type(proj) is nn.QuantizedLinear
+        and is_row_exact_armed()
+        and is_nax_available()
+        and proj.mode == "affine"
+        and proj.bits in nax_skinny_qmm.BITS
+        and proj.group_size == 64
+        and proj.get("biases") is not None
+        and x.dtype in (mx.bfloat16, mx.float16)
+        and proj.scales.dtype == x.dtype
+        and k % 64 == 0
+        and proj.weight.shape[0] >= 1024
+    ):
+        return proj(x)
+    lead = x.shape[:-1]
+    flat = x.reshape(-1, k)
+    n = proj.weight.shape[0]
+    step = nax_skinny_qmm.MAX_ROWS
+    parts = [
+        nax_skinny_qmm.skinny_qmm(
+            flat[start : start + step],
+            proj.weight,
+            proj.scales,
+            proj.biases,
+            k,
+            n,
+            bits=proj.bits,
+        )
+        for start in range(0, flat.shape[0], step)
+    ]
+    y = parts[0] if len(parts) == 1 else mx.concatenate(parts)
+    return y.reshape(*lead, -1)
 
 
 def _row_slice(proj: nn.QuantizedLinear, start: int, end: int | None):
@@ -1295,7 +1358,7 @@ class Inkling2Layer(nn.Module):
         if bank is not None:
             _bf16_loop_weights(self)
         compiled = length <= _COMPILED_MAX_TOKENS
-        if compiled and length > 1 and is_row_exact_armed():
+        if compiled and b * length > 1 and is_row_exact_armed():
             pre, post = self._pre_exact, self._post_exact
         elif compiled:
             pre, post = self._pre_compiled, self._post_compiled
@@ -1610,12 +1673,19 @@ class Model(nn.Module):
         if observe:
             capture_layer_ids = list(drafter.target_layer_ids)
         capture = {int(i): None for i in capture_layer_ids or ()}
-        h = self.model(inputs, cache, input_embeddings, capture=capture)
-        if self.model._reference_visits:
-            reference = capture[loopcd.REFERENCE]
-            logits = self._loopcd_logits(h, reference, inputs, cache)
-        else:
-            logits = self.logits_from_hidden(h)
+        length = (inputs if input_embeddings is None else input_embeddings).shape[1]
+        # Every row of a decode step or an (armed) verify block takes arithmetic
+        # that depends on neither the batch size nor the block length.
+        exact = (
+            length == 1 or (length <= _COMPILED_MAX_TOKENS and verify_qmm_armed())
+        ) and self._omlx_mtp_row_exact_verify
+        with row_exact_armed(exact):
+            h = self.model(inputs, cache, input_embeddings, capture=capture)
+            if self.model._reference_visits:
+                reference = capture[loopcd.REFERENCE]
+                logits = self._loopcd_logits(h, reference, inputs, cache)
+            else:
+                logits = self.logits_from_hidden(h)
         if not capture_layer_ids and not return_hidden:
             return logits
         captures = [capture[int(i)] for i in capture_layer_ids or ()]
