@@ -1,8 +1,8 @@
 // In-place auto-updater.
 //
-// Flow: download .dmg -> hdiutil attach -> copy the inner oMLX.app next to
+// Flow: download .dmg -> diskutil attach -> copy the inner oMLX.app next to
 // the running bundle as `.oMLX-update.app` -> check its signature against
-// the release team -> hdiutil detach -> on confirmation, register a one-shot
+// the release team -> diskutil unmount -> on confirmation, register a one-shot
 // launchd worker that waits for our PID to exit, atomically swaps the staged
 // bundle into place, strips the quarantine xattr, and `open`s the new bundle.
 // The quarantine strip skips Gatekeeper, so the signature check is the trust
@@ -188,7 +188,7 @@ final class AppUpdater {
         if cancelled { return }
         onProgress(.mounting)
 
-        // hdiutil attach, ditto, and codesign block for seconds each.
+        // diskutil attach, ditto, and codesign block for seconds each.
         // A background download runs while the app is in use.
         let mountPoint: URL
         do {
@@ -414,32 +414,30 @@ final class AppUpdater {
     // MARK: - Mount / unmount
 
     private nonisolated static func mountDMG(at dmg: URL) throws -> URL {
+        // hdiutil attach is deprecated and exits 1 with "Permission denied"
+        // on macOS 27; diskutil is the supported path (#5788). Naming the
+        // mount point removes the need to parse attach output.
+        let mountDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-mount-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
         let result = try UpdateInstaller.runProcess(
-            "/usr/bin/hdiutil",
-            arguments: ["attach", "-nobrowse", "-noautoopen", "-mountrandom", "/tmp", dmg.path]
+            "/usr/sbin/diskutil",
+            arguments: [
+                "image", "attach", "--readOnly", "--mountOptions", "nobrowse",
+                "--mountPoint", mountDir.path, "--plist", dmg.path,
+            ]
         )
         guard result.status == 0 else {
+            try? FileManager.default.removeItem(at: mountDir)
             throw UpdateError.mountFailed(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
-        // hdiutil prints `<dev>\t<protocol>\t<mountpoint>` lines. Mount
-        // point is the trailing column of the last line that names a
-        // directory under /tmp.
-        for line in result.stdout.split(whereSeparator: \.isNewline).reversed() {
-            let cols = line.components(separatedBy: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
-            if let last = cols.last, !last.isEmpty {
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: last, isDirectory: &isDir), isDir.boolValue {
-                    return URL(fileURLWithPath: last)
-                }
-            }
-        }
-        throw UpdateError.mountFailed("Could not parse hdiutil output")
+        return mountDir
     }
 
     private nonisolated static func unmountDMG(at mountPoint: URL) throws {
         let result = try UpdateInstaller.runProcess(
-            "/usr/bin/hdiutil",
-            arguments: ["detach", mountPoint.path, "-force"]
+            "/usr/sbin/diskutil",
+            arguments: ["unmount", "force", mountPoint.path]
         )
         guard result.status == 0 else {
             throw UpdateError.unmountFailed(
@@ -447,8 +445,6 @@ final class AppUpdater {
             )
         }
     }
-
-    // MARK: - Stage
 
     private nonisolated static func stageApp(fromMount mountPoint: URL, to stagedApp: URL) throws {
         let appInVolume = try findAppInVolume(mountPoint)
