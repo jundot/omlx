@@ -1280,6 +1280,35 @@ class TestChatCompletionEndpoint:
         assert "model=test-model" in summaries[-1]
         assert "model=missing-model" not in summaries[-1]
         assert mock_engine_pool.release_calls == ["test-model"]
+        assert response.headers["x-omlx-serving-model"] == "test-model"
+        assert response.json()["serving_model_id"] == "test-model"
+
+    @pytest.mark.parametrize(
+        ("path", "body"),
+        [
+            (
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "Hi"}]},
+            ),
+            ("/v1/completions", {"prompt": "Hi"}),
+        ],
+    )
+    def test_alias_request_has_no_serving_model_header(
+        self, client, mock_engine_pool, monkeypatch, path, body
+    ):
+        monkeypatch.setattr(
+            mock_engine_pool,
+            "resolve_model_id",
+            lambda model_id, *args, **kwargs: (
+                "test-model" if model_id == "my-alias" else model_id
+            ),
+        )
+
+        response = client.post(path, json={"model": "my-alias", **body})
+
+        assert response.status_code == 200
+        assert "x-omlx-serving-model" not in response.headers
+        assert "serving_model_id" not in response.json()
 
     def test_chat_completion_basic(self, client):
         """Test basic chat completion request."""

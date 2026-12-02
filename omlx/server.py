@@ -1815,6 +1815,15 @@ def _serving_model_id(
     return lease.model_id or resolve_model_id(requested_model) or requested_model
 
 
+def _serving_attribution(
+    resolved_model: str | None,
+    requested_model: str | None,
+) -> str | None:
+    if resolved_model == resolve_model_id(requested_model):
+        return None
+    return resolved_model
+
+
 async def get_embedding_engine(model: str) -> EmbeddingEngine:
     """
     Get embedding engine for the specified model.
@@ -4902,15 +4911,17 @@ async def create_completion(
                 ),
             ).model_dump_json(exclude_none=True)
 
+        completion_headers = None
+        if len(prompts) == 1:
+            completion_headers = {_REQUEST_ID_HEADER: inference_request_id}
+            serving_attribution = _serving_attribution(resolved_model, request.model)
+            if serving_attribution:
+                completion_headers["x-omlx-serving-model"] = serving_attribution
         return await _json_response_or_keepalive(
             http_request,
             _build_completion(),
             lease=lease,
-            headers=(
-                {_REQUEST_ID_HEADER: inference_request_id}
-                if len(prompts) == 1
-                else None
-            ),
+            headers=completion_headers,
         )
     except BaseException:
         await lease.release()
@@ -5154,6 +5165,7 @@ async def create_chat_completion(
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
+        serving_attribution = _serving_attribution(resolved_model, request.model)
 
         # Get per-model settings
         max_tool_result_tokens = None
@@ -5397,6 +5409,8 @@ async def create_chat_completion(
                 "Cache-Control": "no-cache",
                 _REQUEST_ID_HEADER: inference_request_id,
             }
+            if serving_attribution:
+                sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             return StreamingResponse(
@@ -5550,6 +5564,7 @@ async def create_chat_completion(
 
             return ChatCompletionResponse(
                 model=request.model,
+                serving_model_id=serving_attribution,
                 choices=[
                     ChatCompletionChoice(
                         message=AssistantMessage(
@@ -5595,6 +5610,8 @@ async def create_chat_completion(
             ).model_dump_json(exclude_none=True)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
+        if serving_attribution:
+            json_headers["x-omlx-serving-model"] = serving_attribution
         if response_format_warning:
             json_headers["Warning"] = response_format_warning
         return await _json_response_or_keepalive(
