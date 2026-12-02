@@ -259,6 +259,10 @@ class Request:
     images: Optional[List[Any]] = None
     videos: Optional[List[Any]] = None
 
+    # Optional text prompt prefix supplied as pre-computed embeddings.
+    prompt_embeds: Any | None = None
+    prompt_embed_tokens: int = 0
+
     # VLM (Vision-Language Model) fields
     vlm_inputs_embeds: Optional[Any] = (
         None  # Pre-computed vision+text embeddings (mx.array)

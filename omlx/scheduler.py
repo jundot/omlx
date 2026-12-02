@@ -99,6 +99,7 @@ from .prefill_helper.client import HelperError
 from .prefill_helper.session import MIN_TOKENS, HelperPrefill, PrefillHelperSession
 from .prefill_progress import get_prefill_tracker
 from .prefill_transient_tracker import PrefillTransientTracker
+from .prompt_embeds import prompt_embedding_argument, prompt_embedding_layer
 from .request import (
     Request,
     RequestOutput,
@@ -1601,7 +1602,8 @@ def _batch_generator_all_tokens(request: Any) -> list[int]:
     token_ids = getattr(request, "prompt_token_ids", None)
     if token_ids is None:
         return []
-    return list(token_ids[:-1])
+    prefix_tokens = _request_count(request, "prompt_embed_tokens")
+    return list(token_ids[prefix_tokens:-1])
 
 
 def _cache_layer_token_count(cache_obj: Any) -> int:
@@ -4579,12 +4581,35 @@ class Scheduler:
             )
         return n_tokens, gathered_core
 
+    def _build_prompt_prefill_embeds(self, request: "Request") -> mx.array:
+        """Concatenate an external prefix with embeddings for server-tokenized text."""
+        layer = prompt_embedding_layer(self.model)
+        argument = prompt_embedding_argument(self.model)
+        if layer is None or argument is None:
+            raise InvalidRequestError(
+                "prompt_embeds is unsupported for this model",
+                field="prompt_embeds",
+            )
+        prefix_tokens = request.prompt_embed_tokens
+        assert request.prompt_token_ids is not None
+        assert request.prompt_embeds is not None
+        text_ids = request.prompt_token_ids[prefix_tokens:]
+        text_embeds = layer(mx.array([text_ids]))
+        prefix = request.prompt_embeds
+        if prefix.ndim == 2:
+            prefix = prefix[None]
+        if prefix.dtype != text_embeds.dtype:
+            prefix = prefix.astype(text_embeds.dtype)
+        combined = mx.concatenate([prefix, text_embeds], axis=1)
+        return combined[:, request.cached_tokens :]
+
     def _do_external_prefill(
         self,
         request: "Request",
         tokens: list[int],
         existing_cache: list[Any] | None,
         vlm_embeds: tuple[mx.array, dict[str, Any], int] | None = None,
+        prompt_embeds: mx.array | None = None,
     ) -> tuple[list[Any], list[int]]:
         """Run prefill externally (outside BatchGenerator) for a single request.
 
@@ -4657,6 +4682,7 @@ class Scheduler:
             block_size > 0
             and self.block_aware_cache is not None
             and _prompt_cache_needs_snapshots(prompt_cache)
+            and prompt_embeds is None
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
         )
@@ -4686,8 +4712,13 @@ class Scheduler:
                 )
                 base_size = request.cached_tokens
 
-        # Prepare VLM embeddings for prefill
-        embeds_array: mx.array | None = None
+        # Prepare optional precomputed embeddings for prefill.
+        embeds_array: mx.array | None = prompt_embeds
+        embedding_argument = (
+            prompt_embedding_argument(self.model)
+            if prompt_embeds is not None
+            else "inputs_embeds"
+        )
         extra_kwargs: dict[str, Any] | None = None
         if vlm_embeds is not None:
             embeds_array, extra_kwargs, start_offset = vlm_embeds
@@ -4898,7 +4929,12 @@ class Scheduler:
                     )
                     request.text_positions_proven = True
                 if embeds_array is not None and embeds_array.shape[1] > 0:
-                    model_kwargs["inputs_embeds"] = embeds_array[:, :n_to_process]
+                    if embedding_argument is None:
+                        raise InvalidRequestError(
+                            "prompt_embeds is unsupported for this model",
+                            field="prompt_embeds",
+                        )
+                    model_kwargs[embedding_argument] = embeds_array[:, :n_to_process]
                     if extra_kwargs:
                         model_kwargs["vlm_extra_kwargs"] = _slice_vlm_extra(
                             extra_kwargs, n_to_process
@@ -4936,7 +4972,11 @@ class Scheduler:
                             input_arr[:, n_to_process : n_to_process + next_n],
                             input_arr[:, :n_to_process],
                         )
-                prefill_model = getattr(self.model, "_omlx_prefill", self.model)
+                prefill_model = (
+                    self.model
+                    if prompt_embeds is not None
+                    else getattr(self.model, "_omlx_prefill", self.model)
+                )
                 if _takes_next_prefill_tokens(prefill_model):
                     # A cache-only model may skip work the next chunk replaces.
                     after = processed_tokens + n_to_process
@@ -11559,6 +11599,10 @@ class Scheduler:
     def _prepare_prefix_cache_for_request(self, request: Request) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
+        if request.prompt_embeds is not None:
+            request.remaining_tokens = request.prompt_token_ids
+            self._prefix_cache_prepared.add(request.request_id)
+            return
 
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
@@ -11889,6 +11933,26 @@ class Scheduler:
             else:
                 request.prompt_token_ids = list(request.prompt)
             request.num_prompt_tokens = len(request.prompt_token_ids)
+        prompt_embeds = request.prompt_embeds if isinstance(request, Request) else None
+        if prompt_embeds is not None:
+            if request.vlm_inputs_embeds is not None:
+                raise InvalidRequestError(
+                    "prompt_embeds cannot be combined with VLM embeddings",
+                    field="prompt_embeds",
+                )
+            if not request.prompt_token_ids:
+                raise InvalidRequestError(
+                    "prompt_embeds requires at least one text prompt token",
+                    field="messages",
+                )
+            request.prompt_embed_tokens = int(prompt_embeds.shape[0])
+            request.prompt_token_ids = [0] * request.prompt_embed_tokens + list(
+                request.prompt_token_ids
+            )
+            request.num_prompt_tokens = len(request.prompt_token_ids)
+            request.requeue_media_end = request.prompt_embed_tokens
+            request.skip_cache_store = True
+            request._specprefill_enabled = False  # type: ignore[attr-defined]
         # BatchGenerator.insert refuses an empty prompt inside step(), which
         # fails every request on the engine.
         if not request.prompt_token_ids:
@@ -14338,10 +14402,23 @@ class Scheduler:
                         request.vlm_extra_kwargs or {},
                         request.cached_tokens,
                     )
+                prompt_prefill_embeds = (
+                    self._build_prompt_prefill_embeds(request)
+                    if request.prompt_embeds is not None
+                    else None
+                )
 
-                if vlm_embeds is None and Scheduler._start_helper_prefill(
-                    self, request, tokens_to_process, cache_to_use, sampler,
-                    logits_processors,
+                if (
+                    vlm_embeds is None
+                    and prompt_prefill_embeds is None
+                    and Scheduler._start_helper_prefill(
+                        self,
+                        request,
+                        tokens_to_process,
+                        cache_to_use,
+                        sampler,
+                        logits_processors,
+                    )
                 ):
                     continue
 
@@ -14356,6 +14433,7 @@ class Scheduler:
                 force_chunk = (
                     self._decode_fairness
                     and vlm_embeds is None
+                    and prompt_prefill_embeds is None
                     and (self._decode_contention() or bool(self.prefilling))
                 )
                 chunk_threshold = (
@@ -14369,6 +14447,7 @@ class Scheduler:
                 # Without chunked prefill, a lone one stays on the one-call path.
                 packed = (
                     vlm_embeds is None
+                    and prompt_prefill_embeds is None
                     and not request.packed_prefill_excluded
                     and (self.config.chunked_prefill or force_chunk)
                     and Scheduler._packed_prefill_ready(self)
@@ -14385,6 +14464,7 @@ class Scheduler:
                 if packed or (
                     (self.config.chunked_prefill or force_chunk)
                     and vlm_embeds is None
+                    and prompt_prefill_embeds is None
                     and len(tokens_to_process) > chunk_threshold + 1
                 ):
                     sm = self._stop_sequences_for_insert(request)
@@ -14490,6 +14570,7 @@ class Scheduler:
                         tokens_to_process,
                         cache_to_use,
                         vlm_embeds=vlm_embeds,
+                        prompt_embeds=prompt_prefill_embeds,
                     )
                 except _PrefillAbortedError:
                     self._cleanup_prefill_abort_request(request, temp_uid=temp_uid)
@@ -14720,7 +14801,9 @@ class Scheduler:
             self._note_memory_admission_progress(step_now)
             completion_tokens_before = request.num_output_tokens
 
-            # Release VLM embeddings after first decode token (prefill is done)
+            # Release prefill-only embeddings after first decode token.
+            if request.prompt_embeds is not None:
+                request.prompt_embeds = None
             if request.vlm_inputs_embeds is not None:
                 request.vlm_inputs_embeds = None
                 request.vlm_extra_kwargs = None

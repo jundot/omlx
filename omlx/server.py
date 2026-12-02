@@ -97,6 +97,7 @@ from .api.anthropic_utils import (
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
+from .api.prompt_embeds import decode_prompt_embeds
 from .api.embedding_models import (
     EmbeddingData,
     EmbeddingRequest,
@@ -1068,8 +1069,20 @@ async def starlette_http_exception_handler(
 async def validation_exception_handler(
     request: FastAPIRequest, exc: RequestValidationError
 ):
-    """Log request validation errors (422, or 400 on Anthropic routes)."""
-    status_code = 400 if _is_anthropic_route(request) else 422
+    """Log request validation errors (422, or 400 for API contract errors)."""
+    errors = exc.errors()
+    prompt_embed_dtype_error = (
+        request.url.path == "/v1/chat/completions"
+        and any(
+            tuple(error.get("loc", ())) == ("body", "prompt_embeds", "dtype")
+            for error in errors
+        )
+    )
+    status_code = (
+        400
+        if _is_anthropic_route(request) or prompt_embed_dtype_error
+        else 422
+    )
     logger.warning(
         "%s %s → %d: %s",
         request.method,
@@ -1078,7 +1091,6 @@ async def validation_exception_handler(
         exc.errors(),
     )
     if _is_api_route(request):
-        errors = exc.errors()
         parts = []
         for err in errors:
             loc = " -> ".join(str(x) for x in err.get("loc", []))
@@ -5168,6 +5180,30 @@ async def create_chat_completion(
         resolved_model = _serving_model_id(lease, request.model)
         serving_attribution = _serving_attribution(resolved_model, request.model)
 
+        decoded_prompt_embeds = None
+        if request.prompt_embeds is not None:
+            if not getattr(engine, "supports_prompt_embeds", False):
+                raise InvalidRequestError(
+                    "prompt_embeds is unsupported for this model",
+                    field="prompt_embeds",
+                )
+            hidden_size = getattr(engine, "prompt_embed_hidden_size", None)
+            if not isinstance(hidden_size, int) or hidden_size <= 0:
+                raise InvalidRequestError(
+                    "prompt_embeds is unsupported for this model",
+                    field="prompt_embeds",
+                )
+            max_prefix_tokens = getattr(
+                getattr(_server_state.global_settings, "server", None),
+                "max_prompt_embed_tokens",
+                4096,
+            )
+            decoded_prompt_embeds = decode_prompt_embeds(
+                request.prompt_embeds,
+                hidden_size=hidden_size,
+                max_prefix_tokens=max_prefix_tokens,
+            )
+
         # Get per-model settings
         max_tool_result_tokens = None
         reasoning_parser = None
@@ -5270,7 +5306,12 @@ async def create_chat_completion(
             if _is_chat_template_error(e):
                 raise HTTPException(status_code=400, detail=f"Chat template error: {e}")
             raise
-        validate_context_window(num_prompt_tokens, request.model)
+        prompt_embed_tokens = (
+            int(decoded_prompt_embeds.shape[0])
+            if decoded_prompt_embeds is not None
+            else 0
+        )
+        validate_context_window(num_prompt_tokens + prompt_embed_tokens, request.model)
 
         # Prepare kwargs
         (
@@ -5309,6 +5350,8 @@ async def create_chat_completion(
             "xtc_probability": xtc_probability,
             "xtc_threshold": xtc_threshold,
         }
+        if decoded_prompt_embeds is not None:
+            chat_kwargs["prompt_embeds"] = decoded_prompt_embeds
 
         # Widen the repetition-penalty look-back window when the client
         # asks for it (mlx-lm default window is 20 tokens).
