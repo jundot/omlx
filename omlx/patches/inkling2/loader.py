@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from . import INKLING2_MODEL_TYPES
+
 _PREFIX = "model.llm."
 _VISUAL_PREFIX = "model.visual."
 _NVFP4_DENOMINATOR = 448.0 * 6.0
@@ -28,6 +30,21 @@ def _vision_name(key: str) -> str:
 
 def is_original_layout(weights: dict) -> bool:
     return any(k.startswith(_PREFIX) for k in weights)
+
+
+def is_repackable_config(config: dict) -> bool:
+    """True for the ModelOpt release this loader builds expert carriers from.
+
+    A converted build carries a top-level ``quantization`` and keeps its own
+    quantization_config handling.
+    """
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") in INKLING2_MODEL_TYPES
+        and not isinstance(config.get("quantization"), dict)
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "modelopt"
+    )
 
 
 def _expert_tensors(d: dict, which: str, out: dict, pre: str) -> str:

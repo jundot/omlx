@@ -1701,6 +1701,19 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         )
         return True
 
+    # Nothing above declared this entry MLX, so only a loader that repacks the
+    # published layout serves it. These imports stay local like K2 Horizon's.
+    from .patches.ernie5_5.loading import is_repackable_config as _ernie_repackable
+    from .patches.inkling2.loader import is_repackable_config as _inkling_repackable
+
+    if isinstance(config, dict) and (
+        _ernie_repackable(config) or _inkling_repackable(config)
+    ):
+        logger.info(
+            f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
+        )
+        return True
+
     logger.debug(f"Skipping non-MLX HF cache model: {source_repo_id}")
     return False
 
