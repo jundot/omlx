@@ -1058,8 +1058,7 @@ def _passes_check_passed(wn: int) -> bool:
 # unsplit dispatch measured 1.3-1.7x slower at 128-wide heads.
 _BANDED_PASS_KEYS = 4096
 # Passes queued between evaluations: each holds its fp32 row state until its
-# command buffer ends (26 MB at 2,048 queries x 24 heads). The evaluation is
-# queued: it ends the command buffer without the host waiting for the GPU.
+# command buffer ends (26 MB at 2,048 queries x 24 heads).
 _BANDED_EVAL_PASSES = 16
 
 
