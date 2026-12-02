@@ -1501,8 +1501,7 @@ class Model(nn.Module):
     def _omlx_mtp_row_exact_verify(self) -> bool:
         """Verify rows reproduce the serial decode rows when every projection
         they take is a plain Linear (``row_exact_gemv``) or a QuantizedLinear
-        (``row_exact_qmv``); a wrapper such as LoRA, or a LoRA sidecar on q, k
-        or v, has its own arithmetic."""
+        (``row_exact_qmv``); a wrapper such as LoRA has its own arithmetic."""
         linears = [self.lm_head]
         for layer in self.model.layers:
             attn = layer.attn

@@ -209,7 +209,6 @@ _INKLING_ARGS = TextArgs(
 class _InklingModel(nn.Module):
     def __init__(self):
         super().__init__()
-        # Inkling 2 layer 0 uses sliding window attention and layer 5 global.
         self.layers = [nn.Module(), nn.Module()]
         self.layers[0].attn = Inkling2Attention(_INKLING_ARGS, 0)
         self.layers[1].attn = Inkling2Attention(_INKLING_ARGS, 5)
@@ -239,7 +238,6 @@ def test_inkling_adapter_matches_merged_weights(tmp_path):
     model = _InklingModel()
     merged = _InklingModel()
     merged.update(model.parameters())
-    # Rows of q, k and v in the fused sliding projection.
     rows = {"q_proj": 0, "k_proj": 64, "v_proj": 96}
     for (layer, segment), (a, b) in factors.items():
         attn = merged.layers[layer].attn
@@ -258,13 +256,14 @@ def test_inkling_adapter_matches_merged_weights(tmp_path):
         {_inkling_key(*target): pair for target, pair in factors.items()},
     )
 
+    assert adapter_info(path).targets == ("k_proj", "o_proj", "q_proj", "v_proj")
     assert apply_adapter(model, path) == 8
     xq, xk, xv = (mx.random.normal((1, 3, 32)) for _ in range(3))
     heads = mx.random.normal((1, 3, 64))
     for layer, inputs in (
-        (0, (xq,)),  # fused sliding projection
-        (0, (xq, xk, xv)),  # looped sliding pass with distinct inputs
-        (1, (xq, xk, xv)),  # global attention
+        (0, (xq,)),
+        (0, (xq, xk, xv)),
+        (1, (xq, xk, xv)),
     ):
         got = _project(model.layers[layer].attn, *inputs)
         want = _project(merged.layers[layer].attn, *inputs)
@@ -288,10 +287,8 @@ def test_inkling_adapter_on_quantized_fused_projection(tmp_path):
     assert apply_adapter(model, _write(tmp_path / "a", "peft", factors)) == 1
     after = _project(attn, x)
     assert not mx.allclose(after[1], before[1])
-    # q, v and the relative bias, gate and sink outputs are untouched.
     for index in (0, 2, 3, 4, 5):
         assert mx.array_equal(after[index], before[index])
-    # The SSD cache must not reuse KV computed without this adapter.
     assert numerics_revision_for_model(model).startswith("lora-")
 
 
@@ -304,8 +301,6 @@ def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
 
     with pytest.raises(AdapterError, match="is 32 -> 32; the adapter expects 32 -> 33"):
         apply_adapter(model, _write(tmp_path / "a", "peft", wide))
-    # Looped passes give q, k and v their own inputs, which a wrapped fused
-    # projection cannot apply.
     width = attn.in_proj.weight.shape[0]
     mixed = {
         _inkling_key(0, "k_proj"): (mx.ones((RANK, 32)), mx.ones((32, RANK))),

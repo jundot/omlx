@@ -1083,7 +1083,6 @@ def test_inkling2_lora_adapter_matches_merged_weights(tmp_path, dims):
     model = _inkling2_tiny(**dims)
     merged = _inkling2_tiny(**dims)
     mx.random.seed(1)
-    # Rows of q, k and v in the fused sliding projection.
     sliding_rows = {"q_proj": (0, 128), "k_proj": (128, 192), "v_proj": (192, 256)}
     tensors = {}
     for i, layer in enumerate(merged.layers):
@@ -1117,7 +1116,6 @@ def test_inkling2_lora_adapter_matches_merged_weights(tmp_path, dims):
     ids[0, 25] = _END_BLOCK
 
     assert apply_adapter(model, tmp_path) == 4 * len(model.layers)
-    # Prefill, an MTP verify of seven drafts, and the step after a rollback.
     for got, want in zip(
         _verify_and_rollback(model, ids), _verify_and_rollback(merged, ids), strict=True
     ):

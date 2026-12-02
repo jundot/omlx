@@ -292,7 +292,7 @@ def read_adapter_info(path: str | Path) -> AdapterInfo | None:
             layer, name = _decoder_location(module_path)
             rank = max(rank, r)
             num_layers = max(num_layers, layer + 1)
-            targets.add(name.rsplit(".", 1)[-1])
+            targets.add(name.removesuffix(".linear").rsplit(".", 1)[-1])
             dims.update((in_dims, out_dims))
             resident += 2 * r * (in_dims + out_dims)
     except (AdapterError, OSError, ValueError) as e:
@@ -493,8 +493,6 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
             _probe_out_dims(base, a.shape[1], dtype),
         )
         if sidecar:
-            # The fused projection also emits auxiliary outputs; PEFT covers
-            # only the primary q, k or v segment.
             if segment == "q_proj":
                 dims = (dims[0], inkling.n_heads * inkling.head_dim)
             else:
@@ -527,7 +525,6 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     signature = fingerprint(path)
     for _, attn, segment, a, b in sidecars:
         setattr(attn, "lora_" + segment, InklingLoRASegment(a, b))
-        # Plain attribute: read by the SSD cache numerics revision.
         object.__setattr__(attn, "_omlx_lora_signature", signature)
     for layer, name, base, a, b in plan:
         wrapped = LoRALinear(base, a, b)
