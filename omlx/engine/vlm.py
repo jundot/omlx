@@ -63,6 +63,7 @@ from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
+from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
@@ -80,6 +81,8 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
+from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
+from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
@@ -1756,6 +1759,7 @@ class VLMBatchedEngine(BaseEngine):
         # Set after load for checkpoints that take native video input.
         self._native_video = False
         self._tokenizer = None
+        self._prefix_tokens = None
         self._adapter = None
         self._engine = None
         self._loaded = False
@@ -1926,7 +1930,9 @@ class VLMBatchedEngine(BaseEngine):
             from ..api.grammar import create_grammar_compiler
 
             self._grammar_compiler = create_grammar_compiler(
-                self._tokenizer, self._vlm_model
+                self._tokenizer,
+                self._vlm_model,
+                stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
             )
             logger.info("GrammarCompiler initialized for %s", self._model_name)
         except Exception:
@@ -2538,6 +2544,7 @@ class VLMBatchedEngine(BaseEngine):
             raise RuntimeError(
                 f"VLM processor for {self._model_name} did not provide a usable tokenizer"
             )
+        self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
 
         if self.is_diffusion_model:
             self._inject_tool_calling(self._tokenizer)
@@ -2549,6 +2556,11 @@ class VLMBatchedEngine(BaseEngine):
         # mlx-vlm models now handle per-sequence mx.array offsets natively
         # and batched decode is fixed, so no separate mlx-lm decode model needed.
         self._adapter = VLMModelAdapter(self._vlm_model)
+
+        if self.model_type == "gemma3":
+            patched = apply_gemma3_prefill_linear_patch(self._vlm_model)
+            if patched:
+                logger.info("Gemma 3 dense prefill enabled for %d projections", patched)
 
         # Create scheduler config
         scheduler_config = (
@@ -3009,6 +3021,7 @@ class VLMBatchedEngine(BaseEngine):
                 "_processor",
                 "_adapter",
                 "_tokenizer",
+                "_prefix_tokens",
                 "_grammar_compiler",
                 "_vlm_mtp_drafter",
                 "_dflash_drafter",
@@ -4365,14 +4378,29 @@ class VLMBatchedEngine(BaseEngine):
             # one image per prompt. A single prompt string keeps every page.
             if model_type == "unlimited-ocr" and isinstance(prompt, str):
                 prompts = prompt
-            # Tokenize text and preprocess images and audio
-            inputs = prepare_inputs(
-                self._processor,
-                images=images if images else None,
-                audio=audio if audio else None,
-                videos=videos if videos else None,
-                prompts=prompts,
-            )
+            prefix_tokens = getattr(self, "_prefix_tokens", None)
+            if (
+                prefix_tokens is not None
+                and not images
+                and not audio
+                and not videos
+                and isinstance(prompt, str)
+                and len(prompt) >= PREFIX_TOKENS_MIN_CHARS
+            ):
+                # mlx-vlm: text-only prepare_inputs adds no special tokens
+                ids = prefix_tokens.encode(prompt)
+                inputs = {
+                    "input_ids": mx.array([ids], dtype=mx.int32),
+                    "attention_mask": mx.ones((1, len(ids)), dtype=mx.int32),
+                }
+            else:
+                inputs = prepare_inputs(
+                    self._processor,
+                    images=images if images else None,
+                    audio=audio if audio else None,
+                    videos=videos if videos else None,
+                    prompts=prompts,
+                )
 
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
@@ -6196,7 +6224,9 @@ class VLMBatchedEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
         )
-        return prompt, list(self._tokenizer.encode(prompt))
+        return prompt, encode_prompt(
+            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+        )
 
     async def tokenize_chat(
         self,

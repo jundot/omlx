@@ -999,9 +999,31 @@ class TestCreateGrammarCompiler:
         xgr = pytest.importorskip("xgrammar")
         info = xgr.TokenizerInfo([f"<tok_{i}>" for i in range(8)])
         with patch.object(xgr.TokenizerInfo, "from_huggingface", return_value=info):
-            compiler = create_grammar_compiler(object(), SimpleNamespace())
+            compiler = create_grammar_compiler(
+                object(), SimpleNamespace(), stop_token_ids={_STOP_TOKEN_ID}
+            )
 
         assert compiler.cache_limit_bytes == GRAMMAR_CACHE_LIMIT_BYTES
+
+    def test_completed_grammar_allows_every_stop_token(self):
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [f"<tok_{i}>" for i in range(8)]
+        vocab[5] = "ok"
+
+        def from_huggingface(tokenizer, **kwargs):
+            return xgr.TokenizerInfo(vocab, stop_token_ids=kwargs["stop_token_ids"])
+
+        with patch.object(xgr.TokenizerInfo, "from_huggingface", from_huggingface):
+            compiler = create_grammar_compiler(
+                object(), SimpleNamespace(), stop_token_ids={2, 3}
+            )
+        proc = GrammarConstraintProcessor(
+            compiler.compile_grammar('root ::= "ok"'), len(vocab)
+        )
+
+        proc.accept_token(5)
+        logits = proc(mx.array([]), mx.zeros((1, len(vocab))))
+        assert logits[0, 2:4].tolist() == [0, 0]
 
 
 # =========================================================================
@@ -1041,6 +1063,49 @@ class TestGrammarConstraintProcessor:
         result_np = np.array(result).flatten()
         assert result_np.shape[0] >= vocab_size
         assert np.any(result_np[:vocab_size] == -np.inf), "Should mask some tokens"
+
+    def test_verify_rows_follow_the_prefix_they_are_called_with(self, compiler):
+        comp, vocab_size = compiler
+        proc = GrammarConstraintProcessor(
+            comp.compile_grammar('root ::= "{" (":" "}" | "," "\\"")'), vocab_size
+        )
+        logits = mx.zeros((vocab_size,))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits)).reshape(-1)[:vocab_size]
+            return {chr(i) for i in range(vocab_size) if row[i] != -np.inf}
+
+        assert allowed([7]) == {"{"}
+        assert allowed([7, ord("{")]) == {":", ","}
+        assert allowed([7, ord("{"), ord(":")]) == {"}"}
+        assert allowed([7, ord("{"), ord(",")]) == {'"'}
+
+    def test_speculative_stop_token_is_rolled_back(self):
+        xgr = pytest.importorskip("xgrammar")
+        vocab = [f"<tok_{i}>" for i in range(256)]
+        vocab[2] = "</s>"
+        vocab[ord("{")] = "{"
+        vocab[ord("}")] = "}"
+        vocab[ord(",")] = ","
+        comp = xgr.GrammarCompiler(
+            xgr.TokenizerInfo(vocab, xgr.VocabType.RAW, stop_token_ids=[2])
+        )
+        proc = GrammarConstraintProcessor(
+            comp.compile_grammar('root ::= "{" ("}" | "," "}")'), len(vocab)
+        )
+        logits = mx.zeros((len(vocab),))
+
+        def allowed(prefix):
+            row = np.array(proc(mx.array(prefix), logits)).reshape(-1)[: len(vocab)]
+            return {i for i in range(len(vocab)) if row[i] != -np.inf}
+
+        allowed([7])
+        assert allowed([7, ord("{")]) == {ord("}"), ord(",")}
+        assert allowed([7, ord("{"), ord("}")]) == {2}
+        allowed([7, ord("{"), ord("}"), 2])
+        assert proc._terminated
+        assert allowed([7, ord("{"), ord(",")]) == {ord("}")}
+        assert not proc._terminated
 
     def test_stop_token_text_does_not_complete_grammar(self, compiler):
         comp, vocab_size = compiler

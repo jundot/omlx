@@ -30,8 +30,12 @@ import numpy as np
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from ...custom_kernels.nax import is_nax_available
+from ...custom_kernels.quant_matmul import fast as quant_fast
 from ...prefill.packed import packed_batch_of
 from .. import row_exact_gemv
+from ..m5_gather_qmm import sorted_gather_qmm_rows
+from ..moe_routes import sort_routes
 from ..moe_verify_gather import pair_order
 from ..qwen35_verify_qmm import is_row_exact_armed
 from . import cache as windows
@@ -246,14 +250,6 @@ def _softcapped_swiglu(
     return out.astype(dtype)
 
 
-def _gather_sort(x, indices):
-    *_, m = indices.shape
-    indices = indices.flatten()
-    order = mx.argsort(indices)
-    inv_order = mx.argsort(order)
-    return x.flatten(0, -3)[order // m], indices[order], inv_order
-
-
 def _scatter_unsort(x, inv_order, shape):
     return mx.unflatten(x[inv_order], 0, shape)
 
@@ -363,7 +359,36 @@ class ExpertProj(nn.Module):
             return None
         return self.global_scale[idx] * (1.0 / _NVFP4_DENOMINATOR)
 
-    def __call__(self, x, idx, sorted_indices):
+    def _native_sorted_gather(self, x, idx) -> bool:
+        # mlx: gather_qmm takes its sorted kernel from 16 pairs and 4 per expert.
+        min_pairs = max(16, verify_experts.PAIRS_PER_EXPERT * self.weight.shape[0])
+        return (
+            mx.default_device() == mx.gpu
+            and self.mode == "nvfp4"
+            and x.dtype == mx.bfloat16
+            and not is_nax_available()
+            and x.shape[-1] % 32 == 0
+            and self.weight.shape[-2] % 32 == 0
+            and idx.size >= min_pairs
+            and quant_fast.has_symbol("nvfp4_gather_qmm_rhs")
+        )
+
+    def __call__(self, x, idx, sorted_indices, token_rows=None):
+        if token_rows is not None and not self.scales_in_kernel(x.dtype):
+            out = sorted_gather_qmm_rows(
+                *token_rows,
+                self.weight,
+                self.scales,
+                self.get("biases"),
+                idx,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+            )
+            if out is not None:
+                return out
+        if sorted_indices and self._native_sorted_gather(x, idx):
+            return quant_fast.nvfp4_gather_qmm_rhs(x, self.weight, self.scales, idx)
         extra = {}
         if self.scales_in_kernel(x.dtype):
             extra["global_scale"] = self.global_scale
@@ -402,19 +427,38 @@ class Inkling2Experts(nn.Module):
         activation dtype (the MLP conv kernel does, on read)."""
         return moe_sum(*self.unreduced(x, inds, weights))
 
-    def unreduced(self, x: mx.array, inds: mx.array, weights: mx.array):
+    def unreduced(
+        self,
+        x: mx.array,
+        inds: mx.array,
+        weights: mx.array,
+        sorted_rows: bool = False,
+    ):
         """The routed expert outputs [N, K, H] and their FP32 weights [N, K]
-        (NVFP4 tensor scale included), before ``moe_sum``."""
-        z = self.routes(x, inds)
+        (NVFP4 tensor scale included), before ``moe_sum``. With
+        ``sorted_rows`` also the row of each route in the outputs (see
+        ``routes``)."""
+        z = self.routes(x, inds, sorted_rows=sorted_rows)
+        rows = None
+        if sorted_rows:
+            z, rows = z
         s2 = self.w2.post_scale(inds, z.dtype)
         if s2 is not None:
             weights = weights * s2
-        return z, weights
+        return (z, weights, rows) if sorted_rows else (z, weights)
 
     def routes(
-        self, x: mx.array, inds: mx.array, call: tuple[int, int, int] | None = None
-    ) -> mx.array:
+        self,
+        x: mx.array,
+        inds: mx.array,
+        call: tuple[int, int, int] | None = None,
+        sorted_rows: bool = False,
+    ):
         """Unweighted per-route outputs ``[..., k, H]`` (before the w2 post-scale).
+
+        With ``sorted_rows`` returns ``(z, rows)``: when the routes were sorted
+        by expert, ``z`` stays in that order (``[routes, 1, H]``) and ``rows``
+        is each route's row in it, else ``rows`` is None.
 
         The kernel is picked for ``call`` = (routes, rows, experts), by default
         ``inds`` and this stack's expert count. Expert offload passes its whole
@@ -448,12 +492,14 @@ class Inkling2Experts(nn.Module):
             routing = expert_mma.plan(pairs, self.w13.weight.shape[0])
             y = expert_mma.gather(self.w13, x, inds.shape[-1], routing)
             act = _softcapped_swiglu(y[:, 0::2], y[:, 1::2], self._gcap, self._ucap)
-            z = expert_mma.gather(self.w2, act, 1, routing)
-            return z.reshape(*inds.shape, -1)
+            z = expert_mma.gather(self.w2, act, 1, routing).reshape(*inds.shape, -1)
+            return (z, None) if sorted_rows else z
         idx = inds
-        inv = None
+        inv = token_rows = None
         if do_sort:
-            xe, idx, inv = _gather_sort(xe, inds)
+            x_tok, row_map, idx, inv = sort_routes(xe, inds)
+            xe = x_tok[row_map]
+            token_rows = (x_tok, row_map)
         if fused:
             pairs = inds.reshape(-1)
             order = pair_order(pairs) if inds.shape[0] > 1 else None
@@ -461,7 +507,7 @@ class Inkling2Experts(nn.Module):
                 self.w13, x, pairs, inds.shape[-1], order
             ).reshape(*inds.shape, 1, -1)
         else:
-            y = self.w13(xe, idx, do_sort)
+            y = self.w13(xe, idx, do_sort, token_rows)
         s13 = self.w13.post_scale(idx, xe.dtype)
         if s13 is not None:
             s13 = s13[..., None, None].astype(y.dtype)
@@ -474,9 +520,12 @@ class Inkling2Experts(nn.Module):
             ).reshape(*inds.shape, 1, -1)
         else:
             z = self.w2(act, idx, do_sort)
+        if do_sort and sorted_rows:
+            return z, inv
         if do_sort:
             z = _scatter_unsort(z, inv, inds.shape)
-        return z.squeeze(-2)
+        z = z.squeeze(-2)
+        return (z, None) if sorted_rows else z
 
 
 def moe_sum(z: mx.array, weights: mx.array) -> mx.array:
@@ -508,15 +557,24 @@ class Inkling2MoE(nn.Module):
         ``x32``, when given, is ``x.astype(float32)`` already computed."""
         return moe_sum(*self.unreduced(x, x32))
 
-    def unreduced(self, x: mx.array, x32: mx.array | None = None):
-        """Expert outputs [..., K, H] and weights [..., K] before their sum."""
+    def unreduced(
+        self, x: mx.array, x32: mx.array | None = None, sorted_rows: bool = False
+    ):
+        """Expert outputs [..., K, H] and weights [..., K] before their sum.
+        With ``sorted_rows`` also each route's row in the outputs, which then
+        may stay in expert order (``Inkling2Experts.routes``)."""
         shape = x.shape
         flat = x.reshape(-1, shape[-1])
         if x32 is not None:
             x32 = x32.reshape(-1, shape[-1])
         inds, w = self.route(flat, x32)
-        z, w = self.experts.unreduced(flat, inds, w)
-        return z.reshape(*shape[:-1], *z.shape[-2:]), w.reshape(*shape[:-1], -1)
+        out = self.experts.unreduced(flat, inds, w, sorted_rows=sorted_rows)
+        z, w = out[:2]
+        w = w.reshape(*shape[:-1], -1)
+        if sorted_rows and out[2] is not None:
+            return z, w, out[2]
+        z = z.reshape(*shape[:-1], *z.shape[-2:])
+        return (z, w, None) if sorted_rows else (z, w)
 
 
 class AttnResQuery(nn.Module):
@@ -698,6 +756,11 @@ def _kv_tails(kv):
     return deferred.tails(kv) if deferred else None
 
 
+def _affine_tails(kv):
+    ends = getattr(kv, "_row_ends", None)
+    return None if ends is None else [kv._phys_end - end for end in ends]
+
+
 def _trim_kv_rows(kv, extra) -> None:
     ends = [t + e for t, e in zip(_kv_tails(kv) or [0] * len(extra), extra)]
     common = min(ends)
@@ -770,17 +833,27 @@ class Inkling2Attention(nn.Module):
         )
         return tau.reshape(-1, length, 1, 1)
 
+    def _lora(self, name, x, base):
+        sidecar = getattr(self, "lora_" + name, None)
+        return base if sidecar is None else sidecar(x, base)
+
     def _project_linear(self, xq, xk, xv):
         if self.sliding:
             if xk is None:
-                return mx.split(_linear(self.in_proj, xq), self._cuts, axis=-1)
+                q, k, v, r, gate, sink = mx.split(
+                    _linear(self.in_proj, xq), self._cuts, axis=-1
+                )
+                q = self._lora("q_proj", xq, q)
+                k = self._lora("k_proj", xq, k)
+                v = self._lora("v_proj", xq, v)
+                return q, k, v, r, gate, sink
             if type(self.in_proj) in (nn.Linear, nn.QuantizedLinear):
                 # Looped passes give q, k and v their own inputs; project only
                 # the row slices of ``in_proj`` that each input uses.
                 c0, c1, c2 = self._cuts[:3]
-                q = _project_slice(self.in_proj, xq, 0, c0)
-                k = _project_slice(self.in_proj, xk, c0, c1)
-                v = _project_slice(self.in_proj, xv, c1, c2)
+                q = self._lora("q_proj", xq, _project_slice(self.in_proj, xq, 0, c0))
+                k = self._lora("k_proj", xk, _project_slice(self.in_proj, xk, c0, c1))
+                v = self._lora("v_proj", xv, _project_slice(self.in_proj, xv, c1, c2))
                 tail = _project_slice(self.in_proj, xq, c2, None)
                 r, gate, sink = mx.split(tail, self._tail_cuts, axis=-1)
                 return q, k, v, r, gate, sink
@@ -796,6 +869,7 @@ class Inkling2Attention(nn.Module):
         q, r, gate, sink = mx.split(_linear(self.q_proj, xq), self._cuts, axis=-1)
         kp = _linear(self.k_proj, xk)
         vp = _linear(self.v_proj, xv)
+        q = self._lora("q_proj", xq, q)
         return q, kp, vp, r, gate, sink
 
     def _finish_project(self, q, k, v, r, gate, sink, ks, vs, tau, dtype):
@@ -847,7 +921,7 @@ class Inkling2Attention(nn.Module):
             )
         else:
             k, ks = kernels.dynamic_conv(
-                k_in[..., :dkv],
+                self._lora("k_proj", xk, k_in[..., :dkv]),
                 k_in[..., dkv:],
                 self.k_static,
                 ks,
@@ -855,7 +929,7 @@ class Inkling2Attention(nn.Module):
                 self._dconv_scale,
             )
             v, vs = kernels.dynamic_conv(
-                v_in[..., :dkv],
+                self._lora("v_proj", xv, v_in[..., :dkv]),
                 v_in[..., dkv:],
                 self.v_static,
                 vs,
@@ -873,7 +947,13 @@ class Inkling2Attention(nn.Module):
         min_row = min(e - b for b, e in spans)
         if self.sliding:
             if xk is None:
-                return mx.split(_linear(self.in_proj, xq), self._cuts, axis=-1)
+                q, k, v, r, gate, sink = mx.split(
+                    _linear(self.in_proj, xq), self._cuts, axis=-1
+                )
+                q = self._lora("q_proj", xq, q)
+                k = self._lora("k_proj", xq, k)
+                v = self._lora("v_proj", xq, v)
+                return q, k, v, r, gate, sink
             if type(self.in_proj) in (nn.Linear, nn.QuantizedLinear):
                 c0, c1, c2 = self._cuts[:3]
                 if min_row >= 256:
@@ -900,10 +980,14 @@ class Inkling2Attention(nn.Module):
                         [_project_slice(self.in_proj, xv[:, b:e], c1, c2) for b, e in spans],
                         axis=1,
                     )
+                q = self._lora("q_proj", xq, q)
+                k = self._lora("k_proj", xk, k)
+                v = self._lora("v_proj", xv, v)
                 r, gate, sink = mx.split(tail, self._tail_cuts, axis=-1)
                 return q, k, v, r, gate, sink
             return self._project_linear(xq, xk, xv)
         q, r, gate, sink = mx.split(_linear(self.q_proj, xq), self._cuts, axis=-1)
+        q = self._lora("q_proj", xq, q)
         if min_row >= 256:
             kp = _linear(self.k_proj, xk)
             vp = _linear(self.v_proj, xv)
@@ -942,7 +1026,7 @@ class Inkling2Attention(nn.Module):
                 kp = k_in[:, b:e]
                 vp = v_in[:, b:e]
                 kr, ks_n = kernels.dynamic_conv(
-                    kp[..., :dkv],
+                    self._lora("k_proj", xk[:, b:e], kp[..., :dkv]),
                     kp[..., dkv:],
                     self.k_static,
                     ks_r,
@@ -950,7 +1034,7 @@ class Inkling2Attention(nn.Module):
                     self._dconv_scale,
                 )
                 vr, vs_n = kernels.dynamic_conv(
-                    vp[..., :dkv],
+                    self._lora("v_proj", xv[:, b:e], vp[..., :dkv]),
                     vp[..., dkv:],
                     self.v_static,
                     vs_r,
@@ -980,32 +1064,57 @@ class Inkling2Attention(nn.Module):
         )
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
-        left_padding = tails = None
+        left_padding = tails = value_codec = None
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
                 deferred.realign(kv)
+            if getattr(kv, "_row_ends", None) is not None and not kernels.q8_decode_ok(
+                q, kv
+            ):
+                kv._align_row_ends()
             k, v = kv.update_and_fetch(k, v)
             left_padding = getattr(kv, "left_padding", None)
             tails = _kv_tails(kv)
+            if not isinstance(k, mx.array):
+                dtype = q.dtype
+                q = kv.key_codec.prepare_queries(q).astype(dtype)
+                if kernels.q8_decode_ok(q, kv):
+                    out = kernels.gqa_flash_decode_attention_q8(
+                        q,
+                        k,
+                        v,
+                        rel,
+                        sink,
+                        scale=self.scale,
+                        window=self.window,
+                        left_padding=left_padding,
+                        tails=_affine_tails(kv),
+                    )
+                    return kv.value_codec._rotate_inverse(out).astype(dtype)
+                k = kv.key_codec.dequantize_rotated(k, dtype)
+                v = kv.value_codec.dequantize_rotated(v, dtype)
+                value_codec = kv.value_codec
         elif state is not None:
             if windows.tails(state) is not None and not kernels.flash_decode_ok(q, k):
                 windows.realign(state)
             k, v, left_padding = windows.append(state, k, v)
             tails = windows.tails(state)
         out = self._long_attention(q, k, v, rel, sink, left_padding)
-        if out is not None:
-            return out
-        return kernels.banded_sink_attention(
-            q,
-            k,
-            v,
-            rel,
-            sink,
-            scale=self.scale,
-            window=self.window,
-            left_padding=left_padding,
-            tails=tails,
-        )
+        if out is None:
+            out = kernels.banded_sink_attention(
+                q,
+                k,
+                v,
+                rel,
+                sink,
+                scale=self.scale,
+                window=self.window,
+                left_padding=left_padding,
+                tails=tails,
+            )
+        if value_codec is not None:
+            out = value_codec._rotate_inverse(out).astype(q.dtype)
+        return out
 
     def _long_attention(self, q, k, v, rel, sink, left_padding):
         length, s = q.shape[2], k.shape[2]
@@ -1048,12 +1157,9 @@ class Inkling2Attention(nn.Module):
         return mx.concatenate(outs, axis=2)
 
     def output(self, out, gate):
-        b, _, length, _ = out.shape
-        out = out.transpose(0, 2, 1, 3).reshape(b, length, -1)
-        out = (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(
-            gate.dtype
-        )
-        return _linear(self.o_proj, out)
+        if out.shape[2] > _COMPILED_MAX_TOKENS:
+            return _linear(self.o_proj, kernels.output_gate(out, gate))
+        return _linear(self.o_proj, kernels.output_gate_reference(out, gate))
 
 
 def _row_picks(starts: list[int], width: int) -> mx.array | int:
@@ -1204,8 +1310,8 @@ class Inkling2Layer(nn.Module):
 
     def _post(self, out, gate, h, mlp_blocks, s2, s3, messages=None):
         residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)
-        z, zw = self.mlp.unreduced(x, x32)
-        h, s3 = self._post_mlp(residual, z, zw, s3, h)
+        z, zw, rows = self.mlp.unreduced(x, x32, sorted_rows=True)
+        h, s3 = self._post_mlp(residual, z, zw, s3, h, rows)
         return h, s2, s3
 
     def _mlp_inputs(self, residual, mlp_blocks, messages, dtype):
@@ -1270,11 +1376,13 @@ class Inkling2Layer(nn.Module):
         x, x32 = self._mlp_inputs(residual, mlp_blocks, messages, h.dtype)
         return residual, x, x32, s2
 
-    def _post_mlp(self, residual, z, zw, s3, h):
+    def _post_mlp(self, residual, z, zw, s3, h, rows=None):
         conv = kernels.moe_short_conv(
-            z, zw, self.mlp_conv, s3, self._conv_scale, residual, h.dtype
+            z, zw, self.mlp_conv, s3, self._conv_scale, residual, h.dtype, rows
         )
         if conv is None:
+            if rows is not None:
+                z = _scatter_unsort(z, rows, zw.shape).squeeze(-2)
             conv = kernels.short_conv(
                 moe_sum(z, zw),
                 self.mlp_conv,
@@ -1698,9 +1806,7 @@ class Inkling2TextModel(nn.Module):
 
 
 class Model(nn.Module):
-    # ``attend`` reads the keys and values a cache returns as dense arrays; a
-    # packed (TurboQuant or affine) cache hands back codes it cannot use.
-    dense_kv_attention = True
+    affine8_kv_attention = True
     # Verify windows up to the compiled width keep the compiled forward, and
     # mtp_partial_rollback recuts the conv tails for any rejected count.
     _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS
@@ -1735,6 +1841,11 @@ class Model(nn.Module):
         linears = [self.lm_head]
         for layer in self.model.layers:
             attn = layer.attn
+            if any(
+                getattr(attn, f"lora_{name}", None) is not None
+                for name in ("q_proj", "k_proj", "v_proj")
+            ):
+                return False
             names = ("in_proj",) if attn.sliding else ("q_proj", "k_proj", "v_proj")
             linears += [getattr(attn, name) for name in names] + [attn.o_proj]
         return all(type(m) in (nn.Linear, nn.QuantizedLinear) for m in linears)
@@ -1909,6 +2020,8 @@ class Model(nn.Module):
             if kv is None:
                 if not windows.trim(conv, rejected):
                     return False
+            elif kv.__dict__.get("is_speculating", False):
+                pass
             elif kv.trim(common) != common:
                 return False
             elif any(extra):

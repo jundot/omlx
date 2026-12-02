@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from omlx.custom_kernels.attention import fast as attention_fast
 from omlx.memory_monitor import estimate_mla_kv_bytes_per_token
 from omlx.model_discovery import detect_model_type
 from omlx.oq import (
@@ -2813,6 +2814,22 @@ def test_native_sparse_mla_one_fragment_tail_matches_the_tile_loop(L, K, width, 
     assert _mismatches(tail, loop) == 0
 
 
+def test_native_sparse_mla_reads_evaluated_unaligned_rows():
+    if not attention_fast.is_native_available():
+        pytest.skip("GLM MoE DSA native extension is unavailable")
+    q, kv, idx = _smla_inputs(64, 4100, 2051)
+    idx = idx.astype(mx.uint32)
+    q_pe = mx.random.normal(q.shape[:-1] + (68,)).astype(q.dtype)[..., 2:66]
+    k_pe = mx.random.normal(kv.shape[:-1] + (64,)).astype(kv.dtype)
+    mx.eval(q_pe)
+    scale = 256**-0.5
+    out = attention_fast.sparse_mla_attention(q, q_pe, kv, k_pe, idx, scale)
+    packed = attention_fast.sparse_mla_attention(
+        q, mx.contiguous(q_pe), kv, k_pe, idx, scale
+    )
+    assert _mismatches(out, packed) == 0
+
+
 @_needs_nax_sparse_mla
 @pytest.mark.parametrize(
     "L,K,topk,q_scale",
@@ -2843,6 +2860,24 @@ def test_nax_sparse_mla_matches_fp32_reference_like_native_kernel(L, K, topk, q_
         # Same arithmetic as the native kernel, different summation order.
         assert mx.mean(err).item() <= 1.05 * mx.mean(n_err).item() + 1e-6
         assert mx.max(err).item() <= 1.05 * mx.max(n_err).item() + 1e-3
+
+
+@_needs_nax_sparse_mla
+def test_nax_sparse_mla_rope_without_sinks_matches_native_kernel():
+    q, kv, idx = _smla_inputs(64, 4100, 2051)
+    q_pe = mx.random.normal(q.shape[:-1] + (64,)).astype(q.dtype)
+    k_pe = mx.random.normal(kv.shape[:-1] + (64,)).astype(kv.dtype)
+    scale = 256**-0.5
+    native = sparse_mla.sparse_mla_attention(q, q_pe, kv, k_pe, idx, scale)
+    if native is None:
+        pytest.skip("GLM MoE DSA native extension is unavailable")
+    out = sparse_mla_nax.sparse_mla_attention_nax(
+        q, kv, idx, scale, q_pe=q_pe, k_pe=k_pe
+    )
+    assert out is not None
+    native = native.astype(mx.float32)
+    err = mx.abs(out.astype(mx.float32) - native)
+    assert mx.all(err <= mx.abs(native) * 2.0**-7 + 2e-3).item()
 
 
 @_needs_nax_sparse_mla

@@ -455,7 +455,9 @@ def gather_qmv(
     ``p // pairs_per_row`` of ``x`` (``[R, K]``). ``order`` is
     ``pair_order(rhs)``. Returns ``[P, N]``.
     """
-    weight, scales, biases = linear["weight"], linear["scales"], linear["biases"]
+    weight = linear["weight"]
+    scales = linear["oqh_scales"] if "oqh_scales" in linear else linear["scales"]
+    biases = linear["oqh_biases"] if "oqh_biases" in linear else linear["biases"]
     k = int(x.shape[-1])
     n = int(weight.shape[-2])
     pairs = int(rhs.shape[0])

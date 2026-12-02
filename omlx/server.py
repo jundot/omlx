@@ -1815,6 +1815,15 @@ def _serving_model_id(
     return lease.model_id or resolve_model_id(requested_model) or requested_model
 
 
+def _serving_attribution(
+    resolved_model: str | None,
+    requested_model: str | None,
+) -> str | None:
+    if resolved_model == resolve_model_id(requested_model):
+        return None
+    return resolved_model
+
+
 async def get_embedding_engine(model: str) -> EmbeddingEngine:
     """
     Get embedding engine for the specified model.
@@ -3456,6 +3465,7 @@ async def health(response: Response):
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
         "mcp": mcp_info,
+        "pid": os.getpid(),
     }
 
 
@@ -4902,15 +4912,17 @@ async def create_completion(
                 ),
             ).model_dump_json(exclude_none=True)
 
+        completion_headers = None
+        if len(prompts) == 1:
+            completion_headers = {_REQUEST_ID_HEADER: inference_request_id}
+            serving_attribution = _serving_attribution(resolved_model, request.model)
+            if serving_attribution:
+                completion_headers["x-omlx-serving-model"] = serving_attribution
         return await _json_response_or_keepalive(
             http_request,
             _build_completion(),
             lease=lease,
-            headers=(
-                {_REQUEST_ID_HEADER: inference_request_id}
-                if len(prompts) == 1
-                else None
-            ),
+            headers=completion_headers,
         )
     except BaseException:
         await lease.release()
@@ -5154,6 +5166,7 @@ async def create_chat_completion(
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
+        serving_attribution = _serving_attribution(resolved_model, request.model)
 
         # Get per-model settings
         max_tool_result_tokens = None
@@ -5397,6 +5410,8 @@ async def create_chat_completion(
                 "Cache-Control": "no-cache",
                 _REQUEST_ID_HEADER: inference_request_id,
             }
+            if serving_attribution:
+                sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             return StreamingResponse(
@@ -5550,6 +5565,7 @@ async def create_chat_completion(
 
             return ChatCompletionResponse(
                 model=request.model,
+                serving_model_id=serving_attribution,
                 choices=[
                     ChatCompletionChoice(
                         message=AssistantMessage(
@@ -5595,6 +5611,8 @@ async def create_chat_completion(
             ).model_dump_json(exclude_none=True)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
+        if serving_attribution:
+            json_headers["x-omlx-serving-model"] = serving_attribution
         if response_format_warning:
             json_headers["Warning"] = response_format_warning
         return await _json_response_or_keepalive(
@@ -7918,14 +7936,18 @@ async def _prepare_anthropic_prompt(
     ms = get_model_settings_for_request(request.model)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
+    effort = request.output_config.effort if request.output_config else None
+    if getattr(request.thinking, "type", None) == "disabled":
+        effort = None
     merged_ct_kwargs = merge_chat_template_request_kwargs(
         ms,
-        request.chat_template_kwargs,
+        merge_reasoning_effort_chat_template_kwargs(
+            request.chat_template_kwargs, effort
+        ),
     )
     forced_keys = forced_ct_keys(ms)
     _entry = get_engine_pool().get_entry(resolved_model)
 
-    # Pass Anthropic thinking config to chat template (except forced keys)
     if hasattr(request, "thinking") and request.thinking:
         if "enable_thinking" not in forced_keys:
             thinking_type = getattr(request.thinking, "type", None)
@@ -7933,7 +7955,6 @@ async def _prepare_anthropic_prompt(
                 merged_ct_kwargs["enable_thinking"] = True
             elif thinking_type == "disabled":
                 merged_ct_kwargs["enable_thinking"] = False
-            # MiniMax M3 templates have a separate adaptive thinking_mode.
             if (
                 thinking_type == "adaptive"
                 and "thinking_mode" not in forced_keys
@@ -8416,6 +8437,7 @@ async def count_anthropic_tokens(
             tools=request.tools,
             tool_choice=request.tool_choice,
             thinking=request.thinking,
+            output_config=request.output_config,
         )
         prompt = await _prepare_anthropic_prompt(temp_request, engine, resolved_model)
         input_tokens, _ = await _prepare_prompt_off_loop(

@@ -117,6 +117,8 @@ dependencies = [
     "mlx-audio @ git+https://github.com/Neywa-Labs/mlx-audio@1157775c1999654b1ebde41ed03d88108e23f88b",
     "Pillow>=9.0.0",
     "markitdown[pdf,docx,pptx]==0.1.9",
+    # lxml: 6.2.0 stops passing nsmap to BeautifulSoup's parser target, so markitdown fails on every DOCX
+    "lxml!=6.2.0",
 ]
 
 [project.optional-dependencies]

@@ -346,6 +346,34 @@ class TestEstimatePrefillPeakBytes:
         output = n_q * query_tokens * head_dim * 4
         return scores + output
 
+    def test_prefill_scratch_reserve_reaches_chunk_and_peak_estimates(self):
+        monitor = self._make_monitor()
+        cached = 32768
+        rows = (511, 512, 4096)
+        chunks = [monitor.estimate_chunk_transient_bytes(n, cached + n) for n in rows]
+        peaks = [
+            monitor.estimate_prefill_peak_bytes(n, 4096, cached_tokens=cached)
+            for n in rows
+        ]
+        reserve = 225 * 1024**2
+        monitor.set_model_info(
+            num_layers=62,
+            num_kv_heads=4,
+            head_dim=128,
+            num_attention_heads=32,
+            prefill_scratch_bytes=reserve,
+            prefill_scratch_min_tokens=512,
+        )
+        for n, chunk, peak in zip(rows, chunks, peaks):
+            expected = 0 if n == 511 else reserve
+            assert monitor.estimate_chunk_transient_bytes(n, cached + n) == (
+                chunk + expected
+            )
+            assert (
+                monitor.estimate_prefill_peak_bytes(n, 4096, cached_tokens=cached)
+                == peak + expected
+            )
+
     def test_returns_zero_when_model_info_missing(self):
         m = MemoryMonitor(max_kv_cache_memory=10 * 1024**3)
         assert m.estimate_prefill_peak_bytes(32768, 2048) == 0

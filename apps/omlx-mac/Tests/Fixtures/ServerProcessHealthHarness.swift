@@ -28,9 +28,10 @@ struct PortConflictResolver: Sendable {
     let host: String
     let port: Int
     func isPortInUseSync() -> Bool { false }
-    func findOwnerPIDSync() -> pid_t? { nil }
-    func isOMLXOnPortSync() -> Bool { false }
+    func conflictSync() -> PortConflict { PortConflict(pid: nil, isOMLX: false) }
     func probeHealth() async -> HealthProbeResult { await ProbeControl.probe() }
+    @discardableResult
+    func killExternal(_ pid: pid_t, timeout: TimeInterval = 5) async -> Bool { true }
 }
 
 @MainActor
