@@ -15,6 +15,7 @@ from omlx.api.openai_models import ChatCompletionRequest, PromptEmbeds
 from omlx.api.prompt_embeds import decode_prompt_embeds
 from omlx.engine.batched import BatchedEngine
 from omlx.exceptions import InvalidRequestError
+from omlx.prompt_embeds import prompt_embedding_argument
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 
@@ -294,14 +295,35 @@ async def test_batched_engine_stream_forwards_prompt_embeds_to_core():
     core.abort_request.assert_not_awaited()
 
 
-def test_deepseek_v41_prompt_embeds_are_explicitly_unsupported():
+def test_model_without_embedding_layer_is_unsupported():
     engine = BatchedEngine.__new__(BatchedEngine)
     engine._model = SimpleNamespace(
-        config=SimpleNamespace(model_type="deepseek_v41", hidden_size=16)
+        config=SimpleNamespace(model_type="unknown", hidden_size=16)
     )
 
     assert engine.supports_prompt_embeds is False
     assert engine.prompt_embed_hidden_size is None
+
+
+def test_deepseek_v41_model_declares_inputs_embeds():
+    """The V4.1 wrapper forwards precomputed embeddings, so it must say so.
+
+    Its ``__call__`` previously hid ``inputs_embeds`` inside ``**kwargs`` and
+    dropped it unless ``pixel_values`` was set, which made capability detection
+    report the model as unsupported even though the language model accepts
+    embeddings directly.
+    """
+    import inspect
+
+    from omlx.patches.deepseek_v41.model import Model as DeepSeekV41Model
+
+    params = inspect.signature(DeepSeekV41Model.__call__).parameters
+    assert "inputs_embeds" in params
+
+    class _Wrapper:
+        __call__ = DeepSeekV41Model.__call__
+
+    assert prompt_embedding_argument(_Wrapper()) == "inputs_embeds"
 
 
 @pytest.fixture
