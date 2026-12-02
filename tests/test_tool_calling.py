@@ -6137,18 +6137,23 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
 
 
 @pytest.mark.parametrize(
-    "think_start, expected",
+    "think_start, name_or_path, expected",
     [
-        ("<think>", "Strip ```` spans."),
-        ("<mm:think>", "Strip ``<think>...</think>`` spans."),
+        ("<think>", None, "Strip ```` spans."),
+        ("<mm:think>", None, "Strip ``<think>...</think>`` spans."),
+        (
+            "<think>",
+            "mlx-community/Qwen3.8-Flash-Next-oQ4e-mtp",
+            "Strip ``<think>...</think>`` spans.",
+        ),
     ],
 )
 def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
-    think_start, expected
+    think_start, name_or_path, expected
 ):
     tok = _make_tokenizer()
     tok.think_start = think_start
+    tok.name_or_path = name_or_path
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
-
