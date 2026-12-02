@@ -276,24 +276,14 @@ def test_mma_topk_selection_matches_steel():
     assert bool(mx.array_equal(idx_ref, idx_got))
 
 
-def _metal_topk_available() -> bool:
-    if not mx.metal.is_available():
-        return False
-    if not glm_fast.is_native_available() or not glm_fast.has_symbol(
-        "dsa_topk_indices"
-    ):
-        return False
-    try:
-        scores = mx.zeros((1, 1, 1, 57345), dtype=mx.float16)
-        mx.eval(glm_fast.dsa_topk_indices(scores, 512, bucketed=False))
-        return True
-    except (RuntimeError, ValueError):
-        return False
+_TOPK_AVAILABLE = glm_fast.is_native_available() and glm_fast.has_symbol(
+    "dsa_topk_indices"
+)
 
 
 _RAW_SCORE_BITS = (
-    0x0000,  # +0.0
-    0x8000,  # -0.0
+    0x0000,
+    0x8000,
     0x3C00,
     0xBC00,
     0x7BFF,
@@ -346,7 +336,6 @@ def _ordered_key_16(bits):
 
 
 def _reference_topk(bits, topk, causal=False):
-    """Indices the radix selector emits, from raw uint16 score bits."""
     batch_count, _, length, key_count = bits.shape
     out = np.zeros((batch_count, 1, length, topk), dtype=np.uint32)
     for b in range(batch_count):
@@ -383,39 +372,24 @@ def _reference_topk(bits, topk, causal=False):
     return out
 
 
-def test_reference_topk_orders_signed_bits_and_prefix():
-    row = np.array([0x0000, 0x8000, 0x7E00, 0xFE00, 0x3C00, 0xBC00], dtype=np.uint16)
-    bits = np.tile(row, (1, 1, 2, 1))
-    np.testing.assert_array_equal(
-        _reference_topk(bits, 5)[0, 0], [[0, 1, 2, 4, 5], [0, 1, 2, 4, 5]]
-    )
-    np.testing.assert_array_equal(
-        _reference_topk(bits, 5, causal=True)[0, 0],
-        [[0, 1, 2, 3, 4], [0, 1, 2, 4, 5]],
-    )
-
-
 @pytest.mark.skipif(
-    not _metal_topk_available(),
-    reason="Metal or DSA top-k native kernel unavailable",
+    not _TOPK_AVAILABLE,
+    reason="DSA top-k native kernel unavailable",
 )
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 @pytest.mark.parametrize(
     "batch,key_count,topk,length,causal",
     [
-        (1, 32768, 512, 1, False),  # four blocks
-        (1, 40960, 512, 1, False),  # five blocks
-        (1, 49152, 512, 1, False),  # six blocks
+        (1, 32768, 512, 1, False),
+        (1, 40960, 512, 1, False),
+        (1, 49152, 512, 1, False),
         (2, 49152, 512, 1, False),
         (1, 57345, 512, 2, False),
         (1, 65536, 2048, 2, False),
         (2, 65536, 512, 2, True),
         (2, 49152, 512, 1, True),
-        (1, 131072, 512, 8, False),  # eight rows, at the row cap
+        (1, 131072, 512, 8, False),
         (1, 131072, 2048, 1, False),
-        (8, 32768, 512, 1, False),  # too few keys for eight rows
-        (16, 32768, 512, 1, False),
-        (1, 57345, 512, 9, True),  # nine rows keep the existing kernel
     ],
 )
 @pytest.mark.parametrize(

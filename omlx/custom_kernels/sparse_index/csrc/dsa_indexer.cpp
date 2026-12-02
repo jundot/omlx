@@ -41,21 +41,11 @@ array ensure_row_contiguous(const array& arr, Stream stream) {
   return contiguous(arr, false, stream);
 }
 
-// The cost model was fitted and validated only for 1..8 rows (MTP verify
-// widths), so prefill and batched callers with more rows keep the existing
-// single-threadgroup kernel. That kernel scans a row with one threadgroup and
-// grows with K; the row-parallel path spreads a row over many threadgroups, so
-// its time grows much more slowly with K but pays for seven dispatches and
-// contention per extra row. The model leaves out that slower growth, so at
-// 131,072 keys it underestimates the row-parallel time by up to about 30%;
-// the measured speedup there is still 1.1x to 2.4x on both GPUs. Coefficients take the less favourable of Apple M4 (10 cores) and M5
-// Ultra (80 cores) fits, with a 5% margin over run-to-run noise. Reducing
-// parallel <= (1 - margin) * single gives the per-row key floor below.
-constexpr float kOneThreadgroupFixedMs = 0.023f;      // min(M4, M5 Ultra)
-constexpr float kOneThreadgroupMsPerKey = 7.3e-7f;    // min(M4, M5 Ultra)
-constexpr float kOneThreadgroupExtraRowMs = 0.0008f;  // min(M4, M5 Ultra)
-constexpr float kRowParallelFixedMs = 0.0425f;        // max(M4, M5 Ultra)
-constexpr float kRowParallelExtraRowMs = 0.0077f;     // max(M4, M5 Ultra)
+constexpr float kOneThreadgroupFixedMs = 0.023f;
+constexpr float kOneThreadgroupMsPerKey = 7.3e-7f;
+constexpr float kOneThreadgroupExtraRowMs = 0.0008f;
+constexpr float kRowParallelFixedMs = 0.0425f;
+constexpr float kRowParallelExtraRowMs = 0.0077f;
 constexpr float kMinModelledSaving = 0.05f;
 constexpr int kMaxRowParallelRows = 8;
 
@@ -76,9 +66,6 @@ bool dsa_topk_row_parallel_pays_off(int keys, int64_t rows) {
       kRowParallelKeyFloor + kRowParallelKeyFloorPerRow * float(rows - 1);
 }
 
-// Eight keys per thread of a 1024-thread block. Splitting finer adds blocks
-// whose time is flat in this range; the block count only caps the per-row
-// histogram and count workspace, which grows linearly with it.
 constexpr int kTopKThreads = 1024;
 constexpr int kKeysPerTopKBlock = 8 * kTopKThreads;
 constexpr int kMaxTopKBlocks = 16;
@@ -722,12 +709,7 @@ class DSATopKRowParallelPrimitive : public Primitive {
     block_counts.set_data(allocator::malloc(block_counts.nbytes()));
     thread_counts.set_data(allocator::malloc(thread_counts.nbytes()));
 
-    DSATopKParams params{
-        /* int rows = */ int(rows),
-        /* int L = */ L,
-        /* int K = */ K,
-        /* int topk = */ topk_,
-        /* bool causal_valid_prefix = */ causal_valid_prefix_};
+    DSATopKParams params{int(rows), L, K, topk_, causal_valid_prefix_};
 
     auto lib = d.get_library("omlx_sparse_index_kernels", binary_dir());
     auto& compute_encoder = metal::get_command_encoder(s);

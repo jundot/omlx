@@ -211,7 +211,6 @@ template <typename T, typename O, int TOPK, int THREADS>
   }
 }
 
-
 template <int THREADS>
 [[kernel, max_total_threads_per_threadgroup(THREADS)]] void dsa_topk_rp_clear(
     device uint* hist_hi [[buffer(0)]],
