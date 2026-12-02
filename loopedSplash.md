@@ -225,3 +225,54 @@ pass/rem semantics from the .cpp (NOT yet verified, so left to the host):
 single `b_eff` for the gated core so the host can choose; only the ungated coda
 (has no pass/rem dependence) is pre-folded. Do not fix this strategy until the
 .cpp pass/rem index is read.
+
+## Forward host design (GROUNDED — read from the vendored forward, not assumed)
+
+Source: `omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/`
+`language.py` (a vendored copy of the same file your `site-packages` mlx_vlm
+uses; the repo ships and patches this copy).
+
+Hook site: `Qwen4ExpModel.__call__` at `language.py:4792`, layer loop at
+`language.py:4836`:
+`for index, (layer, layer_cache) in enumerate(zip(self.layers, cache))`. `layer_idx`
+is baked into the layer (not an argument); the residual is `[B,L,hc_count*H]`;
+`write`/`defer_write` defer each layer's tail residual write into the next
+hyper-connection norm; `fa_mask`/`ssm_mask` are computed ONCE from
+`cache[fa_idx]`/`cache[ssm_idx]`.
+
+### THE core obstacle: caches mutate during the pass
+
+QSA/GDN caches advance their offset/state as each layer runs. Re-running the
+core span over the SAME `self.layers` with the SAME `cache` attends over an
+already-advanced cache and is silently wrong. Splash runs each pass with
+isolated state, so the host MUST isolate per pass. The cache contract exposes
+every needed state through the `.state` getter/setter (`cache.py`: `KVCache`,
+`QSAKVCache`, `QuantizedKVCache`, plus the batch variants). Plan:
+
+1. Before the core loop, snapshot the per-pass boundary: save each
+   `layer_cache.state` for the core layers once (this is the m_prev/stream
+   boundary), and per pass RESTORE the boundary `.state` so each pass sees the
+   same cache position the first pass did (mimics splash's per-pass isolation),
+   and recompute `fa_mask`/`ssm_mask` from the restored `cache[fa_idx]` offset.
+2. Apply the schedule from `schedule.py`: for `app in range(applications)`, run
+   the weight layer `schedule.weight_layer(app)`; when
+   `schedule.uses_core_adapter(app)` fold+add that layer's LoRA (`b_eff` per
+   `schedule.pass_index(app)` + a to-be-pinned remaining index); on
+   `runs_workspace_entry` / `saves_m_prev` / `runs_loop_cd` do the boundary math
+   from `math.py`; coda LoRAs via `coda_index`.
+3. T=1 (or `loop_adapter_enabled=False`): take the EXACT stock loop untouched —
+   the on/off contract means off must be bit-identical, so the patch installs
+   around the existing loop and only the enabled path calls the schedule.
+
+### Still open (must confirm before the risky edit)
+
+- The remaining-pass index the .cpp uses to gate `b_eff` (`rem_index`): the
+  schedule knows pass p and T; confirm whether `rem_index = T-1-p` or clamped
+  `pass_delta`/`rem_delta` row semantics from LoopedQwen4Exp.cpp.
+- Exact cache isolation cost: snapshotting `.state` for 16 core layers x T-1
+  passes is cheap, but confirm no cache class has non-restorable derived state
+  (the `.state` setters rebuild pooled indexers, so likely fine).
+- The adapter load path: `LanguageModel.load_weights` is inherited from
+  `Qwen3_5LanguageModel` in mlx_vlm (not vendored here) — confirm where to fold
+  `build_adapter_weights` so the adapter tensors land without disturbing stock
+  weight loading.

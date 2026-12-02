@@ -9,15 +9,17 @@ Two layers, deliberately split by what can be proven where:
   from :mod:`~.math`, and hold the per-pass anchor / m_prev / cd_ref. They are
   unit-testable on CPU with a stub ``run_layer`` and small dims.
 
-* :func:`apply_qwen4_loop_patch` installs around the vendored
-  ``Qwen4ExpModel.__call__`` (language.py), but only diverts when the adapter is
-  loaded AND enabled; otherwise the stock forward runs bit-identically. The
-  end-to-end logit parity for ``enabled`` runs on the GPU host against splash;
-  the ``disabled == stock`` guard is what this file guarantees structurally.
+* :func:`apply_qwen4_loop_adapter` runs at model load, mirrors ``apply_loopcd``,
+  and loads plus validates the adapter for a ``qwen4_exp`` model. It records the
+  adapter on the model but does not yet divert the vendored
+  ``Qwen4ExpModel.__call__``, so the stock forward still runs bit-identically.
+  Diverting the forward is the GPU-parity step; the ``disabled == stock`` guard
+  is what this file guarantees structurally.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -25,6 +27,8 @@ import mlx.core as mx
 
 from .math import loop_cd_hidden, workspace_entry
 from .schedule import LoopSchedule, Visit
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -105,15 +109,75 @@ def run_plan(
     return h, state
 
 
-def apply_qwen4_loop_patch(*args, **kwargs):  # pragma: no cover - GPU forward wiring
-    """Install the loop around the vendored ``Qwen4ExpModel.__call__``.
+@dataclass(frozen=True)
+class LoopAdapterRequest:
+    """A validated request to activate the loop adapter for one model load."""
 
-    Deliberately a guarded no-op until the GPU parity harness exists: with the
-    adapter disabled (the default) it never touches the stock loop, satisfying
-    the off == bit-identical contract. The enabled path is completed on the GPU
-    host, where ``run_plan`` is wired to the real decoder via ``run_layer``.
+    path: str
+    enabled: bool
+
+
+def resolve_loop_adapter_request(
+    *, enabled: object, path: object, model_type: object
+) -> Optional[LoopAdapterRequest]:
+    """Pure decision: activate only when enabled, the family is qwen4_exp, and a
+    path is set. Any other combination is inert (the stock forward runs).
+
+    Kept separate from :func:`apply_qwen4_loop_adapter` so the whole rule is
+    unit-testable without a model. Mirrors the loopcd guard (flag first, then a
+    family/type check, then a required path).
     """
-    raise NotImplementedError(
-        "apply_qwen4_loop_patch requires the GPU host wiring; run_plan holds the"
-        " schedule-boundary logic and is unit-tested on CPU."
+    if not bool(enabled):
+        return None
+    if str(model_type).lower() != "qwen4_exp":
+        return None
+    if not path or not str(path).strip():
+        return None
+    return LoopAdapterRequest(path=str(path), enabled=True)
+
+
+def model_is_qwen4_exp(model) -> bool:
+    """The qwen4_exp family as oMLX sees it on a loaded mlx-vlm model."""
+    language_model = getattr(model, "language_model", None) or model
+    args = getattr(language_model, "args", None) or getattr(language_model, "config", None)
+    model_type = getattr(args, "model_type", None) or getattr(language_model, "model_type", None)
+    return str(model_type).lower() == "qwen4_exp"
+
+
+def apply_qwen4_loop_adapter(model, settings) -> None:  # pragma: no cover - needs a model + checkpoint
+    """Activate the loop adapter for a qwen4_exp load, mirroring ``apply_loopcd``.
+
+    Inert unless ``loop_adapter_enabled`` is set for a qwen4_exp model with a
+    path. When active it loads and validates the adapter (:func:`build_adapter_weights`
+    + :class:`LoopSchedule`.valid()) and records it on the model, but does NOT
+    yet divert the forward — that wiring is the GPU-parity step in
+    loopedSplash.md. So the model still runs the stock forward bit-identically
+    while the enabled path proves the offline pipeline on the real checkpoint.
+    """
+    request = resolve_loop_adapter_request(
+        enabled=getattr(settings, "loop_adapter_enabled", False),
+        path=getattr(settings, "loop_adapter_path", None),
+        model_type=getattr(getattr(model, "language_model", None) or model, "model_type", None)
+        or getattr(getattr(model, "args", None), "model_type", None),
+    )
+    if request is None:
+        return
+    if not model_is_qwen4_exp(model):
+        logger.warning("loop_adapter_enabled but not a qwen4_exp model; using stock forward")
+        return
+    from .loader import load_loop_config
+    from .materialize import build_adapter_weights
+    from .schedule import LoopSchedule
+    from pathlib import Path
+
+    ckpt_dir = Path(request.path)
+    config = load_loop_config(ckpt_dir / "ckpt_final.json")
+    schedule = LoopSchedule(config)
+    if not schedule.valid():
+        raise ValueError(f"loop adapter {request.path} yields an invalid schedule: {config}")
+    weights = build_adapter_weights(ckpt_dir / "ckpt_final.safetensors", config)
+    model._omlx_loop_adapter = (config, schedule, weights)
+    logger.info(
+        "loop adapter loaded from %s (T=%d, core %d..%d, %d applications); forward wiring pending, running stock forward",
+        request.path, config.num_passes, config.core_start, config.core_end, schedule.applications,
     )

@@ -523,6 +523,8 @@ class ModelSettingsRequest(BaseModel):
     lora_adapter: str | None = None
     loopcd_enabled: bool | None = None
     loopcd_skip_thinking: bool | None = None
+    loop_adapter_enabled: bool | None = None
+    loop_adapter_path: str | None = None
     reasoning_parser: str | None = None
     guided_grammar_enabled: bool | None = None
     guided_grammar: str | None = None
@@ -3641,6 +3643,18 @@ async def update_model_settings(
         )
     if "loopcd_skip_thinking" in sent:
         current_settings.loopcd_skip_thinking = bool(request.loopcd_skip_thinking)
+    if "loop_adapter_enabled" in sent:
+        # Family guard mirrors loopcd: the native loop host only exists for
+        # qwen4_exp, so a flag on any other family is stored off.
+        current_settings.loop_adapter_enabled = bool(
+            request.loop_adapter_enabled and entry.config_model_type == "qwen4_exp"
+        )
+    if "loop_adapter_path" in sent:
+        current_settings.loop_adapter_path = (
+            request.loop_adapter_path or None
+            if current_settings.loop_adapter_enabled
+            else None
+        )
     touched = set(sent)
     if "lora_adapter" in sent:
         new_adapter = None if is_diffusion_model else request.lora_adapter or None

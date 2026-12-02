@@ -632,6 +632,13 @@ class ModelSettings:
     loopcd_enabled: bool = False
     loopcd_skip_thinking: bool = False
 
+    # Looped-Qwen3.8 Flash-Next recurrent-depth adapter (native, no Splash
+    # process). Default off: the stock forward runs bit-identically. When on,
+    # ``loop_adapter_path`` is a directory with ``ckpt_final.{json,safetensors}``
+    # and the loop host drives the qwen4_exp forward. Family guard: qwen4_exp.
+    loop_adapter_enabled: bool = False
+    loop_adapter_path: Optional[str] = None
+
     # Model management flags
     is_pinned: bool = False
     is_default: bool = False  # Only one model can be default

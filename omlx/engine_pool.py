@@ -1519,6 +1519,11 @@ class EnginePool:
         if loopcd_active:
             add("loopcd_skip_thinking", data.get("loopcd_skip_thinking", False))
 
+        loop_adapter_active = bool(data.get("loop_adapter_enabled", False))
+        add("loop_adapter_enabled", loop_adapter_active)
+        if loop_adapter_active:
+            add("loop_adapter_path", data.get("loop_adapter_path") or None)
+
         return tuple(signature)
 
     def _wanted_specprefill_draft(
