@@ -33,6 +33,7 @@ from transformers import (
     AutoModelForImageTextToText,
     BatchFeature,
     Cache,
+    GradientCheckpointingLayer,
     PreTrainedModel,
     ProcessorMixin,
 )
@@ -172,6 +173,11 @@ def _sample(
         logprobs = torch.full_like(logprobs, -float("inf")).scatter(0, indices, values)
     probs = torch.softmax(logprobs / params.temperature, dim=-1)
     return int(torch.multinomial(probs, 1, generator=generator))
+
+
+def _submit_queued_kernels(module: torch.nn.Module, args: tuple[object, ...]) -> None:
+    # PyTorch MPS: queued kernels reach the GPU only at a sync or an event record.
+    torch.mps.Event().record()
 
 
 def _with_image_slots(message: dict[str, Any]) -> dict[str, Any]:
@@ -505,6 +511,9 @@ class _TorchRunner:
         processor: ProcessorMixin | None,
     ) -> None:
         self.model = model
+        for module in model.get_decoder().modules():
+            if isinstance(module, GradientCheckpointingLayer):
+                module.register_forward_pre_hook(_submit_queued_kernels)
         self.prefix_cache: _PrefixCache | None = None
         self._tokenizer = copy.deepcopy(tokenizer)
         self._layout = layout
