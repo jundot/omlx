@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -1242,18 +1243,15 @@ def test_inkling2_predraft_reads_the_newest_committed_row():
 
 
 def test_dflash2_post_softcap_and_valid_vocab_clamp():
-    """Post-correction softcapping and valid_vocab_size exclude padded tokens."""
-    drafter = _tiny_drafter(seed=3)
-    drafter.post_softcap = 30.0
-    drafter.valid_vocab_size = VOCAB - 8
-    selector = drafter.model.candidate_selector
-    # Make padded token logits huge so only valid_vocab_size clamping stops them.
+    mx.random.seed(3)
+    selector = _Selector(VOCAB, 32, HIDDEN)
     logits = mx.zeros((1, BLOCK - 1, VOCAB), dtype=mx.float32)
     padded = mx.full((1, BLOCK - 1, 8), 1e4, dtype=mx.float32)
     logits = mx.concatenate([logits[..., : VOCAB - 8], padded], axis=-1)
     hidden = mx.zeros((1, BLOCK - 1, HIDDEN), dtype=mx.float32)
     anchors = mx.array([1], dtype=mx.int32)
     sampler = SimpleNamespace(temp=1.0, top_p=1.0, top_k=0, min_p=0.0)
+    assert selection.fused_select_eligible(selector, hidden)
     fused = selection.select_fused(
         selector,
         hidden,
@@ -1277,3 +1275,60 @@ def test_dflash2_post_softcap_and_valid_vocab_clamp():
     assert all(0 <= t < VOCAB - 8 for t in toks_fused)
     assert all(0 <= t < VOCAB - 8 for t in toks_sampled)
     assert fused[0][1].vocab == VOCAB
+
+
+def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
+    ckpt = {
+        "model_type": "qwen3",
+        "hidden_size": HIDDEN,
+        "intermediate_size": 48,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "vocab_size": VOCAB,
+        "max_position_embeddings": 4096,
+        "num_target_layers": TARGET_LAYERS,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "architectures": ["DFlash2DraftModel"],
+        "dflash_config": {
+            "block_size": BLOCK,
+            "conv_group_size": 8,
+            "conv_kernel_size": 2,
+            "mask_token_id": VOCAB - 1,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "target_layer_ids": TARGET_LAYER_IDS,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+        },
+    }
+    model = DFlash2DraftModel(DFlash2Config.from_dict(ckpt))
+    weights = {
+        key: value.astype(mx.bfloat16)
+        for key, value in nn.utils.tree_flatten(model.parameters())
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(ckpt))
+    monkeypatch.setattr(dd, "get_model_path", lambda path: tmp_path)
+
+    embed = nn.Embedding(VOCAB, HIDDEN)
+    embed.weight = embed.weight.astype(mx.float16)
+    head = nn.Linear(HIDDEN, VOCAB, bias=False)
+    head.weight = head.weight.astype(mx.bfloat16)
+    text = SimpleNamespace(
+        num_visits=TARGET_LAYERS,
+        embed=embed,
+        embed_norm=nn.RMSNorm(HIDDEN),
+        args=SimpleNamespace(
+            hidden_size=HIDDEN, vocab_size=VOCAB, unpadded_vocab_size=VOCAB - 8
+        ),
+    )
+    language = SimpleNamespace(model=text, lm_head=head)
+    target = SimpleNamespace(language_model=language)
+
+    drafter = dd.load_dflash_drafter("tiny-inkling2-dflash2", target)
+    assert drafter.valid_vocab_size == VOCAB - 8
+    assert drafter.post_softcap == 30.0
+    assert drafter.model.lm_head is head
+    assert head.weight.dtype == mx.bfloat16

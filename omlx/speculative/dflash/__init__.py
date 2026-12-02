@@ -20,12 +20,15 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.speculative.drafters import load_drafter
+from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 from mlx_vlm.utils import get_model_path
 
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
@@ -159,27 +162,17 @@ def match_target_dtype(model: nn.Module, target_model: Any) -> int:
 
 
 def _is_inkling2_target(target_model: Any) -> bool:
-    """True when ``target_model`` is an Inkling 2 model (looped or plain)."""
     language_model = getattr(target_model, "language_model", target_model)
     inner = getattr(language_model, "model", language_model)
     return hasattr(inner, "num_visits") and hasattr(inner, "embed_norm")
 
 
 def _load_inkling2_dflash2(
-    local: Any, config: dict, target_model: Any
+    local: Path, config: dict, target_model: Any
 ) -> tuple[nn.Module, int | None]:
-    """Load a DFlash2 checkpoint for an Inkling 2 target and bind it.
-
-    Inkling 2 captures loop-unrolled visit features including the post-final-norm
-    output (index ``num_visits``), embeds tokens via ``embed_norm(embed(tokens))``,
-    and pads its vocabulary beyond ``unpadded_vocab_size``.
-    """
-    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
-    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
-
     language_model = getattr(target_model, "language_model", target_model)
     text = language_model.model
-    text_cfg = getattr(text, "args", None) or getattr(language_model, "args", None)
+    text_cfg = text.args
     num_visits = int(text.num_visits)
     dflash_cfg = config.get("dflash_config") or {}
     target_layer_ids = [int(i) for i in (dflash_cfg.get("target_layer_ids") or ())]
@@ -188,29 +181,22 @@ def _load_inkling2_dflash2(
             f"Inkling 2 DFlash2 target_layer_ids {target_layer_ids} exceed "
             f"num_visits={num_visits}"
         )
-    if not hasattr(language_model, "rollback_speculative_cache"):
-        raise ValueError(
-            f"Inkling 2 DFlash2 target {type(language_model).__name__} does not expose "
-            "speculative cache rollback support."
-        )
-    # DFlash2Config.validate requires layer_id < num_target_layers; bump by 1
-    # when the checkpoint captures the post-final-norm visit (index == num_visits).
+    # mlx-vlm: DFlash2Config rejects target_layer_ids >= num_target_layers.
     max_id = max(target_layer_ids)
     norm_cfg = dict(config)
     if int(norm_cfg.get("num_target_layers") or 0) <= max_id:
         norm_cfg["num_target_layers"] = max_id + 1
     draft_cfg = DFlash2Config.from_dict(norm_cfg)
-    if text_cfg is not None:
-        if draft_cfg.hidden_size != int(text_cfg.hidden_size):
-            raise ValueError(
-                f"DFlash2 target hidden-size mismatch: "
-                f"draft={draft_cfg.hidden_size}, target={text_cfg.hidden_size}."
-            )
-        if draft_cfg.vocab_size != int(text_cfg.vocab_size):
-            raise ValueError(
-                f"DFlash2 target vocabulary mismatch: "
-                f"draft={draft_cfg.vocab_size}, target={text_cfg.vocab_size}."
-            )
+    if draft_cfg.hidden_size != int(text_cfg.hidden_size):
+        raise ValueError(
+            f"DFlash2 target hidden-size mismatch: "
+            f"draft={draft_cfg.hidden_size}, target={text_cfg.hidden_size}."
+        )
+    if draft_cfg.vocab_size != int(text_cfg.vocab_size):
+        raise ValueError(
+            f"DFlash2 target vocabulary mismatch: "
+            f"draft={draft_cfg.vocab_size}, target={text_cfg.vocab_size}."
+        )
     model = DFlash2DraftModel(draft_cfg)
     shards = sorted(local.glob("*.safetensors"))
     if not shards:
@@ -220,9 +206,7 @@ def _load_inkling2_dflash2(
         raw.update(mx.load(str(shard)))
     model.load_weights(list(model.sanitize(raw).items()), strict=True)
     model.embed_tokens = lambda tokens: text.embed_norm(text.embed(tokens))
-    model.embed_scale = 1.0
-    model.lm_head = language_model.lm_head
-    unpadded = getattr(text_cfg, "unpadded_vocab_size", None) if text_cfg else None
+    unpadded = text_cfg.unpadded_vocab_size
     valid_vocab = (
         int(unpadded)
         if unpadded is not None and 0 < int(unpadded) < draft_cfg.vocab_size
@@ -294,8 +278,6 @@ def load_dflash_drafter(
         else None
     )
     if not inkling2_target:
-        # Laguna checks the target vocabulary through the tokenizer when the
-        # target (an mlx-lm model) carries no config.
         if (
             tokenizer is not None
             and "tokenizer" in inspect.signature(model.bind).parameters
@@ -304,6 +286,8 @@ def load_dflash_drafter(
         else:
             model.bind(target_model)
     language_model = getattr(target_model, "language_model", target_model)
+    if inkling2_target:
+        model.lm_head = language_model.lm_head
     block = resolve_block_size(
         model,
         block_size,
