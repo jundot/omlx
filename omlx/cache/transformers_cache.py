@@ -2,21 +2,22 @@
 """Prefix-cache adapter for Transformers models.
 
 Maps a Transformers ``DynamicCache`` onto the extracted layer states that
-``BlockAwarePrefixCache`` stores (mlx-lm cache class names, mx arrays) and
-maps restored mlx-lm caches back into a ``DynamicCache``.
+``BlockAwarePrefixCache`` stores (oMLX cache class names, mx arrays) and
+maps restored oMLX caches back into a ``DynamicCache``.
 """
 
 from __future__ import annotations
 
+import functools
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import mlx.core as mx
 import numpy as np
 import transformers
-from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
+from mlx_lm.models.cache import ArraysCache, CacheList, KVCache, RotatingKVCache
 
 from .type_handlers import SizedArraysCache
 from .type_registry import CacheTypeRegistry
@@ -28,21 +29,17 @@ except ImportError:
     torch = None
     hf_cache = None
 
-MlxCache = KVCache | RotatingKVCache | ArraysCache | SizedArraysCache
+MlxCache = KVCache | RotatingKVCache | ArraysCache | SizedArraysCache | CacheList
 HostStates = list[tuple["torch.Tensor", ...]]
+Exported = tuple[tuple["torch.Tensor", ...], tuple]
 
 _MAMBA1_REASON = "Mamba1 layers cannot resume a prompt from a cached state"
 _REFUSED_MODEL_TYPES = {
     "mamba": _MAMBA1_REASON,
     "falcon_mamba": _MAMBA1_REASON,
     "jamba": _MAMBA1_REASON,
+    "zamba": _MAMBA1_REASON,
     "deepseek_v4": "DeepSeek V4 compressed attention caches are not supported",
-}
-
-_MLX_CACHES: dict[str, Callable[[int], MlxCache]] = {
-    "KVCache": lambda _size: KVCache(),
-    "RotatingKVCache": lambda size: RotatingKVCache(max_size=size),
-    "ArraysCache": ArraysCache,
 }
 
 _CANARY_TOKENS = 32
@@ -53,45 +50,247 @@ class UnsupportedCacheLayoutError(ValueError):
     """The model's cache cannot be stored in the oMLX prefix cache."""
 
 
-class LayerSpec(NamedTuple):
-    """oMLX cache class of one Transformers cache layer.
+@dataclass(frozen=True)
+class _Attention:
+    window: int = 0
+    width = 2
 
-    ``size`` is the window of a sliding layer and the array count of a
-    linear-attention layer.
+    @property
+    def class_name(self) -> str:
+        return "RotatingKVCache" if self.window else "KVCache"
+
+    @property
+    def sliceable(self) -> bool:
+        return not self.window
+
+    def make(self) -> MlxCache:
+        return RotatingKVCache(max_size=self.window) if self.window else KVCache()
+
+    def export(self, cache: hf_cache.Cache, index: int, token_count: int) -> Exported:
+        layer = cache.layers[index]
+        if not self.window:
+            keys = layer.keys[..., :token_count, :]
+            return (keys, layer.values[..., :token_count, :]), ()
+        _check_position(self.class_name, layer.cumulative_length, token_count)
+        held = layer.keys.shape[-2]
+        meta = ("0", str(self.window), str(token_count), str(held))
+        return (layer.keys, layer.values), meta
+
+    def restore(
+        self,
+        cache: hf_cache.Cache,
+        index: int,
+        tensors: list[torch.Tensor],
+        token_count: int,
+    ) -> None:
+        while len(cache.layers) <= index:
+            cache.layers.append(cache.layer_class_to_replicate())
+        layer = cache.layers[index]
+        layer.lazy_initialization(*tensors)
+        layer.keys, layer.values = tensors
+        if self.window:
+            layer.cumulative_length = token_count
+
+
+@dataclass(frozen=True)
+class _LinearStates:
+    slots: tuple[tuple[str, int], ...]
+    class_name = "ArraysCache"
+    sliceable = False
+
+    @property
+    def width(self) -> int:
+        return len(self.slots)
+
+    def make(self) -> MlxCache:
+        return ArraysCache(len(self.slots))
+
+    def export(self, cache: hf_cache.Cache, index: int, token_count: int) -> Exported:
+        layer = cache.layers[index]
+        position = int(layer.cumulative_length_linear)
+        _check_position(self.class_name, position, token_count)
+        return tuple(getattr(layer, name)[slot] for name, slot in self.slots), ()
+
+    def restore(
+        self,
+        cache: hf_cache.Cache,
+        index: int,
+        tensors: list[torch.Tensor],
+        token_count: int,
+    ) -> None:
+        layer = cache.layers[index]
+        for (name, slot), tensor in zip(self.slots, tensors):
+            layer.lazy_initialization(**{name: tensor, "state_idx": slot})
+            getattr(layer, name)[slot].copy_(tensor)
+            layer.has_previous_state[slot] = True
+        layer.cumulative_length_linear.fill_(token_count)
+
+
+@dataclass(frozen=True)
+class _IndexerKeys:
+    class_name = "KVCache"
+    width = 2
+    sliceable = True
+
+    def make(self) -> MlxCache:
+        return KVCache()
+
+    def export(self, cache: hf_cache.Cache, index: int, token_count: int) -> Exported:
+        keys = cache.layers[index].indexer_keys[:, None, :token_count]
+        return (keys, keys[..., :0]), ()
+
+    def restore(
+        self,
+        cache: hf_cache.Cache,
+        index: int,
+        tensors: list[torch.Tensor],
+        token_count: int,
+    ) -> None:
+        layer = cache.layers[index]
+        keys = tensors[0][:, 0]
+        layer.lazy_initialization_indexer(keys)
+        layer.indexer_keys = keys
+
+
+@dataclass(frozen=True)
+class _QSAAttention:
+    positions_layer: int
+    class_name = "QSAKVCache"
+    width = 4
+    sliceable = True
+
+    def make(self) -> MlxCache:
+        return _empty_cache(self.class_name, self.width)
+
+    def export(self, cache: hf_cache.Cache, index: int, token_count: int) -> Exported:
+        attention, _ = _FULL.export(cache, index, token_count)
+        index_keys = cache.layers[index].indexer_keys[:, :token_count]
+        positions = cache.layers[self.positions_layer].indexer_position_ids
+        positions = positions[..., :token_count].transpose(0, 1)
+        return (*attention, index_keys, positions), ()
+
+    def restore(
+        self,
+        cache: hf_cache.Cache,
+        index: int,
+        tensors: list[torch.Tensor],
+        token_count: int,
+    ) -> None:
+        _FULL.restore(cache, index, tensors[:2], token_count)
+        layer = cache.layers[index]
+        index_keys, positions = tensors[2:]
+        layer.lazy_initialization_indexer(index_keys)
+        layer.indexer_keys = index_keys
+        if index == self.positions_layer:
+            layer.indexer_position_ids = positions.transpose(0, 1)
+
+
+@dataclass(frozen=True)
+class _SparseAttention:
+    class_name = "MiniMaxM3KVCache"
+    width = 3
+    sliceable = True
+
+    def make(self) -> MlxCache:
+        return _empty_cache(self.class_name, self.width)
+
+    def export(self, cache: hf_cache.Cache, index: int, token_count: int) -> Exported:
+        attention, _ = _FULL.export(cache, index, token_count)
+        index_keys = cache.layers[index].idx_keys[..., :token_count, :]
+        return (*attention, index_keys), ()
+
+    def restore(
+        self,
+        cache: hf_cache.Cache,
+        index: int,
+        tensors: list[torch.Tensor],
+        token_count: int,
+    ) -> None:
+        _FULL.restore(cache, index, tensors[:2], token_count)
+        cache.layers[index].idx_keys = tensors[2]
+
+
+@dataclass(frozen=True)
+class _LightningState:
+    class_name = "ArraysCache"
+    width = 1
+    sliceable = False
+
+    def make(self) -> MlxCache:
+        return ArraysCache(1)
+
+    def export(self, cache: hf_cache.Cache, index: int, token_count: int) -> Exported:
+        return (cache.linear_cache[index],), ()
+
+    def restore(
+        self,
+        cache: hf_cache.Cache,
+        index: int,
+        tensors: list[torch.Tensor],
+        token_count: int,
+    ) -> None:
+        cache.set_linear_cache(index, tensors[0])
+
+
+_Part = (
+    _Attention
+    | _LinearStates
+    | _IndexerKeys
+    | _QSAAttention
+    | _SparseAttention
+    | _LightningState
+)
+_FULL = _Attention()
+
+
+class LayerSpec(NamedTuple):
+    """oMLX cache of one Transformers cache layer.
+
+    ``parts`` are the pieces of Transformers state the layer stores: one part
+    is stored as its own oMLX class, several as the members of a
+    ``CacheList``.
     """
 
-    class_name: str
-    size: int = 0
+    parts: tuple[_Part, ...]
+
+    @property
+    def class_name(self) -> str:
+        return self.parts[0].class_name if len(self.parts) == 1 else "CacheList"
+
+    def make(self) -> MlxCache:
+        if len(self.parts) == 1:
+            return self.parts[0].make()
+        return CacheList(*(part.make() for part in self.parts))
 
 
 @dataclass(frozen=True)
 class CacheLayout:
     """oMLX cache layer of each Transformers cache layer.
 
-    ``specs`` has one entry per ``DynamicCache`` layer, None for a layer that
-    holds no cache. ``BlockAwarePrefixCache`` takes the layout as its model:
-    it only calls ``make_cache()``.
+    ``specs`` has one entry per Transformers cache layer, None for a layer
+    that holds no cache. ``new_cache()`` returns an empty Transformers cache
+    of the model's own class. ``BlockAwarePrefixCache`` takes the layout as
+    its model: it only calls ``make_cache()``.
     """
 
     specs: tuple[LayerSpec | None, ...]
+    new_cache: Callable[[], hf_cache.Cache]
 
     @property
     def layer_cache_types(self) -> list[str]:
         return [spec.class_name for spec in self.specs if spec is not None]
 
     def make_cache(self) -> list[MlxCache]:
-        return [
-            _MLX_CACHES[spec.class_name](spec.size)
-            for spec in self.specs
-            if spec is not None
-        ]
+        return [spec.make() for spec in self.specs if spec is not None]
 
 
 def describe_cache_layout(model: transformers.PreTrainedModel) -> CacheLayout:
     """Map each cache layer of a loaded Transformers model.
 
-    Raises UnsupportedCacheLayoutError, with a reason a user can read, for refused
-    model families, custom cache classes and unmapped layer kinds.
+    Runs one token through the model to see which states each layer keeps.
+    Torch thread. Raises UnsupportedCacheLayoutError, with a reason a user can
+    read, for refused model families, custom cache classes and unmapped layer
+    kinds.
     """
     config = model.config
     text_config = config.get_text_config(decoder=True)
@@ -100,37 +299,110 @@ def describe_cache_layout(model: transformers.PreTrainedModel) -> CacheLayout:
             raise UnsupportedCacheLayoutError(
                 f"{model_type}: {_REFUSED_MODEL_TYPES[model_type]}"
             )
+    new_cache = functools.partial(hf_cache.DynamicCache, config=config)
     for module_name in {type(module).__module__ for module in model.modules()}:
         for value in vars(sys.modules[module_name]).values():
-            if (
+            if not (
                 isinstance(value, type)
                 and issubclass(value, hf_cache.Cache)
                 and value.__module__ == module_name
             ):
+                continue
+            if value.__name__ != "MiniMaxCache":
                 raise UnsupportedCacheLayoutError(
                     f"{config.model_type}: unsupported cache class {value.__name__}"
                 )
-    layer_types, layer_kwargs = hf_cache.get_layer_types_and_kwargs(text_config)
-    return CacheLayout(
+            new_cache = value
+
+    cache = new_cache()
+    with torch.inference_mode():
+        model(
+            input_ids=torch.zeros((1, 1), dtype=torch.long, device=model.device),
+            cache=cache,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+    positions_layer = next(
+        (
+            index
+            for index, layer in enumerate(cache.layers)
+            if isinstance(layer, hf_cache.DynamicIndexedLayer)
+            and layer.indexer_position_ids is not None
+        ),
+        None,
+    )
+    lightning = getattr(cache, "linear_cache", [])
+    specs = []
+    for index in range(len(cache)):
+        if index < len(lightning) and isinstance(lightning[index], torch.Tensor):
+            specs.append(LayerSpec((_LightningState(),)))
+            continue
+        layer = cache.layers[index]
+        name = type(layer).__name__
+        if name not in _LAYER_PARTS:
+            raise UnsupportedCacheLayoutError(
+                f"{config.model_type}: unsupported cache layer {name}"
+            )
+        parts = _LAYER_PARTS[name](layer, positions_layer)
+        specs.append(LayerSpec(parts) if parts else None)
+    return CacheLayout(tuple(specs), new_cache)
+
+
+def _linear_states(layer: hf_cache.LinearAttentionLayer) -> _LinearStates:
+    states = (
+        ("conv_states", layer.is_conv_states_initialized),
+        ("recurrent_states", layer.is_recurrent_states_initialized),
+    )
+    return _LinearStates(
         tuple(
-            _layer_spec(config.model_type, layer_type, kwargs)
-            for layer_type, kwargs in zip(layer_types, layer_kwargs)
+            (name, slot)
+            for slot in range(layer.number_of_states)
+            for name, initialized in states
+            if initialized[slot]
         )
     )
 
 
-def _layer_spec(model_type: str, layer_type: str, kwargs: dict) -> LayerSpec | None:
-    layer_class = hf_cache.DYNAMIC_LAYER_TYPE_MAPPING.get(layer_type)
-    if layer_class is hf_cache.DummyLayer:
-        return None
-    if layer_class is hf_cache.DynamicLayer:
-        return LayerSpec("KVCache")
-    if layer_class is hf_cache.DynamicSlidingWindowLayer:
-        return LayerSpec("RotatingKVCache", kwargs["sliding_window"])
-    if layer_class is hf_cache.LinearAttentionLayer and kwargs["number_of_states"] == 1:
-        return LayerSpec("ArraysCache", 1 if layer_type == "conv" else 2)
-    name = layer_class.__name__ if layer_class is not None else layer_type
-    raise UnsupportedCacheLayoutError(f"{model_type}: unsupported cache layer {name}")
+def _indexed_parts(
+    layer: hf_cache.DynamicIndexedLayer, positions_layer: int | None
+) -> tuple[_Part, ...]:
+    if not layer.is_indexer_initialized:
+        return (_FULL,)
+    if positions_layer is None:
+        return (_FULL, _IndexerKeys())
+    return (_QSAAttention(positions_layer),)
+
+
+_LAYER_PARTS: dict[str, Callable[..., tuple[_Part, ...]]] = {
+    "DummyLayer": lambda layer, positions_layer: (),
+    "DynamicLayer": lambda layer, positions_layer: (_FULL,),
+    "DynamicSlidingWindowLayer": lambda layer, positions_layer: (
+        _Attention(layer.sliding_window),
+    ),
+    "LinearAttentionLayer": lambda layer, positions_layer: (_linear_states(layer),),
+    "LinearAttentionAndFullAttentionLayer": lambda layer, positions_layer: (
+        _FULL,
+        _linear_states(layer),
+    ),
+    "LinearAttentionAndSlidingWindowAttentionLayer": lambda layer, positions_layer: (
+        _Attention(layer.sliding_window),
+        _linear_states(layer),
+    ),
+    "DynamicIndexedLayer": _indexed_parts,
+    "MiniMaxM3VLSparseCacheLayer": lambda layer, positions_layer: (_SparseAttention(),),
+}
+
+
+def _empty_cache(class_name: str, width: int) -> MlxCache:
+    handler = CacheTypeRegistry.get_handler_by_class_name(class_name)
+    return handler.deserialize_state((None,) * width)
+
+
+def _check_position(class_name: str, position: int, token_count: int) -> None:
+    if position != token_count:
+        raise ValueError(
+            f"{class_name} layer sits at token {position}, not {token_count}"
+        )
 
 
 def export_cache_states(
@@ -142,42 +414,36 @@ def export_cache_states(
 ) -> list[dict[str, Any]]:
     """Copy a live cache into extracted layer states of CPU tensors.
 
-    Torch thread. Full-attention layers are cut to ``token_count``, or left
-    as the empty placeholders of a boundary snapshot when ``include_kv`` is
-    False. Sliding and linear layers are copied whole, so they must sit at
+    Torch thread. Attention keys are cut to ``token_count``, or left as the
+    empty placeholders of a boundary snapshot when ``include_kv`` is False.
+    Sliding and linear layers are copied whole, so they must sit at
     ``token_count``; ValueError otherwise.
     """
     states = []
-    for layer, spec in zip(cache.layers, layout.specs):
+    for index, spec in enumerate(layout.specs):
         if spec is None:
             continue
-        position = token_count
-        meta: tuple[str, ...] = ()
-        if spec.class_name == "ArraysCache":
-            position = int(layer.cumulative_length_linear)
-            state = (layer.conv_states[0], layer.recurrent_states[0])[: spec.size]
-        elif spec.class_name == "RotatingKVCache":
-            position = layer.cumulative_length
-            state = (layer.keys, layer.values)
-            held = layer.keys.shape[-2]
-            meta = ("0", str(spec.size), str(position), str(held))
-        elif include_kv:
-            state = (
-                layer.keys[..., :token_count, :],
-                layer.values[..., :token_count, :],
+        exported = [
+            (
+                part.export(cache, index, token_count)
+                if include_kv or not part.sliceable
+                else ((), ())
             )
-        else:
-            state = ()
-        if position != token_count:
-            raise ValueError(
-                f"{spec.class_name} layer sits at token {position}, not {token_count}"
-            )
+            for part in spec.parts
+        ]
+        tensors = [tuple(_to_host(t) for t in part_state) for part_state, _ in exported]
+        metas = [meta for _, meta in exported]
+        layer = {"class_name": spec.class_name, "cache_type": spec.class_name}
+        if len(spec.parts) == 1:
+            states.append({**layer, "state": tensors[0], "meta_state": metas[0]})
+            continue
+        names = [part.class_name for part in spec.parts]
         states.append(
             {
-                "state": tuple(_to_host(tensor) for tensor in state),
-                "meta_state": meta,
-                "class_name": spec.class_name,
-                "cache_type": spec.class_name,
+                **layer,
+                "state": tensors if any(tensors) else (),
+                "meta_state": (names, metas),
+                "sub_class_names": names,
             }
         )
     return states
@@ -186,21 +452,28 @@ def export_cache_states(
 def states_to_mlx(states: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Turn exported layer states into evaluated mx arrays. MLX thread."""
     converted = [
-        {**layer, "state": tuple(_to_mx(tensor) for tensor in layer["state"])}
+        {
+            **layer,
+            "state": (
+                [tuple(_to_mx(t) for t in member) for member in layer["state"]]
+                if isinstance(layer["state"], list)
+                else tuple(_to_mx(t) for t in layer["state"])
+            ),
+        }
         for layer in states
     ]
-    mx.eval([array for layer in converted for array in layer["state"]])
+    mx.eval([array for layer in converted for array in _flat(layer["state"])])
     return converted
 
 
 def restored_to_host(caches: list[MlxCache]) -> HostStates:
-    """Copy reconstructed mlx-lm caches into CPU tensors. MLX thread."""
+    """Copy reconstructed oMLX caches into CPU tensors. MLX thread."""
     return [
         tuple(
             _to_torch(array)
-            for array in CacheTypeRegistry.get_handler_for_object(
-                cache
-            ).serialize_state(cache)
+            for array in _flat(
+                CacheTypeRegistry.get_handler_for_object(cache).serialize_state(cache)
+            )
         )
         for cache in caches
     ]
@@ -212,28 +485,20 @@ def import_cache_states(
     restored: HostStates,
     token_count: int,
 ) -> hf_cache.DynamicCache:
-    """Build a ``DynamicCache`` at ``token_count`` from restored CPU tensors.
+    """Build a cache at ``token_count`` from restored CPU tensors.
 
     Torch thread. Linear-attention states are copied into buffers the cache
     owns, because Transformers updates them in place.
     """
-    cache = hf_cache.DynamicCache(config=model.config)
-    tensors = iter(restored)
-    for layer, spec in zip(cache.layers, layout.specs):
-        if spec is None:
-            continue
-        state = [tensor.to(model.device) for tensor in next(tensors)]
-        layer.lazy_initialization(*state)
-        if spec.class_name == "ArraysCache":
-            buffers = (layer.conv_states[0], layer.recurrent_states[0])
-            for buffer, tensor in zip(buffers, state):
-                buffer.copy_(tensor)
-            layer.has_previous_state[0] = True
-            layer.cumulative_length_linear.fill_(token_count)
-            continue
-        layer.keys, layer.values = state
-        if spec.class_name == "RotatingKVCache":
-            layer.cumulative_length = token_count
+    cache = layout.new_cache()
+    present = [
+        (index, spec) for index, spec in enumerate(layout.specs) if spec is not None
+    ]
+    for (index, spec), host in zip(present, restored):
+        tensors = [tensor.to(model.device) for tensor in host]
+        for part in spec.parts:
+            part.restore(cache, index, tensors[: part.width], token_count)
+            tensors = tensors[part.width :]
     return cache
 
 
@@ -255,7 +520,7 @@ def verify_cache_round_trip(
 
     Prefills a synthetic prompt twice with the same chunk boundaries: once
     into one cache, and once resuming at each boundary from a cache moved
-    through the adapter (CPU tensors, mx arrays, mlx-lm cache objects and
+    through the adapter (CPU tensors, mx arrays, oMLX cache objects and
     back). Returns the first difference in logits or final cache state, or
     None when every value is identical. The prompt crosses sliding windows of
     up to 256 tokens; wider windows resume inside the window, which moves the
@@ -264,11 +529,11 @@ def verify_cache_round_trip(
     result.
     """
     windows = [
-        spec.size
+        part.window
         for spec in layout.specs
         if spec is not None
-        and spec.class_name == "RotatingKVCache"
-        and spec.size <= _CANARY_MAX_WINDOW
+        for part in spec.parts
+        if isinstance(part, _Attention) and 0 < part.window <= _CANARY_MAX_WINDOW
     ]
     split = max([_CANARY_TOKENS, *(window + 1 for window in windows)])
     bounds = [(0, split), (split, split + 1), (split + 1, split + 1 + _CANARY_TOKENS)]
@@ -278,9 +543,9 @@ def verify_cache_round_trip(
     ids = ids.to(model.device)
 
     with torch.inference_mode():
-        cache_a = hf_cache.DynamicCache(config=model.config)
+        cache_a = layout.new_cache()
         logits_a = [_last_logits(model, ids, cache_a, bound) for bound in bounds]
-        cache_b = hf_cache.DynamicCache(config=model.config)
+        cache_b = layout.new_cache()
         _last_logits(model, ids, cache_b, bounds[0])
         for step, (start, end) in enumerate(bounds[1:], 1):
             states = export_cache_states(cache_b, layout, start)
@@ -296,7 +561,8 @@ def verify_cache_round_trip(
     final_b = export_cache_states(cache_b, layout, total)
     for index, (layer_a, layer_b) in enumerate(zip(final_a, final_b)):
         if layer_a["meta_state"] != layer_b["meta_state"] or not all(
-            torch.equal(a, b) for a, b in zip(layer_a["state"], layer_b["state"])
+            torch.equal(a, b)
+            for a, b in zip(_flat(layer_a["state"]), _flat(layer_b["state"]))
         ):
             return (
                 f"cache layer {index} ({layer_a['class_name']}) differs after resuming"
@@ -325,6 +591,14 @@ def _last_logits(
         input_ids=ids[:, start:end], cache=cache, use_cache=True, logits_to_keep=1
     )
     return output.logits[:, -1]
+
+
+def _flat(state: tuple | list) -> Iterator[Any]:
+    for element in state:
+        if isinstance(element, (list, tuple)):
+            yield from element
+        else:
+            yield element
 
 
 def _to_host(tensor: torch.Tensor) -> torch.Tensor:

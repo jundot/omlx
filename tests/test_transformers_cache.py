@@ -18,7 +18,7 @@ from omlx.scheduler import Scheduler
 
 try:
     import torch
-    from transformers import AutoConfig, AutoModelForCausalLM, DynamicCache
+    from transformers import AutoConfig, AutoModelForCausalLM
 except ImportError:
     torch = None
 
@@ -40,46 +40,122 @@ _ATTENTION = dict(
     num_key_value_heads=1,
     head_dim=16,
 )
+_LINEAR = dict(
+    _ATTENTION,
+    linear_num_key_heads=2,
+    linear_num_value_heads=2,
+    linear_key_head_dim=8,
+    linear_value_head_dim=8,
+    linear_conv_kernel_dim=4,
+)
+_MLA = dict(
+    _ATTENTION,
+    num_hidden_layers=2,
+    num_key_value_heads=2,
+    head_dim=8,
+    moe_intermediate_size=16,
+    kv_lora_rank=16,
+    q_lora_rank=16,
+    qk_rope_head_dim=8,
+    qk_nope_head_dim=8,
+    v_head_dim=8,
+    n_routed_experts=4,
+    num_experts_per_tok=2,
+    n_group=1,
+    topk_group=1,
+    first_k_dense_replace=1,
+)
 TINY_MODELS = {
-    "qwen3_5_text": dict(
-        _ATTENTION,
-        linear_num_key_heads=2,
-        linear_num_value_heads=2,
-        linear_key_head_dim=8,
-        linear_value_head_dim=8,
-        linear_conv_kernel_dim=4,
-        full_attention_interval=2,
-    ),
+    "qwen3_5_text": dict(_LINEAR, full_attention_interval=2),
     "gemma3_text": dict(
         _ATTENTION,
         sliding_window=12,
         layer_types=["sliding_attention", "full_attention"] * 2,
     ),
-    "deepseek_v3": dict(
-        _ATTENTION,
-        num_hidden_layers=2,
-        num_key_value_heads=2,
-        head_dim=8,
+    "deepseek_v3": _MLA,
+    "lfm2": dict(_ATTENTION, layer_types=["conv", "full_attention"] * 2),
+    "glm_moe_dsa": dict(
+        _MLA,
+        num_hidden_layers=4,
+        index_topk=8,
+        index_head_dim=16,
+        index_n_heads=2,
+        indexer_types=["full", "shared"] * 2,
+    ),
+    "qwen4_exp_text": dict(
+        _LINEAR,
         moe_intermediate_size=16,
-        kv_lora_rank=16,
-        q_lora_rank=16,
-        qk_rope_head_dim=8,
-        qk_nope_head_dim=8,
-        v_head_dim=8,
+        shared_expert_intermediate_size=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        hc_count=2,
+        hc_lowrank=8,
+        ple_layer_ids=[1],
+        ple_embed_dim=16,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=64,
+        make_ngram_vocab_size_divisible_by=8,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=8,
+        indexer_compress_ratio=1,
+        layer_types=["linear_attention", "indexed_attention"] * 2,
+        eos_token_id=1,
+    ),
+    "zamba2": dict(
+        _ATTENTION,
+        mamba_d_state=8,
+        mamba_headdim=8,
+        n_mamba_heads=8,
+        layers_block_type=["mamba", "hybrid"] * 2,
+    ),
+    "inkling2_text": dict(
+        _ATTENTION,
+        unpadded_vocab_size=128,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        swa_head_dim=16,
+        sliding_window_size=8,
+        moe_intermediate_size=16,
         n_routed_experts=4,
         num_experts_per_tok=2,
-        n_group=1,
-        topk_group=1,
-        first_k_dense_replace=1,
+        layer_types=["hybrid_sliding", "hybrid"] * 2,
     ),
-    "lfm2": dict(_ATTENTION, layer_types=["conv", "full_attention"] * 2),
+    "minimax_m3_vl_text": dict(
+        _ATTENTION,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        dense_intermediate_size=64,
+        shared_intermediate_size=32,
+        rotary_dim=8,
+        index_n_heads=2,
+        index_head_dim=16,
+        index_block_size=4,
+        index_topk_blocks=2,
+        layer_types=["minimax_m3_sparse", "full_attention"] * 2,
+    ),
+    "minimax": dict(
+        _ATTENTION,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        num_hidden_layers=3,
+        block_size=8,
+        layer_types=["linear_attention", "full_attention", "linear_attention"],
+    ),
 }
 
 
 def _tiny_model(model_type, **overrides):
     torch.manual_seed(0)
     config = AutoConfig.for_model(model_type, initializer_range=1.0, **overrides)
-    return AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16).eval()
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16).eval()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            if not parameter.any():
+                parameter.normal_()
+    return model
 
 
 def _prefill(model, cache, ids, chunk):
@@ -121,7 +197,7 @@ def test_ssd_restore_resumes_prefill_bit_exact(tmp_path, model_type):
     ids = torch.randint(128, (1, TOKENS), generator=torch.Generator().manual_seed(1))
     tokens = ids[0].tolist()
 
-    live = DynamicCache(config=model.config)
+    live = layout.new_cache()
     logits = {}
     snapshots = {}
     for chunk in CHUNKS:
@@ -185,27 +261,17 @@ def test_canary_reports_a_lost_state():
             "Mamba1",
         ),
         (
-            "minimax",
+            "zamba",
             dict(
                 _ATTENTION,
-                num_hidden_layers=2,
-                num_local_experts=2,
-                num_experts_per_tok=1,
-                layer_types=["linear_attention", "full_attention"],
+                num_key_value_heads=2,
+                attention_hidden_size=64,
+                attention_head_dim=32,
+                n_mamba_heads=2,
+                mamba_d_state=4,
+                layers_block_type=["mamba", "hybrid"] * 2,
             ),
-            "unsupported cache class MiniMaxCache",
-        ),
-        (
-            "falcon_h1",
-            dict(
-                _ATTENTION,
-                num_hidden_layers=2,
-                mamba_d_state=8,
-                mamba_n_heads=4,
-                mamba_d_head=8,
-                mamba_d_ssm=32,
-            ),
-            "unsupported cache layer LinearAttentionAndFullAttentionLayer",
+            "Mamba1",
         ),
     ],
 )
