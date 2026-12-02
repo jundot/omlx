@@ -1,8 +1,9 @@
 // In-place auto-updater.
 //
-// Flow: download .dmg -> hdiutil attach -> copy the inner oMLX.app next to
+// Flow: download .dmg -> mount (diskutil image attach, hdiutil attach on
+// older macOS) -> copy the inner oMLX.app next to
 // the running bundle as `.oMLX-update.app` -> check its signature against
-// the release team -> hdiutil detach -> on confirmation, register a one-shot
+// the release team -> eject -> on confirmation, register a one-shot
 // launchd worker that waits for our PID to exit, atomically swaps the staged
 // bundle into place, strips the quarantine xattr, and `open`s the new bundle.
 // The quarantine strip skips Gatekeeper, so the signature check is the trust
@@ -414,6 +415,46 @@ final class AppUpdater {
     // MARK: - Mount / unmount
 
     private nonisolated static func mountDMG(at dmg: URL) throws -> URL {
+        // `hdiutil attach` is deprecated and exits 1 with "Permission
+        // denied" on macOS 27; `diskutil image attach` is its supported
+        // replacement there. Older macOS versions without the `image`
+        // verb fall back to the legacy command.
+        let mountDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-mount-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: mountDir,
+            withIntermediateDirectories: true
+        )
+        let result = try UpdateInstaller.runProcess(
+            "/usr/sbin/diskutil",
+            arguments: [
+                "image", "attach", "--readOnly", "--mountOptions", "nobrowse",
+                "--mountPoint", mountDir.path, "--plist", dmg.path,
+            ]
+        )
+        guard result.status == 0 else {
+            try? FileManager.default.removeItem(at: mountDir)
+            return try mountDMGWithHdiutil(at: dmg)
+        }
+        // `system-entities[].mount-point` names each mounted volume; the
+        // app's volume is the last entry that mounted.
+        guard let plist = try? PropertyListSerialization.propertyList(
+            from: Data(result.stdout.utf8),
+            format: nil
+        ) as? [String: Any],
+            let entities = plist["system-entities"] as? [[String: Any]]
+        else {
+            throw UpdateError.mountFailed("Could not parse diskutil output")
+        }
+        for entity in entities.reversed() {
+            if let mountPoint = entity["mount-point"] as? String, !mountPoint.isEmpty {
+                return URL(fileURLWithPath: mountPoint)
+            }
+        }
+        throw UpdateError.mountFailed("Could not parse diskutil output")
+    }
+
+    private nonisolated static func mountDMGWithHdiutil(at dmg: URL) throws -> URL {
         let result = try UpdateInstaller.runProcess(
             "/usr/bin/hdiutil",
             arguments: ["attach", "-nobrowse", "-noautoopen", "-mountrandom", "/tmp", dmg.path]
@@ -438,12 +479,19 @@ final class AppUpdater {
 
     private nonisolated static func unmountDMG(at mountPoint: URL) throws {
         let result = try UpdateInstaller.runProcess(
+            "/usr/sbin/diskutil",
+            arguments: ["eject", mountPoint.path]
+        )
+        if result.status == 0 { return }
+        // `diskutil eject` refuses while a process holds the volume open;
+        // the legacy force-detach still covers that on every macOS.
+        let fallback = try UpdateInstaller.runProcess(
             "/usr/bin/hdiutil",
             arguments: ["detach", mountPoint.path, "-force"]
         )
-        guard result.status == 0 else {
+        guard fallback.status == 0 else {
             throw UpdateError.unmountFailed(
-                result.stderr.isEmpty ? result.stdout : result.stderr
+                fallback.stderr.isEmpty ? fallback.stdout : fallback.stderr
             )
         }
     }
