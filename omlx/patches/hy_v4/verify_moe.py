@@ -19,7 +19,7 @@ from ..moe_verify_gather import _HEADER, gather_qmv, pair_order
 logger = logging.getLogger(__name__)
 
 
-_GATE_UP = r"""
+_GATE_UP_DOTS = r"""
     const int p = int(order[threadgroup_position_in_grid.y]);
     const int lane = int(thread_index_in_simdgroup);
     const int out = int(threadgroup_position_in_grid.z) * COLS * GROUPS
@@ -47,6 +47,10 @@ _GATE_UP = r"""
                 values, us[si], ub[si], sum, VALUES_PER_THREAD);
         }
     }
+"""
+
+
+_GATE_UP = _GATE_UP_DOTS + r"""
     for (int c = 0; c < COLS; ++c) {
         const float g1 = simd_sum(gate[c]);
         const float u1 = simd_sum(up[c]);
@@ -61,34 +65,7 @@ _GATE_UP = r"""
 """
 
 
-_GATE_UP_PAIR = r"""
-    const int p = int(order[threadgroup_position_in_grid.y]);
-    const int lane = int(thread_index_in_simdgroup);
-    const int out = int(threadgroup_position_in_grid.z) * COLS * GROUPS
-        + int(simdgroup_index_in_threadgroup) * COLS;
-    const size_t e = size_t(rhs[p]);
-    const int ws = K * BYTES_PER_PACK / PACK_FACTOR;
-    const int ss = K / GS;
-    const size_t offset = e * N + out;
-    const size_t wp = offset * ws + lane * PACKS_PER_THREAD * BYTES_PER_PACK;
-    const size_t sp = offset * ss + lane / SCALE_STEP_PER_THREAD;
-    const device T* xp = x + (p / TOP) * K + lane * VALUES_PER_THREAD;
-    float gate[COLS] = {0}, up[COLS] = {0};
-
-    for (int k = 0; k < K; k += BLOCK_SIZE) {
-        float values[VALUES_PER_THREAD];
-        const float sum = load_vector(xp + k, values);
-        for (int c = 0; c < COLS; ++c) {
-            const size_t wi = wp + c * ws + k * BYTES_PER_PACK / PACK_FACTOR;
-            const size_t si = sp + c * ss + k / GS;
-            gate[c] += qdot_n(
-                (const device uchar*)gw + wi,
-                values, gs[si], gb[si], sum, VALUES_PER_THREAD);
-            up[c] += qdot_n(
-                (const device uchar*)uw + wi,
-                values, us[si], ub[si], sum, VALUES_PER_THREAD);
-        }
-    }
+_GATE_UP_PAIR = _GATE_UP_DOTS + r"""
     for (int c = 0; c < COLS; ++c) {
         const float g1 = simd_sum(gate[c]);
         const float u1 = simd_sum(up[c]);
@@ -205,13 +182,10 @@ def _gate_up_pair(x, gate, up, rhs, order, top):
 def _routed_oqh_experts(switch, routed, indices, limit):
     if (
         not isinstance(switch, SwitchGLU)
-        or not hasattr(switch, "oqh_experts")
-        or not oqh_fast.is_native_available()
         or switch.training
         or routed.shape[0] > QMV_MAX_ROWS
         or routed.shape[-1] != 1536
         or indices.shape != (routed.shape[0], 16)
-        or "gate_up_proj" in switch
         or routed.dtype not in (mx.bfloat16, mx.float16)
     ):
         return None
@@ -223,7 +197,6 @@ def _routed_oqh_experts(switch, routed, indices, limit):
         and proj.input_dims == proj.output_dims == 1536
         and proj["oqh_scales"].dtype == routed.dtype
         and proj["oqh_biases"].dtype == routed.dtype
-        and "bias" not in proj
         for proj in projections
     ):
         return None
@@ -235,11 +208,10 @@ def _routed_oqh_experts(switch, routed, indices, limit):
         up.weight.shape,
     ):
         return None
-    if down.block not in (128, 256) or down.input_dims % down.block != 0:
+    if down.block not in (128, 256):
         return None
 
-    # Reuse a producer-rotated input when present without writing to _MEMO
-    # inside compiled verify graphs.
+    # Invariant: compiled verify graphs never write to _MEMO.
     if gate._oqh_handoff is not None:
         x_rot = gate.rotated_input(routed)
     else:

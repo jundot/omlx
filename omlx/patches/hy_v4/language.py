@@ -12,7 +12,6 @@ import mlx.nn as nn
 from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
 from mlx_vlm.models.base import LanguageModelOutput, create_attention_mask
 
-from ...custom_kernels.oqh import fast as oqh_fast
 from ...oqh.modules import OqhAffineSwitchLinear
 from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from ..deepseek_v41.mtp import AcceptanceDepthController
@@ -77,7 +76,6 @@ class DecoderLayer(nn.Module):
             )
         return (
             hasattr(switch, "oqh_experts")
-            and oqh_fast.is_native_available()
             and all(
                 type(proj) is OqhAffineSwitchLinear
                 and proj.group_size in (32, 64, 128)

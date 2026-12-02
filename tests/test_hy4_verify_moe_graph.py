@@ -9,7 +9,6 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
-from omlx.custom_kernels.oqh import fast as oqh_fast  # noqa: E402
 from omlx.oqh.modules import OqhAffineSwitchLinear  # noqa: E402
 from omlx.oqh.runtime import _FusedSwitchGLU, _rebase  # noqa: E402
 from omlx.patches.deepseek_v4.switch_layers import (  # noqa: E402
@@ -110,9 +109,8 @@ def test_short_verify_tail_updates_children_and_unloads(monkeypatch):
 
 def test_short_verify_graph_supports_oqh_affine_switch(monkeypatch):
     monkeypatch.setattr(verify_dispatch, "eligible", lambda rows: 2 <= rows <= 6)
-    monkeypatch.setattr(oqh_fast, "is_native_available", lambda: True)
 
-    def oqh_fixture(bits, group_size, down_bits=None):
+    def oqh_fixture(bits, group_size, down_bits=4):
         decoder = language.DecoderLayer.__new__(language.DecoderLayer)
         nn.Module.__init__(decoder)
         decoder._verify_moe_graph = None
@@ -123,7 +121,7 @@ def test_short_verify_graph_supports_oqh_affine_switch(monkeypatch):
         for name in ("up_proj", "gate_proj", "down_proj"):
             proj = OqhAffineSwitchLinear.__new__(OqhAffineSwitchLinear)
             nn.Module.__init__(proj)
-            proj.bits = down_bits if (name == "down_proj" and down_bits is not None) else bits
+            proj.bits = down_bits if name == "down_proj" else bits
             proj.group_size = group_size
             switch[name] = proj
         _rebase(switch, _FusedSwitchGLU)
@@ -136,6 +134,3 @@ def test_short_verify_graph_supports_oqh_affine_switch(monkeypatch):
     assert oqh_fixture(4, 128)._can_compile_moe(sample)
     assert oqh_fixture(4, 128, down_bits=5)._can_compile_moe(sample)
     assert not oqh_fixture(3, 64)._can_compile_moe(sample)
-
-    monkeypatch.setattr(oqh_fast, "is_native_available", lambda: False)
-    assert not oqh_fixture(4, 64)._can_compile_moe(sample)
