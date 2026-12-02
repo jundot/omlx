@@ -928,6 +928,7 @@ def _omlx_advance_grammar_rows(self) -> None:
     mx.eval(next_tokens)
     sampled = next_tokens.tolist()
     for e, proc in rows:
+        proc.sync(self._token_context[e].tokens)
         proc.accept_token(sampled[e])
 
 
