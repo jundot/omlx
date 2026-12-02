@@ -132,6 +132,8 @@ def test_supports_gating():
     assert nax.supports(x, w4, s32u8, None, idx, 32, 4, "mxfp4")
     s16u8 = mx.zeros((E, N, K // 16), dtype=mx.uint8)
     assert nax.supports(x, w4, s16u8, None, idx, 16, 4, "nvfp4")
+    w5 = mx.zeros((E, N, K * 5 // 32), dtype=mx.uint32)
+    assert nax.supports(x, w5, s64, s64, idx, 64, 5, "affine")
     w8 = mx.zeros((E, N, K // 4), dtype=mx.uint32)
     assert nax.supports(x, w8, s64, s64, idx, 64, 8, "affine")
 
@@ -173,6 +175,7 @@ _ALIGNED = [
     ("affine", 4, 64, mx.bfloat16),
     ("affine", 4, 32, mx.bfloat16),
     ("affine", 4, 128, mx.bfloat16),
+    ("affine", 5, 64, mx.bfloat16),
     ("affine", 8, 64, mx.bfloat16),
     ("affine", 8, 32, mx.float16),
     ("affine", 4, 64, mx.float16),
