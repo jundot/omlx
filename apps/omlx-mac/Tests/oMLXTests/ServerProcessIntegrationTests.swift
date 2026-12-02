@@ -371,16 +371,31 @@ final class ServerProcessIntegrationTests: XCTestCase {
 
 @MainActor
 final class StartupNoticeTests: XCTestCase {
-    func testNoticeUpdatesEndpointAndIsConsumedOnce() throws {
+    func testNoticeTakesTheSavedEndpointAndIsConsumedOnce() throws {
         let runtime = PythonRuntime(
             executable: URL(fileURLWithPath: "/usr/bin/python3"),
             homebrewPaths: [], pythonPath: [], pythonHome: nil, isBundled: false
         )
-        let server = ServerProcess(runtime: runtime, bindAddress: "192.168.1.10", port: 18150)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-notice-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let settings = base.appendingPathComponent("settings.json")
+        let server = ServerProcess(
+            runtime: runtime, bindAddress: "192.168.1.10", port: 18150, basePath: base
+        )
         let services = AppServices(server: server)
-        let url = server.prepareStartupNotice()
-        defer { try? FileManager.default.removeItem(at: url) }
+
+        try #"{"server": {"host": "192.168.1.10"}}"#.write(to: settings, atomically: true, encoding: .utf8)
+        var url = server.prepareStartupNotice()
         XCTAssertNil(server.consumeStartupNotice())
+        try "oMLX could not start with transformers 9.0".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(server.consumeStartupNotice(), "oMLX could not start with transformers 9.0")
+        XCTAssertEqual(server.bindAddress, "192.168.1.10")
+
+        try #"{"server": {"host": "127.0.0.1"}}"#.write(to: settings, atomically: true, encoding: .utf8)
+        url = server.prepareStartupNotice()
+        defer { try? FileManager.default.removeItem(at: url) }
         try "Server access is now limited to this Mac".write(to: url, atomically: true, encoding: .utf8)
         XCTAssertEqual(server.consumeStartupNotice(), "Server access is now limited to this Mac")
         XCTAssertEqual(server.bindAddress, "127.0.0.1")

@@ -15935,6 +15935,138 @@
         }
       }
     },
+    "integrations.transformers.latest" : {
+      "comment" : "Row label for the downloadable newer transformers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Latest Transformers"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.bundled" : {
+      "comment" : "Latest transformers row: the transformers version the app ships",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bundled %@"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.checking" : {
+      "comment" : "Latest transformers row while the downloaded packages are import-checked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking that oMLX starts with it…"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.download" : {
+      "comment" : "Button that downloads the newest transformers from PyPI",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download Latest"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.downloaded" : {
+      "comment" : "Latest transformers row: the downloaded transformers version",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "downloaded %@"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.enabled" : {
+      "comment" : "Row label for the switch that puts the downloaded transformers in front of the bundled one",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use Latest Transformers"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.in_use" : {
+      "comment" : "Tooltip on the disabled Remove button while the server uses the downloaded transformers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server is using it. Turn it off and restart the server to remove it."
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.needs_download" : {
+      "comment" : "Sublabel for the latest transformers switch before a download",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download a newer transformers first."
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.packages" : {
+      "comment" : "Latest transformers row: dependencies downloaded with it",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "with %@"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.pypi" : {
+      "comment" : "Latest transformers row: the newest transformers release on PyPI",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "latest on PyPI %@"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.warning" : {
+      "comment" : "Warning under the latest transformers switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental. Also used by MLX models. Restart required."
+          }
+        }
+      }
+    },
     "integrations.transformers.remove" : {
       "comment" : "Button that deletes the PyTorch runtime",
       "extractionState" : "manual",

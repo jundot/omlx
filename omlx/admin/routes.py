@@ -32,6 +32,7 @@ from typing import Any, Literal, Optional
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
+from packaging.version import InvalidVersion, Version
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -110,7 +111,7 @@ from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
-from ..torch_runtime import torch_runtime
+from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
     SPLASH_ACTIVATIONS,
@@ -925,6 +926,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
     transformers_engine_enabled: bool | None = None
+    latest_transformers_enabled: bool | None = None
 
     # UI settings
     ui_language: str | None = None
@@ -5009,11 +5011,22 @@ def _transformers_status(global_settings) -> dict:
     runtime = torch_runtime(global_settings.base_path)
     enabled = global_settings.integrations.transformers_engine_enabled
     loaded = pytorch_version()
+    latest = latest_transformers(global_settings.base_path)
+    latest_status = latest.status()
+    wanted = (
+        latest_status["version"]
+        if global_settings.integrations.latest_transformers_enabled
+        else None
+    )
     return {
         "torch_version": loaded,
         "restart_required": (enabled and loaded is None and runtime.installed())
         or (not enabled and runtime.active),
         "runtime": runtime.status(),
+        "latest": {
+            **latest_status,
+            "restart_required": wanted != latest.active_version,
+        },
     }
 
 
@@ -5060,6 +5073,63 @@ async def remove_transformers_runtime(is_admin: bool = Depends(require_admin)):
         and pytorch_version() is None
     ):
         global_settings.integrations.transformers_engine_enabled = False
+        await _save_global_settings_async(global_settings)
+    return _transformers_status(global_settings)
+
+
+class LatestTransformersRequest(BaseModel):
+    version: str | None = None
+
+
+@router.get("/api/transformers-runtime/latest/pypi")
+async def get_latest_transformers_on_pypi(is_admin: bool = Depends(require_admin)):
+    """The latest stable transformers on PyPI."""
+    latest = latest_transformers(_require_global_settings().base_path)
+    try:
+        return await asyncio.to_thread(latest.latest_on_pypi)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=502, detail=f"PyPI: {exc}") from exc
+
+
+@router.post("/api/transformers-runtime/latest/download")
+async def download_latest_transformers(
+    request: LatestTransformersRequest | None = None,
+    is_admin: bool = Depends(require_admin),
+):
+    """Start downloading the latest transformers, or ``version``, with the
+    dependencies the bundle does not satisfy; poll the status for progress."""
+    global_settings = _require_global_settings()
+    version = request.version if request else None
+    if version is not None:
+        try:
+            version = str(Version(version))
+        except InvalidVersion as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    latest_transformers(global_settings.base_path).start_install(version)
+    return _transformers_status(global_settings)
+
+
+@router.delete("/api/transformers-runtime/latest")
+async def remove_latest_transformers(is_admin: bool = Depends(require_admin)):
+    """Delete the downloaded transformers the server is not using, and turn
+    the option off when none is left."""
+    global_settings = _require_global_settings()
+    latest = latest_transformers(global_settings.base_path)
+    if latest.installing():
+        raise HTTPException(status_code=409, detail="transformers is still downloading")
+    installed = latest.installed()
+    if installed and installed["version"] == latest.active_version:
+        raise HTTPException(
+            status_code=409,
+            detail="The server is using this transformers. Turn off latest "
+            "transformers and restart the server before removing it",
+        )
+    await asyncio.to_thread(latest.remove)
+    if (
+        global_settings.integrations.latest_transformers_enabled
+        and latest.installed() is None
+    ):
+        global_settings.integrations.latest_transformers_enabled = False
         await _save_global_settings_async(global_settings)
     return _transformers_status(global_settings)
 
@@ -5241,6 +5311,7 @@ def _global_settings_response(global_settings):
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
+            "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
         },
         "external_engines": {
             "splash": _splash_status(global_settings),
@@ -6228,6 +6299,19 @@ async def update_global_settings(
                 "Transformers engine",
             )
         global_settings.integrations.transformers_engine_enabled = enabled
+        integrations_changed = True
+    if "latest_transformers_enabled" in request.model_fields_set:
+        enabled = bool(request.latest_transformers_enabled)
+        if (
+            enabled
+            and latest_transformers(global_settings.base_path).installed() is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Download a transformers release that passes the import "
+                "check before turning on latest transformers",
+            )
+        global_settings.integrations.latest_transformers_enabled = enabled
         integrations_changed = True
     if "markitdown_enabled" in request.model_fields_set:
         global_settings.integrations.markitdown_enabled = bool(

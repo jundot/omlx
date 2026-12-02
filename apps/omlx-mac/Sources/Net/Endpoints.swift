@@ -45,6 +45,9 @@ enum AdminAPI {
     static let reloadModels    = "\(prefix)/reload"
     static let transformersRuntime = "\(prefix)/transformers-runtime"
     static let transformersRuntimeDownload = "\(transformersRuntime)/download"
+    static let latestTransformers = "\(transformersRuntime)/latest"
+    static let latestTransformersOnPyPI = "\(latestTransformers)/pypi"
+    static let latestTransformersDownload = "\(latestTransformers)/download"
 
     static func modelProfiles(_ id: String) -> String { "\(models)/\(id)/profiles" }
     static func modelProfile(_ id: String, _ name: String) -> String {

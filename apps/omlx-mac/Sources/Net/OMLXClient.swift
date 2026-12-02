@@ -99,6 +99,18 @@ final class OMLXClient: ObservableObject {
         try await delete(AdminAPI.transformersRuntime)
     }
 
+    func getLatestTransformersOnPyPI() async throws -> GlobalSettingsDTO.LatestTransformersOnPyPI {
+        try await get(AdminAPI.latestTransformersOnPyPI)
+    }
+
+    func downloadLatestTransformers() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await postEmpty(AdminAPI.latestTransformersDownload)
+    }
+
+    func removeLatestTransformers() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await delete(AdminAPI.latestTransformers)
+    }
+
     func testWebSearch(_ settings: WebSearchTestRequest) async throws -> WebSearchTestResponse {
         try await post("/admin/api/web-search/test", body: settings, timeout: 60)
     }

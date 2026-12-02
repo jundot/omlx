@@ -225,6 +225,7 @@
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
                     transformers_engine_enabled: false,
+                    latest_transformers_enabled: false,
                 },
                 external_engines: {
                     splash: { available: false, path: null, auto_detected: null, version: null, label: null, reason: '', install_hint: '', models: [] },
@@ -232,6 +233,7 @@
                         torch_version: null,
                         restart_required: false,
                         runtime: { state: 'not_installed', version: '', download_bytes: 0, downloaded_bytes: 0, size_bytes: null, error: '', active: false },
+                        latest: { state: 'not_installed', version: null, packages: [], size_bytes: null, download_bytes: 0, downloaded_bytes: 0, error: '', bundled_version: null, active_version: null, failure: '', restart_required: false },
                     },
                 },
                 ui: { language: 'en', dashboard_layout: null },
@@ -246,6 +248,7 @@
             splashOptionsError: '',
             transformersError: '',
             transformersPolling: false,
+            latestTransformersPypi: null,
             // Claude Desktop gateway profile state (macOS auto-config)
             claudeDesktop: { configured: false, working: false, message: '' },
             // Engines selectable for the DDGS Custom provider (ddgs 9.14.1 text registry)
@@ -5028,10 +5031,49 @@
                 }
             },
 
-            async pollTorchRuntime() {
+            get latestTransformers() {
+                return this.transformersStatus.latest;
+            },
+
+            latestTransformersText() {
+                const latest = this.latestTransformers;
+                const key = (name) => window.t('settings.integrations.transformers.' + name);
+                if (latest.state === 'installing') {
+                    if (latest.download_bytes && latest.downloaded_bytes >= latest.download_bytes) return key('latest_checking');
+                    return key('runtime_downloading')
+                        .replace('{done}', this.formatSizeBytes(latest.downloaded_bytes)).replace('{total}', this.formatSizeBytes(latest.download_bytes));
+                }
+                const parts = [key('latest_bundled').replace('{version}', latest.bundled_version)];
+                if (latest.version) parts.push(key('latest_downloaded').replace('{version}', latest.version));
+                if (this.latestTransformersPypi?.version) parts.push(key('latest_pypi').replace('{version}', this.latestTransformersPypi.version));
+                return parts.join(' · ');
+            },
+
+            async loadLatestTransformersPypi() {
+                if (this.latestTransformersPypi) return;
+                this.latestTransformersPypi = { version: '', newer: false, error: '' };
+                try {
+                    const response = await fetch('/admin/api/transformers-runtime/latest/pypi');
+                    const data = await response.json().catch(() => ({}));
+                    this.latestTransformersPypi = response.ok ? data : { version: '', newer: false, error: data.detail || window.t('settings.integrations.save_failed') };
+                } catch (err) {
+                    this.latestTransformersPypi = { version: '', newer: false, error: String(err) };
+                }
+            },
+
+            async removeLatestTransformers() {
+                const latest = this.latestTransformers;
+                const message = window.t('settings.integrations.transformers.latest_remove_confirm')
+                    .replace('{version}', latest.version).replace('{size}', this.formatSizeBytes(latest.size_bytes));
+                if (!window.confirm(message)) return;
+                await this.transformersRuntimeRequest('DELETE', '/latest');
+                await this.loadGlobalSettings();
+            },
+
+            async pollTransformersStatus() {
                 if (this.transformersPolling) return;
                 this.transformersPolling = true;
-                while (this.transformersStatus.runtime.state === 'installing') {
+                while (this.transformersStatus.runtime.state === 'installing' || this.latestTransformers.state === 'installing') {
                     await new Promise(resolve => setTimeout(resolve, 1000));
                     await this.transformersRuntimeRequest('GET', '');
                 }
@@ -5046,17 +5088,17 @@
                 this.loadModels();
             },
 
-            async toggleTransformersEngine() {
-                const enabled = !this.globalSettings.integrations.transformers_engine_enabled;
+            async toggleTransformersSetting(key) {
+                const enabled = !this.globalSettings.integrations[key];
                 let error = '';
                 try {
                     const response = await fetch('/admin/api/global-settings', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ transformers_engine_enabled: enabled }),
+                        body: JSON.stringify({ [key]: enabled }),
                     });
                     if (response.ok) {
-                        this.globalSettings.integrations.transformers_engine_enabled = enabled;
+                        this.globalSettings.integrations[key] = enabled;
                     } else {
                         error = (await response.json().catch(() => ({}))).detail || window.t('settings.integrations.save_failed');
                     }

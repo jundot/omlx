@@ -1499,7 +1499,7 @@
                                     </template>
                                 </div>
                                 <div class="divide-y divide-neutral-100"
-                                     x-effect="transformersStatus.runtime.state === 'installing' && pollTorchRuntime()">
+                                     x-effect="(transformersStatus.runtime.state === 'installing' || latestTransformers.state === 'installing') && pollTransformersStatus()">
                                     <div class="px-4 sm:px-6 py-4 bg-neutral-50">
                                         <div class="flex items-center gap-2">
                                             <span class="text-sm font-medium text-neutral-800">Transformers</span>
@@ -1536,7 +1536,7 @@
                                                x-text="globalSettings.integrations.transformers_engine_enabled || transformersStatus.runtime.state === 'installed' || transformersStatus.torch_version ? window.t('settings.integrations.transformers.enabled_hint') : window.t('settings.integrations.transformers.needs_runtime')"></p>
                                         </div>
                                         <button type="button"
-                                                @click="toggleTransformersEngine()"
+                                                @click="toggleTransformersSetting('transformers_engine_enabled')"
                                                 :disabled="!globalSettings.integrations.transformers_engine_enabled && transformersStatus.runtime.state !== 'installed' && !transformersStatus.torch_version"
                                                 :class="globalSettings.integrations.transformers_engine_enabled ? 'bg-black' : 'bg-neutral-200'"
                                                 role="switch"
@@ -1546,7 +1546,52 @@
                                                   class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                         </button>
                                     </div>
-                                    <div x-show="transformersStatus.restart_required" x-cloak class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4 bg-amber-50">
+                                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4"
+                                         x-effect="mainTab === 'settings' && activeTab === 'integrations' && loadLatestTransformersPypi()">
+                                        <div class="min-w-0">
+                                            <div class="flex items-center gap-2">
+                                                <label class="text-sm text-neutral-700">{{ t('settings.integrations.transformers.latest') }}</label>
+                                                <span class="badge bg-amber-50 text-amber-700 border-amber-200">{{ t('settings.integrations.transformers.experimental') }}</span>
+                                            </div>
+                                            <p class="text-xs text-neutral-400 mt-0.5" x-text="latestTransformersText()"></p>
+                                            <p x-show="latestTransformers.packages.length" x-cloak class="text-xs text-neutral-400 mt-0.5 break-words" x-text="window.t('settings.integrations.transformers.latest_packages').replace('{packages}', latestTransformers.packages.join(', '))"></p>
+                                            <div x-show="latestTransformers.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
+                                                <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) + '%'"></div>
+                                            </div>
+                                            <p x-show="latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.error || latestTransformersPypi?.error"></p>
+                                            <p x-show="latestTransformers.failure" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.failure"></p>
+                                            <p x-show="latestTransformers.state === 'installed' && latestTransformers.version === latestTransformers.active_version" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_in_use') }}</p>
+                                        </div>
+                                        <div class="flex items-center gap-2 flex-shrink-0">
+                                            <button type="button" x-show="latestTransformers.state !== 'installing' && latestTransformersPypi?.newer && latestTransformersPypi.version !== latestTransformers.version"
+                                                    @click="transformersRuntimeRequest('POST', '/latest/download')"
+                                                    class="px-4 py-2 text-sm font-medium border border-neutral-200 rounded-full hover:bg-neutral-50 transition-colors shrink-0 inline-flex items-center gap-1.5">
+                                                <i data-lucide="download" class="w-3.5 h-3.5"></i>{{ t('settings.integrations.transformers.latest_download') }}
+                                            </button>
+                                            <button type="button" x-show="latestTransformers.state === 'installed'"
+                                                    @click="removeLatestTransformers()"
+                                                    :disabled="latestTransformers.version === latestTransformers.active_version"
+                                                    class="px-4 py-2 text-sm font-medium border border-neutral-200 rounded-full hover:bg-neutral-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shrink-0">{{ t('settings.integrations.transformers.remove') }}</button>
+                                        </div>
+                                    </div>
+                                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                        <div>
+                                            <label class="text-sm text-neutral-700">{{ t('settings.integrations.transformers.latest_enabled') }}</label>
+                                            <p x-show="globalSettings.integrations.latest_transformers_enabled || latestTransformers.state === 'installed'" class="text-xs text-amber-700 mt-0.5">{{ t('settings.integrations.transformers.latest_warning') }}</p>
+                                            <p x-show="!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'" class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_needs_download') }}</p>
+                                        </div>
+                                        <button type="button"
+                                                @click="toggleTransformersSetting('latest_transformers_enabled')"
+                                                :disabled="!globalSettings.integrations.latest_transformers_enabled && latestTransformers.state !== 'installed'"
+                                                :class="globalSettings.integrations.latest_transformers_enabled ? 'bg-black' : 'bg-neutral-200'"
+                                                role="switch"
+                                                :aria-checked="globalSettings.integrations.latest_transformers_enabled ? 'true' : 'false'"
+                                                class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black disabled:opacity-40 disabled:cursor-not-allowed">
+                                            <span :class="globalSettings.integrations.latest_transformers_enabled ? 'translate-x-5' : 'translate-x-0'"
+                                                  class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                        </button>
+                                    </div>
+                                    <div x-show="transformersStatus.restart_required || latestTransformers.restart_required" x-cloak class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4 bg-amber-50">
                                         <div>
                                             <p class="text-sm text-amber-800">{{ t('settings.integrations.transformers.restart_notice') }}</p>
                                             <p x-show="restartServer.message" class="text-xs text-amber-700 mt-0.5" x-text="restartServer.message"></p>
