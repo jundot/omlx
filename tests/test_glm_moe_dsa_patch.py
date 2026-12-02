@@ -1094,6 +1094,30 @@ def test_glm_patch_forward_sparse_path_and_cache_state():
     assert full_state[1][1].shape[-1] == 0
 
 
+def test_glm_shard_keeps_fused_gate_up_rows_paired():
+    mx = pytest.importorskip("mlx.core")
+    glm_moe_dsa = _load_patched_glm_module()
+
+    args = _small_glm_args(glm_moe_dsa)
+    model = glm_moe_dsa.Model(args)
+    switch_mlp = model.model.layers[1].mlp.switch_mlp
+    assert hasattr(switch_mlp, "gate_up_proj")
+
+    x = mx.random.normal((1, 4, args.hidden_size))
+    inds = mx.array([[[0, 1], [1, 2], [2, 3], [3, 0]]], dtype=mx.uint32)
+    expected = switch_mlp(x, inds)
+
+    total = mx.zeros_like(expected)
+    for rank in range(2):
+        sharded = glm_moe_dsa.Model(args)
+        sharded.update(model.parameters())
+        sharded.shard(SimpleNamespace(size=lambda: 2, rank=lambda r=rank: r))
+        total = total + sharded.model.layers[1].mlp.switch_mlp(x, inds)
+    mx.eval(expected, total)
+
+    assert mx.allclose(total, expected, atol=1e-4).item()
+
+
 def test_glm_cachelist_hot_and_cold_round_trip(tmp_path):
     mx = pytest.importorskip("mlx.core")
     glm_moe_dsa = _load_patched_glm_module()
