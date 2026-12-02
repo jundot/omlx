@@ -4937,7 +4937,14 @@
                 const engines = this.modelSettings.external_engines || [];
                 const selected = engines.find(e => e.id === this.effectiveExternalEngine());
                 if (selected) return selected.compatible ? '' : selected.reason;
-                return engines.some(e => e.compatible) ? '' : (engines[0]?.reason || '');
+                if (engines.some(e => e.compatible)) return '';
+                return engines.map(e => engines.length > 1 ? `${e.label}: ${e.reason}` : e.reason).join(' ');
+            },
+
+            externalEngineNote() {
+                const engines = this.modelSettings.external_engines || [];
+                const selected = engines.find(e => e.id === this.effectiveExternalEngine());
+                return selected?.compatible ? (selected.note || '') : '';
             },
 
             // Saves a Splash size in GB; empty means automatic. A value the

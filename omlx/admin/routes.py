@@ -59,6 +59,7 @@ from ..engine.transformers_engine import (
     TRANSFORMERS_ENGINE,
     TRANSFORMERS_ENGINE_TYPES,
     pytorch_version,
+    transformers_engine_note,
     transformers_engine_problem,
 )
 from ..exceptions import (
@@ -1112,24 +1113,27 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
     """Each external engine and whether it can serve this model."""
     engine_type = model_info.get("engine_type")
-    if engine_type in TRANSFORMERS_ENGINE_TYPES:
-        reason = transformers_engine_problem(
-            engine_type,
-            _get_global_settings().integrations.transformers_engine_enabled,
-        )
-        return [
-            {
-                "id": TRANSFORMERS_ENGINE,
-                "label": "Transformers",
-                "compatible": not reason,
-                "reason": reason,
-                "draft_repo": None,
-            }
-        ]
+    if engine_type not in TRANSFORMERS_ENGINE_TYPES or model_info.get("is_helper"):
+        return []
+    reason = transformers_engine_problem(
+        engine_type,
+        _get_global_settings().integrations.transformers_engine_enabled,
+        model_info["model_path"],
+    )
+    engines = [
+        {
+            "id": TRANSFORMERS_ENGINE,
+            "label": "Transformers",
+            "compatible": not reason,
+            "reason": reason,
+            "note": (
+                "" if reason else transformers_engine_note(model_info["model_path"])
+            ),
+            "draft_repo": None,
+        }
+    ]
     if engine_type not in ("batched", "vlm"):
-        return []
-    if model_info.get("is_helper"):
-        return []
+        return engines
     target, reason = engine_pool.splash_target(model_info["id"], settings)
     draft_repo = (
         engine_pool.splash_draft_to_download(model_info["id"], settings)
@@ -1146,7 +1150,7 @@ def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list
             "draft_repo": draft_repo,
         }
         for engine_id, label in EXTERNAL_ENGINES.items()
-    ]
+    ] + engines
 
 
 def _entry_is_diffusion_model(entry) -> bool:
@@ -3529,6 +3533,7 @@ async def update_model_settings(
                 reason = transformers_engine_problem(
                     entry.engine_type,
                     _get_global_settings().integrations.transformers_engine_enabled,
+                    entry.model_path,
                 )
                 if reason:
                     raise HTTPException(status_code=400, detail=reason)

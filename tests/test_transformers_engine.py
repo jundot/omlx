@@ -9,6 +9,8 @@ import pytest
 from fastapi import HTTPException
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
     PreTrainedTokenizerFast,
     Qwen3Config,
     Qwen3ForCausalLM,
@@ -21,12 +23,18 @@ from omlx.admin import routes as admin_routes
 from omlx.engine import transformers_engine
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
+from omlx.engine.transformers_llm import TransformersLLMEngine, _sample
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import ModelLoadingError
 from omlx.model_settings import ModelSettings
+from omlx.request import SamplingParams
+from omlx.scheduler import SchedulerConfig
 from omlx.settings import GlobalSettings
 from omlx.torch_runtime import torch_runtime
 
+needs_torch = pytest.mark.skipif(
+    transformers_engine.pytorch_version() is None, reason="needs PyTorch"
+)
 needs_mps = pytest.mark.skipif(
     transformers_engine.pytorch_version() is None
     or not transformers_engine.torch.backends.mps.is_available(),
@@ -39,10 +47,19 @@ _WORDS += ["a", "mat", "dog", "ran", "far", "away", "query", "document"]
 
 def _pool(tmp_path: Path) -> EnginePool:
     pool = EnginePool()
-    for model_id, kind in (("emb", "embedding"), ("rr", "reranker"), ("llm", "llm")):
+    mlx_4bit = {"quantization": {"group_size": 64, "bits": 4}}
+    for model_id, kind, config in (
+        ("emb", "embedding", {}),
+        ("rr", "reranker", {}),
+        ("llm", "llm", {}),
+        ("llm-4bit", "llm", mlx_4bit),
+        ("jamba", "llm", {"model_type": "jamba"}),
+        ("stt", "audio_stt", {}),
+    ):
         path = tmp_path / model_id
         path.mkdir()
-        (path / "config.json").write_text("{}")
+        (path / "config.json").write_text(json.dumps(config))
+        (path / "model.safetensors").write_bytes(b"")
         pool._entries[model_id] = EngineEntry(
             model_id=model_id,
             model_path=str(path),
@@ -78,16 +95,23 @@ async def _put_engine(pool: EnginePool, model_id: str, engine_id: str) -> str:
     return manager.set_settings.call_args.args[1].external_engine
 
 
-async def test_settings_pick_transformers_for_embedding_and_reranker_only(
+async def test_settings_pick_transformers_for_hugging_face_checkpoints(
     tmp_path, monkeypatch, global_settings
 ):
     pool = _pool(tmp_path)
     monkeypatch.setattr(transformers_engine, "torch", SimpleNamespace(__version__="2"))
 
-    assert await _put_engine(pool, "emb", "transformers") == "transformers"
-    assert await _put_engine(pool, "rr", "transformers") == "transformers"
-    with pytest.raises(HTTPException, match="embedding and reranker models only"):
+    for model_id in ("emb", "rr", "llm"):
+        assert await _put_engine(pool, model_id, "transformers") == "transformers"
+    with pytest.raises(HTTPException, match="quantized for MLX"):
+        await _put_engine(pool, "llm-4bit", "transformers")
+    with pytest.raises(HTTPException, match="jamba: Mamba1 layers"):
+        await _put_engine(pool, "jamba", "transformers")
+    (tmp_path / "llm" / "model.safetensors").unlink()
+    with pytest.raises(HTTPException, match="needs safetensors or PyTorch weight"):
         await _put_engine(pool, "llm", "transformers")
+    with pytest.raises(HTTPException, match="embedding and reranker models only"):
+        await _put_engine(pool, "stt", "transformers")
 
     monkeypatch.setattr(transformers_engine, "torch", None)
     with pytest.raises(HTTPException, match="needs the PyTorch runtime"):
@@ -241,3 +265,66 @@ async def test_rerank_matches_the_mlx_engine(tmp_path):
 
         mlx, hf = outputs
         assert hf.scores == pytest.approx(mlx.scores, abs=1e-4)
+
+
+@needs_mps
+async def test_llm_restores_its_prefix_cache_with_identical_output(tmp_path):
+    torch = transformers_engine.torch
+    torch.manual_seed(0)
+    config = AutoConfig.for_model(
+        "qwen3_5_text",
+        vocab_size=len(_WORDS),
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        full_attention_interval=2,
+        initializer_range=1.0,
+    )
+    path = tmp_path / "tiny-gdn"
+    AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16).save_pretrained(path)
+    _write_tokenizer(path)
+    prompt = torch.randint(len(_WORDS), (2100,)).tolist()
+    scheduler_config = SchedulerConfig(
+        paged_ssd_cache_dir=str(tmp_path / "cache"), gdn_ssd_split_enabled=True
+    )
+
+    runs = []
+    for _ in range(2):
+        engine = TransformersLLMEngine(str(path), scheduler_config=scheduler_config)
+        await engine.start()
+        for _ in range(2):
+            output = await engine._engine.generate(
+                prompt=prompt,
+                sampling_params=SamplingParams(max_tokens=8, temperature=0.0),
+            )
+            runs.append((output.cached_tokens, output.output_token_ids))
+        await engine.stop()
+
+    assert [cached for cached, _ in runs] == [0, 2099, 2099, 2099]
+    assert [tokens for _, tokens in runs] == [runs[0][1]] * 4
+
+
+@needs_torch
+@pytest.mark.parametrize(
+    "params, history, drawn",
+    [
+        (SamplingParams(temperature=1.0, top_p=0.7), [], {0, 1}),
+        (SamplingParams(temperature=1.0, top_p=1.0, top_k=1), [], {0}),
+        (SamplingParams(temperature=1.0, top_p=1.0, min_p=0.4), [], {0, 1}),
+        (SamplingParams(temperature=0.0, repetition_penalty=3.0), [0], {1}),
+    ],
+)
+def test_sampling_filters_follow_the_mlx_sampler(params, history, drawn):
+    torch = transformers_engine.torch
+    logits = torch.tensor([0.6, 0.3, 0.1]).log()
+    generator = torch.Generator().manual_seed(0)
+
+    assert {_sample(logits, params, history, generator) for _ in range(200)} == drawn

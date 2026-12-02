@@ -37577,7 +37577,7 @@
       }
     },
     "settings.advanced.external_engine.transformers" : {
-      "comment" : "Sublabel for the engine toggle of an embedding or reranker model",
+      "comment" : "Sublabel for the engine toggle when the Transformers engine is picked or is the only engine",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
@@ -37829,7 +37829,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Serve this model with another inference engine in its own process instead of oMLX's MLX engines."
+            "value" : "Serve this model with another inference engine instead of oMLX's MLX engines."
           }
         },
         "it" : {

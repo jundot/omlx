@@ -57,6 +57,7 @@ from .engine.transformers_engine import (
     TRANSFORMERS_ENGINE,
     transformers_engine_problem,
 )
+from .engine.transformers_llm import TransformersLLMEngine
 from .engine.tts import TTSEngine
 from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
@@ -2461,6 +2462,7 @@ class EnginePool:
         problem = transformers_engine_problem(
             effective_type,
             get_global_settings().integrations.transformers_engine_enabled,
+            entry.model_path,
         )
         if problem:
             raise ModelLoadingError(
@@ -4475,6 +4477,12 @@ class EnginePool:
                         deployment.backend,
                         deployment.plan_hash[:16],
                     )
+                elif transformers and effective_type in ("batched", "vlm"):
+                    engine = TransformersLLMEngine(
+                        model_name=entry.model_path,
+                        trust_remote_code=trc,
+                        scheduler_config=self._scheduler_config,
+                    )
                 elif effective_type == "embedding":
                     engine = EmbeddingEngine(
                         model_name=entry.model_path,
@@ -4539,7 +4547,7 @@ class EnginePool:
                 if isinstance(engine, SplashEngine):
                     await engine.stop()
                     raise
-                if hy4_engram_on_ssd:
+                if hy4_engram_on_ssd or transformers:
                     raise
                 if force_lm and entry.engine_type == "vlm":
                     # force_lm created a BatchedEngine but mlx-lm can't
@@ -4662,6 +4670,7 @@ class EnginePool:
             drafter_id = dflash_draft_for(model_settings, entry.model_path)
             if (
                 drafter_id
+                and not transformers
                 and dflash_batched_supported(entry.config_model_type, effective_type)
                 and hasattr(engine, "set_dflash_drafter")
             ):
@@ -4709,6 +4718,7 @@ class EnginePool:
             # runs it through the same block-drafter verify path.
             if (
                 model_settings is not None
+                and not transformers
                 and getattr(model_settings, "mtp_enabled", False)
                 and entry.config_model_type in ("minimax_m3", "minimax_m3_vl")
                 and hasattr(engine, "set_dflash_drafter")
@@ -4737,6 +4747,7 @@ class EnginePool:
             # Inkling 2 bundles its DSpark draft as mtp.safetensors.
             if (
                 model_settings is not None
+                and not transformers
                 and getattr(model_settings, "mtp_enabled", False)
                 and entry.config_model_type in INKLING2_MODEL_TYPES
                 and hasattr(engine, "prepare_dflash_target")

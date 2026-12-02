@@ -3,6 +3,7 @@
 PyTorch MPS instead of MLX."""
 
 import gc
+import json
 import logging
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
+from ..cache.transformers_cache import _REFUSED_MODEL_TYPES
 from ..model_discovery import (
     CAUSAL_LM_RERANKER_ARCHITECTURES,
     MULTIMODAL_RERANKER_ARCHITECTURES,
@@ -33,7 +35,7 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 TRANSFORMERS_ENGINE = "transformers"
-TRANSFORMERS_ENGINE_TYPES = ("embedding", "reranker")
+TRANSFORMERS_ENGINE_TYPES = ("batched", "vlm", "embedding", "reranker")
 _SAFETENSORS_FLOAT_DTYPES = {"BF16": "bfloat16", "F16": "float16", "F32": "float32"}
 
 
@@ -44,13 +46,31 @@ def pytorch_version() -> str | None:
     return torch.__version__
 
 
-def transformers_engine_problem(engine_type: str, enabled: bool) -> str:
-    """Why the Transformers engine cannot serve a model of ``engine_type``.
+def transformers_engine_problem(
+    engine_type: str, enabled: bool, model_path: str
+) -> str:
+    """Why the Transformers engine cannot serve the model of ``engine_type`` at
+    ``model_path``.
 
     Empty when it can.
     """
     if engine_type not in TRANSFORMERS_ENGINE_TYPES:
-        return "The Transformers engine serves embedding and reranker models only"
+        return (
+            "The Transformers engine serves language, embedding and reranker "
+            "models only"
+        )
+    path = Path(model_path)
+    if not any(path.glob("*.safetensors")) and not any(path.glob("pytorch_model*.bin")):
+        return "The Transformers engine needs safetensors or PyTorch weight files"
+    config = json.loads((path / "config.json").read_text())
+    quantization = config.get("quantization_config") or config.get("quantization")
+    if quantization and "quant_method" not in quantization:
+        return (
+            "The Transformers engine loads Hugging Face weights, and this "
+            "checkpoint is quantized for MLX"
+        )
+    for model_type in _config_model_types(config) & _REFUSED_MODEL_TYPES.keys():
+        return f"{model_type}: {_REFUSED_MODEL_TYPES[model_type]}"
     if not enabled:
         return "The Transformers engine is turned off in Settings > Integrations"
     if pytorch_version() is None:
@@ -59,6 +79,25 @@ def transformers_engine_problem(engine_type: str, enabled: bool) -> str:
             "Settings > Integrations, then restart the server"
         )
     return ""
+
+
+def transformers_engine_note(model_path: str) -> str:
+    """A caveat to show next to the Transformers engine for the model at
+    ``model_path``; empty when there is none."""
+    config = json.loads((Path(model_path) / "config.json").read_text())
+    if "minimax" in _config_model_types(config):
+        return (
+            "Transformers serves this model, but continuing a cached prompt runs "
+            "token by token and can be slow."
+        )
+    return ""
+
+
+def _config_model_types(config: dict) -> set[str]:
+    return {
+        config.get("model_type"),
+        (config.get("text_config") or {}).get("model_type"),
+    }
 
 
 def _checkpoint_dtype(model_path: Path) -> "torch.dtype | str":
@@ -79,7 +118,6 @@ def _load_on_mps(
     model = auto_class.from_pretrained(
         model_name,
         dtype=_checkpoint_dtype(Path(model_name)),
-        attn_implementation="sdpa",
         use_kernels=False,
         trust_remote_code=trust_remote_code,
     ).to("mps")

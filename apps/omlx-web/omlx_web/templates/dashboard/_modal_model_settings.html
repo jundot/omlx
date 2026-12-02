@@ -1028,6 +1028,7 @@
                                     <p class="text-xs text-neutral-500 mt-0.5"
                                        x-text="isGgufModel() ? window.t('modal.model_settings.external_engine_gguf') : window.t('modal.model_settings.external_engine_hint')"></p>
                                     <p x-show="externalEngineReason()" class="text-xs text-amber-700 mt-1 break-words" x-text="externalEngineReason()"></p>
+                                    <p x-show="externalEngineNote()" class="text-xs text-amber-700 mt-1 break-words" x-text="externalEngineNote()"></p>
                                     <button type="button" x-show="externalEngineDraftRepo()" x-cloak
                                             @click="downloadEngineDraft()"
                                             class="mt-2 px-3 py-1.5 text-xs font-medium text-neutral-700 bg-neutral-100 hover:bg-neutral-200 rounded-lg transition-all inline-flex items-center gap-1.5">
@@ -1054,7 +1055,7 @@
                                 <select x-model="modelSettings.external_engine"
                                         class="w-full px-3 py-2 border border-neutral-200 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-black">
                                     <template x-for="engine in modelSettings.external_engines" :key="engine.id">
-                                        <option :value="engine.id" x-text="engine.label"
+                                        <option :value="engine.id" x-text="engine.compatible ? engine.label : `${engine.label}: ${engine.reason}`"
                                                 :disabled="!engine.compatible"
                                                 :selected="modelSettings.external_engine === engine.id"></option>
                                     </template>
