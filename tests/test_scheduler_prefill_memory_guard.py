@@ -1409,3 +1409,26 @@ def test_post_prefill_guard_uses_stable_physical_cap(
     else:
         check()
     assert scheduler._reclaim_prefill_headroom.call_count == reclaims
+
+
+def test_hot_cache_credit_is_not_reduced_by_the_new_prefill_kv():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._prefill_headroom_safety = 1.0
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        patch("omlx.scheduler.get_phys_footprint", return_value=0),
+    ):
+        est = scheduler._admission_estimate(
+            num_prompt_tokens=32768, cached_tokens=0, current=0
+        )
+        held = est.kv_exact
+        scheduler._memory_hot_cache_reserved_bytes = held
+        scheduler.config.hot_cache_budget = SimpleNamespace(
+            total_bytes=held, releasable_bytes=lambda protected: held
+        )
+        scheduler._memory_hard_limit_bytes = est.estimated - held
+        scheduler._memory_hard_watermark_bytes = est.estimated - held
+        scheduler.preflight_or_raise(num_prompt_tokens=32768)
