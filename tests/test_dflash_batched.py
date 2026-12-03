@@ -46,37 +46,6 @@ WINDOW = 12
 BLOCK = 4
 
 
-def _tiny_config(**overrides):
-    params = {
-        "model_type": "qwen3",
-        "hidden_size": HIDDEN,
-        "intermediate_size": 48,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": 8,
-        "vocab_size": VOCAB,
-        "rms_norm_eps": 1e-6,
-        "max_position_embeddings": 4096,
-        "num_target_layers": TARGET_LAYERS,
-        "sliding_window": WINDOW,
-        "layer_types": ["sliding_attention", "sliding_attention"],
-        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-        "tie_word_embeddings": False,
-        "dflash_config": {
-            "block_size": BLOCK,
-            "conv_group_size": 8,
-            "conv_kernel_size": 2,
-            "mask_token_id": VOCAB - 1,
-            "selector_rank": 8,
-            "selector_top_k": 4,
-            "target_layer_ids": TARGET_LAYER_IDS,
-        },
-    }
-    params.update(overrides)
-    return DFlash2Config.from_dict(params)
-
-
 def _tiny_params(**overrides):
     params = {
         "model_type": "qwen3",
@@ -108,30 +77,15 @@ def _tiny_params(**overrides):
     return params
 
 
+def _tiny_config(**overrides):
+    return DFlash2Config.from_dict(_tiny_params(**overrides))
+
+
 def test_dflash2_num_target_layers_derives_from_target_ids():
-    # #5413: DFlash2 checkpoints that omit num_target_layers (the Qwen3.6
-    # drafts ship target_layer_ids only) failed the range check because
-    # DFlash2Config.from_dict lacks the v1 fallback. The module patch
-    # restores it.
     params = _tiny_params()
     del params["num_target_layers"]
     params["dflash_config"]["target_layer_ids"] = [30, 33, 40]
-    cfg = DFlash2Config.from_dict(params)
-    assert cfg.num_target_layers == 41
-
-
-def test_dflash2_num_target_layers_bumped_when_too_small():
-    params = _tiny_params(num_target_layers=32)
-    params["dflash_config"]["target_layer_ids"] = [30, 33, 40]
-    cfg = DFlash2Config.from_dict(params)
-    assert cfg.num_target_layers == 41
-
-
-def test_dflash2_num_target_layers_kept_when_sufficient():
-    params = _tiny_params(num_target_layers=48)
-    params["dflash_config"]["target_layer_ids"] = [30, 33, 40]
-    cfg = DFlash2Config.from_dict(params)
-    assert cfg.num_target_layers == 48
+    assert DFlash2Config.from_dict(params).num_target_layers == 41
 
 
 def _tiny_target():

@@ -20,7 +20,6 @@ from __future__ import annotations
 import inspect
 import json
 import logging
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -42,46 +41,19 @@ logger = logging.getLogger(__name__)
 _FP16_MAX = 65504.0
 
 
-def _normalize_dflash2_num_target_layers(params: Any) -> Any:
-    """Derive num_target_layers from target_layer_ids like v1 does.
-
-    DFlashConfig.from_dict fills num_target_layers from
-    max(target_layer_ids) + 1 when absent; DFlash2Config.from_dict
-    does not, so checkpoints that omit it (for example the Qwen3.6 DFlash2
-    drafts) fail the target-layer range check and the drafter is dropped
-    (#5413). The Inkling 2 loader below normalizes the same way.
-    """
-    if not isinstance(params, Mapping):
-        return params
-    flat = dict(params)
-    dflash = flat.get("dflash_config")
-    if "num_target_layers" not in flat and isinstance(dflash, Mapping):
-        if "num_target_layers" in dflash:
-            flat["num_target_layers"] = dflash["num_target_layers"]
-    ids = flat.get("target_layer_ids")
-    if ids is None and isinstance(dflash, Mapping):
-        ids = dflash.get("target_layer_ids")
-    ids = [int(i) for i in (ids or ())]
-    if ids and int(flat.get("num_target_layers") or 0) <= max(ids):
-        flat["num_target_layers"] = max(ids) + 1
-    return flat
+_upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 
 
-def _install_dflash2_num_target_layers_fallback() -> None:
-    original = getattr(DFlash2Config, "_omlx_orig_from_dict", None)
-    if original is not None:
-        return
-    original = DFlash2Config.from_dict.__func__
-    DFlash2Config._omlx_orig_from_dict = original
-
-    def from_dict(cls, params):
-        return original(cls, _normalize_dflash2_num_target_layers(params))
-
-    DFlash2Config.from_dict = classmethod(from_dict)
-    DFlash2Config.from_hf_dict = classmethod(from_dict)
+def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
+    dflash = params.get("dflash_config") or {}
+    ids = dflash.get("target_layer_ids") or params.get("target_layer_ids")
+    if "num_target_layers" not in params and ids:
+        params = {**params, "num_target_layers": max(ids) + 1}
+    return _upstream_dflash2_from_dict(cls, params)
 
 
-_install_dflash2_num_target_layers_fallback()
+# mlx-vlm: DFlash2Config.from_dict lacks DFlashConfig's num_target_layers fallback.
+DFlash2Config.from_dict = classmethod(_dflash2_from_dict)
 
 
 def resolve_block_size(
