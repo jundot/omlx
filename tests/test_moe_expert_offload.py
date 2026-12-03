@@ -1543,20 +1543,77 @@ def _offloaded_switch(tmp_path, glu, fraction):
     return model.layers[0].experts.switch_glu
 
 
-def test_over_capacity_prefill_runs_resident_experts_first(tmp_path):
+def test_over_capacity_prefill_shape_survives_capacity_release(
+    tmp_path, monkeypatch
+):
+    """A slot release must not move a repeat call to a different gather shape.
+
+    The sorted gather kernel's per-row bits depend on the batch shape, so
+    chunk boundaries and padding derive from the guaranteed floor, not live
+    capacity; otherwise a repeat greedy call diverges after a release.
+    """
     glu = _make_glu(seed=34, d=256, inter=256, group=64)
     switch = _offloaded_switch(tmp_path, glu, 0.5)
     cache = switch.cache
     indices = mx.tile(mx.arange(E), 4).reshape(1, -1, K)
     x = mx.random.normal((1, indices.shape[1], 256)).astype(mx.bfloat16)
+
+    seen = []
+
+    def spy(starts, n_routes, capacity):
+        chunks = _expert_route_chunks(starts, n_routes, capacity)
+        seen.append((capacity, chunks))
+        return chunks
+
+    monkeypatch.setattr(offload_module, "_expert_route_chunks", spy)
     first = switch(x, indices)
     mx.eval(first)
-    # High ids stay resident; ascending order would evict them first.
-    misses = cache.misses
+    cache.release_slots()
     second = switch(x, indices)
     mx.eval(second)
-    assert cache.misses - misses == E - cache.capacity
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+    assert all(cap == cache.floor for cap, _ in seen)
     assert bool(mx.array_equal(first, second))
+
+
+def test_over_capacity_prefill_shape_ignores_residency_order(
+    tmp_path, monkeypatch
+):
+    """Resident-first route ordering must not reorder the gather batches.
+
+    Two caches holding different experts built the routes in a different
+    order before, so the same prompt hit the sorted kernel with different
+    batch shapes. Expert-id order makes the call a function of the prompt.
+    """
+    glu = _make_glu(seed=34, d=256, inter=256, group=64)
+    # Uneven route counts: resident-first ordering moves run boundaries, not
+    # just routes, so the two caches expose different gather shapes.
+    flat = np.concatenate(
+        [np.full(1 + (e % 5) * 3, e, dtype=np.int64) for e in range(E)]
+        + [np.zeros(1, dtype=np.int64)]
+    )
+    indices = mx.array(flat).reshape(1, -1, K)
+    x = mx.random.normal((1, indices.shape[1], 256)).astype(mx.bfloat16)
+    outs, all_seen = [], []
+    for warm_ids in (np.arange(E // 2), np.arange(E // 2, E)):
+        seen = []
+        switch = _offloaded_switch(tmp_path, glu, 0.5)
+        switch.cache.ensure(mx.array(warm_ids).reshape(1, 1, -1))
+
+        def spy(starts, n_routes, capacity):
+            chunks = _expert_route_chunks(starts, n_routes, capacity)
+            seen.append((list(starts), chunks))
+            return chunks
+
+        monkeypatch.setattr(offload_module, "_expert_route_chunks", spy)
+        out = switch(x, indices)
+        mx.eval(out)
+        monkeypatch.undo()
+        outs.append(out)
+        all_seen.append(seen)
+    assert all_seen[0] == all_seen[1]
+    assert bool(mx.array_equal(*outs))
 
 
 def test_packed_route_chunks_cover_routes_within_capacity():
@@ -1595,7 +1652,8 @@ def test_packed_prefill_chunks_match_whole_expert_chunks(tmp_path, monkeypatch):
         out = switch(x, indices)
         mx.eval(out)
         outputs.append(out)
-    assert packed == [[(0, 128), (128, 256), (256, 320)]]
+    # Floor-derived chunks: capacity 16 releases to a floor of 8 experts.
+    assert packed == [[(0, 64), (64, 128), (128, 192), (192, 256), (256, 320)]]
     assert bool(mx.array_equal(*outputs))
 
 

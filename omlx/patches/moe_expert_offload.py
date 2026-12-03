@@ -844,16 +844,15 @@ class OffloadSwitchGLU(nn.Module):
         c = self.cache
         d_model = flat_x.shape[-1]
         ids_np = np.asarray(ids, dtype=np.int64)
-        resident = np.zeros(c.n_experts, dtype=np.bool_)
-        resident[c.slot_expert[c.slot_expert >= 0]] = True
-        # Resident experts first: a miss evicts only experts already used.
-        rank = ids_np + (~resident[ids_np]) * c.n_experts
-        order = np.argsort(rank, kind="stable")  # routes grouped by expert
+        # Routes grouped by expert id only, cut on the guaranteed floor: the
+        # sorted gather kernel's per-row bits depend on the batch shape, so
+        # live residency must not feed route order, boundaries, or padding.
+        order = np.argsort(ids_np, kind="stable")
         sorted_ids = ids_np[order]
-        # every position where a new expert's run begins, chunked by capacity
+        # every position where a new expert's run begins
         run_starts = np.flatnonzero(np.diff(sorted_ids)) + 1
         run_starts = np.concatenate(([0], run_starts))
-        chunks = _expert_route_chunks(run_starts, len(ids), c.capacity)
+        chunks = _expert_route_chunks(run_starts, len(ids), c.floor)
         outs = []
         ahead: dict = {}
         try:
@@ -863,7 +862,7 @@ class OffloadSwitchGLU(nn.Module):
                 ahead = {}
                 n_routes = end - start
                 padded_routes = n_routes
-                if n_routes >= _pad_floor(c.capacity):
+                if n_routes >= _pad_floor(c.floor):
                     # Power-of-two sizes repeat across layers, so the Metal pool
                     # reuses those buffers instead of keeping one per size.
                     padded_routes = 1 << (n_routes - 1).bit_length()
@@ -914,10 +913,12 @@ class OffloadSwitchGLU(nn.Module):
         n_tok, k = flat_i.shape
         if k > c.capacity:
             raise ValueError("Expert cache capacity is smaller than routing top-k")
-        if n_tok * k <= c.capacity or n_tok == 1:
+        # The path decision reads the guaranteed floor, not live capacity, so
+        # a slot release cannot move a repeat call to a different gather shape.
+        if n_tok * k <= c.floor or n_tok == 1:
             return self._forward(x, indices)
         ids = flat_i.reshape(-1).tolist()
-        if len(set(ids)) <= c.capacity:
+        if len(set(ids)) <= c.floor:
             return self._forward(x, indices)
         flat_x = x.reshape(-1, x.shape[-1])
         # Mirror the stock SwitchGLU's sort rule for the call as a whole, so
