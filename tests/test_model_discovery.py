@@ -7,6 +7,8 @@ import struct
 from pathlib import Path
 
 import pytest
+from tokenizers import pre_tokenizers
+from transformers import AutoConfig, AutoTokenizer
 
 from omlx import gguf
 from omlx.model_discovery import (
@@ -2644,6 +2646,117 @@ PROJECTOR_GGUF = {
 
 
 class TestGgufDiscovery:
+
+    @pytest.mark.parametrize("arch, layers", [("inkling2", 48), ("inkling2_loop", 24)])
+    def test_inkling_vision_gguf_loads_tokenizer(
+        self, tmp_path, write_gguf, monkeypatch, arch, layers
+    ):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + [
+            "<|im_start|>",
+            "<|im_end|>",
+            "123",
+        ]
+        fields = {
+            "block_count": layers,
+            "embedding_length": 2304,
+            "context_length": 1048576,
+            "attention.head_count": [24] * layers,
+            "attention.head_count_kv": [8] * layers,
+            "attention.key_length": 128,
+            "expert_count": 128,
+            "expert_used_count": 8,
+            "vocab_size": 201024,
+        }
+        if arch == "inkling2":
+            fields.update({"loop.core_start": 6, "loop.core_end": 18, "num_loops": 3})
+        metadata = {
+            "general.architecture": arch,
+            **{f"{arch}.{key}": value for key, value in fields.items()},
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.pre": "inkling2",
+            "tokenizer.ggml.tokens": vocab,
+            "tokenizer.ggml.token_type": [
+                3 if token.startswith("<|") else 1 for token in vocab
+            ],
+            "tokenizer.ggml.merges": [],
+            "tokenizer.ggml.eos_token_id": vocab.index("<|im_end|>"),
+            "tokenizer.chat_template": (
+                "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                "<|im_end|>\n{% endfor %}"
+                "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+            ),
+        }
+        repo = tmp_path / "models" / "Inkling-2-Mini-GGUF"
+        source = write_gguf(repo / "Inkling-2-Mini-Q4.gguf", metadata)
+        write_gguf(
+            repo / "mmproj-BF16.gguf",
+            {
+                "general.architecture": "clip",
+                "general.type": "mmproj",
+                "clip.vision.projector_type": "inkling2v",
+                "clip.vision.projection_dim": 2304,
+                "clip.vision.image_size": 640,
+                "clip.vision.patch_size": 20,
+                "clip.vision.embedding_length": 1024,
+                "clip.vision.feed_forward_length": 4096,
+                "clip.vision.block_count": 23,
+                "clip.vision.attention.head_count": 16,
+                "clip.vision.attention.layer_norm_epsilon": 1e-5,
+                "clip.vision.spatial_merge_size": 2,
+            },
+        )
+
+        gguf_root = tmp_path / "gguf"
+        with monkeypatch.context() as previous_layout:
+            previous_layout.setattr(gguf, "_FOLDER_LAYOUT", 6)
+            old_folder = gguf.prepare_model_folder(gguf.find_models(repo)[0], gguf_root)
+        old_config_path = old_folder / "config.json"
+        old_config = json.loads(old_config_path.read_text())
+        old_config["vision_config"] = {"model_type": "clip"}
+        old_config_path.write_text(json.dumps(old_config))
+
+        models = discover_models(tmp_path / "models", gguf_root)
+        model = models[source.stem]
+        folder = Path(model.model_path)
+        assert folder != old_folder
+        config = json.loads((folder / "config.json").read_text())
+        assert (model.model_type, model.config_model_type) == ("vlm", "inkling2_loop")
+        assert config["vision_config"] == {
+            "model_type": "inkling2_vision",
+            "text_hidden_size": 2304,
+            "hidden_size": 1024,
+            "intermediate_size": 4096,
+            "num_hidden_layers": 23,
+            "num_attention_heads": 16,
+            "patch_size": 20,
+            "spatial_merge_size": 2,
+            "layer_norm_eps": 9.999999747378752e-06,
+            "posemb_grid_size": 32,
+        }
+        hf_config = AutoConfig.from_pretrained(folder, local_files_only=True)
+        assert hf_config.vision_config.model_type == "inkling2_vision"
+        assert (
+            hf_config.vision_config.text_hidden_size
+            == hf_config.text_config.hidden_size
+        )
+        assert hf_config.text_config.num_hidden_layers == 24
+
+        tokenizer = AutoTokenizer.from_pretrained(folder, local_files_only=True)
+        assert tokenizer.encode("123") == [vocab.index("123")]
+        messages = [{"role": "user", "content": "123"}]
+        prompt = "<|im_start|>user\n123<|im_end|>\n<|im_start|>assistant\n"
+        assert (
+            tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+            == prompt
+        )
+        assert (
+            tokenizer.decode(
+                tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+            )
+            == prompt
+        )
 
     def test_split_variant_with_separately_named_table(self, tmp_path, write_gguf):
         repo = tmp_path / "models" / "Vardaan97" / "Flash-Next-Splash-GGUF"

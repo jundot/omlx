@@ -82,7 +82,7 @@ _HF_MODEL_TYPES = {
 CONFIG_FILE = "config.json"
 _CHAT_TEMPLATE_FILE = "chat_template.jinja"
 _GENERATION_CONFIG_FILE = "generation_config.json"
-_FOLDER_LAYOUT = 6
+_FOLDER_LAYOUT = 7
 
 # The qwen35 pre-tokenizer: Qwen2's letter class extended to combining
 # marks, then byte-level BPE.
@@ -532,9 +532,37 @@ def derive_config(
     text["model_type"] = f"{hf_type}_text" if hf_type else arch
     config: dict[str, Any] = {"model_type": hf_type or arch, "text_config": text}
     if projector is not None:
-        vision = {"model_type": projector.get("general.architecture") or "clip"}
-        if isinstance(projector.get("clip.projector_type"), str):
-            vision["projector_type"] = projector["clip.projector_type"]
+        if inkling:
+            vision_fields = {
+                "model_type": "inkling2_vision",
+                "text_hidden_size": _int(projector.get("clip.vision.projection_dim")),
+                "hidden_size": _int(projector.get("clip.vision.embedding_length")),
+                "intermediate_size": _int(
+                    projector.get("clip.vision.feed_forward_length")
+                ),
+                "num_hidden_layers": _int(projector.get("clip.vision.block_count")),
+                "num_attention_heads": _int(
+                    projector.get("clip.vision.attention.head_count")
+                ),
+                "patch_size": _int(projector.get("clip.vision.patch_size")),
+                "spatial_merge_size": _int(
+                    projector.get("clip.vision.spatial_merge_size")
+                ),
+                "layer_norm_eps": projector.get(
+                    "clip.vision.attention.layer_norm_epsilon"
+                ),
+            }
+            image_size = _int(projector.get("clip.vision.image_size"))
+            patch_size = vision_fields["patch_size"]
+            if image_size is not None and patch_size is not None:
+                vision_fields["posemb_grid_size"] = image_size // patch_size
+            vision = {
+                key: value for key, value in vision_fields.items() if value is not None
+            }
+        else:
+            vision = {"model_type": projector.get("general.architecture") or "clip"}
+            if isinstance(projector.get("clip.projector_type"), str):
+                vision["projector_type"] = projector["clip.projector_type"]
         config["vision_config"] = vision
     return config
 
