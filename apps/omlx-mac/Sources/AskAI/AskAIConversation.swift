@@ -181,6 +181,8 @@ final class AskAIConversation {
                     if let name = delta.name { call.name = name }
                     call.arguments += delta.arguments ?? ""
                     calls[delta.index] = call
+                case .usage:
+                    break
                 }
                 // Batch deltas: Markdown re-parses the whole answer per update.
                 if ContinuousClock.now - lastFlush >= .milliseconds(50) {

@@ -491,6 +491,7 @@ final class ChatScreenVM {
         streaming[id] = answer.id
         tasks[id] = Task { [weak self] in
             var answerID = answer.id
+            var timing = ChatRoundTiming(startedAt: .now)
             do {
                 for round in 0... {
                     guard let self, let chat = self.current(id) else { return }
@@ -498,8 +499,10 @@ final class ChatScreenVM {
                         store.imageData(name).map { "data:image/jpeg;base64,\($0.base64EncodedString())" }
                     }
                     var body = ChatCompletionBody(model: chat.model, messages: messages, allowThinking: true)
+                    body.streamOptions = .init(includeUsage: true)
                     body.extra = self.extraFields(for: chat, includeTools: true)
-                    let calls = try await self.streamRound(client.stream(body), answer: answerID, in: id)
+                    let calls = try await self.streamRound(client.stream(body), answer: answerID, in: id,
+                                                           timing: &timing)
                     guard !calls.isEmpty else { break }
                     if round >= ChatTools.maxToolRounds {
                         self.fail(answerID, in: id, message: Self.maxToolRoundsNotice)
@@ -531,18 +534,29 @@ final class ChatScreenVM {
         index(of: id).map { conversations[$0] }
     }
 
-    /// Streams one completion into the answer and returns the tool calls it asked for.
+    /// Streams one completion into the answer and returns the tool calls it
+    /// asked for. Stores the answer's stats when the round ends, also when it
+    /// fails or is stopped.
     private func streamRound(_ stream: AsyncThrowingStream<ChatStreamEvent, Error>,
-                             answer messageID: UUID, in id: UUID) async throws -> [ChatToolCall] {
+                             answer messageID: UUID, in id: UUID,
+                             timing: inout ChatRoundTiming) async throws -> [ChatToolCall] {
         var content = ""
         var reasoning = ""
         var calls: [Int: ChatToolCall] = [:]
         var lastFlush = ContinuousClock.now
+        var usage: ChatUsage?
+        timing.beginRound()
         do {
             for try await event in stream {
                 switch event {
-                case .content(let delta): content += delta
-                case .reasoning(let delta): reasoning += delta
+                case .content(let delta):
+                    content += delta
+                    timing.content(delta)
+                case .reasoning(let delta):
+                    reasoning += delta
+                    timing.reasoning(delta)
+                case .usage(let value):
+                    usage = value
                 case .toolCall(let delta):
                     var call = calls[delta.index] ?? ChatToolCall(id: "", name: "", arguments: "")
                     if let callID = delta.id { call.id = callID }
@@ -560,9 +574,11 @@ final class ChatScreenVM {
             }
         } catch {
             append(content, reasoning, to: messageID, in: id)
+            setStats(timing.stats(usage: usage), on: messageID, in: id)
             throw error
         }
         append(content, reasoning, to: messageID, in: id)
+        setStats(timing.stats(usage: usage), on: messageID, in: id)
         return calls.sorted { $0.key < $1.key }.map { _, call in
             var call = call
             if call.id.isEmpty { call.id = "call_\(UUID().uuidString.prefix(8).lowercased())" }
@@ -577,6 +593,12 @@ final class ChatScreenVM {
               let m = conversations[i].messages.firstIndex(where: { $0.id == messageID }) else { return }
         conversations[i].messages[m].content += content
         conversations[i].messages[m].reasoning += reasoning
+    }
+
+    private func setStats(_ stats: ChatResponseStats, on messageID: UUID, in id: UUID) {
+        guard let i = index(of: id),
+              let m = conversations[i].messages.firstIndex(where: { $0.id == messageID }) else { return }
+        conversations[i].messages[m].stats = stats
     }
 
     private func markToolRound(_ messageID: UUID, calls: [ChatToolCall], in id: UUID) {
@@ -877,5 +899,54 @@ final class ChatScreenVM {
         String(localized: "chat.error.max_tool_rounds",
                defaultValue: "Stopped after \(ChatTools.maxToolRounds) tool rounds without a final answer.",
                comment: "Error under a chat answer when the model kept calling tools; the argument is the limit")
+    }
+}
+
+/// Times one answer the way the web chat does. Thinking runs from the first
+/// visible reasoning text to the first answer text, summed over tool
+/// rounds; the total runs from sending the first round to the end of the
+/// current one.
+struct ChatRoundTiming {
+    let startedAt: ContinuousClock.Instant
+    private var thinkingStart: ContinuousClock.Instant?
+    private var thinking: Duration = .zero
+    private let now: () -> ContinuousClock.Instant
+
+    init(startedAt: ContinuousClock.Instant, now: @escaping () -> ContinuousClock.Instant = { .now }) {
+        self.startedAt = startedAt
+        self.now = now
+    }
+
+    mutating func beginRound() {
+        thinkingStart = nil
+    }
+
+    mutating func reasoning(_ delta: String) {
+        guard thinkingStart == nil, delta.contains(where: { !$0.isWhitespace }) else { return }
+        thinkingStart = now()
+    }
+
+    mutating func content(_ delta: String) {
+        endThinking()
+    }
+
+    /// The stats so far; a round that ends while thinking counts up to now.
+    mutating func stats(usage: ChatUsage?) -> ChatResponseStats {
+        endThinking()
+        let total = now() - startedAt
+        return ChatResponseStats(usage: usage,
+                                 thinkingSeconds: thinking > .zero ? Self.seconds(thinking) : nil,
+                                 totalSeconds: Self.seconds(total))
+    }
+
+    private mutating func endThinking() {
+        guard let start = thinkingStart else { return }
+        thinking += now() - start
+        thinkingStart = nil
+    }
+
+    private static func seconds(_ duration: Duration) -> Double {
+        let parts = duration.components
+        return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
     }
 }

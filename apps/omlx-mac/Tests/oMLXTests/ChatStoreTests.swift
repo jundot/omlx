@@ -117,6 +117,126 @@ final class ChatStoreTests: XCTestCase {
         withExtendedLifetime(services) {}
     }
 
+    // MARK: - Stats
+
+    func testStreamLineParsesUsageChunk() throws {
+        let line = #"data: {"id":"x","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":48,"#
+            + #""total_tokens":168,"prompt_tokens_details":{"cached_tokens":0},"time_to_first_token":0.35,"#
+            + #""prompt_tokens_per_second":512.4,"generation_tokens_per_second":61.27,"total_time":1.2}}"#
+        XCTAssertEqual(try ChatStreamLine.parse(line), .usage(ChatUsage(
+            promptTokens: 120, completionTokens: 48, promptTokensPerSecond: 512.4,
+            generationTokensPerSecond: 61.27, timeToFirstToken: 0.35
+        )))
+        // Content still wins over a usage field on the same chunk.
+        XCTAssertEqual(
+            try ChatStreamLine.parse(#"data: {"choices":[{"delta":{"content":"Hi"}}],"usage":{"prompt_tokens":1}}"#),
+            .delta(content: "Hi", reasoning: "")
+        )
+    }
+
+    func testRequestAsksForUsage() throws {
+        var body = ChatCompletionBody(model: "m", messages: [ChatMessage(role: .user, content: "Hi")],
+                                      allowThinking: true)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: body.encoded()) as? [String: Any])
+        XCTAssertNil(json["stream_options"])
+        body.streamOptions = .init(includeUsage: true)
+        json = try XCTUnwrap(JSONSerialization.jsonObject(with: body.encoded()) as? [String: Any])
+        XCTAssertEqual((json["stream_options"] as? [String: Any])?["include_usage"] as? Bool, true)
+    }
+
+    func testStatsRoundTripAndOldMessagesWithoutStats() throws {
+        var message = ChatStoredMessage(role: .assistant, content: "Hello", model: "m")
+        message.stats = ChatResponseStats(
+            usage: ChatUsage(promptTokens: 10, completionTokens: 5, promptTokensPerSecond: 100,
+                             generationTokensPerSecond: 50, timeToFirstToken: 0.1),
+            thinkingSeconds: 1.5, totalSeconds: 2.25
+        )
+        let data = try JSONEncoder().encode(message)
+        XCTAssertEqual(try JSONDecoder().decode(ChatStoredMessage.self, from: data), message)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual((json["stats"] as? [String: Any])?["prompt_tokens"] as? Int, 10)
+
+        // A message saved before stats existed still loads, without stats.
+        json["stats"] = nil
+        let old = try JSONDecoder().decode(ChatStoredMessage.self,
+                                           from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(old.stats)
+        XCTAssertEqual(old.content, "Hello")
+    }
+
+    func testStatsLineFormatting() {
+        let full = ChatResponseStats(
+            usage: ChatUsage(promptTokens: 120, completionTokens: 48, promptTokensPerSecond: 512.4,
+                             generationTokensPerSecond: 61.5, timeToFirstToken: 0.35),
+            thinkingSeconds: 2.04, totalSeconds: 3.0
+        )
+        XCTAssertEqual(full.parts, [
+            "120t prompt", "48t generated", "prefill 512 tok/s", "gen 62 tok/s",
+            "TTFT 0.35s", "Thought for 2s", "3s total",
+        ])
+        // A stopped answer has no usage chunk: only the measured times show.
+        let stopped = ChatResponseStats(usage: nil, thinkingSeconds: nil, totalSeconds: 0.84)
+        XCTAssertEqual(stopped.parts, ["0.8s total"])
+        XCTAssertEqual(ChatResponseStats.seconds(1.25, digits: 2), "1.25")
+        XCTAssertEqual(ChatResponseStats.seconds(10, digits: 1), "10")
+    }
+
+    func testRoundTimingCountsThinkingAcrossRounds() {
+        let start = ContinuousClock.now
+        var clock = start
+        var timing = ChatRoundTiming(startedAt: start, now: { clock })
+        timing.beginRound()
+        timing.reasoning("  ")                 // whitespace does not start thinking
+        clock = start + .seconds(1)
+        timing.reasoning("hmm")
+        clock = start + .seconds(3)
+        timing.content("Hi")
+        timing.content(" there")
+        var stats = timing.stats(usage: nil)
+        XCTAssertEqual(stats.thinkingSeconds, 2)
+        XCTAssertEqual(stats.totalSeconds, 3)
+
+        // A tool round that ends while thinking counts up to its end.
+        timing.beginRound()
+        timing.reasoning("more")
+        clock = start + .seconds(4)
+        stats = timing.stats(usage: ChatUsage(promptTokens: 7))
+        XCTAssertEqual(stats.thinkingSeconds, 3)
+        XCTAssertEqual(stats.totalSeconds, 4)
+        XCTAssertEqual(stats.promptTokens, 7)
+    }
+
+    @MainActor
+    func testSendStoresAnswerStats() async throws {
+        let store = ChatStore(directory: directory)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "chat-tests-\(UUID().uuidString)"))
+        let vm = ChatScreenVM(store: store, defaults: defaults)
+        let fake = ScriptedChat(rounds: [[
+            .reasoning("think"), .content("Hello"),
+            .usage(ChatUsage(promptTokens: 12, completionTokens: 3, promptTokensPerSecond: 240,
+                             generationTokensPerSecond: 30, timeToFirstToken: 0.05)),
+        ]])
+        vm.makeClient = { _, _ in fake }
+        let services = AppServices()
+        vm.start(services: services)
+        vm.setModel("test-model")
+        vm.draft = "Hi"
+        vm.send()
+
+        let id = try XCTUnwrap(vm.selectedID)
+        for _ in 0..<200 where vm.isStreaming(id) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let stats = try XCTUnwrap(vm.selected?.messages.last?.stats)
+        XCTAssertEqual(stats.promptTokens, 12)
+        XCTAssertEqual(stats.completionTokens, 3)
+        XCTAssertEqual(stats.generationTokensPerSecond, 30)
+        XCTAssertNotNil(stats.totalSeconds)
+        XCTAssertEqual(store.loadAll().first?.messages.last?.stats, stats)
+        XCTAssertEqual(fake.bodies.first?.streamOptions?.includeUsage, true)
+        withExtendedLifetime(services) {}
+    }
+
     // MARK: - Sampling
 
     func testSamplingRoundTripAndOldFilesWithoutNewFields() throws {

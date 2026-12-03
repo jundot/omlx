@@ -74,12 +74,16 @@ struct ChatStoredMessage: Codable, Identifiable, Equatable, Sendable {
     /// For a tool message: the call it answers.
     var toolCallID: String?
     var toolFailed: Bool?
+    /// Token counts and timings of an assistant answer. Chats saved before
+    /// stats existed have none.
+    var stats: ChatResponseStats?
 
     var isToolRound: Bool { role == .assistant && !(toolCalls ?? []).isEmpty }
 
     init(id: UUID = UUID(), role: Role, content: String = "", reasoning: String = "",
          images: [String] = [], error: String? = nil, wasStopped: Bool = false, model: String? = nil,
-         toolCalls: [ChatStoredToolCall]? = nil, toolCallID: String? = nil, toolFailed: Bool? = nil) {
+         toolCalls: [ChatStoredToolCall]? = nil, toolCallID: String? = nil, toolFailed: Bool? = nil,
+         stats: ChatResponseStats? = nil) {
         self.id = id
         self.role = role
         self.content = content
@@ -91,12 +95,103 @@ struct ChatStoredMessage: Codable, Identifiable, Equatable, Sendable {
         self.toolCalls = toolCalls
         self.toolCallID = toolCallID
         self.toolFailed = toolFailed
+        self.stats = stats
     }
 
     /// Answer and thinking for display. Models served without a reasoning
     /// parser put their thinking inline as `<think>…</think>`.
     var split: ChatThinkSplit {
         ChatThinkSplit.split(content: content, reasoning: reasoning)
+    }
+}
+
+/// What the web chat shows about one answer: token counts and speeds from
+/// the server's usage chunk, thinking time and total time measured here.
+struct ChatResponseStats: Codable, Equatable, Sendable {
+    var promptTokens: Int?
+    var completionTokens: Int?
+    var promptTokensPerSecond: Double?
+    var generationTokensPerSecond: Double?
+    var timeToFirstToken: Double?
+    var thinkingSeconds: Double?
+    var totalSeconds: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case promptTokens = "prompt_tokens"
+        case completionTokens = "completion_tokens"
+        case promptTokensPerSecond = "prompt_tokens_per_second"
+        case generationTokensPerSecond = "generation_tokens_per_second"
+        case timeToFirstToken = "time_to_first_token"
+        case thinkingSeconds = "thinking_seconds"
+        case totalSeconds = "total_seconds"
+    }
+
+    init(usage: ChatUsage? = nil, thinkingSeconds: Double? = nil, totalSeconds: Double? = nil) {
+        promptTokens = usage?.promptTokens
+        completionTokens = usage?.completionTokens
+        promptTokensPerSecond = usage?.promptTokensPerSecond
+        generationTokensPerSecond = usage?.generationTokensPerSecond
+        timeToFirstToken = usage?.timeToFirstToken
+        self.thinkingSeconds = thinkingSeconds
+        self.totalSeconds = totalSeconds
+    }
+
+    /// The parts of the stats line in the web chat's order and wording:
+    /// prompt and generated tokens, prefill and generation speed, time to
+    /// first token, thinking time, total time. Missing values are left out.
+    var parts: [String] {
+        var out: [String] = []
+        if let promptTokens {
+            out.append(String(localized: "chat.stats.prompt_tokens", defaultValue: "\(promptTokens)t prompt",
+                              comment: "Stats under a chat answer: number of prompt tokens"))
+        }
+        if let completionTokens {
+            out.append(String(localized: "chat.stats.generated_tokens",
+                              defaultValue: "\(completionTokens)t generated",
+                              comment: "Stats under a chat answer: number of generated tokens"))
+        }
+        if let promptTokensPerSecond {
+            let speed = Self.speed(promptTokensPerSecond)
+            out.append(String(localized: "chat.stats.prefill_speed", defaultValue: "prefill \(speed) tok/s",
+                              comment: "Stats under a chat answer: prompt processing speed in tokens per second"))
+        }
+        if let generationTokensPerSecond {
+            let speed = Self.speed(generationTokensPerSecond)
+            out.append(String(localized: "chat.stats.generation_speed", defaultValue: "gen \(speed) tok/s",
+                              comment: "Stats under a chat answer: generation speed in tokens per second"))
+        }
+        if let timeToFirstToken {
+            let seconds = Self.seconds(timeToFirstToken, digits: 2)
+            out.append(String(localized: "chat.stats.ttft", defaultValue: "TTFT \(seconds)s",
+                              comment: "Stats under a chat answer: time to first token in seconds"))
+        }
+        if let thinkingSeconds, thinkingSeconds > 0 {
+            let seconds = Self.seconds(thinkingSeconds, digits: 1)
+            out.append(String(localized: "chat.stats.thought_for", defaultValue: "Thought for \(seconds)s",
+                              comment: "Stats under a chat answer: how long the model was thinking, in seconds"))
+        }
+        if let totalSeconds {
+            let seconds = Self.seconds(totalSeconds, digits: 1)
+            out.append(String(localized: "chat.stats.total_time", defaultValue: "\(seconds)s total",
+                              comment: "Stats under a chat answer: time from sending to the end of the answer, in seconds"))
+        }
+        return out
+    }
+
+    /// Speeds are whole tokens per second, as in the web chat.
+    static func speed(_ value: Double) -> String {
+        String(Int(value.rounded()))
+    }
+
+    /// Seconds with at most `digits` decimals and no trailing zeros, so 0.5
+    /// reads "0.5" and 2.0 reads "2", like the web chat.
+    static func seconds(_ value: Double, digits: Int) -> String {
+        var text = String(format: "%.\(digits)f", value)
+        if text.contains(".") {
+            while text.hasSuffix("0") { text.removeLast() }
+            if text.hasSuffix(".") { text.removeLast() }
+        }
+        return text
     }
 }
 

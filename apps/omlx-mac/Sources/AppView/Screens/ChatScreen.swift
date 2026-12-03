@@ -826,6 +826,14 @@ private struct AssistantMessageRow: View {
                 }
                 .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.textTertiary)
+
+                if let parts = message.stats?.parts, !parts.isEmpty {
+                    Text(parts.joined(separator: " · "))
+                        .font(.omlxText(DesignTokens.FontSize.caption).monospacedDigit())
+                        .foregroundStyle(theme.textTertiary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

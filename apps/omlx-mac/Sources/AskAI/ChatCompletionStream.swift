@@ -44,10 +44,21 @@ struct ChatToolCallDelta: Equatable, Sendable {
     var arguments: String?
 }
 
+/// Token counts and timings from the final usage chunk, which the server
+/// sends when the request asks for `stream_options.include_usage`.
+struct ChatUsage: Equatable, Sendable {
+    var promptTokens: Int?
+    var completionTokens: Int?
+    var promptTokensPerSecond: Double?
+    var generationTokensPerSecond: Double?
+    var timeToFirstToken: Double?
+}
+
 enum ChatStreamEvent: Equatable, Sendable {
     case content(String)
     case reasoning(String)
     case toolCall(ChatToolCallDelta)
+    case usage(ChatUsage)
 }
 
 /// Streams one chat completion; tests script the replies through it.
@@ -127,6 +138,10 @@ struct ChatCompletionBody: Encodable {
         let enableThinking: Bool
     }
 
+    struct StreamOptions: Encodable {
+        let includeUsage: Bool
+    }
+
     /// OpenAI function tool with string arguments.
     struct Tool: Encodable {
         struct Function: Encodable {
@@ -162,12 +177,14 @@ struct ChatCompletionBody: Encodable {
     let chatTemplateKwargs: TemplateKwargs?
     let gpuPowerLimitW: Int?
     let tools: [Tool]?
+    /// Set `includeUsage` to get a final usage chunk with token counts and timings.
+    var streamOptions: StreamOptions?
     /// Extra top-level fields as a JSON object, merged over the encoded body
     /// as is. Keys are not converted, so tool schemas keep their own names.
     var extra: Data?
 
     private enum CodingKeys: String, CodingKey {
-        case model, messages, stream, chatTemplateKwargs, gpuPowerLimitW, tools
+        case model, messages, stream, streamOptions, chatTemplateKwargs, gpuPowerLimitW, tools
     }
 
     /// Thinking off sends `enable_thinking: false`. Thinking on sends nothing,
@@ -204,6 +221,7 @@ enum ChatStreamLine: Equatable {
     case ignore
     case delta(content: String, reasoning: String)
     case toolCalls([ChatToolCallDelta])
+    case usage(ChatUsage)
     case done
 
     private struct Chunk: Decodable {
@@ -227,8 +245,16 @@ enum ChatStreamLine: Equatable {
         struct ErrorBody: Decodable {
             let message: String?
         }
+        struct Usage: Decodable {
+            let promptTokens: Int?
+            let completionTokens: Int?
+            let promptTokensPerSecond: Double?
+            let generationTokensPerSecond: Double?
+            let timeToFirstToken: Double?
+        }
         let choices: [Choice]?
         let error: ErrorBody?
+        let usage: Usage?
     }
 
     static func parse(_ rawLine: String) throws -> ChatStreamLine {
@@ -255,7 +281,19 @@ enum ChatStreamLine: Equatable {
         }
         let content = delta?.content ?? ""
         let reasoning = delta?.reasoningContent ?? ""
-        if content.isEmpty && reasoning.isEmpty { return .ignore }
+        if content.isEmpty && reasoning.isEmpty {
+            // The usage chunk comes last, as `{"choices": [], "usage": {...}}`.
+            if let usage = chunk.usage {
+                return .usage(ChatUsage(
+                    promptTokens: usage.promptTokens,
+                    completionTokens: usage.completionTokens,
+                    promptTokensPerSecond: usage.promptTokensPerSecond,
+                    generationTokensPerSecond: usage.generationTokensPerSecond,
+                    timeToFirstToken: usage.timeToFirstToken
+                ))
+            }
+            return .ignore
+        }
         return .delta(content: content, reasoning: reasoning)
     }
 
@@ -322,6 +360,8 @@ struct ChatCompletionClient: ChatStreaming {
                             if !content.isEmpty { continuation.yield(.content(content)) }
                         case .toolCalls(let calls):
                             for call in calls { continuation.yield(.toolCall(call)) }
+                        case .usage(let usage):
+                            continuation.yield(.usage(usage))
                         }
                     }
                     continuation.finish()

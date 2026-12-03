@@ -63439,6 +63439,132 @@
           }
         }
       }
+    },
+    "chat.stats.prompt_tokens" : {
+      "comment" : "Stats under a chat answer: number of prompt tokens",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Prompt-Token"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lldt prompt"
+          }
+        }
+      }
+    },
+    "chat.stats.generated_tokens" : {
+      "comment" : "Stats under a chat answer: number of generated tokens",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Token generiert"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lldt generated"
+          }
+        }
+      }
+    },
+    "chat.stats.prefill_speed" : {
+      "comment" : "Stats under a chat answer: prompt processing speed in tokens per second",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prefill %@ Token/s"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "prefill %@ tok/s"
+          }
+        }
+      }
+    },
+    "chat.stats.generation_speed" : {
+      "comment" : "Stats under a chat answer: generation speed in tokens per second",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Generierung %@ Token/s"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gen %@ tok/s"
+          }
+        }
+      }
+    },
+    "chat.stats.ttft" : {
+      "comment" : "Stats under a chat answer: time to first token in seconds",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TTFT %@s"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TTFT %@s"
+          }
+        }
+      }
+    },
+    "chat.stats.thought_for" : {
+      "comment" : "Stats under a chat answer: how long the model was thinking, in seconds",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@s nachgedacht"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thought for %@s"
+          }
+        }
+      }
+    },
+    "chat.stats.total_time" : {
+      "comment" : "Stats under a chat answer: time from sending to the end of the answer, in seconds",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@s gesamt"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@s total"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"
