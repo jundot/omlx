@@ -166,6 +166,7 @@ def compact_tree_kv_caches(
     if all(path == list(range(len(path))) for path in paths):
         return
 
+    staged: list[tuple[object, int | None, int, int, mx.array, mx.array]] = []
     for cache in _iter_leaf_caches(caches):
         if getattr(cache, "is_speculating", False):
             continue
@@ -179,13 +180,22 @@ def compact_tree_kv_caches(
                 continue
             for b, path in enumerate(paths):
                 keep = len(path)
-                if path == list(range(keep)):
+                first_diff = next((i for i, p in enumerate(path) if p != i), keep)
+                if first_diff >= keep:
                     continue
-                gather = mx.array([base + p for p in path], dtype=mx.int32)
-                keys[b : b + 1, :, base : base + keep, :] = keys[b : b + 1, :, gather, :]
-                values[b : b + 1, :, base : base + keep, :] = values[
-                    b : b + 1, :, gather, :
-                ]
+                gather = mx.array(
+                    [base + p for p in path[first_diff:]], dtype=mx.int32
+                )
+                staged.append(
+                    (
+                        cache,
+                        b,
+                        base + first_diff,
+                        base + keep,
+                        keys[b : b + 1, :, gather, :],
+                        values[b : b + 1, :, gather, :],
+                    )
+                )
         else:
             offset = getattr(cache, "offset", None)
             if not isinstance(offset, int):
@@ -195,11 +205,32 @@ def compact_tree_kv_caches(
                 continue
             path = paths[0]
             keep = len(path)
-            if path == list(range(keep)):
+            first_diff = next((i for i, p in enumerate(path) if p != i), keep)
+            if first_diff >= keep:
                 continue
-            gather = mx.array([base + p for p in path], dtype=mx.int32)
-            keys[:, :, base : base + keep, :] = keys[:, :, gather, :]
-            values[:, :, base : base + keep, :] = values[:, :, gather, :]
+            gather = mx.array([base + p for p in path[first_diff:]], dtype=mx.int32)
+            staged.append(
+                (
+                    cache,
+                    None,
+                    base + first_diff,
+                    base + keep,
+                    keys[:, :, gather, :],
+                    values[:, :, gather, :],
+                )
+            )
+
+    if not staged:
+        return
+    keys = values = None
+    mx.eval(*[item[4] for item in staged], *[item[5] for item in staged])
+    for cache, b, start, end, gk, gv in staged:
+        if b is None:
+            cache.keys[:, :, start:end, :] = gk
+            cache.values[:, :, start:end, :] = gv
+        else:
+            cache.keys[b : b + 1, :, start:end, :] = gk
+            cache.values[b : b + 1, :, start:end, :] = gv
 
 
 def remap_tree_mlx_lm_stash(caches: list[Any], path: list[int]) -> None:
