@@ -11,7 +11,7 @@ one-token decode rows too.
 Only (rows, 1, K) inputs with at least ``MIN_ROWS`` rows are routed, and only
 while no speculative verify or one-row exactness mode is armed. Those modes
 own their (rows, 1, K) calls. Prefill chunks and single-request decode keep
-their paths. On applegpu_g13 the M1-class kernels also serve 3 to 5 rows of
+their paths. On applegpu_g13 the M1-class kernels also serve 4 or 5 rows of
 the larger projections, but only when the opt-in
 ``--batched-decode-small-rows`` server flag
 (``server.batched_decode_small_rows_enabled`` in settings.json) is on: the
@@ -45,8 +45,10 @@ _SMALL_ROWS_ROUTES = ("m1", "m1_mma")
 # 14-39% slower than stock at every row count measured, and two-row calls of
 # the large projections measured 3.7-5.5% slower than stock on 4-bit A3B and
 # 2-3% slower on 6-bit with the wrapper kept in place, so two rows stay on
-# stock.
-_M1_MIN_ROWS = 3
+# stock. Three rows showed no cell that clearly won and one that clearly
+# lost (long-context code, below stock in every round), so the floor starts
+# at four.
+_M1_MIN_ROWS = 4
 _M1_MIN_WEIGHT = 1 << 21
 
 _PATCHED = False

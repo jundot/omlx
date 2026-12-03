@@ -1343,7 +1343,7 @@ Example directory structure:
         "--batched-decode-small-rows",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Route decode batches of 3-5 rows through the small-batch "
+        help="Route decode batches of 4 or 5 rows through the small-batch "
         "affine kernels on supported Apple GPUs (default: off, also under "
         "server settings). With the flag on, the rows "
         "sharing a decode step affect each other's output, so even "
