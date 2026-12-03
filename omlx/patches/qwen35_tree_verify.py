@@ -43,6 +43,47 @@ _LM_PATCHED = False
 TREE_VERIFY_SIZE: int | None = None
 
 
+_TREE_VERIFY_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_text"})
+
+
+def _read_model_type(cfg) -> str | None:
+    if cfg is None:
+        return None
+    if isinstance(cfg, dict):
+        mt = cfg.get("model_type")
+        if mt:
+            return str(mt)
+        tc = cfg.get("text_config")
+        return _read_model_type(tc) if tc is not None else None
+    mt = getattr(cfg, "model_type", None)
+    if mt:
+        return str(mt)
+    tc = getattr(cfg, "text_config", None)
+    return _read_model_type(tc) if tc is not None else None
+
+
+def model_supports_tree_verify(model) -> bool:
+    if model is None:
+        return False
+    if not (
+        hasattr(model, "rollback_speculative_cache")
+        or hasattr(model, "mtp_partial_rollback")
+    ):
+        return False
+    for host in (
+        model,
+        getattr(model, "language_model", None),
+        getattr(model, "_language_model", None),
+    ):
+        if host is None:
+            continue
+        for attr in ("args", "config"):
+            mt = _read_model_type(getattr(host, attr, None))
+            if mt is not None:
+                return mt in _TREE_VERIFY_MODEL_TYPES
+    return False
+
+
 def select_tree_size(batch_size: int) -> int:
     if TREE_VERIFY_SIZE is not None:
         return int(TREE_VERIFY_SIZE)

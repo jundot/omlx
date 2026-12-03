@@ -473,10 +473,7 @@ class DFlashDrafter:
             and all(
                 gb is not None
                 and bg._proc_list(gb) is None
-                and (
-                    hasattr(gb.model, "rollback_speculative_cache")
-                    or hasattr(gb.model, "mtp_partial_rollback")
-                )
+                and qwen35_tree_verify.model_supports_tree_verify(gb.model)
                 and tree_verify.tree_sampler_supported(sampler)
                 for (gb, *_), (*_, sampler) in zip(jobs, rows)
             )
@@ -530,10 +527,7 @@ class DFlashDrafter:
             and self.kind == "dflash2"
             and gen_batch is not None
             and bg._proc_list(gen_batch) is None
-            and (
-                hasattr(gen_batch.model, "rollback_speculative_cache")
-                or hasattr(gen_batch.model, "mtp_partial_rollback")
-            )
+            and qwen35_tree_verify.model_supports_tree_verify(gen_batch.model)
             and tree_verify.tree_sampler_supported(sampler)
             and qwen35_tree_verify.ensure_tree_verify_patches()
         )
