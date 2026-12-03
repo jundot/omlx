@@ -179,12 +179,17 @@ def apply_qwen4_loop_adapter(model, settings) -> None:
     from .materialize import build_adapter_weights
     from .schedule import LoopSchedule
 
-    ckpt_dir = Path(request.path)
+    # The setting accepts the checkpoint directory or the weights file itself;
+    # ckpt_final.json always sits next to the weights.
+    weights_path = Path(request.path)
+    if not weights_path.is_file():
+        weights_path = weights_path / "ckpt_final.safetensors"
+    ckpt_dir = weights_path.parent
     config = load_loop_config(ckpt_dir / "ckpt_final.json")
     schedule = LoopSchedule(config)
     if not schedule.valid():
         raise ValueError(f"loop adapter {request.path} yields an invalid schedule: {config}")
-    weights = build_adapter_weights(ckpt_dir / "ckpt_final.safetensors", config)
+    weights = build_adapter_weights(weights_path, config)
     for step, slot in weights.core_loras.items():
         check_slot_widths(model.layers[schedule.core_start + step], slot)
     for coda_index, slot in weights.coda_loras.items():

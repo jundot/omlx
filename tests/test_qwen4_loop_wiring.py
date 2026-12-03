@@ -236,3 +236,39 @@ async def test_a_stock_load_still_reaches_the_adapter_hook(tmp_path, monkeypatch
         ).start()
 
     assert calls == ["adapter"]
+
+
+def test_a_checkpoint_directory_and_its_weights_file_are_the_same_adapter(tmp_path):
+    """Given a checkpoint on disk, When the setting points at its directory or at
+    ckpt_final.safetensors inside it, Then both load the same checkpoint and both
+    reach the weights file, so either form of the setting works."""
+    sources = []
+
+    def collect(source, config):
+        sources.append(str(source))
+        return SimpleNamespace(core_loras={}, coda_loras={})
+
+    weights = tmp_path / "ckpt_final.safetensors"
+    weights.write_bytes(b"")
+    model = SimpleNamespace(
+        language_model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_exp")),
+        layers=[],
+    )
+    config = LoopConfig(core_start=16, core_end=32, num_passes=2, coda_lora_layers=0)
+    with (
+        patch("omlx.patches.qwen4_loop.loader.load_loop_config", return_value=config) as load_config,
+        patch("omlx.patches.qwen4_loop.materialize.build_adapter_weights", side_effect=collect),
+        patch("omlx.patches.qwen4_loop.forward_patch.attach_loop_adapter"),
+        patch("omlx.patches.qwen4_loop.forward_patch.apply_qwen4_loop_patch"),
+        patch("omlx.patches.qwen4_loop.lora_patch.apply_qwen4_lora_patch"),
+    ):
+        for setting in (str(tmp_path), str(weights)):
+            apply_qwen4_loop_adapter(
+                model,
+                SimpleNamespace(loop_adapter_enabled=True, loop_adapter_path=setting),
+            )
+
+    assert sources == [str(weights), str(weights)]
+    assert {call.args[0] for call in load_config.call_args_list} == {
+        tmp_path / "ckpt_final.json"
+    }
