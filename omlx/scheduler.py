@@ -13585,12 +13585,34 @@ class Scheduler:
             f"({' - '.join(parts)}). {advice}."
         )
 
+    def _preflight_cached_tokens(
+        self, cached_tokens: int, prompt_token_ids: list[int] | None
+    ) -> int:
+        """Fill in cached_tokens for route preflight when the prompt's
+        prefix is already stored.
+
+        fetch_cache runs at admission, after preflight, so callers pass
+        cached_tokens=0 and a mostly-cached long prompt is priced as new
+        (#5420). A read-only match count closes the gap; the in-stream
+        check re-measures after the real lookup.
+        """
+        if cached_tokens > 0 or not prompt_token_ids:
+            return cached_tokens
+        cache = self.block_aware_cache
+        if cache is None:
+            return cached_tokens
+        count = getattr(cache, "count_matching_prefix_tokens", None)
+        if not callable(count):
+            return cached_tokens
+        return max(int(count(prompt_token_ids)), 0)
+
     def preflight_or_raise(
         self,
         *,
         num_prompt_tokens: int,
         cached_tokens: int = 0,
         request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
     ) -> None:
         """Pre-StreamingResponse prefill memory check.
 
@@ -13612,6 +13634,9 @@ class Scheduler:
             return
 
         current = self._current_usage_bytes(refresh_mlx_active=False)
+        cached_tokens = self._preflight_cached_tokens(
+            cached_tokens, prompt_token_ids
+        )
         est = self._admission_estimate(
             num_prompt_tokens=num_prompt_tokens,
             cached_tokens=cached_tokens,
@@ -13680,6 +13705,7 @@ class Scheduler:
         num_prompt_tokens: int,
         cached_tokens: int = 0,
         request_id: str | None = None,
+        prompt_token_ids: list[int] | None = None,
     ) -> PrefillEvictionRequest | None:
         """Return an idle-model eviction request for route-level preflight.
 
@@ -13697,6 +13723,9 @@ class Scheduler:
             return None
 
         current = self._current_usage_bytes(refresh_mlx_active=False)
+        cached_tokens = self._preflight_cached_tokens(
+            cached_tokens, prompt_token_ids
+        )
         request_id = request_id or "preflight"
         stale_usage = self.route_preflight_usage_is_stale()
 

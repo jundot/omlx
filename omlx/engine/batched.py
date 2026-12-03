@@ -1473,8 +1473,10 @@ class BatchedEngine(BaseEngine):
             await self.start()
         self._prepare_k2_tool_grammar(tools, kwargs)
         prepared = kwargs.get("_prepared_prompt")
+        token_ids = None
         if prepared is not None:
-            num_tokens = len(prepared[1])
+            token_ids = prepared[1]
+            num_tokens = len(token_ids)
         else:
             messages = self._preprocess_messages(messages)
             template_tools = convert_tools_for_template(tools) if tools else None
@@ -1487,7 +1489,8 @@ class BatchedEngine(BaseEngine):
             # Standalone preflight keeps tokenizer failures for the real chat
             # path to surface through its existing error handler.
             try:
-                num_tokens = len(self._tokenizer.encode(prompt))
+                token_ids = list(self._tokenizer.encode(prompt))
+                num_tokens = len(token_ids)
             except Exception as e:
                 logger.warning(
                     "BatchedEngine.preflight_chat: tokenizer.encode raised %s; "
@@ -1501,7 +1504,10 @@ class BatchedEngine(BaseEngine):
             _warn_scheduler_unreachable_once(self, "preflight_chat")
             return
         await self._preflight_or_raise_with_eviction(
-            scheduler, num_prompt_tokens=num_tokens, request_id=request_id
+            scheduler,
+            num_prompt_tokens=num_tokens,
+            request_id=request_id,
+            prompt_token_ids=token_ids,
         )
 
     async def preflight_completion(
@@ -1517,7 +1523,8 @@ class BatchedEngine(BaseEngine):
         if not self._loaded:
             await self.start()
         try:
-            num_tokens = len(self._tokenizer.encode(prompt))
+            token_ids = list(self._tokenizer.encode(prompt))
+            num_tokens = len(token_ids)
         except Exception as e:
             logger.warning(
                 "BatchedEngine.preflight_completion: tokenizer.encode raised "
@@ -1531,7 +1538,10 @@ class BatchedEngine(BaseEngine):
             _warn_scheduler_unreachable_once(self, "preflight_completion")
             return
         await self._preflight_or_raise_with_eviction(
-            scheduler, num_prompt_tokens=num_tokens, request_id=request_id
+            scheduler,
+            num_prompt_tokens=num_tokens,
+            request_id=request_id,
+            prompt_token_ids=token_ids,
         )
 
     async def stream_chat(

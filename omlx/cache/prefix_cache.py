@@ -934,6 +934,37 @@ class BlockAwarePrefixCache(CacheManager):
         logger.debug(f"Cache miss for {request_id}")
         return None, tokens
 
+    def count_matching_prefix_tokens(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None = None,
+    ) -> int:
+        """Count the prefix tokens a fetch would match, without taking refs.
+
+        Route-level prefill preflight prices a prompt before it has a
+        Request, so it cannot run fetch_cache; pricing the whole prompt as
+        new then rejects long sessions whose earlier turns are already
+        stored (issue #5420). This reads the same two match paths
+        fetch_cache consults -- shared blocks via find_shared_prefix and
+        the prefix index via _find_best_prefix_match -- and returns the
+        larger hit. Neither path acquires blocks or mutates state, so the
+        count is safe from the API thread. An index entry may outlive its
+        blocks and over-count slightly; the in-stream
+        _preflight_memory_check re-measures after the real lookup, so a
+        rare over-count degrades to the admission the preflight already
+        allowed. Under-counts only retrace today's conservative price.
+        """
+        if not tokens or self.paged_cache is None:
+            return 0
+        try:
+            _, _, remaining = self.paged_cache.find_shared_prefix(tokens)
+            shared_tokens = len(tokens) - len(remaining)
+            best = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+            index_tokens = best[0] if best else 0
+            return max(shared_tokens, index_tokens)
+        except Exception:
+            return 0
+
     def ssd_prefetch_candidates(
         self,
         tokens: list[int],

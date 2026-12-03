@@ -528,6 +528,97 @@ def test_rejection_after_cache_hit_releases_prefix_blocks(tmp_path):
         ssd.close()
 
 
+def _stored_prefix_cache(tmp_path, tokens):
+    """Build a real block-aware cache with ``tokens`` already stored."""
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "unused",
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=10 * 1024**2,
+        hot_cache_only=True,
+    )
+    cache = BlockAwarePrefixCache(
+        model=SimpleNamespace(layers=[object()]),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    keys = mx.ones((1, 1, len(tokens), 1))
+    kv = [
+        {
+            "state": (keys, keys),
+            "meta_state": (len(tokens),),
+            "class_name": "KVCache",
+        }
+    ]
+    cache.store_cache("first", tokens, kv)
+    table = paged.get_block_table("first")
+    paged.release_for_eviction(table.block_ids)
+    cache.clear_request_entry("first")
+    return paged, ssd, cache
+
+
+def test_count_matching_prefix_tokens_returns_stored_prefix(tmp_path):
+    """Route preflight counts a stored prefix without a Request (#5420)."""
+    tokens = list(range(12))
+    _, ssd, cache = _stored_prefix_cache(tmp_path, tokens)
+    try:
+        assert cache.count_matching_prefix_tokens(tokens) == 12
+        # A stored prefix followed by a new suffix counts the stored part.
+        assert cache.count_matching_prefix_tokens(tokens + [99, 98, 97]) >= 12
+    finally:
+        ssd.close()
+
+
+def test_count_matching_prefix_tokens_zero_for_unseen_prompt(tmp_path):
+    """An unseen prompt counts zero, matching today's cached=0 pricing."""
+    _, ssd, cache = _stored_prefix_cache(tmp_path, list(range(12)))
+    try:
+        assert cache.count_matching_prefix_tokens([77] * 12) == 0
+        assert cache.count_matching_prefix_tokens([]) == 0
+    finally:
+        ssd.close()
+
+
+def test_route_preflight_prices_stored_prefix_as_cached(tmp_path):
+    """preflight_or_raise must not price a stored prefix as new (#5420).
+
+    Route preflight runs before admission, so fetch_cache has not set
+    request.cached_tokens yet; passing prompt_token_ids lets the estimate
+    count the stored prefix the same way the in-stream check does.
+    """
+    tokens = list(range(12))
+    _, ssd, cache = _stored_prefix_cache(tmp_path, tokens)
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 2**60
+    scheduler.block_aware_cache = cache
+    seen = {}
+    orig = scheduler._admission_estimate
+
+    def spy(**kwargs):
+        seen.update(kwargs)
+        return orig(**kwargs)
+
+    try:
+        with (
+            patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+            patch("omlx.scheduler.get_phys_footprint", return_value=0),
+            patch.object(scheduler, "_admission_estimate", spy),
+        ):
+            scheduler.preflight_or_raise(
+                num_prompt_tokens=len(tokens), prompt_token_ids=tokens
+            )
+            assert seen["cached_tokens"] == 12
+
+            seen.clear()
+            scheduler.preflight_or_raise(num_prompt_tokens=len(tokens))
+            assert seen["cached_tokens"] == 0
+    finally:
+        ssd.close()
+
+
 def test_rejection_releases_paged_cache_when_no_prefix_cache():
     """When block_aware_cache is absent but a paged_cache_manager is
     wired up, the rejection path must call ``delete_block_table``
