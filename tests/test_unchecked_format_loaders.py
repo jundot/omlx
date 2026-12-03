@@ -318,3 +318,103 @@ async def test_stock_audio_hub_reads_weights_from_the_checked_snapshot(
     await sts.STSEngine(source).start()
     assert calls == [(source, ["config.json"], None), (source, None, snapshot.name)]
     assert seen == [str(snapshot)]
+
+
+def test_inkling2_dflash2_hub_drafter_refuses_format_checkpoint(
+    checkpoint, monkeypatch
+):
+    from omlx.speculative import dflash
+
+    cfg_path = checkpoint / "config.json"
+    cfg = json.loads(cfg_path.read_text())
+    cfg["architectures"] = ["DFlash2DraftModel"]
+    cfg_path.write_text(json.dumps(cfg))
+
+    monkeypatch.setattr(dflash, "get_model_path", lambda *a, **kw: checkpoint)
+    monkeypatch.setattr(dflash.mx, "load", entered)
+    target = SimpleNamespace(model=SimpleNamespace(num_visits=4, embed_norm=object()))
+    with pytest.raises(formats.FormatRefusedError) as error:
+        dflash.load_dflash_drafter("org/dflash2", target)
+    assert error.value.path == checkpoint and error.value.mode == "toy"
+
+
+def test_transformers_engine_problem_rejects_quant_format(tmp_path, monkeypatch):
+    from omlx.engine import transformers_engine
+
+    path = tmp_path / "qwen4-oqel"
+    path.mkdir()
+    (path / "model.safetensors").write_bytes(b"")
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_exp",
+                "text_config": {
+                    "model_type": "qwen4_exp_text",
+                    "quantization": {"bits": 4, "group_size": 64},
+                },
+                "omlx_quant_formats": {"oqel": {}},
+            }
+        )
+    )
+    monkeypatch.setattr(transformers_engine, "pytorch_version", lambda: "2.6.0")
+    problem = transformers_engine.transformers_engine_problem("vlm", True, str(path))
+    assert problem != "" and "oqel" in problem
+
+
+@pytest.mark.asyncio
+async def test_engine_pool_refuses_verified_format_checkpoint_for_transformers(
+    tmp_path, monkeypatch
+):
+    from omlx.engine_pool import EngineEntry, EnginePool
+    from omlx.model_settings import ModelSettings
+
+    path = tmp_path / "qwen4-oqel"
+    path.mkdir()
+    (path / "model.safetensors").write_bytes(b"")
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_exp",
+                "text_config": {
+                    "model_type": "qwen4_exp_text",
+                    "quantization": {"bits": 4, "group_size": 64},
+                },
+                "omlx_quant_formats": {"oqel": {}},
+            }
+        )
+    )
+    pool = EnginePool()
+    entry = EngineEntry(
+        model_id="qwen4-oqel",
+        model_path=str(path),
+        model_type="vlm",
+        engine_type="vlm",
+        estimated_size=1,
+    )
+    pool._entries["qwen4-oqel"] = entry
+    monkeypatch.setattr(pool, "_effective_qwen4_model_settings", entered)
+    with pytest.raises(formats.FormatRefusedError) as error:
+        await pool._load_engine(
+            "qwen4-oqel",
+            runtime_settings=ModelSettings(external_engine="transformers"),
+        )
+    assert error.value.path == path and error.value.mode == "oqel"
+
+
+@pytest.mark.parametrize("cls", [TorchEmbeddingModel, TorchRerankerModel])
+def test_torch_hub_readers_refuse_quant_format(checkpoint, monkeypatch, cls):
+    import transformers.utils.hub
+
+    from omlx.engine import transformers_engine
+
+    monkeypatch.setattr(
+        transformers.utils.hub,
+        "cached_file",
+        lambda repo, filename, **kw: str(checkpoint / filename),
+    )
+    monkeypatch.setattr(transformers_engine, "_load_on_mps", entered)
+    monkeypatch.setattr(transformers_engine.AutoTokenizer, "from_pretrained", entered)
+    model = cls("org/toy")
+    with pytest.raises(formats.FormatRefusedError) as error:
+        model.load()
+    assert error.value.path == checkpoint and error.value.mode == "toy"

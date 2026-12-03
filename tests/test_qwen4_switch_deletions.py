@@ -202,18 +202,19 @@ def test_gdn_prework_releases_the_legacy_quantized_paths():
         "_one_row_fused_projections",
         "_decode_quantized_linears_fused",
     }
-    for fn in (n for n in tree.body if isinstance(n, ast.FunctionDef)):
-        if fn.name in legacy_hook:
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name in legacy_hook:
             continue
+        label = getattr(stmt, "name", type(stmt).__name__)
         assert not any(
             isinstance(node, ast.Attribute)
             and node.attr in ("quantized_matmul", "QuantizedLinear")
-            for node in ast.walk(fn)
-        ), fn.name
+            for node in ast.walk(stmt)
+        ), label
         assert not any(
             isinstance(node, ast.Name) and node.id == "_one_row_fused_projections"
-            for node in ast.walk(fn)
-        ), fn.name
+            for node in ast.walk(stmt)
+        ), label
 
 
 def test_batch_decode_docstring_drops_stock_matmul():

@@ -4379,9 +4379,13 @@ class EnginePool:
             if model_settings is None and self._settings_manager is not None:
                 model_settings = self._settings_manager.get_settings(model_id)
             external = self.external_engine_id(model_id, model_settings)
-            check_engine_loader(
-                entry.model_path, "external" if external else effective_type
+            engine_loader = (
+                TRANSFORMERS_ENGINE
+                if getattr(model_settings, "external_engine", None)
+                == TRANSFORMERS_ENGINE
+                else ("external" if external else effective_type)
             )
+            check_engine_loader(entry.model_path, engine_loader)
             # A status read may have logged a forced offload long before this
             # load. Log it again next to the load.
             for kind in ("qwen4_ple_ssd_offload", "deepseek_v41_engram_ssd_offload"):

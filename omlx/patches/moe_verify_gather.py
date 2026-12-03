@@ -233,7 +233,13 @@ def _projection(
 ) -> Projection | None:
     if not isinstance(linear, nn.Module) or "bias" in linear:
         return None
-    names = formats.tensor_names(linear)
+    if mode is None:
+        names = formats.tensor_names(linear)
+    else:
+        fmt = formats.get(mode)
+        if fmt is None:
+            return None
+        names = (fmt.codes_name, *fmt.tensors)
     # A format layer that still holds a load's placeholder has nothing to
     # read: refused here, where the plan is built (D11).
     refuse = getattr(linear, "refuse_placeholders", None)
@@ -243,11 +249,7 @@ def _projection(
     if not isinstance(weight, mx.array) or weight.ndim != 3 or weight.shape[1] % 8:
         return None
     n = weight.shape[1]
-    if mode is None:
-        face = formats.dot(linear, k, n)
-    else:
-        fmt = formats.get(mode)
-        face = None if fmt is None else fmt.dot(linear, k, n)
+    face = formats.dot(linear, k, n, mode=mode)
     if face is None:
         return None
     operands = tuple(linear[name] for name in (names[0], *face.tensors))

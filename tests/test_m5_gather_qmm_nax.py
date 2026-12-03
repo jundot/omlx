@@ -1332,6 +1332,80 @@ def test_row_map_unsupported_calls_return_none():
     assert nax.supports(x_tok, w, s, s, idx, 64, 4, "affine", rmap)
 
 
+def test_oqh_swiglu_and_mapped_mxfp8_oqh_return_none():
+    e, k, n, t = 4, 128, 64, 40
+    idx = mx.zeros((64,), dtype=mx.uint32)
+    x_tok = mx.zeros((t, 1, k), dtype=mx.bfloat16)
+    x_mat = mx.zeros((64, 1, k), dtype=mx.bfloat16)
+    w4 = mx.zeros((e, 2 * n, k // 8), dtype=mx.uint32)
+    w8 = mx.zeros((e, 2 * n, k // 4), dtype=mx.uint32)
+    s_oqh = mx.zeros((e, 2 * n), dtype=mx.bfloat16)
+    s_fp8 = mx.zeros((e, 2 * n, k // 32), dtype=mx.uint8)
+    rmap = _row_map(64, t)
+
+    assert (
+        nax.sorted_gather_qmm_swiglu(
+            x_mat, w4, s_oqh, None, idx, group_size=64, bits=4, mode="oqh", verify=False
+        )
+        is None
+    )
+    assert not nax.supports(x_tok, w4, s_oqh, None, idx, 64, 4, "oqh", rmap)
+    assert not nax.supports(x_tok, w8, s_fp8, None, idx, 32, 8, "mxfp8", rmap)
+    assert (
+        nax.sorted_gather_qmm(
+            x_tok,
+            w4,
+            s_oqh,
+            None,
+            idx,
+            group_size=64,
+            bits=4,
+            mode="oqh",
+            verify=False,
+            row_map=rmap,
+        )
+        is None
+    )
+    assert (
+        nax.sorted_gather_qmm(
+            x_tok,
+            w8,
+            s_fp8,
+            None,
+            idx,
+            group_size=32,
+            bits=8,
+            mode="mxfp8",
+            verify=False,
+            row_map=rmap,
+        )
+        is None
+    )
+
+
+def test_non_face_headers_omit_unused_dequantizers():
+    assert "RowQ" not in nax._FP8_HEADER
+    assert "Packed3TileLoader" not in nax._FP8_HEADER
+    assert "Fp8Q" not in nax._ROW_HEADER
+    assert "kShort5" not in nax._ROW_HEADER
+    assert "kShort5" not in nax._AFFINE_SPLIT_HEADER
+    assert "AffineQ<T, GS, 5>" not in nax._AFFINE_SPLIT_HEADER
+
+
+def test_self_test_map_uses_exact_k_for_affine(monkeypatch):
+    seen_k = []
+
+    def fake_canary(dtype, mode, bits, group_size, n, k):
+        seen_k.append(k)
+        raise RuntimeError("stop after recording k")
+
+    monkeypatch.setattr(nax, "_canary_problem", fake_canary)
+    plan = nax.face_plan(64, 4, 384, 128)
+    key = (mx.bfloat16, "affine", 4, 64, plan, True, 384, "map")
+    assert nax._self_test_map(key) is False
+    assert seen_k == [384]
+
+
 def _dsa_problem(tokens=96, E=16, n=64, K=128, top_k=8):
     proj = _dsa_gate_up(E=E, n=n, K=K)
     scores = mx.random.uniform(shape=(1, tokens, E), key=mx.random.key(2))

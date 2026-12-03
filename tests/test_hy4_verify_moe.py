@@ -129,3 +129,32 @@ def test_fused_oqh_affine_routed_experts_match_stock_slot_order(
     assert mx.array_equal(
         expected.view(mx.uint16), actual_compiled.view(mx.uint16)
     ).item()
+
+
+def test_projection_explicit_mode_uses_dot_face_cache(monkeypatch):
+    from omlx.formats.oqh import OqhAffineFormat
+    from omlx.patches import moe_verify_gather
+
+    experts, n, k, bits, group_size, block = 4, 64, 256, 4, 64, 128
+    w = mx.random.normal((experts, n, k)).astype(mx.bfloat16)
+    qw, qs, qb = mx.quantize(w, group_size=group_size, bits=bits, mode="affine")
+    down = OqhAffineSwitchLinear(k, n, experts, bits, group_size, block)
+    down.weight = qw
+    down.oqh_scales = qs
+    down.oqh_biases = qb
+    down.oqh_signs = mx.ones((k // block, block), dtype=mx.bfloat16)
+    mx.eval(down.parameters())
+
+    calls = 0
+    orig_dot = OqhAffineFormat.dot
+
+    def spy_dot(self, layer, k_arg, n_arg):
+        nonlocal calls
+        calls += 1
+        return orig_dot(self, layer, k_arg, n_arg)
+
+    monkeypatch.setattr(OqhAffineFormat, "dot", spy_dot)
+    p1 = moe_verify_gather.projection(down, k, mode="oqh_affine")
+    p2 = moe_verify_gather.projection(down, k, mode="oqh_affine")
+    assert p1 is not None and p2 is not None
+    assert calls == 1

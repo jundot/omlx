@@ -175,6 +175,7 @@ def _is_inkling2_target(target_model: Any) -> bool:
 def _load_inkling2_dflash2(
     local: Path, config: dict, target_model: Any
 ) -> tuple[nn.Module, int | None]:
+    refuse_format_checkpoint(local, "external DFlash drafter", config=config)
     language_model = getattr(target_model, "language_model", target_model)
     text = language_model.model
     text_cfg = text.args

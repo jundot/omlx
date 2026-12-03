@@ -1076,36 +1076,30 @@ _ROW_SOURCE = _mm_source(
     "using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};", False
 )
 
-# 3- and 5-bit packed word loader (kept out of _MM_HEADER so tile-face kernels
-# compile unchanged Metal). Shared by RowQ (3-bit) and split AffineQ (3/5-bit).
-_PACKED_35_LOADER = r"""
+# 3-bit packed word loader (kept out of _MM_HEADER so tile-face kernels compile
+# unchanged Metal). Shared by RowQ (3-bit) and split AffineQ (3-bit).
+_PACKED_3_LOADER = r"""
 template <typename Q, typename G, bool PAIR = false>
-struct Packed35TileLoader {
+struct Packed3TileLoader {
   using WT = typename Q::WT;
   using P = typename Q::P;
   STEEL_CONST int kBits = Q::kBits;
   STEEL_CONST int kVPT = G::kVPT;
-  STEEL_CONST bool kShort5 = (kBits == 5 && (kVPT * kBits) % 32 != 0);
-  STEEL_CONST int kWords = kShort5 ? 1 : (kVPT * kBits / 32);
-  STEEL_CONST int kShorts = kShort5 ? (kVPT * kBits / 16) : 1;
+  STEEL_CONST int kWords = kVPT * kBits / 32;
   STEEL_CONST uint32_t kMask = (1u << kBits) - 1u;
   STEEL_CONST int kGV = kVPT < Q::kGroup ? kVPT : Q::kGroup;
   STEEL_CONST int kNG = kVPT / kGV;
   STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
-  static_assert(
-      kShort5 ? (kShorts * 16 == kVPT * kBits) : (kWords * 32 == kVPT * kBits),
-      "whole words per thread");
+  static_assert(kWords * 32 == kVPT * kBits, "whole words per thread");
 
   const device uint32_t* src;
-  const device uint16_t* src16;
   Q q;
   const short row;
   const short col;
   uint32_t raw[kWords];
-  uint16_t raw16[kShorts];
   P p[kNG];
 
-  METAL_FUNC Packed35TileLoader(
+  METAL_FUNC Packed3TileLoader(
       const device uint8_t* w_tile,
       const int K,
       thread const Q& q_,
@@ -1118,23 +1112,14 @@ struct Packed35TileLoader {
     const device uint8_t* base =
         w_tile + w_off * (K * kBits / 8) + col * kBits / 8;
     src = (const device uint32_t*)base;
-    src16 = (const device uint16_t*)base;
     q.advance(w_off * (K / Q::kGroup));
   }
 
   METAL_FUNC void fetch(const int kb) thread {
-    if constexpr (kShort5) {
-      const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kShorts; i++) {
-        raw16[i] = ptr[i];
-      }
-    } else {
-      const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kWords; i++) {
-        raw[i] = ptr[i];
-      }
+    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      raw[i] = ptr[i];
     }
     STEEL_PRAGMA_UNROLL
     for (short g = 0; g < kNG; g++) {
@@ -1143,21 +1128,11 @@ struct Packed35TileLoader {
   }
 
   METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
-    if constexpr (kShort5) {
-      const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kShorts; i++) {
-        if (col + (i * 16) / kBits < k_valid) {
-          raw16[i] = ptr[i];
-        }
-      }
-    } else {
-      const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kWords; i++) {
-        if (col + (i * 32) / kBits < k_valid) {
-          raw[i] = ptr[i];
-        }
+    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      if (col + (i * 32) / kBits < k_valid) {
+        raw[i] = ptr[i];
       }
     }
     STEEL_PRAGMA_UNROLL
@@ -1171,33 +1146,17 @@ struct Packed35TileLoader {
   METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
       thread {
     threadgroup WT* dst = Ws + row * kBKP + col;
-    if constexpr (kShort5) {
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kVPT; ++i) {
-        if (col + i < k_valid) {
-          const short bit = i * 5;
-          const short word = bit / 16;
-          const short shift = bit % 16;
-          uint32_t code = uint32_t(raw16[word]) >> shift;
-          if (shift > 11 && word + 1 < kShorts) {
-            code |= uint32_t(raw16[word + 1]) << (16 - shift);
-          }
-          dst[i] = Q::dq(p[i / kGV], code & kMask);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kVPT; ++i) {
+      if (col + i < k_valid) {
+        const short bit = i * kBits;
+        const short word = bit / 32;
+        const short shift = bit % 32;
+        uint32_t code = raw[word] >> shift;
+        if (shift > 32 - kBits && word + 1 < kWords) {
+          code |= raw[word + 1] << (32 - shift);
         }
-      }
-    } else {
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kVPT; ++i) {
-        if (col + i < k_valid) {
-          const short bit = i * kBits;
-          const short word = bit / 32;
-          const short shift = bit % 32;
-          uint32_t code = raw[word] >> shift;
-          if (shift > 32 - kBits && word + 1 < kWords) {
-            code |= raw[word + 1] << (32 - shift);
-          }
-          dst[i] = Q::dq(p[i / kGV], code & kMask);
-        }
+        dst[i] = Q::dq(p[i / kGV], code & kMask);
       }
     }
   }
@@ -1216,8 +1175,37 @@ struct Packed35TileLoader {
 };
 """
 
-# RowQ and Fp8Q (kept out of _MM_HEADER so tile-face kernels compile unchanged Metal).
-_NON_FACE_HEADER = (
+# Fp8Q and RowQ (kept out of _MM_HEADER so tile-face kernels compile unchanged
+# Metal, and split so neither kernel hashes the other's dequantizer).
+_FP8_HEADER = r"""
+namespace omlx_gqmm {
+template <int GS>
+struct Fp8Q {
+  using WT = bfloat;
+  STEEL_CONST int kBits = 8;
+  STEEL_CONST int kGroup = GS;
+  const device uint8_t* scales;
+
+  struct P {
+    float s;
+  };
+
+  METAL_FUNC void advance(const size_t n) thread {
+    scales += n;
+  }
+  METAL_FUNC P params(const int g) const thread {
+    uint8_t sb = scales[g];
+    return P{float(static_cast<bfloat>(*(thread fp8_e8m0*)(&sb)))};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    uint8_t qb = uint8_t(q);
+    return static_cast<WT>(p.s * float(*(thread fp8_e4m3*)(&qb)));
+  }
+};
+} // namespace omlx_gqmm
+"""
+
+_ROW_HEADER = (
     r"""
 namespace omlx_gqmm {
 template <typename T, int GS, int BITS>
@@ -1244,35 +1232,11 @@ struct RowQ {
     return static_cast<WT>(p.s * float(q) + p.b);
   }
 };
-
-template <int GS>
-struct Fp8Q {
-  using WT = bfloat;
-  STEEL_CONST int kBits = 8;
-  STEEL_CONST int kGroup = GS;
-  const device uint8_t* scales;
-
-  struct P {
-    float s;
-  };
-
-  METAL_FUNC void advance(const size_t n) thread {
-    scales += n;
-  }
-  METAL_FUNC P params(const int g) const thread {
-    uint8_t sb = scales[g];
-    return P{float(static_cast<bfloat>(*(thread fp8_e8m0*)(&sb)))};
-  }
-  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
-    uint8_t qb = uint8_t(q);
-    return static_cast<WT>(p.s * float(*(thread fp8_e4m3*)(&qb)));
-  }
-};
 """
-    + _PACKED_35_LOADER
+    + _PACKED_3_LOADER
     + r"""
 template <typename G, bool PAIR, typename T, int GS>
-METAL_FUNC Packed35TileLoader<RowQ<T, GS, 3>, G, PAIR> make_loader(
+METAL_FUNC Packed3TileLoader<RowQ<T, GS, 3>, G, PAIR> make_loader(
     const device uint8_t* w,
     thread RowQ<T, GS, 3>& q,
     const size_t w_row,
@@ -1280,7 +1244,7 @@ METAL_FUNC Packed35TileLoader<RowQ<T, GS, 3>, G, PAIR> make_loader(
     const uint lid,
     const int half_n) {
   q.advance(w_row * size_t(K / GS));
-  return Packed35TileLoader<RowQ<T, GS, 3>, G, PAIR>(
+  return Packed3TileLoader<RowQ<T, GS, 3>, G, PAIR>(
       w + w_row * size_t(K * 3 / 8), K, q, lid, half_n);
 }
 } // namespace omlx_gqmm
@@ -1713,10 +1677,10 @@ struct AffineQ {
   }
 };
 """
-    + _PACKED_35_LOADER
+    + _PACKED_3_LOADER
     + r"""
 template <typename G, bool PAIR, typename T, int GS>
-METAL_FUNC Packed35TileLoader<AffineQ<T, GS, 3>, G, PAIR> make_loader(
+METAL_FUNC Packed3TileLoader<AffineQ<T, GS, 3>, G, PAIR> make_loader(
     const device uint8_t* w,
     thread AffineQ<T, GS, 3>& q,
     const size_t w_row,
@@ -1724,21 +1688,8 @@ METAL_FUNC Packed35TileLoader<AffineQ<T, GS, 3>, G, PAIR> make_loader(
     const uint lid,
     const int half_n) {
   q.advance(w_row * size_t(K / GS));
-  return Packed35TileLoader<AffineQ<T, GS, 3>, G, PAIR>(
+  return Packed3TileLoader<AffineQ<T, GS, 3>, G, PAIR>(
       w + w_row * size_t(K * 3 / 8), K, q, lid, half_n);
-}
-
-template <typename G, bool PAIR, typename T, int GS>
-METAL_FUNC Packed35TileLoader<AffineQ<T, GS, 5>, G, PAIR> make_loader(
-    const device uint8_t* w,
-    thread AffineQ<T, GS, 5>& q,
-    const size_t w_row,
-    const int K,
-    const uint lid,
-    const int half_n) {
-  q.advance(w_row * size_t(K / GS));
-  return Packed35TileLoader<AffineQ<T, GS, 5>, G, PAIR>(
-      w + w_row * size_t(K * 5 / 8), K, q, lid, half_n);
 }
 } // namespace omlx_gqmm
 """
@@ -1915,11 +1866,8 @@ def _get_kernel(kind: str):
                 "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
                 "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
             }[kind]
-            header = (
-                mlx_src
-                + _MM_HEADER
-                + (_NON_FACE_HEADER if kind in ("fp8", "row") else "")
-            )
+            extra = {"fp8": _FP8_HEADER, "row": _ROW_HEADER}.get(kind, "")
+            header = mlx_src + _MM_HEADER + extra
             kernel = mx.fast.metal_kernel(
                 name=name,
                 input_names=inputs,
@@ -2078,12 +2026,18 @@ def supports(
         if scales.dtype != mx.uint8:
             return False
     elif mode == "mxfp8":
-        if bits != 8 or group_size != 32 or biases is not None:
+        if row_map is not None or bits != 8 or group_size != 32 or biases is not None:
             return False
         if scales.dtype != mx.uint8:
             return False
     elif mode == "oqh":
-        if bits not in (2, 3, 4) or group_size != 64 or k % 64 or biases is not None:
+        if (
+            row_map is not None
+            or bits not in (2, 3, 4)
+            or group_size != 64
+            or k % 64
+            or biases is not None
+        ):
             return False
         if scales.dtype != x.dtype:
             return False
@@ -2738,7 +2692,7 @@ def sorted_gather_qmm_swiglu(
     not verified; the caller then
     keeps the unfused path (materialising ``x[row_map]``).
     """
-    if mode == "mxfp8" or not supports(
+    if mode in ("mxfp8", "oqh") or not supports(
         x, w, scales, biases, indices, group_size, bits, mode, row_map
     ):
         return None

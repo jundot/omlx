@@ -20,6 +20,7 @@ from transformers import (
 )
 
 from ..cache.transformers_cache import _REFUSED_MODEL_TYPES
+from ..formats import FormatRefusedError
 from ..model_discovery import (
     CAUSAL_LM_RERANKER_ARCHITECTURES,
     MULTIMODAL_RERANKER_ARCHITECTURES,
@@ -65,6 +66,10 @@ def transformers_engine_problem(
     if not any(path.glob("*.safetensors")) and not any(path.glob("pytorch_model*.bin")):
         return "The Transformers engine needs safetensors or PyTorch weight files"
     config = json.loads((path / "config.json").read_text())
+    try:
+        refuse_format_checkpoint(path, "Transformers", config=config)
+    except FormatRefusedError as err:
+        return str(err)
     quantization = config.get("quantization_config") or config.get("quantization")
     if quantization and "quant_method" not in quantization:
         return (
@@ -162,6 +167,18 @@ def _pool(hidden: "torch.Tensor", mask: "torch.Tensor", mode: str | None):
     return (hidden * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1e-9)
 
 
+def _refuse_transformers_format(model_name: str, loader: str) -> None:
+    local = Path(model_name).expanduser()
+    if local.exists() or local.is_absolute():
+        refuse_format_checkpoint(local, loader)
+        return
+    from transformers.utils.hub import cached_file
+
+    cfg = cached_file(model_name, "config.json")
+    if cfg is not None:
+        refuse_format_checkpoint(Path(cfg).parent, loader)
+
+
 class _OnMPS:
     def close(self) -> None:
         self.model = None
@@ -184,7 +201,7 @@ class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):
     def load(self) -> None:
         if self._loaded:
             return
-        refuse_format_checkpoint(self.model_name, "Transformers embedding")
+        _refuse_transformers_format(self.model_name, "Transformers embedding")
         self._pooling_mode, self._pooling_source = self._resolve_pooling_mode()
         self.processor = AutoTokenizer.from_pretrained(
             self.model_name, trust_remote_code=self.trust_remote_code
@@ -245,7 +262,7 @@ class TorchRerankerModel(_OnMPS, MLXRerankerModel):
     def load(self) -> None:
         if self._loaded:
             return
-        refuse_format_checkpoint(self.model_name, "Transformers reranker")
+        _refuse_transformers_format(self.model_name, "Transformers reranker")
         self._validate_architecture()
         arch = self._get_architecture()
         if arch in MULTIMODAL_RERANKER_ARCHITECTURES or arch == "JinaForRanking":

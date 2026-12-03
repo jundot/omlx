@@ -1352,9 +1352,10 @@ def _bound_transform(fmt, layer, transforms):
     return transform, tensors
 
 
-def dot(layer, k: int, n: int) -> Dot | None:
+def dot(layer, k: int, n: int, *, mode: str | None = None) -> Dot | None:
     """The mat-vec face of ``layer``'s ``(..., n, k)`` matrix, or None when
-    its format (``layer.mode``) is unknown or has none for it.
+    its format (``layer.mode``, or explicit ``mode``) is unknown or has none
+    for it.
 
     A format layer that still holds a load's placeholder is refused, as
     its call refuses it (``linear``).
@@ -1366,7 +1367,9 @@ def dot(layer, k: int, n: int) -> Dot | None:
     elements or more and none of float64), has no face for the layer
     either, and the model keeps its composed path there. Each defect of a
     format is logged once."""
-    return _face(layer, k, n, Dot, "dot", "the layer keeps its composed path")
+    return _face(
+        layer, k, n, Dot, "dot", "the layer keeps its composed path", mode=mode
+    )
 
 
 def tile(layer, k: int, n: int) -> Tile | None:
@@ -1399,7 +1402,16 @@ def _same_width(a, b):
     )
 
 
-def _face(layer, k: int, n: int, kind: type, name: str, keeps: str):
+def _face(
+    layer,
+    k: int,
+    n: int,
+    kind: type,
+    name: str,
+    keeps: str,
+    *,
+    mode: str | None = None,
+):
     """The face of class ``kind`` that ``layer``'s format gives, from its
     method ``name``, or None.
 
@@ -1410,11 +1422,14 @@ def _face(layer, k: int, n: int, kind: type, name: str, keeps: str):
     A defect is not kept: the format is asked again at the next call, which
     notes it again in a block of ``testing.no_dot_defects``. A kernel that
     asks at every call costs a lookup."""
-    mode = getattr(layer, "mode", None)
-    # A format's layer keeps the object that reads it; MLX's have a mode.
-    fmt = getattr(layer, "fmt", None)
-    if not isinstance(fmt, QuantFormat):
+    if mode is not None:
         fmt = get(mode)
+    else:
+        layer_mode = getattr(layer, "mode", None)
+        # A format's layer keeps the object that reads it; MLX's have a mode.
+        fmt = getattr(layer, "fmt", None)
+        if not isinstance(fmt, QuantFormat):
+            fmt = get(layer_mode)
     if fmt is None:
         return None
     # A format layer that still holds a load's placeholder has nothing to
@@ -1424,7 +1439,11 @@ def _face(layer, k: int, n: int, kind: type, name: str, keeps: str):
         refuse()
     if not isinstance(layer, nn.Module):
         return _asked(fmt, layer, k, n, kind, name, keeps)[0]
-    slot = f"_omlx_{name}_face_{k}_{n}"
+    slot = (
+        f"_omlx_{name}_face_{k}_{n}"
+        if mode is None
+        else f"_omlx_{name}_face_{mode}_{k}_{n}"
+    )
     entry = layer.__dict__.get(slot)
     if entry is not None:
         owner, trained, old_bits, old_group, old_items, face = entry
