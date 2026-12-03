@@ -60,11 +60,7 @@ class ArraysCache(_ArraysCache):
         return state
 
     def snapshot_state(self) -> tuple:
-        """The state slots as arrays that own their memory.
-
-        The key and value slots are views of a growth buffer, and a held view
-        keeps the whole buffer alive.
-        """
+        """The state slots as arrays that own their memory."""
         return tuple(None if c is None else mx.contiguous(c) for c in self.cache)
 
     def extract(self, idx):
