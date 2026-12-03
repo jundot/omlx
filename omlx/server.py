@@ -247,6 +247,7 @@ from .exceptions import (
 )
 from .formats import FormatRefusedError, LoadHookError
 from .model_settings import (
+    ModelSettings,
     forced_ct_keys,
     merge_chat_template_request_kwargs,
     specprefill_draft,
@@ -1936,6 +1937,20 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
     return engine
 
 
+def _resolve_max_tokens(
+    req_max_tokens: int | None,
+    model_settings: ModelSettings | None,
+    ocr_defaults: dict | None,
+) -> int:
+    if req_max_tokens is not None:
+        return req_max_tokens
+    if model_settings is not None and model_settings.max_tokens is not None:
+        return model_settings.max_tokens
+    if ocr_defaults and "max_tokens" in ocr_defaults:
+        return ocr_defaults["max_tokens"]
+    return _server_state.sampling.max_tokens
+
+
 def get_sampling_params(
     req_temperature: float | None,
     req_top_p: float | None,
@@ -2064,16 +2079,7 @@ def get_sampling_params(
     else:
         frequency_penalty = 0.0
 
-    # Max tokens is an output length cap, not a sampling knob. Honor request
-    # bounds even when force_sampling pins token-selection parameters.
-    if req_max_tokens is not None:
-        max_tokens = req_max_tokens
-    elif model_settings and model_settings.max_tokens is not None:
-        max_tokens = model_settings.max_tokens
-    elif ocr_defaults and "max_tokens" in ocr_defaults:
-        max_tokens = ocr_defaults["max_tokens"]
-    else:
-        max_tokens = global_sampling.max_tokens
+    max_tokens = _resolve_max_tokens(req_max_tokens, model_settings, ocr_defaults)
 
     # XTC probability: request > default (0.0 = disabled)
     xtc_probability = req_xtc_probability if req_xtc_probability is not None else 0.0
@@ -4076,8 +4082,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         m["reasoning_levels"] = reasoning_levels(m)
         source_model_id = m.get("source_model_id") or model_id
 
-        # Resolve effective max_tokens: model setting > global default
-        max_tokens = _server_state.sampling.max_tokens
+        ms = None
         if _server_state.settings_manager:
             sm = _server_state.settings_manager
             if hasattr(sm, "get_settings_for_request"):
@@ -4092,12 +4097,12 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
                 m["model_alias"] = base_ms.model_alias
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
-            if ms and ms.max_tokens is not None:
-                max_tokens = ms.max_tokens
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
-        m["max_tokens"] = max_tokens
+        m["max_tokens"] = _resolve_max_tokens(
+            None, ms, _get_ocr_defaults(source_model_id)
+        )
     return status
 
 
@@ -5563,6 +5568,9 @@ async def create_chat_completion(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -6641,6 +6649,8 @@ def _nonstream_recovery_text(
     output: GenerationOutput,
     tokenizer: object,
     tools: object,
+    *,
+    start_in_thinking: bool,
 ) -> tuple[str | None, bool]:
     """Return (recovered answer, withheld_payload).
 
@@ -6659,6 +6669,7 @@ def _nonstream_recovery_text(
     _, generated = extract_thinking(
         output.text or "",
         truncated=output.finish_reason == "length",
+        start_in_thinking=start_in_thinking,
         leading_only=leading_thinking_only(tokenizer),
     )
     probe = ToolCallStreamFilter(tokenizer, tools=tools)
@@ -8392,6 +8403,9 @@ async def create_anthropic_message(
                     output,
                     engine.tokenizer,
                     internal_tools,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -9221,6 +9235,9 @@ async def create_response(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered

@@ -126,7 +126,7 @@ _BREW_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 _USER_BIN_DIR = Path.home() / ".local" / "bin"
 
 STARTUP_TIMEOUT_SECONDS = 600  # the first start hashes the model files once
-STARTUP_POLL_SECONDS = 2
+STARTUP_POLL_SECONDS = 0.5
 STOP_TIMEOUT_SECONDS = 60
 STOP_POLL_SECONDS = 0.2
 WATCHDOG_POLL_SECONDS = 2

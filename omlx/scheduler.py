@@ -9023,7 +9023,7 @@ class Scheduler:
                     )
                     is True
                 )
-                if optional_thinking:
+                if optional_thinking or think_start_id is None:
                     parser_start = self._get_output_parser_thinking_start_text()
                     start_ids = (
                         self._encode_thinking_marker(parser_start)

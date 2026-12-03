@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from omlx.prefill_progress import get_prefill_tracker
+from omlx.utils.sampling import fused_topk_logprobs
 
 from ...formats import kernels as _format_kernels
 from . import cache_rollback as _rollback_mod
@@ -1849,15 +1850,9 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
     """
     import mlx.core as mx
 
-    from omlx.utils.sampling import top_k_indices
-
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids = top_k_indices(lp, top_k)
-    vals = mx.take_along_axis(lp, ids, axis=-1).astype(mx.float32)
-    order = mx.argsort(-vals, axis=-1)
-    vals = mx.take_along_axis(vals, order, axis=-1)
-    ids = mx.take_along_axis(ids, order, axis=-1)
+    ids, vals = fused_topk_logprobs(lp, top_k, normalize=False)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
@@ -4341,7 +4336,7 @@ def _sparse_top_k(sampler) -> int:
 
 
 def _stochastic_verify_tokens_sparse(
-    sampler, combined_lp, drafts, draft_accept_lps, top_k
+    sampler, combined_lp, drafts, draft_accept_lps, top_k, *, normalize: bool = False
 ):
     """``_stochastic_verify_tokens`` on the target's top-k support only.
 
@@ -4352,15 +4347,9 @@ def _stochastic_verify_tokens_sparse(
     """
     import mlx.core as mx
 
-    from omlx.utils.sampling import top_k_indices
-
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids = top_k_indices(combined_lp, top_k)
-    vals = mx.take_along_axis(combined_lp, ids, axis=-1).astype(mx.float32)
-    order = mx.argsort(-vals, axis=-1)
-    vals = mx.take_along_axis(vals, order, axis=-1)
-    ids = mx.take_along_axis(ids, order, axis=-1)
+    ids, vals = fused_topk_logprobs(combined_lp, top_k, normalize=normalize)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
@@ -4847,16 +4836,27 @@ def _run_verify_cycle_chain(
         # ONE host sync (mirrors the greedy path's sync structure).
         host = stochastic_result
         if host is None:
-            result = _verify_stochastic(
-                sampler,
-                combined_lp,
-                state.drafts,
-                state.draft_accept_lps,
-                # A fast-path miss would also discard the queued pre-draft.
-                allow_nucleus=not (
-                    can_predraft and callable(getattr(drafter, "predraft", None))
-                ),
-            )
+            sparse_k = _sparse_top_k(sampler)
+            if sparse_k and k > 0:
+                packet = _stochastic_verify_tokens_sparse(
+                    sampler,
+                    rows,
+                    state.drafts,
+                    state.draft_accept_lps,
+                    sparse_k,
+                    normalize=True,
+                )
+                result = mx.concatenate([packet, mx.ones((1,), dtype=mx.int32)])
+            else:
+                result = _verify_stochastic(
+                    sampler,
+                    combined_lp,
+                    state.drafts,
+                    state.draft_accept_lps,
+                    allow_nucleus=not (
+                        can_predraft and callable(getattr(drafter, "predraft", None))
+                    ),
+                )
             if can_predraft:
                 m_arr = result[:1]
                 anchor = mx.where(

@@ -244,6 +244,31 @@ def test_openjev_calibration_and_confidence():
     assert openjev.score_confidence([0.5, 0.0, 0.5]) == 0.0
 
 
+@pytest.mark.parametrize(
+    "model_path",
+    [
+        "OpenJev-Flash-9B",
+        "openjev/OpenJev-Flash-9B",
+        "models--openjev--OpenJev-Flash-9B/snapshots/abc123",
+    ],
+)
+def test_openjev_flash_9b_uses_its_serving_calibration(model_path):
+    readout_t, noul_t, noul_bias = openjev.calibration_for(model_path)
+    assert (readout_t, noul_t, noul_bias) == (1.07, 1.074766, 0.0)
+
+
+def test_openjev_unknown_release_keeps_27b_calibration():
+    assert openjev.calibration_for("openjev/OpenJev-27B") == (
+        openjev.READOUT_TEMPERATURE,
+        openjev.NOUL_TEMPERATURE,
+        openjev.NOUL_BIAS,
+    )
+    z = math.log(0.9 / 0.1) / 1.074766
+    assert openjev.noul_probability(0.9, 1.074766, 0.0) == pytest.approx(
+        1 / (1 + math.exp(-z))
+    )
+
+
 # --------------------------------------------------------------------------
 # Backbone prefill on a tiny random Qwen3.5
 
