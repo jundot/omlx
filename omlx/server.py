@@ -4025,6 +4025,69 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
     )
 
 
+# Settings /v1/models/status reports per model, with the layer each value
+# comes from (#5846). Sampling fields fall back to the server's global
+# sampling defaults; the rest are model-only, so they are "default" when
+# the model has none saved.
+_STATUS_SAMPLING_SETTINGS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "presence_penalty",
+    "force_sampling",
+    "max_tool_result_tokens",
+)
+_STATUS_MODEL_ONLY_SETTINGS = (
+    "specprefill_enabled",
+    "specprefill_keep_pct",
+    "chat_template_kwargs",
+    "forced_ct_kwargs",
+    "enable_thinking",
+    "turboquant_kv_enabled",
+    "turboquant_kv_bits",
+    "mtp_enabled",
+    "dflash_enabled",
+)
+# Non-Optional fields carry a dataclass default, so a model with no saved
+# record still reads a value; they only source "model" when a record (or
+# profile) actually stores them. Optional fields are only non-None when
+# explicitly set.
+_STATUS_NON_OPTIONAL = frozenset(
+    {
+        "force_sampling",
+        "specprefill_enabled",
+        "turboquant_kv_enabled",
+        "turboquant_kv_bits",
+        "mtp_enabled",
+        "dflash_enabled",
+    }
+)
+
+
+def _effective_model_settings(ms, model_has_settings: bool, sampling) -> dict:
+    """Effective per-model settings for /v1/models/status (#5846).
+
+    Each field reports the value a request that sets nothing receives and
+    which layer supplies it: "model" for a saved per-model value,
+    "global" for the server-wide sampling default, or "default" when
+    neither is set (value null).
+    """
+    entry: dict = {}
+    for name in _STATUS_SAMPLING_SETTINGS + _STATUS_MODEL_ONLY_SETTINGS:
+        value = getattr(ms, name, None) if ms is not None else None
+        if value is not None and (
+            model_has_settings or name not in _STATUS_NON_OPTIONAL
+        ):
+            entry[name] = {"value": value, "source": "model"}
+        elif hasattr(sampling, name):
+            entry[name] = {"value": getattr(sampling, name), "source": "global"}
+        else:
+            entry[name] = {"value": None, "source": "default"}
+    return entry
+
+
 @app.get("/v1/models/status")
 async def list_models_status(_: bool = Depends(verify_api_key)):
     """
@@ -4045,6 +4108,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             m["max_tokens"] = None
             m["is_favorite"] = False
             m["is_hidden"] = False
+            m["settings"] = None
             continue
 
         m["max_context_window"] = get_max_context_window(model_id)
@@ -4054,6 +4118,8 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
 
         # Resolve effective max_tokens: model setting > global default
         max_tokens = _server_state.sampling.max_tokens
+        ms = None
+        model_has_settings = False
         if _server_state.settings_manager:
             sm = _server_state.settings_manager
             if hasattr(sm, "get_settings_for_request"):
@@ -4070,10 +4136,18 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
             if ms and ms.max_tokens is not None:
                 max_tokens = ms.max_tokens
+            model_has_settings = (
+                sm.has_settings(model_id)
+                or sm.has_settings(source_model_id)
+                or sm.get_exposed_profile_source_model_id(model_id) is not None
+            )
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
         m["max_tokens"] = max_tokens
+        m["settings"] = _effective_model_settings(
+            ms, model_has_settings, _server_state.sampling
+        )
     return status
 
 

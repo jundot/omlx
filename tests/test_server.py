@@ -1275,6 +1275,43 @@ class TestExposedProfileModels:
         assert profile_model["max_tokens"] == 1024
 
     @pytest.mark.asyncio
+    async def test_v1_models_status_reports_effective_settings(self, manager):
+        import omlx.server as server_module
+
+        manager.set_settings(
+            "qwen-base",
+            ModelSettings(
+                temperature=0.3,
+                mtp_enabled=True,
+                turboquant_kv_bits=4,
+            ),
+        )
+        server_module._server_state.engine_pool = self._FakePool()
+
+        status = await server_module.list_models_status(True)
+
+        model = next(m for m in status["models"] if m["id"] == "qwen-base")
+        settings = model["settings"]
+        # A saved per-model value wins and names its source.
+        assert settings["temperature"] == {"value": 0.3, "source": "model"}
+        assert settings["mtp_enabled"] == {"value": True, "source": "model"}
+        assert settings["turboquant_kv_bits"] == {"value": 4, "source": "model"}
+        # Unset sampling fields fall back to the global default.
+        assert settings["top_p"] == {
+            "value": server_module._server_state.sampling.top_p,
+            "source": "global",
+        }
+        # Saved records persist non-Optional defaults (dflash_enabled=False
+        # is stored), so they name the model as their source; Optional
+        # fields left unset and fields with no global report null/default.
+        assert settings["dflash_enabled"] == {"value": False, "source": "model"}
+        assert settings["enable_thinking"] == {
+            "value": None,
+            "source": "default",
+        }
+        assert settings["min_p"] == {"value": None, "source": "default"}
+
+    @pytest.mark.asyncio
     async def test_v1_models_status_lists_chat_ui_reasoning_levels(self, manager):
         import omlx.server as server_module
 
