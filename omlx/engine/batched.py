@@ -122,6 +122,7 @@ class BatchedEngine(BaseEngine):
         *,
         num_prompt_tokens: int,
         request_id: str | None,
+        prompt_token_ids: list[int] | None = None,
     ) -> None:
         await _run_scheduler_preflight_with_cleanup_retry(
             scheduler,
@@ -133,6 +134,7 @@ class BatchedEngine(BaseEngine):
                 "_mlx_executor",
                 None,
             ),
+            prompt_token_ids=prompt_token_ids,
         )
 
     @property
