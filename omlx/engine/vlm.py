@@ -723,8 +723,15 @@ def _strip_vision_config_if_orphaned(model_dir: Path):
 
     original_load_config = _vu.load_config
     original_update_module_configs = _vu.update_module_configs
+    original_sanitize_weights = _vu.sanitize_weights
     original_load_weights = _nn.Module.load_weights
     warned = False
+
+    def _present_component_sanitize(model_obj, weights, config=None):
+        # mlx-vlm: load_model calls sanitize on the bare class when the config is None.
+        if config is None and isinstance(model_obj, type):
+            return weights
+        return original_sanitize_weights(model_obj, weights, config)
 
     def _text_capable_load_config(path, **kwargs):
         cfg = original_load_config(path, **kwargs)
@@ -770,12 +777,14 @@ def _strip_vision_config_if_orphaned(model_dir: Path):
 
     _vu.load_config = _text_capable_load_config
     _vu.update_module_configs = _patched_update_module_configs
+    _vu.sanitize_weights = _present_component_sanitize
     _nn.Module.load_weights = _vision_filtering_load_weights
     try:
         yield
     finally:
         _vu.load_config = original_load_config
         _vu.update_module_configs = original_update_module_configs
+        _vu.sanitize_weights = original_sanitize_weights
         _nn.Module.load_weights = original_load_weights
 
 
@@ -4212,6 +4221,16 @@ class VLMBatchedEngine(BaseEngine):
         if is_qwen4_exp_model_type(model_type) and num_audios > 0:
             raise InvalidRequestError(
                 "Qwen4-Exp supports text and image input but not audio.",
+                field="messages",
+            )
+        if (
+            is_qwen4_exp_model_type(model_type)
+            and (num_images or num_videos)
+            and "vision_tower" not in self._vlm_model
+        ):
+            raise InvalidRequestError(
+                "This checkpoint is a text-only conversion and does not support "
+                "image or video input.",
                 field="messages",
             )
 

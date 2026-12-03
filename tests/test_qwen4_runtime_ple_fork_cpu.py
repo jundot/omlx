@@ -221,7 +221,7 @@ class RuntimePLEForkTests(unittest.TestCase):
                 lambda: e(object()),
                 lambda: self.reader.rows_np("weight", [0]),
                 lambda: NS["_SafeTensorMMap"](self.path),
-                lambda: NS["DiskBackedShardedEmbedding"]("", "", 16, 4, 1),
+                lambda: NS["DiskBackedShardedEmbedding"]("", "", (16,), 4),
             ):
                 with self.assertRaisesRegex(RuntimeError, "after fork"):
                     call()

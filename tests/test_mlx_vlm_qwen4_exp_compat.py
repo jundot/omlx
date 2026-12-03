@@ -14,14 +14,18 @@ import mlx.nn as nn
 import mlx_vlm.prompt_utils as vlm_prompt_utils
 import mlx_vlm.utils as vlm_utils
 import pytest
-from mlx.utils import tree_map
+from mlx.utils import tree_flatten, tree_map
 from mlx_lm.models.rope_utils import initialize_rope
 from mlx_vlm.tools.parsers import qwen3_coder
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from omlx import memory_monitor
-from omlx.engine.vlm import _splice_media_token_ids
+from omlx.engine.vlm import (
+    _force_qwen4_exp_sanitize_on_load,
+    _splice_media_token_ids,
+    _strip_vision_config_if_orphaned,
+)
 from omlx.exceptions import InvalidRequestError
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_yarn
@@ -409,7 +413,7 @@ def test_qwen4_resident_ple_fuses_packed_shards_exactly():
     from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
 
     mx.random.seed(43)
-    embedding = ShardedEmbedding(32, 64, 4)
+    embedding = ShardedEmbedding((8,) * 4, 64)
     embedding.shards = [
         nn.QuantizedEmbedding.from_embedding(
             shard,
@@ -801,6 +805,110 @@ def test_qwen4_exp_sanitize_splits_quantized_fused_experts():
         assert mx.array_equal(got, want).item(), name
 
 
+def _mlx_lm_layout(model, params):
+    norms = {
+        f"{path}.weight"
+        for path, module in model.named_modules()
+        if type(module).__name__ == "Qwen4ExpRMSNorm"
+    }
+    prefixes = (
+        ("vision_tower.", "model.vision_tower."),
+        ("language_model.model.", "model."),
+        ("language_model.lm_head.", "lm_head."),
+    )
+    saved, shards = {}, {}
+    for key, value in params.items():
+        if key.endswith(
+            (
+                "layer_multipliers",
+                "ngram_heads_vocab_sizes",
+                "ngram_heads_offsets",
+                "block_inject_weight.weight",
+            )
+        ):
+            continue
+        if ".ngram_embedding.shards." in key:
+            table, index = key.split(".shards.")
+            shards.setdefault(table, {})[int(index.split(".")[0])] = value
+            continue
+        if key in norms:
+            value = value + 1
+        if key.endswith("_hyper_connection.input_mix_weight_down.weight"):
+            inject = key.replace("input_mix_weight_down", "block_inject_weight")
+            value = mx.concatenate([value, params[inject]])
+        if key == "vision_tower.patch_embed.proj.weight":
+            value = value.transpose(0, 4, 1, 2, 3).reshape(value.shape[0], -1)
+        old, new = next(p for p in prefixes if key.startswith(p[0]))
+        saved[new + key[len(old) :]] = value
+    for table, parts in shards.items():
+        ple = model.language_model.model.layers[int(table.split(".")[3])].ple
+        rows = mx.concatenate([parts[i] for i in sorted(parts)])
+        start = 0
+        for head, size in enumerate(ple.ple_embedding.ngram_heads_vocab_sizes.tolist()):
+            name = table.replace("language_model.model.", "model.")
+            saved[f"{name}.{head}.weight"] = rows[start : start + size]
+            start += size
+    return saved
+
+
+@pytest.mark.parametrize("vision", [False, True])
+@pytest.mark.parametrize("mode", ["resident", "mmap"])
+def test_qwen4_mlx_lm_conversion_loads_like_the_runtime_layout(
+    monkeypatch, tmp_path, vision, mode
+):
+    config = _tiny_config()
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
+    mx.random.seed(0)
+    model = qwen4.Model(config)
+    model.update(
+        tree_map(
+            lambda p: mx.round(mx.random.normal(p.shape) * 4) / 64
+            if mx.issubdtype(p.dtype, mx.floating)
+            else p,
+            model.parameters(),
+        )
+    )
+    params = {
+        key: value
+        for key, value in tree_flatten(model.parameters())
+        if vision or not key.startswith("vision_tower.")
+    }
+    raw = {
+        "model_type": "qwen4_moe",
+        "text_config": {**vars(config.text_config), "model_type": "qwen4_moe_text"},
+        "image_token_id": 60,
+        "video_token_id": 61,
+        "vision_start_token_id": 58,
+        "vision_end_token_id": 59,
+        "vocab_size": 64,
+    }
+    if vision:
+        raw["vision_config"] = vars(config.vision_config)
+    tokens = mx.array([[3, 7, 11, 2, 9, 5, 13]])
+    logits = []
+    for name, weights in (("runtime", params), ("mlx_lm", _mlx_lm_layout(model, params))):
+        path = tmp_path / name
+        path.mkdir()
+        mx.save_safetensors(
+            str(path / "model.safetensors"), weights, metadata={"format": "mlx"}
+        )
+        (path / "config.json").write_text(json.dumps(raw))
+        language.configure_ple_runtime(path, mode=mode)
+        with _strip_vision_config_if_orphaned(path), _force_qwen4_exp_sanitize_on_load(
+            path
+        ):
+            loaded = vlm_utils.load_model(path, lazy=False, strict=True)
+        assert hasattr(loaded, "vision_tower") == vision
+        with mx.stream(mx.cpu):
+            logits.append(loaded.language_model(tokens).logits)
+            mx.eval(logits[-1])
+
+    assert mx.array_equal(logits[0], logits[1]).item()
+
+
 @pytest.mark.parametrize("storage", ["affine", "bf16", "fp8"])
 def test_qwen4_resident_ple_looks_up_shard_windows_on_device(storage):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -809,7 +917,7 @@ def test_qwen4_resident_ple_looks_up_shard_windows_on_device(storage):
 
     mx.random.seed(44)
     # 12 shards: the first two hold 11 rows, the rest 10.
-    embedding = ShardedEmbedding(122, 64, 12)
+    embedding = ShardedEmbedding((11, 11) + (10,) * 10, 64)
     for shard in embedding.shards:
         if storage == "bf16":
             shard.weight = shard.weight.astype(mx.bfloat16)
@@ -868,7 +976,7 @@ def test_qwen4_shard_window_launches_bind_leading_rows(monkeypatch):
             nn.Embedding(size, 64), group_size=32, bits=4, mode="affine"
         )
 
-    embedding = language.ShardedEmbedding(122, 64, 12)
+    embedding = language.ShardedEmbedding((11, 11) + (10,) * 10, 64)
     embedding.shards = [quantized(size) for size in embedding.shard_sizes]
     ranges = ((3, 9), (20, 70), (11, 102))
     indices = mx.array([[4, 21, 11], [8, 69, 101], [5, 40, 55]], dtype=mx.int64)[None]
@@ -1258,7 +1366,7 @@ def test_qwen4_fp8_ple_dequantizes_only_selected_rows():
     _tiny_config()
     from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
 
-    embedding = ShardedEmbedding(num_embeddings=4, dims=2, num_shards=2)
+    embedding = ShardedEmbedding((2, 2), dims=2)
     embedding.shards[0].weight = mx.to_fp8(
         mx.array([[1.0, 2.0], [3.0, 4.0]], dtype=mx.float32)
     )
@@ -1277,7 +1385,7 @@ def test_qwen4_sharded_embedding_keeps_token_order_across_shards():
     _tiny_config()
     from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
 
-    embedding = ShardedEmbedding(num_embeddings=11, dims=3, num_shards=3)
+    embedding = ShardedEmbedding((4, 4, 3), dims=3)
     table = mx.arange(33, dtype=mx.float32).reshape(11, 3)
     offsets = embedding.shard_offsets
     for shard, start, end in zip(embedding.shards, offsets, offsets[1:]):
@@ -1707,7 +1815,7 @@ def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
 
     assert qwen4_exp_residency_estimate(tmp_path).supported
     embedding = DiskBackedShardedEmbedding(
-        tmp_path, prefix, num_embeddings=8, dims=4, num_shards=2
+        tmp_path, prefix, (4, 4), dims=4
     )
     values = embedding(mx.array([[1, 6]], dtype=mx.int32))
     mx.eval(values)
@@ -1896,9 +2004,8 @@ def test_disk_backed_affine_ple_supports_all_oq_bits(tmp_path, bits):
     embedding = DiskBackedShardedEmbedding(
         tmp_path,
         source_prefix,
-        num_embeddings=8,
+        (4, 4),
         dims=160,
-        num_shards=2,
     )
     values = embedding(mx.array([[1, 6]], dtype=mx.int32))
     mx.eval(values)
@@ -2199,7 +2306,7 @@ def _disk_ple(tmp_path, *, shards, rows, dims, bits=None, dtype=mx.bfloat16):
     mx.save_safetensors(str(tmp_path / filename), tensors, metadata={"format": "mlx"})
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {key: filename for key in tensors}}), encoding="utf-8")
     table = mx.concatenate(dense_rows)
-    embedding = DiskBackedShardedEmbedding(tmp_path, prefix, num_embeddings=shards * rows, dims=dims, num_shards=shards)
+    embedding = DiskBackedShardedEmbedding(tmp_path, prefix, (rows,) * shards, dims=dims)
     # Converted checkpoints store the shared scale in the checkpoint dtype.
     embedding.weight_scale = mx.ones((1,), dtype=dtype)
     return embedding, table

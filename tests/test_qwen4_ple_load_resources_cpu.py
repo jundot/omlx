@@ -94,7 +94,7 @@ class LoadResourceTests(unittest.TestCase):
 
     def embedding(self, shards=1):
         return runtime.NS["DiskBackedShardedEmbedding"](
-            self.fixture.temp.name, "table", 16 * shards, 4, shards
+            self.fixture.temp.name, "table", (16,) * shards, 4
         )
 
     def test_real_loader_wrapper_strict_failure_closes_retained_model(self):

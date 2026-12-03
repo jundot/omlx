@@ -3613,17 +3613,13 @@ class DiskBackedShardedEmbedding(nn.Module):
         self,
         model_path: str | Path,
         prefix: str,
-        num_embeddings: int,
+        shard_sizes: tuple[int, ...],
         dims: int,
-        num_shards: int,
     ):
         _ple_require_owner()
         super().__init__()
         self._owner_pid = os.getpid()
-        base, remainder = divmod(num_embeddings, num_shards)
-        self.shard_sizes = tuple(
-            base + (1 if index < remainder else 0) for index in range(num_shards)
-        )
+        self.shard_sizes = shard_sizes
         offsets = [0]
         for size in self.shard_sizes:
             offsets.append(offsets[-1] + size)
@@ -3649,14 +3645,7 @@ class DiskBackedShardedEmbedding(nn.Module):
 
         register_ple_resource(self, priority=1)
         model_path = Path(model_path)
-        index_path = model_path / "model.safetensors.index.json"
-        if index_path.is_file():
-            weight_map = json.loads(index_path.read_text()).get("weight_map", {})
-        else:
-            # A checkpoint saved as one model.safetensors has no index.
-            reader = _SafeTensorMMap(model_path / "model.safetensors")
-            self._readers[reader.path.name] = reader
-            weight_map = dict.fromkeys(reader._header, reader.path.name)
+        weight_map = _ple_weight_map(model_path)
 
         def register_reader(key: str) -> _SafeTensorMMap:
             filename = weight_map[key]
@@ -3672,12 +3661,14 @@ class DiskBackedShardedEmbedding(nn.Module):
             runtime_prefix = (
                 "language_model.model." + runtime_prefix[len("model.language_model.") :]
             )
+        mlx_lm_prefix = prefix.replace("model.language_model.", "model.", 1)
         for shard_index, shard_size in enumerate(self.shard_sizes):
             bases = (
                 f"{prefix}.shard_{shard_index}",
                 f"{prefix}.shards.{shard_index}",
                 f"{runtime_prefix}.shard_{shard_index}",
                 f"{runtime_prefix}.shards.{shard_index}",
+                f"{mlx_lm_prefix}.{shard_index}",
             )
             base = next(
                 (
@@ -4081,17 +4072,40 @@ def _bound_rows(a: mx.array) -> mx.array:
     return a
 
 
+def even_shard_sizes(num_embeddings: int, num_shards: int) -> tuple[int, ...]:
+    if num_shards <= 0 or num_shards > num_embeddings:
+        raise ValueError("num_shards must be in [1, num_embeddings]")
+    base, remainder = divmod(num_embeddings, num_shards)
+    return tuple(base + (1 if index < remainder else 0) for index in range(num_shards))
+
+
+def _ple_weight_map(model_path: Path) -> dict[str, str]:
+    index_path = model_path / "model.safetensors.index.json"
+    if index_path.is_file():
+        return json.loads(index_path.read_text()).get("weight_map", {})
+    weight_map = {}
+    for path in sorted(model_path.glob("*.safetensors")):
+        with path.open("rb") as handle:
+            header_size = struct.unpack("<Q", handle.read(8))[0]
+            weight_map.update(dict.fromkeys(json.loads(handle.read(header_size)), path.name))
+    return weight_map
+
+
+def _ngram_tables_per_head(layer_idx: int) -> bool:
+    """Whether the bound checkpoint stores one n-gram table per head, as
+    mlx-lm's Qwen4 conversion does, instead of the padded 128-way split."""
+    if _PLE_RUNTIME_MODEL_PATH is None:
+        return False
+    key = f"model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding.0.weight"
+    return key in _ple_weight_map(_PLE_RUNTIME_MODEL_PATH)
+
+
 class ShardedEmbedding(nn.Module):
     """Embedding kept in checkpoint-sized row shards to avoid a 100 GB join."""
 
-    def __init__(self, num_embeddings: int, dims: int, num_shards: int):
+    def __init__(self, shard_sizes: tuple[int, ...], dims: int):
         super().__init__()
-        if num_shards <= 0 or num_shards > num_embeddings:
-            raise ValueError("num_shards must be in [1, num_embeddings]")
-        base, remainder = divmod(num_embeddings, num_shards)
-        self.shard_sizes = tuple(
-            base + (1 if index < remainder else 0) for index in range(num_shards)
-        )
+        self.shard_sizes = shard_sizes
         self.shards = [nn.Embedding(size, dims) for size in self.shard_sizes]
         # Official FP8 checkpoints keep one shared scale for every PLE shard.
         # Decode only the selected rows so the 100 GB table stays compact.
@@ -4395,7 +4409,7 @@ def _droppable_ple_shards(layer_idx: int) -> list | None:
         return None
     key_re = re.compile(
         rf"layers\.{layer_idx}\.ple\.ple_embedding\.ngram_embedding"
-        r"\.shards?[._](\d+)\.(weight|scales|biases)$"
+        r"\.(?:shards?[._])?(\d+)\.(weight|scales|biases)$"
     )
     files, shards = {}, {}
     for key, filename in json.loads(index.read_text())["weight_map"].items():
@@ -4488,13 +4502,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             (offset, offset + size)
             for offset, size in zip(head_offsets, head_vocab_sizes)
         )
-        divisor = config.make_ngram_vocab_size_divisible_by
-        padded_vocab_size = math.ceil(total_vocab_size / divisor) * divisor
-        embedding_args = (
-            padded_vocab_size,
-            embedding_dim // self.ngram_heads,
-            config.split_ngram_parts,
-        )
+        if _ngram_tables_per_head(layer_idx):
+            shard_sizes = tuple(head_vocab_sizes)
+        else:
+            divisor = config.make_ngram_vocab_size_divisible_by
+            padded_vocab_size = math.ceil(total_vocab_size / divisor) * divisor
+            shard_sizes = even_shard_sizes(padded_vocab_size, config.split_ngram_parts)
+        embedding_args = (shard_sizes, embedding_dim // self.ngram_heads)
         if _PLE_RUNTIME_MODE == "mmap":
             if _PLE_RUNTIME_MODEL_PATH is None:
                 raise RuntimeError("SSD-backed PLE has no configured model path")
@@ -5140,6 +5154,26 @@ class LanguageModel(Qwen3_5LanguageModel):
         self._rope_deltas = None
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+
+    def get_rope_index(
+        self, input_ids, image_grid_thw=None, video_grid_thw=None, attention_mask=None
+    ):
+        # mlx-vlm: reads vision_config.spatial_merge_size before checking for media.
+        if self.config.vision_config is not None:
+            return super().get_rope_index(
+                input_ids, image_grid_thw, video_grid_thw, attention_mask
+            )
+        batch, length = input_ids.shape
+        if attention_mask is None:
+            positions = mx.broadcast_to(mx.arange(length)[None], (batch, length))
+            return positions, mx.zeros((batch, 1), dtype=input_ids.dtype)
+        positions = mx.cumsum(attention_mask.astype(mx.int64), axis=-1) - 1
+        deltas = (
+            positions.max(axis=-1, keepdims=True)
+            + 1
+            - attention_mask.sum(axis=-1, keepdims=True)
+        )
+        return mx.where(attention_mask == 0, mx.ones_like(positions), positions), deltas
 
     def bind_mtp_owner(self, owner) -> None:
         """Reference a root-level Lightning MTP head without double registration."""
