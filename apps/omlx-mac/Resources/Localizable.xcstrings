@@ -14214,7 +14214,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工具配置文件"
+            "value" : "工具配置档"
           }
         }
       }
@@ -22744,7 +22744,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另存为新配置文件"
+            "value" : "另存为新配置档"
           }
         }
       }
@@ -22852,7 +22852,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无配置文件"
+            "value" : "无配置档"
           }
         }
       }
@@ -22888,7 +22888,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ 配置文件 · 在此模型上处于活动状态"
+            "value" : "%@ 配置档 · 在此模型上处于活动状态"
           }
         }
       }
@@ -22996,7 +22996,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件"
+            "value" : "工作配置档"
           }
         }
       }
@@ -23680,7 +23680,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件的基础"
+            "value" : "工作配置档的基础"
           }
         }
       }
@@ -24256,7 +24256,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此配置文件未覆盖任何设置。"
+            "value" : "此配置档未覆盖任何设置。"
           }
         }
       }
@@ -24328,7 +24328,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此配置文件中的引擎级设置仅在应用于基础模型时生效——它们不会更改暴露的模型。"
+            "value" : "此配置档中的引擎级设置仅在应用于基础模型时生效——它们不会更改暴露的模型。"
           }
         }
       }
@@ -24364,7 +24364,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在 /v1/models 上将此配置文件作为其自己的模型 ID 提供服务，共享基础模型的引擎"
+            "value" : "在 /v1/models 上将此配置档作为其自己的模型 ID 提供服务，共享基础模型的引擎"
           }
         }
       }
@@ -24832,7 +24832,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未设置配置文件或配置文件字段留空时回退到此"
+            "value" : "未设置配置档或配置档字段留空时回退到此"
           }
         }
       }
@@ -24868,7 +24868,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%1$@ 配置文件 · 设置：%2$lld"
+            "value" : "%1$@ 配置档 · 设置：%2$lld"
           }
         }
       }
@@ -24904,7 +24904,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "配置文件"
+            "value" : "配置档"
           }
         }
       }
@@ -24940,7 +24940,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件 · 基于 %1$@（%2$@）"
+            "value" : "工作配置档 · 基于 %1$@（%2$@）"
           }
         }
       }
@@ -24976,7 +24976,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件 · 基于服务器默认值"
+            "value" : "工作配置档 · 基于服务器默认值"
           }
         }
       }
@@ -25120,7 +25120,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚无 %@ 配置文件。"
+            "value" : "尚无 %@ 配置档。"
           }
         }
       }
@@ -25192,7 +25192,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将当前另存为新配置文件"
+            "value" : "将当前另存为新配置档"
           }
         }
       }
@@ -25228,7 +25228,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "配置文件名称"
+            "value" : "配置档名称"
           }
         }
       }
@@ -25264,7 +25264,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将当前配置文件另存为"
+            "value" : "将当前配置档另存为"
           }
         }
       }
@@ -33737,7 +33737,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅对单个模型生效——在配置文件上设置。"
+            "value" : "仅对单个模型生效——在配置档上设置。"
           }
         }
       }
@@ -34025,7 +34025,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务器默认值不包含 min_p；在模型配置文件上设置。"
+            "value" : "服务器默认值不包含 min_p；在模型配置档上设置。"
           }
         }
       }
@@ -35282,7 +35282,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认配置文件"
+            "value" : "默认配置档"
           }
         }
       }
@@ -35318,7 +35318,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当模型没有配置文件，或配置文件字段留空时使用的回退值"
+            "value" : "当模型没有配置档，或配置档字段留空时使用的回退值"
           }
         }
       }
@@ -39029,7 +39029,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "执行 HuggingFace 自定义模型代码。仅对你信任的模型启用。仅对单个模型生效——不会从配置文件继承。"
+            "value" : "执行 HuggingFace 自定义模型代码。仅对你信任的模型启用。仅对单个模型生效——不会从配置档继承。"
           }
         }
       }
@@ -42959,7 +42959,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "全局配置文件"
+            "value" : "全局配置档"
           }
         }
       }
@@ -42995,7 +42995,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型配置文件 · %@"
+            "value" : "模型配置档 · %@"
           }
         }
       }
@@ -43031,7 +43031,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无配置文件"
+            "value" : "无配置档"
           }
         }
       }
@@ -43067,7 +43067,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "预设配置文件"
+            "value" : "预设配置档"
           }
         }
       }
@@ -43103,7 +43103,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务器默认配置文件"
+            "value" : "服务器默认配置档"
           }
         }
       }
@@ -43139,7 +43139,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未设置配置文件或配置文件字段留空时使用"
+            "value" : "未设置配置档或配置档字段留空时使用"
           }
         }
       }
@@ -43211,7 +43211,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件"
+            "value" : "工作配置档"
           }
         }
       }
@@ -43283,7 +43283,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "配置文件"
+            "value" : "配置档"
           }
         }
       }
