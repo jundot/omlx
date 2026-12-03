@@ -22,7 +22,7 @@ from functools import cache
 import mlx.core as mx
 
 MAX_ROWS = 8
-_BITS = (3, 4, 5, 6, 8)
+_BITS = (2, 3, 4, 5, 6, 8)
 _GROUP_SIZES = (32, 64, 128)
 
 _HEADER = r"""
