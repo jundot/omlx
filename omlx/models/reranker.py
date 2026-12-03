@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, Tuple
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from ..model_discovery import (
     _TOKENIZER_MAX_LENGTH_SENTINEL,
@@ -1113,6 +1114,20 @@ class MLXRerankerModel:
                 break
             shared_len += 1
 
+        backbone = getattr(self.model, "model", None)
+        head = None
+        if isinstance(self.model, nn.Module) and isinstance(backbone, nn.Module):
+            args = getattr(self.model, "args", None)
+            if getattr(args, "tie_word_embeddings", False):
+                embed_tokens = getattr(backbone, "embed_tokens", None)
+                as_linear = getattr(embed_tokens, "as_linear", None)
+                if callable(as_linear):
+                    head = as_linear
+            else:
+                lm_head = getattr(self.model, "lm_head", None)
+                if isinstance(lm_head, nn.Module):
+                    head = lm_head
+
         # Per-document forward pass and score extraction.
         # mlx-lm models generate their own causal attention mask internally
         # and don't support external padding masks, so we process each
@@ -1124,16 +1139,26 @@ class MLXRerankerModel:
             # The first document's pass prefills the shared run; every pass
             # leaves just that run in the cache for the next document.
             tail = ids if index == 0 else ids[shared_len:]
-            logits = self.model(mx.array([tail]), cache=cache)
+            input_ids = mx.array([tail])
+            if head is not None:
+                last_logits = head(backbone(input_ids, cache=cache)[:, -1:, :])[0, 0, :]
+            else:
+                last_logits = self.model(input_ids, cache=cache)[0, -1, :]
             trim_prompt_cache(cache, len(ids) - shared_len)
             # Extract yes/no logits at the last position
-            last_logits = logits[0, -1, :]
             true_logit = last_logits[self._token_true_id]
             false_logit = last_logits[self._token_false_id]
             # A bf16 softmax rounds every P(yes) above ~0.996 to 1.0.
             gap = false_logit.item() - true_logit.item()
             scores.append(1.0 / (1.0 + math.exp(gap)))
             total_tokens += len(ids)
+            del input_ids, last_logits, true_logit, false_logit
+            # MLX's Metal buffer cache keys by exact size, so varying document
+            # lengths miss the pool and accumulate dead buffers across the loop.
+            mx.clear_cache()
+        del cache
+        mx.synchronize()
+        mx.clear_cache()
 
         # Sort indices by score (descending)
         indexed_scores = list(enumerate(scores))
