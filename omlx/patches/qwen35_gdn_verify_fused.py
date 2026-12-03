@@ -32,12 +32,14 @@ from functools import cache
 
 import mlx.core as mx
 
+from ..custom_kernels.nax_skinny_qmm import gpu_cores
 from ..utils.hardware import get_apple_gpu_generation
 from . import qwen35_verify_qmm
 
 logger = logging.getLogger(__name__)
 
 _KERNELS: dict = {}
+_MEGA_HEADS_PER_CORE = 1.5
 _PATCHED = False
 _NORM_CLASS: type | None = None
 
@@ -642,7 +644,11 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         template.append(("P", rows[0].shape[1]))
         output_shapes.append(base.shape)
         output_dtypes.append(mx.float32)
-    if length <= 16 and get_apple_gpu_generation() >= 17:
+    if (
+        length <= 16
+        and get_apple_gpu_generation() >= 17
+        and batch * geo["Hv"] >= _MEGA_HEADS_PER_CORE * gpu_cores()
+    ):
         width = geo["Hv"] * geo["Dv"]
         out, sums, *final = _mega_kernel(replay, layer.norm.eps)(
             inputs=inputs + [q, k, v, a, b, z, layer.norm.weight],
