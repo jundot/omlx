@@ -32,6 +32,7 @@ from functools import cache
 
 import mlx.core as mx
 
+from ..utils.hardware import get_apple_gpu_generation
 from . import qwen35_verify_qmm
 
 logger = logging.getLogger(__name__)
@@ -525,6 +526,239 @@ def _sigmoid_exp():
     return None
 
 
+_MEGA_BODY = """
+    constexpr int NK = Dk / 32;
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg = thread_position_in_threadgroup.y;
+    uint n = threadgroup_position_in_grid.z;
+    uint b_idx = n / Hv;
+    uint hv = n % Hv;
+    uint hk = hv / (Hv / Hk);
+
+    threadgroup InT sq[T * Dk];
+    threadgroup InT sk[T * Dk];
+    threadgroup float sy[T * Dv];
+    threadgroup float tg_g[T];
+    threadgroup float tg_b[T];
+    __REPLAY_DECL__
+
+    float neg_a = -metal::precise::exp(static_cast<float>(A_log[hv]));
+    InT dtb = dt_bias[hv];
+
+    for (int t = int(sg); t < T; t += 8) {
+        auto qp = q + ((b_idx * T + t) * Hk + hk) * Dk + lane * NK;
+        auto kp = k + ((b_idx * T + t) * Hk + hk) * Dk + lane * NK;
+        for (int i = 0; i < NK; ++i) {
+            sq[t * Dk + lane * NK + i] = qp[i];
+            sk[t * Dk + lane * NK + i] = kp[i];
+        }
+    }
+    if (sg == 0 && int(lane) < T) {
+        int gi = (b_idx * T + lane) * Hv + hv;
+        tg_g[lane] = gdn_decay(a[gi], dtb, neg_a);
+        tg_b[lane] = gdn_beta(b[gi]);
+    }
+    __REPLAY_LOAD__
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr int PAIRS = Dv / 16;
+    auto st_base = state_in + n * Dv * Dk + lane * NK;
+    __REPLAY_OUT_BASE__
+
+    float st0[NK], st1[NK];
+    float nx0[NK], nx1[NK];
+    {
+        uint dv0 = sg * 2;
+        uint dv1 = dv0 + 1;
+        auto s0 = st_base + dv0 * Dk;
+        auto s1 = st_base + dv1 * Dk;
+        for (int i = 0; i < NK; ++i) {
+            st0[i] = static_cast<float>(s0[i]);
+            st1[i] = static_cast<float>(s1[i]);
+        }
+    }
+
+    for (int pair = 0; pair < PAIRS; ++pair) {
+        uint dv0 = sg * 2 + uint(pair) * 16;
+        uint dv1 = dv0 + 1;
+        if (pair + 1 < PAIRS) {
+            uint ndv0 = dv0 + 16;
+            uint ndv1 = ndv0 + 1;
+            auto s0 = st_base + ndv0 * Dk;
+            auto s1 = st_base + ndv1 * Dk;
+            for (int i = 0; i < NK; ++i) {
+                nx0[i] = static_cast<float>(s0[i]);
+                nx1[i] = static_cast<float>(s1[i]);
+            }
+        }
+        __REPLAY_STEP__
+        for (int t = 0; t < T; ++t) {
+            float gt = tg_g[t];
+            float bt = tg_b[t];
+            auto kp = sk + t * Dk + lane * NK;
+            auto qp = sq + t * Dk + lane * NK;
+            float kv0 = 0.0f, kv1 = 0.0f;
+            float kreg[NK];
+            for (int i = 0; i < NK; ++i) {
+                kreg[i] = static_cast<float>(kp[i]);
+                st0[i] *= gt;
+                st1[i] *= gt;
+                kv0 += st0[i] * kreg[i];
+                kv1 += st1[i] * kreg[i];
+            }
+            kv0 = simd_sum(kv0);
+            kv1 = simd_sum(kv1);
+            uint vbase = ((b_idx * T + t) * Hv + hv) * Dv;
+            float d0 = (static_cast<float>(v[vbase + dv0]) - kv0) * bt;
+            float d1 = (static_cast<float>(v[vbase + dv1]) - kv1) * bt;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (int i = 0; i < NK; ++i) {
+                float qv = static_cast<float>(qp[i]);
+                st0[i] += kreg[i] * d0;
+                st1[i] += kreg[i] * d1;
+                acc0 += st0[i] * qv;
+                acc1 += st1[i] * qv;
+            }
+            acc0 = simd_sum(acc0);
+            acc1 = simd_sum(acc1);
+            if (lane == 0) {
+                sy[t * Dv + dv0] = static_cast<float>(static_cast<InT>(acc0));
+                sy[t * Dv + dv1] = static_cast<float>(static_cast<InT>(acc1));
+            }
+        }
+        if (pair + 1 < PAIRS) {
+            for (int i = 0; i < NK; ++i) {
+                st0[i] = nx0[i];
+                st1[i] = nx1[i];
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int t = int(sg); t < T; t += 8) {
+        uint row = (b_idx * T + t) * Hv + hv;
+        auto yp = sy + t * Dv + lane * 4;
+        float x[4];
+        float ss = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            x[i] = yp[i];
+            ss += x[i] * x[i];
+        }
+        ss = simd_sum(ss);
+        float inv = metal::precise::rsqrt(ss / 128.0f + EPS);
+        auto zp = z + row * 128 + lane * 4;
+        auto op = out + row * 128 + lane * 4;
+        float part = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            InT normed = norm_w[lane * 4 + i] * static_cast<InT>(x[i] * inv);
+            float g = static_cast<float>(zp[i]);
+            float sy_g = 1 / (1 + SIGMOID_EXP(metal::abs(g)));
+            float sig = (g < 0) ? sy_g : 1 - sy_g;
+            InT o = static_cast<InT>((g * sig) * static_cast<float>(normed));
+            op[i] = o;
+            part += float(o);
+        }
+        for (int off = 1; off < 16; off <<= 1)
+            part += simd_shuffle_xor(part, ushort(off));
+        if ((lane & 15) == 0)
+            xs[row * 2 + lane / 16] = part;
+    }
+"""
+
+_MEGA_REPLAY_DECL = """
+    threadgroup float tg_pg[32];
+    threadgroup float tg_pb[32];
+    int keep = keep_rows[b_idx];
+"""
+
+_MEGA_REPLAY_LOAD = """
+    if (sg == 1 && int(lane) < keep) {
+        int gi = (b_idx * P + lane) * Hv + hv;
+        tg_pg[lane] = gdn_decay(pa[gi], dtb, neg_a);
+        tg_pb[lane] = gdn_beta(pb[gi]);
+    }
+"""
+
+_MEGA_REPLAY_OUT_BASE = """
+    auto so_base = state_out + n * Dv * Dk + lane * NK;
+"""
+
+_MEGA_REPLAY_STEP = """
+        for (int t = 0; t < keep; ++t) {
+            float gt = tg_pg[t];
+            float bt = tg_pb[t];
+            auto kp = pk + ((b_idx * P + t) * Hk + hk) * Dk + lane * NK;
+            float kv0 = 0.0f, kv1 = 0.0f;
+            float kreg[NK];
+            for (int i = 0; i < NK; ++i) {
+                kreg[i] = static_cast<float>(kp[i]);
+                st0[i] *= gt;
+                st1[i] *= gt;
+                kv0 += st0[i] * kreg[i];
+                kv1 += st1[i] * kreg[i];
+            }
+            kv0 = simd_sum(kv0);
+            kv1 = simd_sum(kv1);
+            uint vbase = ((b_idx * P + t) * Hv + hv) * Dv;
+            float d0 = (static_cast<float>(pv[vbase + dv0]) - kv0) * bt;
+            float d1 = (static_cast<float>(pv[vbase + dv1]) - kv1) * bt;
+            for (int i = 0; i < NK; ++i) {
+                st0[i] += kreg[i] * d0;
+                st1[i] += kreg[i] * d1;
+            }
+        }
+        auto o0 = so_base + dv0 * Dk;
+        auto o1 = so_base + dv1 * Dk;
+        for (int i = 0; i < NK; ++i) {
+            o0[i] = st0[i];
+            o1[i] = st1[i];
+        }
+"""
+
+
+_MEGA_REPLAY_PARTS = {
+    "__REPLAY_DECL__": _MEGA_REPLAY_DECL,
+    "__REPLAY_LOAD__": _MEGA_REPLAY_LOAD,
+    "__REPLAY_OUT_BASE__": _MEGA_REPLAY_OUT_BASE,
+    "__REPLAY_STEP__": _MEGA_REPLAY_STEP,
+}
+
+
+def _mega_kernel(replay: bool, eps: float):
+    key = ("mega", replay, float(eps))
+    kernel = _KERNELS.get(key)
+    if kernel is not None:
+        return kernel
+    inputs = ["state_in", "A_log", "dt_bias"]
+    outputs = ["out", "xs"]
+    body = _MEGA_BODY
+    for marker, part in _MEGA_REPLAY_PARTS.items():
+        body = body.replace(marker, part if replay else "")
+    if replay:
+        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
+        outputs.append("state_out")
+    inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
+    body = body.replace("SIGMOID_EXP", _sigmoid_exp()).replace(
+        "EPS", f"{float(eps)!r}f"
+    )
+    name = (
+        "omlx_gdn_verify_mega"
+        + ("_replay" if replay else "")
+        + "_eps"
+        + f"{eps:.0e}".replace("-", "m")
+    )
+    kernel = mx.fast.metal_kernel(
+        name=name,
+        input_names=inputs,
+        output_names=outputs,
+        source=body,
+        header=_HELPERS,
+    )
+    _KERNELS[key] = kernel
+    return kernel
+
+
 def _norm_gate_kernel(eps: float):
     key = ("norm_gate", float(eps))
     kernel = _KERNELS.get(key)
@@ -638,6 +872,21 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         template.append(("P", rows[0].shape[1]))
         output_shapes.append(base.shape)
         output_dtypes.append(mx.float32)
+    if length <= 16 and get_apple_gpu_generation() >= 17:
+        width = geo["Hv"] * geo["Dv"]
+        out, sums, *final = _mega_kernel(replay, layer.norm.eps)(
+            inputs=inputs + [q, k, v, a, b, z, layer.norm.weight],
+            template=template,
+            grid=(32, 8, batch * geo["Hv"]),
+            threadgroup=(32, 8, 1),
+            output_shapes=[(batch, length, width), (batch * length, width // 64)]
+            + output_shapes[1:],
+            output_dtypes=[q.dtype, mx.float32] + output_dtypes[1:],
+        )
+        qwen35_verify_qmm.register_group_sums(out, sums)
+        start = final[0] if replay else state
+        record_block(cache, 1, layer, start, (k, v, a, b), length)
+        return out
     inputs += [q, k, v, a, b]
     outs = _kernel(True, replay)(
         inputs=inputs,

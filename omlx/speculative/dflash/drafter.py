@@ -19,7 +19,9 @@ from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, tree_verify, variants
 
 # Finished requests whose drafter context stays available for prefix hits.
-_KEPT_REQUESTS = 8
+_KEPT_REQUESTS = 32
+_KEPT_QUANT_BITS = 4
+_KEPT_QUANT_GROUP_SIZE = 64
 # Released rows waiting for the scheduler to name their tokens.
 _RELEASED_ROWS = 32
 
@@ -59,8 +61,9 @@ class _KeptContext:
     """Projected context of a finished request, for its prefix-cache hits."""
 
     tokens: list[int]
-    context: mx.array
+    context: mx.array | tuple[mx.array, mx.array, mx.array]
     end: int
+    dtype: mx.Dtype
 
 
 @dataclass
@@ -306,13 +309,31 @@ class DFlashDrafter:
         prefix = list(prompt_tokens[:cached])
         for key in reversed(self._kept):
             kept = self._kept[key]
-            start = kept.end - int(kept.context.shape[1])
+            ctx_len = (
+                int(kept.context[0].shape[1])
+                if isinstance(kept.context, tuple)
+                else int(kept.context.shape[1])
+            )
+            start = kept.end - ctx_len
             if not start < cached <= kept.end or kept.tokens[:cached] != prefix:
                 continue
             take = min(self.ring_slots, cached - start)
             offset = cached - start
+            if isinstance(kept.context, tuple):
+                w, s, b = kept.context
+                sl = slice(offset - take, offset)
+                restored_ctx = mx.dequantize(
+                    w[:, sl],
+                    s[:, sl],
+                    b[:, sl],
+                    group_size=_KEPT_QUANT_GROUP_SIZE,
+                    bits=_KEPT_QUANT_BITS,
+                    dtype=kept.dtype,
+                )
+            else:
+                restored_ctx = kept.context[:, offset - take : offset]
             self._request_restored[request_id] = (
-                kept.context[:, offset - take : offset],
+                restored_ctx,
                 cached - take,
             )
             self._kept.move_to_end(key)
@@ -362,12 +383,22 @@ class DFlashDrafter:
         context = history[0] if len(history) == 1 else mx.concatenate(history, axis=1)
         if int(context.shape[1]) > self.ring_slots:
             context = mx.contiguous(context[:, -self.ring_slots :])
-        # A lazy view would keep the full history or batch buffer alive.
-        mx.async_eval(context)
+        ctx_dtype = context.dtype
+        if int(context.shape[-1]) % _KEPT_QUANT_GROUP_SIZE == 0:
+            stored: mx.array | tuple[mx.array, mx.array, mx.array] = mx.quantize(
+                context,
+                group_size=_KEPT_QUANT_GROUP_SIZE,
+                bits=_KEPT_QUANT_BITS,
+            )
+            mx.async_eval(*stored)
+        else:
+            stored = context
+            mx.async_eval(stored)
         self._kept[request_id] = _KeptContext(
             tokens=list(tokens[:end]),
-            context=context,
+            context=stored,
             end=end,
+            dtype=ctx_dtype,
         )
         while len(self._kept) > _KEPT_REQUESTS:
             self._kept.popitem(last=False)
@@ -434,6 +465,26 @@ class DFlashDrafter:
         row = self._rows.get(uid)
         return 0 if row is None else row.fed
 
+    def _tree_size(self, gen_batches, samplers) -> int:
+        size = qwen35_tree_verify.select_tree_size(
+            max(len(samplers), len(self._rows))
+        )
+        if (
+            size >= 2
+            and self.kind == "dflash2"
+            and samplers
+            and all(
+                gb is not None
+                and bg._proc_list(gb) is None
+                and qwen35_tree_verify.model_supports_tree_verify(gb.model)
+                and tree_verify.tree_sampler_supported(sampler)
+                for gb, sampler in zip(gen_batches, samplers)
+            )
+            and qwen35_tree_verify.ensure_tree_verify_patches()
+        ):
+            return size
+        return 0
+
     def draft(self, jobs: Sequence[tuple]) -> None:
         """Draft the next block for every job after its cycle committed.
 
@@ -463,28 +514,13 @@ class DFlashDrafter:
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
             rows.append((state, row, context, anchor, sampler))
-        tree_size = qwen35_tree_verify.select_tree_size(
-            max(len(rows), len(self._rows))
-        )
-        use_tree = (
-            tree_size >= 2
-            and self.kind == "dflash2"
-            and bool(jobs)
-            and all(
-                gb is not None
-                and bg._proc_list(gb) is None
-                and qwen35_tree_verify.model_supports_tree_verify(gb.model)
-                and tree_verify.tree_sampler_supported(sampler)
-                for (gb, *_), (*_, sampler) in zip(jobs, rows)
-            )
-            and qwen35_tree_verify.ensure_tree_verify_patches()
-        )
+        tree_size = self._tree_size([job[0] for job in jobs], [r[4] for r in rows])
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
         started = time.perf_counter()
         set_verify_qmm_armed(True)
         try:
-            proposals = self._draft_batched(rows, tree_size=tree_size if use_tree else 0)
+            proposals = self._draft_batched(rows, tree_size=tree_size)
         finally:
             set_verify_qmm_armed(False)
         for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
@@ -509,48 +545,7 @@ class DFlashDrafter:
         drafts while the host settles the cycle; ``adopt_predraft`` then keeps
         the block if the host commits the same count.
         """
-        if not captured:
-            return False
-        row = self._row(state.uid)
-        if row.restored is not None:
-            return False
-        unfed = row.pending_len
-        context = mx.concatenate([*row.pending, _concat_captured(captured)], axis=1)
-        if int(context.shape[1]) > self.ring_slots:
-            return False
-        sampler = None
-        if gen_batch is not None and not bg._is_greedy(gen_batch):
-            sampler = bg._resolve_draft_sampler(gen_batch, state)
-        tree_size = qwen35_tree_verify.select_tree_size(max(1, len(self._rows)))
-        use_tree = (
-            tree_size >= 2
-            and self.kind == "dflash2"
-            and gen_batch is not None
-            and bg._proc_list(gen_batch) is None
-            and qwen35_tree_verify.model_supports_tree_verify(gen_batch.model)
-            and tree_verify.tree_sampler_supported(sampler)
-            and qwen35_tree_verify.ensure_tree_verify_patches()
-        )
-        set_verify_qmm_armed(True)
-        try:
-            proposals = self._draft_batched(
-                [(state, row, context, anchor.reshape(1).astype(mx.int32), sampler)],
-                counts=[count.reshape(1) + unfed],
-                commit=False,
-                tree_size=tree_size if use_tree else 0,
-            )
-        finally:
-            set_verify_qmm_armed(False)
-        self._predraft.unfed = [unfed]
-        tokens, accept_lps = proposals[0]
-        if isinstance(tokens, list):
-            # The controller picks the next depth after this cycle. Start the
-            # positions its current depth needs; adopting evaluates the rest
-            # only if it asks for more.
-            count = self._proposal_count(state)
-            tokens, accept_lps = tokens[:count], accept_lps[:count]
-        mx.async_eval(tokens, *selection.q_arrays(accept_lps))
-        return True
+        return self.predraft_batch([(gen_batch, state, captured, count, anchor)])
 
     def extend_context(self, state, captured) -> None:
         """Queue committed rows as context without drafting a block."""
@@ -558,20 +553,83 @@ class DFlashDrafter:
 
     def adopt_predraft(self, state, count: int) -> None:
         """Commit the queued block: ``count`` verify rows entered the context."""
+        self.adopt_predraft_batch([state], [count])
+
+    def predraft_batch(
+        self, items: Sequence[tuple]
+    ) -> bool:
+        """Queue the next block for a multi-row cohort before host sync."""
+        if not items:
+            return False
+        draft_rows = []
+        counts = []
+        unfed_list = []
+        for gen_batch, state, captured, count, anchor in items:
+            if not captured:
+                return False
+            row = self._row(state.uid)
+            if row.restored is not None:
+                return False
+            unfed = row.pending_len
+            context = mx.concatenate(
+                [*row.pending, _concat_captured(captured)], axis=1
+            )
+            if int(context.shape[1]) > self.ring_slots:
+                return False
+            sampler = None
+            if gen_batch is not None and not bg._is_greedy(gen_batch):
+                sampler = bg._resolve_draft_sampler(gen_batch, state)
+            draft_rows.append(
+                (state, row, context, anchor.reshape(1).astype(mx.int32), sampler)
+            )
+            counts.append(count.reshape(1) + unfed)
+            unfed_list.append(unfed)
+        set_verify_qmm_armed(True)
+        try:
+            proposals = self._draft_batched(
+                draft_rows,
+                counts=counts,
+                commit=False,
+                tree_size=self._tree_size(
+                    [item[0] for item in items], [r[4] for r in draft_rows]
+                ),
+            )
+        finally:
+            set_verify_qmm_armed(False)
+        self._predraft.unfed = unfed_list
+        to_eval = []
+        for (state, *_), (tokens, accept_lps) in zip(draft_rows, proposals):
+            if isinstance(tokens, list):
+                n = self._proposal_count(state)
+                tokens, accept_lps = tokens[:n], accept_lps[:n]
+            to_eval.append(tokens)
+            to_eval.extend(selection.q_arrays(accept_lps))
+        mx.async_eval(*to_eval)
+        return True
+
+    def adopt_predraft_batch(
+        self, states: Sequence[Any], counts: Sequence[int]
+    ) -> None:
+        """Commit a queued multi-row predraft block."""
         pre = self._predraft
         self._predraft = None
         cohort = self._cohort
         if pre is None or cohort is None or cohort.uids != pre.uids:
             raise RuntimeError("DFlash predraft does not match the drafting cohort")
+        if len(states) != len(pre.uids):
+            raise RuntimeError("DFlash predraft batch size mismatch")
         cohort.keys, cohort.values, cohort.pos = pre.keys, pre.values, pre.pos
-        row = self._row(state.uid)
-        row.fed = pre.bases[0] + pre.unfed[0] + int(count)
-        self._take_pending(row)
-        if row.end is not None:
-            row.end += int(count)
-        self._remember(row, pre.contexts[0][:, : pre.unfed[0] + int(count)])
-        tokens, accept_lps = pre.proposals[0]
-        self._commit_proposals(state, tokens, accept_lps)
+        for idx, (state, count) in enumerate(zip(states, counts)):
+            row = self._row(state.uid)
+            row.fed = pre.bases[idx] + pre.unfed[idx] + int(count)
+            self._take_pending(row)
+            if row.end is not None:
+                row.end += int(count)
+            self._remember(
+                row, pre.contexts[idx][:, : pre.unfed[idx] + int(count)]
+            )
+            tokens, accept_lps = pre.proposals[idx]
+            self._commit_proposals(state, tokens, accept_lps)
 
     def discard_predraft(self) -> None:
         self._predraft = None
