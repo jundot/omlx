@@ -25,6 +25,48 @@ import mlx.core as mx
 from omlx.scheduler import Scheduler
 
 
+class ArraysCache:
+    """Sliding-window cache shape: K/V are views into a growth buffer.
+
+    The real sliding visits write each chunk into a ``kept + window`` row
+    buffer and publish ``state`` as slice views of it, so a shared view
+    pins every growth row.
+    """
+
+    def __init__(self, window: int = 4, rows: int = 12):
+        self._buf_k = mx.arange(rows * 4, dtype=mx.float32).reshape(1, 2, rows, 2)
+        self._buf_v = mx.arange(rows * 4, dtype=mx.float32).reshape(1, 2, rows, 2)
+        self.offset = window
+
+    @property
+    def cache(self):
+        return [
+            self._buf_k[:, :, : self.offset, :],
+            self._buf_v[:, :, : self.offset, :],
+        ]
+
+    @property
+    def meta_state(self):
+        return ()
+
+
+class SizedArraysCache:
+    """Arrays-family layer whose slots are already owned, contiguous arrays."""
+
+    def __init__(self, seq_len: int = 4):
+        self.keys = mx.zeros((1, 2, seq_len, 2))
+        self.values = mx.zeros((1, 2, seq_len, 2))
+        self.offset = seq_len
+
+    @property
+    def cache(self):
+        return [self.keys, self.values]
+
+    @property
+    def meta_state(self):
+        return ()
+
+
 class _Cache:
     """Minimal sliceable cache, like mlx_lm's KVCache."""
 
@@ -115,3 +157,37 @@ def test_prefill_snapshot_extraction_still_evaluates_leaves():
     # mx.eval() on the leaves means reading them needs no further evaluation.
     assert keys.shape == (1, 1, 3, 2)
     assert values.shape == (1, 1, 3, 2)
+
+def test_prefill_snapshot_owns_sliding_window_slices():
+    """A boundary snapshot must not pin a sliding visit's growth buffer.
+
+    The snapshot used to share the view into the kept+window buffer, so each
+    in-memory snapshot held ~3x the reachable window alive (#5767). It owns
+    only the slice now, which is also what the SSD store serializes.
+    """
+    stub = _stub()
+    cache = ArraysCache(window=4, rows=12)
+    result = Scheduler._extract_prefill_snapshot_states(stub, [cache])
+    assert result is not None
+    _, extracted = result
+    state = extracted[0]["state"]
+    assert isinstance(state, tuple) and len(state) == 2
+    import numpy as np
+
+    assert np.asarray(state[0]).flags["C_CONTIGUOUS"]
+    assert np.asarray(state[1]).flags["C_CONTIGUOUS"]
+    assert bool(mx.array_equal(state[0], cache.cache[0]))
+    assert bool(mx.array_equal(state[1], cache.cache[1]))
+
+
+def test_prefill_snapshot_keeps_owned_arrays_slots():
+    """An already-owned 4-D K/V pair survives extraction unchanged."""
+    stub = _stub()
+    cache = SizedArraysCache()
+    result = Scheduler._extract_prefill_snapshot_states(stub, [cache])
+    assert result is not None
+    _, extracted = result
+    state = extracted[0]["state"]
+    assert bool(mx.array_equal(state[0], cache.keys))
+    assert bool(mx.array_equal(state[1], cache.values))
+

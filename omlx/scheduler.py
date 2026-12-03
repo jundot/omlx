@@ -9745,6 +9745,24 @@ class Scheduler:
                     layer_state["meta_state"] = _copy_containers(
                         layer_state.get("meta_state")
                     )
+                    # Sliding visits publish K/V as slice views into a
+                    # kept+window growth buffer; sharing the view pins the
+                    # whole buffer under every boundary snapshot. Own just
+                    # the slice: mx.contiguous on a view copies its span and
+                    # on an owned array is a no-op.
+                    state = layer_state["state"]
+                    if (
+                        CacheTypeRegistry is not None
+                        and CacheTypeRegistry.is_arrays_family(
+                            str(layer_state.get("class_name") or "")
+                        )
+                        and isinstance(state, (list, tuple))
+                        and len(state) >= 2
+                        and getattr(state[0], "ndim", 0) == 4
+                        and getattr(state[1], "shape", None) == state[0].shape
+                    ):
+                        owned = [mx.contiguous(state[0]), mx.contiguous(state[1])]
+                        layer_state["state"] = type(state)(owned + list(state[2:]))
                 # Walk with an explicit stack rather than a recursive nested
                 # function. A recursive closure holds itself through its own
                 # cell, so the closure — and everything else it captured —
