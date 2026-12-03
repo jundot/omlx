@@ -5491,12 +5491,13 @@ async def create_chat_completion(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text) if output.text else ""
-            prompt_opened = _chat_prompt_opens_thinking(engine, messages, chat_kwargs)
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
-                start_in_thinking=prompt_opened,
+                start_in_thinking=_chat_prompt_opens_thinking(
+                    engine, messages, chat_kwargs
+                ),
             )
             cleaned_thinking = sanitize_tool_call_markup(
                 thinking_content, engine.tokenizer
@@ -5522,7 +5523,9 @@ async def create_chat_completion(
                     output,
                     engine.tokenizer,
                     tools_for_template,
-                    start_in_thinking=prompt_opened,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -8323,12 +8326,13 @@ async def create_anthropic_message(
 
             # Separate thinking from content
             raw_text = clean_special_tokens(output.text) if output.text else ""
-            prompt_opened = _chat_prompt_opens_thinking(engine, messages, chat_kwargs)
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
-                start_in_thinking=prompt_opened,
+                start_in_thinking=_chat_prompt_opens_thinking(
+                    engine, messages, chat_kwargs
+                ),
             )
             cleaned_thinking = sanitize_tool_call_markup(
                 thinking_content, engine.tokenizer
@@ -8354,7 +8358,9 @@ async def create_anthropic_message(
                     output,
                     engine.tokenizer,
                     internal_tools,
-                    start_in_thinking=prompt_opened,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -9152,12 +9158,13 @@ async def create_response(
 
             # Process output text
             raw_text = clean_special_tokens(output.text) if output.text else ""
-            prompt_opened = _chat_prompt_opens_thinking(engine, messages, chat_kwargs)
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
                 truncated=output.finish_reason == "length",
-                start_in_thinking=prompt_opened,
+                start_in_thinking=_chat_prompt_opens_thinking(
+                    engine, messages, chat_kwargs
+                ),
             )
 
             # Parse tool calls
@@ -9183,7 +9190,9 @@ async def create_response(
                     output,
                     engine.tokenizer,
                     tools_for_template,
-                    start_in_thinking=prompt_opened,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
