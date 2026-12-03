@@ -192,3 +192,47 @@ async def test_the_vlm_load_path_runs_the_adapter_after_the_weights_are_resident
         ).start()
 
     assert calls == ["materialize", "adapter"]
+
+
+async def test_a_stock_load_still_reaches_the_adapter_hook(tmp_path, monkeypatch):
+    """Given a qwen4_exp load with the adapter left off, When the VLM engine
+    finishes loading, Then the hook still runs and the model keeps its stock
+    forward."""
+    import mlx_vlm.utils as vlm_utils
+
+    from omlx.engine import vlm as vlm_module
+    from omlx.engine.vlm import VLMBatchedEngine
+    from omlx.utils import model_loading
+
+    calls = []
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8"
+    )
+    model = SimpleNamespace(
+        args=SimpleNamespace(model_type="qwen4_exp"),
+        named_modules=lambda: [],
+        modules=lambda: [],
+    )
+    monkeypatch.setattr(vlm_utils, "load", lambda *args, **kwargs: (model, None))
+    monkeypatch.setattr(vlm_module, "_patch_video_processor_bug", lambda: None)
+    monkeypatch.setattr(vlm_module, "apply_pixtral_torch_free_patch", lambda: None)
+    monkeypatch.setattr(model_loading, "materialize_lazy_state", lambda model: None)
+    monkeypatch.setattr(model_loading, "apply_activation_fp16", lambda *args: None)
+    monkeypatch.setattr(model_loading, "maybe_apply_pre_load_patches", lambda *a, **k: None)
+    monkeypatch.setattr(
+        model_loading, "maybe_load_custom_quantization", lambda *a, **k: None
+    )
+
+    def apply_adapter(model, settings):
+        calls.append("adapter")
+        raise RuntimeError("stop after the adapter")
+
+    monkeypatch.setattr(vlm_module, "apply_qwen4_loop_adapter", apply_adapter)
+
+    settings = SimpleNamespace(loop_adapter_enabled=False, loop_adapter_path=None)
+    with pytest.raises(RuntimeError, match="stop after the adapter"):
+        await VLMBatchedEngine(
+            model_name=str(tmp_path), model_settings=settings
+        ).start()
+
+    assert calls == ["adapter"]

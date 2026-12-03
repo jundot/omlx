@@ -487,6 +487,44 @@ def test_qwen4_wide_decode_is_a_qwen4_acceleration_setting():
     assert "modal.model_settings.qwen4_gdn_decode_wide_proj_hint" in catalog
 
 
+def test_loop_adapter_settings_are_gated_to_qwen4_exp():
+    """The native loop host only exists for qwen4_exp, so the modal hides the
+    toggle for every other family and sends the pair only while it shows."""
+    html = _model_settings_template()
+    section = _section(
+        html,
+        "<!-- Looped-Qwen3.8 recurrent-depth adapter (qwen4_exp only) -->",
+        "<!-- SpecPrefill -->",
+    )
+    assert "x-if=\"selectedModel?.config_model_type === 'qwen4_exp'\"" in section
+    assert "modelSettings.loop_adapter_enabled" in section
+    # The checkpoint path only appears once the feature is on.
+    assert 'x-show="modelSettings.loop_adapter_enabled"' in section
+    assert "modelSettings.loop_adapter_path" in section
+
+    js = _dashboard_script()
+    assert "loop_adapter_enabled: s.loop_adapter_enabled === true," in js
+    assert "loop_adapter_enabled: !!ms.loop_adapter_enabled," in js
+    gate = js.split("loop_adapter_path: ms.loop_adapter_enabled", 1)[1]
+    assert "(ms.loop_adapter_path || null)" in gate.split("\n", 2)[1]
+
+
+def test_loop_adapter_i18n_keys_exist_in_every_locale():
+    root = Path(__file__).resolve().parents[1]
+    i18n_dir = root / "omlx_web/i18n"
+    keys = {
+        "modal.model_settings.loop_adapter",
+        "modal.model_settings.loop_adapter_hint",
+        "modal.model_settings.loop_adapter_path",
+        "modal.model_settings.loop_adapter_path_hint",
+        "modal.model_settings.loop_adapter_path_required",
+    }
+    for path in sorted(i18n_dir.glob("*.json")):
+        catalog = json.loads(path.read_text())
+        missing = keys - set(catalog)
+        assert not missing, f"{path.name} is missing {sorted(missing)}"
+
+
 def test_oq_a8_offers_no_kernel_choice():
     """The tile is not a user-facing choice: the dispatcher picks it per bit
     width from a measured default, so the modal exposes only the toggle and

@@ -2372,6 +2372,8 @@
                     lora_adapter: isDiffusion ? '' : (s.lora_adapter || ''),
                     loopcd_enabled: s.loopcd_enabled === true,
                     loopcd_skip_thinking: s.loopcd_skip_thinking === true,
+                    loop_adapter_enabled: s.loop_adapter_enabled === true,
+                    loop_adapter_path: s.loop_adapter_path || '',
                     ctKwargEntries,
                     is_diffusion_model: isDiffusion,
                     external_engine: s.external_engine || '',
@@ -3753,6 +3755,10 @@
                     lora_adapter: ms.lora_adapter || null,
                     loopcd_enabled: !!ms.loopcd_enabled,
                     loopcd_skip_thinking: !!ms.loopcd_skip_thinking,
+                    loop_adapter_enabled: !!ms.loop_adapter_enabled,
+                    loop_adapter_path: ms.loop_adapter_enabled
+                        ? (ms.loop_adapter_path || null)
+                        : null,
                     trust_remote_code: ms.trust_remote_code,
                     external_engine: ms.external_engine || null,
                 };

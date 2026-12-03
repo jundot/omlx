@@ -1787,6 +1787,36 @@
                                 </div>
                             </div>
                         </template>
+                        <!-- Looped-Qwen3.8 recurrent-depth adapter (qwen4_exp only) -->
+                        <template x-if="selectedModel?.config_model_type === 'qwen4_exp'">
+                            <div class="px-4 py-3.5 space-y-3">
+                                <div class="flex items-start justify-between gap-3">
+                                    <div class="min-w-0">
+                                        <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.loop_adapter') }}</span>
+                                        <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.loop_adapter_hint') }}</p>
+                                    </div>
+                                    <button type="button" @click="modelSettings.loop_adapter_enabled = !modelSettings.loop_adapter_enabled"
+                                            :class="modelSettings.loop_adapter_enabled ? 'bg-black' : 'bg-neutral-200'"
+                                            role="switch"
+                                            :aria-checked="modelSettings.loop_adapter_enabled ? 'true' : 'false'"
+                                            class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                        <span :class="modelSettings.loop_adapter_enabled ? 'translate-x-5' : 'translate-x-0'"
+                                              class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                    </button>
+                                </div>
+                                <div x-show="modelSettings.loop_adapter_enabled" x-transition class="space-y-2 pt-1">
+                                    <label class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-6">
+                                        <span class="min-w-0">
+                                            <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.loop_adapter_path') }}</span>
+                                            <span class="block text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.loop_adapter_path_hint') }}</span>
+                                        </span>
+                                        <input type="text" x-model="modelSettings.loop_adapter_path" placeholder="/path/to/ckpt_final.safetensors"
+                                               class="{{ ms_field }} font-mono text-xs">
+                                    </label>
+                                    <p x-show="!modelSettings.loop_adapter_path" class="text-xs text-amber-700">{{ t('modal.model_settings.loop_adapter_path_required') }}</p>
+                                </div>
+                            </div>
+                        </template>
 
                         <!-- SpecPrefill -->
                         <div class="px-4 py-3.5 space-y-3">
