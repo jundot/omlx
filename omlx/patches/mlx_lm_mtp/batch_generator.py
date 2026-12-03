@@ -1775,6 +1775,12 @@ def _accept_lp_for(sampler, lp):
         apply_top_p_top_k,
     )
 
+    fused_density = getattr(sampler, "_mtp_sampling_density", None)
+    if callable(fused_density):
+        top_k = int(getattr(sampler, "top_k", 0) or 0)
+        if 0 < top_k < lp.shape[-1]:
+            return fused_density(lp)
+
     temp = float(getattr(sampler, "temp", 0.0) or 0.0)
     if temp == 0.0:
         # Greedy / unknown sampler — raw lp is the acceptance distribution.

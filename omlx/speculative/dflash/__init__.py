@@ -271,7 +271,9 @@ def load_dflash_drafter(
             quant_group_size,
         )
     apply_partial_rope(model, config)
-    mask_path = local / "mask_embedding.pt"
+    mask_path = local / "mask_embedding.safetensors"
+    if not mask_path.is_file():
+        mask_path = local / "mask_embedding.pt"
     mask_embedding = (
         load_mask_embedding(mask_path, int(config["hidden_size"]))
         if mask_path.is_file()

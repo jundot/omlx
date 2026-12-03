@@ -777,6 +777,15 @@ def test_mimo_mask_embedding_loads_for_another_thread(tmp_path):
     assert (mask.astype(mx.float32) + 1).tolist() == (values + 1).tolist()
 
 
+def test_mask_embedding_loads_from_safetensors(tmp_path):
+    values = mx.arange(HIDDEN, dtype=mx.float32).reshape(1, HIDDEN)
+    path = tmp_path / "mask_embedding.safetensors"
+    mx.save_safetensors(str(path), {"mask_embedding": values})
+    mask = variants.load_mask_embedding(path, HIDDEN)
+    assert mask.dtype == mx.bfloat16
+    assert mask.tolist() == values.reshape(HIDDEN).tolist()
+
+
 def test_prefill_capture_accepts_bound_prefill_of_the_model():
     class Model:
         def _omlx_prefill(self, *args, **kwargs):
