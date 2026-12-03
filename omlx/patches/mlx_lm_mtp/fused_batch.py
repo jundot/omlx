@@ -20,8 +20,6 @@ except ImportError:
     vlm_cache = None
     SpeculativeCacheTransaction = ()
 
-from omlx.utils.sampling import fused_topk_logprobs
-
 from . import batch_generator as bg
 from . import batched_head
 
@@ -415,39 +413,19 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
         samplers = [bg._resolve_sampler(row) for _, row, _ in rows]
-        sparse_ks = [bg._sparse_top_k(sampler) for sampler in samplers]
-        if all(k > 0 for k in sparse_ks) and len(set(sparse_ks)) == 1:
-            all_ids, all_vals = fused_topk_logprobs(logits, sparse_ks[0], normalize=True)
-            lps = [None] * len(rows)
-            packets = mx.stack(
-                [
-                    bg._stochastic_verify_from_topk(
-                        samplers[index],
-                        all_ids[index],
-                        all_vals[index],
-                        state.drafts,
-                        state.draft_accept_lps,
-                    )
-                    for index, (_, _, state) in enumerate(rows)
-                ]
-            )
-            host_arr = mx.concatenate(
-                [packets, mx.ones((len(rows), 1), dtype=mx.int32)], axis=1
-            )
-        else:
-            lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
-            host_arr = mx.stack(
-                [
-                    bg._verify_stochastic(
-                        samplers[index],
-                        lps[index],
-                        state.drafts,
-                        state.draft_accept_lps,
-                        allow_nucleus=not can_batch_predraft,
-                    )
-                    for index, (_, _, state) in enumerate(rows)
-                ]
-            )
+        lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
+        host_arr = mx.stack(
+            [
+                bg._verify_stochastic(
+                    samplers[index],
+                    lps[index],
+                    state.drafts,
+                    state.draft_accept_lps,
+                    allow_nucleus=not can_batch_predraft,
+                )
+                for index, (_, _, state) in enumerate(rows)
+            ]
+        )
         if can_batch_predraft:
             m_arr = host_arr[:, :1]
             anchors = mx.where(

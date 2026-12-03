@@ -1815,7 +1815,7 @@ def _sample_draft_with_logprobs(sampler, lp):
     return sampler(lp), _accept_lp_for(sampler, lp)
 
 
-def _sample_draft_sparse(sampler, lp, top_k: int, *, normalize: bool = False):
+def _sample_draft_sparse(sampler, lp, top_k: int):
     """``sample_with_logprobs`` on the ``top_k`` support only.
 
     Returns the token, the candidate ids and their draft log-densities. The
@@ -1826,7 +1826,7 @@ def _sample_draft_sparse(sampler, lp, top_k: int, *, normalize: bool = False):
 
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids, vals = fused_topk_logprobs(lp, top_k, normalize=normalize)
+    ids, vals = fused_topk_logprobs(lp, top_k, normalize=False)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
@@ -4306,24 +4306,27 @@ def _sparse_top_k(sampler) -> int:
     return top_k
 
 
-def _stochastic_verify_from_topk(sampler, ids, vals, drafts, draft_accept_lps):
+def _stochastic_verify_tokens_sparse(
+    sampler, combined_lp, drafts, draft_accept_lps, top_k, *, normalize: bool = False
+):
+    """``_stochastic_verify_tokens`` on the target's top-k support only.
+
+    With a top-k filter the target density p is zero outside its top-k
+    tokens, and so are the residual max(p - q, 0) and the bonus draw. Only the
+    draft densities q are read at the needed ids, so no vocab-wide op runs
+    after the top-k selection. The sampled distributions are unchanged.
+    """
     import mlx.core as mx
 
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
+    ids, vals = fused_topk_logprobs(combined_lp, top_k, normalize=normalize)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
     scaled = vals * (1.0 / temp)
-    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)  # (k+1, top_k)
     return _verify_on_support(ids, logp, drafts, draft_accept_lps)
-
-
-def _stochastic_verify_tokens_sparse(
-    sampler, combined_lp, drafts, draft_accept_lps, top_k, *, normalize: bool = False
-):
-    ids, vals = fused_topk_logprobs(combined_lp, top_k, normalize=normalize)
-    return _stochastic_verify_from_topk(sampler, ids, vals, drafts, draft_accept_lps)
 
 
 def _verify_on_support(ids, logp, drafts, draft_accept_lps):

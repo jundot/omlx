@@ -203,6 +203,7 @@ _TOPK_STAGE2_SOURCE = """
                 }
             }
             log_z = (gm > -INFINITY && gs > 0.0f) ? (gm + log(gs)) : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         for (int r = 0; r < n_sel; ++r) {
