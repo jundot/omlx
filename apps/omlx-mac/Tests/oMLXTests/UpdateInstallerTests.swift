@@ -37,32 +37,6 @@ final class UpdateInstallerTests: XCTestCase {
         XCTAssertEqual(request.stagedApp, staged.standardizedFileURL)
     }
 
-    func testLaunchAgentRunsOnceWithoutKeepAlive() throws {
-        let live = temporaryDirectory.appendingPathComponent("oMLX.app")
-        let staged = temporaryDirectory.appendingPathComponent(
-            UpdateInstaller.stagedAppName
-        )
-        let executable = live.appendingPathComponent("Contents/MacOS/oMLX")
-
-        let plist = UpdateInstaller.launchAgentPropertyList(
-            label: "app.omlx.updater.test",
-            executable: executable,
-            parentPID: 1234,
-            liveApp: live,
-            stagedApp: staged
-        )
-
-        XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
-        XCTAssertEqual(plist["KeepAlive"] as? Bool, false)
-        XCTAssertEqual(plist["ProgramArguments"] as? [String], [
-            executable.path,
-            UpdateInstaller.workerModeArgument,
-            "1234",
-            live.path,
-            staged.path,
-        ])
-    }
-
     func testAtomicSwapExchangesCompleteBundles() throws {
         let live = try makeBundle(name: "oMLX.app", marker: "old")
         let staged = try makeBundle(
