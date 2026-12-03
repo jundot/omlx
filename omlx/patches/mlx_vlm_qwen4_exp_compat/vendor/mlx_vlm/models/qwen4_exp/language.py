@@ -4162,6 +4162,7 @@ class ShardedEmbedding(nn.Module):
                 layout = self._uniform_dense_layout()
             self._window_layout = layout
             self._window_offsets = {}
+            self._bound_shards = {}
         if (
             not layout
             or not indices.size
@@ -4181,28 +4182,13 @@ class ShardedEmbedding(nn.Module):
         columns = mx.contiguous(
             indices.reshape(rows, len(column_ranges)).astype(mx.int64).T
         )
-        offset_arrays = self._window_offsets
-        bound = getattr(self, "_bound_shards", None)
-        if bound is None:
-            bound = self._bound_shards = {}
         if layout[0] == "dense":
             weight_dtype = layout[1]
             gathered_cols = []
             for column, (start, stop) in enumerate(windows):
-                views = []
-                for index in range(start, stop):
-                    shard = self.shards[index]
-                    entry = bound.get(index)
-                    if entry is None or entry[0] is not shard.weight:
-                        entry = bound[index] = (shard.weight, _bound_rows(shard.weight))
-                    views.append(entry[1])
-                offsets = offset_arrays.get((start, stop))
-                if offsets is None:
-                    offsets = offset_arrays[start, stop] = mx.array(
-                        self.shard_offsets[start : stop + 1], dtype=mx.int64
-                    )
+                views, offsets = self._window_operands(start, stop, ("weight",))
                 gathered = _dense_shard_gather_kernel(stop - start)(
-                    inputs=[columns[column], offsets, *views],
+                    inputs=[columns[column], offsets, *(view[0] for view in views)],
                     template=[("T", weight_dtype), ("DIMS", self.dims)],
                     grid=(rows, 1, 1),
                     threadgroup=(min(rows, 64), 1, 1),
@@ -4219,21 +4205,9 @@ class ShardedEmbedding(nn.Module):
         first = self.shards[0]
         packed, scales, biases = [], [], []
         for column, (start, stop) in enumerate(windows):
-            views = []
-            for index in range(start, stop):
-                shard = self.shards[index]
-                entry = bound.get(index)
-                if entry is None or entry[0] is not shard.weight:
-                    entry = bound[index] = (
-                        shard.weight,
-                        *(_bound_rows(a) for a in (shard.weight, shard.scales, shard.biases)),
-                    )
-                views.append(entry[1:])
-            offsets = offset_arrays.get((start, stop))
-            if offsets is None:
-                offsets = offset_arrays[start, stop] = mx.array(
-                    self.shard_offsets[start : stop + 1], dtype=mx.int64
-                )
+            views, offsets = self._window_operands(
+                start, stop, ("weight", "scales", "biases")
+            )
             gathered = _shard_gather_kernel(stop - start)(
                 inputs=[
                     columns[column],
@@ -4264,6 +4238,25 @@ class ShardedEmbedding(nn.Module):
             mode=first.mode,
         )
         return values.reshape(*indices.shape, self.dims)
+
+    def _window_operands(self, start: int, stop: int, names: tuple[str, ...]):
+        bound = self._bound_shards
+        views = []
+        for index in range(start, stop):
+            shard = self.shards[index]
+            entry = bound.get(index)
+            if entry is None or entry[0] is not shard.weight:
+                entry = bound[index] = (
+                    shard.weight,
+                    *(_bound_rows(getattr(shard, name)) for name in names),
+                )
+            views.append(entry[1:])
+        offsets = self._window_offsets.get((start, stop))
+        if offsets is None:
+            offsets = self._window_offsets[start, stop] = mx.array(
+                self.shard_offsets[start : stop + 1], dtype=mx.int64
+            )
+        return views, offsets
 
     def _uniform_affine_layout(self) -> tuple[int, int] | bool:
         """(packed words, groups) per row when every shard is an affine
