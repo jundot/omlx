@@ -101,14 +101,23 @@ _FRESH_RESULT_S = 2.0
 _residuals: deque[tuple[float, int]] = deque()
 _last_unreleased: tuple[float, int] = (0.0, 0)
 _residual_lock = threading.Lock()
+_torch_mps_bytes = 0
+
+
+def record_torch_mps_bytes(value: int) -> None:
+    """Record the bytes PyTorch MPS tensors hold, sampled on the PyTorch
+    thread, so :func:`unreleased_graphics_bytes` counts them as live."""
+    global _torch_mps_bytes
+    _torch_mps_bytes = value
 
 
 def unreleased_graphics_bytes(mlx_bytes: int, *, fresh: bool = True) -> int:
     """Freed Metal bytes the kernel footprint still charges.
 
     ``mlx_bytes`` is MLX active + pool, which drops the moment MLX releases a
-    buffer. The recent minimum of graphics footprint minus ``mlx_bytes`` is
-    Metal memory outside MLX; anything above it is pending driver release.
+    buffer; the last recorded PyTorch MPS tensor bytes count as live too. The
+    recent minimum of graphics footprint minus both is other Metal memory;
+    anything above it is pending driver release.
 
     ``fresh=False`` marks a cached, possibly stale MLX sample (the enforcer
     thread must not call MLX): it reuses the last fresh result instead of
@@ -123,7 +132,7 @@ def unreleased_graphics_bytes(mlx_bytes: int, *, fresh: bool = True) -> int:
     graphics = get_graphics_footprint()
     if graphics <= 0:
         return 0
-    residual = graphics - max(0, int(mlx_bytes))
+    residual = graphics - max(0, int(mlx_bytes)) - _torch_mps_bytes
     with _residual_lock:
         _residuals.append((now, residual))
         while _residuals and now - _residuals[0][0] > _RESIDUAL_WINDOW_S:

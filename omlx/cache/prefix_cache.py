@@ -2112,7 +2112,12 @@ class BlockAwarePrefixCache(CacheManager):
 
                 # KVCache: shape (batch, n_kv_heads, seq_len, head_dim) - 4D
                 if len(keys.shape) == 4:
-                    seq_len = keys.shape[2]
+                    handler = CacheTypeRegistry.get_handler_by_class_name(
+                        class_name or cache_type
+                    )
+                    seq_len = keys.shape[2] + handler.start_position(
+                        layer_state.get("meta_state")
+                    )
                     logger.debug(
                         f"Found KVCache at layer {layer_idx} with seq_len={seq_len}"
                     )
@@ -2677,6 +2682,11 @@ class BlockAwarePrefixCache(CacheManager):
                         continue
 
                     keys, values = state
+                    first_row = handler.start_position(layer_state.get("meta_state"))
+                    if start_idx < first_row:
+                        block_slices.append((mx.zeros((1,)), mx.zeros((1,))))
+                        continue
+                    row_start, row_end = start_idx - first_row, end_idx - first_row
 
                     # KV cache shape: (batch, n_kv_heads, seq_len, head_dim)
                     # Slice along seq_len dimension (axis 2)
@@ -2684,11 +2694,11 @@ class BlockAwarePrefixCache(CacheManager):
                         # Handle 3D case (no batch dimension)
                         if hasattr(keys, "shape") and len(keys.shape) == 3:
                             seq_len = keys.shape[1]  # (n_kv_heads, seq_len, head_dim)
-                            actual_end = min(end_idx, seq_len)
-                            if start_idx >= actual_end:
+                            actual_end = min(row_end, seq_len)
+                            if row_start >= actual_end:
                                 continue
-                            keys_slice = keys[:, start_idx:actual_end, :]
-                            values_slice = values[:, start_idx:actual_end, :]
+                            keys_slice = keys[:, row_start:actual_end, :]
+                            values_slice = values[:, row_start:actual_end, :]
                         else:
                             logger.debug(
                                 f"Layer {layer_idx}: unexpected tensor shape for {cache_type_name}"
@@ -2696,18 +2706,18 @@ class BlockAwarePrefixCache(CacheManager):
                             continue
                     else:
                         seq_len = keys.shape[2]
-                        if end_idx > seq_len:
+                        if row_end > seq_len:
                             logger.debug(
                                 f"Block slice [{start_idx}:{end_idx}] exceeds seq_len {seq_len}"
                             )
-                            actual_end = min(end_idx, seq_len)
-                            if start_idx >= actual_end:
+                            actual_end = min(row_end, seq_len)
+                            if row_start >= actual_end:
                                 continue
-                            keys_slice = keys[:, :, start_idx:actual_end, :]
-                            values_slice = values[:, :, start_idx:actual_end, :]
+                            keys_slice = keys[:, :, row_start:actual_end, :]
+                            values_slice = values[:, :, row_start:actual_end, :]
                         else:
-                            keys_slice = keys[:, :, start_idx:end_idx, :]
-                            values_slice = values[:, :, start_idx:end_idx, :]
+                            keys_slice = keys[:, :, row_start:row_end, :]
+                            values_slice = values[:, :, row_start:row_end, :]
 
                     # Detach slices so block-level eviction can free memory
                     block_slices.append(
@@ -4840,6 +4850,7 @@ class BlockAwarePrefixCache(CacheManager):
                 if handler.supports_block_slicing:
                     # Standard concatenation for KVCache
                     concat_state = handler.concatenate_states(layer_states)
+                    concat_state["offset"] = valid_token_count
                     cache = handler.reconstruct_cache(concat_state, meta_state)
                 else:
                     # Non-sliceable cache: use latest state

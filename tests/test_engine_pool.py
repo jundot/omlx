@@ -2368,6 +2368,7 @@ class TestEnginePoolAsync:
             scheduler_config=scheduler_config,
             audio_enabled=False,
             audio_max_seconds=None,
+            transformers=False,
         )
 
     @pytest.mark.asyncio
@@ -2401,6 +2402,7 @@ class TestEnginePoolAsync:
             scheduler_config=pool._scheduler_config,
             audio_enabled=False,
             audio_max_seconds=None,
+            transformers=False,
         )
 
     @pytest.mark.asyncio
