@@ -81,14 +81,14 @@ def test_build_resolves_every_role_when_source_is_complete():
     cfg = _cfg()
     out = build_adapter_weights(_source(cfg), cfg)
     assert set(out.workspace) >= {"norm_s.weight", "entry_a", "g_mix_rem"}
-    assert set(out.mixers) == {"core_steps.0", "core_steps.1"}
-    assert set(out.core_loras) == {"core_steps.0", "core_steps.1"}
+    assert set(out.mixers) == {0, 1}
+    assert set(out.core_loras) == {0, 1}
     assert set(out.coda_loras) == {0, 1}
     # every family the source stores for that step is staged
-    assert set(out.core_loras["core_steps.0"]) == {
+    assert set(out.core_loras[0]) == {
         s.split(".")[-1] for s, _ in GDN_PROJECTIONS + MOE_PROJECTIONS
     }
-    assert set(out.core_loras["core_steps.1"]) == {
+    assert set(out.core_loras[1]) == {
         s.split(".")[-1] for s, _ in ATTENTION_PROJECTIONS + MOE_PROJECTIONS
     }
 
@@ -108,7 +108,7 @@ def test_gdn_reorder_applies_only_to_the_flagged_projection():
     cfg = _cfg()
     src = _source(cfg)
     out = build_adapter_weights(src, cfg)
-    staged = dict(out.core_loras["core_steps.0"], **out.core_loras["core_steps.1"])
+    staged = dict(out.core_loras[0], **out.core_loras[1])
     gdn_name = "out_proj"  # final segment of linear_attn.out_proj
     self_name = "o_proj"   # final segment of self_attn.o_proj (not GDN)
     perm = gdn_tiled_permutation(GDN_IN)
@@ -127,7 +127,7 @@ def test_gdn_reorder_applies_only_to_the_flagged_projection():
 def test_gated_b_eff_fold_uses_caller_pass_and_rem_indices():
     cfg = _cfg()
     out = build_adapter_weights(_source(cfg), cfg)
-    pair = out.core_loras["core_steps.1"]["q_proj"]  # self_attn.q_proj
+    pair = out.core_loras[1]["q_proj"]  # self_attn.q_proj
     p, r = 1, 2
     got = pair.b_eff(cfg.lora_alpha, p, r)
     expected = pair.lora_b * (cfg.lora_alpha / RANK) * (1.0 + pair.pass_delta[p] + pair.rem_delta[r])
@@ -143,3 +143,14 @@ def test_coda_b_eff_is_ungated_rank_scale():
     raw_b = src["coda.0.mlp.shared_expert.down_proj.lora_b"]
     # b_eff is a uniform scale of the raw lora_b (no pass/rem gating in the coda).
     np.testing.assert_allclose(pair.b_eff, raw_b * scale, rtol=1e-6)
+
+
+def test_staged_roles_are_keyed_by_core_step_number_the_host_indexes_by():
+    """Given a built adapter, When the load path maps a step to a model layer,
+    Then the mixer and core keys are the step numbers the coda keys already use,
+    so core_start + step resolves to a layer instead of failing on a tensor name."""
+    cfg = _cfg()
+    out = build_adapter_weights(_source(cfg), cfg)
+    assert set(out.core_loras) == set(out.mixers) == set(out.coda_loras)
+    assert [cfg.core_start + step for step in sorted(out.core_loras)] == [4, 5]
+    assert sorted(out.core_loras)[0] == 0

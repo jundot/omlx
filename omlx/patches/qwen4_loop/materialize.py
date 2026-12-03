@@ -129,11 +129,11 @@ def build_adapter_weights(source, config: LoopConfig) -> LoopAdapterWeights:
     out.workspace = {key: get("workspace_entry." + key) for key in _WORKSPACE_KEYS}
 
     # 2. One cross-pass mixer per core step.
-    for step in spec.core_steps:
-        out.mixers[step] = {key: get(f"{step}.mixer.{key}") for key in _MIXER_KEYS}
+    for step, step_prefix in enumerate(spec.core_steps):
+        out.mixers[step] = {key: get(f"{step_prefix}.mixer.{key}") for key in _MIXER_KEYS}
 
     # 3. Gated core LoRA pairs, per core step, lora_a reordered when flagged.
-    for step, pairs in zip(spec.core_steps, spec.core_loras):
+    for step, (step_prefix, pairs) in enumerate(zip(spec.core_steps, spec.core_loras)):
         staged: dict[str, CoreLoRA] = {}
         for pair in pairs:
             base = pair.prefix  # e.g. "core_steps.0.layer.linear_attn.out_proj"
