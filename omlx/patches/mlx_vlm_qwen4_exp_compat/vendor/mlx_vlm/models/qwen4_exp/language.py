@@ -2481,14 +2481,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
             ):
                 return None
-        elif not (
-            mask is None
-            or (isinstance(mask, str) and mask in ("causal", "left_padded_decode"))
-            or (
-                isinstance(mask, mx.array)
-                and mask.dtype == mx.bool_
-                and tuple(mask.shape) == (batch, 1, length, cache._idx + length)
-            )
+        elif length != 1 or not (
+            mask is None or (isinstance(mask, str) and mask == "left_padded_decode")
         ):
             return None
         if position_ids is not None and not (
