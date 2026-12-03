@@ -109,22 +109,28 @@ def test_http_extraction_reports_rejected_dsml(text, errors):
     assert not result.tool_calls
 
 
+ORPHAN = (
+    '<parameter name="city">서울 < 부산</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+)
+LITERAL_XML = '[Tool call: not a call, <parameter name="city">서울</parameter>]'
+LITERAL_CDATA = f"<log><![CDATA[{ORPHAN}]]></log>"
+
+
 @pytest.mark.parametrize(
     "argument,expected,errors",
     [
-        (
-            '<parameter name="city">서울</｜DSML｜ parameter>\n'
-            "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
-            "",
-            ("malformed",),
-        ),
-        (
-            '<parameter name="city">서울</parameter>',
-            '<parameter name="city">서울</parameter>',
-            (),
-        ),
+        (ORPHAN, "", ("malformed",)),
+        (ORPHAN + "\n" + ORPHAN, "\n", ("malformed",)),
+        (LITERAL_XML, LITERAL_XML, ()),
+        (LITERAL_CDATA, LITERAL_CDATA, ()),
     ],
-    ids=["orphaned-tool-fragment", "literal-xml"],
+    ids=[
+        "orphaned-tool-fragment",
+        "repeated-fragments",
+        "literal-xml",
+        "literal-cdata",
+    ],
 )
 def test_orphaned_dsml_does_not_escape_as_content(argument, expected, errors):
     tools = [{"type": "function", "function": {"name": "get"}}]
@@ -141,12 +147,27 @@ def test_orphaned_dsml_does_not_escape_as_content(argument, expected, errors):
     )
     for split in range(len(text) + 1):
         stream = ToolCallStreamFilter(tokenizer, tools=tools)
-        emitted = (
-            stream.feed(text[:split]) + stream.feed(text[split:]) + stream.finish()
-        )
+        emitted = stream.feed(text[:split]) + stream.feed(text[split:])
         assert emitted == visible, split
     stream = ToolCallStreamFilter(tokenizer, tools=tools)
-    assert "".join(stream.feed(char) for char in text) + stream.finish() == visible
+    assert "".join(stream.feed(char) for char in text) == visible
+    assert stream.finish() == ""
+
+
+def test_orphan_error_survives_a_later_length_cut():
+    tools = [{"type": "function", "function": {"name": "get"}}]
+    result = extract_tool_calls_with_thinking(
+        "",
+        f"Checking.\n{ORPHAN}\n{PARTIAL}",
+        Tokenizer({}),
+        tools,
+        finish_reason="length",
+    )
+    assert (result.cleaned_text, result.parse_errors, result.tool_calls) == (
+        "Checking.",
+        ("malformed", "incomplete"),
+        None,
+    )
 
 
 def test_server_thinking_filter_preserves_literal_dsml():

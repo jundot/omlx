@@ -330,7 +330,7 @@ Supports all function calling formats available in mlx-lm, JSON schema validatio
 
 Models not listed above may still work if their chat template accepts `tools` and their output uses a recognized `<tool_call>` XML format. For tool-enabled streaming, assistant text is emitted incrementally while known tool-call control markup is suppressed from visible content; structured tool calls are emitted after parsing the completed turn.
 
-If DeepSeek V4.1 emits a bare tool argument and its closing tags without the surrounding invocation, oMLX reports `invalid_tool_call` instead of returning the fragment as assistant text. The fragment is not a runnable tool call. If you retry, do not execute any calls the API already delivered a second time.
+If DeepSeek V4.1 returns only a bare tool argument and its closing tags, without a valid invocation, oMLX reports `invalid_tool_call` instead of returning the fragment as assistant text. If the response also contains a valid invocation, that call is still delivered without the stray text. If you retry, do not execute any calls the API already delivered a second time.
 
 A bare JSON, EBNF, or regex grammar constrains the answer from the first generated token, so `thinking_budget` is ignored. Configure a compatible `reasoning_parser` to combine constrained output with a separate, budgeted reasoning phase.
 
