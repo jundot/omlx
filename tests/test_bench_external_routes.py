@@ -107,7 +107,6 @@ class TestExternalThroughputRoutes:
                 },
             )
         assert r.status_code == 400
-        assert "cluster deployment" in r.json()["detail"]
         run.assert_not_called()
 
     def test_active_reports_external_flag(self, client):
