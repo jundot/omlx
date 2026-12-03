@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, TokenizersBackend
 
 from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
@@ -1394,8 +1394,16 @@ class SplashEngine(BaseEngine):
     # -- lifecycle -----------------------------------------------------------------
 
     def _load_tokenizer(self) -> None:
-        self._tokenizer = AutoTokenizer.from_pretrained(str(self._path))
         config = _read_config(self._path) or {}
+        tokenizer_config = _read_json(self._path / "tokenizer_config.json") or {}
+        tokenizer_class = (
+            TokenizersBackend
+            if _gguf_source(config) is not None
+            and tokenizer_config.get("tokenizer_class") == "TokenizersBackend"
+            and "auto_map" not in tokenizer_config
+            else AutoTokenizer
+        )
+        self._tokenizer = tokenizer_class.from_pretrained(str(self._path))
         self._model_type = config.get("model_type")
 
     def _serve_command(self, port: int) -> list[str]:

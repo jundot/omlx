@@ -661,9 +661,10 @@ def _qwen38_gguf(vocab: list[str]) -> dict:
 
 class TestGguf:
 
+    @pytest.mark.parametrize("with_projector", [False, True])
     @pytest.mark.parametrize("arch, layers", [("inkling2", 48), ("inkling2_loop", 24)])
     def test_inkling2_gguf_discovers_and_resolves(
-        self, tmp_path, launchers, write_gguf, arch, layers
+        self, tmp_path, launchers, write_gguf, arch, layers, with_projector
     ):
         vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
         metadata = {
@@ -687,6 +688,14 @@ class TestGguf:
         metadata.update({f"{arch}.{key}": value for key, value in fields.items()})
         metadata["general.architecture"] = arch
         source = write_gguf(tmp_path / "models" / "Inkling-2-Mini-Q4.gguf", metadata)
+        if with_projector:
+            write_gguf(
+                source.parent / "mmproj-BF16.gguf",
+                {
+                    "general.architecture": "clip",
+                    "clip.vision.projector_type": "inkling2v",
+                },
+            )
         draft = _write_draft(tmp_path / "draft", INKLING2_TEXT, target_layers=48)
 
         models = discover_models(tmp_path / "models", tmp_path / "gguf")
@@ -696,8 +705,26 @@ class TestGguf:
         assert reason == ""
         assert target.family == "Inkling-2-Mini"
 
-        tokenizer = AutoTokenizer.from_pretrained(folder)
+        engine = SimpleNamespace(_path=folder)
+        SplashEngine._load_tokenizer(engine)
+        tokenizer = engine._tokenizer
         assert tokenizer.encode("123") == [vocab.index("123")]
+        messages = [{"role": "user", "content": "123"}]
+        prompt = "<|im_start|>user\n123<|im_end|>\n<|im_start|>assistant\n"
+        assert (
+            tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+            == prompt
+        )
+        assert tokenizer.decode(tokenizer.encode(prompt)) == prompt
+        assert engine._model_type == "inkling2_loop"
+        assert (
+            splash_mod.splash_has_vision(
+                json.loads((folder / "config.json").read_text())
+            )
+            == with_projector
+        )
 
     @pytest.mark.parametrize("layout", ["single", "split", "variant"])
     def test_flash_next_gguf_discovery_draft_and_engine(
