@@ -188,8 +188,6 @@ final class AppUpdater {
         if cancelled { return }
         onProgress(.mounting)
 
-        // diskutil attach, ditto, and codesign block for seconds each.
-        // A background download runs while the app is in use.
         let mountPoint: URL
         do {
             mountPoint = try await Task.detached(priority: .utility) {
@@ -414,21 +412,14 @@ final class AppUpdater {
     // MARK: - Mount / unmount
 
     private nonisolated static func mountDMG(at dmg: URL) throws -> URL {
-        // hdiutil attach is deprecated and exits 1 with "Permission denied"
-        // on macOS 27; diskutil is the supported path (#5788). Naming the
-        // mount point removes the need to parse attach output.
+        // macOS: hdiutil is deprecated in 27; diskutil image attach exists since 13
         let mountDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("omlx-mount-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
         let result = try UpdateInstaller.runProcess(
             "/usr/sbin/diskutil",
-            arguments: [
-                "image", "attach", "--readOnly", "--mountOptions", "nobrowse",
-                "--mountPoint", mountDir.path, "--plist", dmg.path,
-            ]
+            arguments: ["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mountDir.path, dmg.path]
         )
         guard result.status == 0 else {
-            try? FileManager.default.removeItem(at: mountDir)
             throw UpdateError.mountFailed(result.stderr.isEmpty ? result.stdout : result.stderr)
         }
         return mountDir
@@ -437,7 +428,7 @@ final class AppUpdater {
     private nonisolated static func unmountDMG(at mountPoint: URL) throws {
         let result = try UpdateInstaller.runProcess(
             "/usr/sbin/diskutil",
-            arguments: ["unmount", "force", mountPoint.path]
+            arguments: ["eject", "force", mountPoint.path]
         )
         guard result.status == 0 else {
             throw UpdateError.unmountFailed(
@@ -445,6 +436,8 @@ final class AppUpdater {
             )
         }
     }
+
+    // MARK: - Stage
 
     private nonisolated static func stageApp(fromMount mountPoint: URL, to stagedApp: URL) throws {
         let appInVolume = try findAppInVolume(mountPoint)
