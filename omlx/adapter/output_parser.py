@@ -821,6 +821,8 @@ class MiniMaxM3OutputParserSession:
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
+            tool_call_failed=not tool_calls
+            and _MINIMAX_TOOL_CALL_START in self._raw_text,
         )
 
 
