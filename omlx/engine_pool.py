@@ -56,6 +56,11 @@ from .engine.splash import (
 )
 from .engine.sts import STSEngine
 from .engine.stt import STTEngine
+from .engine.transformers_engine import (
+    TRANSFORMERS_ENGINE,
+    transformers_engine_problem,
+)
+from .engine.transformers_llm import TransformersLLMEngine
 from .engine.tts import TTSEngine
 from .engine.vlm import (
     OCR_MODEL_GENERATION_DEFAULTS,
@@ -91,6 +96,7 @@ from .model_settings import (
     specprefill_draft,
     validate_ane_prefill,
 )
+from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.format_load import check_engine_loader
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
@@ -106,6 +112,7 @@ from .scheduler import SchedulerConfig
 from .settings import get_settings as get_global_settings
 from .specprefill.draft import attach_specprefill_draft
 from .speculative.dflash import context_bytes_per_row, load_dflash_drafter
+from .torch_runtime import latest_transformers
 from .utils.fatal import exit_if_gpu_submissions_ignored, is_command_buffer_error
 from .utils.generation_config import SAMPLING_SETTING_KEYS, load_sampling_defaults
 from .utils.metal_sync import unreleased_graphics_bytes
@@ -760,6 +767,11 @@ class EnginePool:
             if draft is not None:
                 # BF16 draft weights plus the folded [vocab, rank] Markov head.
                 extra += draft.stat().st_size + 201024 * 256 * 2
+        elif (
+            getattr(runtime_settings, "mtp_enabled", False)
+            and entry.config_model_type == "ernie5_5_moe"
+        ):
+            extra += ernie5_5_draft_head_bytes(entry.model_path)
         lora_path = getattr(runtime_settings, "lora_adapter", None)
         if lora_path and (info := adapter_info(lora_path)) is not None:
             extra += info.resident_bytes
@@ -1530,9 +1542,11 @@ class EnginePool:
         self, entry: EngineEntry, runtime_settings: object | None
     ) -> str | None:
         """Return the draft these settings need on the loaded engine."""
-        if not hasattr(
-            entry.engine, "specprefill_draft_path"
-        ) or self._entry_is_diffusion_model(entry):
+        if (
+            not hasattr(entry.engine, "specprefill_draft_path")
+            or isinstance(entry.engine, TransformersLLMEngine)
+            or self._entry_is_diffusion_model(entry)
+        ):
             return None
         settings = runtime_settings
         if settings is None and self._settings_manager is not None:
@@ -2377,6 +2391,29 @@ class EnginePool:
             )
         return min(room, self._splash_wanted_bytes(entry, model_settings, target, room))
 
+    async def _fit_splash_context(
+        self, entry: EngineEntry, model_settings: object | None, engine: SplashEngine
+    ) -> None:
+        if get_global_settings().integrations.splash_max_memory_gb:
+            return
+        target, _ = self.splash_target(entry.model_id, model_settings)
+        context = self._splash_sizing_context(entry, model_settings, target)
+        budget = engine.budget_for_context(context) if context else None
+        if budget is None:
+            return
+        limit = self._splash_admission_target()
+        if 0 < limit < self._current_model_memory + budget:
+            return
+        logger.info(
+            "Splash: a %.1fGB budget does not keep the %d-token context of %s in "
+            "memory; restarting it with %.1fGB",
+            engine.reserved_bytes() / 1024**3,
+            context,
+            entry.model_id,
+            budget / 1024**3,
+        )
+        await engine.restart(budget)
+
     async def _check_splash_launcher(
         self, model_id: str, runtime_settings: object | None
     ) -> None:
@@ -2405,12 +2442,14 @@ class EnginePool:
     def external_engine_id(
         self, model_id: str, model_settings: object | None
     ) -> str | None:
-        """The external engine that serves ``model_id``, else None.
+        """The out-of-process engine that serves ``model_id``, else None.
 
         A GGUF, which no in-process engine loads, falls back to the default
         external engine when its settings pick none.
         """
         engine_id = getattr(model_settings, "external_engine", None)
+        if engine_id == TRANSFORMERS_ENGINE:
+            return None
         if engine_id:
             return engine_id
         entry = self._entries.get(model_id)
@@ -2446,6 +2485,26 @@ class EnginePool:
                 entry.model_id, f"Splash cannot serve '{entry.model_id}': {reason}"
             )
         return target
+
+    def _uses_transformers(
+        self,
+        entry: EngineEntry,
+        model_settings: object | None,
+        effective_type: str,
+    ) -> bool:
+        if getattr(model_settings, "external_engine", None) != TRANSFORMERS_ENGINE:
+            return False
+        problem = transformers_engine_problem(
+            effective_type,
+            get_global_settings().integrations.transformers_engine_enabled,
+            entry.model_path,
+        )
+        if problem:
+            raise ModelLoadingError(
+                entry.model_id,
+                f"Transformers cannot serve '{entry.model_id}': {problem}",
+            )
+        return True
 
     def _external_engine_for(
         self,
@@ -3051,6 +3110,7 @@ class EnginePool:
             # Without a Splash target the size below falls back to the files'
             # in-process footprint, so report why Splash cannot serve first.
             self._selected_splash_target(entry, load_settings, entry.engine_type)
+            self._uses_transformers(entry, load_settings, entry.engine_type)
             admission_size = self._entry_runtime_resident_size(
                 entry,
                 load_settings,
@@ -4385,6 +4445,12 @@ class EnginePool:
 
             # An external engine replaces every in-process engine.
             engine = self._external_engine_for(entry, model_settings, effective_type)
+            transformers = self._uses_transformers(
+                entry, model_settings, effective_type
+            )
+            if transformers:
+                # mlx: mx.get_active_memory() does not count PyTorch MPS buffers.
+                entry.runtime_settle_size = 0
             deployment = deployment if effective_type in _CLUSTER_ENGINE_TYPES else None
             # Decision models never decode, so speculative decoding settings
             # saved for the same checkpoint do not apply.
@@ -4473,6 +4539,12 @@ class EnginePool:
                         deployment.backend,
                         deployment.plan_hash[:16],
                     )
+                elif transformers and effective_type in ("batched", "vlm"):
+                    engine = TransformersLLMEngine(
+                        model_name=entry.model_path,
+                        trust_remote_code=trc,
+                        scheduler_config=self._scheduler_config,
+                    )
                 elif effective_type == "embedding":
                     engine = EmbeddingEngine(
                         model_name=entry.model_path,
@@ -4484,11 +4556,13 @@ class EnginePool:
                         audio_max_seconds=getattr(
                             model_settings, "embedding_audio_max_seconds", None
                         ),
+                        transformers=transformers,
                     )
                 elif effective_type == "reranker":
                     engine = RerankerEngine(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
+                        transformers=transformers,
                     )
                 elif effective_type == "decision":
                     engine = DecisionEngine(
@@ -4529,10 +4603,11 @@ class EnginePool:
             ) and self._start_prefill_helper_early(entry, model_settings)
             try:
                 await self._start_engine(engine)
+                if isinstance(engine, SplashEngine):
+                    await self._fit_splash_context(entry, model_settings, engine)
             except Exception as start_error:
                 if isinstance(engine, SplashEngine):
-                    # start() already stopped Splash; its error carries the
-                    # tail of the Splash log. There is no MLX fallback.
+                    await engine.stop()
                     raise
                 if isinstance(
                     start_error,
@@ -4544,7 +4619,17 @@ class EnginePool:
                     # the same (or skip the patches and load the family
                     # without them).
                     raise
-                if hy4_engram_on_ssd:
+                if transformers and (
+                    version := latest_transformers(
+                        get_global_settings().base_path
+                    ).active_version
+                ):
+                    raise RuntimeError(
+                        f"{start_error}. The server runs the downloaded transformers "
+                        f"{version}; turning off Use latest transformers in Settings "
+                        "> Integrations and restarting the server may fix this"
+                    ) from start_error
+                if hy4_engram_on_ssd or transformers:
                     raise
                 if force_lm and entry.engine_type == "vlm":
                     # force_lm created a BatchedEngine but mlx-lm can't
@@ -4683,6 +4768,7 @@ class EnginePool:
             drafter_id = dflash_draft_for(model_settings, entry.model_path)
             if (
                 drafter_id
+                and not transformers
                 and dflash_batched_supported(entry.config_model_type, effective_type)
                 and hasattr(engine, "set_dflash_drafter")
             ):
@@ -4732,6 +4818,7 @@ class EnginePool:
             # runs it through the same block-drafter verify path.
             if (
                 model_settings is not None
+                and not transformers
                 and getattr(model_settings, "mtp_enabled", False)
                 and entry.config_model_type in ("minimax_m3", "minimax_m3_vl")
                 and hasattr(engine, "set_dflash_drafter")
@@ -4762,6 +4849,7 @@ class EnginePool:
             # Inkling 2 bundles its DSpark draft as mtp.safetensors.
             if (
                 model_settings is not None
+                and not transformers
                 and getattr(model_settings, "mtp_enabled", False)
                 and entry.config_model_type in INKLING2_MODEL_TYPES
                 and hasattr(engine, "prepare_dflash_target")

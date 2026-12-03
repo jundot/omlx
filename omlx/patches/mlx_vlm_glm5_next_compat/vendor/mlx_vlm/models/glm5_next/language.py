@@ -2154,6 +2154,56 @@ class Glm5NextMLP(nn.Module):
         self.gate_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(config.hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, config.hidden_size, bias=False)
+        self._fused_gu_ready = None
+
+    def _fused_gate_up(self, x: mx.array):
+        if self._fused_gu_ready is None:
+            g, u = self.gate_proj, self.up_proj
+            if (
+                isinstance(g, nn.QuantizedLinear)
+                and isinstance(u, nn.QuantizedLinear)
+                and getattr(g, "mode", "affine") == "affine"
+                and getattr(u, "mode", "affine") == "affine"
+                and "bias" not in g
+                and "bias" not in u
+                and g.get("biases") is not None
+                and u.get("biases") is not None
+                and (g.bits, g.group_size) == (u.bits, u.group_size)
+                and g.weight.shape == u.weight.shape
+                and g.scales.dtype == u.scales.dtype
+                and g.biases.dtype == u.biases.dtype
+            ):
+                inter = g.weight.shape[0]
+                fw = mx.concatenate([g.weight, u.weight], axis=0)
+                fs = mx.concatenate([g.scales, u.scales], axis=0)
+                fb = mx.concatenate([g.biases, u.biases], axis=0)
+                mx.eval(fw, fs, fb)
+                for field, bank in (("weight", fw), ("scales", fs), ("biases", fb)):
+                    gv, uv = mx.split(bank, [inter], axis=0)
+                    if g[field].dtype == gv.dtype:
+                        g[field] = gv
+                    if u[field].dtype == uv.dtype:
+                        u[field] = uv
+                self._gu_inter = inter
+                self._gu_w = fw
+                self._gu_s = fs
+                self._gu_b = fb
+                self._gu_bits = int(g.bits)
+                self._gu_gs = int(g.group_size)
+                self._fused_gu_ready = True
+            else:
+                self._fused_gu_ready = False
+        if not self._fused_gu_ready:
+            return None
+        out = fused_quantized_matmul(
+            x,
+            self._gu_w,
+            self._gu_s,
+            self._gu_b,
+            bits=self._gu_bits,
+            group_size=self._gu_gs,
+        )
+        return mx.split(out, [self._gu_inter], axis=-1)
 
     def __call__(self, x: mx.array) -> mx.array:
         if (
@@ -2168,8 +2218,12 @@ class Glm5NextMLP(nn.Module):
             )
             if act is not None:
                 return linear_forward(self.down_proj, act.reshape(1, 1, -1))
-        gate = linear_forward(self.gate_proj, x)
-        up = linear_forward(self.up_proj, x)
+        fused = None if x.ndim < 2 or x.shape[-2] <= 1 else self._fused_gate_up(x)
+        if fused is not None:
+            gate, up = fused
+        else:
+            gate = linear_forward(self.gate_proj, x)
+            up = linear_forward(self.up_proj, x)
         if self.limit is not None:
             return linear_forward(
                 self.down_proj, _clamped_swiglu(up, gate, float(self.limit))
@@ -2470,6 +2524,7 @@ class Glm5NextDecoderLayer(nn.Module):
             # they cannot evaluate their canaries inside a compiled trace.
             self._ffn_eager_shapes.add(shape)
             return self._ffn_block(rows).reshape(x.shape)
+        _decode_kernels.prepare_moe_views(self.mlp)
         if exact:
             if self._ffn_rc is None:
                 self._ffn_rc = mx.compile(self._ffn_block)
@@ -2514,6 +2569,7 @@ class Glm5NextDecoderLayer(nn.Module):
             self.attn_hc, self.input_layernorm, x
         )
         r = self.self_attn(xn, mask, cache)
+        _decode_kernels.prepare_moe_views(self.mlp)
         if self.compile_ffn:
             if self._ffn_dc is None:
                 self._ffn_dc = mx.compile(self._ffn_block_deferred)

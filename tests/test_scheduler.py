@@ -33,6 +33,7 @@ from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokeni
 
 import omlx.scheduler as scheduler_module
 from omlx.adapter import output_parser as output_parser_module
+from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
@@ -1526,6 +1527,30 @@ class TestSchedulerAddRequest:
             extra_key_ranges=None,
             hot_cache_write_back=False,
             _store_tail_terminal=False,
+        )
+
+    def test_async_store_cache_worker_propagates_failure_and_cleans_partial_state(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.store_cache.side_effect = OSError("disk full")
+        scheduler.paged_cache_manager = MagicMock()
+        table = SimpleNamespace(block_ids=[3, 4])
+        scheduler.paged_cache_manager.get_block_table.return_value = table
+
+        with patch("omlx.scheduler._safe_sync_stream"), pytest.raises(
+            OSError, match="disk full"
+        ):
+            scheduler._async_store_cache_worker(
+                "req-store", [1, 2], [], None, None, None, None, None
+            )
+
+        scheduler.paged_cache_manager.release_for_eviction.assert_called_once_with(
+            [3, 4]
+        )
+        scheduler.block_aware_cache.clear_request_entry.assert_called_once_with(
+            "req-store"
         )
 
     def test_async_store_cache_worker_forwards_tail_terminal_flag(
@@ -4313,7 +4338,7 @@ class TestSchedulerRotatingBlockAlignment:
             config=SchedulerConfig(paged_cache_block_size=256),
         )
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
 
         # window_size=128 is below _ROTATING_BLOCK_SIZE_MIN (512),
         # so it gets rounded up to 512 (smallest multiple of 128 >= 512).
@@ -4344,7 +4369,7 @@ class TestSchedulerRotatingBlockAlignment:
             config=SchedulerConfig(paged_cache_block_size=256),
         )
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
 
         # PoolingCache models (DeepSeek V4 family) target 2048 so prefill
         # chunks reach the regime where the native prefill kernels pay off.
@@ -4381,7 +4406,7 @@ class TestSchedulerRotatingBlockAlignment:
         scheduler = self._mimo_scheduler(mock_tokenizer)
         scheduler._qwen35_prefill_floor = floor
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
         assert scheduler.config.paged_cache_block_size == expected
 
     @pytest.mark.parametrize(
@@ -4427,7 +4452,7 @@ class TestSchedulerRotatingBlockAlignment:
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
 
         with pytest.raises(ValueError):
-            scheduler._align_block_size_with_rotating_window()
+            scheduler._align_paged_cache_block_size()
 
     def test_cleanup_finished_always_calls_remove_for_mapped_uid(
         self, mock_model, mock_tokenizer
@@ -8407,6 +8432,36 @@ class TestStopStringOutputBuffer:
             assert not outputs[-1].tool_calls
             assert outputs[-1].output_text == "".join(pieces)
 
+    def test_inkling_malformed_call_reports_tool_call_finish(
+        self, mock_model, monkeypatch
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        request.tools = [{"type": "function", "function": {"name": "get"}}]
+        tokenizer = scheduler.tokenizer
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: "<|message_model|><|content_thinking|>Check the value.<|end_message|>",
+            101: "<|message_model|>get<|content_invoke_tool_json|>",
+            102: '{"name":"get","args":{"key":"value",}}<|end_message|>',
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            output_parser_module,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = output_parser_module.InklingOutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+        responses = [self._response(token) for token in (100, 101, 102)]
+        responses.append(self._response(tokenizer.eos_token_id, "stop"))
+
+        outputs, _ = scheduler._process_batch_responses(responses)
+
+        assert outputs[-1].finish_reason == "tool_calls"
+        assert outputs[-1].tool_calls is None
+
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)
         responses = [
@@ -9150,6 +9205,14 @@ class TestHybridDecodeKvEvalDefault:
         )
         assert scheduler._decode_eval_kv_cache_interval == 256
 
+    def test_pooling_cache_model_defaults_to_256(self, mock_tokenizer):
+        stub = type("PoolingCache", (), {})()
+        model = self._model_with_cache([stub])
+        scheduler = Scheduler(
+            model=model, tokenizer=mock_tokenizer, config=SchedulerConfig()
+        )
+        assert scheduler._decode_eval_kv_cache_interval == 256
+
     def test_plain_kv_model_defaults_to_0(self, mock_tokenizer):
         stub = type("KVCache", (), {})()
         model = self._model_with_cache([stub])
@@ -9459,3 +9522,105 @@ def test_token_bytes_follow_the_detokenizer_vocab():
     ):
         assert scheduler_module._token_bytes(detokenizer, None, 0) == b" hi"
         assert scheduler_module._token_bytes(detokenizer, None, 1) == b"\xec"
+
+
+def _cache_arrays(layers):
+    return [x for c in layers for x in c.state if isinstance(x, mx.array)]
+
+
+class _FilterBatch:
+    def __init__(self, layers, rows):
+        self.prompt_cache = layers
+        self.uids = list(range(rows))
+
+    def filter(self, keep):
+        self.uids = [self.uids[i] for i in keep]
+        for c in self.prompt_cache:
+            c.filter(keep)
+
+
+def _filter_peak(monkeypatch, patched):
+    layers = []
+    for _ in range(8):
+        c = BatchKVCache([0] * 3)
+        k = mx.random.normal((3, 8, 4096, 128)).astype(mx.bfloat16)
+        c.update_and_fetch(k, k)
+        layers.append(c)
+    mx.eval(_cache_arrays(layers))
+    batch = _FilterBatch(layers, 3)
+    monkeypatch.setattr(
+        scheduler_module, "_original_generation_batch_filter", _FilterBatch.filter
+    )
+    filter_fn = (
+        scheduler_module._patched_generation_batch_filter
+        if patched
+        else _FilterBatch.filter
+    )
+    mx.synchronize()
+    start = mx.get_active_memory()
+    mx.reset_peak_memory()
+    filter_fn(batch, [1, 2])
+    mx.eval(_cache_arrays(batch.prompt_cache))
+    mx.synchronize()
+    layer = sum(x.nbytes for x in _cache_arrays(batch.prompt_cache[:1]))
+    return mx.get_peak_memory() - start, layer, batch
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal memory accounting")
+def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
+    lazy, layer, _ = _filter_peak(monkeypatch, patched=False)
+    layered, _, batch = _filter_peak(monkeypatch, patched=True)
+    assert lazy > 6 * layer
+    assert layered < 2 * layer
+    assert batch.uids == [1, 2]
+
+
+def test_finished_row_copy_lets_the_old_batch_free():
+    batch = []
+    for _ in range(4):
+        c = BatchKVCache([0] * 3)
+        k = mx.random.normal((3, 8, 2048, 128)).astype(mx.bfloat16)
+        c.update_and_fetch(k, k)
+        batch.append(c)
+    mx.eval(_cache_arrays(batch))
+    gc.collect()
+    gc.disable()
+    try:
+        row = [c.extract(1) for c in batch]
+        want = [mx.array(x) for x in _cache_arrays(row)]
+        mx.eval(want)
+        detached = scheduler_module._detach_finished_row(row)
+        assert all(
+            mx.array_equal(a, b) for a, b in zip(_cache_arrays(detached), want)
+        )
+        mx.synchronize()
+        before = mx.get_active_memory()
+        del batch
+        mx.synchronize()
+        assert before - mx.get_active_memory() >= 2 * sum(x.nbytes for x in want)
+    finally:
+        gc.enable()
+
+
+def _state_arrays(cache):
+    return [getattr(s, f) for s in cache.state for f in s._fields]
+
+
+def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokenizer):
+    rows = []
+    for length in (300, 260):
+        c = Affine8KVCache(bits=8.0)
+        k = mx.random.normal((1, 4, length, 256)).astype(mx.bfloat16)
+        c.update_and_fetch(k, k)
+        rows.append(c)
+    row = BatchAffine8KVCache.merge(rows).extract(1)
+    want = [mx.array(x) for x in _state_arrays(row)]
+    mx.eval(want)
+
+    detached = scheduler_module._detach_finished_row([row])
+    assert type(detached[0].keys) is type(rows[1].keys)
+    assert all(mx.array_equal(a, b) for a, b in zip(_state_arrays(detached[0]), want))
+
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    extracted, _ = scheduler._extract_cache_states(detached)
+    assert len(extracted) == 1

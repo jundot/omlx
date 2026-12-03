@@ -360,28 +360,32 @@ _D_PE = 64
 _KERNELS: dict = {}
 
 
-def _source(rope: bool) -> str:
-    """GLM's NoPE kernel, or Hy4's with the RoPE part and per-head sinks."""
+def _source(rope: bool, sinks: bool) -> str:
     return (
-        _SOURCE.replace("__SINK_INIT__", _SINK_INIT if rope else "")
+        _SOURCE.replace("__SINK_INIT__", _SINK_INIT if sinks else "")
         .replace("__PE_SETUP__", _PE_SETUP if rope else "")
         .replace("__PE_QK__", _PE_QK if rope else "")
     )
 
 
-def _kernel(rope: bool = False):
-    if rope not in _KERNELS:
+def _kernel(rope: bool = False, sinks: bool = False):
+    if (rope, sinks) not in _KERNELS:
         inputs = ["q", "kv", "idx", "params", "scale"]
         if rope:
-            inputs += ["q_pe", "k_pe", "sinks"]
-        _KERNELS[rope] = mx.fast.metal_kernel(
-            name="omlx_hy4_sparse_mla_nax" if rope else "omlx_glm_sparse_mla_nax_v2",
+            inputs += ["q_pe", "k_pe"]
+        if sinks:
+            inputs.append("sinks")
+        name = "omlx_glm_sparse_mla_nax_v2"
+        if rope:
+            name = "omlx_hy4_sparse_mla_nax" if sinks else "omlx_glm_dsa_sparse_mla_nax"
+        _KERNELS[rope, sinks] = mx.fast.metal_kernel(
+            name=name,
             input_names=inputs,
             output_names=["out"],
             header=_HEADER,
-            source=_source(rope),
+            source=_source(rope, sinks),
         )
-    return _KERNELS[rope]
+    return _KERNELS[rope, sinks]
 
 
 @lru_cache(maxsize=1)
@@ -410,7 +414,8 @@ def sparse_mla_attention_nax(
     last L rows are the queries' own positions), topk_indices:
     [1, 1, L, TOPK] int32 key rows (negative, >= K or past the query's
     position = unused slot). Hy4 also passes its RoPE part, q_pe
-    [1, H, L, 64] and k_pe [1, 1, K, 64], and per-head sinks [H]. Returns
+    [1, H, L, 64] and k_pe [1, 1, K, 64] (as does the GLM DSA family), and
+    per-head sinks [H]. Returns
     [1, H, L, 512] or None when the inputs are outside what the kernel
     handles.
     """
@@ -439,11 +444,11 @@ def sparse_mla_attention_nax(
     rope = q_pe is not None
     if rope and (
         k_pe is None
-        or sinks is None
         or q_pe.shape != (1, H, L, _D_PE)
         or k_pe.shape != (1, 1, K, _D_PE)
-        or sinks.shape != (H,)
     ):
+        return None
+    if sinks is not None and (not rope or sinks.shape != (H,)):
         return None
     idx = topk_indices[0, 0]
     if idx.dtype != mx.int32:
@@ -454,9 +459,10 @@ def sparse_mla_attention_nax(
         inputs += [
             mx.contiguous(q_pe[0].astype(q_latent.dtype)),
             mx.contiguous(k_pe[0, 0].astype(q_latent.dtype)),
-            sinks.astype(mx.float32),
         ]
-    out = _kernel(rope)(
+    if sinks is not None:
+        inputs.append(sinks.astype(mx.float32))
+    out = _kernel(rope, sinks is not None)(
         inputs=inputs,
         template=[("T", q_latent.dtype)],
         grid=(L * 256, H // _HEADS_PER_GROUP, 1),

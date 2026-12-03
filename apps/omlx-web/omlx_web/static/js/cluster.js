@@ -1724,6 +1724,18 @@ function clusterWizard() {
             await this.refreshHelperRole();
         },
 
+        async dismissHelperRole() {
+            const nodeId = encodeURIComponent(this.helperRole?.helps?.node_id || '');
+            try {
+                this.helperRole = await this.apiFetch(
+                    `/admin/api/prefill-helper/lending/forget?node_id=${nodeId}`,
+                    { method: 'POST' },
+                );
+            } catch (error) {
+                this.notify('error', error.message);
+            }
+        },
+
         // A paired Mac that a model already uses as its Prefill Accelerator
         // opens on that screen; Change setup goes back to the choice.
         async restoreAccelerator() {
@@ -2354,7 +2366,7 @@ function clusterWizard() {
 
         fitShortfallLabel() {
             const bytes = this.planFitFailure?.shortfallBytes;
-            return bytes ? `${(bytes / 1024 ** 3).toFixed(1)} GiB` : '';
+            return bytes ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : '';
         },
 
         // One explicit click: roles never flip on their own.

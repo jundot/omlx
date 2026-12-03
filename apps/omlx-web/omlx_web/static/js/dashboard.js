@@ -224,9 +224,17 @@
                     splash_ssd_cache_gb: null,
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
+                    transformers_engine_enabled: false,
+                    latest_transformers_enabled: false,
                 },
                 external_engines: {
                     splash: { available: false, path: null, auto_detected: null, version: null, label: null, reason: '', install_hint: '', models: [] },
+                    transformers: {
+                        torch_version: null,
+                        restart_required: false,
+                        runtime: { state: 'not_installed', version: '', download_bytes: 0, downloaded_bytes: 0, size_bytes: null, error: '', active: false },
+                        latest: { state: 'not_installed', version: null, packages: [], size_bytes: null, download_bytes: 0, downloaded_bytes: 0, error: '', bundled_version: null, active_version: null, failure: '', restart_required: false },
+                    },
                 },
                 ui: { language: 'en', dashboard_layout: null },
                 idle_timeout: { idle_timeout_seconds: null },
@@ -238,6 +246,9 @@
             // Splash launcher path row: manual entry when not detected or changed
             splashPath: { editing: false, draft: '', error: '', saving: false },
             splashOptionsError: '',
+            transformersError: '',
+            transformersPolling: false,
+            latestTransformersPypi: null,
             // Claude Desktop gateway profile state (macOS auto-config)
             claudeDesktop: { configured: false, working: false, message: '' },
             // Engines selectable for the DDGS Custom provider (ddgs 9.14.1 text registry)
@@ -714,6 +725,9 @@
             // Config of the run on screen; the form may already describe a queued one.
             benchRun: null,
             benchCompleted: [],
+            throughputWindowMs: 5 * 60 * 1000,
+            avgGenTps: 0,
+            avgPrefillTps: 0,
 
             // Bench sub-tab & dropdown
             benchTab: 'throughput',
@@ -4929,7 +4943,14 @@
                 const engines = this.modelSettings.external_engines || [];
                 const selected = engines.find(e => e.id === this.effectiveExternalEngine());
                 if (selected) return selected.compatible ? '' : selected.reason;
-                return engines.some(e => e.compatible) ? '' : (engines[0]?.reason || '');
+                if (engines.some(e => e.compatible)) return '';
+                return engines.map(e => engines.length > 1 ? `${e.label}: ${e.reason}` : e.reason).join(' ');
+            },
+
+            externalEngineNote() {
+                const engines = this.modelSettings.external_engines || [];
+                const selected = engines.find(e => e.id === this.effectiveExternalEngine());
+                return selected?.compatible ? (selected.note || '') : '';
             },
 
             // Saves a Splash size in GB; empty means automatic. A value the
@@ -4973,6 +4994,123 @@
                     this.loadModels();
                 }
                 this.splashPath.saving = false;
+            },
+
+            get transformersStatus() {
+                return this.globalSettings.external_engines.transformers;
+            },
+
+            torchRuntimeText() {
+                const engine = this.transformersStatus;
+                const runtime = engine.runtime;
+                const size = (bytes) => this.formatSizeBytes(bytes);
+                if (engine.torch_version && !runtime.active) {
+                    return window.t('settings.integrations.transformers.runtime_system').replace('{version}', engine.torch_version);
+                }
+                if (runtime.state === 'installing') {
+                    return window.t('settings.integrations.transformers.runtime_downloading')
+                        .replace('{done}', size(runtime.downloaded_bytes)).replace('{total}', size(runtime.download_bytes));
+                }
+                if (runtime.state === 'installed') {
+                    return window.t('settings.integrations.transformers.runtime_installed')
+                        .replace('{version}', runtime.version).replace('{size}', size(runtime.size_bytes));
+                }
+                return window.t('settings.integrations.transformers.runtime_hint')
+                    .replace('{version}', runtime.version).replace('{size}', size(runtime.download_bytes));
+            },
+
+            async transformersRuntimeRequest(method, path) {
+                this.transformersError = '';
+                try {
+                    const response = await fetch('/admin/api/transformers-runtime' + path, { method });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        this.transformersError = data.detail || window.t('settings.integrations.save_failed');
+                        return;
+                    }
+                    this.globalSettings.external_engines.transformers = data;
+                } catch (err) {
+                    this.transformersError = String(err);
+                }
+            },
+
+            get latestTransformers() {
+                return this.transformersStatus.latest;
+            },
+
+            latestTransformersText() {
+                const latest = this.latestTransformers;
+                const key = (name) => window.t('settings.integrations.transformers.' + name);
+                if (latest.state === 'installing') {
+                    if (latest.download_bytes && latest.downloaded_bytes >= latest.download_bytes) return key('latest_checking');
+                    return key('runtime_downloading')
+                        .replace('{done}', this.formatSizeBytes(latest.downloaded_bytes)).replace('{total}', this.formatSizeBytes(latest.download_bytes));
+                }
+                const parts = [key('latest_bundled').replace('{version}', latest.bundled_version)];
+                if (latest.version) parts.push(key('latest_downloaded').replace('{version}', latest.version));
+                if (this.latestTransformersPypi?.version) parts.push(key('latest_pypi').replace('{version}', this.latestTransformersPypi.version));
+                return parts.join(' · ');
+            },
+
+            async loadLatestTransformersPypi() {
+                if (this.latestTransformersPypi) return;
+                this.latestTransformersPypi = { version: '', newer: false, error: '' };
+                try {
+                    const response = await fetch('/admin/api/transformers-runtime/latest/pypi');
+                    const data = await response.json().catch(() => ({}));
+                    this.latestTransformersPypi = response.ok ? data : { version: '', newer: false, error: data.detail || window.t('settings.integrations.save_failed') };
+                } catch (err) {
+                    this.latestTransformersPypi = { version: '', newer: false, error: String(err) };
+                }
+            },
+
+            async removeLatestTransformers() {
+                const latest = this.latestTransformers;
+                const message = window.t('settings.integrations.transformers.latest_remove_confirm')
+                    .replace('{version}', latest.version).replace('{size}', this.formatSizeBytes(latest.size_bytes));
+                if (!window.confirm(message)) return;
+                await this.transformersRuntimeRequest('DELETE', '/latest');
+                await this.loadGlobalSettings();
+            },
+
+            async pollTransformersStatus() {
+                if (this.transformersPolling) return;
+                this.transformersPolling = true;
+                while (this.transformersStatus.runtime.state === 'installing' || this.latestTransformers.state === 'installing') {
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                    await this.transformersRuntimeRequest('GET', '');
+                }
+                this.transformersPolling = false;
+            },
+
+            async removeTorchRuntime() {
+                const size = this.formatSizeBytes(this.transformersStatus.runtime.size_bytes);
+                if (!window.confirm(window.t('settings.integrations.transformers.remove_confirm').replace('{size}', size))) return;
+                await this.transformersRuntimeRequest('DELETE', '');
+                await this.loadGlobalSettings();
+                this.loadModels();
+            },
+
+            async toggleTransformersSetting(key) {
+                const enabled = !this.globalSettings.integrations[key];
+                let error = '';
+                try {
+                    const response = await fetch('/admin/api/global-settings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ [key]: enabled }),
+                    });
+                    if (response.ok) {
+                        this.globalSettings.integrations[key] = enabled;
+                    } else {
+                        error = (await response.json().catch(() => ({}))).detail || window.t('settings.integrations.save_failed');
+                    }
+                } catch (err) {
+                    error = String(err);
+                }
+                await this.transformersRuntimeRequest('GET', '');
+                this.transformersError = error;
+                this.loadModels();
             },
 
             ddgsBackendChecked(name) {
@@ -5055,6 +5193,7 @@
                     if (response.ok) {
                         const data = await response.json();
                         this.stats = { ...this.stats, ...data };
+                        this.recordThroughputSample();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     }
@@ -5077,6 +5216,26 @@
                 } catch (err) {
                     console.error('Failed to load stats:', err);
                 }
+            },
+
+            recordThroughputSample() {
+                const now = Date.now();
+                let gen = 0;
+                let prefill = 0;
+                for (const m of (this.stats.active_models?.models || [])) {
+                    for (const g of (m.generating || [])) gen += g.tokens_per_second || 0;
+                    for (const p of (m.prefilling || [])) prefill += p.speed || 0;
+                }
+                const buf = this._throughputSamples || (this._throughputSamples = []);
+                if (gen > 0 || prefill > 0) buf.push({ t: now, gen, prefill });
+                const cutoff = now - this.throughputWindowMs;
+                while (buf.length && buf[0].t < cutoff) buf.shift();
+                const avg = (key) => {
+                    const xs = buf.filter(x => x[key] > 0);
+                    return xs.length ? xs.reduce((a, x) => a + x[key], 0) / xs.length : 0;
+                };
+                this.avgGenTps = avg('gen');
+                this.avgPrefillTps = avg('prefill');
             },
 
             async clearStats() {
@@ -8604,7 +8763,6 @@
             oqSelectedModelSupportsOqh() {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 if (!model?.oqh_supported) return false;
-                // DeepSeek V4.1 takes oQh below oQ4 only.
                 return model.oqh_max_level == null || this.oqLevel < model.oqh_max_level;
             },
 
@@ -8620,6 +8778,11 @@
             oqSelectedModelHasMtp() {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 return model?.has_mtp_heads || false;
+            },
+
+            oqSelectedModelHasBundledDspark() {
+                const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
+                return model?.has_bundled_dspark || false;
             },
 
             oqEstimatedMemory() {

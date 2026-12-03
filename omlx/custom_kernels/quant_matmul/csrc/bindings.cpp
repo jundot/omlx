@@ -93,6 +93,14 @@ NB_MODULE(_ext, m) {
       "variant"_a = 0,
       "stream"_a = nb::none());
   m.def(
+      "nvfp4_gather_qmm_rhs",
+      &omlx::quant_matmul::nvfp4_gather_qmm_rhs,
+      "x"_a,
+      "weight"_a,
+      "scales"_a,
+      "indices"_a,
+      "stream"_a = nb::none());
+  m.def(
       "affine_gather_qmm_blocks",
       &omlx::quant_matmul::affine_gather_qmm_blocks,
       "x"_a,

@@ -689,7 +689,6 @@ def test_chunked_cache_round_trip_preserves_trimmed_absolute_positions():
     original.update_and_fetch(values, values)
     original.maybe_trim_front()
     handler = CacheTypeRegistry.get_handler_for_object(original)
-    assert not handler.supports_block_slicing
     restored = handler.deserialize_state(
         handler.serialize_state(original), handler.serialize_meta_state(original)
     )

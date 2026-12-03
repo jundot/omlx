@@ -20,6 +20,9 @@ from pathlib import Path
 from typing import Any, Dict, Tuple
 
 import mlx.core as mx
+import numpy as np
+from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
+from transformers import PreTrainedTokenizerBase
 
 from ..model_discovery import (
     _TOKENIZER_MAX_LENGTH_SENTINEL,
@@ -343,8 +346,10 @@ class MLXRerankerModel:
         # mlx-lm returns a TokenizerWrapper; unwrap to get the underlying
         # transformers tokenizer which supports __call__ for batch encoding.
         tokenizer = getattr(tokenizer_wrapper, "_tokenizer", tokenizer_wrapper)
+        self._init_causal_lm_prompt(tokenizer)
+        return model, tokenizer
 
-        # Resolve yes/no token IDs from tokenizer
+    def _init_causal_lm_prompt(self, tokenizer: PreTrainedTokenizerBase) -> None:
         self._token_true_id = tokenizer.convert_tokens_to_ids("yes")
         self._token_false_id = tokenizer.convert_tokens_to_ids("no")
 
@@ -354,7 +359,6 @@ class MLXRerankerModel:
                 "This model may not be a compatible CausalLM reranker."
             )
 
-        # Pre-compute prefix and suffix tokens for the prompt template.
         prefix, suffix = self._extract_causal_lm_affixes(tokenizer)
 
         self._prefix_tokens = tokenizer.encode(prefix, add_special_tokens=False)
@@ -366,8 +370,6 @@ class MLXRerankerModel:
             f"prefix_len={len(self._prefix_tokens)}, "
             f"suffix_len={len(self._suffix_tokens)}"
         )
-
-        return model, tokenizer
 
     def _extract_causal_lm_affixes(self, tokenizer: Any) -> Tuple[str, str]:
         """Extract the static prompt prefix/suffix around the rerank content.
@@ -1071,9 +1073,6 @@ class MLXRerankerModel:
         padding mask. The prompt run the documents share (the instruction and
         query) is forwarded once and reused through the KV cache.
         """
-        import mlx.core as mx
-        from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
-
         tokenizer = self.processor
         prefix_tokens = self._prefix_tokens
         suffix_tokens = self._suffix_tokens
@@ -1124,27 +1123,7 @@ class MLXRerankerModel:
                 break
             shared_len += 1
 
-        # Per-document forward pass and score extraction.
-        # mlx-lm models generate their own causal attention mask internally
-        # and don't support external padding masks, so we process each
-        # document individually to ensure correct attention computation.
-        scores = []
-        total_tokens = 0
-        cache = make_prompt_cache(self.model)
-        for index, ids in enumerate(all_input_ids):
-            # The first document's pass prefills the shared run; every pass
-            # leaves just that run in the cache for the next document.
-            tail = ids if index == 0 else ids[shared_len:]
-            logits = self.model(mx.array([tail]), cache=cache)
-            trim_prompt_cache(cache, len(ids) - shared_len)
-            # Extract yes/no logits at the last position
-            last_logits = logits[0, -1, :]
-            true_logit = last_logits[self._token_true_id]
-            false_logit = last_logits[self._token_false_id]
-            # A bf16 softmax rounds every P(yes) above ~0.996 to 1.0.
-            gap = false_logit.item() - true_logit.item()
-            scores.append(1.0 / (1.0 + math.exp(gap)))
-            total_tokens += len(ids)
+        scores = self._causal_lm_scores(all_input_ids, shared_len)
 
         # Sort indices by score (descending)
         indexed_scores = list(enumerate(scores))
@@ -1154,8 +1133,30 @@ class MLXRerankerModel:
         return RerankOutput(
             scores=scores,
             indices=sorted_indices,
-            total_tokens=total_tokens,
+            total_tokens=sum(len(ids) for ids in all_input_ids),
         )
+
+    def _causal_lm_scores(
+        self, all_input_ids: list[list[int]], shared_len: int
+    ) -> list[float]:
+        scores = []
+        cache = make_prompt_cache(self.model)
+        for index, ids in enumerate(all_input_ids):
+            tail = ids if index == 0 else ids[shared_len:]
+            logits = self.model(mx.array([tail]), cache=cache)
+            trim_prompt_cache(cache, len(ids) - shared_len)
+            last_logits = logits[0, -1, :]
+            scores.append(
+                self._yes_probability(
+                    last_logits[self._token_true_id].item(),
+                    last_logits[self._token_false_id].item(),
+                )
+            )
+        return scores
+
+    @staticmethod
+    def _yes_probability(true_logit: float, false_logit: float) -> float:
+        return 1.0 / (1.0 + math.exp(false_logit - true_logit))
 
     def _rerank_jina(
         self,
@@ -1426,6 +1427,17 @@ class MLXRerankerModel:
             "Ensure the model is a SequenceClassification model."
         )
 
+    def _seq_classification_scores(
+        self, input_ids: np.ndarray, attention_mask: np.ndarray
+    ) -> list[float]:
+        logits = self._seq_classification_logits(
+            mx.array(input_ids), mx.array(attention_mask)
+        )
+        mx.eval(logits)
+        if logits.shape[-1] == 1:
+            return logits.squeeze(-1).tolist()
+        return logits[:, -1].tolist()
+
     def _rerank_seq_classification(
         self,
         query: str,
@@ -1453,18 +1465,9 @@ class MLXRerankerModel:
             padded = processor.pad(
                 {"input_ids": [input_ids[i] for i in batch]}, return_tensors="np"
             )
-            logits = self._seq_classification_logits(
-                mx.array(padded["input_ids"]), mx.array(padded["attention_mask"])
+            batch_scores = self._seq_classification_scores(
+                padded["input_ids"], padded["attention_mask"]
             )
-            # Evaluate per batch so peak memory stays at one batch.
-            mx.eval(logits)
-
-            # Binary heads already apply sigmoid. Multi-class heads use the
-            # last column (typically the "relevant" class).
-            if logits.shape[-1] == 1:
-                batch_scores = logits.squeeze(-1).tolist()
-            else:
-                batch_scores = logits[:, -1].tolist()
             for index, score in zip(batch, batch_scores):
                 scores[index] = score
 

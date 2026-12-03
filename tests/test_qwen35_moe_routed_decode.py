@@ -545,7 +545,7 @@ def test_fp32_kernels_match_mlx_mat_vecs(bits, hidden):
             assert mx.array_equal(row, ref_down[j] if j < top_k else ref_shared).item()
 
 
-@pytest.mark.parametrize("bits", [4, 5])
+@pytest.mark.parametrize("bits", [3, 4, 5])
 def test_fp32_folded_routing_matches_the_routing_launch(bits):
     """The gate+up launch that selects its rows' experts itself, in FP32 (BF16
     outputs hide one-ulp differences): per row, the selection and scores of

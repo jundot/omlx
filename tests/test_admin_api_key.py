@@ -27,6 +27,7 @@ class TestListModelsSettings:
             "models": [
                 {
                     "id": "test-model",
+                    "model_path": "/models/test-model",
                     "loaded": True,
                     "estimated_size": 1000,
                     "pinned": False,
@@ -223,7 +224,9 @@ class TestListModelsSettings:
         mock_global_settings = SimpleNamespace(
             base_path=tmp_path,
             model=SimpleNamespace(get_model_dirs=lambda base_path: [model_root]),
-            integrations=SimpleNamespace(splash_path=None),
+            integrations=SimpleNamespace(
+                splash_path=None, transformers_engine_enabled=False
+            ),
         )
 
         with (

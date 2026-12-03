@@ -751,6 +751,20 @@ class TestExceptionHandlers:
         assert response.status_code == 404
         assert response.json()["error"]["type"] == "not_found_error"
 
+    def test_metal_compiler_daemon_failure_returns_503(self):
+        test_app = FastAPI()
+        test_app.add_exception_handler(Exception, srv.unhandled_exception_handler)
+
+        @test_app.get("/v1/chat/completions")
+        def raise_dead_compiler():
+            raise RuntimeError("Unable to reach MTLCompilerService: Broken pipe")
+
+        response = TestClient(test_app, raise_server_exceptions=False).get(
+            "/v1/chat/completions"
+        )
+        assert response.status_code == 503
+        assert "restart" in response.json()["error"]["message"]
+
     def test_api_validation_error_openai_format(self, client):
         """Test that /v1/* validation errors use OpenAI-compatible format."""
         response = client.post(
@@ -1676,6 +1690,28 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
 
     kwargs = _anthropic_preflight_kwargs(monkeypatch, {**body, "stream": True})
     assert "thinking_budget" not in kwargs
+
+
+@pytest.mark.parametrize(
+    "output_config, thinking, expected",
+    [
+        ({"effort": "xhigh"}, None, {"reasoning_effort": "xhigh"}),
+        ({"effort": "high"}, {"type": "disabled"}, {"enable_thinking": False}),
+    ],
+)
+def test_anthropic_output_config_effort_reaches_template(
+    monkeypatch, output_config, thinking, expected
+):
+    body = {
+        "messages": [{"role": "user", "content": "Hello"}],
+        "output_config": output_config,
+    }
+    if thinking is not None:
+        body["thinking"] = thinking
+
+    kwargs = _anthropic_preflight_kwargs(monkeypatch, body)
+
+    assert kwargs["chat_template_kwargs"] == expected
 
 
 def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):

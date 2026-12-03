@@ -607,8 +607,6 @@ def _mtp_common_eligible(gen_batch: Any) -> bool:
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) == 0:
         return False
-    if _has_grammar_processors(gen_batch):
-        return False
     # XTC changes the target distribution but is absent from acceptance math.
     # Resolve each active row's sampler because the generator is reused.
     return not _has_xtc_sampler(gen_batch)
@@ -702,7 +700,10 @@ def _maybe_clear_multirow_marker(gen_batch: Any) -> None:
         if left_padding is None:
             continue
         try:
-            if max(int(v) for v in left_padding.tolist()) > 0:
+            # mlx-vlm: BatchPoolingCache keeps left_padding as a plain list.
+            if not isinstance(left_padding, list):
+                left_padding = left_padding.tolist()
+            if max(int(v) for v in left_padding) > 0:
                 return
         except Exception:
             return
@@ -758,6 +759,8 @@ def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) <= 1:
         return False
+    if _has_grammar_processors(gen_batch):
+        return False
     if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
         return False
     return True
@@ -791,13 +794,13 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     if len(uids) != 1:
         if not _model_supports_batch_mtp(gen_batch.model):
             return "this model supports single-request Lightning MTP only"
+        if _has_grammar_processors(gen_batch):
+            return "grammar-constrained decoding is single-request only"
         if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
             return "pending prompt work may still merge into this batch"
         return ""
     if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_state"):
         return "pending prompt work may still merge into this singleton batch"
-    if _has_grammar_processors(gen_batch):
-        return "grammar-constrained decoding uses GenerationBatch._step hooks"
     return ""
 
 
@@ -1070,7 +1073,6 @@ def _proc_list(gen_batch: Any) -> Optional[List[Any]]:
 
 
 def _has_grammar_processors(gen_batch: Any) -> bool:
-    """True when MTP would bypass grammar state advanced by scheduler._step."""
     processors_by_seq = getattr(gen_batch, "logits_processors", None)
     if not processors_by_seq:
         return False
@@ -1799,6 +1801,12 @@ def _accept_lp_for(sampler, lp):
         apply_top_p_top_k,
     )
 
+    fused_density = getattr(sampler, "_mtp_sampling_density", None)
+    if callable(fused_density):
+        top_k = int(getattr(sampler, "top_k", 0) or 0)
+        if 0 < top_k < lp.shape[-1]:
+            return fused_density(lp)
+
     temp = float(getattr(sampler, "temp", 0.0) or 0.0)
     if temp == 0.0:
         # Greedy / unknown sampler — raw lp is the acceptance distribution.
@@ -1937,8 +1945,12 @@ def _mtp_module(lang):
 
 
 def _drafts_before_commit(model) -> bool:
-    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
-    return bool(getattr(forward, "_omlx_head_cache_only", False))
+    lang = _mtp_language_model(model)
+    forward = getattr(type(lang), "mtp_forward", None)
+    return bool(
+        getattr(forward, "_omlx_head_cache_only", False)
+        or getattr(lang, "_omlx_mtp_head_cache_only", False)
+    )
 
 
 def _chain_tail_caches(model, mtp_cache):
@@ -2353,6 +2365,8 @@ def _clear_rollback(prompt_cache: List[Any]) -> None:
         if getattr(c, "_undo", None) is not None:
             c._undo = None
             c._undo_chain = False
+        if getattr(c, "_ernie_verify_undo", None) is not None:
+            c._ernie_verify_undo = None
 
 
 def _ensure_uint32(arr):
@@ -3299,27 +3313,60 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
         for _, state, _, committed, _ in group:
             state.hist_offset += int(committed.shape[0])
         logits = host.dspark_logits(hidden)
-        if not all(_is_greedy(job[0]) and _proc_list(job[0]) is None for job in group):
-            for r, (gen_batch, state, _, committed, prev_buf) in enumerate(group):
-                _dspark_next_drafts(
-                    gen_batch, state, None, committed, prev_buf, depth=depth, logits=logits[r : r + 1]
-                )
-            continue
+        step_logits = getattr(host, "dspark_step_logits", None)
         previous = mx.concatenate([anchor.reshape(1) for anchor in anchors])
+        greedy = all(_is_greedy(job[0]) and _proc_list(job[0]) is None for job in group)
+        samplers = [_resolve_sampler(job[0]) for job in group]
+        procs = [_live_processors(_proc_list(job[0]), depth) for job in group]
+        snaps = [_snap_snapshotable(p) for p in procs]
         tokens, lps = [], []
         for idx in range(depth):
-            bias, _ = host.dspark_markov(previous)
-            lp = _logprobs(logits[:, idx, :] + bias)
-            token = _ensure_uint32(mx.argmax(lp, axis=-1))
+            if step_logits is not None:
+                block = step_logits(logits, idx, previous)
+            else:
+                bias, _ = host.dspark_markov(previous)
+                block = logits[:, idx, :] + bias
+            if greedy:
+                lp = _logprobs(block)
+                token = _ensure_uint32(mx.argmax(lp, axis=-1))
+            else:
+                prefixes = [
+                    (
+                        None
+                        if procs[r] is None or job[4] is None
+                        else mx.concatenate(
+                            [job[4], anchors[r].reshape(1)]
+                            + [t[r : r + 1] for t in tokens]
+                        ).astype(mx.int32)
+                    )
+                    for r, job in enumerate(group)
+                ]
+                rows = [
+                    (
+                        block[r : r + 1]
+                        if prefix is None
+                        else _apply_processors(procs[r], prefix, block[r : r + 1])
+                    )
+                    for r, prefix in enumerate(prefixes)
+                ]
+                lp = _logprobs(mx.concatenate(rows))
+                token = mx.concatenate(
+                    [
+                        _ensure_uint32(sampler(lp[r : r + 1])).reshape(1)
+                        for r, sampler in enumerate(samplers)
+                    ]
+                )
             tokens.append(token)
             lps.append(lp)
             previous = token
         drafts = mx.stack(tokens, axis=1)
         for r, (gen_batch, state, _, _, _) in enumerate(group):
-            sampler = _resolve_sampler(gen_batch)
+            _restore_snapshotable(procs[r], snaps[r])
             state.drafts = drafts[r]
             state.draft_lps = [lp[r] for lp in lps]
-            state.draft_accept_lps = [_accept_lp_for(sampler, lp[r : r + 1]).squeeze(0) for lp in lps]
+            state.draft_accept_lps = [
+                _accept_lp_for(samplers[r], lp[r : r + 1]).squeeze(0) for lp in lps
+            ]
             mx.async_eval(state.drafts)
 
 
@@ -5040,6 +5087,13 @@ def _run_verify_cycle_chain(
             and commit_cache is None
             and _drafts_before_commit(gen_batch.model)
         )
+        observed = (
+            state.controller is not None
+            and not copy_cycle
+            and getattr(state.controller, "observe_before_draft", False)
+        )
+        if observed:
+            state.controller.observe(k, m, 0.0, time_sample=False)
         if draft_first:
             draft_next()
         t0 = time.perf_counter()
@@ -5067,15 +5121,16 @@ def _run_verify_cycle_chain(
             keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))
             if keepalive:
                 state.mtp_cache.fold_keepalive = False
-            state.controller.observe(
-                k,
-                m,
-                accept_ms
-                + (time.perf_counter() - finish_t0) * 1000
-                + verify_ms
-                + shared_commit_ms,
-                time_sample=not keepalive and not untimed and not proved,
-            )
+            if not observed:
+                state.controller.observe(
+                    k,
+                    m,
+                    accept_ms
+                    + (time.perf_counter() - finish_t0) * 1000
+                    + verify_ms
+                    + shared_commit_ms,
+                    time_sample=not keepalive and not untimed and not proved,
+                )
             _maybe_finish_mtp_reentry_probe(
                 gen_batch,
                 state,

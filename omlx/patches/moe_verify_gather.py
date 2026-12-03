@@ -194,8 +194,6 @@ def _kernel(face: Dot, small_offsets: bool = False):
         header=matrices.header + kernels.STORE_ROWS,
         source=matrices.declarations + body,
     )
-
-
 class Projection(NamedTuple):
     """Stacked expert weights as this kernel runs them."""
 
@@ -221,15 +219,15 @@ class _Plan(NamedTuple):
     tx_call: Any = None  # _fused_switch_tx when transformed, else None
 
 
-def projection(linear, k: int) -> Projection | None:
+def projection(linear, k: int, *, mode: str | None = None) -> Projection | None:
     """``linear``'s experts (``[E, N, K]``, no bias) as this kernel runs
     them, or None: their format has a dot face for them, and N is whole
     tiles of 8 outputs."""
-    return _projection(linear, k, None)
+    return _projection(linear, k, None, mode=mode)
 
 
 def _projection(
-    linear, k: int, row_bounds: tuple[int, int] | None
+    linear, k: int, row_bounds: tuple[int, int] | None, *, mode: str | None = None
 ) -> Projection | None:
     if not isinstance(linear, nn.Module) or "bias" in linear:
         return None
@@ -243,7 +241,11 @@ def _projection(
     if not isinstance(weight, mx.array) or weight.ndim != 3 or weight.shape[1] % 8:
         return None
     n = weight.shape[1]
-    face = formats.dot(linear, k, n)
+    if mode is None:
+        face = formats.dot(linear, k, n)
+    else:
+        fmt = formats.get(mode)
+        face = None if fmt is None else fmt.dot(linear, k, n)
     if face is None:
         return None
     operands = tuple(linear[name] for name in (names[0], *face.tensors))

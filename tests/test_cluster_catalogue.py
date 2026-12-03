@@ -82,7 +82,7 @@ def test_a_refusal_reports_the_closest_pipeline_not_the_last_tensor_attempt():
     assert fit.closest_strategy == "pipeline"
     assert fit.closest_nodes_required == 2
     assert fit.shortfall_bytes == 8 * GiB
-    assert "8.0 GiB more" in fit.reason
+    assert "8.0 GB more" in fit.reason
     assert "2-Mac pipeline" in fit.reason
     assert "additional bytes" not in fit.reason
 

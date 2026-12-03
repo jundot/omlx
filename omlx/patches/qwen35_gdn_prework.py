@@ -41,6 +41,7 @@ import sys
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
+from mlx_vlm.speculative.ops import linear as vlm_linear
 
 from .. import formats
 from ..formats import kernels
@@ -1584,6 +1585,87 @@ def _stacked_format_inputs(module):
     return cached_per_module(module, "_omlx_gdn_format_inputs", _stack_format_inputs)
 
 
+def _linear_ids(linears):
+    return tuple(
+        (id(linear.weight), id(linear.scales), id(linear.biases)) for linear in linears
+    )
+
+
+def _one_row_fused_projections(linears, dtype):
+    """Operands of mlx-vlm's one-row fused in-projection, or None when it keeps four.
+
+    ``_target_verify_linears`` runs one-row decode through
+    ``_decode_quantized_linears_fused``: one ``quantized_matmul`` over the
+    row-concatenated projections, split back, when all four share bits, group
+    size and mode. This mirrors its gate (the input is always one row of the
+    layer's compute ``dtype`` here) and shares its concatenation cache on the
+    first projection.
+    """
+    first = linears[0]
+    if not all(
+        isinstance(linear, nn.QuantizedLinear)
+        and linear.bits == first.bits
+        and linear.group_size == first.group_size
+        and linear.mode == first.mode
+        and linear.biases is not None
+        and linear.scales.dtype == dtype
+        and linear.biases.dtype == dtype
+        and "bias" not in linear
+        for linear in linears
+    ):
+        return None
+    cached = getattr(first, "_fused_decode_linears", None)
+    if cached is None or cached[0] != _linear_ids(linears):
+        weights = mx.concatenate([linear.weight for linear in linears], axis=0)
+        scales = mx.concatenate([linear.scales for linear in linears], axis=0)
+        biases = mx.concatenate([linear.biases for linear in linears], axis=0)
+        mx.eval(weights, scales, biases)
+        split_indices = []
+        offset = 0
+        for linear in linears:
+            rows = linear.weight.shape[0]
+            linear.weight = weights[offset : offset + rows]
+            linear.scales = scales[offset : offset + rows]
+            linear.biases = biases[offset : offset + rows]
+            offset += rows
+            split_indices.append(offset)
+        split_indices.pop()
+        mx.eval([(linear.weight, linear.scales, linear.biases) for linear in linears])
+        mx.clear_cache()
+        cached = (_linear_ids(linears), weights, scales, biases, split_indices)
+        first._fused_decode_linears = cached
+    _, weights, scales, biases, split_indices = cached
+    return (
+        weights,
+        scales,
+        biases,
+        split_indices,
+        first.group_size,
+        first.bits,
+        first.mode,
+    )
+
+
+def _decode_quantized_linears_fused(linears, x):
+    if x.ndim != 3 or x.shape[1] != 1 or len(linears) != 4:
+        return None
+    fused = _one_row_fused_projections(linears, x.dtype)
+    if fused is None:
+        return None
+    weights, scales, biases, split_indices, group_size, bits, mode = fused
+    output = mx.quantized_matmul(
+        x,
+        weights,
+        scales=scales,
+        biases=biases,
+        transpose=True,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+    )
+    return tuple(mx.split(output, split_indices, axis=-1))
+
+
 # Output columns per simdgroup of the planned one-row projections (stock
 # qmv_fast owns 4): the tiles that measured fastest in a chain of 36 decode
 # layers on M5 Ultra.
@@ -2230,6 +2312,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         return True
     if not mx.metal.is_available():
         return False
+    vlm_linear._decode_quantized_linears_fused = _decode_quantized_linears_fused
 
     from mlx_vlm.models.qwen3_5 import language as q35
     from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward

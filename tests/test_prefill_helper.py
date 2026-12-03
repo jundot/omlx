@@ -530,6 +530,21 @@ def test_helper_grid_stops_at_blocks_and_tails():
     assert Scheduler._helper_chunk_grid(sched, state) == [8, 3, 8, 5, 3, 3]
 
 
+def test_helper_grid_starts_with_short_chunks():
+    sched = _scheduler(MagicMock(), 2048)
+    state = SimpleNamespace(
+        tokens_remaining=mx.zeros((1, 6000), mx.int32),
+        base_size=0,
+        boundary_enabled=False,
+        block_size=0,
+        system_at=None,
+        tail_at=None,
+    )
+    assert Scheduler._helper_chunk_grid(sched, state) == [512, 1024, 2048, 2048, 368]
+    sched.config.moe_offload_active = True
+    assert Scheduler._helper_chunk_grid(sched, state) == [2048, 2048, 1904]
+
+
 def test_auto_split_balances_measured_speed():
     work = [1.0] * 20 + [0.1] + [0.0] * 19  # DeepSeek V4.1 with CED
     client = SimpleNamespace(info={"warm_seconds": 18.0, "warm_tokens": 1}, alive=True)
@@ -1296,6 +1311,8 @@ def test_routes_report_status_forward_actions_and_stop_lending(tmp_path, monkeyp
     paired["studio-node"] = {"friendly_name": "Mac Studio"}
     helps = client.get(f"{base}/lending").json()["helps"]
     assert helps == {"node_id": "studio-node", "name": "Mac Studio"}
+    forgotten = client.post(f"{base}/lending/forget?node_id=studio-node").json()
+    assert forgotten["helps"] is None and lending.recorded_host() is None
     assert lending.lending_note() == ""
     marker.write_text(
         json.dumps({"pid": os.getpid(), "host": "Mac Studio", "active_gib": 82.4})
@@ -2387,3 +2404,22 @@ def test_qwen35_helper_refuses_a_checkpoint_it_cannot_load(tmp_path, monkeypatch
     (tmp_path / "config.json").write_text(json.dumps(config))
     with pytest.raises(ValueError, match="own loader"):
         QWEN35.load_first(str(tmp_path), 1)
+
+
+def test_release_host_drops_the_helper_macs_record_of_this_mac(tmp_path):
+    record = tmp_path / ".omlx" / "prefill-helper" / "host.json"
+    record.parent.mkdir(parents=True)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent.parent), *sys.path]),
+    }
+
+    def run_there(argv, **kwargs):
+        assert argv[0] == "ssh" and argv[-2] == "me@10.0.0.2"
+        return subprocess.run(["/bin/sh", "-c", argv[-1]], env=env, **kwargs)
+
+    target = replace(_REMOTE, python=sys.executable)
+    record.write_text(json.dumps({"node_id": "studio-node", "name": "Studio"}))
+    launcher.release_host(target, "studio-node", runner=run_there)
+    assert not record.exists()

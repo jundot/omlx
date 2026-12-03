@@ -6,7 +6,9 @@ from functools import cache
 
 import mlx.core as mx
 
+from ...custom_kernels.oqh import fast as oqh_fast
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from ...oqh.modules import QMV_MAX_ROWS, OqhAffineSwitchLinear, _recall
 from ..deepseek_v4.switch_layers import (
     QuantizedSwitchLinear,
     SwitchGLU,
@@ -102,7 +104,7 @@ inline float qdot_n(
 """
 
 
-_GATE_UP = r"""
+_GATE_UP_DOTS = r"""
     const int p = int(order[threadgroup_position_in_grid.y]);
     const int lane = int(thread_index_in_simdgroup);
     const int out = int(threadgroup_position_in_grid.z) * COLS * GROUPS
@@ -130,6 +132,10 @@ _GATE_UP = r"""
                 values, us[si], ub[si], sum, VALUES_PER_THREAD);
         }
     }
+"""
+
+
+_GATE_UP = _GATE_UP_DOTS + r"""
     for (int c = 0; c < COLS; ++c) {
         const float g1 = simd_sum(gate[c]);
         const float u1 = simd_sum(up[c]);
@@ -139,6 +145,19 @@ _GATE_UP = r"""
             const auto a = 1 / (1 + metal::precise::exp(metal::abs(g)));
             const T sigmoid = (g < 0) ? a : 1 - a;
             y[p * N + out + c] = T(T(g * sigmoid) * u);
+        }
+    }
+"""
+
+
+_GATE_UP_PAIR = _GATE_UP_DOTS + r"""
+    for (int c = 0; c < COLS; ++c) {
+        const float g1 = simd_sum(gate[c]);
+        const float u1 = simd_sum(up[c]);
+        if (lane == 0) {
+            const size_t dst = size_t(p) * (2 * N) + out + c;
+            y[dst] = T(g1);
+            y[dst + N] = T(u1);
         }
     }
 """
@@ -156,6 +175,23 @@ def _gate_up_kernel(bits, group):
         output_names=["y"],
         header=header,
         source=_GATE_UP,
+    )
+
+
+@cache
+def _gate_up_pair_kernel(bits, group):
+    header = _AFFINE_HEADER.replace("__BITS__", str(bits)).replace("__GS__", str(group))
+    logger.debug(
+        "Hy4 short verify: fused oQh affine expert gate/up (bits=%d, group=%d)",
+        bits,
+        group,
+    )
+    return mx.fast.metal_kernel(
+        name=f"hy4_decode_split_gate_up_pair_b{bits}_g{group}",
+        input_names=["x", "gw", "gs", "gb", "uw", "us", "ub", "rhs", "order"],
+        output_names=["y"],
+        header=header,
+        source=_GATE_UP_PAIR,
     )
 
 
@@ -190,8 +226,91 @@ def _gate_up(x, gate, up, rhs, order, top, limit):
     )[0]
 
 
+def _gate_up_pair(x, gate, up, rhs, order, top):
+    cols, groups = 2, 2
+
+    def operands(proj):
+        return [proj["weight"], proj["oqh_scales"], proj["oqh_biases"]]
+
+    n = gate.output_dims
+    return _gate_up_pair_kernel(gate.bits, gate.group_size)(
+        inputs=[
+            x,
+            *operands(gate),
+            *operands(up),
+            rhs,
+            order,
+        ],
+        template=[
+            ("T", x.dtype),
+            ("K", x.shape[-1]),
+            ("N", n),
+            ("TOP", top),
+            ("COLS", cols),
+            ("GROUPS", groups),
+        ],
+        grid=(32 * groups, rhs.size, n // (cols * groups)),
+        threadgroup=(32 * groups, 1, 1),
+        output_shapes=[(rhs.size, 2 * n)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def _routed_oqh_experts(switch, routed, indices, limit):
+    if (
+        not isinstance(switch, SwitchGLU)
+        or switch.training
+        or routed.shape[0] > QMV_MAX_ROWS
+        or routed.shape[-1] != 1536
+        or indices.shape != (routed.shape[0], 16)
+        or routed.dtype not in (mx.bfloat16, mx.float16)
+    ):
+        return None
+    projections = switch.projections()
+    gate, up, down = switch.gate_proj, switch.up_proj, switch.down_proj
+    if not all(
+        type(proj) is OqhAffineSwitchLinear
+        and proj.group_size in (32, 64, 128)
+        and proj.input_dims == proj.output_dims == 1536
+        and proj["oqh_scales"].dtype == routed.dtype
+        and proj["oqh_biases"].dtype == routed.dtype
+        for proj in projections
+    ):
+        return None
+    if gate.bits not in (3, 4) or down.bits not in (4, 5, 6, 8):
+        return None
+    if (gate.bits, gate.group_size, gate.weight.shape) != (
+        up.bits,
+        up.group_size,
+        up.weight.shape,
+    ):
+        return None
+    if down.block not in (128, 256):
+        return None
+
+    # Invariant: compiled verify graphs never write to _MEMO.
+    if gate._oqh_handoff is not None:
+        x_rot = gate.rotated_input(routed)
+    else:
+        x_rot = _recall(routed, gate._oqh_key) if gate._oqh_key is not None else None
+        if x_rot is None:
+            x_rot = gate.rotate(routed)
+
+    down_proj = projection(down, down.input_dims, mode="oqh_affine")
+    if down_proj is None or not down_proj.face.exact_for(routed.dtype):
+        return None
+    rhs = indices.astype(mx.uint32).reshape(-1)
+    order = pair_order(rhs)
+    pair = _gate_up_pair(x_rot, gate, up, rhs, order, indices.shape[-1])
+    hidden = oqh_fast.act_split_had(pair, down.signs, down.block, limit)
+    values = gather_qmv(down_proj, hidden, rhs, 1, order)
+    return values.reshape(*indices.shape, down.output_dims)
+
+
 def routed_experts(switch, routed, indices, scores, limit):
     """Preserve router slot order and the stock expert reduction."""
+    if hasattr(switch, "oqh_experts"):
+        return _routed_oqh_experts(switch, routed, indices, limit)
     if (
         type(switch) is not SwitchGLU
         or switch.training
