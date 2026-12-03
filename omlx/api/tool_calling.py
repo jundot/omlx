@@ -30,53 +30,13 @@ from jsonschema import Draft202012Validator, SchemaError, ValidationError, valid
 from jsonschema.exceptions import UndefinedTypeCheck
 
 from ..utils.tokenizer import is_mimo_tool_template
+from .deepseek_v41_orphans import CALL_START as _DSV41_CALL_START
+from .deepseek_v41_orphans import ORPHAN_START as _DSV41_ORPHAN_START
+from .deepseek_v41_orphans import DeepSeekV41OrphanFilter
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import extract_thinking, leading_thinking_only
 
 logger = logging.getLogger(__name__)
-
-_DSV41_CALL_START = "<｜DSML｜ calls>"
-_DSV41_ORPHAN_START = '<parameter name="'
-_DSV41_ORPHAN_PENDING = "dsv41_orphan"
-_DSV41_LITERAL = "dsv41_literal"
-_CDATA_OPEN = "<![CDATA["
-_CDATA_CLOSE = "]]>"
-_DSV41_PARAM_END = "</｜DSML｜ parameter>"
-_DSV41_INVOKE_END = "</｜DSML｜ invoke>"
-_DSV41_CALL_END = "</｜DSML｜ calls>"
-_DSV41_ARG_START = '<｜DSML｜ parameter name="'
-_DSV41_ARG_FLAGS = r' string="(?:true|false)">'
-_DSV41_ARG_FLAGS_RE = regex.compile(_DSV41_ARG_FLAGS)
-_DSV41_NAME = r'[^"<>\r\n]++"'
-_DSV41_NAME_END = re.compile(r'["<>\r\n]')
-_DSV41_WS = r"\s*+"
-_DSV41_WS_RE = regex.compile(_DSV41_WS)
-_DSV41_VALUE_BOUNDARY = "|".join(
-    regex.escape(marker)
-    for marker in (
-        _DSV41_PARAM_END,
-        "</parameter>",
-        _DSV41_CALL_START,
-        _DSV41_ORPHAN_START,
-        _CDATA_OPEN,
-    )
-)
-_DSV41_VALUE_END = regex.compile(_DSV41_VALUE_BOUNDARY)
-_DSV41_ORPHAN_VALUE = rf"(?:(?!{_DSV41_VALUE_BOUNDARY})[\s\S])*+" + regex.escape(
-    _DSV41_PARAM_END
-)
-_DSV41_ARG_OPEN = regex.escape(_DSV41_ARG_START)
-_DSV41_ORPHAN_ARG = (
-    _DSV41_WS + _DSV41_ARG_OPEN + _DSV41_NAME + _DSV41_ARG_FLAGS + _DSV41_ORPHAN_VALUE
-)
-_DSV41_ORPHAN = regex.compile(
-    r"<!\[CDATA\[[\s\S]*?(?:\]\]>|\Z)(*SKIP)(*F)|"
-    + regex.escape(_DSV41_ORPHAN_START)
-    + _DSV41_NAME
-    + ">"
-    + rf"(?:(?:{_DSV41_ORPHAN_ARG})++|(?!{_DSV41_WS}{_DSV41_ARG_OPEN}){_DSV41_ORPHAN_VALUE})"
-    + _DSV41_WS.join(("", _DSV41_INVOKE_END, _DSV41_CALL_END))
-)
 
 
 def _template_safe_description(value: Any) -> str:
@@ -2556,14 +2516,19 @@ def parse_qwen_tool_calls(
     return "".join(prose).strip(), calls or None, tuple(errors)
 
 
-def strip_dsv41_orphans(text: str, tokenizer: object) -> tuple[str, int]:
+def strip_dsv41_orphans(
+    text: str, tokenizer: object, *, tools_enabled: bool
+) -> tuple[str, int]:
     """Remove orphaned V4.1 tool markup without interpreting it as a call."""
     if (
-        _DSV41_ORPHAN_START not in text
+        not tools_enabled
         or getattr(tokenizer, "tool_call_start", None) != _DSV41_CALL_START
+        or _DSV41_ORPHAN_START not in text
     ):
         return text, 0
-    return _DSV41_ORPHAN.subn("", text)
+    prose = DeepSeekV41OrphanFilter()
+    cleaned = prose.feed(text) + prose.finish()
+    return cleaned, prose.removed
 
 
 def extract_tool_calls_with_thinking(
@@ -2611,7 +2576,9 @@ def extract_tool_calls_with_thinking(
 
     dsml_start = getattr(tokenizer, "tool_call_start", None)
     if tools:
-        cleaned_text, orphans = strip_dsv41_orphans(cleaned_text, tokenizer)
+        cleaned_text, orphans = strip_dsv41_orphans(
+            cleaned_text, tokenizer, tools_enabled=True
+        )
         if orphans:
             cleaned_text = cleaned_text.strip()
             if not tool_calls:
@@ -2795,13 +2762,11 @@ class ToolCallStreamFilter:
         self._opaque_reasoning = (
             not consume_dsml_separator and marker == _DSV41_CALL_START
         )
-        self._scan_dsv41_orphans = (
-            bool(tools) and marker == _DSV41_CALL_START and not self._opaque_reasoning
+        self._dsv41_orphans = (
+            DeepSeekV41OrphanFilter()
+            if tools and marker == _DSV41_CALL_START and not self._opaque_reasoning
+            else None
         )
-        self._dsv41_orphan_parts: list[str] = []
-        self._dsv41_orphan_stage = "name"
-        self._dsv41_orphan_partial_name = False
-        self._dsv41_literal = False
         # Normalize None-like values but preserve empty strings.
         if marker is None:
             marker = ""
@@ -2981,7 +2946,13 @@ class ToolCallStreamFilter:
             or self._ifm_pending_parts is not None
         )
 
-    def _record_content(self, out: List[str], text: str) -> None:
+    def _record_content(
+        self, out: List[str], text: str, *, envelope_boundary: bool = False
+    ) -> None:
+        if self._dsv41_orphans is not None:
+            text = self._dsv41_orphans.feed(text)
+            if envelope_boundary:
+                text += self._dsv41_orphans.finish()
         if not text:
             return
         out.append(text)
@@ -3274,8 +3245,6 @@ class ToolCallStreamFilter:
         text: str,
         start: int = 0,
         cache: Optional[Dict[Any, Any]] = None,
-        *,
-        partial_orphan: bool = False,
     ) -> Optional[Tuple[int, int, Optional[str]]]:
         """Find earliest complete opening envelope at or after ``start``.
 
@@ -3314,26 +3283,6 @@ class ToolCallStreamFilter:
             hit = lookup(("pair", marker), compute_pair)
             if hit is not None:
                 starts.append(hit)
-        if self._scan_dsv41_orphans:
-
-            def compute_dsv41_orphan() -> Optional[Tuple[int, int, Optional[str]]]:
-                if partial_orphan:
-                    index = text.find(_DSV41_ORPHAN_START, start)
-                    if index >= 0:
-                        return index, len(_DSV41_ORPHAN_START), _DSV41_ORPHAN_PENDING
-                elif _DSV41_ORPHAN_START in text:
-                    match = _DSV41_ORPHAN.search(text, start)
-                    if match is not None:
-                        return match.start(), match.end() - match.start(), None
-                return None
-
-            hit = lookup("dsv41_orphan", compute_dsv41_orphan)
-            if hit is not None:
-                starts.append(hit)
-            if partial_orphan:
-                index = text.find(_CDATA_OPEN, start)
-                if index >= 0:
-                    starts.append((index, len(_CDATA_OPEN), _DSV41_LITERAL))
 
         for close in self._orphan_close_markers:
 
@@ -3494,9 +3443,6 @@ class ToolCallStreamFilter:
         cap = 128
         for marker, _close in self._marker_pairs:
             keep = max(keep, self._partial_prefix_len(text, marker))
-        if self._scan_dsv41_orphans:
-            keep = max(keep, self._partial_prefix_len(text, _DSV41_ORPHAN_START))
-            keep = max(keep, self._partial_prefix_len(text, _CDATA_OPEN))
 
         last_lt = text.rfind("<")
         if last_lt >= 0:
@@ -3727,12 +3673,13 @@ class ToolCallStreamFilter:
                     self._buffer = candidate[pos:]
                     break
                 idx, consume_len, close = nxt
-                if idx > pos:
-                    out.append(
-                        self._sanitize_prefix_before_suppression(
-                            candidate[pos:idx]
-                        )
+                prose = self._sanitize_prefix_before_suppression(candidate[pos:idx])
+                if self._dsv41_orphans is not None:
+                    prose = (
+                        self._dsv41_orphans.feed(prose) + self._dsv41_orphans.finish()
                     )
+                if prose:
+                    out.append(prose)
                 env_start = idx
                 pos = idx + consume_len
                 if close is not None:
@@ -3746,97 +3693,6 @@ class ToolCallStreamFilter:
         for close in self._stray_close_markers:
             if close in result:
                 result = result.replace(close, "")
-        return result
-
-    def _advance_dsv41_orphan(self) -> bool | None:
-        text = self._buffer
-        pos = 0
-        result = None
-        while pos < len(text):
-            stage = self._dsv41_orphan_stage
-            if stage in ("name", "argument_name"):
-                match = _DSV41_NAME_END.search(text, pos)
-                if match is None:
-                    self._dsv41_orphan_partial_name = True
-                    pos = len(text)
-                    break
-                if match[0] != '"' or (
-                    match.start() == pos and not self._dsv41_orphan_partial_name
-                ):
-                    result = False
-                    break
-                self._dsv41_orphan_partial_name = False
-                pos = match.end()
-                self._dsv41_orphan_stage = (
-                    "body_open" if stage == "name" else "argument_flags"
-                )
-                continue
-            if stage == "body_open":
-                if text[pos] != ">":
-                    result = False
-                    break
-                pos += 1
-                self._dsv41_orphan_stage = "body"
-                continue
-            if stage == "argument_flags":
-                flags = _DSV41_ARG_FLAGS_RE.match(text, pos, partial=True)
-                if flags is None:
-                    result = False
-                    break
-                if flags.partial:
-                    break
-                pos = flags.end()
-                self._dsv41_orphan_stage = "argument_value"
-                continue
-            if stage in ("value", "argument_value"):
-                boundary = _DSV41_VALUE_END.search(text, pos, partial=True)
-                assert boundary is not None
-                pos = boundary.start()
-                if boundary.partial:
-                    break
-                if boundary[0] != _DSV41_PARAM_END:
-                    result = False
-                    break
-                pos = boundary.end()
-                self._dsv41_orphan_stage = (
-                    "argument_or_invoke_end"
-                    if stage == "argument_value"
-                    else "invoke_end"
-                )
-                continue
-
-            ws = _DSV41_WS_RE.match(text, pos)
-            assert ws is not None
-            pos = ws.end()
-            can_open_arg = stage in ("body", "argument_or_invoke_end")
-            if can_open_arg and text.startswith(_DSV41_ARG_START, pos):
-                pos += len(_DSV41_ARG_START)
-                self._dsv41_orphan_stage = "argument_name"
-                continue
-            if (
-                can_open_arg
-                and len(text) - pos < len(_DSV41_ARG_START)
-                and _DSV41_ARG_START.startswith(text[pos:])
-            ):
-                break
-            if stage == "body":
-                self._dsv41_orphan_stage = "value"
-                continue
-            close = _DSV41_CALL_END if stage == "calls_end" else _DSV41_INVOKE_END
-            if len(text) - pos < len(close) and close.startswith(text[pos:]):
-                break
-            if not text.startswith(close, pos):
-                result = False
-                break
-            pos += len(close)
-            if stage == "calls_end":
-                result = True
-                break
-            self._dsv41_orphan_stage = "calls_end"
-        if pos:
-            if result is not True:
-                self._dsv41_orphan_parts.append(text[:pos])
-            self._buffer = text[pos:]
         return result
 
     def feed(self, text: str) -> str:
@@ -3856,40 +3712,15 @@ class ToolCallStreamFilter:
         if (
             not self._buffer
             and not self._after_naked_function
-            and not self._dsv41_orphan_parts
-            and not self._dsv41_literal
             and self._suppressing_until is None
             and self._marker_trigger_chars.isdisjoint(text)
         ):
             self._record_content(out, text)
-            return text
+            return out[0] if out else ""
 
         self._buffer += text
 
         while self._buffer:
-            if self._dsv41_literal:
-                end = self._buffer.find(_CDATA_CLOSE)
-                if end < 0:
-                    keep = self._partial_prefix_len(self._buffer, _CDATA_CLOSE)
-                    split = len(self._buffer) - keep
-                    self._record_content(out, self._buffer[:split])
-                    self._buffer = self._buffer[split:]
-                    break
-                end += len(_CDATA_CLOSE)
-                self._record_content(out, self._buffer[:end])
-                self._buffer = self._buffer[end:]
-                self._dsv41_literal = False
-                continue
-            if self._dsv41_orphan_parts:
-                matched = self._advance_dsv41_orphan()
-                if matched is None:
-                    break
-                if not matched:
-                    self._record_content(out, "".join(self._dsv41_orphan_parts))
-                self._dsv41_orphan_parts.clear()
-                self._dsv41_orphan_stage = "name"
-                self._dsv41_orphan_partial_name = False
-                continue
             if self._after_naked_function:
                 # Wait only for an adjacent orphan wrapper, including splits.
                 stripped = self._buffer.lstrip(" \t\r\n")
@@ -3945,6 +3776,13 @@ class ToolCallStreamFilter:
                     "".join(self._pending_envelope_parts)
                     + self._buffer[: end_idx + len(self._suppressing_until)]
                 )
+                if (
+                    self._pending_start_marker == "<tool_call>"
+                    and self._dsv41_orphans is not None
+                    and self._dsv41_orphans.candidate_open
+                    and _parse_xml_tool_calls(completed)[1]
+                ):
+                    self._record_content(out, "", envelope_boundary=True)
                 if self._pending_start_marker == _XML_FUNCTION_OPEN:
                     self._after_naked_function = True
                 self._record_completed_envelope(completed)
@@ -3953,36 +3791,22 @@ class ToolCallStreamFilter:
                 self._clear_pending_envelope()
                 continue
 
-            start = self._find_start_envelope(self._buffer, partial_orphan=True)
+            start = self._find_start_envelope(self._buffer)
             if start:
                 idx, consume_len, close_marker = start
                 opening_marker = self._buffer[idx : idx + consume_len]
-                if close_marker in (_DSV41_ORPHAN_PENDING, _DSV41_LITERAL):
-                    end = idx + consume_len
-                    if close_marker == _DSV41_LITERAL:
-                        self._record_content(out, self._buffer[:end])
-                        self._dsv41_literal = True
-                    else:
-                        self._record_content(out, self._buffer[:idx])
-                        cursor = idx
-                        while match := _DSV41_ORPHAN.match(self._buffer, cursor):
-                            cursor = _skip_ws(self._buffer, match.end())
-                            self._record_content(
-                                out, self._buffer[match.end() : cursor]
-                            )
-                            if not self._buffer.startswith(_DSV41_ORPHAN_START, cursor):
-                                break
-                        if cursor != idx:
-                            self._buffer = self._buffer[cursor:]
-                            continue
-                        self._dsv41_orphan_parts = [opening_marker]
-                    self._buffer = self._buffer[end:]
-                    continue
-                if idx > 0:
+                if idx > 0 or self._dsv41_orphans is not None:
                     self._record_content(
                         out,
-                        self._sanitize_prefix_before_suppression(self._buffer[:idx])
+                        self._sanitize_prefix_before_suppression(self._buffer[:idx]),
+                        envelope_boundary=opening_marker != "<tool_call>",
                     )
+                    if (
+                        opening_marker == "<tool_call>"
+                        and self._dsv41_orphans is not None
+                        and not self._dsv41_orphans.candidate_open
+                    ):
+                        self._record_content(out, "", envelope_boundary=True)
                 self._buffer = self._buffer[idx + consume_len :]
                 if close_marker == "</ifm|tool_calls>":
                     self._ifm_pending_parts = [opening_marker, self._buffer]
@@ -4015,6 +3839,13 @@ class ToolCallStreamFilter:
                 result = result.replace(close, "")
         return result
 
+    def _finish_content(self, prefix: str, remaining: str) -> str:
+        if self._dsv41_orphans is not None:
+            remaining = (
+                self._dsv41_orphans.feed(remaining) + self._dsv41_orphans.finish()
+            )
+        return prefix + remaining
+
     def finish(self) -> str:
         """Flush remaining safe buffer content.
 
@@ -4023,14 +3854,6 @@ class ToolCallStreamFilter:
         """
         if self._opaque_reasoning:
             return ""
-        if self._dsv41_orphan_parts or self._dsv41_literal:
-            literal = "".join(self._dsv41_orphan_parts) + self._buffer
-            self._dsv41_orphan_parts.clear()
-            self._dsv41_orphan_stage = "name"
-            self._dsv41_orphan_partial_name = False
-            self._dsv41_literal = False
-            self._buffer = ""
-            return literal
         if self._after_naked_function:
             stripped = self._buffer.lstrip(" \t\r\n")
             if stripped == "</tool_call>":
@@ -4040,12 +3863,12 @@ class ToolCallStreamFilter:
             raw = "".join(self._ifm_pending_parts)
             self._ifm_pending_parts = None
             cleaned, _ = _parse_k2_tool_calls(raw)
-            return cleaned
+            return self._finish_content("", cleaned)
         if self._suppressing:
             self._buffer = ""
             self._suppressing_until = None
             self._clear_pending_envelope()
-            return ""
+            return self._finish_content("", "")
 
         # An envelope still suppressing at EOF means the payload scan never
         # confirmed where the value ends.  A literal close marker is then the
@@ -4058,20 +3881,30 @@ class ToolCallStreamFilter:
             self._pending_envelope_parts.append(self._buffer)
             candidate = "".join(self._pending_envelope_parts)
             start_marker = self._pending_start_marker or ""
+            if (
+                start_marker == "<tool_call>"
+                and self._dsv41_orphans is not None
+                and self._dsv41_orphans.candidate_open
+                and _parse_xml_tool_calls(candidate)[1]
+            ):
+                recovered = self._dsv41_orphans.finish()
             self._buffer = ""
             self._suppressing_until = None
             self._clear_pending_envelope()
-            recovered = self._unwind_withheld_at_eof(candidate, marker, start_marker)
+            recovered += self._unwind_withheld_at_eof(candidate, marker, start_marker)
             if self._suppressing:
-                return recovered
+                return self._finish_content(recovered, "")
 
+        if self._dsv41_orphans is not None and self._dsv41_orphans.in_literal:
+            remaining, self._buffer = self._buffer, ""
+            return self._finish_content(recovered, remaining)
         keep = self._partial_suffix_len(self._buffer)
         if keep >= len(self._buffer):
             tail = self._buffer
             self._buffer = ""
             if self._should_drop_tail_at_finish(tail):
-                return recovered
-            return recovered + tail
+                return self._finish_content(recovered, "")
+            return self._finish_content(recovered, tail)
 
         if keep:
             buf = self._buffer[:-keep]
@@ -4084,7 +3917,7 @@ class ToolCallStreamFilter:
         for close in self._stray_close_markers:
             if close in buf:
                 buf = buf.replace(close, "")
-        return recovered + buf
+        return self._finish_content(recovered, buf)
 
 
 def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:

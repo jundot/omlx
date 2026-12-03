@@ -5208,7 +5208,14 @@ async def test_recovered_prose_reaches_responses_final_text():
 
 
 def _nonstream_tool_call_client(
-    monkeypatch, body: str, *, qwen_parser=True, finish_reason="stop"
+    monkeypatch,
+    body: str,
+    *,
+    qwen_parser=True,
+    finish_reason="stop",
+    tokenizer=None,
+    model_type="qwen3",
+    tool_calls=None,
 ):
     """Return a client whose model generates ``body`` for non-stream requests."""
     from types import SimpleNamespace
@@ -5221,15 +5228,17 @@ def _nonstream_tool_call_client(
 
     engine = BatchedEngine("test-model")
     engine._loaded = True
-    engine._model = SimpleNamespace(args=SimpleNamespace(model_type="qwen3"))
-    engine._tokenizer = MockTokenizer()
-    engine._tokenizer.has_tool_calling = True
-    engine._tokenizer.tool_call_start = "<tool_call>"
-    engine._tokenizer.tool_call_end = "</tool_call>"
-    if qwen_parser:
-        from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
+    engine._model = SimpleNamespace(args=SimpleNamespace(model_type=model_type))
+    if tokenizer is None:
+        tokenizer = MockTokenizer()
+        tokenizer.has_tool_calling = True
+        tokenizer.tool_call_start = "<tool_call>"
+        tokenizer.tool_call_end = "</tool_call>"
+        if qwen_parser:
+            from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
 
-        engine._tokenizer.tool_parser = parse_tool_call
+            tokenizer.tool_parser = parse_tool_call
+    engine._tokenizer = tokenizer
     engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=object()))
     monkeypatch.setattr(engine, "_preflight_or_raise_with_eviction", AsyncMock())
 
@@ -5239,6 +5248,7 @@ def _nonstream_tool_call_client(
         completion_tokens=4,
         finished=True,
         finish_reason=finish_reason,
+        tool_calls=tool_calls,
     )
     monkeypatch.setattr(engine, "generate", AsyncMock(return_value=output))
 
@@ -5325,6 +5335,77 @@ def test_nonstream_quoted_marker_is_delivered(monkeypatch, path, raw, tools):
             for part in item["content"]
         ]
         assert texts == [raw]
+
+
+@pytest.mark.parametrize("path", list(_NONSTREAM_RECOVERY_REQUESTS))
+@pytest.mark.parametrize("tool_choice", ["auto", "none"])
+def test_nonstream_dsv41_orphan_with_native_call(monkeypatch, path, tool_choice):
+    from omlx.patches.deepseek_v41.tool_parser import parse_tool_call
+
+    tokenizer = MockTokenizer()
+    tokenizer.has_tool_calling = True
+    tokenizer.tool_call_start = "<｜DSML｜ calls>"
+    tokenizer.tool_call_end = "</｜DSML｜ calls>"
+    tokenizer.tool_parser = parse_tool_call
+    orphan = (
+        '<parameter name="content">orphan</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    )
+    raw = f"Checking.{orphan} Done."
+    native_call = {
+        "id": "call_native",
+        "name": "write",
+        "arguments": '{"content": "hello <world>"}',
+    }
+    client = _nonstream_tool_call_client(
+        monkeypatch,
+        raw,
+        tokenizer=tokenizer,
+        model_type="deepseek_v41",
+        tool_calls=[native_call],
+    )
+    request = dict(_NONSTREAM_RECOVERY_REQUESTS[path])
+    request["tool_choice"] = (
+        {"type": tool_choice} if path == "/v1/messages" else tool_choice
+    )
+    response = client.post(path, json=request)
+    client.close()
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    expected_text = raw if tool_choice == "none" else "Checking. Done."
+    if path == "/v1/chat/completions":
+        message = body["choices"][0]["message"]
+        assert message["content"] == expected_text
+        assert message["tool_calls"] == [
+            {
+                "type": "function",
+                "id": native_call["id"],
+                "function": {
+                    "name": native_call["name"],
+                    "arguments": native_call["arguments"],
+                },
+            }
+        ]
+    elif path == "/v1/messages":
+        text, call = body["content"]
+        assert (text["type"], text["text"]) == ("text", expected_text)
+        assert (call["type"], call["id"], call["name"], call["input"]) == (
+            "tool_use",
+            native_call["id"],
+            native_call["name"],
+            json.loads(native_call["arguments"]),
+        )
+    else:
+        message, call = body["output"]
+        assert message["type"] == "message"
+        assert [part["text"] for part in message["content"]] == [expected_text]
+        assert (call["type"], call["call_id"], call["name"], call["arguments"]) == (
+            "function_call",
+            native_call["id"],
+            native_call["name"],
+            native_call["arguments"],
+        )
 
 
 @pytest.mark.parametrize(
