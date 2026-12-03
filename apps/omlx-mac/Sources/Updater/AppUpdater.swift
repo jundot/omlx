@@ -490,12 +490,6 @@ final class AppUpdater {
 
     // MARK: - Swap + relaunch (called from outside, right before terminate)
 
-    /// Registers a one-shot launchd worker that:
-    ///   1. waits for our PID to exit
-    ///   2. replaces the running .app with the staged one
-    ///   3. strips com.apple.quarantine
-    ///   4. `open`s the replaced .app
-    /// Must be called immediately before `NSApp.terminate(nil)`.
     @discardableResult
     static func performSwapAndRelaunch() -> Bool {
         if swapScheduled { return true }
@@ -504,19 +498,11 @@ final class AppUpdater {
         let staged = app.deletingLastPathComponent().appendingPathComponent(stagedAppName)
         guard FileManager.default.fileExists(atPath: staged.path) else { return false }
 
-        guard let executable = Bundle.main.executableURL else {
-            NSLog("oMLX: failed to locate executable for updater worker")
-            return false
-        }
         do {
-            try UpdateInstaller.submitWorker(
+            try UpdateInstaller.startWorker(
                 parentPID: ProcessInfo.processInfo.processIdentifier,
                 liveApp: app,
-                stagedApp: staged,
-                executable: executable,
-                jobsDirectory: AppConfig.appSupportURL().appendingPathComponent(
-                    UpdateInstaller.jobsDirectoryName
-                )
+                stagedApp: staged
             )
             swapScheduled = true
         } catch {
