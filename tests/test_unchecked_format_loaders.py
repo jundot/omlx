@@ -345,6 +345,83 @@ def test_inkling2_dflash2_hub_drafter_refuses_format_checkpoint(
     assert calls == [("org/dflash2", ["config.json"], None)]
 
 
+def test_inkling2_dflash2_hub_drafter_handles_varkw_get_model_path(
+    tmp_path, checkpoint, monkeypatch
+):
+    from omlx.speculative import dflash
+
+    cfg_path = checkpoint / "config.json"
+    cfg = json.loads(cfg_path.read_text())
+    cfg["architectures"] = ["DFlash2DraftModel"]
+    cfg_path.write_text(json.dumps(cfg))
+
+    target = SimpleNamespace(model=SimpleNamespace(num_visits=4, embed_norm=object()))
+
+    calls: list[tuple[str, dict]] = []
+
+    def fake_refused(repo, **kwargs):
+        calls.append((repo, kwargs))
+        return checkpoint
+
+    monkeypatch.setattr(dflash, "get_model_path", fake_refused)
+    monkeypatch.setattr(dflash.mx, "load", entered)
+    with pytest.raises(formats.FormatRefusedError) as error:
+        dflash.load_dflash_drafter("org/dflash2", target)
+    assert error.value.path == checkpoint and error.value.mode == "toy"
+    assert calls == [("org/dflash2", {"allow_patterns": ["config.json"]})]
+
+    rev = "a" * 40
+    stock = tmp_path / rev
+    stock.mkdir()
+    (stock / "config.json").write_text(
+        json.dumps({"architectures": ["DFlash2DraftModel"]})
+    )
+    calls.clear()
+
+    def fake_stock(repo, **kwargs):
+        calls.append((repo, kwargs))
+        return stock
+
+    def stop_load(*args, **kwargs):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(dflash, "get_model_path", fake_stock)
+    monkeypatch.setattr(dflash, "_load_inkling2_dflash2", stop_load)
+    with pytest.raises(RuntimeError, match="stop"):
+        dflash.load_dflash_drafter("org/dflash2", target)
+    assert calls == [
+        ("org/dflash2", {"allow_patterns": ["config.json"]}),
+        ("org/dflash2", {"revision": rev}),
+    ]
+
+
+def test_inkling2_dflash2_rechecks_config_after_unpinned_download(
+    tmp_path, checkpoint, monkeypatch
+):
+    from omlx.speculative import dflash
+
+    cfg_path = checkpoint / "config.json"
+    cfg = json.loads(cfg_path.read_text())
+    cfg["architectures"] = ["DFlash2DraftModel"]
+    cfg_path.write_text(json.dumps(cfg))
+
+    stock = tmp_path / "stock-probe"
+    stock.mkdir()
+    (stock / "config.json").write_text(
+        json.dumps({"architectures": ["DFlash2DraftModel"]})
+    )
+
+    def fake_get_model_path(repo, *, allow_patterns=None):
+        return stock if allow_patterns else checkpoint
+
+    monkeypatch.setattr(dflash, "get_model_path", fake_get_model_path)
+    monkeypatch.setattr(dflash.mx, "load", entered)
+    target = SimpleNamespace(model=SimpleNamespace(num_visits=4, embed_norm=object()))
+    with pytest.raises(formats.FormatRefusedError) as error:
+        dflash.load_dflash_drafter("org/dflash2", target)
+    assert error.value.path == checkpoint and error.value.mode == "toy"
+
+
 def test_transformers_engine_problem_rejects_quant_format(tmp_path, monkeypatch):
     from omlx.engine import transformers_engine
 
@@ -480,6 +557,76 @@ def test_torch_hub_readers_pin_checked_snapshot_revision(tmp_path, monkeypatch, 
     model.load()
     assert tok_kwargs.get("revision") == rev
     assert mps_kwargs.get("revision") == rev
+
+
+def test_torch_hub_revision_edge_cases(tmp_path, monkeypatch):
+    import transformers.utils.hub
+
+    from omlx.engine import transformers_engine
+
+    # 1. CausalLM reranker branch also forwards pinned revision.
+    orig_load_on_mps = transformers_engine._load_on_mps
+    rev = "b" * 40
+    snapshot = tmp_path / "snapshots" / rev
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    mps_kwargs = {}
+
+    def fake_mps(auto_class, name, trust_remote_code, **kwargs):
+        mps_kwargs.update(kwargs)
+        return SimpleNamespace(
+            config=SimpleNamespace(hidden_size=8, num_labels=2), dtype="float32"
+        )
+
+    monkeypatch.setattr(
+        transformers.utils.hub,
+        "cached_file",
+        lambda repo, filename, **kw: str(snapshot / filename),
+    )
+    monkeypatch.setattr(
+        transformers_engine.AutoTokenizer,
+        "from_pretrained",
+        lambda name, **kw: SimpleNamespace(),
+    )
+    monkeypatch.setattr(transformers_engine, "_load_on_mps", fake_mps)
+    reranker_model = TorchRerankerModel("org/causal-reranker")
+    monkeypatch.setattr(reranker_model, "_validate_architecture", lambda: None)
+    monkeypatch.setattr(reranker_model, "_get_architecture", lambda: "Qwen3ForCausalLM")
+    monkeypatch.setattr(reranker_model, "_init_causal_lm_prompt", lambda tok: None)
+    reranker_model.load()
+    assert mps_kwargs.get("revision") == rev
+
+    # 2. Non-snapshots parent returns None (not a commit SHA).
+    plain = tmp_path / "other" / "dir"
+    plain.mkdir(parents=True)
+    (plain / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    monkeypatch.setattr(
+        transformers.utils.hub,
+        "cached_file",
+        lambda repo, filename, **kw: str(plain / filename),
+    )
+    assert (
+        transformers_engine._refuse_transformers_format("org/plain", "Transformers")
+        is None
+    )
+
+    # 3. _load_on_mps forwards revision to auto_class.from_pretrained.
+    seen = {}
+
+    class FakeAuto:
+        @staticmethod
+        def from_pretrained(name, **kwargs):
+            seen.update(kwargs)
+            return SimpleNamespace(to=lambda dev: SimpleNamespace())
+
+    monkeypatch.setattr(
+        transformers_engine,
+        "torch",
+        SimpleNamespace(mps=SimpleNamespace(synchronize=lambda: None)),
+    )
+    monkeypatch.setattr(transformers_engine, "record_mps_memory", lambda: None)
+    orig_load_on_mps(FakeAuto, "org/model", False, revision=rev)
+    assert seen.get("revision") == rev
 
 
 def test_oq_refuses_verified_ernie5_5_native_reader(tmp_path):

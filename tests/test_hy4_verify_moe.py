@@ -194,3 +194,30 @@ def test_dot_explicit_mode_prefers_layer_accepted_fmt(monkeypatch):
     assert formats.dot(down, k, n, mode="oqh_affine") is None
     assert local_calls == [(k, n)]
     assert global_calls == []
+
+    # When layer.fmt has a different mode than requested, fall back to registry.
+    accepted.mode = "other_mode"
+    assert formats.dot(down, k, n, mode="oqh_affine") is None
+    assert local_calls == [(k, n)]
+    assert global_calls == [(k, n)]
+
+
+def test_projection_explicit_mode_uses_layer_fmt_when_unregistered(monkeypatch):
+    import copy
+
+    from omlx import formats
+    from omlx.patches import moe_verify_gather
+
+    experts, n, k, bits, group_size, block = 4, 64, 256, 4, 64, 128
+    w = mx.random.normal((experts, n, k)).astype(mx.bfloat16)
+    qw, qs, qb = mx.quantize(w, group_size=group_size, bits=bits, mode="affine")
+    down = OqhAffineSwitchLinear(k, n, experts, bits, group_size, block)
+    down.weight = qw
+    down.oqh_scales = qs
+    down.oqh_biases = qb
+    down.oqh_signs = mx.ones((k // block, block), dtype=mx.bfloat16)
+    mx.eval(down.parameters())
+
+    down.fmt = copy.copy(formats.get("oqh_affine"))
+    monkeypatch.setattr(formats, "get", lambda mode: None)
+    assert moe_verify_gather.projection(down, k, mode="oqh_affine") is not None

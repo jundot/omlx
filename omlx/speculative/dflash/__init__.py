@@ -248,10 +248,25 @@ def load_dflash_drafter(
     if _is_inkling2_target(target_model):
         candidate = Path(path).expanduser()
         resolver_params = inspect.signature(get_model_path).parameters
+        has_varkw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in resolver_params.values()
+        )
+
+        def _takes(name: str) -> bool:
+            p = resolver_params.get(name)
+            return has_varkw or (
+                p is not None
+                and p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            )
+
         if (
             candidate.exists()
             or candidate.is_absolute()
-            or "allow_patterns" not in resolver_params
+            or not _takes("allow_patterns")
         ):
             local = get_model_path(path)
             config = json.loads((local / "config.json").read_text())
@@ -259,15 +274,18 @@ def load_dflash_drafter(
                 inkling2_target = True
         else:
             snapshot = get_model_path(path, allow_patterns=["config.json"])
-            config = json.loads((snapshot / "config.json").read_text())
-            refuse_format_checkpoint(snapshot, "external DFlash drafter", config=config)
-            if "DFlash2DraftModel" in (config.get("architectures") or []):
+            probe_config = json.loads((snapshot / "config.json").read_text())
+            refuse_format_checkpoint(
+                snapshot, "external DFlash drafter", config=probe_config
+            )
+            if "DFlash2DraftModel" in (probe_config.get("architectures") or []):
                 inkling2_target = True
                 local = (
                     get_model_path(path, revision=snapshot.name)
-                    if "revision" in resolver_params
+                    if _takes("revision")
                     else get_model_path(path)
                 )
+                config = json.loads((local / "config.json").read_text())
     valid_vocab_size = None
     if inkling2_target:
         assert local is not None and config is not None

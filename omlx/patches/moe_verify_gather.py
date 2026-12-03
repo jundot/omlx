@@ -236,7 +236,12 @@ def _projection(
     if mode is None:
         names = formats.tensor_names(linear)
     else:
-        fmt = formats.get(mode)
+        layer_fmt = getattr(linear, "fmt", None)
+        fmt = (
+            layer_fmt
+            if isinstance(layer_fmt, formats.QuantFormat) and layer_fmt.mode == mode
+            else formats.get(mode)
+        )
         if fmt is None:
             return None
         names = (fmt.codes_name, *fmt.tensors)
