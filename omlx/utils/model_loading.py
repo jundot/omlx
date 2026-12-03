@@ -1478,8 +1478,6 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "gemma4",
         "gemma4_unified",
         "muse_glimmer",
-        # SenseNova-Loop (Lightning MTP in patches/mlx_lm_mtp/).
-        "sensenova_loop",
         "inkling2",
         "inkling2_loop",
     ),
