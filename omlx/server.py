@@ -1266,18 +1266,34 @@ async def prefill_memory_exceeded_handler(
     return JSONResponse(status_code=status_code, content=content)
 
 
+def _metal_compiler_daemon_down(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if "MTLCompilerService" in str(exc):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: FastAPIRequest, exc: Exception):
     """Log unhandled exceptions as 500 errors."""
+    status_code, message = 500, "Internal server error"
+    if _metal_compiler_daemon_down(exc):
+        status_code = 503
+        message = (
+            "Apple's Metal shader compiler service is unreachable; "
+            "restart the oMLX server, and restart the Mac if it recurs."
+        )
     logger.error(
-        "%s %s → 500 (unhandled): %s",
+        "%s %s → %d (unhandled): %s",
         request.method,
         request.url.path,
+        status_code,
         exc,
         exc_info=exc,
     )
-    content = _error_body_for(request, "Internal server error", 500)
-    return JSONResponse(status_code=500, content=content)
+    content = _error_body_for(request, message, status_code)
+    return JSONResponse(status_code=status_code, content=content)
 
 
 _TEXTUAL_BODY_CONTENT_TYPES = (
