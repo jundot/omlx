@@ -228,8 +228,7 @@ final class ServerProcess: @unchecked Sendable {
         // Web settings may have changed since the previous child was launched.
         let saved = try AppConfig.readSettings(basePath: basePath.path)
         let env = ProcessInfo.processInfo.environment
-        let nextHost = env["OMLX_HOST"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? saved.bindAddress ?? bindAddress
+        let nextHost = savedBindAddress(saved)
         let nextPort = env["OMLX_PORT"].flatMap(Int.init) ?? saved.port ?? port
         guard (1...65535).contains(nextPort) else {
             throw StartError.invalidPort
@@ -247,6 +246,11 @@ final class ServerProcess: @unchecked Sendable {
 
         try doStart()
         return .started
+    }
+
+    private func savedBindAddress(_ saved: AppConfig.ServerSettingsSlice) -> String {
+        ProcessInfo.processInfo.environment["OMLX_HOST"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? saved.bindAddress ?? bindAddress
     }
 
     /// Graceful stop: SIGTERM → wait ≤ stopGraceSeconds → SIGKILL.
@@ -495,7 +499,9 @@ final class ServerProcess: @unchecked Sendable {
               let message = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         try? FileManager.default.removeItem(at: url)
         startupNoticeURL = nil
-        bindAddress = "127.0.0.1"
+        if let saved = try? AppConfig.readSettings(basePath: basePath.path) {
+            bindAddress = savedBindAddress(saved)
+        }
         resolver = PortConflictResolver(host: host, port: port)
         NotificationCenter.default.post(name: Self.stateDidChangeNotification, object: self)
         return message
@@ -507,7 +513,7 @@ final class ServerProcess: @unchecked Sendable {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Server access is now limited to this Mac"
+        alert.messageText = "oMLX changed a setting at startup"
         alert.informativeText = message
         alert.addButton(withTitle: "OK")
         alert.window.level = .floating

@@ -21,6 +21,7 @@ from mlx_vlm.speculative.ops import linear as linear_ops
 
 
 from omlx.patches import qwen35_gdn_prework as prework_mod
+from omlx.utils.hardware import get_apple_gpu_generation
 
 
 @pytest.fixture(autouse=True)
@@ -1113,13 +1114,22 @@ def test_fused_verify_replays_committed_rows_in_the_next_block(
     monkeypatch.setattr(prework_mod, "_PATCHED", False)
     assert prework_mod.apply_qwen35_gdn_prework_patch()
     replays = []
+    megas = []
     kernel = fused_mod._kernel
+    mega_kernel = fused_mod._mega_kernel
 
     def record(main, replay):
         replays.append((main, replay))
         return kernel(main, replay)
 
+    def record_mega(replay, eps):
+        megas.append(replay)
+        replays.append((True, replay))
+        return mega_kernel(replay, eps)
+
     monkeypatch.setattr(fused_mod, "_kernel", record)
+    monkeypatch.setattr(fused_mod, "_mega_kernel", record_mega)
+    monkeypatch.setattr(fused_mod, "gpu_cores", lambda: 4)
     def same(actual, reference):
         if dtype == mx.bfloat16:
             return mx.array_equal(actual, reference).item()
@@ -1131,6 +1141,8 @@ def test_fused_verify_replays_committed_rows_in_the_next_block(
         transaction.commit(retained)
     # The second block folded the first block's commit into its own launch.
     assert (True, True) in replays
+    if get_apple_gpu_generation() >= 17:
+        assert bool(megas) == (batch * 4 >= 6)
     for actual, reference in zip(cache.state, reference_cache.state):
         assert same(actual, reference)
 
