@@ -12,9 +12,12 @@ import pytest
 
 from omlx.patches.qwen4_loop.loader import LoopConfig, LoaderError, TensorInfo
 from omlx.patches.qwen4_loop.mapping import (
+    ATTENTION_PROJECTIONS,
     GDN_HEAD_DIMENSION,
     GDN_KEY_HEADS,
+    GDN_PROJECTIONS,
     GDN_VALUE_HEADS,
+    MOE_PROJECTIONS,
     classify_header,
     clamp_slot,
     fold_b_eff,
@@ -136,18 +139,23 @@ def _synthetic_header() -> dict[str, TensorInfo]:
         "workspace_entry.g_mix_pass": ti(),
         "workspace_entry.g_mix_rem": ti(),
     }
-    from omlx.patches.qwen4_loop.mapping import LORA_PROJECTIONS
-
+    # Each layer stores exactly one mixer family, as the real checkpoint does:
+    # core_steps.0 and coda.0 are GDN, core_steps.1 is self-attention.
+    families = {
+        "core_steps.0.layer.": GDN_PROJECTIONS,
+        "core_steps.1.layer.": ATTENTION_PROJECTIONS,
+        "coda.0.": GDN_PROJECTIONS,
+    }
     for step in ("core_steps.0", "core_steps.1"):
         for suffix in ("norm.weight", "mix_a", "mix_b", "delta_kappa", "dkappa_pass", "dkappa_rem",
                        "gamma", "gamma_pass", "gamma_rem"):
             header[f"{step}.mixer.{suffix}"] = ti()
-        for suffix, _gdn in LORA_PROJECTIONS:
-            for leaf in ("lora_a", "lora_b", "pass_delta", "rem_delta"):
-                header[f"{step}.layer.{suffix}.{leaf}"] = ti(16)
-    for suffix, _gdn in LORA_PROJECTIONS:
-        for leaf in ("lora_a", "lora_b"):
-            header[f"coda.0.{suffix}.{leaf}"] = ti(16)
+    for prefix, family in families.items():
+        gated = prefix.startswith("core_steps.")
+        for suffix, _gdn in family + MOE_PROJECTIONS:
+            leaves = ("lora_a", "lora_b", "pass_delta", "rem_delta") if gated else ("lora_a", "lora_b")
+            for leaf in leaves:
+                header[f"{prefix}{suffix}.{leaf}"] = ti(16)
     header["dflash_bridges.layer_25.norm.weight"] = ti(2560)
     return header
 
@@ -157,27 +165,69 @@ def test_classify_header_counts_families_when_the_convention_matches():
     assert spec.stream_width == 10240
     assert spec.core_steps == ("core_steps.0", "core_steps.1")
     assert len(spec.core_mixers) == 2
-    assert len(spec.core_loras) == 2 and len(spec.core_loras[0]) == 13
-    assert len(spec.coda_loras) == 1 and len(spec.coda_loras[0]) == 13
+    assert len(spec.core_loras) == 2 and len(spec.core_loras[0]) == 9
+    assert len(spec.core_loras[1]) == 8
+    assert len(spec.coda_loras) == 1 and len(spec.coda_loras[0]) == 9
     # Every core pair is gated, every coda pair is not.
     assert all(p.gated for group in spec.core_loras for p in group)
     assert all(not p.gated for group in spec.coda_loras for p in group)
-    # Only the GDN out_proj carries the reorder.
-    gated_by_suffix = {p.prefix.split(".")[-1]: p.gdn_reorder for p in spec.core_loras[0]}
-    assert gated_by_suffix["out_proj"] is True
-    assert gated_by_suffix["in_proj_qkv"] is False
-    assert gated_by_suffix["o_proj"] is False
+    # Only the GDN out_proj carries the reorder; the attention o_proj does not.
+    gdn_by_suffix = {p.prefix.split(".")[-1]: p.gdn_reorder for p in spec.core_loras[0]}
+    assert gdn_by_suffix["out_proj"] is True
+    assert gdn_by_suffix["in_proj_qkv"] is False
+    attention_by_suffix = {p.prefix.split(".")[-1]: p.gdn_reorder for p in spec.core_loras[1]}
+    assert attention_by_suffix["o_proj"] is False
     assert spec.ignored == ("dflash_bridges.layer_25.norm.weight",)
     spec.has_all(_synthetic_header())  # must not raise
 
 
-def test_classify_header_refuses_when_a_required_role_is_absent():
+def test_has_all_refuses_when_a_required_role_is_absent():
     header = _synthetic_header()
     del header["core_steps.1.layer.mlp.gate.lora_b"]
     spec = classify_header(header, _tiny_config())
     with pytest.raises(LoaderError) as exc:
         spec.has_all(header)
     assert "core_steps.1.layer.mlp.gate.lora_b" in str(exc.value)
+
+
+def test_classify_header_refuses_an_incomplete_mixer_family():
+    header = _synthetic_header()
+    del header["core_steps.0.layer.linear_attn.in_proj_z.lora_a"]
+    spec = classify_header(header, _tiny_config())
+    with pytest.raises(LoaderError) as exc:
+        spec.has_all(header)
+    assert "core_steps.0.layer.linear_attn.in_proj_z.lora_a" in str(exc.value)
+
+
+def test_classify_header_refuses_a_layer_without_a_mixer_family():
+    header = _synthetic_header()
+    for suffix, _gdn in GDN_PROJECTIONS:
+        del header[f"coda.0.{suffix}.lora_a"]
+        del header[f"coda.0.{suffix}.lora_b"]
+    spec = classify_header(header, _tiny_config())
+    with pytest.raises(LoaderError, match="coda.0"):
+        spec.has_all(header)
+
+
+def test_a_layer_without_a_moe_family_is_accepted():
+    # loadLayerLora guards hasMoeLora, so a layer whose LoRA is mixer-only stays
+    # unadapted there rather than being refused here. The real checkpoint has five
+    # core steps and one coda layer of these.
+    header = _synthetic_header()
+    for suffix, _gdn in MOE_PROJECTIONS:
+        del header[f"coda.0.{suffix}.lora_a"]
+        del header[f"coda.0.{suffix}.lora_b"]
+    spec = classify_header(header, _tiny_config())
+    assert len(spec.coda_loras[0]) == 5
+    spec.has_all(header)  # must not raise
+
+
+def test_a_layer_with_part_of_its_moe_family_is_refused():
+    header = _synthetic_header()
+    del header["coda.0.mlp.shared_expert.up_proj.lora_a"]
+    spec = classify_header(header, _tiny_config())
+    with pytest.raises(LoaderError, match="coda.0.mlp.shared_expert.up_proj"):
+        spec.has_all(header)
 
 
 def test_classify_header_refuses_when_workspace_is_missing():

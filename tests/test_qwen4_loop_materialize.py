@@ -13,7 +13,12 @@ import numpy as np
 import pytest
 
 from omlx.patches.qwen4_loop.loader import LoaderError, LoopConfig
-from omlx.patches.qwen4_loop.mapping import LORA_PROJECTIONS, gdn_tiled_permutation
+from omlx.patches.qwen4_loop.mapping import (
+    ATTENTION_PROJECTIONS,
+    GDN_PROJECTIONS,
+    MOE_PROJECTIONS,
+    gdn_tiled_permutation,
+)
 from omlx.patches.qwen4_loop.materialize import build_adapter_weights
 
 RANK = 16
@@ -30,8 +35,12 @@ def _matrix(rows, cols, seed) -> np.ndarray:
 
 
 def _layer_tensors(src: dict, prefix: str, *, gated: bool, seed: int) -> None:
-    """Add one projection's lora pair (+ gate deltas when gated) under prefix."""
-    for suffix, gdn in LORA_PROJECTIONS:
+    """Add the pairs one layer prefix stores (+ gate deltas when gated).
+
+    A step carries exactly one mixer family, as the real checkpoint does: every
+    even core step and coda 0 is GDN, the rest self-attention.
+    """
+    for suffix, gdn in _family_for(prefix) + MOE_PROJECTIONS:
         in_dims = GDN_IN if gdn else 32
         base = f"{prefix}{suffix}"
         # Column-unique values so a permutation of lora_a columns is observable.
@@ -40,6 +49,13 @@ def _layer_tensors(src: dict, prefix: str, *, gated: bool, seed: int) -> None:
         if gated:
             src[f"{base}.pass_delta"] = _matrix(7, RANK, seed + 1)
             src[f"{base}.rem_delta"] = _matrix(7, RANK, seed + 2)
+
+
+def _family_for(prefix: str) -> tuple[tuple[str, bool], ...]:
+    """The mixer family a layer prefix carries (the checkpoint picks one)."""
+    if prefix.startswith("core_steps.1.") or prefix.startswith("coda.1."):
+        return ATTENTION_PROJECTIONS
+    return GDN_PROJECTIONS
 
 
 def _source(cfg: LoopConfig) -> dict:
@@ -68,15 +84,19 @@ def test_build_resolves_every_role_when_source_is_complete():
     assert set(out.mixers) == {"core_steps.0", "core_steps.1"}
     assert set(out.core_loras) == {"core_steps.0", "core_steps.1"}
     assert set(out.coda_loras) == {0, 1}
-    # every projection family present per step
-    proj_keys = {s.split(".")[-1] for s, _ in LORA_PROJECTIONS}
-    assert set(out.core_loras["core_steps.0"]) == proj_keys
+    # every family the source stores for that step is staged
+    assert set(out.core_loras["core_steps.0"]) == {
+        s.split(".")[-1] for s, _ in GDN_PROJECTIONS + MOE_PROJECTIONS
+    }
+    assert set(out.core_loras["core_steps.1"]) == {
+        s.split(".")[-1] for s, _ in ATTENTION_PROJECTIONS + MOE_PROJECTIONS
+    }
 
 
 def test_build_refuses_loudly_when_a_required_tensor_is_absent():
     cfg = _cfg()
     src = _source(cfg)
-    del src["core_steps.0.layer.self_attn.q_proj.lora_a"]
+    del src["coda.0.linear_attn.in_proj_z.lora_a"]
     with pytest.raises(LoaderError, match="missing required tensor"):
         build_adapter_weights(src, cfg)
 
@@ -88,12 +108,12 @@ def test_gdn_reorder_applies_only_to_the_flagged_projection():
     cfg = _cfg()
     src = _source(cfg)
     out = build_adapter_weights(src, cfg)
-    staged = out.core_loras["core_steps.0"]
+    staged = dict(out.core_loras["core_steps.0"], **out.core_loras["core_steps.1"])
     gdn_name = "out_proj"  # final segment of linear_attn.out_proj
     self_name = "o_proj"   # final segment of self_attn.o_proj (not GDN)
     perm = gdn_tiled_permutation(GDN_IN)
     src_gdn = src["core_steps.0.layer.linear_attn.out_proj.lora_a"]
-    src_self = src["core_steps.0.layer.self_attn.o_proj.lora_a"]
+    src_self = src["core_steps.1.layer.self_attn.o_proj.lora_a"]
     # GDN out_proj columns follow the tiled permutation; self_attn.o_proj is a copy.
     assert staged[gdn_name].gdn_reorder and staged[self_name].gdn_reorder is False
     np.testing.assert_array_equal(staged[gdn_name].lora_a, src_gdn[:, perm])
@@ -107,7 +127,7 @@ def test_gdn_reorder_applies_only_to_the_flagged_projection():
 def test_gated_b_eff_fold_uses_caller_pass_and_rem_indices():
     cfg = _cfg()
     out = build_adapter_weights(_source(cfg), cfg)
-    pair = out.core_loras["core_steps.0"]["q_proj"]  # self_attn.q_proj
+    pair = out.core_loras["core_steps.1"]["q_proj"]  # self_attn.q_proj
     p, r = 1, 2
     got = pair.b_eff(cfg.lora_alpha, p, r)
     expected = pair.lora_b * (cfg.lora_alpha / RANK) * (1.0 + pair.pass_delta[p] + pair.rem_delta[r])

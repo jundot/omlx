@@ -51,12 +51,17 @@ from omlx.patches.qwen4_loop.mapping import AdapterSpec  # noqa: E402
 from omlx.patches.qwen4_loop.schedule import WEIGHT_LAYERS, LoopSchedule  # noqa: E402
 
 WIDTH = 32
-# The stock GDN splits its packed projection into key/key/value heads, and the
-# recurrence hands the gated norm a state of the value-head count times the value
-# head dim; in_proj_z is the gate of that same width, and out_proj reads the result.
+# The stock GDN packs key, key and value heads into one projection; in_proj_z is
+# the gate of the value heads and the recurrence reduces them to that width.
 KEY_DIM = 8
 VALUE_DIM = WIDTH
 PACK_WIDTH = 2 * KEY_DIM + VALUE_DIM
+# The real trunk's full attention is gated: the value-head count sets how wide the
+# attention is and q_proj holds half queries and half gate, so the projection that
+# writes the mixer out reads a region wider than the stream it writes.
+VALUE_HEADS = 2
+VALUE_HEAD_DIM = 32
+ATTENTION_DIM = VALUE_HEADS * VALUE_HEAD_DIM
 RANK = 4
 ALPHA = 8.0
 INTERMEDIATE = 8
@@ -65,18 +70,22 @@ CORE_START, CORE_END = 16, 20
 CORE_COUNT = CORE_END - CORE_START
 CODA_LORA_LAYERS = 2
 
-# Every projection key a staged slot can carry, with its fake output width. A
-# linear layer carries the GDN keys, an attention layer the attention keys.
+# Every projection key a staged slot can carry, with the width of the region the
+# reference lays its slice in: the output of the projection the LoRA rides on, the
+# mixer's own output for the two that write it out.
 GDN_WIDTHS = {
     "in_proj_qkv": PACK_WIDTH,
-    "in_proj_z": WIDTH,
+    "in_proj_z": VALUE_DIM,
     "in_proj_b": 2,
     "in_proj_a": 2,
-    # The pair reads the value region, so it is that region's width, not the
-    # width of the projection that writes the mixer output.
     "out_proj": WIDTH,
 }
-ATTENTION_WIDTHS = {"q_proj": WIDTH, "k_proj": WIDTH, "v_proj": WIDTH, "o_proj": WIDTH}
+ATTENTION_WIDTHS = {
+    "q_proj": 2 * ATTENTION_DIM,
+    "k_proj": WIDTH,
+    "v_proj": WIDTH,
+    "o_proj": WIDTH,
+}
 MOE_WIDTHS = {
     "gate": ROUTER_SLOTS,
     "gate_proj": INTERMEDIATE,
@@ -84,8 +93,9 @@ MOE_WIDTHS = {
     "down_proj": WIDTH,
 }
 SLOT_WIDTHS = GDN_WIDTHS | MOE_WIDTHS
-# The stream a staged lora_a reads. A mixer pair reads the layer input; down_proj
-# reads the swiglu product its own projection writes out.
+# The tensor a staged lora_a reads. Every pair but down_proj reads the stream, the
+# two mixer-output pairs included: the reference reads their low-rank input from
+# the same normalized stream the mixer itself was handed.
 PROJECTION_INPUTS = {name: WIDTH for name in SLOT_WIDTHS}
 PROJECTION_INPUTS["down_proj"] = INTERMEDIATE
 
@@ -175,18 +185,25 @@ class _Mix(nn.Module):
 
 
 class _Att(nn.Module):
+    """Full attention as the trunk shapes it: half of ``q_proj`` holds the queries
+    of each head and half its gate, the gate scales those queries, and ``o_proj``
+    writes the mixer's result out to the stream."""
+
     def __init__(self) -> None:
         super().__init__()
-        self.q_proj = nn.Linear(WIDTH, WIDTH, bias=False)
+        self.q_proj = nn.Linear(WIDTH, 2 * ATTENTION_DIM, bias=False)
         self.k_proj = nn.Linear(WIDTH, WIDTH, bias=False)
         self.v_proj = nn.Linear(WIDTH, WIDTH, bias=False)
-        self.o_proj = nn.Linear(WIDTH, WIDTH, bias=False)
+        self.o_proj = nn.Linear(ATTENTION_DIM, WIDTH, bias=False)
 
     def __call__(self, x, mask=None, cache=None, position_ids=None, target_verify=False):
-        self.q_proj(x)
+        q_gate = self.q_proj(x)
         self.k_proj(x)
         self.v_proj(x)
-        return self.o_proj(self.v_proj(x))  # the value region feeds out_proj
+        # Queries and gate interleave per head, as the trunk's split of q_proj does.
+        packed = q_gate.reshape(q_gate.shape[:-1] + (VALUE_HEADS, 2 * VALUE_HEAD_DIM))
+        queries, gate = mx.split(packed, 2, axis=-1)
+        return self.o_proj((queries * mx.sigmoid(gate)).flatten(start_axis=-2))
 
 
 class _Expert(nn.Module):
@@ -403,7 +420,8 @@ def _adapter(config: LoopConfig) -> LoopAdapterWeights:
         "g_mix_base": _zs(WIDTH),
         "g_mix_pass": _zs(passes, WIDTH),
         "g_mix_rem": _zs(passes, WIDTH),
-        # g_state_* and g_mix_* keep the T rows this checkpoint stores
+        # The stored gate tables hold every row the reference can index, so the
+        # clamped-index path is out of the picture here.
     }
     for step in range(CORE_COUNT):
         adapter.mixers[step] = {
@@ -817,22 +835,24 @@ def test_a_full_slot_for_an_attention_layer_is_accepted():
     check_slot_widths(_Layer(19), slot)
 
 
-def test_a_slot_wider_than_its_projection_is_refused():
-    with pytest.raises(ValueError, match=f"{WIDTH + 4}.*{WIDTH}"):
-        check_slot_widths(_Layer(17), {"out_proj": _core_pair_of(WIDTH + 4)})
+def test_a_gdn_output_pair_is_measured_against_the_stream():
+    # The reference lays this slice in the stream out_proj writes, so a pair as
+    # wide as the packed heads feeding the mixer is refused.
+    with pytest.raises(ValueError, match=f"{PACK_WIDTH}.*{WIDTH}"):
+        check_slot_widths(_Layer(17), {"out_proj": _core_pair_of(PACK_WIDTH)})
+    check_slot_widths(_Layer(17), {"out_proj": _core_pair_of(WIDTH)})
 
 
-def test_a_slot_narrower_than_its_projection_is_refused():
-    with pytest.raises(ValueError, match=f"{WIDTH - 4}.*{WIDTH}"):
-        check_slot_widths(_Layer(17), {"out_proj": _core_pair_of(WIDTH - 4)})
+def test_an_attention_output_pair_is_measured_against_the_stream():
+    # Same for o_proj, whose input is the wider gated attention.
+    with pytest.raises(ValueError, match=f"{ATTENTION_DIM}.*{WIDTH}"):
+        check_slot_widths(_Layer(19), {"o_proj": _core_pair_of(ATTENTION_DIM)})
+    check_slot_widths(_Layer(19), {"o_proj": _core_pair_of(WIDTH)})
 
 
 def test_a_slot_the_layer_has_no_projection_for_is_refused():
-    layer = _Layer(17)
-    slot = {name: _core_pair_of(width) for name, width in (GDN_WIDTHS | MOE_WIDTHS).items()}
-    slot["shared_gate"] = _core_pair_of(1)
     with pytest.raises(ValueError, match="shared_gate"):
-        check_slot_widths(layer, slot)
+        check_slot_widths(_Layer(17), {"shared_gate": _core_pair_of(1)})
     # An attention layer has no GDN projections to adapt.
     with pytest.raises(ValueError, match="in_proj_qkv"):
         check_slot_widths(_Layer(19), {"in_proj_qkv": _core_pair_of(PACK_WIDTH)})

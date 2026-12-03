@@ -45,7 +45,6 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Optional
 
 import mlx.core as mx
 
@@ -120,7 +119,7 @@ def clear_applications() -> None:
     _active.clear()
 
 
-def active_loras(module) -> Optional[ApplicationLoRAS]:
+def active_loras(module):
     """The slot for the weight layer that owns ``module``, or ``None`` when it has none."""
     return _active.get(module._omlx_loop_owner_id)
 
@@ -165,13 +164,8 @@ def _is_wrapped(module) -> bool:
     return getattr(type(module), "_omlx_loop_wrapped_from", None) is not None
 
 
-def _wrap_projection(module, name: str, value_from: Optional[str] = None) -> None:
-    """Wrap one projection so its output gains the slot's pair for that key.
-
-    ``value_from`` names the mixer projection whose output is the pair's input.
-    Splash's packed GDN region and oMLX's split projections agree on that region,
-    not on the projection that finally writes it out.
-    """
+def _wrap_projection(module, name: str) -> None:
+    """Wrap one projection so its output gains the slot's pair for that key."""
     projection = getattr(module, name)
     # Re-stamp on every call: re-wrapping a layer re-points its projections.
     projection._omlx_loop_owner_id = id(module)
@@ -185,8 +179,7 @@ def _wrap_projection(module, name: str, value_from: Optional[str] = None) -> Non
         if selected is None or name not in selected.projections:
             return output
         pair = selected.projections[name]
-        source = getattr(module, value_from)(x) if value_from else x
-        return _add_slice(output, source, pair.lora_a, selected.b_eff(name))
+        return _add_slice(output, x, pair.lora_a, selected.b_eff(name))
 
     wrapper = _wrapper_class(projection)
     wrapper.__call__ = __call__
@@ -196,14 +189,10 @@ def _wrap_projection(module, name: str, value_from: Optional[str] = None) -> Non
 def _wrap_mixer(layer, mixer) -> None:
     """Wrap a GDN or full-attention mixer's projections."""
     mixer._omlx_loop_owner_id = id(layer)
-    if layer.is_linear:
-        names = [(name, None) for name in GDN_PROJECTIONS]
-        names.append((GDN_OUTPUT_PROJECTION, "in_proj_z"))
-    else:
-        names = [(name, None) for name in ATTENTION_PROJECTIONS]
-        names.append((ATTENTION_OUTPUT_PROJECTION, "v_proj"))
-    for name, value_from in names:
-        _wrap_projection(mixer, name, value_from)
+    names = list(GDN_PROJECTIONS if layer.is_linear else ATTENTION_PROJECTIONS)
+    names.append(GDN_OUTPUT_PROJECTION if layer.is_linear else ATTENTION_OUTPUT_PROJECTION)
+    for name in names:
+        _wrap_projection(mixer, name)
 
 
 def _wrap_shared_expert(layer, mlp) -> None:
@@ -291,26 +280,34 @@ def is_lora_patch_applied(model) -> bool:
     return bool(layers) and all(getattr(layer, "_omlx_loop_lora_wrapped", False) for layer in layers)
 
 
-def projection_widths(layer) -> dict:
-    """The output width of every projection a staged pair can land in."""
+def _output_projection(layer) -> str:
+    """The name of the projection with which the layer's mixer writes it out."""
+    return GDN_OUTPUT_PROJECTION if layer.is_linear else ATTENTION_OUTPUT_PROJECTION
+
+
+def projection_widths(layer, staged=()) -> dict:
+    """The output width of every projection a staged pair can land in.
+
+    ``staged`` is the key set a slot actually carries, so a pair for a projection
+    the layer does not have is reported as such rather than measured against the
+    other mixer family.
+    """
     mixer = layer["linear_attn"] if layer.is_linear else layer["self_attn"]
-    if layer.is_linear:
-        names = GDN_PROJECTIONS + (GDN_OUTPUT_PROJECTION,)
-    else:
-        names = ATTENTION_PROJECTIONS + (ATTENTION_OUTPUT_PROJECTION,)
-    widths = {name: getattr(mixer, name).weight.shape[0] for name in names}
-    output, value = (
-        (GDN_OUTPUT_PROJECTION, "in_proj_z")
-        if layer.is_linear
-        else (ATTENTION_OUTPUT_PROJECTION, "v_proj")
-    )
-    widths[output] = getattr(mixer, value).weight.shape[0]
     mlp = layer["mlp"]
-    widths[ROUTER_PROJECTION] = mlp.gate.weight.shape[0]
-    expert = mlp.shared_expert
-    widths.update(
-        {name: getattr(expert, name).weight.shape[0] for name in SHARED_EXPERT_PROJECTIONS}
-    )
+    # Which mixer keys a layer can carry is a property of the layer, not of the
+    # slot, so a slot of the other family never reaches its mixer's modules.
+    mixer_names = GDN_PROJECTIONS if layer.is_linear else ATTENTION_PROJECTIONS
+    carriers = {
+        **{name: mixer for name in (*mixer_names, _output_projection(layer))},
+        ROUTER_PROJECTION: mlp,
+        **{name: mlp.shared_expert for name in SHARED_EXPERT_PROJECTIONS},
+    }
+    widths = {}
+    for name in staged or carriers:
+        module = carriers.get(name)
+        if module is None:
+            raise ValueError(f"{type(mixer).__name__} has no projection for adapter LoRA {name}")
+        widths[name] = getattr(module, name).weight.shape[0]
     return widths
 
 
@@ -321,10 +318,8 @@ def check_slot_widths(layer, loras: dict) -> None:
     (``dstOffset + outWidth <= dstStride``); here the offset is always 0 and the
     stride is the projection's own output width, so the two have to be equal.
     """
-    widths = projection_widths(layer)
+    widths = projection_widths(layer, loras)
     for key, pair in loras.items():
         actual = slice_width(pair)
-        if key not in widths:
-            raise ValueError(f"layer has no projection for adapter LoRA {key}")
         if actual != widths[key]:
             raise ValueError(f"adapter LoRA {key} is {actual} wide but its projection is {widths[key]}")

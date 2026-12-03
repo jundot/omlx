@@ -29,20 +29,41 @@ _GDN_OUT_DIMS = GDN_VALUE_HEADS * GDN_HEAD_DIMENSION  # 6144
 
 # The projection families a layer can carry (LoopedQwen4Exp.cpp loadLayerLora).
 # (key-suffix under the layer prefix, whether it may take the GDN reorder).
-LORA_PROJECTIONS: tuple[tuple[str, bool], ...] = (
+GDN_PROJECTIONS: tuple[tuple[str, bool], ...] = (
     ("linear_attn.in_proj_qkv", False),
     ("linear_attn.in_proj_z", False),
     ("linear_attn.in_proj_b", False),
     ("linear_attn.in_proj_a", False),
     ("linear_attn.out_proj", True),
+)
+ATTENTION_PROJECTIONS: tuple[tuple[str, bool], ...] = (
     ("self_attn.q_proj", False),
     ("self_attn.k_proj", False),
     ("self_attn.v_proj", False),
     ("self_attn.o_proj", False),
+)
+# loadLayerLora asks for all thirteen, but the struct comments which are
+# optional: the mixer family belongs to the layer's own kind, the MoE family is
+# "present on all adapted layers".
+MOE_PROJECTIONS: tuple[tuple[str, bool], ...] = (
     ("mlp.gate", False),
     ("mlp.shared_expert.gate_proj", False),
     ("mlp.shared_expert.up_proj", False),
     ("mlp.shared_expert.down_proj", False),
+)
+LORA_PROJECTIONS: tuple[tuple[str, bool], ...] = (
+    GDN_PROJECTIONS + ATTENTION_PROJECTIONS + MOE_PROJECTIONS
+)
+
+# The key suffixes of each family, for the "a layer carries a whole family" check.
+GDN_SUFFIXES: tuple[str, ...] = tuple(suffix for suffix, _ in GDN_PROJECTIONS)
+ATTENTION_SUFFIXES: tuple[str, ...] = tuple(suffix for suffix, _ in ATTENTION_PROJECTIONS)
+MOE_SUFFIXES: tuple[str, ...] = tuple(suffix for suffix, _ in MOE_PROJECTIONS)
+
+# The per-core-step mixer tensors, required in full for every core step.
+MIXER_KEYS: tuple[str, ...] = (
+    "norm.weight", "mix_a", "mix_b", "delta_kappa",
+    "dkappa_pass", "dkappa_rem", "gamma", "gamma_pass", "gamma_rem",
 )
 
 
@@ -145,29 +166,74 @@ class AdapterSpec:
     core_mixers: tuple[str, ...]
     core_loras: tuple[tuple[LoraPair, ...], ...]
     coda_loras: tuple[tuple[LoraPair, ...], ...]
+    # The layer prefix each LoRA group hangs under, so has_all can rebuild the
+    # family keys from the header instead of trusting the pair list.
+    core_layer_prefixes: tuple[str, ...] = ()
+    coda_layer_prefixes: tuple[str, ...] = ()
     ignored: tuple[str, ...] = ()
 
     def has_all(self, header: dict[str, TensorInfo]) -> None:
         """Raise :class:`LoaderError` naming the first required key the header
-        lacks, so a wrong-convention checkpoint is refused, not mis-mapped."""
+        lacks, so a wrong-convention checkpoint is refused, not mis-mapped.
+
+        The requirement is a family, not a fixed count: a layer carries exactly one
+        mixer family and it has to be complete, so a layer carrying part of one, or
+        none at all, is refused here. The MoE family is optional per layer, which is
+        the guard loadLayerLora applies to it too.
+        """
         required = list(self.workspace_keys)
-        for step in self.core_mixers:
-            required += [f"{step}norm.weight", f"{step}mix_a", f"{step}mix_b"]
-        for pairs in self.core_loras:
-            for pair in pairs:
-                required += [f"{pair.prefix}.lora_a", f"{pair.prefix}.lora_b"]
-        for pairs in self.coda_loras:
-            for pair in pairs:
-                required += [f"{pair.prefix}.lora_a", f"{pair.prefix}.lora_b"]
+        for step_prefix in self.core_mixers:
+            required += [step_prefix + key for key in MIXER_KEYS]
+        for layer_prefix, layer_pairs in zip(
+            self.core_layer_prefixes + self.coda_layer_prefixes,
+            self.core_loras + self.coda_loras,
+        ):
+            stored = {pair.prefix[len(layer_prefix):] for pair in layer_pairs}
+            required += _required_layer_keys(layer_prefix, stored)
         for key in required:
             if key not in header:
                 raise LoaderError(f"adapter is missing required tensor {key!r}")
 
 
-def _layer_pairs(layer_prefix: str, *, gated: bool) -> tuple[LoraPair, ...]:
-    return tuple(
-        LoraPair(layer_prefix + suffix, gdn, gated) for suffix, gdn in LORA_PROJECTIONS
-    )
+def _required_layer_keys(layer_prefix: str, stored: set[str]) -> tuple[str, ...]:
+    """Every projection key a layer prefix must carry.
+
+    The mixer family is the one its stored pairs belong to -- the checkpoint picks
+    one per layer -- and it has to be complete; a layer with no mixer pair, or with
+    pairs of both mixers, is a wrong-convention checkpoint rather than a partial one.
+    The MoE family is optional per layer, but whole when it is there at all.
+    """
+    families = {
+        GDN_SUFFIXES: stored & set(GDN_SUFFIXES),
+        ATTENTION_SUFFIXES: stored & set(ATTENTION_SUFFIXES),
+        MOE_SUFFIXES: stored & set(MOE_SUFFIXES),
+    }
+    mixers = [f for f in (GDN_SUFFIXES, ATTENTION_SUFFIXES) if families[f]]
+    if len(mixers) != 1:
+        named = {0: "no", 2: "mixed GDN and attention"}.get(len(mixers), "ambiguous")
+        raise LoaderError(f"adapter has {named} mixer LoRA under {layer_prefix}")
+    for family, present in families.items():
+        if present and present != set(family):
+            missing = sorted(set(family) - present)[0]
+            raise LoaderError(f"adapter is missing required tensor {layer_prefix}{missing}.lora_a")
+    family = mixers[0] + (MOE_SUFFIXES if families[MOE_SUFFIXES] else ())
+    return tuple(f"{layer_prefix}{suffix}.lora_{leaf}" for suffix in family for leaf in ("a", "b"))
+
+
+def _layer_pairs(
+    layer_prefix: str, header: dict[str, TensorInfo], *, gated: bool
+) -> tuple[LoraPair, ...]:
+    """The pairs a layer prefix actually stores, in :data:`LORA_PROJECTIONS` order.
+
+    Which mixer family a step carries is a fact about the checkpoint, not a
+    choice here, so the header decides. The gate deltas are not read separately:
+    ``loadLoraPair`` folds a pair without them when they are absent.
+    """
+    pairs = []
+    for suffix, gdn in LORA_PROJECTIONS:
+        if f"{layer_prefix}{suffix}.lora_a" in header:
+            pairs.append(LoraPair(layer_prefix + suffix, gdn, gated))
+    return tuple(pairs)
 
 
 def classify_header(header: dict[str, TensorInfo], config: LoopConfig) -> AdapterSpec:
@@ -176,6 +242,12 @@ def classify_header(header: dict[str, TensorInfo], config: LoopConfig) -> Adapte
     Uses only names and the config's core span and coda count; the workspace is
     one global set, one mixer exists per core step, and dflash bridges are
     ignored in the native path. Nothing here reads weight bytes.
+
+    A layer that stores no LoRA pair at all is a hard error. The reference leaves
+    such a layer unadapted (``hasGdnLora`` / ``hasAttnLora`` / and its two MoE
+    guards all fall back to the stock path); adapting some families of a layer and
+    not the rest is not a shape that checkpoint produces, so a partial family is
+    refused here instead of silently dropping the rest of the layer.
     """
     hidden = header["workspace_entry.norm_s.weight"].shape[0] if "workspace_entry.norm_s.weight" in header else 0
     if hidden == 0:
@@ -183,10 +255,20 @@ def classify_header(header: dict[str, TensorInfo], config: LoopConfig) -> Adapte
     stream_width = hidden
     core_steps = tuple(f"core_steps.{i}" for i in range(config.core_end - config.core_start))
     core_mixers = tuple(f"{step}.mixer." for step in core_steps)
-    core_loras = tuple(_layer_pairs(f"{step}.layer.", gated=True) for step in core_steps)
-    coda_loras = tuple(
-        _layer_pairs(f"coda.{i}.", gated=False) for i in range(config.coda_lora_layers)
+    core_layer_prefixes = tuple(f"{step}.layer." for step in core_steps)
+    coda_layer_prefixes = tuple(f"coda.{i}." for i in range(config.coda_lora_layers))
+    core_loras = tuple(
+        _layer_pairs(prefix, header, gated=True) for prefix in core_layer_prefixes
     )
+    coda_loras = tuple(
+        _layer_pairs(prefix, header, gated=False) for prefix in coda_layer_prefixes
+    )
+    for prefix, layer_pairs in zip(
+        core_layer_prefixes + coda_layer_prefixes, core_loras + coda_loras
+    ):
+        stored = {pair.prefix[len(prefix):] for pair in layer_pairs}
+        if stored & set(GDN_SUFFIXES) and stored & set(ATTENTION_SUFFIXES):
+            raise LoaderError(f"adapter mixes GDN and attention LoRA under {prefix}")
     workspace_keys = (
         "workspace_entry.norm_s.weight",
         "workspace_entry.norm_a.weight",
@@ -207,5 +289,7 @@ def classify_header(header: dict[str, TensorInfo], config: LoopConfig) -> Adapte
         core_mixers=core_mixers,
         core_loras=core_loras,
         coda_loras=coda_loras,
+        core_layer_prefixes=core_layer_prefixes,
+        coda_layer_prefixes=coda_layer_prefixes,
         ignored=ignored,
     )

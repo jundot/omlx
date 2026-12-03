@@ -9,6 +9,7 @@ Pure Python; no model, no checkpoint, no GPU.
 from __future__ import annotations
 
 import copy
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -142,3 +143,52 @@ def test_a_staged_slot_wider_than_its_layer_projection_is_refused_before_the_for
         with pytest.raises(ValueError, match="68 wide but its projection is 64"):
             apply_qwen4_loop_adapter(model, SimpleNamespace(loop_adapter_enabled=True, loop_adapter_path="/ckpt"))
     assert getattr(model, "_omlx_loop_slot", None) is None
+
+
+async def test_the_vlm_load_path_runs_the_adapter_after_the_weights_are_resident(
+    tmp_path, monkeypatch
+):
+    """Given a qwen4_exp load that stays lazy until materialization, When the VLM
+    engine finishes loading, Then the adapter runs, and only after the weights
+    have been made resident."""
+    import mlx_vlm.utils as vlm_utils
+
+    from omlx.engine import vlm as vlm_module
+    from omlx.engine.vlm import VLMBatchedEngine
+    from omlx.utils import model_loading
+
+    calls = []
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_exp"}), encoding="utf-8"
+    )
+    model = SimpleNamespace(
+        args=SimpleNamespace(model_type="qwen4_exp"),
+        named_modules=lambda: [],
+        modules=lambda: [],
+    )
+    monkeypatch.setattr(vlm_utils, "load", lambda *args, **kwargs: (model, None))
+    monkeypatch.setattr(vlm_module, "_patch_video_processor_bug", lambda: None)
+    monkeypatch.setattr(vlm_module, "apply_pixtral_torch_free_patch", lambda: None)
+
+    def materialize(model):
+        calls.append("materialize")
+
+    def apply_adapter(model, settings):
+        calls.append("adapter")
+        raise RuntimeError("stop after the adapter")
+
+    monkeypatch.setattr(model_loading, "materialize_lazy_state", materialize)
+    monkeypatch.setattr(model_loading, "apply_activation_fp16", lambda *args: None)
+    monkeypatch.setattr(model_loading, "maybe_apply_pre_load_patches", lambda *a, **k: None)
+    monkeypatch.setattr(
+        model_loading, "maybe_load_custom_quantization", lambda *a, **k: None
+    )
+    monkeypatch.setattr(vlm_module, "apply_qwen4_loop_adapter", apply_adapter)
+
+    settings = SimpleNamespace(loop_adapter_enabled=True, loop_adapter_path="/ckpt")
+    with pytest.raises(RuntimeError, match="stop after the adapter"):
+        await VLMBatchedEngine(
+            model_name=str(tmp_path), model_settings=settings
+        ).start()
+
+    assert calls == ["materialize", "adapter"]

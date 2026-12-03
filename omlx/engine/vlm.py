@@ -72,6 +72,7 @@ from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
+from ..patches.qwen4_loop.host import apply_qwen4_loop_adapter
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
 from ..reasoning_effort import (
@@ -2284,6 +2285,16 @@ class VLMBatchedEngine(BaseEngine):
         await loop.run_in_executor(
             get_mlx_executor(),
             apply_activation_fp16,
+            self._vlm_model,
+            self._model_settings,
+        )
+
+        # A qwen4_exp load is lazy until materialize_lazy_state, and the fp16
+        # recast replaces the wrappers the projection patch installs, so the
+        # adapter has to run after both.
+        await loop.run_in_executor(
+            get_mlx_executor(),
+            apply_qwen4_loop_adapter,
             self._vlm_model,
             self._model_settings,
         )
