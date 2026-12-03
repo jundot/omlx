@@ -36,14 +36,14 @@ def repack(weight, scale):
     """
     if weight.dtype == mx.int8:
         return weight.view(mx.uint32), scale, mx.array(True)
-    exponent = mx.log2(scale)
-    ok = mx.all(
-        mx.isfinite(exponent)
-        & (exponent == mx.round(exponent))
-        & (mx.abs(exponent) <= 127)
-    )
+    # The E8M0 exponent is the FP32 biased-exponent field itself: read it from
+    # the bits rather than log2, whose Metal result lands a ULP off some exact
+    # powers of two on a few GPUs.
+    bits = scale.astype(mx.float32).view(mx.uint32)
+    biased = (bits >> 23) & 0xFF
+    ok = mx.all(((bits & 0x807FFFFF) == 0) & (biased >= 1) & (biased <= 254))
     rows, cols = weight.shape
-    scales = (exponent + 127).astype(mx.uint8)
+    scales = biased.astype(mx.uint8)
     scales = mx.repeat(scales, _FP8_BLOCK, axis=0)[:rows]
     scales = mx.repeat(scales, _FP8_BLOCK // _MX_GROUP, axis=1)
     return weight.view(mx.uint32), scales[:, : cols // _MX_GROUP], ok

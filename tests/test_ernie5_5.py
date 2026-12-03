@@ -87,6 +87,40 @@ def test_fp8_blocks_repack_to_mxfp8_bit_exact():
     assert ok.item()
 
 
+def test_fp8_repack_reads_exponent_bits_not_log2(monkeypatch):
+    # A Metal log2 can sit a ULP off exact powers of two on some GPUs, which
+    # made the old log2-based check reject valid block scales (and truncate
+    # the exponent when only the equality was relaxed). Replay one ULP-high
+    # result and confirm repack never consults log2 for the exponent.
+    scale = mx.array([[2.0**13, 2.0**-13], [2.0**30, 0.3]], dtype=mx.float32)
+    weight = mx.zeros((2, 256), dtype=mx.uint8).view(mx.float32)
+
+    def ulp_log2(x):
+        out = mx.log2(x)
+        return mx.where(x == 2.0**13, out + 1e-6, out)
+
+    monkeypatch.setattr(mx, "log2", ulp_log2)
+    _, scales, ok = repack(weight, scale)
+    assert not ok.item()
+
+    scale_ok = mx.array([[2.0**13, 2.0**-13]], dtype=mx.float32)
+    monkeypatch.setattr(
+        mx,
+        "log2",
+        lambda x: (_ for _ in ()).throw(AssertionError("log2 must not be used")),
+    )
+    _, scales, ok = repack(mx.zeros((1, 256), dtype=mx.uint8).view(mx.float32), scale_ok)
+    assert ok.item()
+    assert scales.tolist() == [[140] * 8, [114] * 8]
+
+
+def test_fp8_repack_rejects_non_power_of_two_scales():
+    scale = mx.array([[0.3, -8.0]], dtype=mx.float32)
+    weight = mx.zeros((1, 256), dtype=mx.uint8).view(mx.float32)
+    _, _, ok = repack(weight, scale)
+    assert not ok.item()
+
+
 def test_convert_shard_layout_and_scale_rejection():
     experts = "model.layers.1.block_sparse_moe.experts"
     query = "model.layers.0.self_attn.linear_q_down_proj.weight"
