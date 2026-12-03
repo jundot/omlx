@@ -1536,7 +1536,9 @@ def test_a_kernel_runs_the_faces_of_the_revisions_omlx_runs(monkeypatch):
         # The other rule holds, and is not cited. Nor is a format's source:
         # the revisions are lines of the skeletons.
         assert message.count("dot face: ") == 1
-        assert "<quant format" not in message
+        errors = [line for line in message.splitlines() if ": error:" in line]
+        assert len(errors) == 1
+        assert "<quant format" not in errors[0]
 
 
 @metal

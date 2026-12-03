@@ -10,6 +10,7 @@ import mlx.core as mx
 import pytest
 
 from omlx import formats
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import affine, oqh, testing, tile_dense, transforms
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
 from omlx.oqh import format as oqh_format
@@ -189,6 +190,7 @@ def test_the_built_in_formats_register_and_read_their_records():
             fmt.accept({"future": 1})
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 @pytest.mark.parametrize("bits", [4, 5])
 def test_a_sorted_tile_takes_five_bit_experts(bits):
     k, n, experts = 640, 64, 8

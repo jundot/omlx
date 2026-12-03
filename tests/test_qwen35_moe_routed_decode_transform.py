@@ -22,6 +22,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import affine, kernels, linear, oqh, testing, transforms
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
 from omlx.patches import qwen35_moe_routed_decode as routed
@@ -29,7 +30,10 @@ from omlx.patches import qwen35_moe_router
 from tests.test_formats_oqh import _group_case, _row_case
 from tests.test_qwen35_moe_routed_decode import _block
 
-pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = pytest.mark.skipif(
+    not (mx.metal.is_available() and oqh_fast.has_native()),
+    reason="requires Metal and oQh native kernels",
+)
 
 
 @pytest.fixture(autouse=True)

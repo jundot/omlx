@@ -80,7 +80,7 @@ def _dot(array: mx.array) -> str:
     return buf.getvalue()
 
 
-_DENSE_DIGEST = "73 c6661bdc1737938cd0aae10ef194a34bc8d37db090cd526f265ee6bbf5c98e84"
+_DENSE_DIGEST = "73 45cffc1323a76d79898260f0acb0b4ece5c000e96a030e13c4f520ee61992131"
 
 
 def test_dense_skeleton_source_digest_is_pinned():

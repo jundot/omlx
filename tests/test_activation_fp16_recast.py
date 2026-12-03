@@ -13,6 +13,7 @@ from mlx.utils import tree_flatten
 
 from omlx import formats
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import testing
 from omlx.formats.affine import AffineFormat
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
@@ -218,6 +219,7 @@ def test_apply_activation_fp16_keeps_stock_recast_and_disabled_noop(caplog):
     assert numerics_revision_for_model(fmt_model) is None
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_fp16_recast_reinstalls_oqh_producers(monkeypatch):
     from omlx.formats import oqh, transforms
     from tests.test_formats_oqh import _group_case

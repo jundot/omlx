@@ -50,7 +50,10 @@ from omlx.patches import (
 from omlx.patches import qwen35_moe_routed_decode as routed
 from tests.test_formats_oqh import _group_case, _row_case
 
-pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = pytest.mark.skipif(
+    not (mx.metal.is_available() and fast.has_native()),
+    reason="requires Metal and oQh native kernels",
+)
 
 
 def _oqh_linear(k: int, n: int, bits=4, gs=128, block=256, seed=0, signs=None):

@@ -17,6 +17,7 @@ import mlx.nn as nn
 import pytest
 
 from omlx import formats
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import (
     Dot,
     QuantFormat,
@@ -1122,7 +1123,10 @@ def test_bench_gpu_affine_square_and_rectangular():
         )
 
 
-@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal GPU")
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and oqh_fast.has_native()),
+    reason="requires Metal GPU and oQh native kernels",
+)
 def test_bench_gpu_oqh_transform_and_non_mlx_group_size():
     # oqh with InputTransform active: C2 reference must apply inverse_weight!
     oqh_layers = [

@@ -540,11 +540,12 @@ def test_format_linear_batched_verify_keeps_vfast_schedule_and_passes_c2(
                 "compile",
                 lambda *a, **kw: pytest.fail("cold mx.compile on armed FormatLinear"),
             )
-            patch.setattr(
-                linear.FormatLinear,
-                "_scheduled",
-                lambda *a, **kw: pytest.fail("armed verify missed FormatLinearFast"),
-            )
+            if native.has_symbol("FormatLinearFast"):
+                patch.setattr(
+                    linear.FormatLinear,
+                    "_scheduled",
+                    lambda *a, **kw: pytest.fail("armed verify missed FormatLinearFast"),
+                )
             armed = fl(x)
             mx.eval(armed)
         assert _same_bits(armed, unarmed), (n, k, bl, with_bias)

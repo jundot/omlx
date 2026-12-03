@@ -17,6 +17,7 @@ import mlx.nn as nn
 import pytest
 
 from omlx import formats
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import testing, transforms
 from omlx.formats.linear import FormatLinear
 
@@ -810,6 +811,7 @@ def test_warm_model_warms_apply_split_swiglu_and_producers(monkeypatch):
         routed.warm_moe_model(_BrokenModel(), warm_dispatch=False)
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_warm_model_runs_real_signed_wht_native_kernels():
     if not mx.metal.is_available():
         pytest.skip("requires Metal")

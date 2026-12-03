@@ -17,6 +17,7 @@ from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from mlx_vlm.models.switch_layers import SwitchGLU as VLMSwitchGLU
 
 from omlx import formats
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import affine, oqh, testing, transforms
 from omlx.formats import linear as linear_mod
 from omlx.formats.linear import (
@@ -355,6 +356,7 @@ def test_gate_up_and_weighted_sum_plain_switches_skip_transform_cache(monkeypatc
     assert "_omlx_weighted_sum_transforms" not in glu.__dict__
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_vlm_switch_glu_recognizes_transformed_format_switch(monkeypatch):
     qwen35_moe_gate_up._ensure_call_patch()
     g_oqh, _ = _oqh_switch(256, 128, 8, seed=50)
@@ -412,6 +414,7 @@ def test_format_linear_subclass_refuses_transformed_format():
     assert type(plain_sub) is _SubLinear
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 @pytest.mark.parametrize("base_cls", [SwitchGLU, VLMSwitchGLU], ids=["lm", "vlm"])
 def test_custom_switch_glu_subclass_preserves_call_with_transformed_weights(base_cls):
     qwen35_moe_gate_up._ensure_call_patch()
@@ -465,6 +468,7 @@ def test_custom_switch_glu_subclass_preserves_call_with_transformed_weights(base
     assert getattr(type(plain_sub), "_omlx_transformed_switch", False)
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypatch):
     """Merge #2 + oQh: a transformed FormatLinear (including custom codes_name)
     records weight_key, pre-marks no_dot_fast/no_dense_fast on _keep(), never
@@ -543,6 +547,7 @@ def test_transformed_linear_one_row_warm_skips_dot_fast_and_packed_name(monkeypa
         assert mx.allclose(y3, ref3, rtol=3e-2, atol=3e-2).item()
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_transformed_switch_warm_uses_weight_key_not_packed_name(monkeypatch):
     """Merge #2 + oQh: a warm transformed FormatSwitchLinear call reads
     self[kept.weight_key] with zero packed_name() calls."""

@@ -15,6 +15,7 @@ import mlx.core as mx
 import pytest
 
 from omlx import formats, oq
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import oqh, testing
 from omlx.formats.linear import FormatEmbedding, FormatSwitchLinear
 from omlx.patches import qwen35_moe_gate_up
@@ -364,6 +365,7 @@ def test_qwen4_ple_fuse_format_shards_keeps_shared_tensors():
     assert bad.fuse_quantized_shards() is False
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_layer_by_layer_releases_shared_tensors():
     from omlx import oq_verify
     from omlx.formats.linear import FormatLinear

@@ -258,13 +258,19 @@ def _close(want, got, tolerance=2e-2):
     return difference <= tolerance * max(scale, 1e-12)
 
 
+_PARAVIRTUAL_GPU = mx.metal.is_available() and not str(
+    mx.device_info().get("architecture", "")
+).startswith("applegpu")
+
+
 def _check_selection_masks(
     batched_mask, serial_selections, rows, selected_tokens, nax_available
 ):
     """A batched window's mask must match each serial row's on that row's
     columns and select nothing past them (a causal leak). The one accepted
-    difference is MLX 0.32.5's NAX ``qmm_t_nax`` at ``rows >= 7``: a BF16 ULP
-    on ``index_qk_proj`` can flip a few boundary blocks at the top-k cutoff."""
+    difference is MLX 0.32.5's NAX ``qmm_t_nax`` (and hosted macOS runners'
+    paravirtual GPU) at ``rows >= 7``: a BF16 ULP on ``index_qk_proj`` can
+    flip a few boundary blocks at the top-k cutoff."""
     mismatched = 0
     padded_serial = []
     key_len = int(batched_mask.shape[-1])
@@ -279,7 +285,7 @@ def _check_selection_masks(
             mx.pad(serial_mask, [(0, 0), (0, 0), (0, 0), (0, key_len - width)])
         )
     if mismatched:
-        assert nax_available and rows >= 7, (rows, mismatched)
+        assert (nax_available or _PARAVIRTUAL_GPU) and rows >= 7, (rows, mismatched)
         assert mismatched <= 0.04 * selected_tokens, (mismatched, selected_tokens)
     return mismatched, padded_serial
 

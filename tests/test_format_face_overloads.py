@@ -1502,12 +1502,12 @@ def _digest_records(records) -> str:
 # conditional_t<K % 8 == 0, uint2, packed_uint2> (all other 225 faces and
 # 306 builders verified byte-identical to 5b4d413d/c3185e2b).
 _AFFINE_ALL_DIGEST = (
-    "231 6521521ab3c3d0c88af7700c6ea9935406e8a05596fc7119e0e3f252f99f60c8"
+    "231 899aef0920d7ebc3e4fe450263ddae4bbd36488381f6bf7757d6fe354748ab4c"
 )
 # The decode-pair builder record left with its route (rule 29): 318 -> 294
 # records. D83 changes the 24 wide builders.
 _AFFINE_WIDE_AND_SG8_DIGEST = (
-    "294 c1b4756be9374fb1c07214657a5d25f825f222659834bf5dafea08af1bd28245"
+    "294 b43cf2b1d373ae52a04f321490b20dcfa49a84b39db28a885f2fbe08ef7abc33"
 )
 # Re-pinned on wip/a1-a13 together with the 219 affine records: the A13
 # unrolled shared block adds three _Pragma("clang loop unroll(full)") lines

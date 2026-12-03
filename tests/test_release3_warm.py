@@ -10,6 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+from omlx.custom_kernels.quant_matmul import fast as native
 from omlx.formats import affine, kernels, linear, testing
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
 from omlx.patches import (
@@ -69,8 +70,20 @@ def _quantized_format_linear(fmt, n, k, bits, group_size, dtype, *, seed=0):
 
 def _quantized_format_switch(fmt, experts, n, k, bits, group_size, dtype, *, seed=0):
     mx.random.seed(seed)
-    w_fp = mx.random.normal((experts, n, k), dtype=dtype) * mx.array(0.02, dtype=dtype)
-    w, scales, biases = mx.quantize(w_fp, group_size=group_size, bits=bits)
+    chunk = 16
+    scale = mx.array(0.02, dtype=dtype)
+    ws, ss, bs = [], [], []
+    for start in range(0, experts, chunk):
+        count = min(chunk, experts - start)
+        w_fp = mx.random.normal((count, n, k), dtype=dtype) * scale
+        w_c, s_c, b_c = mx.quantize(w_fp, group_size=group_size, bits=bits)
+        mx.eval(w_c, s_c, b_c)
+        ws.append(w_c)
+        ss.append(s_c)
+        bs.append(b_c)
+    w = mx.concatenate(ws, axis=0) if len(ws) > 1 else ws[0]
+    scales = mx.concatenate(ss, axis=0) if len(ss) > 1 else ss[0]
+    biases = mx.concatenate(bs, axis=0) if len(bs) > 1 else bs[0]
     mx.eval(w, scales, biases)
     layout = fmt.layout(k, n, bits, group_size)
     return (
@@ -961,8 +974,8 @@ def test_first_served_request_does_no_keep_build_plan_compile_or_register_fast(
     monkeypatch, tmp_path
 ):
     """First served request runs 0 _keep, build_plan, mx.compile, _register_fast."""
-    if not mx.metal.is_available():
-        pytest.skip("requires Metal")
+    if not mx.metal.is_available() or not native.has_symbol("FormatLinearFast"):
+        pytest.skip("requires Metal and FormatLinearFast native extension")
 
     from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
     from mlx_vlm.models.switch_layers import SwiGLU
@@ -1206,8 +1219,8 @@ def test_warm_engine_dispatch_populates_engine_thread_and_preserves_thread_safet
     monkeypatch, tmp_path
 ):
     """warm_engine_dispatch warms the engine thread while keeping other threads safe."""
-    if not mx.metal.is_available():
-        pytest.skip("requires Metal")
+    if not mx.metal.is_available() or not native.has_symbol("FormatLinearFast"):
+        pytest.skip("requires Metal and FormatLinearFast native extension")
 
     import concurrent.futures
 
@@ -2887,8 +2900,8 @@ def test_r4_vfast_c2_gdn_stacked_and_disarmed_verify_warm_and_mutants(monkeypatc
     from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
     from omlx.patches import qwen35_gdn_prework, row_exact_qmv
 
-    if not mx.metal.is_available():
-        pytest.skip("requires Metal")
+    if not mx.metal.is_available() or not native.has_symbol("FormatLinearFast"):
+        pytest.skip("requires Metal and FormatLinearFast native extension")
 
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
@@ -3572,8 +3585,8 @@ def test_warm_engine_dispatch_joins_row_futures_when_hc_warm_raises(monkeypatch)
     from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
     from omlx.patches import qwen35_gdn_prework, row_exact_qmv
 
-    if not mx.metal.is_available():
-        pytest.skip("requires Metal")
+    if not mx.metal.is_available() or not native.has_symbol("FormatLinearFast"):
+        pytest.skip("requires Metal and FormatLinearFast native extension")
 
     # --- LOW 1: warm_engine_dispatch joins submitted row_exact_qmv futures ---
     spy_fut = _Future()
@@ -3816,8 +3829,8 @@ def test_vfast_c3_schedule_warms_all_routes_and_k_mod_8_zero_cold_work(monkeypat
     from omlx import formats
     from omlx.formats import tile_dense, tuning
 
-    if not mx.metal.is_available():
-        pytest.skip("requires Metal")
+    if not mx.metal.is_available() or not native.has_symbol("FormatLinearFast"):
+        pytest.skip("requires Metal and FormatLinearFast native extension")
 
     fmt = affine.AffineFormat()
     dtype = mx.bfloat16
@@ -4149,6 +4162,7 @@ def test_warm_moe_model_warms_batched_and_coalesced_verify_zero_proofs(
         assert kernels.proof_count() == before
     finally:
         tuning.reset_cache()
+        mx.clear_cache()
 
 
 def test_warm_moe_model_mtp_false_skips_coalesced_and_warms_routed_down(
@@ -4308,3 +4322,4 @@ def test_warm_moe_model_mtp_false_skips_coalesced_and_warms_routed_down(
         assert kernels.proof_count() == before_mtp
     finally:
         tuning.reset_cache()
+        mx.clear_cache()

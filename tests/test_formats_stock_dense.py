@@ -683,7 +683,10 @@ def test_writer_mutation_retires_native_replay(change, build_layer, tmp_path):
     layer, packed, key = _projection(build_layer, 160, 2560, 8, mx.float16)
     x = mx.random.normal((33, 1, 2560), key=key).astype(mx.float16)
     before = layer(x).view(mx.uint16)
-    assert layer._fast is not None
+    from omlx.custom_kernels.quant_matmul import fast as native
+
+    if native.has_symbol("FormatLinearFast"):
+        assert layer._fast is not None
     cloned = copy(layer)
     if change == "placeholder":
         with testing.verified("qwen4_exp"), loading(tmp_path):
@@ -1984,8 +1987,11 @@ def test_schedule_construction_invariant_legality_and_zero_fast_thrash(
     layer, packed, key = _projection(build_layer, 128, 512, 4, mx.bfloat16)
     x33 = mx.random.normal((1, 33, 512), key=key).astype(mx.bfloat16)
     mx.eval(layer(x33))
+    from omlx.custom_kernels.quant_matmul import fast as native
+
     first_fast = layer._fast
-    assert first_fast is not None
+    if native.has_symbol("FormatLinearFast"):
+        assert first_fast is not None
 
     monkeypatch.setattr(
         tuning,
@@ -2246,8 +2252,11 @@ def test_lm_head_schedule_passes_c2_and_preserves_fast_identity(build_layer):
         "mlx",
         "mma",
     )
+    from omlx.custom_kernels.quant_matmul import fast as native
+
     first_fast = layer._fast
-    assert first_fast is not None
+    if native.has_symbol("FormatLinearFast"):
+        assert first_fast is not None
 
     y8 = layer(x8)
     mx.eval(y8)

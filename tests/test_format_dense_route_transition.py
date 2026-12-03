@@ -106,8 +106,14 @@ def test_one_layer_reuses_its_schedule_routes_across_requests(
         np.testing.assert_array_equal(actual, expected[m])
 
     assert built == [True], "the layer built its schedule more than once"
-    signatures = list(dict.fromkeys(schedule))
-    assert [shape for _, shape in projected] == [(m, 2560) for m in signatures]
+    from omlx.custom_kernels.quant_matmul import fast as native
+
+    expected_calls = (
+        list(dict.fromkeys(schedule))
+        if native.has_symbol("FormatLinearFast")
+        else list(schedule)
+    )
+    assert [shape for _, shape in projected] == [(m, 2560) for m in expected_calls]
     kept = vars(layer)[linear._KEPT]
     plan = kept.dense
     assert kept.plan is not None and plan is not None
@@ -137,4 +143,4 @@ def test_one_layer_reuses_its_schedule_routes_across_requests(
         actual = np.asarray(layer(x[:m]).view(mx.uint16))
         np.testing.assert_array_equal(actual, expected[m])
     assert built == [True]
-    assert len(projected) == len(signatures)
+    assert len(projected) == len(expected_calls)

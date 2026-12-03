@@ -12,12 +12,16 @@ import mlx.core as mx
 import pytest
 
 from omlx import formats
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import linear as linear_mod
 from omlx.formats import oqh, testing, transforms
 from omlx.formats.linear import FormatEmbedding, FormatLinear, FormatSwitchLinear
 from tests.test_formats_oqh import _group_case
 
-pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = pytest.mark.skipif(
+    not (mx.metal.is_available() and oqh_fast.has_native()),
+    reason="requires Metal and oQh native kernels",
+)
 
 
 def _rel(a, b):

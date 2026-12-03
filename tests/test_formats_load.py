@@ -7,6 +7,7 @@ load, as mlx-lm and mlx-vlm load a checkpoint.
 from __future__ import annotations
 
 import contextlib
+import copy
 import importlib
 import inspect
 import contextvars
@@ -2343,9 +2344,17 @@ def test_a_format_no_copy_takes_is_refused(toy, tmp_path, monkeypatch, held):
         def __deepcopy__(self, memo):
             raise RuntimeError("no copy of this")
 
+    try:
+        copy.deepcopy((mx.float16,))
+    except TypeError as err:
+        dtype_said = str(err)
+    else:
+        pytest.fail("expected copy.deepcopy((mx.float16,)) to fail")
+    assert "cannot pickle" in dtype_said and "Dtype" in dtype_said
+
     value, said = {
         "a lock": (threading.Lock(), "cannot pickle '_thread.lock' object"),
-        "a dtype": ((mx.float16,), "cannot pickle 'mlx.core.Dtype' object"),
+        "a dtype": ((mx.float16,), dtype_said),
         "a copy that fails": (_Uncopyable(), "no copy of this"),
     }[held]
     toy.faces = value

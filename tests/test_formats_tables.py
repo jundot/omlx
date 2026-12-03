@@ -291,7 +291,7 @@ def _metal_digest(recorded):
 # The 144 verify-gather builders use wide offsets. Bounded ordered blocks
 # add 72 kernels using 32-bit input and output offsets, and bounded blocks'
 # unordered gathers add the other 72.
-_METAL_DIGEST = "604 edaeb8956d43e00ee369aeea61b1d957a014c9da526893dbe80fbb9fb47db08b"
+_METAL_DIGEST = "604 9cf16ffe13989b957ae898c35a772e6ce5fdb2dc31e171f2dff291db91455a05"
 
 
 def test_kernels_without_tables_are_the_same_text_as_before(monkeypatch):
@@ -318,7 +318,7 @@ def test_affine_steel_gathers_keep_the_table_free_face_text(monkeypatch):
     # Table-free face headers and declarations with the steel loader and launch
     # body, excluding installed MLX headers (updated in PFX-1 only for the 6
     # 8-bit faces' aligned uint2 Stored typedef).
-    expected = "adfa9fa942a3db6714f38a415fc7877d6d7b7e71010ff725f9bec72fa698a0aa"
+    expected = "6f04faede1f59ef3c23673cf83c0c9c45fcd89f8ff82d8bf3ed2981f35b8c560"
     assert _metal_digest(records) == f"12 {expected}"
 
 

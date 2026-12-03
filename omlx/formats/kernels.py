@@ -273,9 +273,22 @@ template <typename X>
 struct omlx_tile_held<
     X,
     omlx_void<
+        decltype(X()),
         decltype(metal::declval<thread X&>() = omlx_lvalue<X>()),
         decltype(metal::declval<thread X&>() = X())>> {
-  static constant constexpr bool value = metal::is_default_constructible_v<X>;
+  static constant constexpr bool value = true;
+};
+
+template <typename R, typename F, typename = void>
+struct omlx_tile_cursor {
+  static constant constexpr bool value = false;
+};
+template <typename R, typename F>
+struct omlx_tile_cursor<
+    R,
+    F,
+    omlx_void<decltype(R(omlx_lvalue<F>(), omlx_lvalue<size_t>()))>> {
+  static constant constexpr bool value = true;
 };
 
 template <typename R, typename = void>
@@ -369,8 +382,7 @@ struct omlx_tile_face<F, K, true, FACE, true> {
   static constant constexpr bool RUN = omlx_tile_run<R>::value;
   static constant constexpr bool GROUP = omlx_tile_group<R>::value;
   static constant constexpr bool HELD = omlx_tile_types<R>::value;
-  static constant constexpr bool CURSOR =
-      metal::is_constructible_v<R, thread const F&, thread const size_t&>;
+  static constant constexpr bool CURSOR = omlx_tile_cursor<R, F>::value;
   static constant constexpr bool PARAMS = omlx_tile_params<R>::value;
   static constant constexpr bool FETCH = omlx_tile_fetch<R>::value;
   static constant constexpr bool WEIGHT = omlx_tile_weight<R>::value;

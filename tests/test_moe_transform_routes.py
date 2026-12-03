@@ -10,6 +10,7 @@ import mlx.nn as nn
 import pytest
 from mlx_lm.models.switch_layers import SwitchGLU
 
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import linear as linear_mod
 from omlx.formats import oqh, testing, transforms
 from omlx.formats.linear import FormatLinear, FormatSwitchLinear
@@ -21,7 +22,10 @@ from omlx.patches import (
 from omlx.patches.moe_routes import sort_routes
 from tests.test_formats_oqh import _group_case
 
-pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+pytestmark = pytest.mark.skipif(
+    not (mx.metal.is_available() and oqh_fast.has_native()),
+    reason="requires Metal and oQh native kernels",
+)
 
 K, N, E, TOP_K = 640, 128, 8, 2
 

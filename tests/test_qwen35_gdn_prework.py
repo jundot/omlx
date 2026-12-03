@@ -1524,8 +1524,11 @@ def test_stacked_gdn_projection_uses_batched_tile_schedule_not_dot(monkeypatch):
     kept = vars(stacked)[linear._KEPT]
     assert kept.dense is not None
     assert tile_dense.route_for(kept.dense, 5, mx.bfloat16).backend != "dot"
-    assert stacked._fast is not None
-    assert stacked._fast(stacked, x) is not None
+    from omlx.custom_kernels.quant_matmul import fast as native
+
+    if native.has_symbol("FormatLinearFast"):
+        assert stacked._fast is not None
+        assert stacked._fast(stacked, x) is not None
 
 
 # --- Fused Qwen4 speculative verify ------------------------------------------

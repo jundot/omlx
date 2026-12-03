@@ -16,6 +16,7 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.formats import affine
 from omlx.patches import qwen35_moe_router as router
 from omlx.patches import qwen35_verify_qmm
@@ -1689,6 +1690,7 @@ def test_routed_down_split_declines_when_shared_face_has_no_vpt(monkeypatch, tmp
         tuning.reset_cache()
 
 
+@pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 def test_transformed_format_router_uses_row_exact_and_verify_window(
     monkeypatch, engaged
 ):
