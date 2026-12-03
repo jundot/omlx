@@ -14,6 +14,7 @@ from omlx.cache.transformers_cache import (
     states_to_mlx,
     verify_cache_round_trip,
 )
+from omlx.engine.transformers_engine import pytorch_version
 from omlx.scheduler import Scheduler
 
 try:
@@ -22,7 +23,7 @@ try:
 except ImportError:
     torch = None
 
-pytestmark = pytest.mark.skipif(torch is None, reason="torch is not installed")
+pytestmark = pytest.mark.skipif(pytorch_version() is None, reason="needs PyTorch")
 
 BLOCK = 8
 TOKENS = 40

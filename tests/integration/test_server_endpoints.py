@@ -70,6 +70,7 @@ class MockEmbeddingEngineImpl(EmbeddingEngine):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
         self._model = None  # Set as None but present
+        self._transformers = False
         self.calls: List[Dict[str, Any]] = []
 
     @property

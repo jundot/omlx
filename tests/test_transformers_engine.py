@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from fastapi import HTTPException
 from PIL import Image
-from safetensors.torch import save_file
+from safetensors.numpy import save_file
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
     AutoConfig,
@@ -295,7 +295,7 @@ def _gemma_with_dense_modules(path: Path) -> Path:
             )
         )
         save_file(
-            {"linear.weight": torch.randn(n_out, n_in) / math.sqrt(n_in)},
+            {"linear.weight": torch.randn(n_out, n_in).numpy() / math.sqrt(n_in)},
             str(path / name / "model.safetensors"),
         )
     return path
