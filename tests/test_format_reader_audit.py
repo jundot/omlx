@@ -483,6 +483,13 @@ PATH_DECISIONS = {
         "DeepSeek V4.1 family not ported",
     ),
     "omlx/patches/deepseek_v41/sensitivity.py": (UNSERVED, "family not ported"),
+    "omlx/patches/ernie5_5/language.py": (UNSERVED, "family not ported"),
+    "omlx/patches/ernie5_5/loading.py": (UNSERVED, "family not ported"),
+    "omlx/patches/ernie5_5/oq.py": (WRITER, "ERNIE 5.5 oQ writer"),
+    "omlx/patches/gemma3_prefill_linear.py": (
+        GATED,
+        "Gemma 3 12B M1/M2 prefill patch; type-checked to gemma3.LanguageModel",
+    ),
     "omlx/patches/glm_moe_dsa/deepseek_v32.py": (UNSERVED, "family not ported"),
     "omlx/patches/glm_moe_dsa/sparse_mla.py": (UNSERVED, "family not ported"),
     "omlx/patches/glm_moe_dsa/switch_layers.py": (UNSERVED, "family not ported"),
@@ -594,6 +601,14 @@ SCOPE_DECISIONS = {
     ("omlx/patches/qwen35_gdn_prework.py", "_format_projection"): (
         FACE,
         "tests/test_qwen35_gdn_prework.py (stock affine plan vs serial bitwise)",
+    ),
+    ("omlx/patches/qwen35_gdn_prework.py", "_linear_ids"): (
+        GATED,
+        "tests/test_qwen35_gdn_prework.py (unported nn.QuantizedLinear weight sharing)",
+    ),
+    ("omlx/patches/qwen35_gdn_prework.py", "_one_row_fused_projections"): (
+        GATED,
+        "tests/test_qwen35_gdn_prework.py (unported nn.QuantizedLinear weight sharing; declines FormatLinear)",
     ),
     ("omlx/patches/qwen35_gdn_prework.py", "_stack_format_inputs"): (
         FACE,
@@ -838,6 +853,7 @@ EXPECTED = {
         "isinstance QuantizedLinear",
         "read bits",
     ),
+    ("omlx/lora_adapters.py", "apply_adapter"): ("QuantizedLinear",),
     ("omlx/models/decision.py", "DecisionBackbone.logits"): (
         "QuantizedEmbedding",
         "isinstance " "QuantizedEmbedding",
@@ -859,6 +875,7 @@ EXPECTED = {
     ("omlx/oq.py", "OQImatrixCollector._is_capture_module"): ("QuantizedLinear",),
     ("omlx/oq.py", "OQImatrixCollector._module_in_dim"): ("getattr bits",),
     ("omlx/oq.py", "OQImatrixCollector.collect_multi"): ("getattr bits",),
+    ("omlx/oq.py", "_float_experts"): ("read bits", "read group_size", "read scales"),
     ("omlx/oq.py", "_measure_sensitivity_from_quantized_model"): (
         "getattr bits",
         "getattr group_size",
@@ -996,7 +1013,13 @@ EXPECTED = {
     ("omlx/patches/deepseek_v41/a8.py", "_plan"): ("read scales",),
     ("omlx/patches/deepseek_v41/a8.py", "tag_dense_a8"): ("read bits", "read scales"),
     ("omlx/patches/deepseek_v41/decode_fused.py", "_woa_mxfp8"): (
-        "quantize-call " "quantize",
+        "QuantizedLinear",
+        "isinstance QuantizedLinear",
+        "quantize-call quantize",
+    ),
+    ("omlx/patches/deepseek_v41/language.py", "Attention.__call__"): (
+        "QuantizedLinear",
+        "isinstance QuantizedLinear",
     ),
     ("omlx/patches/deepseek_v41/language.py", "Expert.__call__.gather"): (
         "read bits",
@@ -1006,11 +1029,6 @@ EXPECTED = {
     ("omlx/patches/deepseek_v41/oq.py", "quantize_engram"): ("quantize-call quantize",),
     ("omlx/patches/deepseek_v41/oqh.py", "_quantize_module"): (
         "quantize-call quantize",
-    ),
-    ("omlx/patches/deepseek_v41/oqh.py", "float_experts"): (
-        "read bits",
-        "read group_size",
-        "read scales",
     ),
     ("omlx/patches/deepseek_v41/quantization.py", "QuantizedProjection"): (
         "QuantizedSwitchLinear",
@@ -1387,6 +1405,14 @@ EXPECTED = {
         "read bits",
         "read group_size",
     ),
+    ("omlx/patches/qwen35_gdn_prework.py", "_linear_ids"): ("read scales",),
+    ("omlx/patches/qwen35_gdn_prework.py", "_one_row_fused_projections"): (
+        "QuantizedLinear",
+        "isinstance QuantizedLinear",
+        "read bits",
+        "read group_size",
+        "read scales",
+    ),
     ("omlx/patches/qwen35_gdn_prework.py", "_stack_format_inputs"): (
         "read bits",
         "read group_size",
@@ -1549,7 +1575,52 @@ EXPECTED = {
         "type-is QuantizedSwitchLinear",
     ),
     ("omlx/patches/hy_v4/model.py", "_sanitize_experts"): ("quantize-call quantize",),
+    ("omlx/patches/ernie5_5/language.py", "LatentMoE._routed_rows"): (
+        "read group_size",
+        "read scales",
+    ),
+    ("omlx/patches/ernie5_5/language.py", "_linear"): ("read scales",),
+    ("omlx/patches/ernie5_5/loading.py", "_finish"): ("QuantizedLinear",),
+    ("omlx/patches/ernie5_5/loading.py", "_load_oq_build"): (
+        "class_predicate",
+        "quantize-call quantize",
+    ),
+    ("omlx/patches/ernie5_5/loading.py", "load"): (
+        "class_predicate",
+        "quantize-call quantize",
+    ),
+    ("omlx/patches/ernie5_5/oq.py", "_requantize"): (
+        "quantize-call quantize",
+        "read bits",
+        "read group_size",
+        "read scales",
+    ),
+    ("omlx/patches/gemma3_prefill_linear.py", "Gemma3PrefillLinear"): (
+        "QuantizedLinear",
+    ),
+    ("omlx/patches/gemma3_prefill_linear.py", "Gemma3PrefillLinear.__call__"): (
+        "read bits",
+        "read group_size",
+        "read scales",
+    ),
+    ("omlx/patches/gemma3_prefill_linear.py", "_supported_linear"): (
+        "read bits",
+        "read group_size",
+        "read scales",
+    ),
+    ("omlx/patches/gemma3_prefill_linear.py", "apply_gemma3_prefill_linear_patch"): (
+        "QuantizedLinear",
+        "type-is QuantizedLinear",
+    ),
     ("omlx/patches/hy_v4/verify_moe.py", "_gate_up"): (
+        "read bits",
+        "read group_size",
+    ),
+    ("omlx/patches/hy_v4/verify_moe.py", "_gate_up_pair"): (
+        "read bits",
+        "read group_size",
+    ),
+    ("omlx/patches/hy_v4/verify_moe.py", "_routed_oqh_experts"): (
         "read bits",
         "read group_size",
     ),
@@ -1582,7 +1653,10 @@ EXPECTED = {
         "read group_size",
         "read scales",
     ),
-    ("omlx/patches/inkling2/verify_experts.py", "gather"): ("read scales",),
+    ("omlx/patches/inkling2/verify_experts.py", "gather"): (
+        "read bits",
+        "read scales",
+    ),
     ("omlx/patches/qwen35_verify_sdpa_split.py", "_eligible"): ("hasattr bits",),
     ("omlx/patches/qwen38_modelopt_mixed.py", "ScaledQuantizedLinear.__call__"): (
         "read " "bits",
@@ -1641,6 +1715,9 @@ EXPECTED = {
     ("omlx/speculative/dflash/drafter.py", "DFlashDrafter._draft_batched"): (
         "hasattr " "scales",
         "read " "scales",
+    ),
+    ("omlx/speculative/dflash/drafter.py", "DFlashDrafter.release_request"): (
+        "quantize-call quantize",
     ),
     ("omlx/speculative/dflash/selection.py", "fused_select_eligible"): (
         "hasattr scales",

@@ -26,6 +26,7 @@ from ..model_discovery import (
 )
 from ..models.embedding import MLXEmbeddingModel, sentence_transformers_dense_modules
 from ..models.reranker import MLXRerankerModel
+from ..patches.format_load import refuse_format_checkpoint
 from ..utils.metal_sync import record_torch_mps_bytes
 
 try:
@@ -183,6 +184,7 @@ class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):
     def load(self) -> None:
         if self._loaded:
             return
+        refuse_format_checkpoint(self.model_name, "Transformers embedding")
         self._pooling_mode, self._pooling_source = self._resolve_pooling_mode()
         self.processor = AutoTokenizer.from_pretrained(
             self.model_name, trust_remote_code=self.trust_remote_code
@@ -243,6 +245,7 @@ class TorchRerankerModel(_OnMPS, MLXRerankerModel):
     def load(self) -> None:
         if self._loaded:
             return
+        refuse_format_checkpoint(self.model_name, "Transformers reranker")
         self._validate_architecture()
         arch = self._get_architecture()
         if arch in MULTIMODAL_RERANKER_ARCHITECTURES or arch == "JinaForRanking":

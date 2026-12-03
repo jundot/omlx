@@ -813,14 +813,6 @@ def test_one_row_fused_decode_keeps_in_projection_weights_once(monkeypatch):
     assert mx.get_active_memory() - before < weight_bytes // 2
 
 
-def test_qwen4_decode_wide_allow_list_matches_the_quantizer():
-    from omlx import oq
-
-    assert prework_mod._ALLOWED_GROUPS == frozenset(oq._AFFINE_GROUP_SIZES)
-    for bits in sorted(prework_mod._ALLOWED_BITS):
-        mx.quantize(mx.zeros((64, 2560)), group_size=64, bits=bits, mode="affine")
-    for group in sorted(prework_mod._ALLOWED_GROUPS):
-        mx.quantize(mx.zeros((64, 2560)), group_size=group, bits=8, mode="affine")
 @pytest.mark.parametrize("hidden_size", [5120, 4096, 2048])
 def test_qwen4_decode_wide_opt_in_stays_within_the_2560_family(hidden_size):
     module = _canonical_qwen4_decode_module(((8, 64), (8, 64), (8, 64), (8, 64)))

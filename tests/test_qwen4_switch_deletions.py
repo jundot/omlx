@@ -192,17 +192,28 @@ def test_gdn_prework_releases_the_legacy_quantized_paths():
         ):
             imported.update(alias.name for alias in node.names)
     assert "one_row_qmv" not in imported and "rows_qmv" not in imported
-    functions = {
-        node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
-    }
-    assert "_one_row_fused_projections" not in functions
     names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     assert "_ALLOWED_BITS" not in names and "_ALLOWED_GROUPS" not in names
-    assert not any(
-        isinstance(node, ast.Attribute)
-        and node.attr in ("quantized_matmul", "QuantizedLinear")
-        for node in ast.walk(tree)
-    )
+    # Upstream #5452 keeps the unported nn.QuantizedLinear one-row weight
+    # sharing hook on vlm_linear; every other function in this module stays
+    # free of legacy QuantizedLinear / quantized_matmul / _one_row_fused_projections.
+    legacy_hook = {
+        "_linear_ids",
+        "_one_row_fused_projections",
+        "_decode_quantized_linears_fused",
+    }
+    for fn in (n for n in tree.body if isinstance(n, ast.FunctionDef)):
+        if fn.name in legacy_hook:
+            continue
+        assert not any(
+            isinstance(node, ast.Attribute)
+            and node.attr in ("quantized_matmul", "QuantizedLinear")
+            for node in ast.walk(fn)
+        ), fn.name
+        assert not any(
+            isinstance(node, ast.Name) and node.id == "_one_row_fused_projections"
+            for node in ast.walk(fn)
+        ), fn.name
 
 
 def test_batch_decode_docstring_drops_stock_matmul():

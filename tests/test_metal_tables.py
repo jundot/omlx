@@ -83,8 +83,8 @@ ALLOWED = {
         "upstream 624cff0, unchanged: the M5 Max A8 gather's FP4 pair table "
         "(UPSTREAM-BUGS E8)"
     ),
-    ("omlx/patches/deepseek_v41/decode_moe.py", "FP4_VALUES"): (
-        "upstream 624cff0, unchanged, and never read (UPSTREAM-BUGS E8)"
+    ("omlx/patches/deepseek_v41/decode_nax.py", "FP4_VALUES"): (
+        "upstream main, unchanged: moved from decode_moe.py in #5766"
     ),
     ("omlx/custom_kernels/lowbit/csrc/t5_quantized.h", "T5_TO_B4"): (
         "upstream 624cff0, unchanged: lowbit_qmv.metal stages it, which "

@@ -62,7 +62,6 @@ from ..model_settings import (
 from ..models.vlm import VLMModelAdapter
 from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
-from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
@@ -2180,6 +2179,8 @@ class VLMBatchedEngine(BaseEngine):
                         ),
                     )
                 if model_type == "ernie5_5_moe":
+                    from ..patches.ernie5_5 import loading as ernie5_5_loading
+
                     return ernie5_5_loading.load(
                         self._model_name,
                         trust_remote_code=self._trust_remote_code,

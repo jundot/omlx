@@ -1056,6 +1056,7 @@ _MM_SOURCE_TMPL = """
     }}
 """
 
+
 def _mm_source(q_type: str, q_init: str, mapped: bool) -> str:
     return _MM_SOURCE_TMPL.format(
         q_type=q_type,

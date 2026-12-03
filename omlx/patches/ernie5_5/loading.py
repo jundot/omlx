@@ -10,10 +10,9 @@ from transformers import AutoTokenizer, PreTrainedConfig
 
 from ...model_discovery import is_ernie5_5_release_config
 from ..deepseek_v41.loading import _load_shard
+from ..format_load import refuse_format_checkpoint
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
 from .config import ModelConfig
-from .dspark import DSpark
-from .model import Model
 from .processing import Processor
 
 logger = logging.getLogger(__name__)
@@ -129,6 +128,7 @@ def load(path, *, trust_remote_code=False, processor=True):
     """Load the FP4 or FP8 release repacked to mxfp4 and mxfp8, or an oQ build."""
     path = Path(path)
     raw_config = json.loads((path / "config.json").read_text())
+    refuse_format_checkpoint(path, "ERNIE 5.5", config=raw_config)
     oq_build = raw_config.get("quantization")
     if oq_build is None and not is_ernie5_5_release_config(raw_config):
         raise ValueError(f"oMLX serves ERNIE 5.5 Flash Preview from {_RELEASES}")
@@ -137,6 +137,9 @@ def load(path, *, trust_remote_code=False, processor=True):
             "ERNIE 5.5 renders chats with tokenizer code shipped in the model "
             "repository. Enable Trust Remote Code for this model to load it."
         )
+    from .dspark import DSpark
+    from .model import Model
+
     config = ModelConfig.from_dict(raw_config)
     model = Model(config)
     draft = is_mtp_active() and bool(config.dspark_target_layer_ids)

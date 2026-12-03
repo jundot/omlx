@@ -194,6 +194,8 @@ def _kernel(face: Dot, small_offsets: bool = False):
         header=matrices.header + kernels.STORE_ROWS,
         source=matrices.declarations + body,
     )
+
+
 class Projection(NamedTuple):
     """Stacked expert weights as this kernel runs them."""
 

@@ -13,10 +13,13 @@ from omlx import formats
 from omlx.cluster.progressive_loading import progressive_sharded_load
 from omlx.engine import sts, stt, tts
 from omlx.engine.splash import SplashEngine, SplashOptions
+from omlx.engine.transformers_engine import TorchEmbeddingModel, TorchRerankerModel
+from omlx.engine.transformers_llm import TransformersLLMEngine
 from omlx.formats import testing
 from omlx.models import embedding, reranker
 from omlx.patches import qwen38_modelopt_mixed
 from omlx.patches.deepseek_v41 import loading as deepseek_v41
+from omlx.patches.ernie5_5 import loading as ernie5_5
 from omlx.patches.mimo_v2 import omnimodal
 from omlx.utils.model_loading import maybe_load_custom_quantization
 
@@ -117,13 +120,39 @@ async def test_audio_hub_readers_check_the_resolved_config_before_weights(
 
 
 @pytest.mark.parametrize(
-    "reader", [deepseek_v41.load, omnimodal.load, qwen38_modelopt_mixed.load]
+    "reader",
+    [deepseek_v41.load, ernie5_5.load, omnimodal.load, qwen38_modelopt_mixed.load],
 )
 def test_direct_special_checkpoint_readers_require_their_own_weight_layout(
     checkpoint, reader
 ):
     with pytest.raises(formats.FormatRefusedError) as error:
         reader(checkpoint)
+    assert error.value.path == checkpoint and error.value.mode == "toy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["torch_embed", "torch_rerank", "torch_llm"])
+async def test_transformers_engine_readers_refuse_quant_format_checkpoints(
+    checkpoint, monkeypatch, kind
+):
+    from omlx.engine import transformers_engine, transformers_llm
+
+    monkeypatch.setattr(transformers_engine, "_load_on_mps", entered)
+    monkeypatch.setattr(transformers_engine.AutoTokenizer, "from_pretrained", entered)
+    monkeypatch.setattr(transformers_llm, "load_config", entered)
+    if kind == "torch_embed":
+        model = TorchEmbeddingModel(str(checkpoint))
+        with pytest.raises(formats.FormatRefusedError) as error:
+            model.load()
+    elif kind == "torch_rerank":
+        model = TorchRerankerModel(str(checkpoint))
+        with pytest.raises(formats.FormatRefusedError) as error:
+            model.load()
+    else:
+        engine = TransformersLLMEngine(str(checkpoint))
+        with pytest.raises(formats.FormatRefusedError) as error:
+            await engine.start()
     assert error.value.path == checkpoint and error.value.mode == "toy"
 
 
