@@ -27,7 +27,9 @@ import mlx_vlm.models.qwen4_exp.language as lang  # noqa: E402  (needs the compa
 from omlx.patches.qwen4_loop.forward_patch import (  # noqa: E402
     apply_qwen4_loop_patch,
     attach_loop_adapter,
+    detach_loop_adapter,
     is_forward_patch_applied,
+    revert_qwen4_loop_patch,
 )
 from omlx.patches.qwen4_loop.loader import LoopConfig  # noqa: E402
 from omlx.patches.qwen4_loop.lora_patch import (  # noqa: E402
@@ -522,6 +524,7 @@ def _trunk_environment():
     lang._create_qwen3_5_attention_mask = fa_mask
     lang.q35_language._create_qwen3_5_ssm_mask = ssm_mask
     clear_applications()
+    assert revert_qwen4_loop_patch() is True
 
 
 @pytest.fixture(autouse=True)
@@ -535,14 +538,18 @@ def _no_published_slot():
 @pytest.fixture
 def model():
     mx.random.seed(7)
-    return _make_model()
+    made = _make_model()
+    yield made
+    detach_loop_adapter(made)
 
 
 @pytest.fixture
 def twin():
     """A second trunk whose seeded weights match ``model``'s."""
     mx.random.seed(7)
-    return _make_model()
+    made = _make_model()
+    yield made
+    detach_loop_adapter(made)
 
 
 @pytest.fixture

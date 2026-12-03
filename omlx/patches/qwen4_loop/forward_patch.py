@@ -158,6 +158,14 @@ def _adapter_of(model):
     return getattr(_AdapterSlot, getattr(model, "_omlx_loop_slot", ""), None)
 
 
+def detach_loop_adapter(model) -> None:
+    """Drop the adapter recorded for ``model``, so its trunk runs the stock forward."""
+    name = getattr(model, "_omlx_loop_slot", "")
+    if name:
+        delattr(_AdapterSlot, name)
+        del model._omlx_loop_slot
+
+
 def _loop_call(
     self,
     inputs,
@@ -288,6 +296,10 @@ def _loop_call(
     return mixed
 
 
+#: The stock ``Qwen4ExpModel.__call__`` the diversion replaced, or ``None``.
+_stock_call = None
+
+
 def apply_qwen4_loop_patch() -> bool:
     """Divert the qwen4_exp trunk so a model carrying an adapter runs the loop.
 
@@ -295,6 +307,7 @@ def apply_qwen4_loop_patch() -> bool:
     trunk runs the stock trunk whenever no adapter is attached to the model, so
     installing it cannot change the output of a model that does not use the adapter.
     """
+    global _stock_call
     lang = _trunk_module()
     if lang is None:
         return False
@@ -311,7 +324,27 @@ def apply_qwen4_loop_patch() -> bool:
 
     __call__._omlx_qwen4_loop = True
     trunk_class.__call__ = __call__
+    _stock_call = stock_call
     logger.info("qwen4_exp loop forward patch applied")
+    return True
+
+
+def revert_qwen4_loop_patch() -> bool:
+    """Give the trunk class its stock ``__call__`` back.
+
+    The diversion is process-global, so a caller that installs it without a model
+    carrying an adapter -- a test harness -- has to undo it again.
+    """
+    global _stock_call
+    lang = _trunk_module()
+    if lang is None or _stock_call is None:
+        return False
+    trunk_class = lang.Qwen4ExpModel
+    if not getattr(trunk_class.__call__, "_omlx_qwen4_loop", False):
+        return False
+    trunk_class.__call__ = _stock_call
+    _stock_call = None
+    logger.info("qwen4_exp loop forward patch reverted")
     return True
 
 
