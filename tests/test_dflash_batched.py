@@ -11,6 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx_vlm.models.cache import ArraysCache, KVCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 from mlx_vlm.speculative.drafters.dspark.config import DSparkConfig
@@ -33,10 +34,12 @@ from mlx_vlm.speculative.drafters.qwen3_dflash.config import (
 from mlx_vlm.speculative.drafters.qwen3_dflash.dflash import DFlashDraftModel
 
 from omlx.model_settings import ModelSettings
+from omlx.patches import qwen35_tree_verify
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.speculative import dflash as dd
 from omlx.speculative.dflash import kernels, selection, variants
+from omlx.utils.sampling import make_sampler, top_k_indices
 
 VOCAB = 64
 HIDDEN = 32
@@ -627,6 +630,30 @@ def test_reprefill_retry_discards_failed_drafter_context(
         scheduler.deep_reset()
 
 
+@pytest.mark.parametrize("quantized", [False, True])
+def test_tree_verify_stays_off_for_quantized_attention_caches(monkeypatch, quantized):
+    monkeypatch.setattr(qwen35_tree_verify, "TREE_VERIFY_SIZE", 16)
+    monkeypatch.setattr(
+        qwen35_tree_verify, "model_supports_tree_verify", lambda model: True
+    )
+    monkeypatch.setattr(
+        qwen35_tree_verify, "apply_qwen35_tree_verify_patch", lambda: True
+    )
+    attention = KVCache()
+    rows = mx.ones((1, 2, 5, 32))
+    attention.update_and_fetch(rows, rows)
+    if quantized:
+        attention = attention.to_quantized(group_size=32, bits=8)
+    batch = SimpleNamespace(
+        model=object(),
+        logits_processors=None,
+        prompt_cache=[ArraysCache(2), attention],
+    )
+    sampler = make_sampler(temp=0.7, top_k=20)
+    size = _tiny_drafter()._tree_size([batch], [sampler])
+    assert size == (0 if quantized else 16)
+
+
 def test_sampled_rows_get_sparse_candidate_distributions():
     """Stochastic rows sample from the selector's candidates and expose q."""
     from omlx.utils.sampling import make_sampler
@@ -861,6 +888,32 @@ def test_fused_selector_matches_candidate_sampling():
                     assert mx.allclose(got, expected[0], atol=1e-4).item()
                     assert got[picked].item() > -float("inf")
                 previous = tokens[position]
+
+
+def test_tree_shape_does_not_depend_on_the_drawn_sibling(monkeypatch):
+    q = np.full((2, VOCAB), 1e-9)
+    q[0, :16] = 0.03
+    q[0, 1:4] = [0.3, 0.3, 0.01]
+    q[1, :16] = 0.1 / 15
+    q[1, 5] = 0.9
+    logits = mx.array(np.log(q)[None], dtype=mx.float32)
+    lanes = top_k_indices(logits, 16)[0, 0].tolist()
+    selector = _Selector(VOCAB, 32, HIDDEN)
+    hidden = mx.zeros((1, 2, HIDDEN))
+    sampler = SimpleNamespace(temp=1.0, top_p=1.0, top_k=0, min_p=0.0)
+
+    def tree_shape(second):
+        u = np.full((1, 3, 16), 0.5, dtype=np.float32)
+        u[0, 0] = 1e-7
+        u[0, 0, lanes.index(1)] = 1 - 1e-7
+        u[0, 0, lanes.index(second)] = 0.99
+        monkeypatch.setattr(mx.random, "uniform", lambda shape: mx.array(u))
+        tree = selection.select_tree_fused(
+            selector, hidden, logits, mx.array([0]), [sampler], tree_size=3
+        )[0]
+        return tree.parents.tolist(), tree.depths.tolist()
+
+    assert tree_shape(2) == tree_shape(3)
 
 
 def test_conv_kernel_matches_grouped_dynamic_convolve():

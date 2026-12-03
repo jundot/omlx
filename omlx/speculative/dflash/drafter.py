@@ -477,10 +477,11 @@ class DFlashDrafter:
                 gb is not None
                 and bg._proc_list(gb) is None
                 and qwen35_tree_verify.model_supports_tree_verify(gb.model)
+                and qwen35_tree_verify.kv_caches_support_tree_verify(gb.prompt_cache)
                 and tree_verify.tree_sampler_supported(sampler)
                 for gb, sampler in zip(gen_batches, samplers)
             )
-            and qwen35_tree_verify.ensure_tree_verify_patches()
+            and qwen35_tree_verify.apply_qwen35_tree_verify_patch()
         ):
             return size
         return 0

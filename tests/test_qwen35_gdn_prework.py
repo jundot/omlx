@@ -14,13 +14,18 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 from mlx_lm.models.gated_delta import normalize_qk
+from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.models.qwen3_5 import language
+from mlx_vlm.models.qwen3_5.config import TextConfig
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
 
 from omlx.patches import qwen35_gdn_prework as prework_mod
+from omlx.patches import qwen35_gdn_verify_fused, qwen35_tree_verify
+from omlx.patches.mlx_lm_mtp import batch_generator as bg
+from test_mtp_prompt_priming import TINY_CONFIG
 
 
 @pytest.fixture(autouse=True)
@@ -212,6 +217,47 @@ def test_verify_gate_routes_qwen4_l2_norm(monkeypatch):
     mx.eval(cache2.state)
     assert seen == [False]
     transaction2.abort()
+
+
+def _tiny_vlm_qwen35():
+    config = dict(TINY_CONFIG, linear_conv_kernel_dim=4)
+    config.update(linear_key_head_dim=128, linear_value_head_dim=128)
+    model = language.LanguageModel(TextConfig.from_dict(config))
+    model.set_dtype(mx.bfloat16)
+    return model
+
+
+def test_tree_gate_needs_every_gdn_layer_on_the_fused_tree_path(monkeypatch):
+    qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+    monkeypatch.setattr(qwen35_gdn_verify_fused, "_sigmoid_exp", lambda: "metal::exp")
+    assert qwen35_tree_verify.model_supports_tree_verify(_tiny_vlm_qwen35())
+    model = _tiny_vlm_qwen35()
+    gdn = model.model.layers[2].linear_attn
+    gdn.A_log = gdn.A_log.astype(mx.float32)
+    assert not qwen35_tree_verify.model_supports_tree_verify(model)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("miss", ["mask", "bf16_state"])
+def test_tree_verify_fails_over_when_a_layer_misses_the_tree_path(monkeypatch, miss):
+    monkeypatch.setattr(prework_mod, "_PATCHED", False)
+    assert prework_mod.apply_qwen35_gdn_prework_patch()
+    layer = _tiny_vlm_qwen35().model.layers[0].linear_attn
+    cache = ArraysCache(size=2)
+    cache[0] = mx.random.normal((1, 3, layer.conv_dim)).astype(mx.bfloat16)
+    state_dtype = mx.bfloat16 if miss == "bf16_state" else mx.float32
+    cache[1] = (mx.random.normal((1, 2, 128, 128)) * 0.01).astype(state_dtype)
+    mask = mx.ones((1, 4), dtype=mx.bool_) if miss == "mask" else None
+    inputs = mx.random.normal((1, 4, 64)).astype(mx.bfloat16)
+    start_speculative_cache([cache], 4)
+    tree = (
+        mx.array([[-1, 0, 0, 1]]),
+        mx.array([[0, 1, 1, 2]]),
+        mx.array([[1, 3, 5, 11]], dtype=mx.uint32),
+    )
+    with qwen35_tree_verify.tree_verify_context(*tree):
+        with pytest.raises(bg._MtpStepFallback):
+            Qwen3_5BatchInvariantForward()._gated_delta(layer, inputs, mask, cache)
 
 
 def test_prework_patch_does_not_import_qwen4_exp(monkeypatch):

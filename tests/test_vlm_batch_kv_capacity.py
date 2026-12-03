@@ -17,6 +17,7 @@ from omlx.patches import vlm_batch_kv_capacity as capacity
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (
     apply_mlx_vlm_qwen4_exp_compat_patch,
 )
+from omlx.patches.qwen35_tree_verify import compact_tree_kv_caches
 from omlx.patches.vlm_batch_kv_capacity import _refill_order
 
 apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -329,6 +330,23 @@ def test_ragged_rollback_keeps_the_spare_rows(backend):
         c.prepare(right_padding=[0, 6, 3])
         c.finalize()
     assert b._keys.shape[0] == 4 and b.keys.shape[0] == 3
+    equal(a, b)
+
+
+def test_tree_compaction_lands_in_a_bank_with_spare_rows(backend):
+    stock, patched = backend
+    lengths = [300, 290, 299, 280]
+    a, b = make(stock, lengths), make(patched, lengths)
+    nodes = (mx.arange(3 * 2 * 16 * 8).reshape(3, 2, 16, 8) % 31).astype(mx.bfloat16)
+    paths = [[0, 3, 9, 14], [0, 1, 2], [0, 2, 5, 11, 15]]
+    for c in (a, b):
+        c.filter(_refill_order([0, 1, 2]))
+        c.update_and_fetch(nodes, nodes)
+        compact_tree_kv_caches([c], paths, 16)
+    assert b._keys.shape[0] == 4 and b.keys.shape[0] == 3
+    for row, path in enumerate(paths):
+        kept = b.keys[row, :, 300 : 300 + len(path)]
+        assert mx.array_equal(kept, nodes[row][:, mx.array(path)]).item()
     equal(a, b)
 
 

@@ -43,6 +43,7 @@ from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
 from . import qwen35_gdn_verify_fused, qwen35_tree_verify
+from .mlx_lm_mtp import batch_generator as bg
 from .module_cache import cached_per_module
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -2331,6 +2332,9 @@ def apply_qwen35_gdn_prework_patch() -> bool:
 
     def verify(verifier, layer, inputs, mask, cache):
         length = inputs.shape[1]
+        tree = qwen35_tree_verify.get_active_tree()
+        if tree is not None and tree.tree_size != length:
+            tree = None
         # The fused prework emits either the stock Qwen3.5 RMS scaling or
         # the stock Qwen4 L2 scaling (L2 kernel variant), bit-exact to the
         # normalize implementation each verifier class installs.
@@ -2433,6 +2437,8 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     length,
                     l2_norm,
                 )
+            if tree is not None:
+                raise bg._MtpStepFallback("GDN verify gate rejects a tree block")
             return original_verify(verifier, layer, inputs, mask, cache)
         mixed_qkv, z, b, a = verifier._linears(
             (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
@@ -2445,8 +2451,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         else:
             q_scale = mx.array(inv * inv, dtype=inputs.dtype)
             k_scale = mx.array(inv, dtype=inputs.dtype)
-        tree = qwen35_tree_verify.get_active_tree()
-        if tree is not None and tree.tree_size == length:
+        if tree is not None:
             q, k, v = gdn_prework_tree_fused(
                 mixed_qkv,
                 cache[0],
@@ -2477,6 +2482,8 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         fused = not l2_norm and qwen35_gdn_verify_fused.fused_eligible(
             layer, q, cache, length
         )
+        if tree is not None and not fused:
+            raise bg._MtpStepFallback("GDN layer cannot run the fused tree verify")
         # The stock recording keeps an fp32 state per position and row each cycle.
         replayed = not fused and qwen35_gdn_verify_fused.replay_eligible(
             layer, q, cache, length
@@ -2489,7 +2496,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             conv_input = mx.concatenate([cache[0], mixed_qkv], axis=1)
             cache.record_speculative_window(0, conv_input, layer.conv_kernel_size - 1)
         cache[0] = conv_state
-        if fused and tree is not None and tree.tree_size == length:
+        if tree is not None:
             out = qwen35_gdn_verify_fused.verify_tree_block(
                 layer, cache, q, k, v, a, b, z, tree.ancestors
             )

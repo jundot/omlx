@@ -201,7 +201,6 @@ _SELECT_TREE_SOURCE = """
     threadgroup int depths_tg[T];
     threadgroup uint ancestors_tg[T];
     threadgroup float est_tg[T];
-    threadgroup float node_q_tg[T * C];
     threadgroup int cand_draws_tg[T * MAX_K];
     threadgroup float draw_score_tg[T * MAX_K];
     threadgroup int open_child_tg[T];
@@ -225,7 +224,6 @@ _SELECT_TREE_SOURCE = """
             draws[(int(b) * T + r) * MAX_K + k] = -1;
         }
         for (int c = 0; c < C; ++c) {
-            node_q_tg[r * C + c] = 0.0f;
             node_q[(int(b) * T + r) * C + c] = 0.0f;
         }
     }
@@ -269,10 +267,8 @@ _SELECT_TREE_SOURCE = """
                 if (temp <= 0.0f) {
                     int pick = simd_min((live && s == m) ? int(lane) : C);
                     q_val = (int(lane) == pick) ? 1.0f : 0.0f;
-                    if (live) {
-                        node_q_tg[r * C + int(lane)] = q_val;
+                    if (live)
                         node_q[(int(b) * T + r) * C + int(lane)] = q_val;
-                    }
                     if (lane == 0 && pick < C) {
                         cand_draws_tg[r * MAX_K + 0] = pick;
                         draw_score_tg[r * MAX_K + 0] = est_tg[r];
@@ -284,10 +280,8 @@ _SELECT_TREE_SOURCE = """
                     float e = live ? exp(scaled) : 0.0f;
                     float total = simd_sum(e);
                     q_val = (live && total > 0.0f) ? (e / total) : 0.0f;
-                    if (live) {
-                        node_q_tg[r * C + int(lane)] = q_val;
+                    if (live)
                         node_q[(int(b) * T + r) * C + int(lane)] = q_val;
-                    }
                     float key = -INFINITY;
                     if (live && q_val > 0.0f) {
                         float u = uniforms[(int(b) * T + r) * C + int(lane)];
@@ -295,13 +289,20 @@ _SELECT_TREE_SOURCE = """
                         float gumbel = -log(-log(u));
                         key = log(q_val) + gumbel;
                     }
+                    float mass = q_val;
+                    float mass_cal = q_val * metal::pow(metal::max(q_val, 1e-6f), 0.75f);
+                    float cal[MAX_K];
                     for (int k = 0; k < MAX_K; ++k) {
                         float best_k = simd_max(key);
                         if (best_k == -INFINITY)
                             break;
+                        cal[k] = simd_sum(mass_cal) / simd_sum(mass);
                         int pick = simd_min((live && key == best_k) ? int(lane) : C);
-                        if (int(lane) == pick)
+                        if (int(lane) == pick) {
                             key = -INFINITY;
+                            mass = 0.0f;
+                            mass_cal = 0.0f;
+                        }
                         if (lane == 0 && pick < C)
                             cand_draws_tg[r * MAX_K + k] = pick;
                     }
@@ -312,9 +313,7 @@ _SELECT_TREE_SOURCE = """
                             int ck = cand_draws_tg[r * MAX_K + k];
                             if (ck < 0)
                                 break;
-                            float qk = node_q_tg[r * C + ck];
-                            float cal = metal::pow(metal::max(qk, 1e-6f), 0.75f);
-                            float own = metal::min(cal, left);
+                            float own = metal::min(cal[k], left);
                             left = metal::max(0.0f, left - own);
                             bound = metal::min(bound, est_tg[r] * own);
                             draw_score_tg[r * MAX_K + k] = bound;

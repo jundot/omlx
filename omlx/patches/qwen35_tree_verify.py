@@ -22,24 +22,14 @@ except ImportError:
     _Q35Verifier = None
     _iter_leaf_caches = None
 
-try:
-    from mlx_lm.models import qwen3_5 as _lm_q35
-    from mlx_lm.models.base import (
-        scaled_dot_product_attention as _lm_sdpa,
-    )
-except ImportError:
-    _lm_q35 = None
-    _lm_sdpa = None
-
 from ..utils.hardware import get_apple_gpu_generation
 from . import qwen35_gdn_verify_fused as _gdn_verify_fused
-from . import qwen35_verify_sdpa_split as _sdpa_split
+from .module_cache import cached_per_module
 
 logger = logging.getLogger(__name__)
 
 _LOCAL = threading.local()
 _PATCHED = False
-_LM_PATCHED = False
 TREE_VERIFY_SIZE: int | None = None
 
 
@@ -63,12 +53,7 @@ def _read_model_type(cfg) -> str | None:
 
 
 def model_supports_tree_verify(model) -> bool:
-    if model is None:
-        return False
-    if not (
-        hasattr(model, "rollback_speculative_cache")
-        or hasattr(model, "mtp_partial_rollback")
-    ):
+    if not hasattr(model, "rollback_speculative_cache"):
         return False
     for host in (
         model,
@@ -80,8 +65,40 @@ def model_supports_tree_verify(model) -> bool:
         for attr in ("args", "config"):
             mt = _read_model_type(getattr(host, attr, None))
             if mt is not None:
-                return mt in _TREE_VERIFY_MODEL_TYPES
+                return mt in _TREE_VERIFY_MODEL_TYPES and cached_per_module(
+                    model, "_omlx_tree_verify_gdn", _gdn_layers_support_tree
+                )
     return False
+
+
+def _gdn_layers_support_tree(model) -> bool:
+    lm = (
+        getattr(model, "language_model", None)
+        or getattr(model, "_language_model", None)
+        or model
+    )
+    inner = getattr(lm, "model", lm)
+    return all(
+        _gdn_supports_tree(layer.linear_attn)
+        for layer in inner.layers
+        if layer.is_linear
+    )
+
+
+def _gdn_supports_tree(gdn) -> bool:
+    return (
+        isinstance(gdn, _q35_lang.Qwen3_5GatedDeltaNet)
+        and gdn.conv_kernel_size == 4
+        and _gdn_verify_fused.fused_layer_eligible(gdn, gdn.conv1d.weight.dtype)
+    )
+
+
+def kv_caches_support_tree_verify(caches: list[Any]) -> bool:
+    return all(
+        isinstance(_kv_storage(cache)[0], mx.array)
+        for cache in _iter_leaf_caches(caches)
+        if hasattr(cache, "keys")
+    )
 
 
 def select_tree_size(batch_size: int) -> int:
@@ -207,12 +224,11 @@ def compact_tree_kv_caches(
     if all(path == list(range(len(path))) for path in paths):
         return
 
-    staged: list[tuple[object, int | None, int, int, mx.array, mx.array]] = []
+    staged: list[tuple[mx.array, mx.array, slice, int, int, mx.array, mx.array]] = []
     for cache in _iter_leaf_caches(caches):
         if getattr(cache, "is_speculating", False):
             continue
-        keys = getattr(cache, "keys", None)
-        values = getattr(cache, "values", None)
+        keys, values = _kv_storage(cache)
         if not isinstance(keys, mx.array) or not isinstance(values, mx.array):
             continue
         if hasattr(cache, "_idx"):
@@ -229,8 +245,9 @@ def compact_tree_kv_caches(
                 )
                 staged.append(
                     (
-                        cache,
-                        b,
+                        keys,
+                        values,
+                        slice(b, b + 1),
                         base + first_diff,
                         base + keep,
                         keys[b : b + 1, :, gather, :],
@@ -252,8 +269,9 @@ def compact_tree_kv_caches(
             gather = mx.array([base + p for p in path[first_diff:]], dtype=mx.int32)
             staged.append(
                 (
-                    cache,
-                    None,
+                    keys,
+                    values,
+                    slice(None),
                     base + first_diff,
                     base + keep,
                     keys[:, :, gather, :],
@@ -263,214 +281,16 @@ def compact_tree_kv_caches(
 
     if not staged:
         return
-    keys = values = None
-    mx.eval(*[item[4] for item in staged], *[item[5] for item in staged])
-    for cache, b, start, end, gk, gv in staged:
-        if b is None:
-            cache.keys[:, :, start:end, :] = gk
-            cache.values[:, :, start:end, :] = gv
-        else:
-            cache.keys[b : b + 1, :, start:end, :] = gk
-            cache.values[b : b + 1, :, start:end, :] = gv
+    mx.eval(*[item[5] for item in staged], *[item[6] for item in staged])
+    for keys, values, rows, start, end, gk, gv in staged:
+        keys[rows, :, start:end, :] = gk
+        values[rows, :, start:end, :] = gv
 
 
-def remap_tree_mlx_lm_stash(caches: list[Any], path: list[int]) -> None:
-    if not path or path == list(range(len(path))):
-        return
-    idx = mx.array(path, dtype=mx.int32)
-    for c in caches:
-        stash = getattr(c, "_mtp_draft_stash", None)
-        if stash is not None:
-            qkv_s, a_s, b_s = stash
-            c._mtp_draft_stash = (qkv_s[:, idx], a_s[:, idx], b_s[:, idx])
-        kvab = getattr(c, "_mtp_tree_kvab", None)
-        if kvab is not None:
-            c._mtp_tree_kvab = tuple(t[:, idx] for t in kvab)
-
-
-def commit_mlx_lm_batch_tree(
-    model: object,
-    caches: list[object],
-    paths: list[list[int]],
-    tree_size: int,
-) -> bool:
-    lm = (
-        getattr(model, "language_model", None)
-        or getattr(model, "_language_model", None)
-        or model
-    )
-    inner = getattr(lm, "model", lm)
-    layers = getattr(inner, "layers", None)
-    if layers is None or len(caches) != len(layers):
-        return False
-    batch = len(paths)
-    keep_list = [len(p) for p in paths]
-    max_keep = max(keep_list)
-    padded = [p + [p[-1]] * (max_keep - len(p)) for p in paths]
-    idx_2d = mx.array(padded, dtype=mx.int32)
-    keep_arr = mx.array(keep_list, dtype=mx.int32)
-    trim_n = tree_size - max_keep
-
-    for layer, c in zip(layers, caches):
-        if getattr(layer, "is_linear", False):
-            if (
-                getattr(c, "rollback_state", None) is None
-                or getattr(c, "_mtp_draft_stash", None) is None
-                or getattr(c, "_mtp_tree_kvab", None) is None
-            ):
-                return False
-        else:
-            if not (hasattr(c, "is_trimmable") and c.is_trimmable()):
-                return False
-
-    compact_tree_kv_caches(caches, paths, tree_size)
-    for layer, c in zip(layers, caches):
-        if getattr(layer, "is_linear", False):
-            conv_0, ssm_0 = c.rollback_state
-            qkv_s, _, _ = c._mtp_draft_stash
-            tree_kvab = c._mtp_tree_kvab
-            qkv_p = mx.take_along_axis(qkv_s, idx_2d[:, :, None], axis=1)
-            width = layer.linear_attn.conv_kernel_size - 1
-            conv_src = mx.concatenate([conv_0, qkv_p], axis=1)
-            positions = keep_arr[:, None] + mx.arange(width, dtype=mx.int32)[None, :]
-            conv_m = mx.take_along_axis(conv_src, positions[:, :, None], axis=1)
-            rows_p = tuple(
-                mx.take_along_axis(
-                    t,
-                    idx_2d.reshape(batch, max_keep, *([1] * (t.ndim - 2))),
-                    axis=1,
-                )
-                for t in tree_kvab
-            )
-            ssm_m = _gdn_verify_fused.replay_state(
-                layer.linear_attn, ssm_0, rows_p, keep_arr
-            )
-            c[0] = conv_m
-            c[1] = ssm_m
-            c._omlx_gdn_pending = (ssm_m, ssm_0, rows_p, keep_arr)
-            c.rollback_state = None
-            c._mtp_draft_stash = None
-            c._mtp_tree_kvab = None
-        else:
-            if trim_n > 0:
-                c.trim(trim_n)
-    return True
-
-
-def apply_mlx_lm_qwen35_tree_verify_patch() -> bool:
-    global _LM_PATCHED
-    if _LM_PATCHED or _lm_q35 is None or _lm_sdpa is None:
-        return _LM_PATCHED
-
-    attn_cls = _lm_q35.Attention
-    orig_attn_call = attn_cls.__call__
-
-    def patched_attn_call(self, x, mask=None, cache=None):
-        tree = get_active_tree()
-        if tree is None or x.shape[1] != tree.tree_size:
-            return orig_attn_call(self, x, mask=mask, cache=cache)
-        batch, length, _ = x.shape
-        q_proj_output = self.q_proj(x)
-        queries, gate = mx.split(
-            q_proj_output.reshape(batch, length, self.num_attention_heads, -1),
-            2,
-            axis=-1,
-        )
-        gate = gate.reshape(batch, length, -1)
-        keys, values = self.k_proj(x), self.v_proj(x)
-        queries = self.q_norm(queries)
-        keys = self.k_norm(keys.reshape(batch, length, self.num_key_value_heads, -1))
-        values = values.reshape(batch, length, self.num_key_value_heads, -1).transpose(
-            0, 2, 1, 3
-        )
-        if cache is not None:
-            offset = cache.offset
-            if isinstance(offset, mx.array) and offset.ndim > 0:
-                base = mx.maximum(offset[:batch], 0).astype(mx.int32)[:, None]
-            elif isinstance(offset, mx.array):
-                base = mx.full((batch, 1), max(0, int(offset.item())), dtype=mx.int32)
-            else:
-                base = mx.full((batch, 1), max(0, int(offset)), dtype=mx.int32)
-        else:
-            base = mx.zeros((batch, 1), dtype=mx.int32)
-        node_pos = (base + tree.depths.astype(mx.int32)).reshape(batch * length)
-        q_flat = queries.reshape(batch * length, 1, self.num_attention_heads, -1).transpose(
-            0, 2, 1, 3
-        )
-        k_flat = keys.reshape(batch * length, 1, self.num_key_value_heads, -1).transpose(
-            0, 2, 1, 3
-        )
-        queries = (
-            self.rope(q_flat, offset=node_pos)
-            .reshape(batch, length, self.num_attention_heads, -1)
-            .transpose(0, 2, 1, 3)
-        )
-        keys = (
-            self.rope(k_flat, offset=node_pos)
-            .reshape(batch, length, self.num_key_value_heads, -1)
-            .transpose(0, 2, 1, 3)
-        )
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
-        output = None
-        if (
-            batch == 1
-            and not isinstance(keys, tuple)
-            and self.num_attention_heads % self.num_key_value_heads == 0
-        ):
-            output = _sdpa_split.gqa_tree_sdpa(
-                queries, keys, values, self.scale, tree.ancestors[0]
-            )
-        if output is not None:
-            pass
-        elif (
-            isinstance(mask, mx.array)
-            and mask.dtype == mx.bool_
-            and mask.ndim == 4
-            and not isinstance(keys, tuple)
-            and self.num_attention_heads % self.num_key_value_heads == 0
-        ):
-            gqa = self.num_attention_heads // self.num_key_value_heads
-            limit = 32 // gqa
-            if 0 < limit < length:
-                kv_len = keys.shape[-2]
-                outs = []
-                c0 = 0
-                while c0 < length:
-                    c1 = min(c0 + limit, length)
-                    kv_end = kv_len - (length - c1)
-                    outs.append(
-                        mx.fast.scaled_dot_product_attention(
-                            queries[..., c0:c1, :],
-                            keys[..., :kv_end, :],
-                            values[..., :kv_end, :],
-                            scale=self.scale,
-                            mask=mask[..., c0:c1, :kv_end],
-                        )
-                    )
-                    c0 = c1
-                output = mx.concatenate(outs, axis=-2)
-            else:
-                output = _lm_sdpa(
-                    queries, keys, values, cache=cache, scale=self.scale, mask=mask
-                )
-        else:
-            output = _lm_sdpa(
-                queries, keys, values, cache=cache, scale=self.scale, mask=mask
-            )
-        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        return self.o_proj(output * mx.sigmoid(gate))
-
-    attn_cls.__call__ = patched_attn_call
-    _LM_PATCHED = True
-    logger.info("mlx-lm Qwen3.5/3.6 tree verify attention RoPE patch applied")
-    return True
-
-
-def ensure_tree_verify_patches() -> bool:
-    vlm_ok = apply_qwen35_tree_verify_patch()
-    lm_ok = apply_mlx_lm_qwen35_tree_verify_patch()
-    return vlm_ok or lm_ok
+def _kv_storage(cache) -> tuple[Any, Any]:
+    if getattr(type(cache), "_omlx_capacity_managed", False):
+        return cache._keys, cache._values
+    return getattr(cache, "keys", None), getattr(cache, "values", None)
 
 
 def apply_qwen35_tree_verify_patch() -> bool:

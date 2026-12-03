@@ -4077,6 +4077,43 @@ def test_block_drafter_clips_sampled_draft_distributions():
     assert min(width for _, width in _verify_widths(model)) < 6
 
 
+@pytest.mark.parametrize("clamp", [None, 1])
+def test_tree_cycle_reports_logprobs_of_the_accepted_path(clamp):
+    size, path, m = 8, [0, 2, 5, 7], 3
+    model = SimpleNamespace(_omlx_drafter=SimpleNamespace(draft=lambda jobs: None))
+    if clamp is not None:
+        model.mtp_clamp_accept = lambda _cache, _accepted, _drafts: clamp
+    cache = [KVCache()]
+    batch = SimpleNamespace(
+        model=model,
+        samplers=[make_sampler(temp=0.7, top_k=20)],
+        fallback_sampler=None,
+        logits_processors=None,
+        tokens=[[1, 2, 3]],
+        max_tokens=[100],
+        _num_tokens=[3],
+        _matchers=[SimpleNamespace(advance=lambda token: False)],
+        prompt_cache=cache,
+    )
+    state = bg._MtpState(uid=0, chain=True, depth=7, mtp_cache=[])
+    state.next_main = mx.array([0], dtype=mx.uint32)
+    state.drafts = mx.arange(1, size).astype(mx.uint32)
+    state.verify_tree = SimpleNamespace(tokens=mx.arange(size))
+    logits = mx.eye(size, 16)[None] * 5.0
+    bg._run_verify_cycle_chain(
+        batch,
+        state,
+        verify_result=(logits, mx.zeros((1, size, 4)), None, [mx.zeros((1, size, 4))]),
+        tree_result=(m, path, path[1:] + [11]),
+        commit_cache=lambda accepted: cache,
+    )
+    rows = bg._logprobs(logits[0])
+    kept = m if clamp is None else clamp
+    assert len(state.queue) == kept + 1
+    for (_, logprobs, _), row in zip(state.queue, path):
+        assert mx.array_equal(logprobs, rows[row]).item()
+
+
 def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
     mx.random.seed(seed)
     model = qwen3.Model(

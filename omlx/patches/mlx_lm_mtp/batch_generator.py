@@ -4933,6 +4933,7 @@ def _run_verify_cycle_chain(
     # ``m`` was itself accepted when the clamp lowers it, so its draft
     # token is a fair emit for the correction slot.
     m_gpu = m
+    verify_rows = tree_path if tree_path is not None else range(k + 1)
     clamp = getattr(gen_batch.model, "mtp_clamp_accept", None)
     if m < k:
         if callable(clamp):
@@ -4940,7 +4941,7 @@ def _run_verify_cycle_chain(
             if clamped < m:
                 m = clamped
                 emit_last_id = draft_ids[m]
-                emit_last_lp = combined_lp[m]
+                emit_last_lp = combined_lp[verify_rows[m]]
 
     # Apply boundary alignment after the rollback clamp so its final accepted
     # count remains authoritative. If alignment itself requires more rollback,
@@ -4955,7 +4956,7 @@ def _run_verify_cycle_chain(
             if clamped < m:
                 m = clamped
         emit_last_id = draft_ids[m]
-        emit_last_lp = combined_lp[m]
+        emit_last_lp = combined_lp[verify_rows[m]]
 
     remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
     limit = max(0, remaining - 1)
@@ -4969,7 +4970,7 @@ def _run_verify_cycle_chain(
     if limit < m:
         m = limit
         emit_last_id = draft_ids[m]
-        emit_last_lp = combined_lp[tree_path[m] if tree_path is not None else m]
+        emit_last_lp = combined_lp[verify_rows[m]]
     if tree_path is not None:
         tree_path = tree_path[: m + 1]
     state._last_tree_path = tree_path
@@ -5106,7 +5107,9 @@ def _run_verify_cycle_chain(
         # --- commit: queue emits + cache rollback ---
         for j in range(m):
             # Report the target row each accepted draft was verified against.
-            state.queue.append((int(draft_ids[j]), combined_lp[j], "draft"))
+            state.queue.append(
+                (int(draft_ids[j]), combined_lp[verify_rows[j]], "draft")
+            )
         state.queue.append(
             (int(emit_last_id), emit_last_lp, "bonus" if m == k else "verify")
         )
@@ -5132,7 +5135,7 @@ def _run_verify_cycle_chain(
         t0 = time.perf_counter()
         if commit_cache is not None:
             gen_batch.prompt_cache = commit_cache(m)
-        elif m == k and gdn_states is None and tree_path is None:
+        elif m == k and gdn_states is None:
             _clear_rollback(gen_batch.prompt_cache)
         else:
             if tree_path is not None:
@@ -5142,7 +5145,6 @@ def _run_verify_cycle_chain(
                 _gdn_verify_fused.remap_tree_gdn_records(
                     gen_batch.prompt_cache, [tree_path], k + 1
                 )
-                _tree_verify.remap_tree_mlx_lm_stash(gen_batch.prompt_cache, tree_path)
             if not _chain_rollback(
                 gen_batch.model, gen_batch.prompt_cache, m, k, gdn_states
             ):
