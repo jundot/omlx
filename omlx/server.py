@@ -5555,6 +5555,9 @@ async def create_chat_completion(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -6633,6 +6636,8 @@ def _nonstream_recovery_text(
     output: GenerationOutput,
     tokenizer: object,
     tools: object,
+    *,
+    start_in_thinking: bool,
 ) -> tuple[str | None, bool]:
     """Return (recovered answer, withheld_payload).
 
@@ -6651,6 +6656,7 @@ def _nonstream_recovery_text(
     _, generated = extract_thinking(
         output.text or "",
         truncated=output.finish_reason == "length",
+        start_in_thinking=start_in_thinking,
         leading_only=leading_thinking_only(tokenizer),
     )
     probe = ToolCallStreamFilter(tokenizer, tools=tools)
@@ -8384,6 +8390,9 @@ async def create_anthropic_message(
                     output,
                     engine.tokenizer,
                     internal_tools,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -9213,6 +9222,9 @@ async def create_response(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
