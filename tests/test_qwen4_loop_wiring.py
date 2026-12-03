@@ -10,21 +10,29 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from safetensors.numpy import save_file
 
 from omlx.admin import routes as admin_routes
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.model_settings import ModelSettings
+from omlx.patches.qwen4_loop import forward_patch
 from omlx.patches.qwen4_loop.host import (
     apply_qwen4_loop_adapter,
     model_is_qwen4_exp,
     resolve_loop_adapter_request,
 )
 from omlx.patches.qwen4_loop.loader import LoopConfig
+from omlx.patches.qwen4_loop.mapping import (
+    ATTENTION_PROJECTIONS,
+    GDN_PROJECTIONS,
+    MOE_PROJECTIONS,
+)
 from omlx.patches.qwen4_loop.materialize import CoreLoRA
 
 
@@ -272,3 +280,186 @@ def test_a_checkpoint_directory_and_its_weights_file_are_the_same_adapter(tmp_pa
     assert {call.args[0] for call in load_config.call_args_list} == {
         tmp_path / "ckpt_final.json"
     }
+
+
+# A qwen4_exp adapter small enough to stage in a test, on the published 4-layer
+# period: core steps 0 and 2 carry the GDN family, 1 and 3 self-attention.
+_SMALL_RANK = 16
+_SMALL_STREAM = 64
+_SMALL_GATE_ROWS = 1
+_SMALL_CONFIG = {
+    "arch": "qwen4_exp",
+    "loop_config": {
+        "core_start": 4,
+        "core_end": 8,
+        "num_passes": 2,
+        "mode": "gated_workspace",
+        "mixer_rank": 8,
+        "entry_rank": 8,
+        "lora_rank": _SMALL_RANK,
+        "lora_alpha": 32.0,
+        "lora_moe_router": True,
+        "coda_lora_rank": _SMALL_RANK,
+        "coda_lora_layers": 2,
+        "max_passes": 8,
+        "loop_cd_omega": 0.0,
+    },
+}
+# (emits, reads) per projection. Every projection reads the stream except
+# out_proj and o_proj, which read the packed mixer region.
+_SMALL_WIDTHS = {
+    "in_proj_qkv": (256, _SMALL_STREAM),
+    "in_proj_z": (128, _SMALL_STREAM),
+    "in_proj_a": (8, _SMALL_STREAM),
+    "in_proj_b": (8, _SMALL_STREAM),
+    "out_proj": (_SMALL_STREAM, 128),
+    "q_proj": (256, _SMALL_STREAM),
+    "k_proj": (32, _SMALL_STREAM),
+    "v_proj": (32, _SMALL_STREAM),
+    "o_proj": (_SMALL_STREAM, 128),
+    "gate": (32, _SMALL_STREAM),
+    "gate_proj": (16, _SMALL_STREAM),
+    "up_proj": (16, _SMALL_STREAM),
+    "down_proj": (_SMALL_STREAM, 16),
+}
+
+
+def _small_layer_pairs(src: dict, prefix: str, *, gated: bool, gdn: bool) -> None:
+    """One layer's whole mixer family plus its MoE family, as a checkpoint stores them."""
+    family = GDN_PROJECTIONS if gdn else ATTENTION_PROJECTIONS
+    for suffix, _ in family + MOE_PROJECTIONS:
+        emits, reads = _SMALL_WIDTHS[suffix.rsplit(".", 1)[-1]]
+        base = f"{prefix}{suffix}"
+        src[f"{base}.lora_a"] = np.zeros((_SMALL_RANK, reads), dtype=np.float32)
+        src[f"{base}.lora_b"] = np.zeros((emits, _SMALL_RANK), dtype=np.float32)
+        if gated:
+            src[f"{base}.pass_delta"] = np.zeros((_SMALL_GATE_ROWS, _SMALL_RANK), dtype=np.float32)
+            src[f"{base}.rem_delta"] = np.zeros((_SMALL_GATE_ROWS, _SMALL_RANK), dtype=np.float32)
+
+
+def _write_small_checkpoint(tmp_path) -> Path:
+    """Write a real ckpt_final.{json,safetensors} pair for a small qwen4_exp adapter."""
+    stream = _SMALL_STREAM
+    src: dict[str, np.ndarray] = {
+        "workspace_entry.norm_s.weight": np.ones(stream, dtype=np.float32),
+        "workspace_entry.norm_a.weight": np.ones(stream, dtype=np.float32),
+        "workspace_entry.entry_a": np.zeros((8, 2 * stream), dtype=np.float32),
+        "workspace_entry.entry_b": np.zeros((stream, 8), dtype=np.float32),
+    }
+    for stem in ("g_state", "g_mix"):
+        src[f"workspace_entry.{stem}_base"] = np.ones(stream, dtype=np.float32)
+        src[f"workspace_entry.{stem}_pass"] = np.ones((_SMALL_GATE_ROWS, stream), dtype=np.float32)
+        src[f"workspace_entry.{stem}_rem"] = np.ones((_SMALL_GATE_ROWS, stream), dtype=np.float32)
+
+    loop = _SMALL_CONFIG["loop_config"]
+    for step in range(loop["core_end"] - loop["core_start"]):
+        prefix = f"core_steps.{step}."
+        src[f"{prefix}mixer.norm.weight"] = np.ones(stream, dtype=np.float32)
+        src[f"{prefix}mixer.mix_a"] = np.zeros((8, stream), dtype=np.float32)
+        src[f"{prefix}mixer.mix_b"] = np.zeros((stream, 8), dtype=np.float32)
+        for stem in ("delta_kappa", "gamma"):
+            src[f"{prefix}mixer.{stem}"] = np.zeros(stream, dtype=np.float32)
+        for stem in ("dkappa", "gamma"):
+            src[f"{prefix}mixer.{stem}_pass"] = np.zeros((_SMALL_GATE_ROWS, stream), dtype=np.float32)
+            src[f"{prefix}mixer.{stem}_rem"] = np.zeros((_SMALL_GATE_ROWS, stream), dtype=np.float32)
+        _small_layer_pairs(src, f"{prefix}layer.", gated=True, gdn=step % 4 < 2)
+    for coda in range(loop["coda_lora_layers"]):
+        _small_layer_pairs(src, f"coda.{coda}.", gated=False, gdn=coda % 4 < 2)
+
+    (tmp_path / "ckpt_final.json").write_text(json.dumps(_SMALL_CONFIG))
+    save_file(src, str(tmp_path / "ckpt_final.safetensors"))
+    return tmp_path
+
+
+def _small_projection(name: str):
+    from mlx import nn
+
+    emits, reads = _SMALL_WIDTHS[name]
+    return nn.Linear(reads, emits, bias=False)
+
+
+def _small_layers():
+    """A 10-layer qwen4_exp model carrying the width each adapter group lands in."""
+    from mlx import nn
+
+    class _Mix(nn.Module):
+        def __init__(self, names):
+            super().__init__()
+            for name in names:
+                setattr(self, name, _small_projection(name))
+
+    class _Expert(nn.Module):
+        def __init__(self):
+            super().__init__()
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                setattr(self, name, _small_projection(name))
+
+    class _Moe(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = _small_projection("gate")
+            self.shared_expert = _Expert()
+
+    class _Layer(nn.Module):
+        def __init__(self, *, gdn: bool):
+            super().__init__()
+            self.is_linear = gdn
+            self.linear_attn = _Mix(["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"]) if gdn else None
+            self.self_attn = None if gdn else _Mix(["q_proj", "k_proj", "v_proj", "o_proj"])
+            self.mlp = _Moe()
+
+    def adapted(group):
+        return _Layer(gdn=group % 4 < 2)
+
+    # Layer index -> adapter group, exactly as the host maps it: core by step,
+    # coda by index, and the prelude untouched.
+    loop = _SMALL_CONFIG["loop_config"]
+    layers = [_Layer(gdn=True) for _ in range(loop["core_start"])]
+    layers += [adapted(step) for step in range(loop["core_end"] - loop["core_start"])]
+    layers += [adapted(coda) for coda in range(loop["coda_lora_layers"])]
+    return layers
+
+
+def test_enabling_a_checkpoint_on_a_qwen4_exp_model_loads_and_measures_it(tmp_path):
+    """Given a checkpoint directory and a qwen4_exp model at the checkpoint's
+    widths, When the load path is enabled, Then the adapter is staged from the
+    real file and every LoRA is measured against the projection it writes, so a
+    staged slice that does not fit is refused here rather than at the first
+    forward."""
+    checkpoint = _write_small_checkpoint(tmp_path)
+    model = SimpleNamespace(
+        args=SimpleNamespace(model_type="qwen4_exp"),
+        layers=_small_layers(),
+    )
+    with (
+        patch("omlx.patches.qwen4_loop.forward_patch.apply_qwen4_loop_patch"),
+        patch("omlx.patches.qwen4_loop.lora_patch.apply_qwen4_lora_patch"),
+    ):
+        apply_qwen4_loop_adapter(
+            model,
+            SimpleNamespace(loop_adapter_enabled=True, loop_adapter_path=str(checkpoint)),
+        )
+
+    _config, schedule, weights = forward_patch._adapter_of(model)
+    assert set(weights.mixers) == {0, 1, 2, 3}
+    assert set(weights.core_loras) == {0, 1, 2, 3}
+    assert set(weights.coda_loras) == {0, 1}
+    assert len(weights.core_loras[0]) == 9
+    assert len(weights.coda_loras[0]) == 9
+    assert schedule.core_start == 4 and schedule.core_end == 8
+
+
+def test_the_same_checkpoint_stays_inert_while_the_flag_is_off(tmp_path):
+    """Given the same checkpoint and model, When the flag is off, Then nothing is
+    staged and neither patch is installed, so the stock forward still runs."""
+    checkpoint = _write_small_checkpoint(tmp_path)
+    model = SimpleNamespace(
+        args=SimpleNamespace(model_type="qwen4_exp"),
+        layers=_small_layers(),
+    )
+    apply_qwen4_loop_adapter(
+        model,
+        SimpleNamespace(loop_adapter_enabled=False, loop_adapter_path=str(checkpoint)),
+    )
+    assert forward_patch._adapter_of(model) is None
+    assert forward_patch.is_forward_patch_applied() is False
