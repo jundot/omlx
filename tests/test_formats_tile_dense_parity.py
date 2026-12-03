@@ -1468,6 +1468,8 @@ def _rows_17_24_shapes():
 def _wide_window_top(n, k, bits, group):
     """The last row MLX runs qmv_wide for this shape on the host chip."""
     arch = linear._metal_architecture() or ""
+    if not arch.startswith("applegpu_"):
+        arch = "applegpu_g17s" if linear._nax_host() else "applegpu_g15d"
     top = 16
     for rows in range(17, 65):
         folded = mlx_traversal(rows, n, k, group, arch, bits=bits)

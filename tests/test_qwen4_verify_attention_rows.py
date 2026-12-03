@@ -285,7 +285,7 @@ def _check_selection_masks(
             mx.pad(serial_mask, [(0, 0), (0, 0), (0, 0), (0, key_len - width)])
         )
     if mismatched:
-        assert (nax_available or _PARAVIRTUAL_GPU) and rows >= 7, (rows, mismatched)
+        assert nax_available and rows >= 7, (rows, mismatched)
         assert mismatched <= 0.04 * selected_tokens, (mismatched, selected_tokens)
     return mismatched, padded_serial
 
@@ -343,7 +343,7 @@ def test_masked_verify_rows_equal_serial_decode_steps(
             serial_selections,
             rows,
             rows * attn.indexer.block_topk * attn.indexer.compress_ratio,
-            is_nax_available(),
+            is_nax_available() or _PARAVIRTUAL_GPU,
         )
         if mismatched == 0:
             assert _close(verified, serial)

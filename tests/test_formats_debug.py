@@ -867,11 +867,23 @@ def _has_xcrun_metal() -> bool:
     return proc.returncode == 0
 
 
+def _xcrun_metal_std() -> str:
+    proc = subprocess.run(
+        ["xcrun", "-sdk", "macosx", "metal", "-x", "metal", "-std=metal4.0", "-E", "-"],
+        input="",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return "metal4.0" if proc.returncode == 0 else "metal3.2"
+
+
 @pytest.mark.skipif(
     not _has_xcrun_metal(),
     reason="requires xcrun -sdk macosx metal toolchain",
 )
 def test_dump_metal_standalone_compiles_with_xcrun_metal(tmp_path):
+    metal_std = _xcrun_metal_std()
     dense = debug.make_layer("affine", bits=4, group_size=64, k=256, n=256)
     switch = debug.make_layer("affine", bits=4, group_size=64, k=256, n=256, experts=4)
     cases = [
@@ -900,7 +912,7 @@ def test_dump_metal_standalone_compiles_with_xcrun_metal(tmp_path):
                 "metal",
                 "-x",
                 "metal",
-                "-std=metal4.0",
+                f"-std={metal_std}",
                 "-c",
                 str(src_file),
                 "-o",

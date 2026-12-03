@@ -23,6 +23,19 @@ from omlx.patches.format_load import loading
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
 
+@pytest.fixture(autouse=True)
+def _recognized_chip():
+    from omlx.formats import tile_dense, tuning
+
+    if tile_dense._chip_recognized(tuning.current_chip()):
+        yield
+        return
+    chip = "applegpu_g17s_c40" if linear._nax_host() else "applegpu_g15d_c80"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tuning, "current_chip", lambda: chip)
+        yield
+
+
 @pytest.fixture
 def build_layer(tmp_path, monkeypatch):
     from omlx.patches import format_load

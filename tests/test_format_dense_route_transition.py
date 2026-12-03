@@ -62,6 +62,11 @@ def _one_expert(layer, x):
 def test_one_layer_reuses_its_schedule_routes_across_requests(
     mode, schedule, tmp_path, monkeypatch
 ):
+    from omlx.formats import tuning
+
+    if not tile_dense._chip_recognized(tuning.current_chip()):
+        chip = "applegpu_g17s_c40" if linear._nax_host() else "applegpu_g15d_c80"
+        monkeypatch.setattr(tuning, "current_chip", lambda: chip)
     build = _builder(tmp_path)
 
     def make_layer():
