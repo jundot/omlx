@@ -1194,6 +1194,20 @@ def test_requests_verified_together_match_their_own_decode(overrides):
 
 
 @_needs_sparse_kernels
+@pytest.mark.parametrize("heads", [32, 64])
+def test_index_scores_kernel_has_the_bits_of_the_dense_chain(heads):
+    mx.random.seed(heads)
+    size, older = 4301, 4173
+    dots = mx.random.normal((1, heads, 1, size + 3))
+    dots = mx.where(mx.random.uniform(shape=dots.shape) < 0.5, -mx.abs(dots), dots)
+    dots = dots.astype(mx.bfloat16)
+    weights = 0.01 * mx.random.normal((1, heads))
+    chain = language._index_scores(dots, weights[..., None, None])[0, 0, :, :size]
+    expected = mx.where(mx.arange(size) < older, chain, -mx.inf)
+    scores = language.kernels.index_scores(dots, weights, size, older)
+    assert mx.array_equal(scores.view(mx.uint32), expected.view(mx.uint32)).item()
+
+
 def test_mla_verify_rows_match_their_decode_at_real_shape():
     mx.random.seed(4)
     attn = _real_shape_layer(MLAAttention(ModelConfig()))

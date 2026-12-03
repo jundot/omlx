@@ -235,6 +235,33 @@ _VHA_SOURCE = r"""
   }
 """
 
+# mlx: sum over 32 or 64 heads adds heads h and h + 32 in lane h, then the lanes
+# pairwise; a fused multiply-add would round differently, so contraction is off.
+_INDEX_HEADER = "#pragma clang fp contract(off)\n"
+
+_INDEX_SOURCE = r"""
+  const uint n = thread_position_in_grid.x;
+  if (n >= older[0]) {
+    scores[n] = -INFINITY;
+    return;
+  }
+  const size_t total = dots_shape[3];
+  float lane[32];
+  for (int l = 0; l < 32; l++) {
+    lane[l] = 0.0f;
+  }
+  for (int h = 0; h < HEADS; h++) {
+    const float dot = max(float(dots[size_t(h) * total + n]), 0.0f);
+    lane[h % 32] += dot * weights[h];
+  }
+  for (int width = 32; width > 1; width /= 2) {
+    for (int l = 0; l < width / 2; l++) {
+      lane[l] = lane[2 * l] + lane[2 * l + 1];
+    }
+  }
+  scores[n] = lane[0];
+"""
+
 SITU = Activation(
     name="ernie_situ",
     source=r"""
@@ -296,6 +323,17 @@ def _vha_kernel():
         input_names=["o", "mix"],
         output_names=["out"],
         source=_VHA_SOURCE,
+    )
+
+
+@cache
+def _index_kernel():
+    return mx.fast.metal_kernel(
+        name="ernie_index_scores",
+        input_names=["dots", "weights", "older"],
+        output_names=["scores"],
+        header=_INDEX_HEADER,
+        source=_INDEX_SOURCE,
     )
 
 
@@ -397,3 +435,17 @@ def route(x, weight, weight_1, bias, routed_scale, top_k, normalize):
         output_shapes=[(rows, top_k), (rows, top_k)],
         output_dtypes=[mx.uint32, mx.float32],
     )
+
+
+def index_scores(dots, weights, size, older):
+    heads = dots.shape[1]
+    if heads not in (32, 64):
+        return None
+    return _index_kernel()(
+        inputs=[dots, weights, mx.array([older], dtype=mx.uint32)],
+        template=[("HEADS", heads)],
+        grid=(size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, size)],
+        output_dtypes=[mx.float32],
+    )[0]

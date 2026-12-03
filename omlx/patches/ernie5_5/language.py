@@ -670,7 +670,7 @@ class Indexer(nn.Module):
         length, total = q.shape[2], k.shape[2]
         start = total - length
         keys = k.swapaxes(-1, -2)
-        weights = weights.transpose(0, 2, 1)[..., None]
+        columns = weights.transpose(0, 2, 1)[..., None]
         rows = []
         for r in range(length):
             size = start + r + 1
@@ -678,11 +678,15 @@ class Indexer(nn.Module):
                 ids = mx.arange(size)
             else:
                 dots = mx.contiguous(q[:, :, r : r + 1]) @ keys
-                scores = _index_scores(dots, weights[:, :, r : r + 1])[0, 0, :, :size]
-                valid = mx.arange(size) <= size - 1 - self.window
+                older = size - self.window
+                ranked = kernels.index_scores(dots, weights[:, r], size, older)
+                if ranked is None:
+                    scores = _index_scores(dots, columns[:, :, r : r + 1])
+                    ranked = mx.where(
+                        mx.arange(size) < older, scores[0, 0, :, :size], -mx.inf
+                    )
                 if visible is not None:
-                    valid = valid & visible[:size]
-                ranked = mx.where(valid, scores, -mx.inf)
+                    ranked = mx.where(visible[:size], ranked, -mx.inf)
                 top = mx.argpartition(-ranked, kth=self.topk - 1, axis=-1)
                 recent = mx.arange(size - self.window, size)
                 ids = mx.concatenate([top[0, : self.topk], recent])
