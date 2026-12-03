@@ -599,6 +599,58 @@ class TestPagedCacheManager:
         assert manager.free_block_queue.num_free_blocks == queue_before + 1
         assert block.next_free_block is not None
 
+    def test_allocate_reclaims_released_blocks_at_max(self):
+        """Released-for-eviction blocks are reclaimed when the pool is full.
+
+        release_for_eviction() keeps zero-ref blocks in allocated_blocks;
+        without a reclaim step allocation fails at max_blocks even though
+        reusable metadata remains (#5735).
+        """
+        manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
+
+        blocks = [manager.allocate_block() for _ in range(7)]
+        assert manager.free_block_queue.num_free_blocks == 0
+        released = manager.release_for_eviction([b.block_id for b in blocks[:3]])
+        assert released == 3
+
+        block = manager.allocate_block()
+        assert block is not None
+        assert block.block_id in {b.block_id for b in blocks[:3]}
+
+    def test_reclaim_evicts_least_recently_used_release(self):
+        """Reclaim takes the least recently used released block first."""
+        manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
+
+        blocks = [manager.allocate_block() for _ in range(7)]
+        blocks[0].last_access = 1.0
+        blocks[1].last_access = 2.0
+        manager.release_for_eviction([blocks[0].block_id, blocks[1].block_id])
+
+        block = manager.allocate_block()
+        assert block is not None
+        assert block.block_id == blocks[0].block_id
+        # The newer release is still tracked and findable.
+        assert blocks[1].block_id in manager.allocated_blocks
+
+    def test_allocate_fails_when_nothing_is_released(self):
+        """Occupied and pinned blocks are never reclaimed."""
+        manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
+
+        for _ in range(7):
+            assert manager.allocate_block() is not None
+        assert manager.allocate_block() is None
+
+    def test_get_new_blocks_reclaims_released_blocks(self):
+        """The multi-block path reclaims released blocks before raising."""
+        manager = PagedCacheManager(block_size=64, max_blocks=8, initial_blocks=8)
+
+        blocks = [manager.allocate_block() for _ in range(7)]
+        manager.release_for_eviction([b.block_id for b in blocks[:4]])
+
+        new_blocks = manager.get_new_blocks(3)
+        assert len(new_blocks) == 3
+        assert manager.free_block_queue.num_free_blocks == 0
+
     def test_increment_ref(self):
         """Test incrementing reference count."""
         manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)

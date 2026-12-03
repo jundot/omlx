@@ -660,6 +660,8 @@ class PagedCacheManager(CacheManager):
                 # Try to grow the block pool dynamically
                 grown = self._grow_blocks(min(256, self.max_blocks - self._current_allocated_count))
                 if grown == 0:
+                    self._reclaim_released_blocks(1)
+                if self.free_block_queue.num_free_blocks == 0:
                     logger.warning("Out of cache blocks (max reached)")
                     return None
 
@@ -698,6 +700,11 @@ class PagedCacheManager(CacheManager):
                 self._grow_blocks(needed + 128)  # Extra buffer for future allocations
 
             if num_blocks > self.free_block_queue.num_free_blocks:
+                self._reclaim_released_blocks(
+                    num_blocks - self.free_block_queue.num_free_blocks
+                )
+
+            if num_blocks > self.free_block_queue.num_free_blocks:
                 raise ValueError(
                     f"Cannot allocate {num_blocks} blocks, "
                     f"only {self.free_block_queue.num_free_blocks} available "
@@ -718,6 +725,30 @@ class PagedCacheManager(CacheManager):
             self.stats.free_blocks -= num_blocks
 
             return blocks
+
+    def _reclaim_released_blocks(self, needed: int) -> int:
+        """Evict released zero-ref blocks to refill the free queue.
+
+        release_for_eviction() leaves zero-ref blocks in allocated_blocks
+        so cache lookups can still find them; once the pool reaches
+        max_blocks they are the only reclaimable capacity (#5735). Evicts
+        least-recently-used first through evict_block_permanently() so the
+        hash index, ref guards and stats stay consistent. Occupied blocks
+        (ref_count > 0) are never touched.
+
+        Caller holds self._lock.
+        """
+        candidates = [
+            block
+            for block in self.allocated_blocks.values()
+            if not block.is_null and block.ref_count == 0
+        ]
+        candidates.sort(key=lambda block: block.last_access)
+        freed = 0
+        for block in candidates[:needed]:
+            if self.evict_block_permanently(block.block_id):
+                freed += 1
+        return freed
 
     def _notify_hash_dropped(self, block_hash: BlockHash | None) -> None:
         """Fire on_block_hash_dropped once a hash maps to no block at all.
