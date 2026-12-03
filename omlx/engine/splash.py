@@ -179,6 +179,10 @@ _LATER_SYSTEM_SUPPORT = {"native": True, "patched": True, "unsupported": False}
 # Splash's reasoning levels, and the oMLX spellings that map onto them.
 _SPLASH_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_ALIASES = {"off": "none", "moderate": "medium", "maximum": "max"}
+# Template variables stream_chat already maps onto Splash's request fields.
+_SPLASH_REQUEST_FIELDS = frozenset(
+    {"enable_thinking", "reasoning_effort", "preserve_thinking"}
+)
 
 # The text_config fields that identify each architecture Splash serves.
 SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
@@ -1766,6 +1770,13 @@ class SplashEngine(BaseEngine):
         preserve = template_kwargs.get("preserve_thinking")
         if isinstance(preserve, bool):
             body["preserve_thinking"] = preserve
+        variables = {
+            key: value
+            for key, value in template_kwargs.items()
+            if key not in _SPLASH_REQUEST_FIELDS
+        }
+        if variables:
+            body["chat_template_kwargs"] = variables
         async for output in self._stream(body, kwargs.get("_request_id")):
             yield output
 
