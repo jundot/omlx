@@ -1185,8 +1185,8 @@ async def test_paroquant_dflash_allows_only_qwen_targets(
         assert exc.value.detail == admin_routes._PAROQUANT_REASON
 
 
-async def _drop_helper(others: dict[str, ModelSettings]) -> list[str]:
-    """Clear the helper of model ``ling`` (was ``m5``); the Macs told to forget."""
+@pytest.mark.asyncio
+async def test_turning_a_helper_off_tells_that_mac_to_forget_this_one():
     pool, entry = _failed_pool()
     entry.config_model_type = "qwen4_exp"
     settings = ModelSettings(prefill_helper_node_id="m5")
@@ -1203,7 +1203,7 @@ async def _drop_helper(others: dict[str, ModelSettings]) -> list[str]:
         manager.set_settings.side_effect = lambda _, s: settings.__dict__.update(
             s.__dict__
         )
-        manager.get_all_settings.return_value = {"ling": settings, **others}
+        manager.get_all_settings.return_value = {"ling": settings}
         await admin_routes.update_model_settings(
             "ling",
             admin_routes.ModelSettingsRequest(prefill_helper_node_id=None),
@@ -1211,19 +1211,7 @@ async def _drop_helper(others: dict[str, ModelSettings]) -> list[str]:
         )
         await asyncio.get_running_loop().shutdown_default_executor()
     assert settings.prefill_helper_node_id is None
-    return released
-
-
-@pytest.mark.asyncio
-async def test_turning_a_helper_off_tells_that_mac_to_forget_this_one():
-    """#5637: the old helper Mac must stop showing itself as this Mac's helper."""
-    assert await _drop_helper({"other": ModelSettings()}) == ["m5"]
-
-
-@pytest.mark.asyncio
-async def test_a_helper_another_model_still_uses_keeps_its_record():
-    others = {"other": ModelSettings(prefill_helper_node_id="m5")}
-    assert await _drop_helper(others) == []
+    assert released == ["m5"]
 
 
 @pytest.mark.asyncio

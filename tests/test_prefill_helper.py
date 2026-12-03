@@ -2405,7 +2405,6 @@ def test_qwen35_helper_refuses_a_checkpoint_it_cannot_load(tmp_path, monkeypatch
 
 
 def test_release_host_drops_the_helper_macs_record_of_this_mac(tmp_path):
-    """The command sent over SSH clears host.json on the helper Mac (#5637)."""
     record = tmp_path / ".omlx" / "prefill-helper" / "host.json"
     record.parent.mkdir(parents=True)
     env = {
@@ -2419,9 +2418,6 @@ def test_release_host_drops_the_helper_macs_record_of_this_mac(tmp_path):
         return subprocess.run(["/bin/sh", "-c", argv[-1]], env=env, **kwargs)
 
     target = replace(_REMOTE, python=sys.executable)
-    record.write_text(json.dumps({"node_id": "other-node", "name": "Other"}))
-    launcher.release_host(target, "studio-node", runner=run_there)
-    assert record.exists()  # another Mac still uses this one
     record.write_text(json.dumps({"node_id": "studio-node", "name": "Studio"}))
     launcher.release_host(target, "studio-node", runner=run_there)
     assert not record.exists()

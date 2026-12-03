@@ -242,18 +242,14 @@ def remote_info(
         raise LaunchError(f"oMLX is not installed on {target.name}.") from None
 
 
-_FORGET = (
-    "import sys, omlx.prefill_helper.lending as L; L.forget_host(sys.argv[1])"
-)
+_FORGET = "import sys, omlx.prefill_helper.lending as L; L.forget_host(sys.argv[1])"
 
 
 def release_host(
     target: HelperTarget, host_node_id: str, *, runner: Runner = subprocess.run
 ) -> None:
     """Tell the helper Mac that the Mac *host_node_id* no longer uses it."""
-    command = (
-        f"{target.python} -c {shlex.quote(_FORGET)} {shlex.quote(host_node_id)}"
-    )
+    command = f"{target.python} -c {shlex.quote(_FORGET)} {shlex.quote(host_node_id)}"
     result = _ssh(target.ssh_target, command, runner=runner)
     if result.returncode != 0:
         raise LaunchError(f"{target.name} kept this Mac as its host.")

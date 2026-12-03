@@ -79,6 +79,7 @@ from ..model_profiles import (
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
     ModelSettings,
+    ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
     lora_adapter_conflict,
@@ -3069,9 +3070,9 @@ async def reload_models(is_admin: bool = Depends(require_admin)):
     raise HTTPException(status_code=500, detail=message)
 
 
-def _release_unused_helper(settings_manager: Any, node_id: str | None) -> None:
-    """Let a Mac no model here uses as its helper any more drop its record of
-    this Mac, so its Cluster page stops showing it as a Prefill Accelerator."""
+def _release_unused_helper(
+    settings_manager: ModelSettingsManager, node_id: str | None
+) -> None:
     if node_id is None or any(
         s.prefill_helper_node_id == node_id
         for s in settings_manager.get_all_settings().values()
@@ -3267,8 +3268,6 @@ async def update_model_settings(
         current_settings.prefill_helper_node_id = (
             (request.prefill_helper_node_id or None) if supported else None
         )
-        if dropped_helper == current_settings.prefill_helper_node_id:
-            dropped_helper = None
     if "prefill_helper_layers" in sent:
         layers = request.prefill_helper_layers
         if layers is not None and layers < 1:
