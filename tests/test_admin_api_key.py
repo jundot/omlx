@@ -91,6 +91,7 @@ class TestListModelsSettings:
             "models": [
                 {
                     "id": "test-model",
+                    "model_path": "/models/test-model",
                     "loaded": True,
                     "estimated_size": 1000,
                     "engine_type": "batched",

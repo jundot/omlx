@@ -2292,18 +2292,26 @@ class EnginePool:
             self._splash_draft_candidates(model_settings),
         )
 
-    def _splash_sizing_context(
-        self, entry: EngineEntry, model_settings: object | None, target: SplashTarget
+    def _configured_context_window(
+        self, entry: EngineEntry, model_settings: object | None
     ) -> int | None:
-        # The context the server would accept (get_max_context_window).
+        # The context the server would accept (_configured_max_context_window).
         configured = getattr(model_settings, "max_context_window", None)
         if configured:
-            return min(int(configured), target.max_context)
+            return int(configured)
         native = entry.model_context_length
         policy = get_global_settings().sampling.max_context_window_policy
         if native:
-            return min(native, policy or native, target.max_context)
+            return min(native, policy or native)
         return native
+
+    def _splash_sizing_context(
+        self, entry: EngineEntry, model_settings: object | None, target: SplashTarget
+    ) -> int | None:
+        context = self._configured_context_window(entry, model_settings)
+        if context:
+            return min(context, target.max_context)
+        return context
 
     def _measure_memory_fit(self, entry: EngineEntry) -> int | None:
         """Longest cold prompt the prefill memory guard admits for this model.
@@ -2345,7 +2353,7 @@ class EnginePool:
         if fit is None:
             return
         try:
-            window = self._splash_sizing_context(entry, model_settings)
+            window = self._configured_context_window(entry, model_settings)
             if not window:
                 window = get_global_settings().sampling.max_context_window
         except Exception:

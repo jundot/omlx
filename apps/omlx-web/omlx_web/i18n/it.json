@@ -1332,6 +1332,7 @@
   "modal.model_settings.model_type_auto": "Rilevamento automatico",
   "modal.model_settings.max_context_window": "Finestra di contesto",
   "modal.model_settings.max_context_window_hint": "Imposta la dimensione totale del contesto gestibile dal modello. I prompt più lunghi vengono rifiutati.",
+  "modal.model_settings.max_context_window_memory_warning": "Only about {tokens} tokens fit in memory right now.",
   "modal.model_settings.embedding_context_window_hint": "Gli input più lunghi vengono troncati a questa lunghezza quando una richiesta non imposta max_length.",
   "modal.model_settings.reranker_context_window_hint": "Usato quando una richiesta non imposta max_length. I reranker Jina leggono i documenti insieme fino a questo numero di token, gli altri reranker tagliano ogni coppia query-documento a questa lunghezza.",
   "modal.model_settings.max_tokens": "Token massimi",

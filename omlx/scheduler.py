@@ -13707,6 +13707,7 @@ class Scheduler:
             self._current_usage_bytes(refresh_mlx_active=False) - evictable_bytes,
         )
         admission_limit = self._admission_limit_bytes()
+        hot_cache_credit = self._releasable_hot_cache_credit(0)
 
         def estimate(num_prompt_tokens: int) -> _AdmissionEstimate | None:
             return self._admission_estimate(
@@ -13719,7 +13720,6 @@ class Scheduler:
             est = estimate(num_prompt_tokens)
             if est is None:
                 return True
-            hot_cache_credit = self._releasable_hot_cache_credit(est.kv_exact)
             if est.estimated - hot_cache_credit > admission_limit:
                 return False
             rejection = self._preflight_safety_rejection(
