@@ -24,6 +24,7 @@ _OQ_DRAFT_PREFIX = "language_model." + _DRAFT_PREFIX
 _BF16_MODULES = ("kv_b_proj",)
 _FP8_BLOCK = 128
 _MX_GROUP = 32
+_E8M0_MIN_F32_BITS = 0x400000
 
 
 def repack(weight, scale):
@@ -36,13 +37,12 @@ def repack(weight, scale):
     """
     if weight.dtype == mx.int8:
         return weight.view(mx.uint32), scale, mx.array(True)
-    # Read the exponent bits: Metal's fast log2 is 1 ULP off on some powers of two.
     bits = scale.view(mx.uint32)
     biased = bits >> 23
     normal = ((bits & 0x7FFFFF) == 0) & (biased >= 1) & (biased <= 254)
-    ok = mx.all(normal | (bits == 0x400000))  # 0x400000 is 2**-127, E8M0 code 0
+    ok = mx.all(normal | (bits == _E8M0_MIN_F32_BITS))
     rows, cols = weight.shape
-    scales = mx.where(normal, biased, 0).astype(mx.uint8)
+    scales = biased.astype(mx.uint8)
     scales = mx.repeat(scales, _FP8_BLOCK, axis=0)[:rows]
     scales = mx.repeat(scales, _FP8_BLOCK // _MX_GROUP, axis=1)
     return weight.view(mx.uint32), scales[:, : cols // _MX_GROUP], ok
