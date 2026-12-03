@@ -822,21 +822,21 @@ class OffloadSwitchGLU(nn.Module):
         return out.squeeze(-2)
 
     def _forward_expert_major(
-        self, flat_x: mx.array, ids: list[int], k: int, do_sort: bool
+        self, flat_x: mx.array, ids: list[int], k: int
     ) -> mx.array:
         """Over-capacity prefill: chunk the routes on expert boundaries.
 
         ``ids[t * k + j]`` is the expert of token ``t``'s ``j``-th route. The
-        routes are sorted by expert, resident experts first, and cut into
+        routes are sorted by expert id, and cut into
         chunks of up to ``capacity`` distinct experts (see
         :func:`_expert_route_chunks`), the same shape as the DeepSeek V4.1
         adapter's sorted prefill: each expert is installed at most once per call
         (the token-chunked path re-fetched an expert in every chunk that
         touched it, evicting on the way). Routes within a chunk are
         independent — the cross-expert weighted sum happens in the caller —
-        so the chunk runs with one expert index per route, under the kernel
-        the resident model would choose for the whole call (sorted at or
-        above the stock threshold, else unsorted), and the outputs are put
+        so the chunk runs with one expert index per route, always under the
+        unsorted kernel (the sorted kernel's slot-value grouping is
+        residency-dependent), and the outputs are put
         back in route order once at the end. Each chunk is evaluated before
         the next is built, which bounds the prefill transient. The next
         chunk's first reads start before that eval; their slot writes wait.
@@ -878,14 +878,13 @@ class OffloadSwitchGLU(nn.Module):
                 slots = slots.reshape(-1, 1)
                 t_idx = mx.array(token_ids, dtype=mx.int32)
                 xe = mx.expand_dims(mx.take(flat_x, t_idx, axis=0), (-2, -3))
-                inv = None
-                if do_sort:
-                    xe, slots, inv = _gather_sort(xe, slots)
-                up = c.qmm("up_proj", xe, slots, do_sort)
-                gate = c.qmm("gate_proj", xe, slots, do_sort)
-                o = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
-                if do_sort:
-                    o = _scatter_unsort(o, inv, (padded_routes, 1))
+                # Unsorted kernel only: the sorted kernel needs indices grouped
+                # by slot value, and slot assignment is residency-dependent, so
+                # a slot sort would leak residency into the batch order. The
+                # unsorted kernel's per-row output does not depend on order.
+                up = c.qmm("up_proj", xe, slots, False)
+                gate = c.qmm("gate_proj", xe, slots, False)
+                o = c.qmm("down_proj", self.activation(up, gate), slots, False)
                 o = o.squeeze(-2)[:n_routes, 0, :]
                 if n + 1 < len(chunks):
                     s1, e1 = chunks[n + 1]
@@ -921,9 +920,9 @@ class OffloadSwitchGLU(nn.Module):
         if len(set(ids)) <= c.floor:
             return self._forward(x, indices)
         flat_x = x.reshape(-1, x.shape[-1])
-        # Mirror the stock SwitchGLU's sort rule for the call as a whole, so
-        # every chunk runs the kernel the resident model would have used.
-        out = self._forward_expert_major(flat_x, ids, k, indices.size >= 64)
+        # Every chunk runs the unsorted kernel: the sorted kernel groups by
+        # slot value, and slot assignment is residency-dependent.
+        out = self._forward_expert_major(flat_x, ids, k)
         return out.reshape(indices.shape + (x.shape[-1],))
 
 
