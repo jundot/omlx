@@ -549,6 +549,19 @@ def test_resumed_prefill_keeps_its_first_preparation():
     assert drafter._rows[2].end == 6
 
 
+def test_a_quantized_kept_context_restores_on_a_cache_hit(monkeypatch):
+    monkeypatch.setattr(dd.drafter, "_KEPT_QUANT_GROUP_SIZE", HIDDEN)
+    tokens = list(range(50, 70))
+    drafter = _tiny_drafter()
+    drafter.seed_request("a", _captured(10, seed=11), position=0)
+    drafter.bind_uid("a", 1)
+    _draft_one(drafter, 1, _captured(1, seed=12), 5)
+    drafter.release([1])
+    drafter.release_request("a", tokens)
+
+    assert drafter.prepare_request("b", tokens, 4) == 4
+
+
 def test_fully_cached_prompt_binds_at_its_cached_position():
     """With every prompt token but the last cached and no kept context, the
     row still starts at the cached position, so it can be kept later."""
