@@ -238,6 +238,32 @@ def test_openjev_calibration_and_confidence():
     z = math.log(0.9 / 0.1) / openjev.NOUL_TEMPERATURE
     assert openjev.noul_probability(0.9) == pytest.approx(1 / (1 + math.exp(-z)))
     assert openjev.noul_probability(1.0) < 1.0
+
+
+@pytest.mark.parametrize(
+    "model_path",
+    [
+        "OpenJev-Flash-9B",
+        "openjev/OpenJev-Flash-9B",
+        "models--openjev--OpenJev-Flash-9B/snapshots/abc123",
+    ],
+)
+def test_openjev_flash_9b_uses_its_serving_calibration(model_path):
+    """Flash 9B ships its own serving-guide values, not the 27B defaults."""
+    readout_t, noul_t, noul_bias = openjev.calibration_for(model_path)
+    assert (readout_t, noul_t, noul_bias) == (1.07, 1.074766, 0.0)
+
+
+def test_openjev_unknown_release_keeps_27b_calibration():
+    assert openjev.calibration_for("openjev/OpenJev-27B") == (
+        openjev.READOUT_TEMPERATURE,
+        openjev.NOUL_TEMPERATURE,
+        openjev.NOUL_BIAS,
+    )
+    z = math.log(0.9 / 0.1) / 1.074766
+    assert openjev.noul_probability(0.9, 1.074766, 0.0) == pytest.approx(
+        1 / (1 + math.exp(-z))
+    )
     assert openjev.choice_confidence([0.5, 0.5]) == 0.0
     assert openjev.choice_confidence([1.0, 0.0, 0.0]) == 1.0
     assert openjev.score_confidence([0.0, 1.0, 0.0]) == 1.0
