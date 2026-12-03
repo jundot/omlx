@@ -3,8 +3,7 @@
 model without an adapter and a T=1 model are bit-identical to the stock trunk, a
 T=2 plan whose gates, entry weights and LoRA inputs are zero is bit-identical to
 that T=1 run, an adapter tensor reaches the stream only where its core step or
-coda index applies, the cache state a pass consumed is restored before the next
-pass starts, and the router LoRA reaches the scores ahead of top-k. Pure MLX
+coda index applies, each pass has its own cache, and the router LoRA reaches the scores ahead of top-k. Pure MLX
 against the vendored trunk with stub layers; no checkpoint, no GPU.
 """
 
@@ -385,7 +384,6 @@ def _core_loras(seed: int, gate_rows: int = CORE_COUNT) -> dict:
             lora_b=random((out, RANK)).astype(np.float32) * 0.1,
             pass_delta=_zs(gate_rows, RANK),
             rem_delta=_zs(gate_rows, RANK),
-            gdn_reorder=False,
         )
 
     return _slot(SLOT_WIDTHS, pair)
@@ -398,7 +396,6 @@ def _coda_loras(seed: int) -> dict:
         return CodaLoRA(
             lora_a=_zs(RANK, PROJECTION_INPUTS[name]),
             b_eff=random((out, RANK)).astype(np.float32) * 0.1,
-            gdn_reorder=False,
         )
 
     return _slot(SLOT_WIDTHS, pair)
@@ -459,7 +456,7 @@ def _run(model, inputs, passes: int, adapter: LoopAdapterWeights | None = None):
     Reachability tests re-stage tensors on the adapter they published, so they pass
     the same one in again; a fresh adapter would replace what they wrote.
     """
-    caches = [FakeCache() for _ in model.layers]
+    caches = [FakeCache() for _ in range(LoopSchedule(_config(passes)).applications)]
     if adapter is None:
         adapter = _install(model, passes)
     return model(inputs, cache=caches), caches, adapter
@@ -489,7 +486,6 @@ def _write_lora(
         lora_b=pair.lora_b,
         pass_delta=pair.pass_delta if pass_row is None else _gated_row(pair.pass_delta, pass_row),
         rem_delta=pair.rem_delta if rem_row is None else _gated_row(pair.rem_delta, rem_row),
-        gdn_reorder=pair.gdn_reorder,
     )
 
 
@@ -502,7 +498,7 @@ def _write_gate(rows: np.ndarray, row: int, value: float = 1.0) -> np.ndarray:
 def _write_coda(slot: dict, key: str, b_eff: np.ndarray) -> None:
     pair = slot[key]
     slot[key] = CodaLoRA(
-        lora_a=pair.lora_a, b_eff=pair.b_eff + b_eff, gdn_reorder=pair.gdn_reorder
+        lora_a=pair.lora_a, b_eff=pair.b_eff + b_eff
     )
 
 
@@ -671,41 +667,81 @@ def test_the_workspace_entry_of_a_repeated_pass_reaches_the_stream(model, inputs
     # Only g_mix gates the entry's low-rank contribution, so a live entry projection
     # reaches the stream exactly when a repeated pass reads that gate row.
     _, _, adapter = _run(model, inputs, 2)
-    _stage_entry(adapter, 1)
+    _stage_entry(adapter, 0)
     assert _run(model, inputs, 2, adapter)[0].tolist() != plain
 
 
-def test_the_unrepeated_workspace_row_of_the_first_pass_is_never_read(model, inputs):
+def test_given_two_workspace_rows_when_only_one_pass_repeats_then_row_one_is_unused(
+    model, inputs
+):
     plain = _run(model, inputs, 1)[0].tolist()
-    # Pass 0 runs no workspace entry at all, so its row of a T-long gate can hold
-    # anything without reaching the stream.
     _, _, adapter = _run(model, inputs, 2)
-    _stage_entry(adapter, 0)
-    adapter.workspace["g_mix_pass"] = _write_gate(adapter.workspace["g_mix_pass"], 0, 4.0)
+    _stage_entry(adapter, 1)
     assert _run(model, inputs, 2, adapter)[0].tolist() == plain
+
+
+def test_given_a_live_adapter_when_writes_are_deferred_then_the_output_matches_eager_writes(
+    model, inputs, monkeypatch
+):
+    mix = _HC.__call__
+
+    def layer(self, h, tokens, mask, cache, position_ids, *, write, defer_write, **kwargs):
+        if write is not None:
+            h = lang._hc_write(h, *write)
+        branch = h * 0.125
+        gate = mx.ones((*h.shape[:-1], 1))
+        if defer_write:
+            return h, branch, gate
+        return lang._hc_write(h, branch, gate)
+
+    def mixer(self, h, *, target_verify=False, write=None):
+        if write is None:
+            return mix(self, h, target_verify=target_verify)
+        residual = lang._hc_write(h, *write)
+        return mix(self, residual, target_verify=target_verify), residual
+
+    monkeypatch.setattr(_Layer, "__call__", layer)
+    monkeypatch.setattr(_HC, "__call__", mixer)
+    adapter = _install(model, 2)
+    _stage_entry(adapter, 0)
+    eager = _run(model, inputs, 2, adapter)[0].tolist()
+    monkeypatch.setattr(lang.hc_fused, "write_enabled", lambda: True)
+    assert _run(model, inputs, 2, adapter)[0].tolist() == eager
 
 
 # -- cache isolation between passes --------------------------------------------
 
 
-def test_a_pass_restores_the_core_caches_before_it_reuses_them(model, inputs):
-    _, caches, _ = _run(model, inputs, 2)
-    core = slice(CORE_START, CORE_END)
-    core_layers = set(range(CORE_START, CORE_END))
-    # The second pass reads the state its snapshot holds for every core cache,
-    # and no cache outside the core span is ever read.
-    assert [cache.reads for cache in caches][core] == [1] * CORE_COUNT
-    assert [
-        cache.reads for index, cache in enumerate(caches) if index not in core_layers
-    ] == [0] * (WEIGHT_LAYERS - CORE_COUNT)
-    # Every pass before the last is preceded by a restore of all four core caches,
-    # so a T-long run performs (T - 1) * CORE_COUNT writes for them.
-    assert [cache.writes for cache in caches][core] == [4] * CORE_COUNT
+def test_given_two_passes_when_verify_rejects_a_token_then_each_pass_keeps_its_own_prefix(
+    model, inputs, monkeypatch
+):
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
 
+    apply = _Layer.__call__
+    pass_inputs = iter((1, 10, 100, 1000))
 
-def test_the_final_stream_ignores_the_state_a_restored_cache_held(model, inputs):
-    plain = _run(model, inputs, 1)[0].tolist()
-    assert _run(model, inputs, 2)[0].tolist() == plain
+    def record(self, h, tokens, mask, cache, position_ids, **kwargs):
+        if self is model.layers[CORE_START]:
+            seed = next(pass_inputs)
+            values = mx.cumsum(tokens * seed, axis=1)
+            if cache[1] is not None:
+                values = values + cache[1][:, None]
+            cache.record_speculative_states(1, values[:, :-1], values[:, -1])
+            cache[1] = values[:, -1]
+        return apply(self, h, tokens, mask, cache, position_ids, **kwargs)
+
+    monkeypatch.setattr(_Layer, "__call__", record)
+    _install(model, 2)
+    language_model = SimpleNamespace(model=model, layers=model.layers)
+    cache = lang.LanguageModel.make_cache(language_model)
+    model(inputs[:, :1], cache=cache)
+    transaction = start_speculative_cache(cache, 2)
+    model(inputs[:, 1:], cache=cache)
+    transaction.commit(1)
+
+    early = cache[WEIGHT_LAYERS]
+    final = cache[CORE_START]
+    assert (early[1].tolist(), final[1].tolist()) == ([201], [2010])
 
 
 # -- the published LoRA slot ---------------------------------------------------
@@ -720,7 +756,6 @@ def _pair(
         lora_b=random((out, RANK)).astype(np.float32) * 0.2,
         pass_delta=random((gate_rows, RANK)).astype(np.float32) * 0.1,
         rem_delta=random((gate_rows, RANK)).astype(np.float32) * 0.1,
-        gdn_reorder=False,
     )
 
 
@@ -806,12 +841,10 @@ def test_a_pair_reports_its_slice_width():
         lora_b=np.ones((WIDTH, RANK), dtype=np.float32),
         pass_delta=_zs(CORE_COUNT, RANK),
         rem_delta=_zs(CORE_COUNT, RANK),
-        gdn_reorder=False,
     )
     coda = CodaLoRA(
         lora_a=_zs(RANK, WIDTH),
         b_eff=np.ones((8, RANK), dtype=np.float32),
-        gdn_reorder=False,
     )
     assert slice_width(pair) == WIDTH
     assert slice_width(coda) == 8
@@ -823,7 +856,6 @@ def _core_pair_of(width: int) -> CoreLoRA:
         lora_b=np.ones((width, RANK), dtype=np.float32),
         pass_delta=_zs(CORE_COUNT, RANK),
         rem_delta=_zs(CORE_COUNT, RANK),
-        gdn_reorder=False,
     )
 
 
@@ -885,14 +917,15 @@ def _adjusted_scores(mlp, x) -> mx.array:
     """The router scores with the published slot's fold, recomputed by hand."""
     selected = active_loras(mlp)
     pair = selected.projections[ROUTER_KEY]
-    return _add_slice(mlp.gate(x), x, pair.lora_a, selected.b_eff(ROUTER_KEY))
+    with applications_retired():
+        scores = mlp.gate(x)
+    return _add_slice(scores, x, pair.lora_a, selected.b_eff(ROUTER_KEY))
 
 
 def _selected_experts(mlp, x) -> np.ndarray:
     """The routed ids the block selected, as its switch received them.
 
-    The block runs with its slot published, because routing the block call is what
-    puts the router delta ahead of the top-k.
+    The block runs with its slot published so the gate emits adjusted scores.
     """
     mlp(x)
     return mlp.switch_mlp.selected
@@ -913,7 +946,6 @@ def test_the_router_delta_decides_which_experts_the_block_selects():
             lora_b=pair.lora_b,
             pass_delta=pair.pass_delta,
             rem_delta=pair.rem_delta,
-            gdn_reorder=False,
         )
         select_application(layer, {ROUTER_KEY: pair}, ALPHA, 1, 2)
         gates = mx.softmax(_adjusted_scores(mlp, x), axis=-1, precise=True)
@@ -940,6 +972,34 @@ def test_a_block_without_a_router_slot_selects_as_the_stock_block():
     assert layer.mlp(x).tolist() == plain
 
 
+def test_given_router_and_shared_expert_loras_when_routing_then_both_deltas_apply():
+    layer = _wrap(_Layer(17))
+    mlp = layer.mlp
+    x = mx.array(_random(26)((1, 3, WIDTH)).astype(np.float32))
+    router = _pair(27, out=ROUTER_SLOTS)
+    shared = _pair(28, out=INTERMEDIATE)
+    select_application(layer, {ROUTER_KEY: router, "gate_proj": shared}, ALPHA, 1, 1)
+
+    selected = active_loras(mlp)
+    expert = mlp.shared_expert
+    scores = _adjusted_scores(mlp, x)
+    with applications_retired():
+        gates = mx.softmax(scores, axis=-1, precise=True)
+        routed_and_plain_shared = mlp._route(x, gates)
+        gate = _add_slice(expert.gate_proj(x), x, shared.lora_a, selected.b_eff("gate_proj"))
+        adapted_shared = expert.down_proj(nn.silu(gate) * expert.up_proj(x))
+        expected = routed_and_plain_shared + mlp._shared_expert_scale(x) * (
+            adapted_shared - expert(x)
+        )
+    np.testing.assert_allclose(np.array(mlp(x)), np.array(expected), rtol=1e-5, atol=1e-6)
+    with applications_retired():
+        verify_scores = lang._VERIFIER._linear(mlp.gate, x)
+    expected_scores = _add_slice(verify_scores, x, router.lora_a, selected.b_eff(ROUTER_KEY))
+    np.testing.assert_array_equal(
+        np.array(lang._VERIFIER._linear(mlp.gate, x)), np.array(expected_scores)
+    )
+
+
 def test_a_router_slot_wider_than_the_gate_is_refused():
     layer = _wrap(_Layer(17))
     x = mx.array(_random(27)((1, 3, WIDTH)).astype(np.float32))
@@ -959,7 +1019,7 @@ def test_a_coda_slot_reaches_only_the_coda_layers_it_was_staged_for(model, input
         _, _, adapter = _run(model, inputs, 2)
         width = GDN_WIDTHS["in_proj_qkv"]
         adapter.coda_loras[coda_index]["in_proj_qkv"] = CodaLoRA(
-            lora_a=_write((RANK, WIDTH)), b_eff=_write((width, RANK)), gdn_reorder=False
+            lora_a=_write((RANK, WIDTH)), b_eff=_write((width, RANK))
         )
         assert _run(model, inputs, 2, adapter)[0].tolist() != plain, f"coda {coda_index}"
     # The schedule hands a coda slot to the first coda layers only, so a layer

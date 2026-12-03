@@ -24,9 +24,8 @@ Three reference details are load-bearing:
 
 * MoE. The router LoRA is FP32 on the *scores*, applied between the router
   projection and the select kernel (``MoE.cpp:addRoutes`` calls ``adjustScores``
-  right after ``addGgufFloat``), so it feeds top-k and the score weights. oMLX
-  softmaxes inside the MoE block, so the wrapper replaces the *block* call, not
-  ``mlp.gate``, and adds the delta to raw scores before the stock softmax.
+  right after ``addGgufFloat``), so both the decoder and verifier add the delta
+  at the router projection before softmax.
 * Shared expert. oMLX scales it with a dedicated ``shared_expert_gate``, so
   ``mlp.gate`` emits ``num_experts`` routed slots and holds no shared slot to
   protect; ``addExtractSharedGate`` has no counterpart here by construction.
@@ -121,7 +120,7 @@ def clear_applications() -> None:
 
 def active_loras(module):
     """The slot for the weight layer that owns ``module``, or ``None`` when it has none."""
-    return _active.get(module._omlx_loop_owner_id)
+    return _active.get(getattr(module, "_omlx_loop_owner_id", None))
 
 
 @contextmanager
@@ -136,14 +135,14 @@ def applications_retired():
         _active.update(published)
 
 
-def _add_slice(output: mx.array, x: mx.array, a, b: mx.array) -> mx.array:
+def _add_slice(output: mx.array, x: mx.array, a, b: mx.array, *, dtype=None) -> mx.array:
     """``output += (x @ a^T) @ b^T`` over its whole width, in float32.
 
     ``a`` is ``[rank, in]`` and ``b`` ``[out, rank]``, pre-scaled by ``alpha/rank``
     and by the pass/remaining gate, as ``bEff`` is in the reference ABI.
     """
     delta = (x.astype(mx.float32) @ mx.array(a).astype(mx.float32).T) @ b.astype(mx.float32).T
-    return (output.astype(mx.float32) + delta).astype(output.dtype)
+    return (output.astype(mx.float32) + delta).astype(output.dtype if dtype is None else dtype)
 
 
 def _wrapper_class(module):
@@ -167,19 +166,14 @@ def _is_wrapped(module) -> bool:
 def _wrap_projection(module, name: str) -> None:
     """Wrap one projection so its output gains the slot's pair for that key."""
     projection = getattr(module, name)
-    # Re-stamp on every call: re-wrapping a layer re-points its projections.
-    projection._omlx_loop_owner_id = id(module)
+    projection._omlx_loop_owner_id = module._omlx_loop_owner_id
+    projection._omlx_loop_projection = name
     if _is_wrapped(projection):
         return
     stock_call = type(projection).__call__
 
     def __call__(self, x):
-        output = stock_call(self, x)
-        selected = active_loras(module)
-        if selected is None or name not in selected.projections:
-            return output
-        pair = selected.projections[name]
-        return _add_slice(output, x, pair.lora_a, selected.b_eff(name))
+        return add_projection_lora(self, x, stock_call(self, x))
 
     wrapper = _wrapper_class(projection)
     wrapper.__call__ = __call__
@@ -203,51 +197,21 @@ def _wrap_shared_expert(layer, mlp) -> None:
         _wrap_projection(expert, name)
 
 
-def _moe_after_gates(mlp, x: mx.array, gates: mx.array) -> mx.array:
-    """The stock MoE tail from its gate probabilities, minus the router call.
-
-    A copy of ``Qwen3_5MoeSparseMoeBlock.__call__`` from the first line after its
-    ``mx.softmax``: the router LoRA has to reach the scores, which the stock block
-    never exposes before it softmaxes them.
-    """
-    k = mlp.top_k
-    inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
-    inds = mx.stop_gradient(inds)
-    scores = mx.take_along_axis(gates, inds, axis=-1)
-    if mlp.norm_topk_prob:
-        scores = scores / scores.sum(axis=-1, keepdims=True)
-    y = mlp.switch_mlp(x, inds)
-    y = (y * scores[..., None]).sum(axis=-2)
-    shared_y = mlp.shared_expert(x)
-    return y + mlp._shared_expert_scale(x) * shared_y
-
-
-def _wrap_moe(layer, mlp) -> None:
-    """Wrap the MoE block so the router delta lands on the scores pre-softmax."""
-    mlp._omlx_loop_owner_id = id(layer)
-    if _is_wrapped(mlp):
-        return
-    stock_call = type(mlp).__call__
-
-    def __call__(self, x):
-        selected = active_loras(self)
-        if selected is None or ROUTER_PROJECTION not in selected.projections:
-            return stock_call(self, x)
-        pair = selected.projections[ROUTER_PROJECTION]
-        scores = self.gate(x)
+def add_projection_lora(projection, x: mx.array, output: mx.array) -> mx.array:
+    """Apply the current delta to a projection already evaluated by a kernel."""
+    selected = active_loras(projection)
+    if selected is None:
+        return output
+    name = projection._omlx_loop_projection
+    pair = selected.projections.get(name)
+    if pair is None:
+        return output
+    if name == ROUTER_PROJECTION:
         width = slice_width(pair)
-        if width != scores.shape[-1]:
-            raise ValueError(f"router LoRA is {width} wide but mlp.gate emits {scores.shape[-1]} slots")
-        scores = _add_slice(scores, x, pair.lora_a, selected.b_eff(ROUTER_PROJECTION))
-        with applications_retired():
-            # Only the router slot is re-applied here; the shared expert below
-            # still adds its own slices, so it is hidden and then run explicitly.
-            gates = mx.softmax(scores, axis=-1, precise=True)
-            return _moe_after_gates(self, x, gates)
-
-    wrapper = _wrapper_class(mlp)
-    wrapper.__call__ = __call__
-    mlp.__class__ = wrapper
+        if width != output.shape[-1]:
+            raise ValueError(f"router LoRA is {width} wide but mlp.gate emits {output.shape[-1]} slots")
+        return _add_slice(output, x, pair.lora_a, selected.b_eff(name), dtype=mx.float32)
+    return _add_slice(output, x, pair.lora_a, selected.b_eff(name))
 
 
 def _wrap_layer(layer) -> None:
@@ -255,8 +219,10 @@ def _wrap_layer(layer) -> None:
     if getattr(layer, "_omlx_loop_lora_wrapped", False):
         return
     _wrap_mixer(layer, layer["linear_attn"] if layer.is_linear else layer["self_attn"])
-    _wrap_moe(layer, layer["mlp"])
-    _wrap_shared_expert(layer, layer["mlp"])
+    mlp = layer["mlp"]
+    mlp._omlx_loop_owner_id = id(layer)
+    _wrap_projection(mlp, ROUTER_PROJECTION)
+    _wrap_shared_expert(layer, mlp)
     layer._omlx_loop_lora_wrapped = True
 
 

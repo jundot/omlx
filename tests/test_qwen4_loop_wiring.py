@@ -145,7 +145,6 @@ def test_a_staged_slot_wider_than_its_layer_projection_is_refused_before_the_for
         lora_b=np.ones((68, 4), dtype=np.float32),
         pass_delta=np.zeros((1, 4), dtype=np.float32),
         rem_delta=np.zeros((1, 4), dtype=np.float32),
-        gdn_reorder=False,
     )
     weights = SimpleNamespace(core_loras={0: {"out_proj": too_wide}}, coda_loras={})
     model = SimpleNamespace(
@@ -267,15 +266,16 @@ def test_a_checkpoint_directory_and_its_weights_file_are_the_same_adapter(tmp_pa
 
     weights = tmp_path / "ckpt_final.safetensors"
     weights.write_bytes(b"")
+    trunk = SimpleNamespace(layers=[])
     model = SimpleNamespace(
-        language_model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_exp")),
-        layers=[],
+        language_model=SimpleNamespace(
+            args=SimpleNamespace(model_type="qwen4_exp"), model=trunk
+        ),
     )
     config = LoopConfig(core_start=16, core_end=32, num_passes=2, coda_lora_layers=0)
     with (
         patch("omlx.patches.qwen4_loop.loader.load_loop_config", return_value=config) as load_config,
         patch("omlx.patches.qwen4_loop.materialize.build_adapter_weights", side_effect=collect),
-        patch("omlx.patches.qwen4_loop.forward_patch.attach_loop_adapter"),
         patch("omlx.patches.qwen4_loop.forward_patch.apply_qwen4_loop_patch"),
         patch("omlx.patches.qwen4_loop.lora_patch.apply_qwen4_lora_patch"),
     ):
@@ -285,6 +285,7 @@ def test_a_checkpoint_directory_and_its_weights_file_are_the_same_adapter(tmp_pa
                 SimpleNamespace(loop_adapter_enabled=True, loop_adapter_path=setting),
             )
 
+    assert trunk._omlx_loop_extra_cache_layers == tuple(range(16, 32))
     assert sources == [str(weights), str(weights)]
     assert {call.args[0] for call in load_config.call_args_list} == {
         tmp_path / "ckpt_final.json"
@@ -336,7 +337,7 @@ _SMALL_WIDTHS = {
 def _small_layer_pairs(src: dict, prefix: str, *, gated: bool, gdn: bool) -> None:
     """One layer's whole mixer family plus its MoE family, as a checkpoint stores them."""
     family = GDN_PROJECTIONS if gdn else ATTENTION_PROJECTIONS
-    for suffix, _ in family + MOE_PROJECTIONS:
+    for suffix in family + MOE_PROJECTIONS:
         emits, reads = _SMALL_WIDTHS[suffix.rsplit(".", 1)[-1]]
         base = f"{prefix}{suffix}"
         src[f"{base}.lora_a"] = np.zeros((_SMALL_RANK, reads), dtype=np.float32)

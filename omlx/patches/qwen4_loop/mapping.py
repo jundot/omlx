@@ -6,7 +6,7 @@ Slice C runs this on the GPU via MLX).
 Every numeric rule here is an exact port of splash PR #921's
 ``LoopedQwen4Exp.cpp`` (loadLoraPair fold, per-pass gates) and its constants
 from ``Qwen4Exp.hpp`` — not a guess. The structural map is pinned to the real
-``ckpt_final.safetensors`` header (see loopedSplash.md), so classification
+``ckpt_final.safetensors`` header (see qwenloop_info.md), so classification
 reads names, never invents them. A role the checkpoint lacks is a hard
 LoaderError, never a silent zero.
 """
@@ -19,46 +19,32 @@ import numpy as np
 
 from .loader import LoaderError, LoopConfig, TensorInfo
 
-# GDN head geometry (Qwen4ExpLayout in runtime/model/Qwen4Exp.hpp). The
-# out_proj lora_a has in_dims == gdn_value_heads*gdn_head_dimension and its
-# columns are stored Grouped; only that tensor needs the Grouped->Tiled reorder.
-GDN_KEY_HEADS = 16
-GDN_VALUE_HEADS = 48
-GDN_HEAD_DIMENSION = 128
-_GDN_OUT_DIMS = GDN_VALUE_HEADS * GDN_HEAD_DIMENSION  # 6144
-
 # The projection families a layer can carry (LoopedQwen4Exp.cpp loadLayerLora).
-# (key-suffix under the layer prefix, whether it may take the GDN reorder).
-GDN_PROJECTIONS: tuple[tuple[str, bool], ...] = (
-    ("linear_attn.in_proj_qkv", False),
-    ("linear_attn.in_proj_z", False),
-    ("linear_attn.in_proj_b", False),
-    ("linear_attn.in_proj_a", False),
-    ("linear_attn.out_proj", True),
+GDN_PROJECTIONS: tuple[str, ...] = (
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.in_proj_b",
+    "linear_attn.in_proj_a",
+    "linear_attn.out_proj",
 )
-ATTENTION_PROJECTIONS: tuple[tuple[str, bool], ...] = (
-    ("self_attn.q_proj", False),
-    ("self_attn.k_proj", False),
-    ("self_attn.v_proj", False),
-    ("self_attn.o_proj", False),
+ATTENTION_PROJECTIONS: tuple[str, ...] = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
 )
 # loadLayerLora asks for all thirteen, but the struct comments which are
 # optional: the mixer family belongs to the layer's own kind, the MoE family is
 # "present on all adapted layers".
-MOE_PROJECTIONS: tuple[tuple[str, bool], ...] = (
-    ("mlp.gate", False),
-    ("mlp.shared_expert.gate_proj", False),
-    ("mlp.shared_expert.up_proj", False),
-    ("mlp.shared_expert.down_proj", False),
+MOE_PROJECTIONS: tuple[str, ...] = (
+    "mlp.gate",
+    "mlp.shared_expert.gate_proj",
+    "mlp.shared_expert.up_proj",
+    "mlp.shared_expert.down_proj",
 )
-LORA_PROJECTIONS: tuple[tuple[str, bool], ...] = (
+LORA_PROJECTIONS: tuple[str, ...] = (
     GDN_PROJECTIONS + ATTENTION_PROJECTIONS + MOE_PROJECTIONS
 )
-
-# The key suffixes of each family, for the "a layer carries a whole family" check.
-GDN_SUFFIXES: tuple[str, ...] = tuple(suffix for suffix, _ in GDN_PROJECTIONS)
-ATTENTION_SUFFIXES: tuple[str, ...] = tuple(suffix for suffix, _ in ATTENTION_PROJECTIONS)
-MOE_SUFFIXES: tuple[str, ...] = tuple(suffix for suffix, _ in MOE_PROJECTIONS)
 
 # The per-core-step mixer tensors, required in full for every core step.
 MIXER_KEYS: tuple[str, ...] = (
@@ -117,32 +103,6 @@ def gate_eff(
     return np.tanh(value) if tanh else value
 
 
-def gdn_tiled_permutation(in_dims: int) -> np.ndarray | None:
-    """Column permutation reordering a GDN out_proj ``lora_a`` from Grouped to
-    Tiled head order, or ``None`` when ``in_dims`` is not the GDN out width.
-
-    Returns ``perm`` with ``tiled[:, d] = a[:, perm[d]]``. Mirrors ``loadLoraPair``
-    where ``dst_head = (h % hpk) * keyHeads + (h // hpk)``; inverting for the
-    destination column gives ``h = (dst_head % keyHeads) * hpk + (dst_head // keyHeads)``.
-    """
-    if in_dims != _GDN_OUT_DIMS:
-        return None
-    hpk = GDN_VALUE_HEADS // GDN_KEY_HEADS
-    perm = np.empty(in_dims, dtype=np.int64)
-    for dst_head in range(GDN_VALUE_HEADS):
-        src_head = (dst_head % GDN_KEY_HEADS) * hpk + (dst_head // GDN_KEY_HEADS)
-        for offset in range(GDN_HEAD_DIMENSION):
-            perm[dst_head * GDN_HEAD_DIMENSION + offset] = src_head * GDN_HEAD_DIMENSION + offset
-    return perm
-
-
-def gdn_tiled_reorder(a: np.ndarray) -> np.ndarray:
-    """Apply :func:`gdn_tiled_permutation` to ``a`` ``[rank, in_dims]`` (no-op
-    when the columns are not the GDN out width)."""
-    perm = gdn_tiled_permutation(a.shape[-1])
-    return a if perm is None else a[:, perm]
-
-
 # -- structural classification (header only, no weights) -----------------------
 
 
@@ -151,7 +111,6 @@ class LoraPair:
     """A projection's three (core) or two (coda) safetensors keys."""
 
     prefix: str  # e.g. "core_steps.0.layer.linear_attn.out_proj"
-    gdn_reorder: bool
     gated: bool
 
 
@@ -204,11 +163,11 @@ def _required_layer_keys(layer_prefix: str, stored: set[str]) -> tuple[str, ...]
     The MoE family is optional per layer, but whole when it is there at all.
     """
     families = {
-        GDN_SUFFIXES: stored & set(GDN_SUFFIXES),
-        ATTENTION_SUFFIXES: stored & set(ATTENTION_SUFFIXES),
-        MOE_SUFFIXES: stored & set(MOE_SUFFIXES),
+        GDN_PROJECTIONS: stored & set(GDN_PROJECTIONS),
+        ATTENTION_PROJECTIONS: stored & set(ATTENTION_PROJECTIONS),
+        MOE_PROJECTIONS: stored & set(MOE_PROJECTIONS),
     }
-    mixers = [f for f in (GDN_SUFFIXES, ATTENTION_SUFFIXES) if families[f]]
+    mixers = [f for f in (GDN_PROJECTIONS, ATTENTION_PROJECTIONS) if families[f]]
     if len(mixers) != 1:
         named = {0: "no", 2: "mixed GDN and attention"}.get(len(mixers), "ambiguous")
         raise LoaderError(f"adapter has {named} mixer LoRA under {layer_prefix}")
@@ -216,7 +175,7 @@ def _required_layer_keys(layer_prefix: str, stored: set[str]) -> tuple[str, ...]
         if present and present != set(family):
             missing = sorted(set(family) - present)[0]
             raise LoaderError(f"adapter is missing required tensor {layer_prefix}{missing}.lora_a")
-    family = mixers[0] + (MOE_SUFFIXES if families[MOE_SUFFIXES] else ())
+    family = mixers[0] + (MOE_PROJECTIONS if families[MOE_PROJECTIONS] else ())
     return tuple(f"{layer_prefix}{suffix}.lora_{leaf}" for suffix in family for leaf in ("a", "b"))
 
 
@@ -230,9 +189,9 @@ def _layer_pairs(
     ``loadLoraPair`` folds a pair without them when they are absent.
     """
     pairs = []
-    for suffix, gdn in LORA_PROJECTIONS:
+    for suffix in LORA_PROJECTIONS:
         if f"{layer_prefix}{suffix}.lora_a" in header:
-            pairs.append(LoraPair(layer_prefix + suffix, gdn, gated))
+            pairs.append(LoraPair(layer_prefix + suffix, gated))
     return tuple(pairs)
 
 
@@ -267,7 +226,7 @@ def classify_header(header: dict[str, TensorInfo], config: LoopConfig) -> Adapte
         core_layer_prefixes + coda_layer_prefixes, core_loras + coda_loras
     ):
         stored = {pair.prefix[len(prefix):] for pair in layer_pairs}
-        if stored & set(GDN_SUFFIXES) and stored & set(ATTENTION_SUFFIXES):
+        if stored & set(GDN_PROJECTIONS) and stored & set(ATTENTION_PROJECTIONS):
             raise LoaderError(f"adapter mixes GDN and attention LoRA under {prefix}")
     workspace_keys = (
         "workspace_entry.norm_s.weight",

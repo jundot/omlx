@@ -60,6 +60,12 @@ from .qsa_fast import (
 )
 from . import attn_fused, hc_fused
 
+from omlx.patches.qwen4_loop.lora_patch import (
+    active_loras,
+    add_projection_lora,
+    applications_retired,
+)
+
 logger = logging.getLogger(__name__)
 
 # This package carries its own BatchKVCache class, which the stock-class
@@ -1535,6 +1541,23 @@ class Qwen4ExpRMSNormGated(nn.Module):
 
 
 class _Qwen4Verifier(Qwen3_5BatchInvariantForward):
+    def _linear(self, linear, x):
+        if active_loras(linear) is None:
+            return super()._linear(linear, x)
+        with applications_retired():
+            output = super()._linear(linear, x)
+        return add_projection_lora(linear, x, output)
+
+    def _linears(self, linears, x):
+        if not any(active_loras(linear) is not None for linear in linears):
+            return super()._linears(linears, x)
+        with applications_retired():
+            outputs = super()._linears(linears, x)
+        return tuple(
+            add_projection_lora(linear, x, output)
+            for linear, output in zip(linears, outputs)
+        )
+
     @staticmethod
     def _normalize_gated_delta_qk(layer, q, k):
         return layer._normalize_qk(q, k)
@@ -2919,6 +2942,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x,
             *_fused_tile(rows),
         )
+        if active_loras(self) is not None:
+            q_out = add_projection_lora(self.q_proj, x, q_out)
+            k_out = add_projection_lora(self.k_proj, x, k_out)
+            v_out = add_projection_lora(self.v_proj, x, v_out)
         if position_ids is None:
             # What the indexer and _prepare_projected_qkv build.
             index_positions = indexer._default_position_ids(1, past, rows)
@@ -2937,7 +2964,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             (self.o_proj,), output, *_fused_tile(rows)
         )
         if projected is not None:
-            return projected[0]
+            return add_projection_lora(self.o_proj, output, projected[0])
         return self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
 
     def _fused_forward(
@@ -5168,7 +5195,8 @@ class LanguageModel(Qwen3_5LanguageModel):
 
     def make_cache(self):
         caches = []
-        for layer in self.layers:
+        extra_layers = getattr(self.model, "_omlx_loop_extra_cache_layers", ())
+        for layer in (*self.layers, *(self.layers[index] for index in extra_layers)):
             if layer.is_linear:
                 caches.append(ArraysCache(size=4 if "ple" in layer else 2))
             else:

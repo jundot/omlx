@@ -12,8 +12,8 @@ Slice B1 covers the parts that need no guesswork:
   header needs no GPU and no ``safetensors`` package.
 * ``lora_scale``: ``alpha / rank``, the ``b_eff`` fold the ABI expects.
 
-Role mapping of safetensors keys to adapter roles is Slice B2 and is pinned to
-a real header dump, not guessed; see loopedSplash.md.
+The role mapping uses the published safetensors header. See qwenloop_info.md
+for the adapter configuration and setup.
 """
 
 from __future__ import annotations

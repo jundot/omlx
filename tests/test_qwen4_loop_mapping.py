@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Given the Looped-Qwen3.8 fold, gate, GDN-reorder rules and the header
+"""Given the Looped-Qwen3.8 fold and gate rules and the header
 convention, When each is applied, Then it reproduces splash's loadLoraPair /
-per-pass gate / Grouped->Tiled semantics exactly, and a header missing a role
+per-pass gate semantics exactly, and a header missing a role
 is refused rather than silently zeroed. All on numpy, no GPU.
 """
 
@@ -13,17 +13,12 @@ import pytest
 from omlx.patches.qwen4_loop.loader import LoopConfig, LoaderError, TensorInfo
 from omlx.patches.qwen4_loop.mapping import (
     ATTENTION_PROJECTIONS,
-    GDN_HEAD_DIMENSION,
-    GDN_KEY_HEADS,
     GDN_PROJECTIONS,
-    GDN_VALUE_HEADS,
     MOE_PROJECTIONS,
     classify_header,
     clamp_slot,
     fold_b_eff,
     gate_eff,
-    gdn_tiled_permutation,
-    gdn_tiled_reorder,
 )
 
 
@@ -89,36 +84,6 @@ def test_gate_eff_adds_base_pass_and_rem_when_clamped():
 # -- GDN Grouped -> Tiled ------------------------------------------------------
 
 
-def test_gdn_tiled_permutation_is_a_full_permutation_for_the_out_width():
-    perm = gdn_tiled_permutation(GDN_VALUE_HEADS * GDN_HEAD_DIMENSION)
-    assert perm is not None
-    assert sorted(perm.tolist()) == list(range(GDN_VALUE_HEADS * GDN_HEAD_DIMENSION))
-
-
-def test_gdn_tiled_permutation_returns_none_for_other_widths():
-    assert gdn_tiled_permutation(2560) is None
-    assert gdn_tiled_permutation(10240) is None
-
-
-def test_gdn_tiled_reorder_maps_head_columns_by_the_splash_rule():
-    # Given an a whose block for source head h is filled with h.
-    rank = 2
-    heads = GDN_VALUE_HEADS
-    a = np.zeros((rank, heads * GDN_HEAD_DIMENSION), dtype=np.float32)
-    for h in range(heads):
-        a[:, h * GDN_HEAD_DIMENSION : (h + 1) * GDN_HEAD_DIMENSION] = h
-    tiled = gdn_tiled_reorder(a)
-    # Then each destination head carries the source the loadLoraPair rule selects.
-    hpk = GDN_VALUE_HEADS // GDN_KEY_HEADS
-    for dst_head in range(heads):
-        src_head = (dst_head % GDN_KEY_HEADS) * hpk + (dst_head // GDN_KEY_HEADS)
-        block = tiled[:, dst_head * GDN_HEAD_DIMENSION : (dst_head + 1) * GDN_HEAD_DIMENSION]
-        assert np.allclose(block, src_head)
-
-
-# -- structural classification -------------------------------------------------
-
-
 def _tiny_config() -> LoopConfig:
     return LoopConfig(core_start=0, core_end=2, num_passes=4, coda_lora_layers=1)
 
@@ -152,7 +117,7 @@ def _synthetic_header() -> dict[str, TensorInfo]:
             header[f"{step}.mixer.{suffix}"] = ti()
     for prefix, family in families.items():
         gated = prefix.startswith("core_steps.")
-        for suffix, _gdn in family + MOE_PROJECTIONS:
+        for suffix in family + MOE_PROJECTIONS:
             leaves = ("lora_a", "lora_b", "pass_delta", "rem_delta") if gated else ("lora_a", "lora_b")
             for leaf in leaves:
                 header[f"{prefix}{suffix}.{leaf}"] = ti(16)
@@ -171,12 +136,6 @@ def test_classify_header_counts_families_when_the_convention_matches():
     # Every core pair is gated, every coda pair is not.
     assert all(p.gated for group in spec.core_loras for p in group)
     assert all(not p.gated for group in spec.coda_loras for p in group)
-    # Only the GDN out_proj carries the reorder; the attention o_proj does not.
-    gdn_by_suffix = {p.prefix.split(".")[-1]: p.gdn_reorder for p in spec.core_loras[0]}
-    assert gdn_by_suffix["out_proj"] is True
-    assert gdn_by_suffix["in_proj_qkv"] is False
-    attention_by_suffix = {p.prefix.split(".")[-1]: p.gdn_reorder for p in spec.core_loras[1]}
-    assert attention_by_suffix["o_proj"] is False
     assert spec.ignored == ("dflash_bridges.layer_25.norm.weight",)
     spec.has_all(_synthetic_header())  # must not raise
 
@@ -201,7 +160,7 @@ def test_classify_header_refuses_an_incomplete_mixer_family():
 
 def test_classify_header_refuses_a_layer_without_a_mixer_family():
     header = _synthetic_header()
-    for suffix, _gdn in GDN_PROJECTIONS:
+    for suffix in GDN_PROJECTIONS:
         del header[f"coda.0.{suffix}.lora_a"]
         del header[f"coda.0.{suffix}.lora_b"]
     spec = classify_header(header, _tiny_config())
@@ -214,7 +173,7 @@ def test_a_layer_without_a_moe_family_is_accepted():
     # unadapted there rather than being refused here. The real checkpoint has five
     # core steps and one coda layer of these.
     header = _synthetic_header()
-    for suffix, _gdn in MOE_PROJECTIONS:
+    for suffix in MOE_PROJECTIONS:
         del header[f"coda.0.{suffix}.lora_a"]
         del header[f"coda.0.{suffix}.lora_b"]
     spec = classify_header(header, _tiny_config())

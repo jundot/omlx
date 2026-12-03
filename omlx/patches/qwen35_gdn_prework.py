@@ -44,6 +44,7 @@ from mlx_vlm.speculative.ops import linear as vlm_linear
 
 from . import qwen35_gdn_verify_fused
 from .module_cache import cached_per_module
+from .qwen4_loop.lora_patch import active_loras, add_projection_lora
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
 
@@ -1762,7 +1763,19 @@ def _qwen4_verify_state_eligible(inputs, cache, dtype) -> bool:
     )
 
 
-def _qwen4_verify(plan, inputs, cache):
+def _qwen4_adapt_packed(module, inputs, packed, hk, hv, dk, dv):
+    split = [2 * hk * dk + hv * dv, 2 * hk * dk + 2 * hv * dv, 2 * hk * dk + 2 * hv * dv + hv]
+    projections = (module.in_proj_qkv, module.in_proj_z, module.in_proj_b, module.in_proj_a)
+    return mx.concatenate(
+        [
+            add_projection_lora(linear, inputs, output)
+            for linear, output in zip(projections, mx.split(packed, split, axis=-1))
+        ],
+        axis=-1,
+    )
+
+
+def _qwen4_verify(module, plan, inputs, cache):
     """Fused verify rows on a cached plan: bit-identical outputs, next states
     and committed rollback states (the conv window, and the per-step
     recurrent states or their deferred recomputation) to the per-op verify
@@ -1782,6 +1795,8 @@ def _qwen4_verify(plan, inputs, cache):
         dv,
     ) = plan
     proj = in_rows(inputs)
+    if active_loras(module) is not None:
+        proj = _qwen4_adapt_packed(module, inputs, proj, hk, hv, dk, dv)
     steps = proj.shape[1]
     conv_start, start = cache[0], cache[1]
     deferred = (
@@ -1806,7 +1821,7 @@ def _qwen4_verify(plan, inputs, cache):
     else:
         cache.record_speculative_states(1, states, state)
     cache[1] = state
-    return out_rows(gated)
+    return add_projection_lora(module.out_proj, gated, out_rows(gated))
 
 
 def _qwen4_state_after(
@@ -1868,6 +1883,8 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
     if verify is not None:
         c_dim = 2 * hk * dk + hv * dv
         proj = verify[0](inputs.reshape(1, rows, -1)).reshape(rows, 1, -1)
+        if active_loras(module) is not None:
+            proj = _qwen4_adapt_packed(module, inputs, proj, hk, hv, dk, dv)
         split = [c_dim, c_dim + hv * dv, c_dim + hv * dv + hv]
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     elif fused is not None:
@@ -1876,6 +1893,8 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
             inputs, weights, scales=w_scales, biases=w_biases, transpose=True,
             group_size=group_size, bits=bits, mode=mode,
         )
+        if active_loras(module) is not None:
+            proj = _qwen4_adapt_packed(module, inputs, proj, hk, hv, dk, dv)
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     else:
         mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
@@ -1885,6 +1904,7 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
     )
     if verify is not None:
         result = verify[1](gated.reshape(1, rows, -1)).reshape(rows, 1, -1)
+        result = add_projection_lora(out_proj, gated, result)
     else:
         result = out_proj(gated)
     cache[0], cache[1] = conv_state, state
@@ -2062,6 +2082,8 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     bits=bits,
                     mode=mode,
                 )
+            if active_loras(self) is not None:
+                projected = _qwen4_adapt_packed(self, inputs, projected, hk, hv, dk, dv)
             mixed_qkv, z, b, a = mx.split(projected, split_indices, axis=-1)
         if _QWEN4_DECODE_STEP_FUSED:
             conv_state, state, gated = qwen4_decode_step_fused(
@@ -2075,7 +2097,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             out, state = _qwen4_decode_recurrence(q, k, v, g, beta, cache[1])
             gated = _qwen4_norm_gate(out, z, norm_w, eps, hv, dv)
         if out_qmv is not None and _QWEN4_DECODE_QMV:
-            result = out_qmv(gated)
+            result = add_projection_lora(out_proj, gated, out_qmv(gated))
         else:
             result = out_proj(gated)
         cache[0], cache[1] = conv_state, state
@@ -2231,7 +2253,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             if plan is not None and _qwen4_verify_state_eligible(
                 inputs, cache, plan[2].dtype
             ):
-                result = _qwen4_verify(plan, inputs, cache)
+                result = _qwen4_verify(layer, plan, inputs, cache)
                 if hasattr(cache, "advance"):
                     cache.advance(length)
                     q35._qwen3_5_advance_lengths_info(cache, length)

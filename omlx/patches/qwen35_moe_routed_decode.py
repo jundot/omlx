@@ -102,6 +102,8 @@ from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import quantized_linear as row_exact_linear
 
+from .qwen4_loop.lora_patch import active_loras
+
 logger = logging.getLogger(__name__)
 
 # Top-k widths whose k-sum order in the combine matches MLX's reduction.
@@ -917,7 +919,8 @@ def routed_verify_window(block, x):
     down/combine each run once for the whole window."""
     global _WINDOW_DISABLED, _WINDOW_PROVEN
     if (
-        _WINDOW_DISABLED
+        active_loras(block) is not None
+        or _WINDOW_DISABLED
         or _DISABLED
         or x.ndim != 3
         or x.dtype not in (mx.bfloat16, mx.float16)
@@ -1014,6 +1017,8 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
 
     def patched_call(self, x):
         global _DISABLED, _PROVEN
+        if active_loras(self) is not None:
+            return orig_call(self, x)
         plan = routed_decode_plan(self, x)
         if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
             # Batched one-token decode: every row runs the one-token

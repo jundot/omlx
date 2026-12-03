@@ -162,14 +162,23 @@ class LoopSchedule:
         idx = app - (self.core_start + self._core_span)
         return idx if idx < self.config.coda_lora_layers else None
 
-    def rem_index(self, pass_index: int) -> int:
-        """The remaining-pass index used to gate ``b_eff`` on a core visit.
+    def gate_row_index(self, pass_index: int) -> int:
+        """The stored per-pass gate/LoRA row for ``pass_index``.
 
-        ``LoopedQwen4Exp.cpp:210-211`` builds pass weights for ``p = 1 .. T-1``
-        with ``pIdx = p - 1`` and ``remIdx = numPasses - 1 - p``; that ``pIdx`` is
-        this schedule's ``pass_index``, so the remaining index is
-        ``T-1-pass_index``. Row-clamping to the ``rem_delta`` height stays in
-        :func:`~.mapping.fold_b_eff`, mirroring ``clampSlot``.
+        The checkpoint stores one row per repeated pass, and both the loader
+        (``LoopedQwen4Exp.cpp:209-211``) and the runtime
+        (``LoopedQwen4ExpTarget.cpp:265,467,473``) name it ``pass - 1``: the first
+        repeated pass reads row 0.
+        """
+        return pass_index - 1
+
+    def rem_index(self, pass_index: int) -> int:
+        """The remaining-pass index used to gate a core visit.
+
+        The reference loop (``LoopedQwen4Exp.cpp:210``) counts it down from
+        ``numPasses - 1`` over the repeated passes 1 .. T-1, so the rows of one
+        visit always sum to ``T-2`` with :meth:`gate_row_index`. Row-clamping
+        stays in :func:`~.mapping.fold_b_eff`, mirroring ``clampSlot``.
         """
         return max(0, self.num_passes - 1 - pass_index)
 
@@ -186,6 +195,7 @@ class LoopSchedule:
             pass_index=self.pass_index(app),
             core_index=self.core_index(app),
             use_adapter=self.uses_core_adapter(app),
+            gate_row_index=self.gate_row_index(self.pass_index(app)),
             rem_index=self.rem_index(self.pass_index(app)),
             workspace_entry=self.runs_workspace_entry(app),
             saves_anchor=self.saves_anchor(app),
@@ -230,6 +240,8 @@ class Visit:
     #: Offset within the core span, which selects the core step's mixer and LoRA.
     core_index: int
     use_adapter: bool
+    #: The stored per-pass gate/LoRA row, ``pass_index - 1`` for a repeated pass.
+    gate_row_index: int
     rem_index: int
     workspace_entry: bool
     saves_anchor: bool

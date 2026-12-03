@@ -23,17 +23,8 @@ Two invariants hold this together:
   :func:`~.host.apply_qwen4_loop_adapter` calls after it loads and validates a
   checkpoint. Without it the trunk IS the stock trunk, so a disabled model is
   bit-identical and no adapter tensor is ever read.
-* The reference gives every application its own cache slots -- ``expandedLayout``
-  sets ``layers`` to ``applications()``, so 48 slots become 64 at T=2 -- and never
-  hands an application state another one wrote. Here the 48-slot cache a load
-  builds is reused, so the same isolation comes from the core-entry snapshot pair,
-  restored before every application that re-runs a snapshotted cache. The
-  snapshot lists the caches it holds, so KV, QSA and the GDN window caches share
-  one restore path.
-
-The trunk copy resolves the module it patched at call time and reads its mask
-builders and eager-dispatch constants through it, so a later change to the stock
-forward reaches the loop as well.
+* Each application owns its cache, so the speculative transaction sees and
+  rolls back every recurrent pass independently.
 """
 
 from __future__ import annotations
@@ -44,7 +35,7 @@ import logging
 import mlx.core as mx
 
 from .host import LoopState
-from .lora_patch import clear_applications, retire_application, select_application
+from .lora_patch import retire_application, select_application
 from .math import cross_pass_mixer, loop_cd_hidden, workspace_entry
 from .schedule import Visit
 
@@ -67,40 +58,10 @@ def _gate(base, pass_delta, rem_delta, v: Visit) -> mx.array:
     beyond the last stored row reuses it instead of reading out of bounds.
     """
     value = mx.array(base).astype(mx.float32)
-    for rows, index in ((pass_delta, v.pass_index), (rem_delta, v.rem_index)):
+    for rows, index in ((pass_delta, v.gate_row_index), (rem_delta, v.rem_index)):
         if rows is not None:
             value = value + mx.array(rows[min(index, rows.shape[0] - 1)]).astype(mx.float32)
     return value
-
-
-def _snapshot_caches(cache, core_layers: range) -> list:
-    """Each core cache with the state it holds before the core span runs.
-
-    ``state`` and ``meta_state`` are a cache's own snapshot contract, so one code
-    path restores a KV cache's offset, a window cache's tail and a pooled QSA
-    indexer's buffer. The snapshot is taken on the way into the first pass, because
-    a cache mutated during a pass is not restorable afterwards.
-    """
-    snapshots = []
-    for layer_index in core_layers:
-        layer_cache = cache[layer_index] if layer_index < len(cache) else None
-        if layer_cache is not None:
-            snapshots.append(
-                (layer_cache, layer_cache.state, layer_cache.meta_state)
-            )
-    return snapshots
-
-
-def _restore_caches(snapshots: list) -> None:
-    """Put every core cache back where the core span started.
-
-    Every application of a pass before the last starts from this state; the final
-    pass has to leave each cache advanced by one core span, so the tail and the
-    next decode step build on exactly one core's worth of new state.
-    """
-    for layer_cache, state, meta_state in snapshots:
-        layer_cache.state = state
-        layer_cache.meta_state = meta_state
 
 
 def _stream_in(h: mx.array, v: Visit, adapter, state: LoopState) -> mx.array:
@@ -136,34 +97,27 @@ def _stream_in(h: mx.array, v: Visit, adapter, state: LoopState) -> mx.array:
     return h
 
 
-class _AdapterSlot:
-    """Where a diverted model's adapter triple is recorded, off its own module."""
-
-
 def attach_loop_adapter(model, config, schedule, weights) -> None:
-    """Record ``model``'s adapter triple and point the model at it.
-
-    ``nn.Module`` is a ``dict`` subclass whose ``__setattr__`` files a tuple value
-    in that dict, so it lands in ``model.parameters()`` as a phantom parameter and
-    reaches weight saves and reloads. The triple therefore hangs off
-    :class:`_AdapterSlot` and the model keeps only its name.
-    """
-    name = f"model_{id(model)}"
-    setattr(_AdapterSlot, name, (config, schedule, weights))
-    model._omlx_loop_slot = name
+    """Attach the adapter and the extra cache layers to the decoder trunk."""
+    # nn.Module tracks tuple attributes as parameters through its setter.
+    object.__setattr__(model, "_omlx_loop_slot", (config, schedule, weights))
+    # Keep physical indices for callers that address the final pass by weight layer.
+    object.__setattr__(
+        model,
+        "_omlx_loop_extra_cache_layers",
+        tuple(range(schedule.core_start, schedule.core_end)) * (schedule.num_passes - 1),
+    )
 
 
 def _adapter_of(model):
-    """The ``(config, schedule, weights)`` triple recorded for ``model``, or ``None``."""
-    return getattr(_AdapterSlot, getattr(model, "_omlx_loop_slot", ""), None)
+    return getattr(model, "_omlx_loop_slot", None)
 
 
 def detach_loop_adapter(model) -> None:
-    """Drop the adapter recorded for ``model``, so its trunk runs the stock forward."""
-    name = getattr(model, "_omlx_loop_slot", "")
-    if name:
-        delattr(_AdapterSlot, name)
+    """Drop the adapter recorded for the trunk."""
+    if _adapter_of(model) is not None:
         del model._omlx_loop_slot
+        del model._omlx_loop_extra_cache_layers
 
 
 def _loop_call(
@@ -187,7 +141,7 @@ def _loop_call(
     hidden_states = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
     hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
     if cache is None:
-        cache = [None] * len(self.layers)
+        cache = [None] * schedule.applications
 
     fa_mask = lang._create_qwen3_5_attention_mask(hidden_states, cache[self.fa_idx])
     ssm_mask = lang.q35_language._create_qwen3_5_ssm_mask(hidden_states, cache[self.ssm_idx])
@@ -204,47 +158,57 @@ def _loop_call(
         and hidden_states.shape[0] * hidden_states.shape[1] <= lang._EAGER_DISPATCH_MAX_ROWS
     )
     state = LoopState()
-    boundary: list = []
-    snapshot_caches: list = []
     write = None
-    core_layers = range(schedule.core_start, schedule.core_end)
     final_pass = schedule.num_passes - 1
 
     for v in schedule.plan():
         layer = self.layers[v.weight_layer]
-        layer_cache = cache[v.weight_layer] if v.weight_layer < len(cache) else None
-        if not boundary and v.app == schedule.core_start and schedule.num_passes > 1:
-            boundary = _snapshot_caches(cache, core_layers)
-            snapshot_caches = [entry[0] for entry in boundary]
-        if boundary and v.pass_index < final_pass and layer_cache in snapshot_caches:
-            _restore_caches(boundary)
+        repeated = schedule.is_core(v.app)
+        cache_index = (
+            len(self.layers) + v.app - schedule.core_start
+            if repeated and v.pass_index < final_pass
+            else v.weight_layer
+        )
+        layer_cache = cache[cache_index]
+        if write is not None and v.use_adapter:
+            hidden_states = lang._hc_write(hidden_states, *write)
+            write = None
         h_in = _stream_in(hidden_states, v, adapter, state)
         if v.use_adapter:
             select_application(
-                layer, adapter.core_loras[v.core_index], config.lora_alpha, v.pass_index, v.rem_index
+                layer, adapter.core_loras[v.core_index], config.lora_alpha, v.gate_row_index, v.rem_index
             )
         elif v.coda_index is not None:
             select_application(layer, adapter.coda_loras[v.coda_index], config.lora_alpha, 0, 0)
 
-        hidden_states = layer(
-            h_in,
-            inputs,
-            mask=ssm_mask if layer.is_linear else fa_mask,
-            cache=layer_cache,
-            position_ids=position_ids,
-            gdn_sink=gdn_sink,
-            target_verify=target_verify,
-            write=write,
-            defer_write=defer_write,
-        )
-        retire_application(layer)
+        try:
+            hidden_states = layer(
+                h_in,
+                inputs,
+                mask=ssm_mask if layer.is_linear else fa_mask,
+                cache=layer_cache,
+                position_ids=position_ids,
+                gdn_sink=gdn_sink,
+                target_verify=target_verify,
+                write=write,
+                defer_write=defer_write,
+            )
+        finally:
+            retire_application(layer)
         if defer_write:
             hidden_states, write = hidden_states[0], hidden_states[1:]
+        if write is not None and (
+            v.saves_anchor or v.saves_m_prev or v.saves_cd_ref or v.runs_loop_cd
+        ):
+            hidden_states = lang._hc_write(hidden_states, *write)
+            write = None
         if eager and (
             v.app < lang._EAGER_DISPATCH_WARMUP or v.app % lang._EAGER_DISPATCH_EVERY == 0
         ):
             mx.async_eval(hidden_states, *(write or ()))
-        if hidden_sink is not None and v.weight_layer in capture:
+        if hidden_sink is not None and v.weight_layer in capture and (
+            not repeated or v.pass_index == final_pass
+        ):
             if write is None:
                 mixed = self.hyper_connection_mixer(hidden_states, target_verify=target_verify)
             else:
@@ -270,7 +234,6 @@ def _loop_call(
                 rms_match=config.loop_cd_rms_match,
             )
 
-    clear_applications()
     mixed = None
     if write is not None:
         # The final mixer applies the last write and returns the residual.

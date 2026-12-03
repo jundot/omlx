@@ -56,8 +56,8 @@ def _gate(ws: dict, base: str, pass_delta: Optional[mx.array], rem_delta: Option
     so an out-of-range pass never indexes out of bounds.
     """
     value = ws[base].astype(mx.float32)
-    if pass_delta is not None and v.pass_index < pass_delta.shape[0]:
-        value = value + pass_delta[v.pass_index].astype(mx.float32)
+    if pass_delta is not None and v.gate_row_index < pass_delta.shape[0]:
+        value = value + pass_delta[v.gate_row_index].astype(mx.float32)
     if rem_delta is not None and v.rem_index < rem_delta.shape[0]:
         value = value + rem_delta[v.rem_index].astype(mx.float32)
     return value
@@ -195,13 +195,15 @@ def apply_qwen4_loop_adapter(model, settings) -> None:
     if not schedule.valid():
         raise ValueError(f"loop adapter {request.path} yields an invalid schedule: {config}")
     weights = build_adapter_weights(weights_path, config)
+    language_model = getattr(model, "language_model", model)
+    trunk = getattr(language_model, "model", model)
     for step, slot in weights.core_loras.items():
-        check_slot_widths(model.layers[schedule.core_start + step], slot)
+        check_slot_widths(trunk.layers[schedule.core_start + step], slot)
     for coda_index, slot in weights.coda_loras.items():
-        check_slot_widths(model.layers[schedule.core_end + coda_index], slot)
-    attach_loop_adapter(model, config, schedule, weights)
+        check_slot_widths(trunk.layers[schedule.core_end + coda_index], slot)
+    attach_loop_adapter(trunk, config, schedule, weights)
     apply_qwen4_loop_patch()
-    apply_qwen4_lora_patch(model)
+    apply_qwen4_lora_patch(trunk)
     logger.info(
         "loop adapter loaded from %s (T=%d, core %d..%d, %d applications); forward diverted to the loop host",
         request.path, config.num_passes, config.core_start, config.core_end, schedule.applications,

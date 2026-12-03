@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Given a synthetic safetensors source using the real checkpoint key names,
 When build_adapter_weights resolves roles, Then every workspace / mixer / core /
-coda role is present, the GDN out_proj lora_a is Grouped->Tiled reordered while
-other projections are untouched, the gated fold applies caller pass/rem indices,
+coda role is present and the projection layout is preserved, the gated fold applies caller pass/rem indices,
 the coda fold is the ungated alpha/rank, and a missing required tensor fails
 loudly. Pure numpy; no checkpoint, no GPU.
 """
@@ -17,12 +16,11 @@ from omlx.patches.qwen4_loop.mapping import (
     ATTENTION_PROJECTIONS,
     GDN_PROJECTIONS,
     MOE_PROJECTIONS,
-    gdn_tiled_permutation,
 )
 from omlx.patches.qwen4_loop.materialize import build_adapter_weights
 
 RANK = 16
-GDN_IN = 6144  # gdn_value_heads * head_dim -> the only width that triggers reorder
+MIXER_OUT_INPUT = 6144
 
 
 def _cfg() -> LoopConfig:
@@ -40,8 +38,8 @@ def _layer_tensors(src: dict, prefix: str, *, gated: bool, seed: int) -> None:
     A step carries exactly one mixer family, as the real checkpoint does: every
     even core step and coda 0 is GDN, the rest self-attention.
     """
-    for suffix, gdn in _family_for(prefix) + MOE_PROJECTIONS:
-        in_dims = GDN_IN if gdn else 32
+    for suffix in _family_for(prefix) + MOE_PROJECTIONS:
+        in_dims = MIXER_OUT_INPUT if suffix in ("linear_attn.out_proj", "self_attn.o_proj") else 32
         base = f"{prefix}{suffix}"
         # Column-unique values so a permutation of lora_a columns is observable.
         src[f"{base}.lora_a"] = (np.arange(RANK * in_dims, dtype=np.float32).reshape(RANK, in_dims) + seed)
@@ -51,7 +49,7 @@ def _layer_tensors(src: dict, prefix: str, *, gated: bool, seed: int) -> None:
             src[f"{base}.rem_delta"] = _matrix(7, RANK, seed + 2)
 
 
-def _family_for(prefix: str) -> tuple[tuple[str, bool], ...]:
+def _family_for(prefix: str) -> tuple[str, ...]:
     """The mixer family a layer prefix carries (the checkpoint picks one)."""
     if prefix.startswith("core_steps.1.") or prefix.startswith("coda.1."):
         return ATTENTION_PROJECTIONS
@@ -86,10 +84,10 @@ def test_build_resolves_every_role_when_source_is_complete():
     assert set(out.coda_loras) == {0, 1}
     # every family the source stores for that step is staged
     assert set(out.core_loras[0]) == {
-        s.split(".")[-1] for s, _ in GDN_PROJECTIONS + MOE_PROJECTIONS
+        s.split(".")[-1] for s in GDN_PROJECTIONS + MOE_PROJECTIONS
     }
     assert set(out.core_loras[1]) == {
-        s.split(".")[-1] for s, _ in ATTENTION_PROJECTIONS + MOE_PROJECTIONS
+        s.split(".")[-1] for s in ATTENTION_PROJECTIONS + MOE_PROJECTIONS
     }
 
 
@@ -101,24 +99,20 @@ def test_build_refuses_loudly_when_a_required_tensor_is_absent():
         build_adapter_weights(src, cfg)
 
 
-# -- GDN reorder ---------------------------------------------------------------
-
-
-def test_gdn_reorder_applies_only_to_the_flagged_projection():
+def test_given_grouped_mlx_heads_when_staging_then_output_lora_columns_stay_in_order():
     cfg = _cfg()
     src = _source(cfg)
     out = build_adapter_weights(src, cfg)
-    staged = dict(out.core_loras[0], **out.core_loras[1])
-    gdn_name = "out_proj"  # final segment of linear_attn.out_proj
-    self_name = "o_proj"   # final segment of self_attn.o_proj (not GDN)
-    perm = gdn_tiled_permutation(GDN_IN)
-    src_gdn = src["core_steps.0.layer.linear_attn.out_proj.lora_a"]
-    src_self = src["core_steps.1.layer.self_attn.o_proj.lora_a"]
-    # GDN out_proj columns follow the tiled permutation; self_attn.o_proj is a copy.
-    assert staged[gdn_name].gdn_reorder and staged[self_name].gdn_reorder is False
-    np.testing.assert_array_equal(staged[gdn_name].lora_a, src_gdn[:, perm])
-    assert not np.array_equal(staged[gdn_name].lora_a, src_gdn)
-    np.testing.assert_array_equal(staged[self_name].lora_a, src_self)
+    for index, suffix in enumerate(("linear_attn.out_proj", "self_attn.o_proj")):
+        name = suffix.rsplit(".", 1)[-1]
+        np.testing.assert_array_equal(
+            out.core_loras[index][name].lora_a,
+            src[f"core_steps.{index}.layer.{suffix}.lora_a"],
+        )
+        np.testing.assert_array_equal(
+            out.coda_loras[index][name].lora_a,
+            src[f"coda.{index}.{suffix}.lora_a"],
+        )
 
 
 # -- folds ---------------------------------------------------------------------
