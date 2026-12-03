@@ -89,6 +89,10 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "specprefill_threshold",
     "index_cache_freq",
     "lora_adapter",
+    "loop_adapter",
+    "loop_depth",
+    "loopcd_omega",
+    "loopcd_ref",
     "loopcd_enabled",
     "loopcd_skip_thinking",
 )

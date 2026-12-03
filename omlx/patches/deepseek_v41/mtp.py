@@ -133,6 +133,9 @@ class DSparkMixin:
         """Rows one mtp_verify_rows forward holds, or 0 when requests cannot verify together
         (layers off the fused kernels, tensor ranks). Pipeline ranks vote on the first call,
         which every rank's batch generator makes at the same step."""
+        plan = getattr(self, "_loop_plan", None)
+        if plan is not None and plan.is_active():
+            return 0
         if self._stage()[0][1]._tensor_group is not None:
             return 0
         return decode_fused.MAX_BATCH if self._stages_decode_fused() else 0
@@ -140,6 +143,9 @@ class DSparkMixin:
     @property
     def _omlx_mtp_max_verify_rows(self):
         # Invariant: read between forwards, where pipeline ranks cannot vote on stages.
+        plan = getattr(self, "_loop_plan", None)
+        if plan is not None and plan.is_active():
+            return None
         if self.pipeline_size > 1:
             return None
         return decode_fused.MAX_BATCH if self._stages_decode_fused() else None
@@ -147,6 +153,9 @@ class DSparkMixin:
     def mtp_cluster_batch_ok(self):
         """Whether cluster ranks may run batched Lightning MTP: pipeline ranks verify the
         requests' blocks together (mtp_verify_rows); tensor ranks do not."""
+        plan = getattr(self, "_loop_plan", None)
+        if plan is not None and plan.is_active():
+            return False
         return self._stage()[0][1]._tensor_group is None
 
     def mtp_verify_rows_ok(self, row_caches, width):

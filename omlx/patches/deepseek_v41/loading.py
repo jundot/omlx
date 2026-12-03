@@ -116,6 +116,10 @@ def load(
     tensor=None,
     mtp_head=False,
     tensor_split=None,
+    loop_adapter=None,
+    loop_depth=None,
+    loopcd_omega=0.0,
+    loopcd_ref="prev",
 ):
     """Load a converted or source checkpoint.
 
@@ -209,6 +213,49 @@ def load(
     if tensor is not None:
         for block in model.language_model.layers:
             block._tensor_group = tensor
+    if isinstance(loop_adapter, str) and not loop_adapter.strip():
+        loop_adapter = None
+    if loop_adapter:
+        if moe_expert_offload_resident_fraction is not None:
+            raise ValueError(
+                "DeepSeek V4.1 loop adapter cannot be combined with MoE expert offload"
+            )
+        if tensor is not None:
+            raise ValueError(
+                "DeepSeek V4.1 loop adapter does not support tensor-parallel ranks"
+            )
+        from .loop import load_export
+
+        loop_plan = load_export(
+            loop_adapter,
+            config,
+            depth=loop_depth,
+            cd_omega=loopcd_omega,
+            cd_ref=loopcd_ref,
+        )
+        model.language_model.attach_loop(loop_plan)
+        logger.info(
+            "DeepSeek V4.1 loop adapter loaded: %s (core=%d..%d depth=%d omega=%.3f ref=%s)",
+            loop_adapter,
+            loop_plan.spec.core.start,
+            loop_plan.spec.core.stop,
+            loop_plan.depth,
+            loop_plan.cd_omega,
+            loop_plan.cd_ref,
+        )
+    else:
+        from .loop import _to_finite_float
+
+        omega_f = _to_finite_float(loopcd_omega)
+        if (
+            loop_depth is not None
+            or omega_f is None
+            or omega_f != 0.0
+            or loopcd_ref != "prev"
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 loop_depth / loopcd_omega / loopcd_ref require loop_adapter"
+            )
 
     def in_scope(key):
         module, _, name = key.rpartition(".")
