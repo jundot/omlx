@@ -70,6 +70,7 @@
         'vlm_mtp_enabled',
         'vlm_mtp_draft_model',
         'vlm_mtp_draft_block_size',
+        'lora_adapter',
     ]);
     const DIFFUSION_UNSUPPORTED_CT_KWARGS = new Set([
         'enable_thinking',
@@ -207,6 +208,7 @@
                     markitdown_max_file_size_mb: 25,
                     markitdown_max_files_per_request: 5,
                     markitdown_pdf_processing_engine: 'markitdown',
+                    macos_say_enabled: false,
                     web_search_provider: 'ddgs',
                     web_search_brave_api_key: '',
                     web_search_searxng_url: '',
@@ -217,12 +219,22 @@
                     web_search_content_max_chars: 20000,
                     splash_path: null,
                     splash_kv_format: 'int8',
+                    splash_activations: 'bf16',
                     splash_max_memory_gb: null,
                     splash_ssd_cache_gb: null,
                     splash_ane_prefill: true,
+                    splash_max_concurrent_requests: null,
+                    transformers_engine_enabled: false,
+                    latest_transformers_enabled: false,
                 },
                 external_engines: {
                     splash: { available: false, path: null, auto_detected: null, version: null, label: null, reason: '', install_hint: '', models: [] },
+                    transformers: {
+                        torch_version: null,
+                        restart_required: false,
+                        runtime: { state: 'not_installed', version: '', download_bytes: 0, downloaded_bytes: 0, size_bytes: null, error: '', active: false },
+                        latest: { state: 'not_installed', version: null, packages: [], size_bytes: null, download_bytes: 0, downloaded_bytes: 0, error: '', bundled_version: null, active_version: null, failure: '', restart_required: false },
+                    },
                 },
                 ui: { language: 'en', dashboard_layout: null },
                 idle_timeout: { idle_timeout_seconds: null },
@@ -234,6 +246,9 @@
             // Splash launcher path row: manual entry when not detected or changed
             splashPath: { editing: false, draft: '', error: '', saving: false },
             splashOptionsError: '',
+            transformersError: '',
+            transformersPolling: false,
+            latestTransformersPypi: null,
             // Claude Desktop gateway profile state (macOS auto-config)
             claudeDesktop: { configured: false, working: false, message: '' },
             // Engines selectable for the DDGS Custom provider (ddgs 9.14.1 text registry)
@@ -263,8 +278,8 @@
             managerSortOrder: localStorage.getItem('omlx_manager_sort_order') || MANAGER_SORT_DEFAULT.order,
             managerSearch: '',
 
-            // Auth UI state
             showApiKey: false,
+            revealedStoredApiKey: '',
             // Sub key management
             newSubKeyValue: '',
             newSubKeyName: '',
@@ -332,6 +347,7 @@
             importingMtplx: false,
             loadingGenDefaults: false,
             reasoningParsers: [],
+            loraAdapters: [],
             aneTuning: {
                 tuningId: null,
                 modelId: null,
@@ -390,7 +406,7 @@
                 total_requests: 0,
                 host: '127.0.0.1',
                 port: 8000,
-                api_key: '',
+                api_key_set: false,
                 engines: {},
                 active_models: {
                     models: [],
@@ -636,6 +652,7 @@
             oqPreserveNgram: false,
             oqMtpAssistantPath: '',
             oqEnhanced: false,
+            oqHadamard: false,
             oqeReuseImatrixCache: true,
             oqeImatrixCachePath: '',
             oqeStrictImatrix: false,
@@ -696,13 +713,21 @@
             benchUploadResults: [],
             benchUploadDone: null,
             benchUploading: false,
-            benchUploadSkipped: null,  // { reason } — only external-endpoint runs skip now
+            benchUploadSkipped: null,  // { reason, features } from the upload_skipped event
             benchUploadFlags: [],      // [{key, label}] acceleration active during the run
             // { bench_id, model_id } when the server reports a running bench
             // that is NOT the one this tab is displaying. Drives the "another
-            // bench is running" banner + disables Start so the user doesn't
-            // race a 409 on the server.
+            // bench is running" banner.
             benchOtherActive: null,
+            benchQueue: [],
+            // One follow loop at a time; a second would double-poll.
+            benchFollowing: false,
+            // Config of the run on screen; the form may already describe a queued one.
+            benchRun: null,
+            benchCompleted: [],
+            throughputWindowMs: 5 * 60 * 1000,
+            avgGenTps: 0,
+            avgPrefillTps: 0,
 
             // Bench sub-tab & dropdown
             benchTab: 'throughput',
@@ -1310,7 +1335,7 @@
                             usage: { ...this.globalSettings.usage, ...data.usage },
                             huggingface: { ...this.globalSettings.huggingface, ...data.huggingface },
                             network: { ...this.globalSettings.network, ...data.network },
-                            auth: { ...this.globalSettings.auth, ...data.auth },
+                            auth: { ...this.globalSettings.auth, ...data.auth, api_key: '' },
                             claude_code: { ...this.globalSettings.claude_code, ...data.claude_code },
                             integrations: { ...this.globalSettings.integrations, ...data.integrations },
                             external_engines: { ...this.globalSettings.external_engines, ...data.external_engines },
@@ -1318,6 +1343,8 @@
                             system: { ...this.globalSettings.system, ...data.system },
                         };
                         this.globalSettings.ui = { language: 'en', dashboard_layout: null, ...(data.ui || {}) };
+                        this.showApiKey = false;
+                        this.revealedStoredApiKey = '';
                         const layoutLib = this._dashLayoutLib();
                         this.dashLayout = layoutLib
                             ? layoutLib.normalizeLayout(this.globalSettings.ui.dashboard_layout)
@@ -1914,6 +1941,35 @@
                 const profile = this.profiles.find(p => p.name === this.activeProfileName);
                 return this.matchingProfileTemplate(profile)?.name || null;
             },
+            async loadLoraAdapters(modelId) {
+                this.loraAdapters = [];
+                try {
+                    const r = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/lora-adapters`);
+                    if (r.ok) this.loraAdapters = (await r.json()).adapters || [];
+                    else if (r.status === 401) window.location.href = '/admin';
+                } catch (_) { /* network error */ }
+            },
+            loraAdapterOptions() {
+                const current = this.modelSettings.lora_adapter;
+                // A saved path outside the model folders still shows as selected.
+                if (current && !this.loraAdapters.some(a => a.path === current)) {
+                    return [{ id: current, path: current, problem: null }, ...this.loraAdapters];
+                }
+                return this.loraAdapters;
+            },
+            loraAdapterLabel(a) {
+                const parts = [a.id];
+                if (a.rank) parts.push('r' + a.rank);
+                if (a.size_formatted) parts.push(a.size_formatted);
+                return parts.join(' · ');
+            },
+            selectedLoraAdapter() {
+                const current = this.modelSettings.lora_adapter;
+                return current ? this.loraAdapters.find(a => a.path === current) || null : null;
+            },
+            loraAdapterProblem() {
+                return this.selectedLoraAdapter()?.problem || '';
+            },
             async loadProfilesForModel(modelId) {
                 const seq = this._applySeq;
                 this.profiles = [];
@@ -2255,6 +2311,8 @@
                         model?.deepseek_v41_engram_ssd_offload_supported === true,
                     deepseek_v41_engram_ssd_offload_forced:
                         model?.deepseek_v41_engram_ssd_offload_forced === true,
+                    hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
+                    hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
                     enableThinkingBudget: !!(s.thinking_budget_tokens),
                     thinking_budget_tokens: s.thinking_budget_tokens || null,
                     enableGpuPowerLimit: !!(s.gpu_power_limit_w),
@@ -2312,8 +2370,8 @@
                     dflash_compatible: model?.dflash_compatible !== false,
                     dflash_compatibility_reason: model?.dflash_compatibility_reason || '',
                     mtp_enabled: s.mtp_enabled || false,
-                    mtp_adaptive_max_depth: [3, 4, 5, 6].includes(s.mtp_adaptive_max_depth)
-                        ? String(s.mtp_adaptive_max_depth) : '3',
+                    mtp_adaptive_max_depth: [3, 4, 5, 6, 7, 8].includes(s.mtp_adaptive_max_depth)
+                        ? String(s.mtp_adaptive_max_depth) : '',
                     mtp_compatible: model?.mtp_compatible === true,
                     mtp_compatibility_reason: model?.mtp_compatibility_reason || '',
                     is_paroquant: model?.is_paroquant === true,
@@ -2322,6 +2380,9 @@
                     vlm_mtp_enabled: s.vlm_mtp_enabled || false,
                     vlm_mtp_draft_model: s.vlm_mtp_draft_model || '',
                     vlm_mtp_draft_block_size: s.vlm_mtp_draft_block_size ?? null,
+                    lora_adapter: isDiffusion ? '' : (s.lora_adapter || ''),
+                    loopcd_enabled: s.loopcd_enabled === true,
+                    loopcd_skip_thinking: s.loopcd_skip_thinking === true,
                     ctKwargEntries,
                     is_diffusion_model: isDiffusion,
                     external_engine: s.external_engine || '',
@@ -3085,6 +3146,7 @@
                     await Promise.all([
                         this.loadProfilesForModel(model.id),
                         this.loadTemplates(),
+                        this.loadLoraAdapters(model.id),
                     ]);
                     if (this.reasoningParsers.length === 0) {
                         try {
@@ -3413,6 +3475,7 @@
                 if (this.modelSettings.deepseek_v41_engram_ssd_offload_supported) {
                     return 'deepseek_v41_engram_ssd_offload';
                 }
+                if (this.modelSettings.hy4_engram_ssd_offload_supported) return 'hy4_engram_ssd_offload';
                 return null;
             },
 
@@ -3598,6 +3661,7 @@
                         ms.deepseek_v41_engram_ssd_offload_forced
                             ? !!ms.deepseek_v41_engram_ssd_offload_requested
                             : !!ms.deepseek_v41_engram_ssd_offload,
+                    hy4_engram_ssd_offload: !!ms.hy4_engram_ssd_offload,
                     thinking_budget_enabled: ms.enableThinkingBudget,
                     thinking_budget_tokens: ms.enableThinkingBudget
                         ? (ms.thinking_budget_tokens || null)
@@ -3683,8 +3747,9 @@
                         ? (ms.dflash_verify_mode || 'adaptive')
                         : null,
                     mtp_enabled: !!ms.mtp_enabled,
-                    mtp_adaptive_max_depth: ms.mtp_enabled
-                        ? parseInt(ms.mtp_adaptive_max_depth || '3')
+                    // Empty -> the model's own default ceiling.
+                    mtp_adaptive_max_depth: ms.mtp_enabled && ms.mtp_adaptive_max_depth
+                        ? parseInt(ms.mtp_adaptive_max_depth)
                         : null,
                     mtp_fixed_depth: null,
                     qwen35_ane_prefill_shared_fraction: Number(ms.qwen35_ane_prefill_shared_fraction),
@@ -3696,6 +3761,9 @@
                         && ms.vlm_mtp_draft_block_size
                         ? parseInt(ms.vlm_mtp_draft_block_size)
                         : null,
+                    lora_adapter: ms.lora_adapter || null,
+                    loopcd_enabled: !!ms.loopcd_enabled,
+                    loopcd_skip_thinking: !!ms.loopcd_skip_thinking,
                     trust_remote_code: ms.trust_remote_code,
                     external_engine: ms.external_engine || null,
                 };
@@ -3760,6 +3828,7 @@
                         vlm_mtp_enabled: false,
                         vlm_mtp_draft_model: null,
                         vlm_mtp_draft_block_size: null,
+                        lora_adapter: null,
                     });
                 }
                 if (this.selectedModel?.embedding_audio_supported) {
@@ -4068,7 +4137,7 @@
                         this.modelSettings.dflash_block_size = null;
                         this.modelSettings.dflash_verify_mode = 'adaptive';
                         this.modelSettings.mtp_enabled = false;
-                        this.modelSettings.mtp_adaptive_max_depth = '3';
+                        this.modelSettings.mtp_adaptive_max_depth = '';
                         this.modelSettings.trust_remote_code = false;
                     } else if (response.status === 404) {
                         alert(window.t('js.error.no_config_defaults'));
@@ -4263,15 +4332,13 @@
                 return `${name}=${this.shellQuote(value)}`;
             },
 
-            get claudeCodeCommand() {
-                return this._claudeCodeCommand(this.stats.api_key);
+            async claudeCodeCommand() {
+                const authToken = this.stats.api_key_set ? await this.fetchStoredApiKey() : '';
+                return this._claudeCodeCommand(authToken);
             },
 
-            // On-screen variant with the auth token masked (sub-key style), so
-            // the rendered dashboard never exposes the API key; the copy
-            // button still copies the real claudeCodeCommand.
             get claudeCodeCommandDisplay() {
-                return this._claudeCodeCommand(this.stats.api_key ? '••••••••' : '');
+                return this._claudeCodeCommand(this.stats.api_key_set ? '••••••••' : '');
             },
 
             _claudeCodeCommand(authToken) {
@@ -4298,6 +4365,35 @@
                 // re-prefills the whole conversation on a caching server (#2349).
                 parts.push('claude --disallowedTools LSP');
                 return parts.join(' ');
+            },
+
+            async fetchStoredApiKey() {
+                const response = await fetch('/admin/api/auth/api-key', { method: 'POST' });
+                if (response.status === 401) {
+                    window.location.href = '/admin';
+                    return '';
+                }
+                if (!response.ok) {
+                    throw new Error('Failed to fetch API key');
+                }
+                const data = await response.json();
+                return data.api_key;
+            },
+
+            async toggleShowApiKey() {
+                if (this.showApiKey) {
+                    this.showApiKey = false;
+                    this.revealedStoredApiKey = '';
+                    return;
+                }
+                if (!this.globalSettings.auth.api_key && this.globalSettings.auth.api_key_set) {
+                    this.revealedStoredApiKey = await this.fetchStoredApiKey();
+                }
+                this.showApiKey = true;
+            },
+
+            get apiKeyInputDisplay() {
+                return this.globalSettings.auth.api_key || (this.showApiKey ? this.revealedStoredApiKey : '');
             },
 
             async saveClaudeCodeSettings() {
@@ -4763,6 +4859,7 @@
                             markitdown_max_file_size_mb: this.globalSettings.integrations.markitdown_max_file_size_mb,
                             markitdown_max_files_per_request: this.globalSettings.integrations.markitdown_max_files_per_request,
                             markitdown_pdf_processing_engine: this.globalSettings.integrations.markitdown_pdf_processing_engine,
+                            macos_say_enabled: this.globalSettings.integrations.macos_say_enabled,
                             web_search_provider: this.globalSettings.integrations.web_search_provider,
                             web_search_brave_api_key: this.globalSettings.integrations.web_search_brave_api_key,
                             web_search_searxng_url: this.globalSettings.integrations.web_search_searxng_url,
@@ -4773,9 +4870,11 @@
                             web_search_content_max_chars: this.globalSettings.integrations.web_search_content_max_chars,
                             splash_path: this.globalSettings.integrations.splash_path,
                             splash_kv_format: this.globalSettings.integrations.splash_kv_format,
+                            splash_activations: this.globalSettings.integrations.splash_activations,
                             splash_max_memory_gb: this.globalSettings.integrations.splash_max_memory_gb,
                             splash_ssd_cache_gb: this.globalSettings.integrations.splash_ssd_cache_gb,
                             splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
+                            splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
                         }),
                     });
                     if (!response.ok) {
@@ -4844,7 +4943,14 @@
                 const engines = this.modelSettings.external_engines || [];
                 const selected = engines.find(e => e.id === this.effectiveExternalEngine());
                 if (selected) return selected.compatible ? '' : selected.reason;
-                return engines.some(e => e.compatible) ? '' : (engines[0]?.reason || '');
+                if (engines.some(e => e.compatible)) return '';
+                return engines.map(e => engines.length > 1 ? `${e.label}: ${e.reason}` : e.reason).join(' ');
+            },
+
+            externalEngineNote() {
+                const engines = this.modelSettings.external_engines || [];
+                const selected = engines.find(e => e.id === this.effectiveExternalEngine());
+                return selected?.compatible ? (selected.note || '') : '';
             },
 
             // Saves a Splash size in GB; empty means automatic. A value the
@@ -4888,6 +4994,123 @@
                     this.loadModels();
                 }
                 this.splashPath.saving = false;
+            },
+
+            get transformersStatus() {
+                return this.globalSettings.external_engines.transformers;
+            },
+
+            torchRuntimeText() {
+                const engine = this.transformersStatus;
+                const runtime = engine.runtime;
+                const size = (bytes) => this.formatSizeBytes(bytes);
+                if (engine.torch_version && !runtime.active) {
+                    return window.t('settings.integrations.transformers.runtime_system').replace('{version}', engine.torch_version);
+                }
+                if (runtime.state === 'installing') {
+                    return window.t('settings.integrations.transformers.runtime_downloading')
+                        .replace('{done}', size(runtime.downloaded_bytes)).replace('{total}', size(runtime.download_bytes));
+                }
+                if (runtime.state === 'installed') {
+                    return window.t('settings.integrations.transformers.runtime_installed')
+                        .replace('{version}', runtime.version).replace('{size}', size(runtime.size_bytes));
+                }
+                return window.t('settings.integrations.transformers.runtime_hint')
+                    .replace('{version}', runtime.version).replace('{size}', size(runtime.download_bytes));
+            },
+
+            async transformersRuntimeRequest(method, path) {
+                this.transformersError = '';
+                try {
+                    const response = await fetch('/admin/api/transformers-runtime' + path, { method });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        this.transformersError = data.detail || window.t('settings.integrations.save_failed');
+                        return;
+                    }
+                    this.globalSettings.external_engines.transformers = data;
+                } catch (err) {
+                    this.transformersError = String(err);
+                }
+            },
+
+            get latestTransformers() {
+                return this.transformersStatus.latest;
+            },
+
+            latestTransformersText() {
+                const latest = this.latestTransformers;
+                const key = (name) => window.t('settings.integrations.transformers.' + name);
+                if (latest.state === 'installing') {
+                    if (latest.download_bytes && latest.downloaded_bytes >= latest.download_bytes) return key('latest_checking');
+                    return key('runtime_downloading')
+                        .replace('{done}', this.formatSizeBytes(latest.downloaded_bytes)).replace('{total}', this.formatSizeBytes(latest.download_bytes));
+                }
+                const parts = [key('latest_bundled').replace('{version}', latest.bundled_version)];
+                if (latest.version) parts.push(key('latest_downloaded').replace('{version}', latest.version));
+                if (this.latestTransformersPypi?.version) parts.push(key('latest_pypi').replace('{version}', this.latestTransformersPypi.version));
+                return parts.join(' · ');
+            },
+
+            async loadLatestTransformersPypi() {
+                if (this.latestTransformersPypi) return;
+                this.latestTransformersPypi = { version: '', newer: false, error: '' };
+                try {
+                    const response = await fetch('/admin/api/transformers-runtime/latest/pypi');
+                    const data = await response.json().catch(() => ({}));
+                    this.latestTransformersPypi = response.ok ? data : { version: '', newer: false, error: data.detail || window.t('settings.integrations.save_failed') };
+                } catch (err) {
+                    this.latestTransformersPypi = { version: '', newer: false, error: String(err) };
+                }
+            },
+
+            async removeLatestTransformers() {
+                const latest = this.latestTransformers;
+                const message = window.t('settings.integrations.transformers.latest_remove_confirm')
+                    .replace('{version}', latest.version).replace('{size}', this.formatSizeBytes(latest.size_bytes));
+                if (!window.confirm(message)) return;
+                await this.transformersRuntimeRequest('DELETE', '/latest');
+                await this.loadGlobalSettings();
+            },
+
+            async pollTransformersStatus() {
+                if (this.transformersPolling) return;
+                this.transformersPolling = true;
+                while (this.transformersStatus.runtime.state === 'installing' || this.latestTransformers.state === 'installing') {
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                    await this.transformersRuntimeRequest('GET', '');
+                }
+                this.transformersPolling = false;
+            },
+
+            async removeTorchRuntime() {
+                const size = this.formatSizeBytes(this.transformersStatus.runtime.size_bytes);
+                if (!window.confirm(window.t('settings.integrations.transformers.remove_confirm').replace('{size}', size))) return;
+                await this.transformersRuntimeRequest('DELETE', '');
+                await this.loadGlobalSettings();
+                this.loadModels();
+            },
+
+            async toggleTransformersSetting(key) {
+                const enabled = !this.globalSettings.integrations[key];
+                let error = '';
+                try {
+                    const response = await fetch('/admin/api/global-settings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ [key]: enabled }),
+                    });
+                    if (response.ok) {
+                        this.globalSettings.integrations[key] = enabled;
+                    } else {
+                        error = (await response.json().catch(() => ({}))).detail || window.t('settings.integrations.save_failed');
+                    }
+                } catch (err) {
+                    error = String(err);
+                }
+                await this.transformersRuntimeRequest('GET', '');
+                this.transformersError = error;
+                this.loadModels();
             },
 
             ddgsBackendChecked(name) {
@@ -4970,6 +5193,7 @@
                     if (response.ok) {
                         const data = await response.json();
                         this.stats = { ...this.stats, ...data };
+                        this.recordThroughputSample();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     }
@@ -4992,6 +5216,26 @@
                 } catch (err) {
                     console.error('Failed to load stats:', err);
                 }
+            },
+
+            recordThroughputSample() {
+                const now = Date.now();
+                let gen = 0;
+                let prefill = 0;
+                for (const m of (this.stats.active_models?.models || [])) {
+                    for (const g of (m.generating || [])) gen += g.tokens_per_second || 0;
+                    for (const p of (m.prefilling || [])) prefill += p.speed || 0;
+                }
+                const buf = this._throughputSamples || (this._throughputSamples = []);
+                if (gen > 0 || prefill > 0) buf.push({ t: now, gen, prefill });
+                const cutoff = now - this.throughputWindowMs;
+                while (buf.length && buf[0].t < cutoff) buf.shift();
+                const avg = (key) => {
+                    const xs = buf.filter(x => x[key] > 0);
+                    return xs.length ? xs.reduce((a, x) => a + x[key], 0) / xs.length : 0;
+                };
+                this.avgGenTps = avg('gen');
+                this.avgPrefillTps = avg('prefill');
             },
 
             async clearStats() {
@@ -5422,6 +5666,50 @@
                     this.loadBenchDeviceInfo();
                 }
 
+                const body = JSON.stringify({
+                    model_id: this.benchExternalEnabled ? this.externalModel.trim() : this.benchModelId,
+                    context_profile: this.benchContextProfile,
+                    align_prompt_to_ane: this.benchAlignPromptToAne,
+                    prompt_lengths: promptLengths,
+                    generation_length: 128,
+                    batch_sizes: batchSizes,
+                    force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
+                    external: this.benchExternalEnabled ? this.externalRequestBody() : null,
+                });
+
+                if (this.benchRunning) {
+                    try {
+                        const response = await fetch('/admin/api/bench/start', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body,
+                        });
+                        if (response.status === 401) {
+                            window.location.href = '/admin';
+                            return;
+                        }
+                        const data = await response.json();
+                        if (!response.ok) throw new Error(data.detail || window.t('js.error.start_benchmark_failed'));
+                        if (data.status === 'queued') {
+                            this.benchQueue = data.queue || [];
+                        } else {
+                            // Nothing was running any more, so the server started this one.
+                            this.benchOtherActive = {
+                                bench_id: data.bench_id,
+                                model_id: this.benchExternalEnabled ? this.externalModel.trim() : this.benchModelId,
+                                context_profile: this.benchContextProfile,
+                                force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
+                                external: this.benchExternalEnabled,
+                            };
+                            this.acceptOtherBench(true);
+                        }
+                    } catch (err) {
+                        this.benchError = err.message;
+                    }
+                    return;
+                }
+
+                this._benchArchive();
                 // Reset state
                 this.benchRunning = true;
                 this.benchProgress = null;
@@ -5437,21 +5725,17 @@
                 this.benchRunExternal = this.benchExternalEnabled
                     ? { base_url: this.externalBaseUrl.trim(), model: this.externalModel.trim() }
                     : null;
+                this.benchRun = {
+                    model_id: this.benchModelId,
+                    force_lm_engine: this.benchForceLmEngine,
+                    context_profile: this.benchContextProfile,
+                };
 
                 try {
                     const response = await fetch('/admin/api/bench/start', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            model_id: this.benchExternalEnabled ? this.externalModel.trim() : this.benchModelId,
-                            context_profile: this.benchContextProfile,
-                            align_prompt_to_ane: this.benchAlignPromptToAne,
-                            prompt_lengths: promptLengths,
-                            generation_length: 128,
-                            batch_sizes: batchSizes,
-                            force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
-                            external: this.benchExternalEnabled ? this.externalRequestBody() : null,
-                        }),
+                        body,
                     });
 
                     if (response.status === 401) {
@@ -5467,12 +5751,75 @@
                     }
 
                     const data = await response.json();
+                    if (data.status === 'queued') {
+                        // Another tab started a run first; attach to it.
+                        this.benchRunning = false;
+                        this.benchQueue = data.queue || [];
+                        await this.loadBenchState();
+                        // The previous run may still be uploading, so the
+                        // queued run has no SSE stream yet; follow it here.
+                        if (!this.benchRunning) this._benchFollowQueue();
+                        return;
+                    }
                     this.benchBenchId = data.bench_id;
                     this.connectBenchSSE(data.bench_id);
                 } catch (err) {
                     console.error('Failed to start benchmark:', err);
                     this.benchError = window.t('js.error.start_benchmark_error').replace('{message}', err.message);
                     this.benchRunning = false;
+                }
+            },
+
+            _benchArchive() {
+                if (!this.benchSingleResults.length && !this.benchBatchResults.length) return;
+                let text;
+                try {
+                    text = this.benchBuildText();
+                } catch (e) {
+                    console.error('Failed to archive benchmark results:', e);
+                    return;
+                }
+                const model = this.benchRunExternal?.model || this.benchRun?.model_id || this.benchModelId;
+                this.benchCompleted = [{ model_id: model, text }, ...this.benchCompleted].slice(0, 10);
+            },
+
+            async _benchFollowQueue() {
+                if (this.benchFollowing) return;
+                this.benchFollowing = true;
+                try {
+                    for (let i = 0; i < 240; i++) {
+                        await new Promise(r => setTimeout(r, 500));
+                        let data;
+                        try {
+                            const resp = await fetch('/admin/api/bench/active');
+                            if (!resp.ok) return;
+                            data = await resp.json();
+                        } catch (err) {
+                            return;
+                        }
+                        this.benchQueue = data.queue || [];
+                        if (data.running && data.bench_id && data.bench_id !== this.benchBenchId) {
+                            this.benchOtherActive = data;
+                            // Keep the form: the user may be editing the next request.
+                            this.acceptOtherBench(true);
+                            return;
+                        }
+                        if (!data.running && this.benchQueue.length === 0) return;
+                    }
+                } finally {
+                    this.benchFollowing = false;
+                }
+            },
+
+            async removeFromBenchQueue(queueId) {
+                try {
+                    const resp = await fetch(
+                        `/admin/api/bench/queue/${encodeURIComponent(queueId)}`,
+                        { method: 'DELETE' }
+                    );
+                    if (resp.ok) this.benchQueue = (await resp.json()).queue || [];
+                } catch (err) {
+                    this.benchError = err.message;
                 }
             },
 
@@ -5542,6 +5889,7 @@
                             this.benchProgress = null;
                             es.close();
                             this.benchEventSource = null;
+                            this._benchFollowQueue();
                         } else if (data.type === 'upload_skipped') {
                             this.benchUploadSkipped = {
                                 reason: data.reason || 'external_endpoint',
@@ -5553,6 +5901,7 @@
                             es.close();
                             this.benchEventSource = null;
                             this.loadModels();
+                            this._benchFollowQueue();
                         } else if (data.type === 'error') {
                             this.benchError = data.message;
                             this.benchRunning = false;
@@ -5560,6 +5909,7 @@
                             es.close();
                             this.benchEventSource = null;
                             this.loadModels();
+                            this._benchFollowQueue();
                         }
 
                     } catch (err) {
@@ -5582,6 +5932,7 @@
                 if (!this.benchBenchId) return;
                 try {
                     await fetch(`/admin/api/bench/${this.benchBenchId}/cancel`, { method: 'POST' });
+                    this.benchQueue = [];
                 } catch (err) {
                     console.error('Failed to cancel benchmark:', err);
                 }
@@ -5846,6 +6197,11 @@
             },
 
             benchBuildText() {
+                const run = this.benchRun || {
+                    model_id: this.benchModelId,
+                    force_lm_engine: this.benchForceLmEngine,
+                    context_profile: this.benchContextProfile,
+                };
                 const pad = (s, w) => s.toString().padStart(w);
                 const rpad = (s, w) => s.toString().padEnd(w);
                 let lines = [];
@@ -5865,15 +6221,15 @@
                 } else {
                     lines.push(
                         window.t('bench.results.text_export.benchmark_model')
-                            .replace('{model}', () => this.benchModelId)
+                            .replace('{model}', () => run.model_id)
                     );
-                    lines.push(this.benchForceLmEngine
+                    lines.push(run.force_lm_engine
                         ? window.t('bench.results.text_export.engine_force_lm')
                         : window.t('bench.results.text_export.engine_auto'));
                 }
                 lines.push(
                     window.t('bench.results.text_export.context')
-                        .replace('{context}', this.benchContextLabel(this.benchContextProfile))
+                        .replace('{context}', this.benchContextLabel(run.context_profile))
                 );
                 lines.push('='.repeat(80));
 
@@ -5945,10 +6301,9 @@
                 return lines.join('\n');
             },
 
-            benchCopyText() {
-                const text = this.benchBuildText();
+            benchCopyText(text = this.benchBuildText(), key = true) {
                 const onSuccess = () => {
-                    this.benchCopied = true;
+                    this.benchCopied = key;
                     setTimeout(() => { this.benchCopied = false; }, 2000);
                 };
                 if (navigator.clipboard && window.isSecureContext) {
@@ -5989,6 +6344,7 @@
                     const resp = await fetch('/admin/api/bench/active');
                     if (!resp.ok) return;
                     const data = await resp.json();
+                    this.benchQueue = data.queue || [];
 
                     if (!data.running || !data.bench_id) {
                         this.benchOtherActive = null;
@@ -6033,21 +6389,29 @@
             // Restore the config UI from an active run discovered via
             // /api/bench/active. External model ids aren't in the local
             // dropdown, so the external flag drives which controls light up.
-            _restoreBenchRunSource(data) {
-                this.benchContextProfile = data.context_profile || 'code_python';
-                if (data.external) {
-                    this.benchExternalEnabled = true;
-                    this.benchRunExternal = {
+            _restoreBenchRunSource(data, keepForm = false) {
+                const profile = data.context_profile || 'code_python';
+                this.benchRun = {
+                    model_id: data.model_id,
+                    force_lm_engine: !!data.force_lm_engine,
+                    context_profile: profile,
+                };
+                this.benchRunExternal = data.external
+                    ? {
                         // base_url is intentionally not exposed by the API;
                         // fall back to this browser's stored setting.
                         base_url: this.externalBaseUrl.trim(),
                         model: data.model_id,
-                    };
+                    }
+                    : null;
+                if (keepForm) return;
+                this.benchContextProfile = profile;
+                if (data.external) {
+                    this.benchExternalEnabled = true;
                 } else {
                     this.benchModelId = data.model_id;
                     this.benchForceLmEngine = !!data.force_lm_engine;
                     this.benchExternalEnabled = false;
-                    this.benchRunExternal = null;
                 }
             },
 
@@ -6062,16 +6426,28 @@
                 return window.t(keys[profile] || keys.code_python);
             },
 
+            benchUploadSkippedLabel(reason) {
+                const keys = {
+                    external_endpoint: 'bench.upload_skipped.reason_external',
+                    splash: 'bench.upload_skipped.reason_splash',
+                    ane_aligned_prompt: 'bench.upload_skipped.reason_ane_aligned_prompt',
+                    custom_generation_length: 'bench.upload_skipped.reason_custom_generation_length',
+                    lora_adapter: 'bench.upload_skipped.reason_lora_adapter',
+                };
+                return window.t(keys[reason] || 'bench.upload_skipped.reason_default');
+            },
+
             // User clicked "View live" on the banner — clear the stale
             // result display, attach to the active run. The replay-on-
             // subscribe stream re-delivers every event so the new bench
             // populates its table from the start.
-            acceptOtherBench() {
+            acceptOtherBench(keepForm = false) {
                 if (!this.benchOtherActive) return;
                 const other = this.benchOtherActive;
                 this.benchOtherActive = null;
+                this._benchArchive();
                 this.benchBenchId = other.bench_id;
-                this._restoreBenchRunSource(other);
+                this._restoreBenchRunSource(other, keepForm);
                 this.benchRunning = true;
                 this.benchSingleResults = [];
                 this.benchBatchResults = [];
@@ -6218,7 +6594,7 @@
             // Local runs unload the resident models, so they ask first. External
             // endpoints and additions to a running accuracy queue do not.
             requestBenchConfirm(kind) {
-                if (kind === 'throughput' && this.benchExternalEnabled) return this.startBenchmark();
+                if (kind === 'throughput' && (this.benchExternalEnabled || this.benchRunning)) return this.startBenchmark();
                 if (kind === 'accuracy' && (this.accExternalEnabled || this.accRunning)) return this.addToAccQueue();
                 this.benchConfirm = kind;
             },
@@ -8192,6 +8568,20 @@
                 }
             },
 
+            oqOutputOptions() {
+                return {
+                    model_path: this.oqSelectedModelPath,
+                    oq_level: this.oqLevel,
+                    group_size: 64,
+                    text_only: this.oqTextOnly,
+                    dtype: this.oqDtype,
+                    preserve_mtp: this.oqSelectedModelHasMtp() && this.oqPreserveMtp,
+                    mtp_assistant_model_path: this.oqMtpAssistantCandidates().some(m => m.path === this.oqMtpAssistantPath)
+                        ? this.oqMtpAssistantPath : '',
+                    preserve_ngram_table: this.oqPreservesNgram(),
+                };
+            },
+
             async startOQQuantization() {
                 if (!this.oqSelectedModelPath || this.oqStarting) return;
                 this.oqError = '';
@@ -8199,19 +8589,12 @@
                 this.oqStarting = true;
                 try {
                     const payload = {
-                        model_path: this.oqSelectedModelPath,
-                        oq_level: this.oqLevel,
-                        group_size: 64,
+                        ...this.oqOutputOptions(),
                         sensitivity_model_path: this.oqSensitivityModelPath,
-                        text_only: this.oqTextOnly,
-                        dtype: this.oqDtype,
-                        preserve_mtp: this.oqSelectedModelHasMtp() ? this.oqPreserveMtp : false,
-                        mtp_assistant_model_path: this.oqMtpAssistantCandidates().some(m => m.path === this.oqMtpAssistantPath)
-                            ? this.oqMtpAssistantPath : '',
-                        preserve_ngram_table: this.oqPreservesNgram(),
                     };
                     if (this.oqEnhanced) {
                         payload.enhanced = true;
+                        payload.hadamard = this.oqHadamardActive();
                         payload.imatrix_reuse_cache = this.oqeReuseImatrixCache;
                         payload.imatrix_cache_path = this.oqeImatrixCachePath.trim();
                         payload.imatrix_strict = this.oqeStrictImatrix;
@@ -8225,7 +8608,7 @@
                     if (response.ok) {
                         const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                         const name = model ? model.name : this.oqSelectedModelPath;
-                        this.oqSuccess = window.t('models.oq.quantization_started').replace('{name}', name).replace('{model}', 'oQ' + this.oqLevel + (this.oqEnhanced ? 'e' : ''));
+                        this.oqSuccess = window.t('models.oq.quantization_started').replace('{name}', name).replace('{model}', this.oqLevelLabel(this.oqLevel));
                         await this.loadOQTasks();
                         this.startOQRefresh();
                         setTimeout(() => { this.oqSuccess = ''; }, 5000);
@@ -8374,7 +8757,17 @@
             },
 
             oqLevelLabel(level) {
-                return `oQ${level}${this.oqEnhanced ? 'e' : ''}`;
+                return `oQ${level}${this.oqHadamardActive() ? 'h' : (this.oqEnhanced ? 'e' : '')}`;
+            },
+
+            oqSelectedModelSupportsOqh() {
+                const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
+                if (!model?.oqh_supported) return false;
+                return model.oqh_max_level == null || this.oqLevel < model.oqh_max_level;
+            },
+
+            oqHadamardActive() {
+                return this.oqEnhanced && this.oqHadamard && this.oqSelectedModelSupportsOqh();
             },
 
             oqSelectedModelIsVLM() {
@@ -8385,6 +8778,11 @@
             oqSelectedModelHasMtp() {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 return model?.has_mtp_heads || false;
+            },
+
+            oqSelectedModelHasBundledDspark() {
+                const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
+                return model?.has_bundled_dspark || false;
             },
 
             oqEstimatedMemory() {
@@ -8408,6 +8806,7 @@
             },
 
             oqEstimate: null,
+            oqEstimateError: '',
             _oqEstimateTimer: null,
 
             oqEstimatedBpw() {
@@ -8418,27 +8817,30 @@
                 return this.oqEstimate?.output_size_formatted || '';
             },
 
-            oqRefreshEstimate() {
+            oqRefreshEstimate(options = this.oqOutputOptions()) {
                 // Debounce: wait 300ms after last change
                 if (this._oqEstimateTimer) clearTimeout(this._oqEstimateTimer);
-                if (!this.oqSelectedModelPath) {
-                    this.oqEstimate = null;
-                    return;
-                }
+                const revision = (this._oqEstimateRevision || 0) + 1;
+                this._oqEstimateRevision = revision;
+                this.oqEstimate = null;
+                this.oqEstimateError = '';
+                if (!options.model_path) return;
+                const params = new URLSearchParams(options);
                 this._oqEstimateTimer = setTimeout(async () => {
                     try {
-                        const params = new URLSearchParams({
-                            model_path: this.oqSelectedModelPath,
-                            oq_level: this.oqLevel,
-                            preserve_mtp: this.oqSelectedModelHasMtp() && this.oqPreserveMtp ? 'true' : 'false',
-                            preserve_ngram_table: this.oqPreservesNgram() ? 'true' : 'false',
-                        });
                         const resp = await fetch(`/admin/api/oq/estimate?${params}`);
+                        const result = await resp.json();
+                        if (this._oqEstimateRevision !== revision) return;
                         if (resp.ok) {
-                            this.oqEstimate = await resp.json();
+                            this.oqEstimate = result;
+                        } else {
+                            this.oqEstimateError = result.detail || resp.statusText
+                                || window.t('js.error.connection_error');
                         }
                     } catch (e) {
-                        console.error('Failed to estimate oQ:', e);
+                        if (this._oqEstimateRevision === revision) {
+                            this.oqEstimateError = window.t('js.error.connection_error');
+                        }
                     }
                 }, 300);
             },
@@ -9210,7 +9612,7 @@
             // A downloaded checkpoint with Hub changes offers Update instead of the download buttons.
             hfShowsUpdate() {
                 const detail = this.hfModelDetail;
-                return !!(detail && !detail.is_adapter && !detail.unsupported_reason && detail.layout !== 'gguf'
+                return !!(detail && !detail.unsupported_reason && detail.layout !== 'gguf'
                     && detail.update_files?.length && this.isModelDownloaded(detail.repo_id));
             },
 

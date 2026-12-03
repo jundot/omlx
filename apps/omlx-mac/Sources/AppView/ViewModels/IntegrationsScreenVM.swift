@@ -9,7 +9,9 @@ final class IntegrationsScreenVM {
         case codexModel, opencodeModel, openclawModel, piModel, openclawToolsProfile
         case hermesModel, copilotModel, dshModel, vibeModel
         case mcpConfig
-        case splashPath, splashLimits, splashKvFormat, splashAnePrefill
+        case splashPath, splashLimits, splashKvFormat, splashActivations
+        case splashAnePrefill, splashMaxConcurrentRequests
+        case transformersEngineEnabled, latestTransformersEnabled
         case markitdownEnabled, markitdownExposeModel, markitdownMaxFileSize
         case markitdownMaxFiles, markitdownPdfProcessingEngine
     }
@@ -39,11 +41,18 @@ final class IntegrationsScreenVM {
     var splashPathDraft: String = ""
     var editingSplashPath = false
     var splashKvFormat: String = "int8"
+    var splashActivations: String = "bf16"
     var splashAnePrefill = true
     /// Whole GB as text; empty means automatic.
     var splashMaxMemoryGb: String = ""
     var splashSsdCacheGb: String = ""
     private var splashLimitsLoaded = ("", "")
+    var splashMaxConcurrentRequests: String = ""
+
+    private(set) var transformers: GlobalSettingsDTO.TransformersStatus?
+    var transformersEngineEnabled = false
+    var latestTransformersEnabled = false
+    private(set) var latestTransformersOnPyPI: GlobalSettingsDTO.LatestTransformersOnPyPI?
 
     // MarkItDown
     var markitdownEnabled = true
@@ -106,7 +115,7 @@ final class IntegrationsScreenVM {
     // which can drift after a hot-reload).
     private(set) var serverHost: String = "127.0.0.1"
     private(set) var serverPort: Int = 8000
-    private(set) var serverApiKey: String = ""
+    private(set) var serverApiKeySet: Bool = false
     private(set) var cliPrefix: String = "omlx"
 
     /// Popup options: a leading "Select model…" placeholder + every model id.
@@ -173,10 +182,18 @@ final class IntegrationsScreenVM {
         "\(cliCommandPrefix) launch claude_desktop"
     }
 
-    /// Env-var recipe that runs the real `claude` binary directly. Mirrors
-    /// `claudeCodeCommand` in dashboard.js — cloud form unsets the Anthropic
-    /// vars, local form sets them to point at the oMLX server.
-    var claudeEnvRecipe: String {
+    func claudeEnvRecipeForCopy(client: OMLXClient) async throws -> String {
+        guard serverApiKeySet else { return claudeEnvRecipe(authToken: "") }
+        return try await claudeEnvRecipe(authToken: client.revealApiKey())
+    }
+
+    /// `claudeEnvRecipe` with the API key masked, for display only. Mirrors
+    /// `claudeCodeCommandDisplay` in dashboard.js.
+    var claudeEnvRecipeDisplay: String {
+        claudeEnvRecipe(authToken: serverApiKeySet ? "••••••••" : "")
+    }
+
+    private func claudeEnvRecipe(authToken: String) -> String {
         if claudeMode == "cloud" {
             return "env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN "
                  + "-u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL "
@@ -189,8 +206,8 @@ final class IntegrationsScreenVM {
         var parts: [String] = []
         parts.append(Self.shellEnvAssign("ANTHROPIC_BASE_URL",
                                          "http://\(formatDisplayHost(serverHost)):\(serverPort)"))
-        if !serverApiKey.isEmpty {
-            parts.append(Self.shellEnvAssign("ANTHROPIC_AUTH_TOKEN", serverApiKey))
+        if !authToken.isEmpty {
+            parts.append(Self.shellEnvAssign("ANTHROPIC_AUTH_TOKEN", authToken))
         }
         parts.append(Self.shellEnvAssign("ANTHROPIC_DEFAULT_OPUS_MODEL",   opus))
         parts.append(Self.shellEnvAssign("ANTHROPIC_DEFAULT_SONNET_MODEL", sonnet))
@@ -291,10 +308,14 @@ final class IntegrationsScreenVM {
                 self.dshModel             = it.dshModel ?? ""
                 self.splashPathSetting    = it.splashPath ?? ""
                 self.splashKvFormat       = it.splashKvFormat ?? "int8"
+                self.splashActivations    = it.splashActivations ?? "bf16"
                 self.splashAnePrefill     = it.splashAnePrefill ?? true
                 self.splashMaxMemoryGb    = Self.gigabytesText(it.splashMaxMemoryGb)
                 self.splashSsdCacheGb     = Self.gigabytesText(it.splashSsdCacheGb)
                 self.splashLimitsLoaded   = (self.splashMaxMemoryGb, self.splashSsdCacheGb)
+                self.splashMaxConcurrentRequests = it.splashMaxConcurrentRequests.map(String.init) ?? ""
+                self.transformersEngineEnabled = it.transformersEngineEnabled ?? false
+                self.latestTransformersEnabled = it.latestTransformersEnabled ?? false
             }
             self.markitdownEnabled = settings.integrations?.markitdownEnabled ?? true
             self.markitdownExposeModel = settings.integrations?.markitdownExposeModel ?? false
@@ -317,6 +338,7 @@ final class IntegrationsScreenVM {
             )
             self.webSearchLoaded = webSearch
             self.splash = settings.externalEngines?.splash
+            self.transformers = settings.externalEngines?.transformers
             if let mcp = settings.mcp {
                 let path = mcp.configPath ?? ""
                 self.mcpConfigPath = path
@@ -326,13 +348,12 @@ final class IntegrationsScreenVM {
             // Available models
             try await refreshModels(client: client)
 
-            // Stats — host/port/api_key/cli_prefix for the command builders.
             // Failure here is non-fatal: the screen still works against the
             // default `omlx` prefix and 127.0.0.1:8000.
             if let stats = try? await client.getStats() {
                 if let host = stats.host, !host.isEmpty { self.serverHost = host }
                 if let port = stats.port               { self.serverPort = port }
-                self.serverApiKey = stats.apiKey ?? ""
+                self.serverApiKeySet = stats.apiKeySet ?? false
                 if let prefix = stats.cliPrefix, !prefix.isEmpty {
                     self.cliPrefix = prefix
                 }
@@ -366,7 +387,14 @@ final class IntegrationsScreenVM {
         case .splashPath:
             patch.splashPath = Self.trimmed(splashPathDraft)
         case .splashKvFormat:       patch.splashKvFormat = splashKvFormat
+        case .splashActivations:    patch.splashActivations = splashActivations
         case .splashAnePrefill:     patch.splashAnePrefill = splashAnePrefill
+        case .splashMaxConcurrentRequests:
+            patch.splashMaxConcurrentRequests = Int(splashMaxConcurrentRequests).map(PatchOptionalInt.value) ?? PatchOptionalInt.null
+        case .transformersEngineEnabled:
+            patch.transformersEngineEnabled = transformersEngineEnabled
+        case .latestTransformersEnabled:
+            patch.latestTransformersEnabled = latestTransformersEnabled
         case .splashLimits:
             guard let memory = Self.gigabytesPatch(splashMaxMemoryGb, minimum: 1),
                   let ssd = Self.gigabytesPatch(splashSsdCacheGb, minimum: 0) else {
@@ -429,6 +457,8 @@ final class IntegrationsScreenVM {
                 await load(client: client)
             case .splashLimits:
                 self.splashLimitsLoaded = (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb))
+            case .transformersEngineEnabled, .latestTransformersEnabled:
+                self.transformers = try await client.getTransformersRuntime()
             case .markitdownEnabled:
                 if let value = patch.markitdownEnabled { markitdownLoaded.enabled = value }
                 try await refreshModels(client: client)
@@ -455,9 +485,90 @@ final class IntegrationsScreenVM {
             case .markitdownEnabled: markitdownEnabled = markitdownLoaded.enabled
             case .markitdownExposeModel: markitdownExposeModel = markitdownLoaded.exposeModel
             case .markitdownPdfProcessingEngine: markitdownPdfProcessingEngine = markitdownLoaded.pdfProcessingEngine
+            case .transformersEngineEnabled: transformersEngineEnabled.toggle()
+            case .latestTransformersEnabled: latestTransformersEnabled.toggle()
             default: break
             }
             self.lastError = error.omlxDescription
+        }
+    }
+
+    var canEnableTransformersEngine: Bool {
+        transformersEngineEnabled || transformers?.runtime.state == "installed"
+            || transformers?.torchVersion != nil
+    }
+
+    var canEnableLatestTransformers: Bool {
+        latestTransformersEnabled || transformers?.latest.state == "installed"
+    }
+
+    func loadLatestTransformersOnPyPI(client: OMLXClient) async {
+        do {
+            latestTransformersOnPyPI = try await client.getLatestTransformersOnPyPI()
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    func downloadTorchRuntime(client: OMLXClient) async {
+        await followDownload(client: client) { try await client.downloadTransformersRuntime() }
+    }
+
+    func downloadLatestTransformers(client: OMLXClient) async {
+        await followDownload(client: client) { try await client.downloadLatestTransformers() }
+    }
+
+    private func followDownload(
+        client: OMLXClient,
+        start: () async throws -> GlobalSettingsDTO.TransformersStatus
+    ) async {
+        do {
+            transformers = try await start()
+            while transformers?.runtime.state == "installing"
+                || transformers?.latest.state == "installing" {
+                try await Task.sleep(for: .seconds(1))
+                transformers = try await client.getTransformersRuntime()
+            }
+            lastError = nil
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    func restartServer(services: AppServices, client: OMLXClient) async {
+        do {
+            try await services.restartServer()
+        } catch {
+            lastError = error.omlxDescription
+            return
+        }
+        for _ in 0..<60 {
+            try? await Task.sleep(for: .seconds(1))
+            if let status = try? await client.getTransformersRuntime() {
+                transformers = status
+                lastError = nil
+                return
+            }
+        }
+    }
+
+    func removeTorchRuntime(client: OMLXClient) async {
+        await remove(client: client) { try await client.removeTransformersRuntime() }
+    }
+
+    func removeLatestTransformers(client: OMLXClient) async {
+        await remove(client: client) { try await client.removeLatestTransformers() }
+    }
+
+    private func remove(
+        client: OMLXClient,
+        call: () async throws -> GlobalSettingsDTO.TransformersStatus
+    ) async {
+        do {
+            transformers = try await call()
+            await load(client: client)
+        } catch {
+            lastError = error.omlxDescription
         }
     }
 

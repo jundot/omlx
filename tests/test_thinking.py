@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for thinking/reasoning content parser."""
 
+from types import SimpleNamespace
+
 import pytest
 
-from omlx.api.thinking import ThinkingParser, extract_thinking
+from omlx.api.thinking import ThinkingParser, extract_thinking, leading_thinking_only
 
 class TestExtractThinking:
     """Tests for non-streaming extract_thinking()."""
@@ -536,4 +538,21 @@ def test_prompt_opened_complete_text_matches_stream(text, truncated):
     streamed = ("".join(p[0] for p in parts), "".join(p[1] for p in parts))
     assert (
         extract_thinking(text, truncated=truncated, start_in_thinking=True) == streamed
+    )
+
+
+def test_qwen3_keeps_quoted_think_tags_in_the_answer():
+    qwen = SimpleNamespace(
+        think_start="<think>", name_or_path="Jundot/Qwen3.8-Flash-Next-oQ4e-mtp"
+    )
+    other = SimpleNamespace(
+        think_start="<think>", name_or_path="mlx-community/DeepSeek-V4.1-Flash"
+    )
+    assert leading_thinking_only(qwen)
+    assert not leading_thinking_only(other)
+    answer = "BEFORE\npattern = re.compile(r'<think>.*?</think>', re.S)\nAFTER"
+    text = "<think>\nplan\n</think>\n\n" + answer
+    assert extract_thinking(text, leading_only=leading_thinking_only(qwen)) == (
+        "plan",
+        answer,
     )

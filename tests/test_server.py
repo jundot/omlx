@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
+from omlx.api.thinking import extract_thinking
+from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
@@ -461,6 +463,37 @@ class TestGetSamplingParams:
         assert isinstance(result, tuple)
         assert len(result) == 10
 
+    def test_models_status_reports_ocr_default_and_profile_override(self, tmp_path):
+        pool = srv.EnginePool()
+        pool._entries["glm-ocr"] = EngineEntry(
+            model_id="glm-ocr",
+            model_path=str(tmp_path / "glm-ocr"),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=0,
+            config_model_type="glm_ocr",
+        )
+        manager = ModelSettingsManager(tmp_path)
+        pool.apply_settings_overrides(manager)
+        manager.save_profile(
+            model_id="glm-ocr",
+            name="short",
+            display_name="Short",
+            description=None,
+            settings={"max_tokens": 1024},
+            expose_as_model=True,
+        )
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+
+        response = TestClient(app).get("/v1/models/status")
+
+        assert response.status_code == 200
+        limits = {
+            model["id"]: model["max_tokens"] for model in response.json()["models"]
+        }
+        assert limits == {"glm-ocr": 4096, "glm-ocr:short": 1024}
+
     def test_defaults(self):
         """Test default values with no request or model params."""
         (
@@ -749,8 +782,21 @@ class TestExceptionHandlers:
         """Test that exception handlers return proper JSON responses."""
         response = client.get("/v1/nonexistent-endpoint")
         assert response.status_code == 404
-        data = response.json()
-        assert "detail" in data or "error" in data
+        assert response.json()["error"]["type"] == "not_found_error"
+
+    def test_metal_compiler_daemon_failure_returns_503(self):
+        test_app = FastAPI()
+        test_app.add_exception_handler(Exception, srv.unhandled_exception_handler)
+
+        @test_app.get("/v1/chat/completions")
+        def raise_dead_compiler():
+            raise RuntimeError("Unable to reach MTLCompilerService: Broken pipe")
+
+        response = TestClient(test_app, raise_server_exceptions=False).get(
+            "/v1/chat/completions"
+        )
+        assert response.status_code == 503
+        assert "restart" in response.json()["error"]["message"]
 
     def test_api_validation_error_openai_format(self, client):
         """Test that /v1/* validation errors use OpenAI-compatible format."""
@@ -805,7 +851,40 @@ class TestExceptionHandlers:
             headers={"content-type": "application/json"},
         )
         assert response.status_code == 400
-        assert response.json()["error"]["param"] == param
+        body = response.json()
+        assert body["error"]["param"] == param
+        assert ("type" in body) == path.startswith("/v1/messages")
+
+    def test_anthropic_method_not_allowed(self, client):
+        response = client.get("/v1/messages")
+        assert response.status_code == 405
+        assert response.headers["allow"] == "POST"
+        assert response.json()["type"] == "error"
+
+    @pytest.mark.parametrize(
+        ("exc", "status", "code"),
+        [
+            (srv.SchedulerQueueFullError(current_depth=32, max_depth=32), 503, None),
+            (srv.DistributedInferenceError("rank 1 is down"), 503, None),
+            (RuntimeError("boom"), 500, None),
+            (srv._ToolCallGenerationError({"message": "m", "code": "bad"}), 500, "bad"),
+        ],
+    )
+    def test_anthropic_server_errors(self, client, monkeypatch, exc, status, code):
+        monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(side_effect=exc))
+        response = client.post(
+            "/v1/messages",
+            json={
+                "model": "m",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert response.status_code == status
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "api_error"
+        assert body["error"]["code"] == code
 
     def test_non_api_validation_error_with_value_error_ctx_returns_422(self):
         """A ValueError-raising validator on a non-/v1/ route must 422, not 500.
@@ -1601,6 +1680,28 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
     assert "thinking_budget" not in kwargs
 
 
+@pytest.mark.parametrize(
+    "output_config, thinking, expected",
+    [
+        ({"effort": "xhigh"}, None, {"reasoning_effort": "xhigh"}),
+        ({"effort": "high"}, {"type": "disabled"}, {"enable_thinking": False}),
+    ],
+)
+def test_anthropic_output_config_effort_reaches_template(
+    monkeypatch, output_config, thinking, expected
+):
+    body = {
+        "messages": [{"role": "user", "content": "Hello"}],
+        "output_config": output_config,
+    }
+    if thinking is not None:
+        body["thinking"] = thinking
+
+    kwargs = _anthropic_preflight_kwargs(monkeypatch, body)
+
+    assert kwargs["chat_template_kwargs"] == expected
+
+
 def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
     """Return the kwargs /v1/messages hands to engine.preflight_chat."""
     engine = MagicMock()
@@ -1652,6 +1753,7 @@ class TestRequestBodySizeLimit:
             "/echo", content=b"x" * 4096, headers={"content-type": "application/json"}
         )
         assert response.status_code == 413
+        assert response.json()["type"] == "error"
         assert response.json()["error"]["type"] == "request_too_large"
 
     def test_content_length_under_limit_reaches_handler(self, client):
@@ -1781,6 +1883,62 @@ def test_chat_completion_returns_token_logprobs(
     assert content[0]["top_logprobs"] == [
         {"token": "x", "logprob": -3.0, "bytes": [120]}
     ]
+
+
+@pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions"]
+)
+def test_specprefill_values_follow_the_requested_model(
+    monkeypatch, tmp_path, prepared_chat_engine, path
+):
+    """A base model and its exposed profile share the attached draft."""
+    engine = prepared_chat_engine
+    engine.specprefill_draft_path = "/draft"
+    engine.preflight_chat = engine.preflight_completion = AsyncMock()
+    engine.chat = engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    manager = ModelSettingsManager(tmp_path)
+    manager.set_settings("test-model", ModelSettings(specprefill_threshold=4096))
+    manager.save_profile(
+        "test-model",
+        name="fast",
+        display_name="Fast",
+        description=None,
+        settings={
+            "specprefill_enabled": True,
+            "specprefill_draft_model": "/draft",
+            "specprefill_keep_pct": 0.4,
+        },
+        expose_as_model=True,
+    )
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    state.settings_manager = manager
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "/v1/responses": {"input": "Hi", "store": False},
+        "/v1/completions": {"prompt": "Hi"},
+    }.get(path, {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16})
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    for model, expected in (
+        ("test-model", (False, 0.2, 4096)),
+        ("test-model:fast", (True, 0.4, 4096)),
+    ):
+        response = client.post(path, json={"model": model, **body})
+        assert response.status_code == 200, response.text
+        sent = engine.chat.call_args.kwargs
+        assert (
+            sent["specprefill"],
+            sent["specprefill_keep_pct"],
+            sent["specprefill_threshold"],
+        ) == expected
 
 
 @pytest.mark.parametrize("subclass", [False, True])
@@ -2072,3 +2230,28 @@ def test_ignore_eos_reaches_the_engine(
     else:
         generated = (engine.chat if chat else engine.generate).call_args.kwargs
     assert generated.get("ignore_eos", False) is bool(ignore_eos)
+
+
+def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
+    tok = MagicMock(spec=[])
+    tok.tool_call_start = "<tool_call>"
+    tok.tool_call_end = "</tool_call>"
+    tok.think_start = "<think>"
+    tok.name_or_path = "Qwen/Qwen3.6-35B-A3B"
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+    text = (
+        'I could call <tool_call>\n{"name": "get_weather", "arguments": '
+        '{"city": "Par</think>\n\nIt is sunny in Paris.'
+    )
+    thinking, content = extract_thinking(
+        text, start_in_thinking=True, leading_only=True
+    )
+    extraction = extract_tool_calls_with_thinking(
+        thinking, content, tokenizer=tok, tools=tools, finish_reason="stop"
+    )
+    output = GenerationOutput(text=text, finish_reason="stop")
+
+    assert content == "It is sunny in Paris."
+    assert srv._nonstream_recovery_text(
+        extraction, content, output, tok, tools, start_in_thinking=True
+    ) == (None, False)

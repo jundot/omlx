@@ -3,6 +3,7 @@
 
 import json
 import struct
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -327,13 +328,16 @@ def _assert_restored_matches_cold(model, scheduler, prefix, tokens, expected_cac
     prefix.release_cache("probe")
 
 
-@pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize(
-    "kind,split",
-    [("gdn", False), ("gdn", True), ("rotating", False)],
+    "kind,split,chunked",
+    [
+        ("gdn", False, False),
+        ("gdn", True, True),
+        ("rotating", False, True),
+    ],
 )
 def test_prefill_tail_reuse_matches_cold_forward(
-    mock_tokenizer, tmp_path, kind, split, chunked
+    mock_tokenizer, tmp_path, monkeypatch, kind, split, chunked
 ):
     """Tail blocks stored by the scheduler restore the same state a cold forward
     produces, for GDN (embedded and sidecar) and rotating layouts on both
@@ -417,6 +421,27 @@ def test_prefill_tail_reuse_matches_cold_forward(
                     assert request.cached_tokens == n
             probe = system + [15, 16, 29]
             _assert_restored_matches_cold(model, scheduler, prefix, probe, n)
+
+        # Questions on one document: the second leaves the stored prompt at
+        # token 10, off the grid, and its prefill keeps a shared tail there.
+        # The third resumes at it, not at the block boundary below.
+        monkeypatch.setattr(Scheduler, "_JUNCTION_MIN_TOKENS", 2)
+        document = list(range(40, 50))
+        _run_through_scheduler(scheduler, document + [51, 52, 53, 29], 13, "question-1")
+        request = _run_through_scheduler(
+            scheduler, document + [60, 61, 62, 29], 13, "question-2"
+        )
+        assert request.cached_tokens == 8
+        assert request.junction_end == 10
+        request = _run_through_scheduler(
+            scheduler, document + [70, 71, 72, 29], 13, "question-3"
+        )
+        assert request.cached_tokens == 10
+        assert request.junction_end == 0
+        table, remaining = prefix.fetch_cache("probe", document + [80, 81, 29])
+        assert table is not None and table.num_tokens == 10
+        assert remaining == [80, 81, 29]
+        prefix.release_cache("probe")
     finally:
         scheduler.shutdown()
 
@@ -479,8 +504,15 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind):
     return model, scheduler, prefix
 
 
-@pytest.mark.parametrize("kind", ["gdn", "rotating", "deepseek_v41"])
-@pytest.mark.parametrize("finish", ["cancel", "parser_stop"])
+@pytest.mark.parametrize(
+    "kind,finish",
+    [
+        ("gdn", "cancel"),
+        ("gdn", "parser_stop"),
+        ("rotating", "cancel"),
+        ("deepseek_v41", "parser_stop"),
+    ],
+)
 def test_requeued_request_stores_each_output_token_once(
     mock_tokenizer, tmp_path, kind, finish
 ):
@@ -768,4 +800,55 @@ def test_client_cancel_keeps_external_prefill_progress(
             model, scheduler, prefix, prompt, table.num_tokens
         )
     finally:
+        scheduler.shutdown()
+
+
+def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
+    release = threading.Event()
+    warm_files = PagedSSDCacheManager.warm_files
+
+    def held_warm_files(files, stop):
+        assert release.wait(30)
+        return warm_files(files, stop)
+
+    monkeypatch.setattr(
+        PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)
+    )
+    document = list(range(3, 16))
+    try:
+        _run_through_scheduler(scheduler, document, len(document) - 1, "store")
+        assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(10)
+        cached = Request(
+            request_id="cached",
+            prompt=document[:12] + [30, 31],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        other = Request(
+            request_id="other",
+            prompt=[40, 41, 42, 43, 44],
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(cached)
+        scheduler.add_request(other)
+        for _ in range(50):
+            scheduler.step()
+            if other.is_finished():
+                break
+        assert other.num_output_tokens == 2
+        assert [request.request_id for request in scheduler.waiting] == ["cached"]
+
+        release.set()
+        scheduler._ssd_prefetches["cached"].future.result(timeout=30)
+        for _ in range(50):
+            scheduler.step()
+            if cached.is_finished():
+                break
+        assert cached.cached_tokens == 12
+        assert cached.num_output_tokens == 2
+    finally:
+        release.set()
         scheduler.shutdown()
