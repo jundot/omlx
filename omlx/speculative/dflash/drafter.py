@@ -62,7 +62,7 @@ class _KeptContext:
     tokens: list[int]
     context: mx.array | tuple[mx.array, mx.array, mx.array]
     end: int
-    dtype: mx.Dtype | None = None
+    dtype: mx.Dtype
 
 
 @dataclass
@@ -320,7 +320,7 @@ class DFlashDrafter:
                     b[:, sl],
                     group_size=_KEPT_QUANT_GROUP_SIZE,
                     bits=_KEPT_QUANT_BITS,
-                    dtype=kept.dtype or mx.bfloat16,
+                    dtype=kept.dtype,
                 )
             else:
                 restored_ctx = kept.context[:, offset - take : offset]
@@ -513,37 +513,7 @@ class DFlashDrafter:
         drafts while the host settles the cycle; ``adopt_predraft`` then keeps
         the block if the host commits the same count.
         """
-        if not captured:
-            return False
-        row = self._row(state.uid)
-        if row.restored is not None:
-            return False
-        unfed = row.pending_len
-        context = mx.concatenate([*row.pending, _concat_captured(captured)], axis=1)
-        if int(context.shape[1]) > self.ring_slots:
-            return False
-        sampler = None
-        if gen_batch is not None and not bg._is_greedy(gen_batch):
-            sampler = bg._resolve_draft_sampler(gen_batch, state)
-        set_verify_qmm_armed(True)
-        try:
-            proposals = self._draft_batched(
-                [(state, row, context, anchor.reshape(1).astype(mx.int32), sampler)],
-                counts=[count.reshape(1) + unfed],
-                commit=False,
-            )
-        finally:
-            set_verify_qmm_armed(False)
-        self._predraft.unfed = [unfed]
-        tokens, accept_lps = proposals[0]
-        if isinstance(tokens, list):
-            # The controller picks the next depth after this cycle. Start the
-            # positions its current depth needs; adopting evaluates the rest
-            # only if it asks for more.
-            count = self._proposal_count(state)
-            tokens, accept_lps = tokens[:count], accept_lps[:count]
-        mx.async_eval(tokens, *selection.q_arrays(accept_lps))
-        return True
+        return self.predraft_batch([(gen_batch, state, captured, count, anchor)])
 
     def extend_context(self, state, captured) -> None:
         """Queue committed rows as context without drafting a block."""
@@ -551,20 +521,7 @@ class DFlashDrafter:
 
     def adopt_predraft(self, state, count: int) -> None:
         """Commit the queued block: ``count`` verify rows entered the context."""
-        pre = self._predraft
-        self._predraft = None
-        cohort = self._cohort
-        if pre is None or cohort is None or cohort.uids != pre.uids:
-            raise RuntimeError("DFlash predraft does not match the drafting cohort")
-        cohort.keys, cohort.values, cohort.pos = pre.keys, pre.values, pre.pos
-        row = self._row(state.uid)
-        row.fed = pre.bases[0] + pre.unfed[0] + int(count)
-        self._take_pending(row)
-        if row.end is not None:
-            row.end += int(count)
-        self._remember(row, pre.contexts[0][:, : pre.unfed[0] + int(count)])
-        tokens, accept_lps = pre.proposals[0]
-        self._commit_proposals(state, tokens, accept_lps)
+        self.adopt_predraft_batch([state], [count])
 
     def predraft_batch(
         self, items: Sequence[tuple]

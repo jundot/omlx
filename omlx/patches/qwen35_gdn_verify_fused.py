@@ -226,8 +226,6 @@ _NORM_GATE = """
 
 
 def _kernel(main: bool, replay: bool):
-    if main:
-        return _mega_kernel(replay)
     key = (main, replay)
     kernel = _KERNELS.get(key)
     if kernel is not None:
@@ -418,7 +416,7 @@ _MEGA_BODY = """
             ss += x[i] * x[i];
         }
         ss = simd_sum(ss);
-        float inv = metal::precise::rsqrt(ss / 128.0f + norm_eps[0]);
+        float inv = metal::precise::rsqrt(ss / 128.0f + EPS);
         auto zp = z + row * 128 + lane * 4;
         auto op = out + row * 128 + lane * 4;
         float part = 0.0f;
@@ -489,73 +487,37 @@ _MEGA_REPLAY_STEP = """
 """
 
 
-_EPS_ARRAYS: dict[float, mx.array] = {}
+_MEGA_REPLAY_PARTS = {
+    "__REPLAY_DECL__": _MEGA_REPLAY_DECL,
+    "__REPLAY_LOAD__": _MEGA_REPLAY_LOAD,
+    "__REPLAY_OUT_BASE__": _MEGA_REPLAY_OUT_BASE,
+    "__REPLAY_STEP__": _MEGA_REPLAY_STEP,
+}
 
 
-def _eps_array(eps: float) -> mx.array:
-    key = float(eps)
-    arr = _EPS_ARRAYS.get(key)
-    if arr is None:
-        arr = mx.array([key], dtype=mx.float32)
-        mx.eval(arr)
-        _EPS_ARRAYS[key] = arr
-    return arr
-
-
-def _long_main_kernel(replay: bool):
-    key = ("long_main", replay)
-    kernel = _KERNELS.get(key)
-    if kernel is not None:
-        return kernel
-    inputs = ["state_in", "A_log", "dt_bias"]
-    outputs = []
-    body = _PROLOGUE
-    if replay:
-        inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
-        outputs.append("state_out")
-        body += _REPLAY
-    inputs += ["q", "k", "v", "a", "b"]
-    outputs.insert(0, "y")
-    body += _MAIN
-    name = "omlx_gdn_verify_main" + ("_replay" if replay else "")
-    kernel = mx.fast.metal_kernel(
-        name=name,
-        input_names=inputs,
-        output_names=outputs,
-        source=body,
-        header=_HELPERS,
-    )
-    _KERNELS[key] = kernel
-    return kernel
-
-
-def _mega_kernel(replay: bool):
-    key = ("mega", replay)
+def _mega_kernel(replay: bool, eps: float):
+    key = ("mega", replay, float(eps))
     kernel = _KERNELS.get(key)
     if kernel is not None:
         return kernel
     inputs = ["state_in", "A_log", "dt_bias"]
     outputs = ["out", "xs"]
     body = _MEGA_BODY
+    for marker, part in _MEGA_REPLAY_PARTS.items():
+        body = body.replace(marker, part if replay else "")
     if replay:
         inputs += ["pk", "pv", "pa", "pb", "keep_rows"]
         outputs.append("state_out")
-        body = (
-            body.replace("__REPLAY_DECL__", _MEGA_REPLAY_DECL)
-            .replace("__REPLAY_LOAD__", _MEGA_REPLAY_LOAD)
-            .replace("__REPLAY_OUT_BASE__", _MEGA_REPLAY_OUT_BASE)
-            .replace("__REPLAY_STEP__", _MEGA_REPLAY_STEP)
-        )
-    else:
-        body = (
-            body.replace("__REPLAY_DECL__", "")
-            .replace("__REPLAY_LOAD__", "")
-            .replace("__REPLAY_OUT_BASE__", "")
-            .replace("__REPLAY_STEP__", "")
-        )
-    inputs += ["q", "k", "v", "a", "b", "z", "norm_w", "norm_eps"]
-    body = body.replace("SIGMOID_EXP", _sigmoid_exp())
-    name = "omlx_gdn_verify_mega" + ("_replay" if replay else "")
+    inputs += ["q", "k", "v", "a", "b", "z", "norm_w"]
+    body = body.replace("SIGMOID_EXP", _sigmoid_exp()).replace(
+        "EPS", f"{float(eps)!r}f"
+    )
+    name = (
+        "omlx_gdn_verify_mega"
+        + ("_replay" if replay else "")
+        + "_eps"
+        + f"{eps:.0e}".replace("-", "m")
+    )
     kernel = mx.fast.metal_kernel(
         name=name,
         input_names=inputs,
@@ -663,40 +625,6 @@ def verify_block(layer, cache, q, k, v, a, b, z):
     a = a.reshape(batch, length, geo["Hv"])
     b = b.reshape(batch, length, geo["Hv"])
     z = z.reshape(batch, length, geo["Hv"], geo["Dv"])
-    if length <= 16 and get_apple_gpu_generation() >= 17:
-        width = geo["Hv"] * geo["Dv"]
-        inputs = [state, layer.A_log, layer.dt_bias]
-        template = [
-            ("InT", q.dtype),
-            ("Hk", geo["Hk"]),
-            ("Hv", geo["Hv"]),
-            ("Dk", geo["Dk"]),
-            ("Dv", geo["Dv"]),
-            ("T", length),
-        ]
-        output_shapes = [(batch, length, width), (batch * length, width // 64)]
-        output_dtypes = [q.dtype, mx.float32]
-        if replay:
-            _, base, rows, keep = pending
-            inputs = [base, layer.A_log, layer.dt_bias, *rows, keep]
-            template.append(("P", rows[0].shape[1]))
-            output_shapes.append(base.shape)
-            output_dtypes.append(mx.float32)
-        inputs += [q, k, v, a, b, z, layer.norm.weight, _eps_array(layer.norm.eps)]
-        outs = _kernel(True, replay)(
-            inputs=inputs,
-            template=template,
-            grid=(32, 8, batch * geo["Hv"]),
-            threadgroup=(32, 8, 1),
-            output_shapes=output_shapes,
-            output_dtypes=output_dtypes,
-        )
-        out, sums = outs[0], outs[1]
-        qwen35_verify_qmm.register_group_sums(out, sums)
-        start = outs[2] if replay else state
-        rows = (k, v, a, b)
-        record_block(cache, 1, layer, start, rows, length)
-        return out
     inputs = [state, layer.A_log, layer.dt_bias]
     template = [
         ("InT", q.dtype),
@@ -714,8 +642,23 @@ def verify_block(layer, cache, q, k, v, a, b, z):
         template.append(("P", rows[0].shape[1]))
         output_shapes.append(base.shape)
         output_dtypes.append(mx.float32)
+    if length <= 16 and get_apple_gpu_generation() >= 17:
+        width = geo["Hv"] * geo["Dv"]
+        out, sums, *final = _mega_kernel(replay, layer.norm.eps)(
+            inputs=inputs + [q, k, v, a, b, z, layer.norm.weight],
+            template=template,
+            grid=(32, 8, batch * geo["Hv"]),
+            threadgroup=(32, 8, 1),
+            output_shapes=[(batch, length, width), (batch * length, width // 64)]
+            + output_shapes[1:],
+            output_dtypes=[q.dtype, mx.float32] + output_dtypes[1:],
+        )
+        qwen35_verify_qmm.register_group_sums(out, sums)
+        start = final[0] if replay else state
+        record_block(cache, 1, layer, start, (k, v, a, b), length)
+        return out
     inputs += [q, k, v, a, b]
-    outs = _long_main_kernel(replay)(
+    outs = _kernel(True, replay)(
         inputs=inputs,
         template=template,
         grid=geo["grid"],

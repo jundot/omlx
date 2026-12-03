@@ -1114,12 +1114,18 @@ def test_fused_verify_replays_committed_rows_in_the_next_block(
     assert prework_mod.apply_qwen35_gdn_prework_patch()
     replays = []
     kernel = fused_mod._kernel
+    mega_kernel = fused_mod._mega_kernel
 
     def record(main, replay):
         replays.append((main, replay))
         return kernel(main, replay)
 
+    def record_mega(replay, eps):
+        replays.append((True, replay))
+        return mega_kernel(replay, eps)
+
     monkeypatch.setattr(fused_mod, "_kernel", record)
+    monkeypatch.setattr(fused_mod, "_mega_kernel", record_mega)
     def same(actual, reference):
         if dtype == mx.bfloat16:
             return mx.array_equal(actual, reference).item()

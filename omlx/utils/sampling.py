@@ -325,45 +325,26 @@ def _get_fused_topk_kernel():
     return _FUSED_TOPK_KERNEL
 
 
-def _fused_topk_with_density(
-    vals: mx.array,
-    idx: mx.array,
-    params: mx.array,
-    uniforms: mx.array,
+def _fused_topk(
+    logprobs: mx.array, top_k: int, params: mx.array, uniforms: mx.array
 ) -> tuple[mx.array, mx.array]:
+    idx = top_k_indices(logprobs, top_k).astype(mx.int32)
+    vals = mx.take_along_axis(logprobs, idx, axis=-1)
     lead = vals.shape[:-1]
-    k = int(vals.shape[-1])
-    rows = int(vals.size // k)
+    rows = int(uniforms.size)
     out, density_k = _get_fused_topk_kernel()(
-        inputs=[vals.reshape(rows, k), idx.reshape(rows, k), params, uniforms],
-        template=[("K", k)],
+        inputs=[vals.reshape(rows, top_k), idx.reshape(rows, top_k), params, uniforms],
+        template=[("K", top_k)],
         grid=(32, rows, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[(rows,), (rows, k)],
+        output_shapes=[(rows,), (rows, top_k)],
         output_dtypes=[mx.uint32, mx.float32],
     )
-    return out.reshape(lead), density_k.reshape(*lead, k)
-
-
-def fused_topk_sample(
-    logprobs: mx.array,
-    temp: float,
-    top_p: float,
-    top_k: int,
-    min_p: float = 0.0,
-    *,
-    params: mx.array | None = None,
-) -> mx.array:
-    vocab = logprobs.shape[-1]
-    k = min(int(top_k), vocab)
-    idx = top_k_indices(logprobs, k).astype(mx.int32)
-    vals = mx.take_along_axis(logprobs, idx, axis=-1)
-    rows = int(vals.size // k)
-    if params is None:
-        params = mx.array([float(temp), float(top_p), float(min_p)], dtype=mx.float32)
-    uniforms = mx.random.uniform(shape=(rows,))
-    out, _ = _fused_topk_with_density(vals, idx, params, uniforms)
-    return out
+    density = mx.full(logprobs.shape, -float("inf"), dtype=mx.float32)
+    density = mx.put_along_axis(
+        density, idx, density_k.reshape(*lead, top_k), axis=-1
+    )
+    return out.reshape(lead), density
 
 
 def categorical_sampling(logits: mx.array, temp: float) -> mx.array:
@@ -416,38 +397,26 @@ def make_sampler(
             and xtc_probability <= 0.0
             and min_tokens_to_keep == 1
         )
-        fused_params = (
-            mx.array([float(temp), float(top_p), float(min_p)], dtype=mx.float32)
-            if use_fused_topk
-            else None
+        fused_params = mx.array(
+            [float(temp), float(top_p), float(min_p)], dtype=mx.float32
         )
-        if use_fused_topk:
-            def sampler(logprobs: mx.array) -> mx.array:
-                if top_k >= logprobs.shape[-1]:
-                    for method in sampling_methods:
-                        logprobs = method(logprobs)
-                    return categorical_sampling(logprobs, temp)
-                return fused_topk_sample(
-                    logprobs, temp, top_p, top_k, min_p, params=fused_params
-                )
-        else:
-            def sampler(logprobs: mx.array) -> mx.array:
-                for method in sampling_methods:
-                    logprobs = method(logprobs)
-                return categorical_sampling(logprobs, temp)
+
+        def sampler(logprobs: mx.array) -> mx.array:
+            if use_fused_topk and top_k < logprobs.shape[-1]:
+                rows = logprobs.size // logprobs.shape[-1]
+                uniforms = mx.random.uniform(shape=(rows,))
+                return _fused_topk(logprobs, top_k, fused_params, uniforms)[0]
+            for method in sampling_methods:
+                logprobs = method(logprobs)
+            return categorical_sampling(logprobs, temp)
 
     if temp > 0 and xtc_probability == 0:
 
         def sampling_logits(logprobs: mx.array):
             if use_fused_topk and top_k < logprobs.shape[-1]:
-                idx = top_k_indices(logprobs, top_k).astype(mx.int32)
-                vals = mx.take_along_axis(logprobs, idx, axis=-1)
-                rows = int(vals.size // top_k)
-                _, density_k = _fused_topk_with_density(
-                    vals, idx, fused_params, mx.zeros((rows,), dtype=mx.float32)
-                )
-                out = mx.full(logprobs.shape, -float("inf"), dtype=mx.float32)
-                return mx.put_along_axis(out, idx, density_k, axis=-1)
+                rows = logprobs.size // logprobs.shape[-1]
+                uniforms = mx.zeros((rows,), dtype=mx.float32)
+                return _fused_topk(logprobs, top_k, fused_params, uniforms)[1]
             for method in sampling_methods:
                 logprobs = method(logprobs)
             return logprobs * (1 / temp)
@@ -455,21 +424,14 @@ def make_sampler(
         def sample_with_logprobs(logprobs: mx.array, *, rowwise: bool = False):
             # Draft sampling and its acceptance density share the same filters.
             if use_fused_topk and top_k < logprobs.shape[-1]:
-                idx = top_k_indices(logprobs, top_k).astype(mx.int32)
-                vals = mx.take_along_axis(logprobs, idx, axis=-1)
-                rows = int(vals.size // top_k)
+                rows = logprobs.size // logprobs.shape[-1]
                 if rowwise:
                     uniforms = mx.concatenate(
                         [mx.random.uniform(shape=(1,)) for _ in range(rows)]
                     )
                 else:
                     uniforms = mx.random.uniform(shape=(rows,))
-                token, density_k = _fused_topk_with_density(
-                    vals, idx, fused_params, uniforms
-                )
-                density = mx.full(logprobs.shape, -float("inf"), dtype=mx.float32)
-                density = mx.put_along_axis(density, idx, density_k, axis=-1)
-                return token, density
+                return _fused_topk(logprobs, top_k, fused_params, uniforms)
             scaled = sampling_logits(logprobs)
             if rowwise:
                 token = mx.concatenate(
