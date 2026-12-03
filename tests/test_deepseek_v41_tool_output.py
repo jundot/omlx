@@ -122,6 +122,15 @@ MULTI_ARGUMENT_ORPHAN = (
 )
 LITERAL_XML = '[Tool call: not a call, <parameter name="city">서울</parameter>]'
 LITERAL_CDATA = f"<log><![CDATA[{ORPHAN}\n{MULTI_ARGUMENT_ORPHAN}]]></log>"
+MALFORMED_WITH_LITERAL_CDATA = (
+    '<parameter name="get">'
+    '<｜DSML｜ parameter name="first" string="true"></｜DSML｜ parameter>'
+    '<｜DSML｜ parameter name="second" string="true">'
+    f"<![CDATA[{ORPHAN}]]>"
+)
+NON_DSML_SEPARATOR = MULTI_ARGUMENT_ORPHAN.replace(
+    "\n</｜DSML｜ invoke>", "\x1c</｜DSML｜ invoke>"
+)
 
 
 @pytest.mark.parametrize(
@@ -132,6 +141,8 @@ LITERAL_CDATA = f"<log><![CDATA[{ORPHAN}\n{MULTI_ARGUMENT_ORPHAN}]]></log>"
         (ORPHAN + "\n" + MULTI_ARGUMENT_ORPHAN, "\n", ("malformed",)),
         (LITERAL_XML, LITERAL_XML, ()),
         (LITERAL_CDATA, LITERAL_CDATA, ()),
+        (MALFORMED_WITH_LITERAL_CDATA, MALFORMED_WITH_LITERAL_CDATA, ()),
+        (NON_DSML_SEPARATOR, NON_DSML_SEPARATOR, ()),
     ],
     ids=[
         "orphaned-tool-fragment",
@@ -139,6 +150,8 @@ LITERAL_CDATA = f"<log><![CDATA[{ORPHAN}\n{MULTI_ARGUMENT_ORPHAN}]]></log>"
         "repeated-fragments",
         "literal-xml",
         "literal-cdata",
+        "literal-cdata-inside-rejected-candidate",
+        "non-dsml-whitespace",
     ],
 )
 def test_orphaned_dsml_does_not_escape_as_content(argument, expected, errors):

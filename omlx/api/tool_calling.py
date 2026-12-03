@@ -49,6 +49,8 @@ _DSV41_ARG_FLAGS = r' string="(?:true|false)">'
 _DSV41_ARG_FLAGS_RE = regex.compile(_DSV41_ARG_FLAGS)
 _DSV41_NAME = r'[^"<>\r\n]++"'
 _DSV41_NAME_END = re.compile(r'["<>\r\n]')
+_DSV41_WS = r"\s*+"
+_DSV41_WS_RE = regex.compile(_DSV41_WS)
 _DSV41_VALUE_BOUNDARY = "|".join(
     regex.escape(marker)
     for marker in (
@@ -56,6 +58,7 @@ _DSV41_VALUE_BOUNDARY = "|".join(
         "</parameter>",
         _DSV41_CALL_START,
         _DSV41_ORPHAN_START,
+        _CDATA_OPEN,
     )
 )
 _DSV41_VALUE_END = regex.compile(_DSV41_VALUE_BOUNDARY)
@@ -64,15 +67,15 @@ _DSV41_ORPHAN_VALUE = rf"(?:(?!{_DSV41_VALUE_BOUNDARY})[\s\S])*+" + regex.escape
 )
 _DSV41_ARG_OPEN = regex.escape(_DSV41_ARG_START)
 _DSV41_ORPHAN_ARG = (
-    r"\s*+" + _DSV41_ARG_OPEN + _DSV41_NAME + _DSV41_ARG_FLAGS + _DSV41_ORPHAN_VALUE
+    _DSV41_WS + _DSV41_ARG_OPEN + _DSV41_NAME + _DSV41_ARG_FLAGS + _DSV41_ORPHAN_VALUE
 )
 _DSV41_ORPHAN = regex.compile(
     r"<!\[CDATA\[[\s\S]*?(?:\]\]>|\Z)(*SKIP)(*F)|"
     + regex.escape(_DSV41_ORPHAN_START)
     + _DSV41_NAME
     + ">"
-    + rf"(?:(?:{_DSV41_ORPHAN_ARG})++|(?!\s*+{_DSV41_ARG_OPEN}){_DSV41_ORPHAN_VALUE})"
-    + r"\s*+".join(("", _DSV41_INVOKE_END, _DSV41_CALL_END))
+    + rf"(?:(?:{_DSV41_ORPHAN_ARG})++|(?!{_DSV41_WS}{_DSV41_ARG_OPEN}){_DSV41_ORPHAN_VALUE})"
+    + _DSV41_WS.join(("", _DSV41_INVOKE_END, _DSV41_CALL_END))
 )
 
 
@@ -2797,6 +2800,7 @@ class ToolCallStreamFilter:
         )
         self._dsv41_orphan_parts: list[str] = []
         self._dsv41_orphan_stage = "name"
+        self._dsv41_orphan_partial_name = False
         self._dsv41_literal = False
         # Normalize None-like values but preserve empty strings.
         if marker is None:
@@ -3745,78 +3749,95 @@ class ToolCallStreamFilter:
         return result
 
     def _advance_dsv41_orphan(self) -> bool | None:
-        parts = self._dsv41_orphan_parts
-        while self._buffer:
+        text = self._buffer
+        pos = 0
+        result = None
+        while pos < len(text):
             stage = self._dsv41_orphan_stage
             if stage in ("name", "argument_name"):
-                match = _DSV41_NAME_END.search(self._buffer)
+                match = _DSV41_NAME_END.search(text, pos)
                 if match is None:
-                    parts.append(self._buffer)
-                    self._buffer = ""
-                    return None
+                    self._dsv41_orphan_partial_name = True
+                    pos = len(text)
+                    break
                 if match[0] != '"' or (
-                    match.start() == 0
-                    and parts[-1] in (_DSV41_ORPHAN_START, _DSV41_ARG_START)
+                    match.start() == pos and not self._dsv41_orphan_partial_name
                 ):
-                    return False
-                end = match.end()
-                next_stage = "body_open" if stage == "name" else "argument_flags"
-            elif stage == "body_open":
-                if not self._buffer.startswith(">"):
-                    return False
-                end, next_stage = 1, "body"
-            elif stage == "argument_flags":
-                flags = _DSV41_ARG_FLAGS_RE.match(self._buffer, partial=True)
+                    result = False
+                    break
+                self._dsv41_orphan_partial_name = False
+                pos = match.end()
+                self._dsv41_orphan_stage = (
+                    "body_open" if stage == "name" else "argument_flags"
+                )
+                continue
+            if stage == "body_open":
+                if text[pos] != ">":
+                    result = False
+                    break
+                pos += 1
+                self._dsv41_orphan_stage = "body"
+                continue
+            if stage == "argument_flags":
+                flags = _DSV41_ARG_FLAGS_RE.match(text, pos, partial=True)
                 if flags is None:
-                    return False
+                    result = False
+                    break
                 if flags.partial:
-                    return None
-                end, next_stage = flags.end(), "argument_value"
-            elif stage in ("value", "argument_value"):
-                boundary = _DSV41_VALUE_END.search(self._buffer, partial=True)
+                    break
+                pos = flags.end()
+                self._dsv41_orphan_stage = "argument_value"
+                continue
+            if stage in ("value", "argument_value"):
+                boundary = _DSV41_VALUE_END.search(text, pos, partial=True)
                 assert boundary is not None
-                if boundary.start():
-                    parts.append(self._buffer[: boundary.start()])
-                    self._buffer = self._buffer[boundary.start() :]
+                pos = boundary.start()
                 if boundary.partial:
-                    return None
+                    break
                 if boundary[0] != _DSV41_PARAM_END:
-                    return False
-                end = len(_DSV41_PARAM_END)
-                next_stage = (
+                    result = False
+                    break
+                pos = boundary.end()
+                self._dsv41_orphan_stage = (
                     "argument_or_invoke_end"
                     if stage == "argument_value"
                     else "invoke_end"
                 )
-            else:
-                stripped = self._buffer.lstrip()
-                if len(stripped) != len(self._buffer):
-                    parts.append(self._buffer[: len(self._buffer) - len(stripped)])
-                    self._buffer = stripped
-                can_open_arg = stage in ("body", "argument_or_invoke_end")
-                if can_open_arg and stripped.startswith(_DSV41_ARG_START):
-                    end, next_stage = len(_DSV41_ARG_START), "argument_name"
-                elif can_open_arg and _DSV41_ARG_START.startswith(stripped):
-                    return None
-                elif stage == "body":
-                    self._dsv41_orphan_stage = "value"
-                    continue
-                else:
-                    close = (
-                        _DSV41_CALL_END if stage == "calls_end" else _DSV41_INVOKE_END
-                    )
-                    if len(stripped) < len(close) and close.startswith(stripped):
-                        return None
-                    if not stripped.startswith(close):
-                        return False
-                    end, next_stage = len(close), "calls_end"
-                    if stage == "calls_end":
-                        self._buffer = stripped[end:]
-                        return True
-            parts.append(self._buffer[:end])
-            self._buffer = self._buffer[end:]
-            self._dsv41_orphan_stage = next_stage
-        return None
+                continue
+
+            ws = _DSV41_WS_RE.match(text, pos)
+            assert ws is not None
+            pos = ws.end()
+            can_open_arg = stage in ("body", "argument_or_invoke_end")
+            if can_open_arg and text.startswith(_DSV41_ARG_START, pos):
+                pos += len(_DSV41_ARG_START)
+                self._dsv41_orphan_stage = "argument_name"
+                continue
+            if (
+                can_open_arg
+                and len(text) - pos < len(_DSV41_ARG_START)
+                and _DSV41_ARG_START.startswith(text[pos:])
+            ):
+                break
+            if stage == "body":
+                self._dsv41_orphan_stage = "value"
+                continue
+            close = _DSV41_CALL_END if stage == "calls_end" else _DSV41_INVOKE_END
+            if len(text) - pos < len(close) and close.startswith(text[pos:]):
+                break
+            if not text.startswith(close, pos):
+                result = False
+                break
+            pos += len(close)
+            if stage == "calls_end":
+                result = True
+                break
+            self._dsv41_orphan_stage = "calls_end"
+        if pos:
+            if result is not True:
+                self._dsv41_orphan_parts.append(text[:pos])
+            self._buffer = text[pos:]
+        return result
 
     def feed(self, text: str) -> str:
         """Feed a content delta, return the portion safe to emit."""
@@ -3867,6 +3888,7 @@ class ToolCallStreamFilter:
                     self._record_content(out, "".join(self._dsv41_orphan_parts))
                 self._dsv41_orphan_parts.clear()
                 self._dsv41_orphan_stage = "name"
+                self._dsv41_orphan_partial_name = False
                 continue
             if self._after_naked_function:
                 # Wait only for an adjacent orphan wrapper, including splits.
@@ -4005,6 +4027,7 @@ class ToolCallStreamFilter:
             literal = "".join(self._dsv41_orphan_parts) + self._buffer
             self._dsv41_orphan_parts.clear()
             self._dsv41_orphan_stage = "name"
+            self._dsv41_orphan_partial_name = False
             self._dsv41_literal = False
             self._buffer = ""
             return literal
