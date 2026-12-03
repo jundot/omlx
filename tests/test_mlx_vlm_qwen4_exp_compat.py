@@ -17,6 +17,8 @@ import pytest
 from mlx.utils import tree_map
 from mlx_lm.models.rope_utils import initialize_rope
 from mlx_vlm.tools.parsers import qwen3_coder
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from omlx import memory_monitor
 from omlx.engine.vlm import _splice_media_token_ids
@@ -152,6 +154,23 @@ def test_segment_chat_keeps_encoder_ids_and_rejects_partial():
     assert tokenizer.tool_parser is qwen3_coder.parse_tool_call
     with pytest.raises(InvalidRequestError, match="partial"):
         processor.apply_chat_template(messages, continue_final_message=True)
+
+
+def test_segment_chat_takes_ids_from_a_compat_tokenizer():
+    vocab = {"<|im_start|>": 0, "<|im_end|>": 1, "user": 2, "assistant": 3, "hi": 4}
+    backend = Tokenizer(models.WordLevel({**vocab, "[UNK]": 5}, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.chat_template = (
+        "{% for m in messages %}<|im_start|> {{ m.role }} {{ m.content }} <|im_end|> "
+        "{% endfor %}<|im_start|> assistant"
+    )
+    processor = SimpleNamespace(tokenizer=tokenizer)
+    install_segment_chat(processor)
+
+    prompt = processor.apply_chat_template([{"role": "user", "content": "hi"}])
+
+    assert prompt.token_ids == (0, 2, 4, 1, 0, 3)
 
 
 def test_media_markers_expand_in_token_space():

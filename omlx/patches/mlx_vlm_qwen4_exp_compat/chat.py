@@ -17,7 +17,7 @@ def install_segment_chat(processor) -> None:
                 "This model cannot continue a partial assistant message.",
                 field="messages",
             )
-        token_ids = render(messages, tokenize=True, **kwargs)
+        token_ids = render(messages, tokenize=True, return_dict=False, **kwargs)
         if tokenize:
             return token_ids
         return TokenizedPrompt(render(messages, tokenize=False, **kwargs), token_ids)
