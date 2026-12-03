@@ -23,17 +23,16 @@ from omlx.patches.format_load import loading
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
 
-@pytest.fixture(autouse=True)
-def _recognized_chip():
+def _recognized_apple_gpu() -> bool:
     from omlx.formats import tile_dense, tuning
 
-    if tile_dense._chip_recognized(tuning.current_chip()):
-        yield
-        return
-    chip = "applegpu_g17s_c40" if linear._nax_host() else "applegpu_g15d_c80"
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tuning, "current_chip", lambda: chip)
-        yield
+    return tile_dense._chip_recognized(tuning.current_chip())
+
+
+_NEEDS_APPLE_GPU = pytest.mark.skipif(
+    not _recognized_apple_gpu(),
+    reason="requires recognized Apple GPU (MLX qmv_wide)",
+)
 
 
 @pytest.fixture
@@ -275,6 +274,7 @@ def _affine_plugin(build, n, k, bits, dtype):
     return layer, packed, keys[1]
 
 
+@_NEEDS_APPLE_GPU
 def test_a_plugin_layer_takes_the_wide_route(build_layer):
     """A plugin layer's 5-row call takes the format's wide route: MLX's
     batched bits, not a serial one-row decode's, and the dense proof ran
@@ -302,6 +302,7 @@ def test_a_plugin_layer_takes_the_wide_route(build_layer):
     )
 
 
+@_NEEDS_APPLE_GPU
 @pytest.mark.parametrize("mode", ["plugin"])
 def test_a_warm_route_replays_until_its_proof_fails(mode, build_layer, monkeypatch):
     from omlx.formats import linear, tile_dense
@@ -335,6 +336,7 @@ def test_a_warm_route_replays_until_its_proof_fails(mode, build_layer, monkeypat
     assert cold, "a retired route bypassed its projection"
 
 
+@_NEEDS_APPLE_GPU
 @pytest.mark.parametrize("mode", ["stock", "plugin"])
 def test_two_threads_run_one_face_for_two_families(mode, build_layer):
     k, n, rows = 2560, 160, 5
@@ -397,6 +399,7 @@ def _gapped_rows(rows, k, key, *, matrices=2):
     return mx.concatenate([half, -half], axis=-1)[::2]
 
 
+@_NEEDS_APPLE_GPU
 @pytest.mark.parametrize("mode", ["affine_plugin", "plugin"])
 def test_gapped_single_row_matrices_fold_to_the_dense_route(
     mode, build_layer, monkeypatch
@@ -416,6 +419,7 @@ def test_gapped_single_row_matrices_fold_to_the_dense_route(
     _compare(layer, packed, dense, monkeypatch)
 
 
+@_NEEDS_APPLE_GPU
 @pytest.mark.parametrize("mode", ["plugin"])
 def test_batched_format_calls_fold_to_the_dense_route(mode, build_layer, monkeypatch):
     rows, k, n = 5, 2560, 48
@@ -427,6 +431,7 @@ def test_batched_format_calls_fold_to_the_dense_route(mode, build_layer, monkeyp
     _compare(layer, packed, dense, monkeypatch)
 
 
+@_NEEDS_APPLE_GPU
 @pytest.mark.parametrize("mode", ["plugin"])
 def test_native_and_python_fallback_wide_dispatch_match_bitwise(
     mode, build_layer, monkeypatch, caplog
@@ -679,6 +684,7 @@ def test_two_request_decode_folds_one_graph_for_live_layouts(
     assert not mx.array_equal(folded.view(mx.uint16), separate.view(mx.uint16)).item()
 
 
+@_NEEDS_APPLE_GPU
 def test_planned_plugin_3d_5row_does_not_take_stock_matmul(build_layer, monkeypatch):
     """Only stock layers divert to _stock_matmul on losing decode buckets; a
     planned plugin layer stays on its format route."""
@@ -723,9 +729,14 @@ def test_writer_mutation_retires_native_replay(change, build_layer, tmp_path):
 @pytest.mark.parametrize(
     "k,group", [(192, 128), (320, 128), (2560, 4096), (2560, 1 << 30)]
 )
-def test_wide_reads_the_partial_final_tile_group(k, group, build_layer):
+def test_wide_reads_the_partial_final_tile_group(k, group, build_layer, monkeypatch):
+    from omlx.formats import tile_dense, tuning
     from tests.test_formats_kernels import _toy
     from tests.test_formats_tile_prefill import _TILE, _tile_toy, _ToyFormat
+
+    if not tile_dense._chip_recognized(tuning.current_chip()):
+        chip = "applegpu_g17s_c40" if linear._nax_host() else "applegpu_g15d_c80"
+        monkeypatch.setattr(tuning, "current_chip", lambda: chip)
 
     n = 16
     source = _TILE.replace("GROUP = 8", f"GROUP = {group}")
@@ -2513,6 +2524,9 @@ def test_planless_layer_rejects_measured_dot_bucket(build_layer, monkeypatch):
             return affine.tile_face(layer.bits, layer.group_size, layer["scales"].dtype)
 
     dot_pol = tuning.DenseTilePolicy("dot")
+    if not tile_dense._chip_recognized(tuning.current_chip()):
+        chip = "applegpu_g17s_c40" if linear._nax_host() else "applegpu_g15d_c80"
+        monkeypatch.setattr(tuning, "current_chip", lambda: chip)
     monkeypatch.setattr(
         tuning,
         "lookup",
@@ -2616,6 +2630,9 @@ def test_publish_fast_ignores_stale_kept_after_mutation(build_layer, monkeypatch
     k, n = 256, 128
     mlx_pol = tuning.DenseTilePolicy("mlx")
     dot_pol = tuning.DenseTilePolicy("dot")
+    if not tile_dense._chip_recognized(tuning.current_chip()):
+        chip = "applegpu_g17s_c40" if linear._nax_host() else "applegpu_g15d_c80"
+        monkeypatch.setattr(tuning, "current_chip", lambda: chip)
     monkeypatch.setattr(
         tuning,
         "lookup",
@@ -2714,6 +2731,9 @@ def test_dot_schedule_guards_vpt_exact_dtype_and_max_rows(build_layer, monkeypat
     from omlx.formats import tile_dense, tuning
 
     dot_pol = tuning.DenseTilePolicy("dot")
+    if not tile_dense._chip_recognized(tuning.current_chip()):
+        chip = "applegpu_g17s_c40" if linear._nax_host() else "applegpu_g15d_c80"
+        monkeypatch.setattr(tuning, "current_chip", lambda: chip)
     monkeypatch.setattr(
         tuning,
         "lookup",

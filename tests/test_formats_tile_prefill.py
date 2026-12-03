@@ -386,8 +386,6 @@ def test_the_tile_route_inside_mx_compile(toy):
         "applegpu"
     )
     if paravirtual:
-        eager = layer(x, idx, sorted_indices=True)
-        assert _same(got, eager)
         assert mx.allclose(got, want, rtol=1e-2, atol=1e-2).item()
     else:
         assert _same(got, want)

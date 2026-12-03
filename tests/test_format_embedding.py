@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed embedding lookup and tied projection over one admitted reader."""
 
+import copy
 import math
 
 import mlx.core as mx
@@ -150,7 +151,7 @@ def test_builtin_affine_embedding_refuses_non_stackable_geometry():
 def test_builtin_affine_decodes_only_selected_token_rows(monkeypatch):
     stock = nn.Embedding(64, 256).to_quantized(group_size=32, bits=4)
     arrays = {name: stock[name] for name in ("weight", "scales", "biases")}
-    reader = formats.get("affine")
+    reader = copy.copy(formats.get("affine"))
     sizes = []
     decode = reader.decode
 
