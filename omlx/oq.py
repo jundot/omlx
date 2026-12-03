@@ -8329,7 +8329,15 @@ def _open_oq_run(
         # Some checkpoints declare the native reader as their model type;
         # others declare its ordinary backbone and ship the decision head.
         native = normalized_model_type
-        if native not in {"mimo_v2", "mimo_v2_flash", "clef", "d1", "d3", "openjev"}:
+        if native not in {
+            "mimo_v2",
+            "mimo_v2_flash",
+            "clef",
+            "d1",
+            "d3",
+            "openjev",
+            "ernie5_5_moe",
+        }:
             normalized = {**config, "model_type": normalized_model_type}
             native = decision_kind(source, normalized, use_name_hint=False)
             if native is None:

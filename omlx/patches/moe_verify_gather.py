@@ -249,7 +249,11 @@ def _projection(
     if not isinstance(weight, mx.array) or weight.ndim != 3 or weight.shape[1] % 8:
         return None
     n = weight.shape[1]
-    face = formats.dot(linear, k, n, mode=mode)
+    face = (
+        formats.dot(linear, k, n)
+        if mode is None
+        else formats.dot(linear, k, n, mode=mode)
+    )
     if face is None:
         return None
     operands = tuple(linear[name] for name in (names[0], *face.tensors))

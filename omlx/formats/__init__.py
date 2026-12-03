@@ -1422,14 +1422,17 @@ def _face(
     A defect is not kept: the format is asked again at the next call, which
     notes it again in a block of ``testing.no_dot_defects``. A kernel that
     asks at every call costs a lookup."""
+    layer_fmt = getattr(layer, "fmt", None)
     if mode is not None:
-        fmt = get(mode)
+        fmt = (
+            layer_fmt
+            if isinstance(layer_fmt, QuantFormat) and layer_fmt.mode == mode
+            else get(mode)
+        )
     else:
         layer_mode = getattr(layer, "mode", None)
         # A format's layer keeps the object that reads it; MLX's have a mode.
-        fmt = getattr(layer, "fmt", None)
-        if not isinstance(fmt, QuantFormat):
-            fmt = get(layer_mode)
+        fmt = layer_fmt if isinstance(layer_fmt, QuantFormat) else get(layer_mode)
     if fmt is None:
         return None
     # A format layer that still holds a load's placeholder has nothing to

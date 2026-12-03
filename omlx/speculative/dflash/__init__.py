@@ -246,10 +246,28 @@ def load_dflash_drafter(
     local = None
     config: dict[str, Any] | None = None
     if _is_inkling2_target(target_model):
-        local = get_model_path(path)
-        config = json.loads((local / "config.json").read_text())
-        if "DFlash2DraftModel" in (config.get("architectures") or []):
-            inkling2_target = True
+        candidate = Path(path).expanduser()
+        resolver_params = inspect.signature(get_model_path).parameters
+        if (
+            candidate.exists()
+            or candidate.is_absolute()
+            or "allow_patterns" not in resolver_params
+        ):
+            local = get_model_path(path)
+            config = json.loads((local / "config.json").read_text())
+            if "DFlash2DraftModel" in (config.get("architectures") or []):
+                inkling2_target = True
+        else:
+            snapshot = get_model_path(path, allow_patterns=["config.json"])
+            config = json.loads((snapshot / "config.json").read_text())
+            refuse_format_checkpoint(snapshot, "external DFlash drafter", config=config)
+            if "DFlash2DraftModel" in (config.get("architectures") or []):
+                inkling2_target = True
+                local = (
+                    get_model_path(path, revision=snapshot.name)
+                    if "revision" in resolver_params
+                    else get_model_path(path)
+                )
     valid_vocab_size = None
     if inkling2_target:
         assert local is not None and config is not None

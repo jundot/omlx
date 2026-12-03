@@ -330,12 +330,19 @@ def test_inkling2_dflash2_hub_drafter_refuses_format_checkpoint(
     cfg["architectures"] = ["DFlash2DraftModel"]
     cfg_path.write_text(json.dumps(cfg))
 
-    monkeypatch.setattr(dflash, "get_model_path", lambda *a, **kw: checkpoint)
+    calls = []
+
+    def fake_get_model_path(repo, *, allow_patterns=None, revision=None):
+        calls.append((repo, allow_patterns, revision))
+        return checkpoint
+
+    monkeypatch.setattr(dflash, "get_model_path", fake_get_model_path)
     monkeypatch.setattr(dflash.mx, "load", entered)
     target = SimpleNamespace(model=SimpleNamespace(num_visits=4, embed_norm=object()))
     with pytest.raises(formats.FormatRefusedError) as error:
         dflash.load_dflash_drafter("org/dflash2", target)
     assert error.value.path == checkpoint and error.value.mode == "toy"
+    assert calls == [("org/dflash2", ["config.json"], None)]
 
 
 def test_transformers_engine_problem_rejects_quant_format(tmp_path, monkeypatch):
@@ -418,3 +425,73 @@ def test_torch_hub_readers_refuse_quant_format(checkpoint, monkeypatch, cls):
     with pytest.raises(formats.FormatRefusedError) as error:
         model.load()
     assert error.value.path == checkpoint and error.value.mode == "toy"
+
+
+@pytest.mark.parametrize("cls", [TorchEmbeddingModel, TorchRerankerModel])
+def test_torch_hub_readers_pin_checked_snapshot_revision(tmp_path, monkeypatch, cls):
+    import transformers.utils.hub
+
+    from omlx.engine import transformers_engine
+
+    rev = "a" * 40
+    snapshot = tmp_path / "snapshots" / rev
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text(
+        json.dumps({"model_type": "xlm-roberta", "architectures": ["XLMRobertaModel"]})
+    )
+    tok_kwargs = {}
+    mps_kwargs = {}
+
+    def fake_tok(name, **kwargs):
+        tok_kwargs.update(kwargs)
+        return SimpleNamespace()
+
+    def fake_mps(auto_class, name, trust_remote_code, **kwargs):
+        mps_kwargs.update(kwargs)
+        return SimpleNamespace(
+            config=SimpleNamespace(hidden_size=8, num_labels=1), dtype="float32"
+        )
+
+    monkeypatch.setattr(
+        transformers.utils.hub,
+        "cached_file",
+        lambda repo, filename, **kw: str(snapshot / filename),
+    )
+    monkeypatch.setattr(transformers_engine.AutoTokenizer, "from_pretrained", fake_tok)
+    monkeypatch.setattr(transformers_engine, "_load_on_mps", fake_mps)
+    model = cls("org/stock")
+    if cls is TorchRerankerModel:
+        monkeypatch.setattr(model, "_validate_architecture", lambda: None)
+        monkeypatch.setattr(
+            model, "_get_architecture", lambda: "XLMRobertaForSequenceClassification"
+        )
+    else:
+        monkeypatch.setattr(model, "_resolve_pooling_mode", lambda: ("mean", "default"))
+        monkeypatch.setattr(transformers_engine, "_dense_modules", lambda p: [])
+        monkeypatch.setattr(
+            transformers_engine,
+            "torch",
+            SimpleNamespace(
+                nn=SimpleNamespace(
+                    Sequential=lambda *a: SimpleNamespace(to=lambda d: None)
+                )
+            ),
+        )
+    model.load()
+    assert tok_kwargs.get("revision") == rev
+    assert mps_kwargs.get("revision") == rev
+
+
+def test_oq_refuses_verified_ernie5_5_native_reader(tmp_path):
+    from omlx import oq
+
+    src = tmp_path / "ernie55"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps({"model_type": "ernie5_5_moe"}))
+    with (
+        testing.verified("ernie5_5_moe"),
+        pytest.raises(formats.FormatRefusedError, match="native reader"),
+    ):
+        oq.quantize_oq_streaming(
+            str(src), str(tmp_path / "out"), 4, enhanced=True, quant_format="oqh_affine"
+        )
