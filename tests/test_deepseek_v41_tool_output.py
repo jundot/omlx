@@ -113,20 +113,29 @@ ORPHAN = (
     '<parameter name="city">서울 < 부산</｜DSML｜ parameter>\n'
     "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
 )
+MULTI_ARGUMENT_ORPHAN = (
+    '<parameter name="get">\n\n'
+    '<｜DSML｜ parameter name="query" string="true">서울 < 부산\n'
+    "second line</｜DSML｜ parameter>\n"
+    '<｜DSML｜ parameter name="limit" string="false">2</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+)
 LITERAL_XML = '[Tool call: not a call, <parameter name="city">서울</parameter>]'
-LITERAL_CDATA = f"<log><![CDATA[{ORPHAN}]]></log>"
+LITERAL_CDATA = f"<log><![CDATA[{ORPHAN}\n{MULTI_ARGUMENT_ORPHAN}]]></log>"
 
 
 @pytest.mark.parametrize(
     "argument,expected,errors",
     [
         (ORPHAN, "", ("malformed",)),
-        (ORPHAN + "\n" + ORPHAN, "\n", ("malformed",)),
+        (MULTI_ARGUMENT_ORPHAN, "", ("malformed",)),
+        (ORPHAN + "\n" + MULTI_ARGUMENT_ORPHAN, "\n", ("malformed",)),
         (LITERAL_XML, LITERAL_XML, ()),
         (LITERAL_CDATA, LITERAL_CDATA, ()),
     ],
     ids=[
         "orphaned-tool-fragment",
+        "multi-argument-orphan",
         "repeated-fragments",
         "literal-xml",
         "literal-cdata",
@@ -152,6 +161,23 @@ def test_orphaned_dsml_does_not_escape_as_content(argument, expected, errors):
     stream = ToolCallStreamFilter(tokenizer, tools=tools)
     assert "".join(stream.feed(char) for char in text) == visible
     assert stream.finish() == ""
+
+
+def test_multi_argument_orphan_does_not_swallow_valid_call():
+    tools = [{"type": "function", "function": {"name": "get"}}]
+    result = extract_tool_calls_with_thinking(
+        "",
+        f"Checking.\n{MULTI_ARGUMENT_ORPHAN}\n{CALL}",
+        Tokenizer({}),
+        tools,
+        finish_reason="stop",
+    )
+    assert result.cleaned_text == "Checking."
+    assert result.parse_errors == ()
+    assert [
+        (call.function.name, json.loads(call.function.arguments))
+        for call in result.tool_calls
+    ] == [("get", {"city": "서울"})]
 
 
 def test_orphan_error_survives_a_later_length_cut():

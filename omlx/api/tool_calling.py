@@ -42,7 +42,12 @@ _DSV41_LITERAL = "dsv41_literal"
 _CDATA_OPEN = "<![CDATA["
 _CDATA_CLOSE = "]]>"
 _DSV41_PARAM_END = "</｜DSML｜ parameter>"
-_DSV41_ORPHAN_CLOSERS = ("</｜DSML｜ invoke>", "</｜DSML｜ calls>")
+_DSV41_INVOKE_END = "</｜DSML｜ invoke>"
+_DSV41_CALL_END = "</｜DSML｜ calls>"
+_DSV41_ARG_START = '<｜DSML｜ parameter name="'
+_DSV41_ARG_FLAGS = r' string="(?:true|false)">'
+_DSV41_ARG_FLAGS_RE = regex.compile(_DSV41_ARG_FLAGS)
+_DSV41_NAME = r'[^"<>\r\n]++"'
 _DSV41_NAME_END = re.compile(r'["<>\r\n]')
 _DSV41_VALUE_BOUNDARY = "|".join(
     regex.escape(marker)
@@ -54,13 +59,20 @@ _DSV41_VALUE_BOUNDARY = "|".join(
     )
 )
 _DSV41_VALUE_END = regex.compile(_DSV41_VALUE_BOUNDARY)
+_DSV41_ORPHAN_VALUE = rf"(?:(?!{_DSV41_VALUE_BOUNDARY})[\s\S])*+" + regex.escape(
+    _DSV41_PARAM_END
+)
+_DSV41_ARG_OPEN = regex.escape(_DSV41_ARG_START)
+_DSV41_ORPHAN_ARG = (
+    r"\s*+" + _DSV41_ARG_OPEN + _DSV41_NAME + _DSV41_ARG_FLAGS + _DSV41_ORPHAN_VALUE
+)
 _DSV41_ORPHAN = regex.compile(
     r"<!\[CDATA\[[\s\S]*?(?:\]\]>|\Z)(*SKIP)(*F)|"
     + regex.escape(_DSV41_ORPHAN_START)
-    + r'[^"<>\r\n]++">'
-    + rf"(?:(?!{_DSV41_VALUE_BOUNDARY})[\s\S])*+"
-    + regex.escape(_DSV41_PARAM_END)
-    + "".join(r"\s*+" + regex.escape(tag) for tag in _DSV41_ORPHAN_CLOSERS)
+    + _DSV41_NAME
+    + ">"
+    + rf"(?:(?:{_DSV41_ORPHAN_ARG})++|(?!\s*+{_DSV41_ARG_OPEN}){_DSV41_ORPHAN_VALUE})"
+    + r"\s*+".join(("", _DSV41_INVOKE_END, _DSV41_CALL_END))
 )
 
 
@@ -2784,7 +2796,7 @@ class ToolCallStreamFilter:
             bool(tools) and marker == _DSV41_CALL_START and not self._opaque_reasoning
         )
         self._dsv41_orphan_parts: list[str] = []
-        self._dsv41_orphan_stage = 0
+        self._dsv41_orphan_stage = "name"
         self._dsv41_literal = False
         # Normalize None-like values but preserve empty strings.
         if marker is None:
@@ -3736,20 +3748,31 @@ class ToolCallStreamFilter:
         parts = self._dsv41_orphan_parts
         while self._buffer:
             stage = self._dsv41_orphan_stage
-            if stage == 0:
+            if stage in ("name", "argument_name"):
                 match = _DSV41_NAME_END.search(self._buffer)
                 if match is None:
                     parts.append(self._buffer)
                     self._buffer = ""
                     return None
-                if match[0] != '"' or (not match.start() and len(parts) == 1):
+                if match[0] != '"' or (
+                    match.start() == 0
+                    and parts[-1] in (_DSV41_ORPHAN_START, _DSV41_ARG_START)
+                ):
                     return False
                 end = match.end()
-            elif stage == 1:
+                next_stage = "body_open" if stage == "name" else "argument_flags"
+            elif stage == "body_open":
                 if not self._buffer.startswith(">"):
                     return False
-                end = 1
-            elif stage == 2:
+                end, next_stage = 1, "body"
+            elif stage == "argument_flags":
+                flags = _DSV41_ARG_FLAGS_RE.match(self._buffer, partial=True)
+                if flags is None:
+                    return False
+                if flags.partial:
+                    return None
+                end, next_stage = flags.end(), "argument_value"
+            elif stage in ("value", "argument_value"):
                 boundary = _DSV41_VALUE_END.search(self._buffer, partial=True)
                 assert boundary is not None
                 if boundary.start():
@@ -3760,22 +3783,39 @@ class ToolCallStreamFilter:
                 if boundary[0] != _DSV41_PARAM_END:
                     return False
                 end = len(_DSV41_PARAM_END)
+                next_stage = (
+                    "argument_or_invoke_end"
+                    if stage == "argument_value"
+                    else "invoke_end"
+                )
             else:
                 stripped = self._buffer.lstrip()
                 if len(stripped) != len(self._buffer):
                     parts.append(self._buffer[: len(self._buffer) - len(stripped)])
                     self._buffer = stripped
-                close = _DSV41_ORPHAN_CLOSERS[stage - 3]
-                if len(self._buffer) < len(close) and close.startswith(self._buffer):
+                can_open_arg = stage in ("body", "argument_or_invoke_end")
+                if can_open_arg and stripped.startswith(_DSV41_ARG_START):
+                    end, next_stage = len(_DSV41_ARG_START), "argument_name"
+                elif can_open_arg and _DSV41_ARG_START.startswith(stripped):
                     return None
-                if not self._buffer.startswith(close):
-                    return False
-                end = len(close)
+                elif stage == "body":
+                    self._dsv41_orphan_stage = "value"
+                    continue
+                else:
+                    close = (
+                        _DSV41_CALL_END if stage == "calls_end" else _DSV41_INVOKE_END
+                    )
+                    if len(stripped) < len(close) and close.startswith(stripped):
+                        return None
+                    if not stripped.startswith(close):
+                        return False
+                    end, next_stage = len(close), "calls_end"
+                    if stage == "calls_end":
+                        self._buffer = stripped[end:]
+                        return True
             parts.append(self._buffer[:end])
             self._buffer = self._buffer[end:]
-            self._dsv41_orphan_stage += 1
-            if self._dsv41_orphan_stage == 3 + len(_DSV41_ORPHAN_CLOSERS):
-                return True
+            self._dsv41_orphan_stage = next_stage
         return None
 
     def feed(self, text: str) -> str:
@@ -3826,7 +3866,7 @@ class ToolCallStreamFilter:
                 if not matched:
                     self._record_content(out, "".join(self._dsv41_orphan_parts))
                 self._dsv41_orphan_parts.clear()
-                self._dsv41_orphan_stage = 0
+                self._dsv41_orphan_stage = "name"
                 continue
             if self._after_naked_function:
                 # Wait only for an adjacent orphan wrapper, including splits.
@@ -3964,7 +4004,7 @@ class ToolCallStreamFilter:
         if self._dsv41_orphan_parts or self._dsv41_literal:
             literal = "".join(self._dsv41_orphan_parts) + self._buffer
             self._dsv41_orphan_parts.clear()
-            self._dsv41_orphan_stage = 0
+            self._dsv41_orphan_stage = "name"
             self._dsv41_literal = False
             self._buffer = ""
             return literal
