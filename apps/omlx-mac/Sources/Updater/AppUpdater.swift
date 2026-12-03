@@ -411,10 +411,11 @@ final class AppUpdater {
 
     // MARK: - Mount / unmount
 
-    private nonisolated static func mountDMG(at dmg: URL) throws -> URL {
+    nonisolated static func mountDMG(at dmg: URL) throws -> URL {
         // macOS: hdiutil is deprecated in 27; diskutil image attach exists since 13
-        let mountDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-mount-\(UUID().uuidString)", isDirectory: true)
+        // and, unlike hdiutil, needs the mount point to exist.
+        let mountDir = dmg.deletingLastPathComponent().appendingPathComponent("mount", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
         let result = try UpdateInstaller.runProcess(
             "/usr/sbin/diskutil",
             arguments: ["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mountDir.path, dmg.path]
@@ -425,7 +426,7 @@ final class AppUpdater {
         return mountDir
     }
 
-    private nonisolated static func unmountDMG(at mountPoint: URL) throws {
+    nonisolated static func unmountDMG(at mountPoint: URL) throws {
         let result = try UpdateInstaller.runProcess(
             "/usr/sbin/diskutil",
             arguments: ["eject", "force", mountPoint.path]
