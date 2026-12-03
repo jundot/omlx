@@ -377,10 +377,12 @@ class DFlashDrafter:
             context = mx.contiguous(context[:, -self.ring_slots :])
         ctx_dtype = context.dtype
         if int(context.shape[-1]) % _KEPT_QUANT_GROUP_SIZE == 0:
-            stored: mx.array | tuple[mx.array, mx.array, mx.array] = mx.quantize(
-                context,
-                group_size=_KEPT_QUANT_GROUP_SIZE,
-                bits=_KEPT_QUANT_BITS,
+            stored: mx.array | tuple[mx.array, mx.array, mx.array] = tuple(
+                mx.quantize(
+                    context,
+                    group_size=_KEPT_QUANT_GROUP_SIZE,
+                    bits=_KEPT_QUANT_BITS,
+                )
             )
             mx.async_eval(*stored)
         else:
