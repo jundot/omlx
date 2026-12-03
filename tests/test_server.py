@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
+from omlx.api.thinking import extract_thinking
+from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
@@ -2186,10 +2188,6 @@ def test_ignore_eos_reaches_the_engine(
 
 
 def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
-    """A tool call quoted in prompt-opened Qwen3 reasoning is not a failed call."""
-    from omlx.api.thinking import extract_thinking
-    from omlx.api.tool_calling import extract_tool_calls_with_thinking
-
     tok = MagicMock(spec=[])
     tok.tool_call_start = "<tool_call>"
     tok.tool_call_end = "</tool_call>"
