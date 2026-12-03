@@ -751,6 +751,20 @@ class TestExceptionHandlers:
         assert response.status_code == 404
         assert response.json()["error"]["type"] == "not_found_error"
 
+    def test_metal_compiler_daemon_failure_returns_503(self):
+        test_app = FastAPI()
+        test_app.add_exception_handler(Exception, srv.unhandled_exception_handler)
+
+        @test_app.get("/v1/chat/completions")
+        def raise_dead_compiler():
+            raise RuntimeError("Unable to reach MTLCompilerService: Broken pipe")
+
+        response = TestClient(test_app, raise_server_exceptions=False).get(
+            "/v1/chat/completions"
+        )
+        assert response.status_code == 503
+        assert "restart" in response.json()["error"]["message"]
+
     def test_api_validation_error_openai_format(self, client):
         """Test that /v1/* validation errors use OpenAI-compatible format."""
         response = client.post(

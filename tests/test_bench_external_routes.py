@@ -23,6 +23,9 @@ class _FakePool:
     def get_entry(self, model_id):
         return self._entries.get(model_id)
 
+    def _distributed_deployment_for_entry(self, entry):
+        return getattr(entry, "deployment", None)
+
 
 EXTERNAL = {
     "base_url": "http://localhost:8001/v1",
@@ -89,6 +92,22 @@ class TestExternalThroughputRoutes:
             },
         )
         assert r.status_code == 404
+
+    def test_start_refuses_a_cluster_deployment_before_unloading(self, client):
+        pool = admin_routes._get_engine_pool()
+        pool._entries["local-model"].deployment = object()
+        run = AsyncMock()
+        with patch("omlx.admin.benchmark.run_benchmark", run):
+            r = client.post(
+                "/admin/api/bench/start",
+                json={
+                    "model_id": "local-model",
+                    "prompt_lengths": [1024],
+                    "batch_sizes": [],
+                },
+            )
+        assert r.status_code == 400
+        run.assert_not_called()
 
     def test_active_reports_external_flag(self, client):
         with patch("omlx.admin.benchmark.run_benchmark", AsyncMock()):

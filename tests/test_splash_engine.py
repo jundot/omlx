@@ -1719,6 +1719,7 @@ class TestLifecycle:
 def global_settings(tmp_path, monkeypatch):
     settings = GlobalSettings(base_path=tmp_path / "omlx")
     monkeypatch.setattr("omlx.engine_pool.get_global_settings", lambda: settings)
+    monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
     return settings
 
 
@@ -2215,14 +2216,23 @@ class TestAdminAPI:
                 "compatible": True,
                 "reason": "",
                 "draft_repo": None,
-            }
+            },
+            {
+                "id": "transformers",
+                "label": "Transformers",
+                "compatible": False,
+                "reason": "The Transformers engine loads Hugging Face weights, and "
+                "this checkpoint is quantized for MLX",
+                "note": "",
+                "draft_repo": None,
+            },
         ]
         assert rows["Qwen3.8-27B-DFlash2"] == []
 
         # Without its draft the model names the repo that provides it.
         del pool._entries["Qwen3.8-27B-DFlash2"]
         info = pool.get_status()["models"][0]
-        (row,) = admin_routes._external_engines_for_model(pool, info, None)
+        row, _ = admin_routes._external_engines_for_model(pool, info, None)
         assert not row["compatible"]
         assert row["draft_repo"] == "incoai/Qwen3.8-27B-DFlash2"
 
@@ -2232,7 +2242,7 @@ class TestAdminAPI:
         del config["quantization"]
         (bf16 / "config.json").write_text(json.dumps(config))
         entry.model_path = str(bf16)
-        (row,) = admin_routes._external_engines_for_model(pool, info, None)
+        row, _ = admin_routes._external_engines_for_model(pool, info, None)
         assert row["draft_repo"] is None
 
     @pytest.mark.parametrize("engine, expected", [("splash", False), (None, True)])

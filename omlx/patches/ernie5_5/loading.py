@@ -8,6 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from transformers import AutoTokenizer, PreTrainedConfig
 
+from ...model_discovery import is_ernie5_5_release_config
 from ..deepseek_v41.loading import _load_shard
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
 from .config import ModelConfig
@@ -23,6 +24,7 @@ _OQ_DRAFT_PREFIX = "language_model." + _DRAFT_PREFIX
 _BF16_MODULES = ("kv_b_proj",)
 _FP8_BLOCK = 128
 _MX_GROUP = 32
+_E8M0_MIN_F32_BITS = 0x400000
 
 
 def repack(weight, scale):
@@ -35,14 +37,12 @@ def repack(weight, scale):
     """
     if weight.dtype == mx.int8:
         return weight.view(mx.uint32), scale, mx.array(True)
-    exponent = mx.log2(scale)
-    ok = mx.all(
-        mx.isfinite(exponent)
-        & (exponent == mx.round(exponent))
-        & (mx.abs(exponent) <= 127)
-    )
+    bits = scale.view(mx.uint32)
+    biased = bits >> 23
+    normal = ((bits & 0x7FFFFF) == 0) & (biased >= 1) & (biased <= 254)
+    ok = mx.all(normal | (bits == _E8M0_MIN_F32_BITS))
     rows, cols = weight.shape
-    scales = (exponent + 127).astype(mx.uint8)
+    scales = biased.astype(mx.uint8)
     scales = mx.repeat(scales, _FP8_BLOCK, axis=0)[:rows]
     scales = mx.repeat(scales, _FP8_BLOCK // _MX_GROUP, axis=1)
     return weight.view(mx.uint32), scales[:, : cols // _MX_GROUP], ok
@@ -129,12 +129,8 @@ def load(path, *, trust_remote_code=False, processor=True):
     """Load the FP4 or FP8 release repacked to mxfp4 and mxfp8, or an oQ build."""
     path = Path(path)
     raw_config = json.loads((path / "config.json").read_text())
-    quantization = raw_config.get("quantization_config") or {}
     oq_build = raw_config.get("quantization")
-    if oq_build is None and (
-        quantization.get("quant_method") != "fp8"
-        or quantization.get("weight_block_size") != [_FP8_BLOCK, _FP8_BLOCK]
-    ):
+    if oq_build is None and not is_ernie5_5_release_config(raw_config):
         raise ValueError(f"oMLX serves ERNIE 5.5 Flash Preview from {_RELEASES}")
     if processor and not trust_remote_code:
         raise ValueError(

@@ -334,6 +334,15 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
     return True
 
 
+def _predraft_rows(drafter, rows, captured, host_arr, counts, anchors) -> bool:
+    mx.async_eval(host_arr)
+    items = [
+        (row, state, bg._slice_captured(captured, index), counts[index], anchors[index])
+        for index, (_, row, state) in enumerate(rows)
+    ]
+    return bool(drafter.predraft_batch(items))
+
+
 def _advance_group(batch, depth, rows, replacements, *, cache=None):
     batch_state = getattr(batch, "_omlx_mtp_batch_state", None)
     drafter = bg._drafter_for(batch.model)
@@ -375,6 +384,13 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     )
     greedy_results = None
     stochastic_results = None
+    batch_predrafted = False
+    can_batch_predraft = (
+        drafter is not None
+        and captured is not None
+        and callable(getattr(drafter, "predraft_batch", None))
+        and not getattr(drafter, "context_copy", False)
+    )
     if depth > 0 and all(
         bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
@@ -384,7 +400,17 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         drafts = inputs[:, 1:].astype(mx.int32)
         matches = (targets[:, :-1] == drafts).astype(mx.int32)
         accepted = mx.cumprod(matches, axis=1).sum(axis=1, keepdims=True)
-        greedy_results = mx.concatenate([accepted, targets, drafts], axis=1).tolist()
+        host_arr = mx.concatenate([accepted, targets, drafts], axis=1)
+        if can_batch_predraft:
+            batch_predrafted = _predraft_rows(
+                drafter,
+                rows,
+                captured,
+                host_arr,
+                accepted + 1,
+                mx.take_along_axis(targets, accepted, axis=1),
+            )
+        greedy_results = host_arr.tolist()
     elif depth > 0 and all(
         not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
@@ -392,7 +418,8 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         sparse_ks = [bg._sparse_top_k(sampler) for sampler in samplers]
         if all(k > 0 for k in sparse_ks) and len(set(sparse_ks)) == 1:
             all_ids, all_vals = fused_topk_logprobs(logits, sparse_ks[0], normalize=True)
-            stochastic_results = mx.stack(
+            lps = [None] * len(rows)
+            packets = mx.stack(
                 [
                     bg._stochastic_verify_from_topk(
                         samplers[index],
@@ -403,25 +430,45 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                     )
                     for index, (_, _, state) in enumerate(rows)
                 ]
-            ).tolist()
+            )
+            host_arr = mx.concatenate(
+                [packets, mx.ones((len(rows), 1), dtype=mx.int32)], axis=1
+            )
         else:
             lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
-            stochastic_results = mx.stack(
+            host_arr = mx.stack(
                 [
                     bg._verify_stochastic(
-                        samplers[index], lps[index], state.drafts, state.draft_accept_lps
+                        samplers[index],
+                        lps[index],
+                        state.drafts,
+                        state.draft_accept_lps,
+                        allow_nucleus=not can_batch_predraft,
                     )
                     for index, (_, _, state) in enumerate(rows)
                 ]
-            ).tolist()
-            stochastic_results = [
-                bg._settled_verify(
-                    host, samplers[index], lps[index], state.drafts, state.draft_accept_lps
-                )
-                for index, (host, (_, _, state)) in enumerate(
-                    zip(stochastic_results, rows)
-                )
-            ]
+            )
+        if can_batch_predraft:
+            m_arr = host_arr[:, :1]
+            anchors = mx.where(
+                m_arr < depth,
+                mx.take_along_axis(
+                    host_arr[:, depth + 1 : 2 * depth + 1],
+                    mx.minimum(m_arr, depth - 1),
+                    axis=1,
+                ),
+                host_arr[:, 2 * depth + 1 : 2 * depth + 2],
+            )
+            batch_predrafted = _predraft_rows(
+                drafter, rows, captured, host_arr, m_arr + 1, anchors
+            )
+        stochastic_results = host_arr.tolist()
+        stochastic_results = [
+            bg._settled_verify(
+                host, samplers[index], lps[index], state.drafts, state.draft_accept_lps
+            )
+            for index, (host, (_, _, state)) in enumerate(zip(stochastic_results, rows))
+        ]
     else:
         mx.eval(logits, hidden)
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
@@ -507,8 +554,21 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             batch.prompt_cache = cache
     if draft_jobs is not None:
         if drafter is not None:
-            drafter.draft(draft_jobs)
+            results = greedy_results if greedy_results is not None else stochastic_results
+            counts = [int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs]
+            if (
+                batch_predrafted
+                and [job[1].uid for job in draft_jobs] == uids
+                and counts == [int(result[0]) + 1 for result in results]
+            ):
+                drafter.adopt_predraft_batch([job[1] for job in draft_jobs], counts)
+            else:
+                if batch_predrafted:
+                    drafter.discard_predraft()
+                drafter.draft(draft_jobs)
         else:
             batched_head.draft(batch, draft_jobs)
+    elif batch_predrafted and drafter is not None:
+        drafter.discard_predraft()
     bg._clear_rollback(cache)
     return vector_rollback and whole_batch and not replacements
