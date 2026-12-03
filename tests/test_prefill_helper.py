@@ -1311,6 +1311,8 @@ def test_routes_report_status_forward_actions_and_stop_lending(tmp_path, monkeyp
     paired["studio-node"] = {"friendly_name": "Mac Studio"}
     helps = client.get(f"{base}/lending").json()["helps"]
     assert helps == {"node_id": "studio-node", "name": "Mac Studio"}
+    forgotten = client.post(f"{base}/lending/forget?node_id=studio-node").json()
+    assert forgotten["helps"] is None and lending.recorded_host() is None
     assert lending.lending_note() == ""
     marker.write_text(
         json.dumps({"pid": os.getpid(), "host": "Mac Studio", "active_gib": 82.4})
