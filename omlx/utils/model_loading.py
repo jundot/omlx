@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
+import sys
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -54,6 +56,7 @@ _REMOTE_CODE_METADATA_PATTERNS = [
     "*.jinja",
 ]
 
+
 def ensure_model_code_trusted(
     config: dict[str, Any],
     *,
@@ -71,12 +74,23 @@ def ensure_model_code_trusted(
         )
 
 
+def _model_file_dropped_by_compat(resolver, config) -> bool:
+    # The qwen4 compat removes model_file for its own model type before the
+    # registry lookup, so no custom module is imported for it.
+    return (
+        getattr(resolver, "_omlx_qwen4_exp_bypass", False)
+        and str(config.get("model_type", "")).lower() == "qwen4_exp"
+    )
+
+
 def _patch_mlx_vlm_model_file_trust() -> None:
     get_model_and_args = mlx_vlm_utils.get_model_and_args
     load_model = mlx_vlm_utils.load_model
 
     def checked_get_model_and_args(config, model_path=None):
-        if model_path is not None:
+        if model_path is not None and not _model_file_dropped_by_compat(
+            get_model_and_args, config
+        ):
             ensure_model_code_trusted(
                 config,
                 model_path=model_path,
@@ -84,6 +98,7 @@ def _patch_mlx_vlm_model_file_trust() -> None:
             )
         return get_model_and_args(config, model_path=model_path)
 
+    @functools.wraps(load_model)
     def load_model_with_trust(model_path, *args, trust_remote_code=False, **kwargs):
         token = _vlm_trust_remote_code.set(trust_remote_code)
         try:
@@ -166,7 +181,12 @@ def lm_load_compat(path_or_repo: str, *, trust_remote_code: bool = False, **kwar
         trust_remote_code=trust_remote_code,
     )
     from mlx_lm import load
-    return load(path_or_repo, trust_remote_code=trust_remote_code, **kwargs)
+
+    from ..patches.format_load import check_loaded
+
+    loaded = load(path_or_repo, trust_remote_code=trust_remote_code, **kwargs)
+    check_loaded(loaded[0])
+    return loaded
 
 
 def _add_glm5_next_nextn_quant_keys(cfg: dict, quant: dict) -> None:
@@ -274,7 +294,12 @@ def expand_per_layer_quant_keys(cfg: dict) -> dict:
                     fg = cand.replace(".hc_ffn_", ".ffn_hc.")
                 elif ".self_attn." in cand:
                     head, tail = cand.split(".self_attn.", 1)
-                    if tail.split(".", 1)[0] in ("f_a_proj", "f_b_proj", "A_log", "dt_bias"):
+                    if tail.split(".", 1)[0] in (
+                        "f_a_proj",
+                        "f_b_proj",
+                        "A_log",
+                        "dt_bias",
+                    ):
                         fg = f"{head}.self_attn.forget_gate.{tail}"
                 if fg and fg not in quant and fg not in extras:
                     extras[fg] = val
@@ -602,14 +627,13 @@ def _checkpoint_has_t5_weights(model_path: str | Path) -> bool:
     return False
 
 
-def _config_model_type(model_path: str | Path) -> str | None:
-    """The checkpoint's declared ``model_type``, or None when unreadable."""
+def _offload_config(model_path: str | Path) -> dict:
+    """The checkpoint metadata used to validate expert-offload settings."""
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
     except (OSError, ValueError):
-        return None
-    value = config.get("model_type") if isinstance(config, dict) else None
-    return value if isinstance(value, str) else None
+        return {}
+    return config if isinstance(config, dict) else {}
 
 
 def maybe_apply_pre_load_patches(
@@ -666,30 +690,53 @@ def maybe_apply_pre_load_patches(
     # note below). The hook only acts on weights that hold oQh tensors.
     install_load_hook()
 
+    # The vendored qwen4_exp must be in place before anything imports the
+    # installed mlx_vlm module: the cluster's capability detection and the
+    # worker's pre-load both pre-load without ``for_vlm``, and a later compat
+    # patch cannot replace a module sys.modules already holds. Installed
+    # here for every path, before a caller can import the family module.
+    config = _offload_config(model_name)
+    model_type = config.get("model_type")
+    if model_type == "qwen4_exp":
+        from ..patches.mlx_vlm_qwen4_exp_compat import (
+            apply_mlx_vlm_qwen4_exp_compat_patch,
+        )
+
+        apply_mlx_vlm_qwen4_exp_compat_patch()
+
+    offload = getattr(model_settings, "moe_expert_offload_enabled", False)
     if model_settings is not None:
+        if offload:
+            from ..patches.moe_offload_compat import in_quant_format
+
+            offload = not in_quant_format(config)
         validate_moe_expert_offload(
             {
+                "moe_expert_offload_enabled": offload,
                 "moe_expert_offload_resident_fraction": getattr(
                     model_settings, "moe_expert_offload_resident_fraction", 0.25
                 ),
                 **{
                     key: getattr(model_settings, key, False)
                     for key in (
-                        "moe_expert_offload_enabled",
                         "mtp_enabled",
                         "vlm_mtp_enabled",
                         "dflash_enabled",
                     )
                 },
             },
-            model_type=_config_model_type(model_name),
+            model_type=model_type if isinstance(model_type, str) else None,
         )
 
-    if getattr(model_settings, "moe_expert_offload_enabled", False):
-        from ..patches.moe_offload_compat import moe_offload_compatibility
+    if offload:
+        from ..patches.moe_offload_compat import (
+            IN_QUANT_FORMAT,
+            moe_offload_compatibility,
+        )
 
         supported, reason = moe_offload_compatibility(model_name)
-        if not supported:
+        # A checkpoint in a quant format loads without offload, which says so.
+        if not supported and reason != IN_QUANT_FORMAT:
             raise ValueError(reason)
 
     # Reset the process-wide MTP flag so non-MTP-compatible models (or
@@ -733,6 +780,12 @@ def maybe_apply_pre_load_patches(
     from ..patches.batched_decode_qmm import apply_batched_decode_qmm_patch
 
     apply_batched_decode_qmm_patch()
+
+    # Model-independent: a checkpoint's layers of a registered quant format's
+    # mode load as the format's layers (docs/quant-formats.md).
+    from ..patches.format_load import apply_format_load_patch
+
+    apply_format_load_patch()
 
     # Model-independent: unused ArraysCache padding metadata otherwise grows
     # lazy graphs until a long-lived BatchGenerator hits the Metal resource limit.
@@ -1118,9 +1171,7 @@ def maybe_apply_pre_load_patches(
                 # The checkpoint ships one MTP block per draft depth; cap
                 # the chain at the shipped depth (8 on Inkling Small).
                 mtp_cfg = config.get("mtp_config") or {}
-                set_mtp_depth(
-                    int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) or 3
-                )
+                set_mtp_depth(int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) or 3)
             elif model_type == "qwen3_5" and _nax_available():
                 # The M5 packed verify kernels keep a 5-row verify close to
                 # a 4-row one on dense Qwen, so depth 4 pays there.
@@ -1746,11 +1797,21 @@ def cast_bf16_params_to_fp16(model: Any) -> int:
     changes. Leaves are then swapped one chunk at a time, so peak memory grows
     by one chunk instead of a second copy of every bfloat16 leaf.
 
+    A format layer's tensors keep the dtypes of its format, which its face
+    reads: of such a layer only the bias is recast.
+
     Returns the number of tensors recast.
     """
+    from ..formats.linear import keeps_dtype
+
+    def recast(module, key, value):
+        return nn.Module.valid_parameter_filter(module, key, value) and not (
+            keeps_dtype(module, key)
+        )
+
     pending = [
         (key, value)
-        for key, value in tree_flatten(model.parameters())
+        for key, value in tree_flatten(model.filter_and_map(recast))
         if isinstance(value, mx.array) and value.dtype == mx.bfloat16
     ]
     count = len(pending)
@@ -1780,12 +1841,35 @@ def cast_bf16_params_to_fp16(model: Any) -> int:
     if count:
         # Read by numerics_revision_for_model so bfloat16 KV blocks are not reused.
         model._omlx_fp16_recast = True
+        # The HC plans hold the norm/scales dtypes they were built with; a
+        # recast is a weight change, so rebuild them explicitly.
+        hc_fused = sys.modules.get("mlx_vlm.models.qwen4_exp.hc_fused")
+        if hc_fused is not None:
+            hc_fused.rebuild_plans(model)
+        # Producer mixins cache the transform tensor identities they hand over;
+        # a recast replaces those arrays, so rebuild the fused producers too.
+        from ..formats import transforms
+
+        if transforms.release_producers(model):
+            transforms.install_producers(model)
     return count
 
 
 def apply_activation_fp16(model: Any, model_settings: Any = None) -> None:
     """Run the float16 recast when the model settings enable it."""
     if not getattr(model_settings, "activation_fp16_enabled", False):
+        return
+    import mlx.nn as nn
+
+    from ..formats import _BUILTIN_MODES
+    from ..formats.linear import FormatEmbedding, FormatLinear, FormatSwitchLinear
+
+    if isinstance(model, nn.Module) and any(
+        isinstance(module, (FormatLinear, FormatSwitchLinear, FormatEmbedding))
+        and module.mode not in _BUILTIN_MODES
+        for _, module in model.named_modules()
+    ):
+        logger.warning("Skipping activation_fp16 because the model has format layers")
         return
     try:
         recast = cast_bf16_params_to_fp16(model)
@@ -1874,6 +1958,9 @@ def maybe_load_custom_quantization(
     if not quant_method:
         return None
 
+    from ..patches.format_load import refuse_format_checkpoint
+
+    refuse_format_checkpoint(model_name, quant_method, config=config)
     if quant_method.lower() == "compressed-tensors":
         from ..patches import qwen38_modelopt_mixed
 

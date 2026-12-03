@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Row-exact Lightning MTP verify rows through Qwen4 attention.
+"""Disarmed Lightning MTP verify rows through Qwen4 attention (Rule 33).
 
-Every verify row must get the bits of the serial one-row decode step at its
-position and leave the cache exactly as the serial steps would. Past the QSA
-block budget (rank-three positions, below the gathered crossover) a serial
-step attends through ``_masked_decode``: one-row block scores, the one-launch
-selection kernel and the selected-keys SDPA. Below the budget it runs MLX's
-vector SDPA over its whole prefix, on a kernel plan that depends on its key
-count. Real attention shapes (2560 hidden, 24/2 heads of 256, a 4x128
-indexer, 2048-token budget), synthetic 6-bit weights.
+Every verify window is compared with the serial one-row decode steps at the
+same positions within the C2 rounding bound (a one-row call is decode and
+stays bit-exact), and its cache is left as the serial steps would. Past the
+QSA block budget (rank-three positions, below the gathered crossover) a
+serial step attends through ``_masked_decode``: one-row block scores, the
+one-launch selection kernel and the selected-keys SDPA; a verify window
+makes ONE batched selection for the whole window. Below the budget it takes
+the fused dense gate (decision 5) or MLX's vector SDPA over each prefix; the
+armed ``row_exact_causal_sdpa`` route is never taken. Real attention shapes
+(2560 hidden, 24/2 heads of 256, a 4x128 indexer, 2048-token budget),
+synthetic 6-bit weights.
 """
 
 from __future__ import annotations
@@ -17,8 +20,10 @@ import importlib
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
@@ -180,7 +185,7 @@ def shared_prefill(_stock_sdpa_helper):
 
 
 def _verify(attn, cache, x):
-    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=False)
     try:
         out = attn(
             x,
@@ -240,37 +245,153 @@ def _bit_equal(a: mx.array, b: mx.array) -> bool:
     return a.shape == b.shape and a.dtype == b.dtype and mx.array_equal(a, b).item()
 
 
-@pytest.mark.parametrize(
-    "context,rows",
-    [(2060, 2), (2060, 3), (2060, 16), (16382, 2), (16382, 3), (16382, 8)],
-)
+def _close(want, got, tolerance=2e-2):
+    """Rule 33: a disarmed verify window takes the batched attention route,
+    so it differs from serial decode by rounding (the C2-style relative
+    bound), not bit for bit."""
+    if want.dtype != got.dtype or want.shape != got.shape:
+        return False
+    left = want.astype(mx.float32)
+    right = got.astype(mx.float32)
+    difference = float(mx.sqrt(mx.sum((left - right) ** 2)).item())
+    scale = float(mx.sqrt(mx.sum(left * left)).item())
+    return difference <= tolerance * max(scale, 1e-12)
+
+
+_PARAVIRTUAL_GPU = mx.metal.is_available() and not str(
+    mx.device_info().get("architecture", "")
+).startswith("applegpu")
+
+
+def _check_selection_masks(
+    batched_mask, serial_selections, rows, selected_tokens, nax_available
+):
+    """A batched window's mask must match each serial row's on that row's
+    columns and select nothing past them (a causal leak). The one accepted
+    difference is MLX 0.32.5's NAX ``qmm_t_nax`` (and hosted macOS runners'
+    paravirtual GPU) at ``rows >= 7``: a BF16 ULP on ``index_qk_proj`` can
+    flip a few boundary blocks at the top-k cutoff."""
+    mismatched = 0
+    padded_serial = []
+    key_len = int(batched_mask.shape[-1])
+    for row_idx, (_, _, serial_mask) in enumerate(serial_selections):
+        width = int(serial_mask.shape[-1])
+        leaked = int(mx.sum(batched_mask[0, 0, row_idx, width:]).item())
+        assert leaked == 0, (row_idx, width, key_len, leaked)
+        mismatched += int(
+            mx.sum(batched_mask[0, 0, row_idx, :width] != serial_mask[0, 0, 0, :]).item()
+        )
+        padded_serial.append(
+            mx.pad(serial_mask, [(0, 0), (0, 0), (0, 0), (0, key_len - width)])
+        )
+    if mismatched:
+        assert nax_available and rows >= 7, (rows, mismatched)
+        assert mismatched <= 0.04 * selected_tokens, (mismatched, selected_tokens)
+    return mismatched, padded_serial
+
+
+# 2060: the window starts just past the sparse crossover; 16382: its rows
+# straddle MLX's two-pass partition switch at 16384 keys (the multi-row MLX
+# path gave row 0 of a two-row window the 16384-key plan); 24000: the served
+# 24K case.
+@pytest.mark.parametrize("context", [2060, 16382, 24000])
+@pytest.mark.parametrize("rows", [2, 3, 8, 16])
 def test_masked_verify_rows_equal_serial_decode_steps(
     shared_prefill, monkeypatch, context, rows
 ):
     attn, cache = shared_prefill(context)
     selections = _record_selection(monkeypatch)
-    mx.random.seed(11 + rows)
-    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    batched = []
+    selection_mask = language.Qwen4ExpQSAIndexer._selection_mask
 
-    verified = _verify(attn, cache, x)
-    verified_state = _state(cache)
-    verified_selections = selections[:]
-    selections.clear()
-    cache.trim(rows)
+    def counted(self, *args, **keywords):
+        mask = selection_mask(self, *args, **keywords)
+        mx.eval(mask)
+        batched.append(mx.array(mask))
+        return mask
 
-    serial = _serial(attn, cache, x)
-    serial_state = _state(cache)
+    monkeypatch.setattr(language.Qwen4ExpQSAIndexer, "_selection_mask", counted)
+    for seed in (11, 12):
+        mx.random.seed(seed + rows)
+        x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
 
-    assert _bit_equal(verified, serial)
-    for got, want in zip(verified_state, serial_state):
-        assert _bit_equal(got, want)
-    assert len(verified_selections) == len(selections) == rows
-    for (scores, keys, mask), (want_scores, want_keys, want_mask) in zip(
-        verified_selections, selections
-    ):
-        assert keys == want_keys
-        assert _bit_equal(scores, want_scores)
-        assert _bit_equal(mask, want_mask)
+        batched.clear()
+        verified = _verify(attn, cache, x)
+        verified_state = _state(cache)
+        verified_selections = selections[:]
+        selections.clear()
+        batched_selections = batched[:]
+        batched.clear()
+        cache.trim(rows)
+
+        serial = _serial(attn, cache, x)
+        serial_state = _state(cache)
+        serial_selections = selections[:]
+        selections.clear()
+        cache.trim(rows)
+
+        for got, want in zip(verified_state, serial_state):
+            assert _close(got, want)
+        # Rule 33: the disarmed window selects once for the batch; the
+        # per-row selection hook (seq_len == 1 only) never runs, and score
+        # parity against serial decode is the C4e KL bar's job.
+        assert verified_selections == []
+        assert len(batched_selections) == 1, batched_selections
+
+        mismatched, padded_serial = _check_selection_masks(
+            batched_selections[0],
+            serial_selections,
+            rows,
+            rows * attn.indexer.block_topk * attn.indexer.compress_ratio,
+            is_nax_available() or _PARAVIRTUAL_GPU,
+        )
+        if mismatched == 0:
+            assert _close(verified, serial)
+        else:
+            # >=98% block overlap, and the attention path within 2e-2 under
+            # identical selection masks.
+            stacked = mx.concatenate(padded_serial, axis=2)
+            with monkeypatch.context() as fixed:
+                fixed.setattr(
+                    language.Qwen4ExpQSAIndexer,
+                    "_selection_mask",
+                    lambda self, *a, _stacked=stacked, **kw: _stacked,
+                )
+                same_mask = _verify(attn, cache, x)
+                cache.trim(rows)
+            assert _close(same_mask, serial)
+
+
+def _selection_mask_of(rows, key_len, selected):
+    mask = np.zeros((1, 1, rows, key_len), dtype=bool)
+    for row, columns in enumerate(selected):
+        mask[0, 0, row, columns] = True
+    return mx.array(mask)
+
+
+def test_selection_mask_check_rejects_short_row_mismatch_and_future_leak():
+    """The NAX rows>=7 tolerance covers only the NAX route's boundary flips:
+    an exact route's mismatch or a bit past a row's own width must fail."""
+    serial = [
+        (None, None, _selection_mask_of(1, 2, [[0, 1]])),
+        (None, None, _selection_mask_of(1, 4, [[0, 2, 3]])),
+    ]
+    exact = _selection_mask_of(2, 5, [[0, 1], [0, 2, 3]])
+    assert _check_selection_masks(exact, serial, 2, 100, True)[0] == 0
+    assert _check_selection_masks(exact, serial, 8, 100, True)[0] == 0
+
+    flipped = _selection_mask_of(2, 5, [[1], [0, 2, 3]])
+    with pytest.raises(AssertionError):
+        _check_selection_masks(flipped, serial, 2, 100, False)
+    with pytest.raises(AssertionError):
+        _check_selection_masks(flipped, serial, 2, 100, True)
+    with pytest.raises(AssertionError):
+        _check_selection_masks(flipped, serial, 8, 100, False)
+    assert _check_selection_masks(flipped, serial, 8, 100, True)[0] == 1
+
+    leaky = _selection_mask_of(2, 5, [[0, 1, 2], [0, 2, 3]])
+    with pytest.raises(AssertionError):
+        _check_selection_masks(leaky, serial, 8, 100, True)
 
 
 def test_masked_verify_rollback_then_decode_matches_serial():
@@ -290,28 +411,35 @@ def test_masked_verify_rollback_then_decode_matches_serial():
 
     expected = _serial(attn, reference, window[:, :2])
     expected_resumed = _serial(attn, reference, follow)
-    assert _bit_equal(verified[:, :2], expected)
-    assert _bit_equal(resumed, expected_resumed)
+    assert _close(verified[:, :2], expected)
+    assert _close(resumed, expected_resumed)
     for got, want in zip(_state(cache), _state(reference)):
-        assert _bit_equal(got, want)
+        assert _close(got, want)
 
 
 # Below the block budget: 700 keys stays on MLX's one-pass vector kernel;
 # windows at 1020/1022 put rows on both sides of its two-pass switch at 1024
 # keys, which a shared multi-row call would hide.
-@pytest.mark.parametrize(
-    "context,rows",
-    [(700, 3), (700, 8), (1020, 4), (1020, 16), (1022, 2), (1022, 3)],
-)
-def test_dense_verify_rows_equal_serial_decode_steps(shared_prefill, context, rows):
-    attn, cache = shared_prefill(context)
-    mx.random.seed(31 + rows)
-    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
-    verified = _verify(attn, cache, x)
-    verified_state = _state(cache)
-    cache.trim(rows)
-    serial = _serial(attn, cache, x)
-    serial_state = _state(cache)
-    assert _bit_equal(verified, serial)
-    for got, want in zip(verified_state, serial_state):
-        assert _bit_equal(got, want)
+@pytest.mark.parametrize("context", [700, 1020, 1022])
+@pytest.mark.parametrize("rows", [2, 3, 4, 8, 16])
+def test_dense_verify_rows_equal_serial_decode_steps(context, rows, monkeypatch):
+    import omlx.patches.qwen35_verify_sdpa_split as sdpa_split
+
+    def no_row_exact(*args, **kwargs):
+        pytest.fail("a disarmed verify window ran the row-exact SDPA")
+
+    monkeypatch.setattr(sdpa_split, "row_exact_causal_sdpa", no_row_exact)
+    attn = _attention(seed=8)
+    cache = _prefill(attn, context, seed=9)
+    for seed in (31, 32):
+        mx.random.seed(seed + rows)
+        x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+        verified = _verify(attn, cache, x)
+        verified_state = _state(cache)
+        cache.trim(rows)
+        serial = _serial(attn, cache, x)
+        serial_state = _state(cache)
+        cache.trim(rows)
+        assert _close(verified, serial)
+        for got, want in zip(verified_state, serial_state):
+            assert _close(got, want)

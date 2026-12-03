@@ -33,6 +33,11 @@ from mlx_vlm.utils import get_model_path
 
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear
+from ...patches.format_load import (
+    apply_format_load_patch,
+    check_loaded,
+    refuse_format_checkpoint,
+)
 from .drafter import DFlashDrafter
 from .variants import apply_partial_rope, load_mask_embedding
 
@@ -185,6 +190,7 @@ def _is_inkling2_target(target_model: Any) -> bool:
 def _load_inkling2_dflash2(
     local: Path, config: dict, target_model: Any
 ) -> tuple[nn.Module, int | None]:
+    refuse_format_checkpoint(local, "external DFlash drafter", config=config)
     language_model = getattr(target_model, "language_model", target_model)
     text = language_model.model
     text_cfg = text.args
@@ -248,15 +254,53 @@ def load_dflash_drafter(
     embeddings and lm_head the drafter borrows. ``window_size`` overrides the
     checkpoint's context window.
     """
+    refuse_format_checkpoint(path, "external DFlash drafter")
+    apply_format_load_patch()
     adaptive = resolve_verify_mode(verify_mode)
     inkling2_target = False
     local = None
     config: dict[str, Any] | None = None
     if _is_inkling2_target(target_model):
-        local = get_model_path(path)
-        config = json.loads((local / "config.json").read_text())
-        if "DFlash2DraftModel" in (config.get("architectures") or []):
-            inkling2_target = True
+        candidate = Path(path).expanduser()
+        resolver_params = inspect.signature(get_model_path).parameters
+        has_varkw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in resolver_params.values()
+        )
+
+        def _takes(name: str) -> bool:
+            p = resolver_params.get(name)
+            return has_varkw or (
+                p is not None
+                and p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            )
+
+        if (
+            candidate.exists()
+            or candidate.is_absolute()
+            or not _takes("allow_patterns")
+        ):
+            local = get_model_path(path)
+            config = json.loads((local / "config.json").read_text())
+            if "DFlash2DraftModel" in (config.get("architectures") or []):
+                inkling2_target = True
+        else:
+            snapshot = get_model_path(path, allow_patterns=["config.json"])
+            probe_config = json.loads((snapshot / "config.json").read_text())
+            refuse_format_checkpoint(
+                snapshot, "external DFlash drafter", config=probe_config
+            )
+            if "DFlash2DraftModel" in (probe_config.get("architectures") or []):
+                inkling2_target = True
+                local = (
+                    get_model_path(path, revision=snapshot.name)
+                    if _takes("revision")
+                    else get_model_path(path)
+                )
+                config = json.loads((local / "config.json").read_text())
     valid_vocab_size = None
     if inkling2_target:
         assert local is not None and config is not None
@@ -267,6 +311,7 @@ def load_dflash_drafter(
             raise ValueError(
                 f"{path} resolved to drafter kind {kind!r}, expected 'dflash'"
             )
+    check_loaded(model)
     if getattr(model, "d2t", None) is not None:
         raise ValueError(f"{path} drafts in a reduced vocabulary, which is not supported")
     if local is None:

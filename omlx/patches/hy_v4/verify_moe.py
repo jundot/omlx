@@ -14,9 +14,94 @@ from ..deepseek_v4.switch_layers import (
     SwitchGLU,
     _sort_threshold,
 )
-from ..moe_verify_gather import _HEADER, gather_qmv, pair_order
+from ..moe_verify_gather import gather_qmv, pair_order, projection
 
 logger = logging.getLogger(__name__)
+
+
+# MLX's 3- and 4-bit qmv_fast load_vector / qdot_n helpers for the fused split
+# gate/up kernel below.
+_AFFINE_HEADER = r"""
+using namespace metal;
+
+constant constexpr int SIMD_SIZE = 32;
+constant constexpr int BITS = __BITS__;
+constant constexpr int GS = __GS__;
+constant constexpr int PACK_FACTOR = (BITS == 3) ? 8 : (32 / BITS);
+constant constexpr int BYTES_PER_PACK = (BITS == 3) ? 3 : 4;
+constant constexpr int PACKS_PER_THREAD = 2;
+constant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;
+constant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;
+constant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;
+
+template <typename T>
+inline float load_vector(const device T* x, thread float* x_thread) {
+  float sum = 0;
+  if (BITS == 3) {
+    for (int i = 0; i < VALUES_PER_THREAD; i += 8) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
+          float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 8.0f;
+      x_thread[i + 2] = x[i + 2] / 64.0f;
+      x_thread[i + 3] = x[i + 3] / 2.0f;
+      x_thread[i + 4] = x[i + 4] / 16.0f;
+      x_thread[i + 5] = x[i + 5] / 128.0f;
+      x_thread[i + 6] = x[i + 6] / 4.0f;
+      x_thread[i + 7] = x[i + 7] / 32.0f;
+    }
+  } else {
+    for (int i = 0; i < VALUES_PER_THREAD; i += 4) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 16.0f;
+      x_thread[i + 2] = x[i + 2] / 256.0f;
+      x_thread[i + 3] = x[i + 3] / 4096.0f;
+    }
+  }
+  return sum;
+}
+
+template <typename T>
+inline float qdot_n(
+    const device uint8_t* w,
+    const thread float* x_thread,
+    T scale,
+    T bias,
+    float sum,
+    int N) {
+  float accum = 0;
+  if (BITS == 3) {
+    for (int i = 0; i < (N / 8); i++) {
+      x_thread += 8 * i;
+      w += 3 * i;
+
+      accum += (w[0] & 0x07) * x_thread[0];
+      accum += (w[0] & 0x38) * x_thread[1];
+      accum += (w[0] & 0xc0) * x_thread[2];
+      accum += (w[1] & 0x01) * (x_thread[2] * 256.0f);
+
+      accum += (w[1] & 0x0e) * x_thread[3];
+      accum += (w[1] & 0x70) * x_thread[4];
+      accum += (w[1] & 0x80) * x_thread[5];
+      accum += (w[2] & 0x03) * (x_thread[5] * 256.0f);
+
+      accum += (w[2] & 0x1c) * x_thread[6];
+      accum += (w[2] & 0xe0) * x_thread[7];
+    }
+  } else {
+    const device uint16_t* ws = (const device uint16_t*)w;
+    for (int i = 0; i < (N / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (ws[i] & 0x000f) +
+           x_thread[4 * i + 1] * (ws[i] & 0x00f0) +
+           x_thread[4 * i + 2] * (ws[i] & 0x0f00) +
+           x_thread[4 * i + 3] * (ws[i] & 0xf000));
+    }
+  }
+  return scale * accum + sum * bias;
+}
+"""
 
 
 _GATE_UP_DOTS = r"""
@@ -80,11 +165,7 @@ _GATE_UP_PAIR = _GATE_UP_DOTS + r"""
 
 @cache
 def _gate_up_kernel(bits, group):
-    header = (
-        _HEADER.replace("__BITS__", str(bits))
-        .replace("__GS__", str(group))
-        .replace("__FAST__", "1")
-    )
+    header = _AFFINE_HEADER.replace("__BITS__", str(bits)).replace("__GS__", str(group))
     logger.debug(
         "Hy4 short verify: fused affine expert gate/up (bits=%d, group=%d)", bits, group
     )
@@ -99,11 +180,7 @@ def _gate_up_kernel(bits, group):
 
 @cache
 def _gate_up_pair_kernel(bits, group):
-    header = (
-        _HEADER.replace("__BITS__", str(bits))
-        .replace("__GS__", str(group))
-        .replace("__FAST__", "1")
-    )
+    header = _AFFINE_HEADER.replace("__BITS__", str(bits)).replace("__GS__", str(group))
     logger.debug(
         "Hy4 short verify: fused oQh affine expert gate/up (bits=%d, group=%d)",
         bits,
@@ -219,11 +296,14 @@ def _routed_oqh_experts(switch, routed, indices, limit):
         if x_rot is None:
             x_rot = gate.rotate(routed)
 
+    down_proj = projection(down, down.input_dims, mode="oqh_affine")
+    if down_proj is None or not down_proj.face.exact_for(routed.dtype):
+        return None
     rhs = indices.astype(mx.uint32).reshape(-1)
     order = pair_order(rhs)
     pair = _gate_up_pair(x_rot, gate, up, rhs, order, indices.shape[-1])
     hidden = oqh_fast.act_split_had(pair, down.signs, down.block, limit)
-    values = gather_qmv(down, hidden, rhs, 1, order)
+    values = gather_qmv(down_proj, hidden, rhs, 1, order)
     return values.reshape(*indices.shape, down.output_dims)
 
 
@@ -268,10 +348,13 @@ def routed_experts(switch, routed, indices, scores, limit):
     if do_sort and any(indices.size >= 4 * proj.num_experts for proj in projections):
         return None
 
+    down_proj = projection(down, down.input_dims)
+    if down_proj is None or not down_proj.face.exact_for(routed.dtype):
+        return None
     rhs = indices.astype(mx.uint32).reshape(-1)
     order = pair_order(rhs)
     hidden = _gate_up(routed, gate, up, rhs, order, indices.shape[-1], limit)
-    values = gather_qmv(down, hidden, rhs, 1, order)
+    values = gather_qmv(down_proj, hidden, rhs, 1, order)
     if (
         scores.dtype == mx.float32
         and do_sort

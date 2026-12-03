@@ -28,7 +28,7 @@ from functools import cache
 
 import mlx.core as mx
 
-from ..moe_verify_gather import qmv_fast_layout
+from ...formats.affine import qmv_fast_layout
 
 # Lightning MTP verifies up to 16 rows.
 MAX_ROWS = 16

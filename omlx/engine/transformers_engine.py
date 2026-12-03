@@ -20,12 +20,14 @@ from transformers import (
 )
 
 from ..cache.transformers_cache import _REFUSED_MODEL_TYPES
+from ..formats import FormatRefusedError
 from ..model_discovery import (
     CAUSAL_LM_RERANKER_ARCHITECTURES,
     MULTIMODAL_RERANKER_ARCHITECTURES,
 )
 from ..models.embedding import MLXEmbeddingModel, sentence_transformers_dense_modules
 from ..models.reranker import MLXRerankerModel
+from ..patches.format_load import refuse_format_checkpoint
 from ..utils.metal_sync import record_torch_mps_bytes
 
 try:
@@ -64,6 +66,10 @@ def transformers_engine_problem(
     if not any(path.glob("*.safetensors")) and not any(path.glob("pytorch_model*.bin")):
         return "The Transformers engine needs safetensors or PyTorch weight files"
     config = json.loads((path / "config.json").read_text())
+    try:
+        refuse_format_checkpoint(path, "Transformers", config=config)
+    except FormatRefusedError as err:
+        return str(err)
     quantization = config.get("quantization_config") or config.get("quantization")
     if quantization and "quant_method" not in quantization:
         return (
@@ -120,14 +126,20 @@ def _checkpoint_dtype(model_path: Path) -> "torch.dtype | str":
 
 
 def _load_on_mps(
-    auto_class: type, model_name: str, trust_remote_code: bool
+    auto_class: type,
+    model_name: str,
+    trust_remote_code: bool,
+    *,
+    revision: str | None = None,
 ) -> PreTrainedModel:
-    model = auto_class.from_pretrained(
-        model_name,
-        dtype=_checkpoint_dtype(Path(model_name)),
-        use_kernels=False,
-        trust_remote_code=trust_remote_code,
-    ).to("mps")
+    kwargs: dict[str, object] = {
+        "dtype": _checkpoint_dtype(Path(model_name)),
+        "use_kernels": False,
+        "trust_remote_code": trust_remote_code,
+    }
+    if revision is not None:
+        kwargs["revision"] = revision
+    model = auto_class.from_pretrained(model_name, **kwargs).to("mps")
     torch.mps.synchronize()
     record_mps_memory()
     return model
@@ -161,6 +173,21 @@ def _pool(hidden: "torch.Tensor", mask: "torch.Tensor", mode: str | None):
     return (hidden * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1e-9)
 
 
+def _refuse_transformers_format(model_name: str, loader: str) -> str | None:
+    local = Path(model_name).expanduser()
+    if local.exists() or local.is_absolute():
+        refuse_format_checkpoint(local, loader)
+        return None
+    from transformers.utils.hub import cached_file
+
+    cfg = cached_file(model_name, "config.json")
+    if cfg is not None:
+        snapshot = Path(cfg).parent
+        refuse_format_checkpoint(snapshot, loader)
+        return snapshot.name if snapshot.parent.name == "snapshots" else None
+    return None
+
+
 class _OnMPS:
     def close(self) -> None:
         self.model = None
@@ -183,12 +210,18 @@ class TorchEmbeddingModel(_OnMPS, MLXEmbeddingModel):
     def load(self) -> None:
         if self._loaded:
             return
-        self._pooling_mode, self._pooling_source = self._resolve_pooling_mode()
-        self.processor = AutoTokenizer.from_pretrained(
-            self.model_name, trust_remote_code=self.trust_remote_code
+        revision = _refuse_transformers_format(
+            self.model_name, "Transformers embedding"
         )
+        self._pooling_mode, self._pooling_source = self._resolve_pooling_mode()
+        tok_kwargs: dict[str, object] = {"trust_remote_code": self.trust_remote_code}
+        if revision is not None:
+            tok_kwargs["revision"] = revision
+        self.processor = AutoTokenizer.from_pretrained(self.model_name, **tok_kwargs)
         head = torch.nn.Sequential(*_dense_modules(Path(self.model_name)))
-        self.model = _load_on_mps(AutoModel, self.model_name, self.trust_remote_code)
+        self.model = _load_on_mps(
+            AutoModel, self.model_name, self.trust_remote_code, revision=revision
+        )
         self._head = head.to("mps")
         self._hidden_size = self.model.config.hidden_size
         self._loaded = True
@@ -243,18 +276,23 @@ class TorchRerankerModel(_OnMPS, MLXRerankerModel):
     def load(self) -> None:
         if self._loaded:
             return
+        revision = _refuse_transformers_format(self.model_name, "Transformers reranker")
         self._validate_architecture()
         arch = self._get_architecture()
         if arch in MULTIMODAL_RERANKER_ARCHITECTURES or arch == "JinaForRanking":
             raise ValueError(f"The Transformers engine does not serve {arch} rerankers")
-        self.processor = AutoTokenizer.from_pretrained(
-            self.model_name, trust_remote_code=self.trust_remote_code
-        )
+        tok_kwargs: dict[str, object] = {"trust_remote_code": self.trust_remote_code}
+        if revision is not None:
+            tok_kwargs["revision"] = revision
+        self.processor = AutoTokenizer.from_pretrained(self.model_name, **tok_kwargs)
         self._is_causal_lm = arch in CAUSAL_LM_RERANKER_ARCHITECTURES
         if self._is_causal_lm:
             self._init_causal_lm_prompt(self.processor)
             self.model = _load_on_mps(
-                AutoModelForCausalLM, self.model_name, self.trust_remote_code
+                AutoModelForCausalLM,
+                self.model_name,
+                self.trust_remote_code,
+                revision=revision,
             )
             self._num_labels = 2
         else:
@@ -262,6 +300,7 @@ class TorchRerankerModel(_OnMPS, MLXRerankerModel):
                 AutoModelForSequenceClassification,
                 self.model_name,
                 self.trust_remote_code,
+                revision=revision,
             )
             self._num_labels = self.model.config.num_labels
         self._loaded = True

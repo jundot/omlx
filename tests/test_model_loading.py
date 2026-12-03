@@ -66,6 +66,44 @@ class TestRemoteCodePreflight:
             )
 
     @pytest.mark.parametrize(
+        "marker, model_type, refused",
+        [
+            (False, "qwen4_exp", True),
+            (True, "qwen4_exp", False),
+            (True, "Qwen4_EXP", False),
+            (True, "custom", True),
+        ],
+    )
+    def test_qwen4_exp_trust_skip_needs_the_bypass_below(
+        self, tmp_path, monkeypatch, marker, model_type, refused
+    ):
+        """The skip belongs to the compat bypass's own model type: without
+        the bypass below the trust wrapper, a qwen4_exp model_file is a
+        custom module and must be refused."""
+        calls = []
+
+        def resolver(config, model_path=None):
+            calls.append(config)
+            return object(), config["model_type"]
+
+        if marker:
+            resolver._omlx_qwen4_exp_bypass = True
+        monkeypatch.setattr(mlx_vlm_utils, "get_model_and_args", resolver)
+        monkeypatch.setattr(mlx_vlm_utils, "load_model", mlx_vlm_utils.load_model)
+        model_loading._patch_mlx_vlm_model_file_trust()
+        config = {"model_type": model_type, "model_file": "model.py"}
+        if refused:
+            with pytest.raises(ValueError, match="Enable Trust Remote Code"):
+                mlx_vlm_utils.get_model_and_args(config, model_path=tmp_path)
+            assert calls == []
+        else:
+            module, resolved = mlx_vlm_utils.get_model_and_args(
+                config, model_path=tmp_path
+            )
+            assert resolved == model_type
+            assert calls == [config]
+
+    @pytest.mark.parametrize(
         "trusted, error", [(False, ValueError), (True, AttributeError)]
     )
     def test_vlm_load_runs_the_model_file_only_when_trusted(

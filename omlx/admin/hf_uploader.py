@@ -20,7 +20,12 @@ from datetime import date
 from pathlib import Path
 from typing import Optional
 
-from ..model_discovery import CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS
+from ..model_discovery import (
+    CLEF_HEAD_WEIGHTS,
+    D3_READOUT_WEIGHTS,
+    VERIFICATION,
+    unverified,
+)
 from ..oq import (
     _is_audio_tensor,
     _is_mtp_tensor,
@@ -263,6 +268,21 @@ def _generate_model_card(
         f"(oMLX v{__version__}) mixed-precision quantization.",
         "",
     ]
+    verification = config.get(VERIFICATION)
+    if isinstance(verification, dict) and verification.get("verified") is True:
+        mode, version = verification.get("mode"), verification.get("verify_version")
+        if version:
+            said = (
+                f"Its layers in quant format `{mode}` were verified by oQ's "
+                f"checks, version {version}."
+            )
+        else:
+            # Version 0: the run completed, nothing was checked.
+            said = (
+                f"Written by oQ in quant format `{mode}`; this oMLX version does "
+                "not check format checkpoints yet."
+            )
+        lines += [said, ""]
 
     average = f"{8 * total_b / total_w:.3f} bits/weight"
     scope = "the complete checkpoint" if draft is None else "the model weights"
@@ -463,14 +483,18 @@ class HFUploader:
                 if not model_dir.exists():
                     continue
                 for subdir in sorted(model_dir.iterdir()):
-                    if not subdir.is_dir():
+                    if not subdir.is_dir() or unverified(subdir):
                         continue
                     candidates = []
                     if (subdir / "config.json").exists():
                         candidates.append(subdir)
                     else:
                         for child in sorted(subdir.iterdir()):
-                            if child.is_dir() and (child / "config.json").exists():
+                            if (
+                                child.is_dir()
+                                and (child / "config.json").exists()
+                                and not unverified(child)
+                            ):
                                 candidates.append(child)
 
                     for path in candidates:
@@ -513,14 +537,18 @@ class HFUploader:
                 if not model_dir.exists():
                     continue
                 for subdir in sorted(model_dir.iterdir()):
-                    if not subdir.is_dir():
+                    if not subdir.is_dir() or unverified(subdir):
                         continue
                     candidates = []
                     if (subdir / "config.json").exists():
                         candidates.append(subdir)
                     else:
                         for child in sorted(subdir.iterdir()):
-                            if child.is_dir() and (child / "config.json").exists():
+                            if (
+                                child.is_dir()
+                                and (child / "config.json").exists()
+                                and not unverified(child)
+                            ):
                                 candidates.append(child)
 
                     for path in candidates:

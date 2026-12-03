@@ -17,6 +17,7 @@ from typing import Any
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
+from ..formats import FormatRefusedError, LoadHookError
 from ..lora_adapters import apply_adapter
 from ..model_settings import (
     a8_prefill_on,
@@ -306,6 +307,24 @@ class BatchedEngine(BaseEngine):
             return extract_k2_horizon_messages(messages)
         return messages
 
+    def _apply_oq_a8_prefill(self) -> None:
+        try:
+            from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
+
+            # The model itself is what gets opted in: the patch tags its
+            # modules, so a model loaded with the setting off is never
+            # routed even though the class wrapper is process-wide.
+            apply_qwen35_oq_a8_patch(
+                self._model,
+                min_tokens=int(
+                    getattr(self._model_settings, "a8_prefill_min_tokens", 128)
+                ),
+            )
+        except ValueError:
+            raise
+        except Exception:
+            logger.debug("oQ A8 prefill patch not applied", exc_info=True)
+
     async def start(self) -> None:
         """Start the engine (load model if not loaded)."""
         if self._loaded:
@@ -327,19 +346,23 @@ class BatchedEngine(BaseEngine):
             trust_remote_code=self._trust_remote_code,
         )
 
-        # Apply pre-load patches that need to register modules into
-        # sys.modules before mlx_lm.load() runs (e.g. DeepSeek V4 PR 1192,
-        # native MTP PR 990 / PR 15). Gated on model_type and per-model
-        # settings, so other models pay zero cost.
-        maybe_apply_pre_load_patches(
-            self._model_name, model_settings=self._model_settings
-        )
-
         # Load model on the global MLX executor to avoid blocking the event loop
         # while ensuring no concurrent Metal operations. See issue #85.
         from ..engine_core import get_mlx_executor
 
         def _load_model_sync():
+            from ..patches.format_load import check_engine_loader
+
+            check_engine_loader(self._model_name, "batched")
+            # Apply pre-load patches that need to register modules into
+            # sys.modules before mlx_lm.load() runs (e.g. DeepSeek V4 PR 1192,
+            # native MTP PR 990 / PR 15). Gated on model_type and per-model
+            # settings, so other models pay zero cost. On the thread that
+            # loads, as every load's: the process-wide state they set is not
+            # another load's meanwhile.
+            maybe_apply_pre_load_patches(
+                self._model_name, model_settings=self._model_settings
+            )
             custom_loaded = maybe_load_custom_quantization(
                 self._model_name,
                 is_vlm=False,
@@ -489,6 +512,24 @@ class BatchedEngine(BaseEngine):
             except Exception:
                 logger.debug("MoE gate+up fusion not applied", exc_info=True)
 
+        # Warm post-fusion MoE kernels and construction-time format plans before
+        # starting the engine. Fail closed: a warm error fails the load rather
+        # than serving cold compiles. Per-thread dispatch traces run below on
+        # the engine's own inference thread.
+        from ..patches.qwen35_moe_routed_decode import (
+            engine_prefill_lengths,
+            warm_engine_dispatch,
+            warm_moe_model,
+        )
+
+        mtp_warm = bool(getattr(self._model_settings, "mtp_enabled", False))
+        await loop.run_in_executor(
+            get_mlx_executor(),
+            lambda: warm_moe_model(
+                self._model, mtp_enabled=mtp_warm, warm_dispatch=False
+            ),
+        )
+
         # Qwen MoE decode router: fuse the top-k select + renormalize chain
         # into one launch (the composed argpartition chain is ~2 ms/token on
         # the 256-expert 35B-A3B).
@@ -565,26 +606,13 @@ class BatchedEngine(BaseEngine):
 
         # oQ mixed-bit QxA8 prefill kernels. Gated on the per-model setting
         # because it quantizes activations to INT8, which changes numerics;
-        # the patch itself falls through for anything it cannot route.
+        # the patch refuses unsupported format/dead opt-ins with ValueError.
         # A8 and ANE prefill read affine weights; oQh linears have none.
         oqh = is_oqh_checkpoint(self._model_name)
         if oqh and a8_prefill_on(self._model_settings):
             logger.warning("A8 prefill does not read oQh weights; it stays off")
         elif a8_prefill_on(self._model_settings):
-            try:
-                from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
-
-                # The model itself is what gets opted in: the patch tags its
-                # modules, so a model loaded with the setting off is never
-                # routed even though the class wrapper is process-wide.
-                apply_qwen35_oq_a8_patch(
-                    self._model,
-                    min_tokens=int(
-                        getattr(self._model_settings, "a8_prefill_min_tokens", 128)
-                    ),
-                )
-            except Exception:
-                logger.debug("oQ A8 prefill patch not applied", exc_info=True)
+            self._apply_oq_a8_prefill()
 
         ane_backend = ane_prefill_backend(self.model_type)
         ane_enabled = getattr(self._model_settings, "qwen35_ane_prefill_enabled", False)
@@ -816,11 +844,47 @@ class BatchedEngine(BaseEngine):
                 scheduler._set_model_info_for_monitor()
         scheduler.refresh_ssd_layer_signature()
 
+        # Warm per-thread compiled graphs and native fast dispatch on the
+        # engine's own inference thread/stream after all model patches have
+        # settled and before accepting requests.
+        try:
+            prefill_lengths = engine_prefill_lengths(scheduler)
+            await loop.run_in_executor(
+                self._engine.engine._mlx_executor,
+                lambda: warm_engine_dispatch(
+                    self._model,
+                    self._engine.engine._mlx_stream,
+                    prefill_lengths=prefill_lengths,
+                    mtp_enabled=mtp_warm,
+                ),
+            )
+        except BaseException:
+            try:
+                await self.stop()
+            except Exception:
+                logger.warning(
+                    "Error stopping engine after dispatch warm failure",
+                    exc_info=True,
+                )
+            raise
+
         draft_path = specprefill_draft(self._model_settings)
         if draft_path:
-            await loop.run_in_executor(
-                get_mlx_executor(), attach_specprefill_draft, self, draft_path
-            )
+            try:
+                await loop.run_in_executor(
+                    get_mlx_executor(), attach_specprefill_draft, self, draft_path
+                )
+            except (FormatRefusedError, LoadHookError):
+                # A draft of a quant format refused: said, not ignored,
+                # and the engine started for it stopped.
+                try:
+                    await self.stop()
+                except Exception:
+                    logger.warning(
+                        "Error stopping engine after drafter refusal",
+                        exc_info=True,
+                    )
+                raise
 
         self._loaded = True
         logger.info(f"BatchedEngine loaded: {self._model_name}")

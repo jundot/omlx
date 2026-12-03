@@ -10,7 +10,11 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
 
-from .tensor_strategies import apply_tensor_strategy, supports_model_type
+from .tensor_strategies import (
+    _refuse_format_layers,
+    apply_tensor_strategy,
+    supports_model_type,
+)
 
 _LAYER = re.compile(r"(?:^|\.)(?:layers|h|blocks|block)\.(\d+)(?:\.|$)")
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -110,9 +114,13 @@ def progressive_sharded_load(
             "*.jinja",
         ],
     )
+    from ..patches.format_load import refuse_format_checkpoint, sharded_loading
     from ..utils.model_loading import ensure_model_code_trusted
 
     metadata_config = utils_module.load_config(model_path)
+    refuse_format_checkpoint(
+        model_path, "progressive sharded_load", config=metadata_config
+    )
     ensure_model_code_trusted(
         metadata_config,
         model_path=model_path,
@@ -144,6 +152,10 @@ def progressive_sharded_load(
                 pipeline_group or mx_module.distributed.init(),
                 engram_ssd_offload=engram_ssd_offload,
             )
+        from ..patches.format_load import check_loaded
+
+        # What the architecture's own loader holds of the model, filled.
+        check_loaded(model)
         if return_config:
             return model, tokenizer, metadata_config
         return model, tokenizer
@@ -153,13 +165,18 @@ def progressive_sharded_load(
         from ..patches.muse_spark.model import load_kwargs as muse_spark_kwargs
 
         load_kwargs = muse_spark_kwargs(model_path, text_only=True)
-    model, config = utils_module.load_model(
-        model_path,
-        lazy=True,
-        strict=False,
-        trust_remote_code=trust_remote_code,
-        **load_kwargs,
-    )
+    # A rank keeps MLX's own packed layers for a stock checkpoint of a ported
+    # family (DEFERRED 29); a plugin checkpoint was refused above, before any
+    # weight was read.
+    with sharded_loading(model_path, "progressive sharded_load"):
+        model, config = utils_module.load_model(
+            model_path,
+            lazy=True,
+            strict=False,
+            trust_remote_code=trust_remote_code,
+            **load_kwargs,
+        )
+    _refuse_format_layers(model, operation="progressive loading")
     has_pipeline = hasattr(model, "model") and hasattr(model.model, "pipeline")
     has_native_tensor = callable(getattr(model, "shard", None))
     model_type = str(
@@ -169,10 +186,7 @@ def progressive_sharded_load(
             getattr(getattr(model, "args", None), "model_type", ""),
         )
     )
-    has_tensor = supports_model_type(
-        model_type,
-        native_shard=has_native_tensor,
-    )
+    has_tensor = supports_model_type(model_type, native_shard=has_native_tensor)
     if pipeline_group is not None and not has_pipeline:
         raise ValueError(
             "The model does not support pipelining but a pipeline_group was provided"
@@ -210,15 +224,21 @@ def progressive_sharded_load(
     else:
         utils_module._download(repo)
 
-    model, _ = utils_module.load_model(
-        model_path,
-        lazy=True,
-        strict=False,
-        trust_remote_code=trust_remote_code,
-        **load_kwargs,
-    )
+    with sharded_loading(model_path, "progressive sharded_load"):
+        model, _ = utils_module.load_model(
+            model_path,
+            lazy=True,
+            strict=False,
+            trust_remote_code=trust_remote_code,
+            **load_kwargs,
+        )
+    from ..patches.format_load import check_loaded
+
+    _refuse_format_layers(model, operation="progressive loading")
     if pipeline_group is not None:
         model.model.pipeline(pipeline_group)
+        # What this rank holds of the model, filled.
+        check_loaded(model)
         materialize_parameters_progressively(
             model.parameters(),
             mx_module=mx_module,
@@ -226,6 +246,7 @@ def progressive_sharded_load(
             progress=progress,
         )
     elif tensor_group is not None:
+        check_loaded(model)
         # Fixed embeddings/head weights are replicated. Materialize them first;
         # each strategy then materializes, shards, evaluates and releases one
         # transformer layer before touching the next.

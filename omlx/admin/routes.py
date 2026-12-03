@@ -63,6 +63,7 @@ from ..engine.transformers_engine import (
     transformers_engine_note,
     transformers_engine_problem,
 )
+from ..engine.vlm import PreLoadPatchError
 from ..exceptions import (
     InsufficientMemoryError,
     ModelBusyError,
@@ -71,6 +72,7 @@ from ..exceptions import (
     ModelTooLargeError,
     ModelUnavailableError,
 )
+from ..formats import FormatRefusedError, LoadHookError
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
@@ -3022,7 +3024,14 @@ async def load_model(
         # Both mean "cannot fit": too large for the ceiling, or no room even
         # after eviction. Same mapping as the inference path in server.py.
         raise HTTPException(status_code=507, detail=str(e))
-    except (ModelUnavailableError, ModelLoadingError, ModelBusyError) as e:
+    except (
+        ModelUnavailableError,
+        ModelLoadingError,
+        ModelBusyError,
+        FormatRefusedError,
+        LoadHookError,
+        PreLoadPatchError,
+    ) as e:
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         # Some load failures are not EnginePoolError; keep their reason.

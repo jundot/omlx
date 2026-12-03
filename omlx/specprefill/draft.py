@@ -11,15 +11,12 @@ from typing import Any, Protocol
 import mlx.core as mx
 from mlx_lm.models.cache import make_prompt_cache
 
+from ..formats import FormatRefusedError, LoadHookError
 from ..model_settings import specprefill_draft
 from ..patches.mlx_lm_mtp import is_mtp_active, set_mtp_active
 from ..prefill_progress import get_prefill_tracker
 from ..request import Request
-from ..utils.model_loading import (
-    lm_load_compat,
-    materialize_lazy_state,
-    maybe_load_custom_quantization,
-)
+from ..utils import model_loading
 from ..utils.tokenizer import get_tokenizer_config
 from .policy import SpecPrefillScoringPlan
 
@@ -313,9 +310,9 @@ def _load_draft(draft_path: str, trust_remote_code: bool) -> Any:
     was_mtp = is_mtp_active()
     set_mtp_active(False)
     try:
-        loaded = maybe_load_custom_quantization(draft_path, is_vlm=False)
+        loaded = model_loading.maybe_load_custom_quantization(draft_path, is_vlm=False)
         if loaded is None:
-            loaded = lm_load_compat(
+            loaded = model_loading.lm_load_compat(
                 draft_path,
                 tokenizer_config=get_tokenizer_config(
                     draft_path, trust_remote_code=trust_remote_code
@@ -324,7 +321,7 @@ def _load_draft(draft_path: str, trust_remote_code: bool) -> Any:
             )
         draft_model = loaded[0]
         # The engine scores on its own thread, which cannot evaluate this thread's lazy arrays.
-        materialize_lazy_state(draft_model)
+        model_loading.materialize_lazy_state(draft_model)
         return draft_model
     finally:
         set_mtp_active(was_mtp)
@@ -348,6 +345,8 @@ def attach_specprefill_draft(engine: Any, draft_path: str) -> None:
         )
         engine.specprefill_draft_path = draft_path
         logger.info(f"SpecPrefill: draft model loaded ({draft_path})")
+    except (FormatRefusedError, LoadHookError):
+        raise
     except Exception as e:
         # Remembered so that each request does not try the load again.
         engine.specprefill_failed_draft = draft_path

@@ -53,7 +53,13 @@ from mlx_lm.models.switch_layers import (
 
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
+from ..formats.linear import _FormatLayer
 from ..scheduler import _sync_and_clear_cache
+from .moe_offload_compat import (
+    IN_QUANT_FORMAT,
+    in_ported_family,
+    in_quant_format,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,11 +88,12 @@ _DTYPES = {
 }
 
 
-def _minimum_experts(model_dir):
+def _minimum_experts(model_dir, config=None):
     path = Path(model_dir) / "config.json"
-    if not path.exists():
-        return 8
-    config = json.loads(path.read_text())
+    if config is None:
+        if not path.exists():
+            return 8
+        config = json.loads(path.read_text())
     text = config.get("text_config", config)
     return max(
         8,
@@ -1116,13 +1123,28 @@ def apply_moe_expert_offload(
     model_dir = _resolve_model_dir(model_path)
     if model_dir is None:
         return 0
-    minimum = _minimum_experts(model_dir)
     config_path = Path(model_dir) / "config.json"
-    kind = (
-        json.loads(config_path.read_text()).get("model_type")
-        if config_path.exists()
-        else None
-    )
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    if (
+        in_quant_format(config)
+        or in_ported_family(config)
+        or any(isinstance(module, _FormatLayer) for module in model.modules())
+    ):
+        # Its slots would hold a format's tensors, which no slot matmul reads
+        # (DEFERRED row 14): the whole model stays resident, as admission
+        # counted it.
+        if in_quant_format(config) or not in_ported_family(config):
+            said = IN_QUANT_FORMAT
+        else:
+            said = (
+                f"the stock switch loads {config.get('model_type', 'this family')}"
+                "'s experts as format layers: every expert stays resident "
+                "(DEFERRED row 14)."
+            )
+        logger.warning("moe expert offload: %s", said)
+        return 0
+    minimum = _minimum_experts(model_dir, config)
+    kind = config.get("model_type")
     store = CheckpointExpertStore(model_dir)
     if not store:
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
@@ -1252,11 +1274,16 @@ def estimate_offload_admission_bytes(
         model_dir = _resolve_model_dir(model_path)
         if model_dir is None:
             return full_size
-        minimum = _minimum_experts(model_dir)
         config_path = Path(model_dir) / "config.json"
+        # Read once, for every question asked of it below.
+        config = json.loads(config_path.read_text()) if config_path.exists() else {}
+        if in_quant_format(config) or in_ported_family(config):
+            # Its load offloads none of its experts (apply_moe_expert_offload).
+            return full_size
+        minimum = _minimum_experts(model_dir, config)
         projs, nvfp4_ok = _PROJS, False
         if config_path.exists():
-            kind = json.loads(config_path.read_text()).get("model_type", "")
+            kind = config.get("model_type", "")
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
                 return full_size

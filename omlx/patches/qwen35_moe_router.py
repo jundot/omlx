@@ -29,9 +29,13 @@ their order) and then selects exactly as ``fused_router_topk`` does, so
 indices and scores are bit-identical to the two launches. The bf16
 selection packs each probability with its expert index into one integer
 key and keeps each lane's three largest keys at hand, so a selection is one
-simd_max; ``TOPK_HEADER`` exports it for launches that fold the routing in.
-``softmax_topk_rows`` runs that source verbatim for each row of a verify
-window in one launch.
+simd_max. ``TOPK_HEADER`` carries both dtype instantiations for the
+``softmax_topk_row`` fallbacks, whose launches take the activation dtype as
+a template parameter; ``topk_header(dtype)`` builds the one-dtype source
+the routed-decode kernels fold in (only the selection their dtype compiles;
+MLX hashes a kernel's whole source at every launch).
+``softmax_topk_rows`` runs ``softmax_topk_row``'s body with
+``TOPK_HEADER`` verbatim for each row of a verify window in one launch.
 
 ``router_gemv`` runs the bias-free bf16 or fp16 gate linear of one row with MLX's
 one-row gemv arithmetic (per-lane column order, shuffle-down tree) but one
@@ -46,7 +50,7 @@ once.
 from __future__ import annotations
 
 import logging
-from functools import wraps
+from functools import cache, wraps
 
 import mlx.core as mx
 
@@ -125,7 +129,7 @@ METAL_FUNC void omlx_router_softmax_row(
 # largest; the selected lane moves on and rescans its keys once its three
 # are used. Key 0 stands for the per-row launch's -inf / NE when nothing is
 # left.
-_TOPK_SELECT_HEADER = _SOFTMAX_ROW_HEADER + """
+_TOPK_GENERIC_CORE = """
 template <typename T, int NE>
 struct omlx_router_topk {
   enum : uint { PER = uint(NE) / 32 };
@@ -151,7 +155,9 @@ struct omlx_router_topk {
     p = gbest;
     i = gbest_i;
   }
+"""
 
+_TOPK_GENERIC_RW = """
   static METAL_FUNC uint nth(const device T* logits, uint lane, int n) {
     float vals[PER];
     omlx_router_softmax_row<T, NE>(logits, lane, vals);
@@ -184,7 +190,11 @@ struct omlx_router_topk {
     omlx_router_topk_store<T, K>(sel_p, sel_i, lane, indices, scores);
   }
 };
+"""
 
+_TOPK_GENERIC = _TOPK_GENERIC_CORE + _TOPK_GENERIC_RW
+
+_TOPK_BF16_CORE = """
 template <int NE>
 struct omlx_router_topk<bfloat16_t, NE> {
   enum : uint { PER = uint(NE) / 32 };
@@ -232,7 +242,9 @@ struct omlx_router_topk<bfloat16_t, NE> {
     }
     return sel;
   }
+"""
 
+_TOPK_BF16_RW = """
   static METAL_FUNC uint nth(const device bfloat16_t* logits, uint lane, int n) {
     uint key[PER];
     keys(logits, lane, key);
@@ -267,6 +279,8 @@ struct omlx_router_topk<bfloat16_t, NE> {
 };
 """
 
+_TOPK_BF16 = _TOPK_BF16_CORE + _TOPK_BF16_RW
+
 # Lane 0 renormalizes the selection over its own sum and stores it.
 _TOPK_STORE_HEADER = """
 template <typename T, int K>
@@ -287,8 +301,69 @@ METAL_FUNC void omlx_router_topk_store(
 }
 """
 
-# Headers for kernels selecting experts (qwen35_moe_routed_decode reuses it).
-TOPK_HEADER = _TOPK_STORE_HEADER + _TOPK_SELECT_HEADER
+# Headers for kernels selecting experts, for every dtype.
+TOPK_HEADER = _TOPK_STORE_HEADER + _SOFTMAX_ROW_HEADER + _TOPK_GENERIC + _TOPK_BF16
+
+
+def topk_header(dtype: mx.Dtype) -> str:
+    """TOPK_HEADER for a kernel of one activation dtype, as
+    qwen35_moe_routed_decode folds it in: only the selection that dtype
+    compiles (MLX hashes a kernel's whole source at every launch)."""
+    if dtype == mx.bfloat16:
+        declared = "\ntemplate <typename T, int NE>\nstruct omlx_router_topk;\n"
+        return _TOPK_STORE_HEADER + _SOFTMAX_ROW_HEADER + declared + _TOPK_BF16
+    return _TOPK_STORE_HEADER + _SOFTMAX_ROW_HEADER + _TOPK_GENERIC
+
+
+_TOPK_INDICES_TG_HEAD = """
+template <typename T, int NE, int K>
+METAL_FUNC void omlx_router_topk_indices_tg(
+    const device T* logits, uint lane, threadgroup uint* tg_ind) {
+  using TK = omlx_router_topk<T, NE>;
+"""
+
+_TOPK_INDICES_TG_BF16 = """  {
+    uint key[TK::PER];
+    TK::keys(logits, lane, key);
+    uint head[3];
+    TK::top3(key, 0xffffffffu, head);
+    int left = 3;
+    for (int j = 0; j < K; ++j) {
+      const uint sel = TK::step(key, head, left);
+      if (lane == 0) {
+        tg_ind[j] = sel == 0u ? uint(NE) : (sel & 0xffffu);
+      }
+    }
+  }
+"""
+
+_TOPK_INDICES_TG_SCAN = """  {
+    float vals[TK::PER];
+    omlx_router_softmax_row<T, NE>(logits, lane, vals);
+    bool taken[TK::PER];
+    for (uint k = 0; k < TK::PER; ++k) {
+      taken[k] = false;
+    }
+    for (int j = 0; j < K; ++j) {
+      float p;
+      uint idx;
+      TK::select(vals, taken, lane, p, idx);
+      if (lane == 0) {
+        tg_ind[j] = idx;
+      }
+    }
+  }
+"""
+
+
+def topk_indices_header(dtype: mx.Dtype) -> str:
+    """``topk_header(dtype)`` plus ``omlx_router_topk_indices_tg`` for folded
+    verify-window kernels that write each row's selected expert indices into
+    threadgroup memory to coalesce shared experts across rows: only the
+    selection that dtype compiles (MLX hashes a kernel's whole source)."""
+    arm = _TOPK_INDICES_TG_BF16 if dtype == mx.bfloat16 else _TOPK_INDICES_TG_SCAN
+    return topk_header(dtype) + _TOPK_INDICES_TG_HEAD + arm + "}\n"
+
 
 _SOFTMAX_TOPK_SOURCE = """
     const uint lane = thread_position_in_threadgroup.x;
@@ -455,9 +530,10 @@ _GEMV_SOURCE = """
 
 
 def router_gemv(weight):
-    """A launcher for ``x @ weight.T`` (a bias-free bf16 or fp16 ``nn.Linear``)
-    on rows of the weight dtype and width K, or None outside the layout it
-    reproduces.
+    """A launcher of ``x @ w.T`` for the weights ``w`` of ``weight``'s shape
+    and dtype (a bias-free bf16 or fp16 ``nn.Linear``'s), on rows of that
+    dtype and width K: ``launch(x, w)``. None outside the layout it
+    reproduces. The launcher holds no array: the weight is its argument.
 
     It runs MLX's one-row gemv arithmetic with one simdgroup per row (MLX
     runs four rows per simdgroup on N / 16 threadgroups). The layout is
@@ -479,14 +555,14 @@ def router_gemv(weight):
             header=_GEMV_ROWS_HEADER,
             source=_GEMV_SOURCE,
         )
-    kernel = _GEMV_KERNEL
+    kernel, dtype = _GEMV_KERNEL, weight.dtype
 
-    def launch(x):
+    def launch(x, w):
         rows = x.size // k
         return kernel(
-            inputs=[x, weight],
+            inputs=[x, w],
             template=[
-                ("T", weight.dtype),
+                ("T", dtype),
                 ("K", k),
                 ("N", n),
                 ("M", rows),
@@ -495,7 +571,7 @@ def router_gemv(weight):
             grid=(32, n * rows, 1),
             threadgroup=(32, _GEMV_SIMDGROUPS, 1),
             output_shapes=[(*x.shape[:-1], n)],
-            output_dtypes=[weight.dtype],
+            output_dtypes=[dtype],
         )[0]
 
     return launch
@@ -510,7 +586,7 @@ def router_logits_row(x, weight):
     ):
         return None
     launch = router_gemv(weight)
-    return None if launch is None else launch(x)
+    return None if launch is None else launch(x, weight)
 
 
 def softmax_topk_eligible(logits, max_rows: int = _MAX_ROWS) -> bool:
@@ -608,6 +684,170 @@ def softmax_topk_rows(logits, top_k: int, max_rows: int = _MAX_ROWS):
     )
 
 
+_COALESCE_MAX_PAIRS = 64
+_TOPK_WRITE_TG_HEAD = """
+template <typename T, int NE, int K>
+METAL_FUNC void omlx_router_topk_write_tg(
+    const device T* logits, uint lane,
+    device uint32_t* indices, device T* scores, threadgroup uint* tg_ind) {
+  using TK = omlx_router_topk<T, NE>;
+  float sel_p[K];
+  uint sel_i[K];
+"""
+
+_TOPK_WRITE_TG_BF16 = """  {
+    uint key[TK::PER];
+    TK::keys(logits, lane, key);
+    uint head[3];
+    TK::top3(key, 0xffffffffu, head);
+    int left = 3;
+    for (int j = 0; j < K; ++j) {
+      const uint sel = TK::step(key, head, left);
+      sel_p[j] = sel == 0u ? -INFINITY : as_type<float>(((sel >> 16) - 1u) << 16);
+      sel_i[j] = sel == 0u ? uint(NE) : (sel & 0xffffu);
+    }
+  }
+"""
+
+_TOPK_WRITE_TG_SCAN = """  {
+    float vals[TK::PER];
+    omlx_router_softmax_row<T, NE>(logits, lane, vals);
+    bool taken[TK::PER];
+    for (uint k = 0; k < TK::PER; ++k) {
+      taken[k] = false;
+    }
+    for (int j = 0; j < K; ++j) {
+      TK::select(vals, taken, lane, sel_p[j], sel_i[j]);
+    }
+  }
+"""
+
+_TOPK_WRITE_TG_TAIL = """  if (lane == 0) {
+    float total = 0.0f;
+    for (uint j = 0; j < K; ++j) {
+      total += sel_p[j];
+    }
+    float inv = 1.0f / total;
+    for (uint j = 0; j < K; ++j) {
+      indices[j] = sel_i[j];
+      tg_ind[j] = sel_i[j];
+      scores[j] = T(sel_p[j] * inv);
+    }
+  }
+}
+"""
+
+
+def _topk_write_tg_header(dtype: mx.Dtype) -> str:
+    """``omlx_router_topk_write_tg`` for one activation dtype: only the
+    selection that dtype compiles (MLX hashes a kernel's whole source)."""
+    arm = _TOPK_WRITE_TG_BF16 if dtype == mx.bfloat16 else _TOPK_WRITE_TG_SCAN
+    return _TOPK_WRITE_TG_HEAD + arm + _TOPK_WRITE_TG_TAIL
+
+
+def _coalesce_header(dtype: mx.Dtype) -> str:
+    """The coalesced routing launch's header: its dtype's selection core and
+    the threadgroup write. The struct's ``nth``/``write`` (the store helper's
+    only callers) are left out: its source calls neither, and a C++17 caller
+    would have to resolve the store helper's name in an uninstantiated
+    member."""
+    if dtype == mx.bfloat16:
+        structs = (
+            "\ntemplate <typename T, int NE>\nstruct omlx_router_topk;\n"
+            + _SOFTMAX_ROW_HEADER
+            + _TOPK_BF16_CORE
+            + "};\n"
+        )
+    else:
+        structs = _SOFTMAX_ROW_HEADER + _TOPK_GENERIC_CORE + "};\n"
+    return structs + _topk_write_tg_header(dtype)
+
+
+_SOFTMAX_TOPK_COALESCE_SOURCE = """
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint P = uint(M * K);
+    threadgroup uint experts[64];
+    threadgroup uint sorted_p[64];
+    omlx_router_topk_write_tg<T, NE, K>(
+        logits + sg * uint(NE), lane,
+        indices + sg * uint(K), scores + sg * uint(K),
+        experts + sg * uint(K));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tid = sg * 32u + lane;
+    if (tid < P) {
+      const uint e = experts[tid];
+      uint r = 0;
+      for (uint q = 0; q < P; ++q) {
+        const uint f = experts[q];
+        r += (f < e || (f == e && q < tid)) ? 1u : 0u;
+      }
+      sorted_p[r] = tid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+      uint g = 0, i = 0;
+      while (i < P) {
+        const uint p0 = sorted_p[i];
+        const uint e = experts[p0];
+        meta[g * 4 + 0] = e;
+        meta[g * 4 + 2] = p0;
+        if (i + 1u < P && experts[sorted_p[i + 1u]] == e) {
+          meta[g * 4 + 3] = sorted_p[i + 1u];
+          meta[g * 4 + 1] = 2u;
+          i += 2u;
+        } else {
+          meta[g * 4 + 1] = 1u;
+          i += 1u;
+        }
+        ++g;
+      }
+      ucount[0] = g;
+    }
+"""
+
+
+@cache
+def _softmax_topk_coalesce_kernel(dtype: mx.Dtype):
+    selection = "bf16" if dtype == mx.bfloat16 else "scan"
+    return mx.fast.metal_kernel(
+        name=f"omlx_qwen35_moe_router_softmax_topk_coalesce_{selection}",
+        input_names=["logits"],
+        output_names=["indices", "scores", "meta", "ucount"],
+        header=_coalesce_header(dtype),
+        source=_SOFTMAX_TOPK_COALESCE_SOURCE,
+    )
+
+
+def softmax_topk_coalesce(logits, top_k: int, max_rows: int = _MAX_ROWS):
+    """``softmax_topk_rows`` plus pair-coalesced expert work groups in one
+    threadgroup launch (``2 <= rows <= min(max_rows, 32)``, ``top_k >= 1``
+    and ``rows * top_k <= 64``).
+
+    Returns ``(indices, scores, meta, ucount)`` where ``meta`` holds
+    ``ucount[0]`` 4-word records ``(expert, count in {1, 2}, p0, p1)`` with
+    ``p = row * top_k + slot``, or None outside the supported geometry."""
+    ne = logits.shape[-1]
+    rows = logits.size // ne
+    if (
+        rows < 2
+        or rows > 32
+        or top_k < 1
+        or rows * top_k > _COALESCE_MAX_PAIRS
+        or not softmax_topk_eligible(logits, max_rows)
+    ):
+        return None
+    lead = logits.shape[:-1]
+    return _softmax_topk_coalesce_kernel(logits.dtype)(
+        inputs=[logits],
+        template=[("T", logits.dtype), ("NE", ne), ("M", rows), ("K", top_k)],
+        grid=(32, rows, 1),
+        threadgroup=(32, rows, 1),
+        output_shapes=[(*lead, top_k), (*lead, top_k), (rows * top_k * 4,), (1,)],
+        output_dtypes=[mx.uint32, logits.dtype, mx.uint32, mx.uint32],
+    )
+
+
 # Matches the composed ops bit for bit: each product, sum step, sigmoid step
 # and the final multiply/add round to T like mlx's kernels. The k-sum follows
 # mlx col_reduce_small for one row: lane l (of 8) folds rows l, l + 8, ...
@@ -702,6 +942,9 @@ def _ensure_vlm_verify_patch() -> None:
     from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
     from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
+    from ..formats.linear import _LINEAR_CLASSES
+    from .row_exact_qmv import quantized_linear as row_exact_linear
+
     original = Qwen3_5BatchInvariantForward._feed_forward
     if getattr(original, "_omlx_router_fused", False):
         return
@@ -714,7 +957,16 @@ def _ensure_vlm_verify_patch() -> None:
             and router_eligible(x, feed_forward.num_experts)
         ):
             return original(self, feed_forward, x)
-        gates = mx.softmax(self._linear(feed_forward.gate, x), axis=-1, precise=True)
+        gate = feed_forward.gate
+        # A FormatLinear router feeds discrete top-k selection: keep its
+        # one-row arithmetic per row so composed verify matches both decode
+        # and routed_verify_window (rule 25, numerics contract).
+        logits = (
+            row_exact_linear(gate, x)
+            if type(gate) in _LINEAR_CLASSES
+            else self._linear(gate, x)
+        )
+        gates = mx.softmax(logits, axis=-1, precise=True)
         indices, scores = fused_router_topk(gates, feed_forward.top_k)
         shared = self._feed_forward(feed_forward.shared_expert, x)
         shared = mx.sigmoid(self._linear(feed_forward.shared_expert_gate, x)) * shared
@@ -764,9 +1016,7 @@ def apply_qwen35_moe_router_patch() -> bool:
             shared_y = mx.sigmoid(self.shared_expert_gate(x)) * shared_y
             return y + shared_y
         except Exception:
-            logger.warning(
-                "fused MoE router failed; composed fallback", exc_info=True
-            )
+            logger.warning("fused MoE router failed; composed fallback", exc_info=True)
             return orig_call(self, x)
 
     cls.__call__ = patched_call

@@ -50,6 +50,7 @@ from ..api.utils import (
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
+from ..formats import FormatRefusedError, LoadHookError
 from ..lora_adapters import apply_adapter
 from ..model_settings import (
     a8_prefill_on,
@@ -61,7 +62,6 @@ from ..model_settings import (
 from ..models.vlm import VLMModelAdapter
 from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
-from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
@@ -113,6 +113,11 @@ from .qwen3_omni_realtime import Qwen3OmniVoiceBackend
 from .realtime_voice import RealtimeVoiceError, RealtimeVoiceSession
 
 logger = logging.getLogger(__name__)
+
+
+class PreLoadPatchError(RuntimeError):
+    """The pre-load patches failed for a family that cannot load without them."""
+
 
 _VOICE_BACKENDS = {
     "lfm3_audio": LFM3VoiceBackend,
@@ -1803,6 +1808,49 @@ class VLMBatchedEngine(BaseEngine):
             ),
         )
 
+    def _apply_pre_load_patches(self) -> None:
+        """Apply pre-load patches before instantiating the model.
+
+        ValueError (including FormatRefusedError) and LoadHookError fail every
+        load unchanged. Any other failure raises PreLoadPatchError for
+        qwen4_exp (whose pre-load branch also selects the PLE storage and MTP
+        setup), while other families keep the lenient debug skip.
+        """
+        from ..utils.model_loading import (
+            _offload_config,
+            maybe_apply_pre_load_patches,
+        )
+
+        try:
+            maybe_apply_pre_load_patches(
+                self._model_name,
+                model_settings=self._model_settings,
+                for_vlm=True,
+            )
+        except (ValueError, LoadHookError):
+            # A refusal, or oMLX's load hook unable to wrap the library's
+            # loader: every load fails with it.
+            raise
+        except Exception as error:
+            # qwen4_exp is this release's ported family, and its branch also
+            # chooses the PLE storage: a silent failure would load the table
+            # into RAM. Other families keep upstream's lenient skip.
+            try:
+                raw = _offload_config(self._model_name).get("model_type")
+                family = (
+                    raw.strip().lower().replace("-", "_")
+                    if isinstance(raw, str)
+                    else None
+                )
+            except Exception:
+                family = None
+            if family == "qwen4_exp":
+                raise PreLoadPatchError(
+                    f"qwen4_exp's pre-load patches failed for {self._model_name}: "
+                    f"{error}"
+                ) from error
+            logger.debug(f"pre-load patches skipped: {error}")
+
     @property
     def model_name(self) -> str:
         return self._model_name
@@ -2007,6 +2055,24 @@ class VLMBatchedEngine(BaseEngine):
             logger.debug(f"OCR stop token IDs resolved: {ids}")
         return ids
 
+    def _apply_oq_a8_prefill(self) -> None:
+        try:
+            from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
+
+            # The model itself is what gets opted in: the patch tags its
+            # modules, so a model loaded with the setting off is never
+            # routed even though the class wrapper is process-wide.
+            apply_qwen35_oq_a8_patch(
+                self._vlm_model,
+                min_tokens=int(
+                    getattr(self._model_settings, "a8_prefill_min_tokens", 128)
+                ),
+            )
+        except ValueError:
+            raise
+        except Exception:
+            logger.debug("oQ A8 prefill patch not applied", exc_info=True)
+
     async def start(self) -> None:
         """Load VLM model and processor via mlx-vlm, create engine with VLMModelAdapter."""
         if self._loaded:
@@ -2014,31 +2080,23 @@ class VLMBatchedEngine(BaseEngine):
 
         from mlx_vlm.utils import load as vlm_load
 
-        from ..engine_core import AsyncEngineCore, EngineConfig
+        # The VLM model loads on the global MLX executor to avoid blocking the
+        # event loop while ensuring no concurrent Metal operations. See #85.
+        from ..engine_core import AsyncEngineCore, EngineConfig, get_mlx_executor
         from ..scheduler import SchedulerConfig
         from ..utils.model_loading import maybe_load_custom_quantization
 
-        # Apply pre-load patches (MTP runtime patch, etc.) before the model
-        # is instantiated, so the patched ``__init__`` runs. ``maybe_apply``
-        # is a no-op when the model is incompatible.
-        try:
-            from ..utils.model_loading import maybe_apply_pre_load_patches
-
-            maybe_apply_pre_load_patches(
-                self._model_name,
-                model_settings=self._model_settings,
-                for_vlm=True,
-            )
-        except ValueError:
-            raise
-        except Exception as e:
-            logger.debug(f"pre-load patches skipped: {e}")
-
-        # Load VLM model on the global MLX executor to avoid blocking the event loop
-        # while ensuring no concurrent Metal operations. See issue #85.
-        from ..engine_core import get_mlx_executor
-
         def _load_vlm_sync():
+            from ..patches.format_load import check_engine_loader
+
+            check_engine_loader(self._model_name, "vlm")
+            # Apply pre-load patches (MTP runtime patch, etc.) before the model
+            # is instantiated, so the patched ``__init__`` runs. ``maybe_apply``
+            # is a no-op when the model is incompatible. On the thread that
+            # loads, as every load's: the process-wide state they set is not
+            # another load's meanwhile.
+            self._apply_pre_load_patches()
+
             _patch_video_processor_bug()
             apply_pixtral_torch_free_patch()
             apply_gemma4_audio_patch()
@@ -2121,6 +2179,8 @@ class VLMBatchedEngine(BaseEngine):
                         ),
                     )
                 if model_type == "ernie5_5_moe":
+                    from ..patches.ernie5_5 import loading as ernie5_5_loading
+
                     return ernie5_5_loading.load(
                         self._model_name,
                         trust_remote_code=self._trust_remote_code,
@@ -2172,6 +2232,9 @@ class VLMBatchedEngine(BaseEngine):
         self._vlm_model, self._processor = await loop.run_in_executor(
             get_mlx_executor(), _load_vlm_sync
         )
+        from ..patches.format_load import check_loaded
+
+        check_loaded(self._vlm_model)
 
         from ..models.vlm import restore_bonsai_quantized_modules
 
@@ -2487,6 +2550,24 @@ class VLMBatchedEngine(BaseEngine):
         except Exception:
             logger.warning("Qwen packed 4-bit projections not applied", exc_info=True)
 
+        # Warm post-fusion MoE kernels and construction-time format plans before
+        # starting the engine. Fail closed: a warm error fails the load rather
+        # than serving cold compiles. Per-thread dispatch traces run below on
+        # the engine's own inference thread.
+        from ..patches.qwen35_moe_routed_decode import (
+            engine_prefill_lengths,
+            warm_engine_dispatch,
+            warm_moe_model,
+        )
+
+        mtp_warm = bool(getattr(self._model_settings, "mtp_enabled", False))
+        await loop.run_in_executor(
+            get_mlx_executor(),
+            lambda: warm_moe_model(
+                self._vlm_model, mtp_enabled=mtp_warm, warm_dispatch=False
+            ),
+        )
+
         _fix_processor_none_pixels(self._processor)
         self._diffusion_family = self._detect_diffusion_family()
         if self.is_diffusion_model:
@@ -2791,7 +2872,7 @@ class VLMBatchedEngine(BaseEngine):
 
         # oQ mixed-bit QxA8 prefill kernels. Gated on the per-model setting
         # because it quantizes activations to INT8, which changes numerics;
-        # the patch itself falls through for anything it cannot route.
+        # the patch refuses unsupported format/dead opt-ins with ValueError.
         # DeepSeek V4.1 applies the setting in its own loader.
         a8_on = a8_prefill_on(self._model_settings)
         if a8_on and oqh:
@@ -2805,20 +2886,7 @@ class VLMBatchedEngine(BaseEngine):
             if tagged:
                 logger.info("MiniMax A8 prefill on %d modules", tagged)
         elif a8_on and self.model_type != "deepseek_v41":
-            try:
-                from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
-
-                # The model itself is what gets opted in: the patch tags its
-                # modules, so a model loaded with the setting off is never
-                # routed even though the class wrapper is process-wide.
-                apply_qwen35_oq_a8_patch(
-                    self._vlm_model,
-                    min_tokens=int(
-                        getattr(self._model_settings, "a8_prefill_min_tokens", 128)
-                    ),
-                )
-            except Exception:
-                logger.debug("oQ A8 prefill patch not applied", exc_info=True)
+            self._apply_oq_a8_prefill()
 
         if ane_count or getattr(self._vlm_model, "_omlx_ane_gdn_prefill_count", 0):
             try:
@@ -2885,11 +2953,47 @@ class VLMBatchedEngine(BaseEngine):
             logger.debug("qwen3_5 padded-row attention patch not applied", exc_info=True)
         scheduler.refresh_ssd_layer_signature()
 
+        # Warm per-thread compiled graphs and native fast dispatch on the
+        # engine's own inference thread/stream after all model patches have
+        # settled and before accepting requests.
+        try:
+            prefill_lengths = engine_prefill_lengths(scheduler)
+            await loop.run_in_executor(
+                self._engine.engine._mlx_executor,
+                lambda: warm_engine_dispatch(
+                    self._vlm_model,
+                    self._engine.engine._mlx_stream,
+                    prefill_lengths=prefill_lengths,
+                    mtp_enabled=mtp_warm,
+                ),
+            )
+        except BaseException:
+            try:
+                await self.stop()
+            except Exception:
+                logger.warning(
+                    "Error stopping engine after dispatch warm failure",
+                    exc_info=True,
+                )
+            raise
+
         draft_path = specprefill_draft(self._model_settings)
         if draft_path:
-            await loop.run_in_executor(
-                get_mlx_executor(), attach_specprefill_draft, self, draft_path
-            )
+            try:
+                await loop.run_in_executor(
+                    get_mlx_executor(), attach_specprefill_draft, self, draft_path
+                )
+            except (FormatRefusedError, LoadHookError):
+                # A draft of a quant format refused: said, not ignored,
+                # and the engine started for it stopped.
+                try:
+                    await self.stop()
+                except Exception:
+                    logger.warning(
+                        "Error stopping engine after drafter refusal",
+                        exc_info=True,
+                    )
+                raise
 
         # Inject mlx-lm tool calling support into VLM tokenizer
         self._inject_tool_calling(self._tokenizer)

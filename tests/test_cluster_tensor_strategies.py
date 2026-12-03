@@ -11,15 +11,23 @@ forward.
 from __future__ import annotations
 
 import copy
+from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx_lm.models.switch_layers import SwitchLinear
 
+from omlx import formats
 from omlx.cluster.tensor_strategies import (
+    _refuse_format_layers,
     _shard_switch_mlp_uneven,
     _uneven_group_ranges,
+    apply_tensor_strategy,
+    format_layer,
 )
+from omlx.formats import testing
+from omlx.formats.linear import FormatEmbedding, FormatLinear, FormatSwitchLinear
 
 
 @pytest.mark.parametrize(
@@ -118,3 +126,85 @@ def test_uneven_switch_mlp_shard_shapes():
     assert rank1.fc2.weight.shape[-1] == 112
     # No dropped groups.
     assert rank0.fc2.scales.shape[-1] + rank1.fc2.scales.shape[-1] == 29
+
+
+class _ToyFormat(formats.QuantFormat):
+    mode, tensors, contract = "toy", ("scales",), formats.CONTRACT
+
+
+@pytest.mark.parametrize(
+    "model_type,stacked",
+    [("qwen3_5", True), ("native_test", False)],
+)
+def test_a_model_with_a_format_layer_is_refused_with_the_layer_and_its_mode(
+    monkeypatch, model_type, stacked
+):
+    """No strategy splits a format's tensors: the model is not sharded."""
+    formats.load()
+    monkeypatch.setitem(formats._FORMATS, "toy", _ToyFormat())
+    shards = []
+    shape = (4, 8, 64) if stacked else (8, 64)
+    tensors = {"weight": mx.zeros(shape, mx.uint8), "scales": mx.zeros(shape[:-1])}
+    layer_type = FormatSwitchLinear if stacked else FormatLinear
+    with testing.verified(model_type):
+        layer = layer_type("toy", 8, 1, 64, tensors)
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model_type = model_type
+            block = nn.Module()
+            block.dense = nn.Linear(64, 8)
+            block.experts = layer
+            self.layers = [block]
+
+        def shard(self, group):
+            for block in self.layers:
+                shards.append(block)
+
+    model = Model()
+    words = (
+        "tensor parallelism cannot shard layers.0.experts: a layer of quant "
+        "format 'toy', which no strategy splits; serve this model on one machine"
+    )
+    with pytest.raises(RuntimeError) as refusal:
+        apply_tensor_strategy(model, SimpleNamespace(), mx_module=mx)
+    assert str(refusal.value) == words
+    assert not shards and model.layers[0].experts is layer
+
+
+def test_noncallable_named_modules_reaches_the_unsupported_strategy_refusal():
+    model = SimpleNamespace(model_type="no_adapter", named_modules=())
+    with pytest.raises(RuntimeError) as refusal:
+        apply_tensor_strategy(model, SimpleNamespace(), mx_module=mx)
+    assert str(refusal.value) == (
+        "tensor parallelism is unsupported for model type 'no_adapter': "
+        "no registered strategy and no native shard method"
+    )
+
+
+def test_format_embedding_is_refused_by_tensor_strategy():
+    formats.load()
+    stock = nn.Embedding(16, 64).to_quantized(group_size=32, bits=4)
+    tensors = {name: stock[name] for name in ("weight", "scales", "biases")}
+    with testing.verified("qwen4_exp"):
+        emb = FormatEmbedding("affine", 4, 32, 64, tensors)
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model_type = "qwen4_exp"
+            self.embed = emb
+
+    model = Model()
+    assert format_layer(model) == ("embed", emb)
+    expected = (
+        "tensor parallelism cannot shard embed: a layer of quant "
+        "format 'affine', which no strategy splits; serve this model on one machine"
+    )
+    with pytest.raises(RuntimeError) as refusal:
+        _refuse_format_layers(model)
+    assert str(refusal.value) == expected
+    with pytest.raises(RuntimeError) as strategy_refusal:
+        apply_tensor_strategy(model, SimpleNamespace(), mx_module=mx)
+    assert str(strategy_refusal.value) == expected

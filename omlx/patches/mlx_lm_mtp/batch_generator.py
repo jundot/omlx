@@ -27,6 +27,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 from omlx.prefill_progress import get_prefill_tracker
 from omlx.utils.sampling import fused_topk_logprobs
 
+from ...formats import kernels as _format_kernels
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
@@ -49,13 +50,31 @@ def _set_verify_qmm_armed(flag: bool, *, row_exact: bool = False) -> None:
         pass
 
 
+def _wide_copy_window(model: Any) -> bool:
+    """Whether the target's context-copy drafter keeps the wide verify window.
+
+    Models opt in with ``_omlx_mtp_wide_copy_window`` (Qwen4-Exp). The window
+    is independent of row-exact arming (Rule 33): a 15-token verbatim copy is
+    verified as a 16-row window whatever arithmetic the rows take.
+    """
+    for candidate in (
+        model,
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+    ):
+        if getattr(candidate, "_omlx_mtp_wide_copy_window", False):
+            return True
+    return False
+
+
 def _row_exact_verify(model: Any) -> bool:
     """Whether the target's verify rows must reproduce its one-row decode.
 
-    Models opt in with ``_omlx_mtp_row_exact_verify`` (Qwen4-Exp). Their
-    armed verify forwards then run every multi-row quantized projection,
-    DeltaNet prework and attention row with the arithmetic of a serial
-    decode step, so greedy MTP output equals MTP-off output byte for byte.
+    Models opt in with ``_omlx_mtp_row_exact_verify`` (GLM-5.3 and
+    MiniMax-M3; qwen4_exp was disarmed under Rule 33). Their armed verify
+    forwards then run every multi-row quantized projection, DeltaNet
+    prework and attention row with the arithmetic of a serial decode step,
+    so greedy MTP output equals MTP-off output byte for byte.
     """
     for candidate in (
         model,
@@ -166,12 +185,15 @@ def apply() -> bool:
                     _drop_mtp_batch_state(
                         self, "batch-standard-calibration", log_stats=True
                     )
+                    proofs_before = _format_kernels.proof_count()
                     started = time.perf_counter()
                     result = original_next(self, *args, **kwargs)
                     if tuple(self.uids) == policy.uids:
                         elapsed = policy.cycle_time_ms(
                             "standard", started, time.perf_counter()
                         )
+                        if _format_kernels.proof_count() != proofs_before:
+                            elapsed = None
                         policy.observe_standard(elapsed)
                         if elapsed is not None:
                             logger.debug(
@@ -246,9 +268,13 @@ def apply() -> bool:
             tax_probe = getattr(self, "_omlx_mtp_tax_probe", None)
             park_state = _mtp_park_state_for_batch(self)
             if tax_probe is not None or park_state is not None:
+                proofs_before = _format_kernels.proof_count()
                 step_t0 = time.perf_counter()
                 result = original_next(self, *args, **kwargs)
-                if tax_probe is not None:
+                if (
+                    tax_probe is not None
+                    and _format_kernels.proof_count() == proofs_before
+                ):
                     _record_std_tax_sample(
                         self, (time.perf_counter() - step_t0) * 1000.0
                     )
@@ -3769,6 +3795,7 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
                 )
     _clip_to_shared_window(states)
     sync = _cluster_mtp(gen_batch.model)
+    proofs_before = _format_kernels.proof_count()
     started = time.perf_counter()
     try:
         if sync is not None:
@@ -3793,10 +3820,12 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         if policy is not None
         else 0.0
     )
+    proved = _format_kernels.proof_count() != proofs_before
     park = False
     if (
         policy is not None
         and not copied
+        and not proved
         and tuple(gen_batch.uids) == policy.uids
         and len(set(depths)) == 1
         and depths[0] > 0
@@ -4561,7 +4590,10 @@ def _context_copy_drafts(
             wide_window=(
                 cap > _context_copy.MAX_COPY
                 if cap is not None
-                else _row_exact_verify(gen_batch.model)
+                else (
+                    _row_exact_verify(gen_batch.model)
+                    or _wide_copy_window(gen_batch.model)
+                )
             )
         )
     copier = state.context_copy
@@ -4668,6 +4700,7 @@ def _run_verify_cycle_chain(
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
     copy_cycle = state.copy_drafts
+    proofs_before = _format_kernels.proof_count()
     cycle_t0 = time.perf_counter()
 
     inputs = mx.concatenate([state.next_main, state.drafts])  # (k+1,)
@@ -5082,6 +5115,7 @@ def _run_verify_cycle_chain(
             _materialize_mtp_boundary_emit(gen_batch, state)
             state.boundary_emit_pending = False
         untimed, state.copy_untimed = state.copy_untimed, False
+        proved = _format_kernels.proof_count() != proofs_before
         if state.controller is not None and not copy_cycle:
             was_warmup = bool(state.controller._warmup)
             keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))
@@ -5095,7 +5129,7 @@ def _run_verify_cycle_chain(
                     + (time.perf_counter() - finish_t0) * 1000
                     + verify_ms
                     + shared_commit_ms,
-                    time_sample=not keepalive and not untimed,
+                    time_sample=not keepalive and not untimed and not proved,
                 )
             _maybe_finish_mtp_reentry_probe(
                 gen_batch,

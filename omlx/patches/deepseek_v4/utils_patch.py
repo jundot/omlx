@@ -142,9 +142,10 @@ def _build_patched_load_model() -> Callable:
         get_model_classes: Callable = default_get_classes,
         trust_remote_code: bool = False,
     ) -> tuple[nn.Module, dict]:
-        config = _utils.load_config(model_path)
-        if model_config is not None:
-            config.update(model_config)
+        disk_config = _utils.load_config(model_path)
+        if model_config is not None and not isinstance(model_config, dict):
+            model_config = dict(model_config)
+        config = disk_config if model_config is None else disk_config | model_config
 
         if (
             (model_file := config.get("model_file")) is not None
@@ -166,6 +167,25 @@ def _build_patched_load_model() -> Callable:
                 trust_remote_code=trust_remote_code,
             )
 
+        from omlx.patches.format_load import _current, loading, refuse_format_checkpoint
+
+        outer = _current()
+        with loading(model_path, by_loader=True) as checkpoint:
+            # Neither an on-disk format nor one introduced by an override
+            # can be read by the native DeepSeek safetensors loader.
+            if model_config is not None:
+                refuse_format_checkpoint(model_path, "DeepSeek V4", config=disk_config)
+            refuse_format_checkpoint(model_path, "DeepSeek V4", config=config)
+            loaded = _load_deepseek_v4(
+                model_path, config, lazy, strict, model_file, get_model_classes
+            )
+        if checkpoint is not outer:
+            checkpoint.check(loaded)
+        return loaded
+
+    def _load_deepseek_v4(
+        model_path, config, lazy, strict, model_file, get_model_classes
+    ):
         weight_files = glob.glob(str(model_path / "model*.safetensors"))
 
         if not weight_files and strict:
@@ -209,13 +229,18 @@ def _build_patched_load_model() -> Callable:
                     return False
                 return f"{p}.scales" in weights
 
-            nn.quantize(
-                model,
-                group_size=quantization["group_size"],
-                bits=quantization["bits"],
-                mode=quantization.get("mode", "affine"),
-                class_predicate=class_predicate,
-            )
+            # Its own layers, built outside any checkpoint's load: one of a
+            # quant format is refused (omlx.patches.format_load).
+            from omlx.patches.format_load import outside_load
+
+            with outside_load():
+                nn.quantize(
+                    model,
+                    group_size=quantization["group_size"],
+                    bits=quantization["bits"],
+                    mode=quantization.get("mode", "affine"),
+                    class_predicate=class_predicate,
+                )
 
         if (quantization := config.get("quantization", None)) is not None:
             _quantize(quantization)
@@ -280,6 +305,8 @@ def _build_patched_load_model() -> Callable:
 
         return model, config
 
+    # The loader it goes over, as the families' loaders name it.
+    patched_load_model._omlx_original = original_load_model
     return patched_load_model
 
 

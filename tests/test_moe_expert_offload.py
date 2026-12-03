@@ -596,6 +596,68 @@ class TestApplyAndForward:
         # unknown path -> conservative fallback
         assert estimate_offload_admission_bytes("/nonexistent", full, 0.25) == full
 
+    def test_a_model_with_a_quant_format_s_layer_offloads_no_expert(
+        self, tmp_path, caplog
+    ):
+        """Offload streams MLX's quantized experts only: a model with any
+        quant format's layer offloads none (said once), and admission counts
+        it in full."""
+        import json
+        import logging
+
+        from omlx.formats import testing
+        from omlx.formats.linear import FormatSwitchLinear
+        from omlx.patches.moe_offload_compat import IN_QUANT_FORMAT
+
+        container = "layers.0.experts.switch_glu"
+        glu = _make_glu(seed=9)
+        _save_checkpoint(tmp_path, _glu_tensors(glu, container))
+        full = 10**9
+
+        def offloads(config, model=None):
+            (tmp_path / "config.json").write_text(json.dumps(config))
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                wrapped = apply_moe_expert_offload(
+                    model or _MiniMoE([_make_glu(seed=9)]), tmp_path, 0.25
+                )
+            said = [r.getMessage() for r in caplog.records if r.levelno >= 30]
+            estimate = estimate_offload_admission_bytes(tmp_path, full, 0.25)
+            return wrapped, said, estimate
+
+        # MLX's own checkpoint offloads, and is discounted.
+        wrapped, said, estimate = offloads({})
+        assert wrapped == 1 and said == [] and estimate < full
+        gate = {"group_size": GROUP, "bits": 4}
+        # Recorded, named in either key, as the config's own mode, in the text
+        # model's, recorded of one of MLX's modes, or a damaged record.
+        for config in (
+            {"omlx_quant_formats": {"toy": {}}},
+            {"quantization": {f"{container}.gate_proj": {**gate, "mode": "toy"}}},
+            {"quantization_config": {f"{container}.up_proj": {"mode": "toy"}}},
+            {"quantization": {**gate, "mode": "toy"}},
+            {"text_config": {"quantization": {**gate, "mode": "toy"}}},
+            {"omlx_quant_formats": {"affine": {}}},
+            {"omlx_quant_formats": None},
+        ):
+            assert offloads(config) == (
+                0,
+                [f"moe expert offload: {IN_QUANT_FORMAT}"],
+                full,
+            ), config
+        # A format's layer in the model, whatever its config says: none.
+        model = _MiniMoE([glu])
+        with testing.verified("llama"):
+            glu.gate_proj = FormatSwitchLinear(
+                "affine",
+                4,
+                GROUP,
+                D,
+                {name: glu.gate_proj[name] for name in ("weight", "scales", "biases")},
+            )
+        wrapped, said, _ = offloads({}, model)
+        assert (wrapped, said) == (0, [f"moe expert offload: {IN_QUANT_FORMAT}"])
+
     def test_admission_estimate_unsupported_layouts(self, tmp_path):
         """Layouts the wrapper rejects must discount nothing: the estimate
         may never promise savings that wrap zero layers (reported on the
@@ -1491,7 +1553,9 @@ def test_qwen38_flash_next_routing_and_eviction(tmp_path, length, batch):
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
-                "model_type": "qwen4_exp",
+                # The runtime under test is not U36's switch: a ported stock
+                # family keeps every expert resident (DEFERRED row 14).
+                "model_type": "olmoe",
                 "text_config": vars(config),
             }
         )
@@ -1611,6 +1675,9 @@ def test_staging_matches_bytes_transport(tmp_path, monkeypatch, buffers):
     """Staged and bytes reads give the same output and cache state, mixed or not."""
     glu = _make_glu(seed=34)
     _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+    # The staging transport is below U36's policy: a ported stock family keeps
+    # every expert resident, so relax the policy here to exercise it.
+    monkeypatch.setattr(offload_module, "in_ported_family", lambda config: False)
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
     mx.random.seed(37)
     calls = [

@@ -23,6 +23,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from ...model_discovery import SOURCE_RECORDS
 from ...oq import (
     _OQE_REFINE_SAMPLES,
     _OQE_REFINE_SEQ_LENGTH,
@@ -730,6 +731,8 @@ def quantize(
     if written_bytes + oqh_planned != budget["remaining_weights"]["tensor_bytes"]:
         raise ValueError("Exported non-Engram bytes differ from the independent budget")
     config.pop("quantization_config", None)
+    for key in SOURCE_RECORDS:
+        config.pop(key, None)
     if not preserve_mtp:
         strip_draft_config(config)
     if text_only:

@@ -75,8 +75,9 @@ layers, so the GPU starts while the host still builds the verify.
 from __future__ import annotations
 
 import logging
+import re
 import threading
-from functools import wraps
+from functools import cache, partial, wraps
 
 from omlx.custom_kernels import nax_skinny_qmm
 from omlx.custom_kernels.nax import is_nax_available
@@ -86,7 +87,17 @@ from . import m1_verify_mma, m1_verify_qmv
 logger = logging.getLogger(__name__)
 
 _KERNEL_CACHE: dict = {}
-_ROUTE_ARMED = threading.local()
+
+
+class _RouteState(threading.local):
+    value: bool = False
+    row_exact: bool = False
+    layers: int = 0
+
+
+_ROUTE_ARMED = _RouteState()
+_ROW_EXACT_LOCK = threading.Lock()
+_ROW_EXACT_ACTIVE = 0
 
 _MSG_NSG = 8  # simdgroups per threadgroup for the msg (lm_head) kernel
 
@@ -116,18 +127,27 @@ def set_verify_qmm_armed(flag: bool, *, row_exact: bool = False) -> None:
     ``nn.QuantizedLinear`` call runs ``row_exact_qmv`` (one-row decode
     arithmetic per row) and the fast verify kernels below stay disarmed.
     """
+    global _ROW_EXACT_ACTIVE
+    armed = bool(flag) and bool(row_exact)
+    prev = _ROUTE_ARMED.row_exact
+    if armed and not prev:
+        with _ROW_EXACT_LOCK:
+            _ROW_EXACT_ACTIVE += 1
     _ROUTE_ARMED.value = bool(flag) and not row_exact
-    _ROUTE_ARMED.row_exact = bool(flag) and bool(row_exact)
+    _ROUTE_ARMED.row_exact = armed
     _ROUTE_ARMED.layers = 0
+    if not armed and prev:
+        with _ROW_EXACT_LOCK:
+            _ROW_EXACT_ACTIVE -= 1
 
 
 def _is_armed() -> bool:
-    return getattr(_ROUTE_ARMED, "value", False)
+    return _ROUTE_ARMED.value
 
 
 def is_row_exact_armed() -> bool:
     """True inside a verify forward whose rows must equal serial decode rows."""
-    return getattr(_ROUTE_ARMED, "row_exact", False)
+    return _ROW_EXACT_ACTIVE > 0 and _ROUTE_ARMED.row_exact
 
 
 # ---------------------------------------------------------------------------
@@ -135,137 +155,148 @@ def is_row_exact_armed() -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _fma_block(m: int, bits: int) -> str:
-    per = 8 if bits == 4 else 4
-    mask = "0xFu" if bits == 4 else "0xFFu"
-    shift = 4 if bits == 4 else 8
-    lines = [f"for (int ki = 0; ki < {per}; ++ki) {{"]
-    for j in range(4):
-        lines.append(
-            f"    float w{j} = float((p{j} >> (ki * {shift})) & {mask}) * s{j} + b{j};"
-        )
-    for j in range(4):
-        for r in range(m):
-            lines.append(
-                f"    acc[{j} * {m} + {r}] += "
-                f"float(v{r}[ki{'' if bits == 4 else ' + koff'}]) * w{j};"
-            )
-    lines.append("}")
-    return "\n            ".join(lines)
+# The multi-simdgroup (msg) kernel of huge N (a vocabulary head) over the
+# tile face ``F`` of its matrix ``w`` (docs/quant-formats.md, The tile face):
+# NSG simdgroups a threadgroup, each four rows n0..n0 + 3 of the matrix with
+# the full K walked lane-strided, a run of 8 inputs a lane and step, every
+# input row against each row's weights in the run's order; then simd_sum and
+# one lane per result stores. Each run reads one set of group parameters
+# and packed codes per output column.
+_MSG_CURSORS = """\
+      const R r0(w, size_t(n0));
+      const R r1(w, size_t(n0 + 1));
+      const R r2(w, size_t(n0 + 2));
+      const R r3(w, size_t(n0 + 3));"""
+
+_MSG_FOUR_ROWS = """\
+        const auto p0 = r0.params(gi);
+        const auto p1 = r1.params(gi);
+        const auto p2 = r2.params(gi);
+        const auto p3 = r3.params(gi);
+        const auto c0 = r0.fetch(run);
+        const auto c1 = r1.fetch(run);
+        const auto c2 = r2.fetch(run);
+        const auto c3 = r3.fetch(run);
+        _Pragma("unroll")
+        for (int ki = 0; ki < 8; ++ki) {
+          float w0 = R::weight(p0, c0, ki);
+          float w1 = R::weight(p1, c1, ki);
+          float w2 = R::weight(p2, c2, ki);
+          float w3 = R::weight(p3, c3, ki);
+__FMAS__
+        }"""
+
+_MSG_ONE_ROW = """\
+        _Pragma("unroll")
+        for (int j = 0; j < 4; ++j) {
+          const R rj(w, size_t(n0 + j));
+          const auto p = rj.params(gi);
+          const auto c = rj.fetch(run);
+          _Pragma("unroll")
+          for (int ki = 0; ki < 8; ++ki) {
+            const float wj = R::weight(p, c, ki);
+__FMAS__
+          }
+        }"""
+
+_MSG_SOURCE = """
+    constexpr int NSG = __NSG__;
+    constexpr int MROWS = __M__;
+    using F = __FACE__;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint tg_n = threadgroup_position_in_grid.y;
+    int N = int(N_size);
+    int n0 = (int(tg_n) * NSG + int(sg)) * 4;
+    if (n0 + 3 >= N) { return; }
+    if constexpr (omlx_tile_face<F, K>::value) {
+      using R = typename F::template Runs<K>;
+__CURSORS__
+      float acc[4 * MROWS];
+      _Pragma("unroll")
+      for (int i = 0; i < 4 * MROWS; ++i) {
+        acc[i] = 0.0f;
+      }
+      using Vec8 = metal::vec<T, 8>;
+      const device Vec8* xv = (const device Vec8*)x;
+      for (int run = int(lane); run < K / 8; run += 32) {
+        const int gi = run * 8 / R::GROUP;
+__XLOADS__
+__DECODE__
+      }
+      _Pragma("unroll")
+      for (int i = 0; i < 4 * MROWS; ++i) {
+        acc[i] = metal::simd_sum(acc[i]);
+      }
+      if (lane < 4 * MROWS) {
+        int j = int(lane) / MROWS;
+        int row = int(lane) - j * MROWS;
+        y[row * N + n0 + j] = T(acc[int(lane)]);
+      }
+    }
+"""
 
 
-def _build_msg_kernel(m: int, bits: int, group_size: int, dtype, nsg: int):
+@cache
+def _affine_tile_faces(bits: int) -> frozenset:
+    """The builtin affine tile faces of ``bits`` for every group and scale
+    type. The msg kernel specializes those only; a tabled or plugin face
+    keeps the generic loop."""
     import mlx.core as mx
 
-    key = ("msg", m, bits, group_size, dtype, nsg)
-    if key in _KERNEL_CACHE:
-        return _KERNEL_CACHE[key]
+    from omlx.formats import affine
 
-    xloads = "\n            ".join(
-        f"Vec8 v{r} = xv[({r} * K + k_base) / 8];" for r in range(m)
+    return frozenset(
+        affine.tile_face(bits, group, dtype)
+        for group in (32, 64, 128)
+        for dtype in (mx.bfloat16, mx.float16)
     )
-    if bits == 4:
-        pack_setup = """
-            int k_base = pack * 8;
-            int gi = k_base / GS;
-            uint32_t p0 = w_q[(n0 + 0) * K_by_p + pack];
-            uint32_t p1 = w_q[(n0 + 1) * K_by_p + pack];
-            uint32_t p2 = w_q[(n0 + 2) * K_by_p + pack];
-            uint32_t p3 = w_q[(n0 + 3) * K_by_p + pack];
-        """
-        body = f"""
-        for (int pack = int(lane); pack < K_by_p; pack += 32) {{
-            {pack_setup}
-            {xloads}
-            float s0 = float(scales[(n0 + 0) * K_by_gs + gi]);
-            float s1 = float(scales[(n0 + 1) * K_by_gs + gi]);
-            float s2 = float(scales[(n0 + 2) * K_by_gs + gi]);
-            float s3 = float(scales[(n0 + 3) * K_by_gs + gi]);
-            float b0 = float(biases[(n0 + 0) * K_by_gs + gi]);
-            float b1 = float(biases[(n0 + 1) * K_by_gs + gi]);
-            float b2 = float(biases[(n0 + 2) * K_by_gs + gi]);
-            float b3 = float(biases[(n0 + 3) * K_by_gs + gi]);
-            _Pragma("unroll")
-            {_fma_block(m, 4)}
-        }}
-        """
+
+
+@cache
+def _msg_kernel(m: int, face, nsg: int):
+    """The msg kernel of ``m`` input rows over the tile face ``face``."""
+    from omlx.formats import kernels
+
+    xloads = "".join(
+        f"        Vec8 v{r} = xv[{r} * (K / 8) + run];\n" for r in range(m)
+    )
+    if m == 6 and face in _affine_tile_faces(8):
+        # Six activation rows need 24 accumulators. Consume both packed
+        # words of one output column before fetching the next column.
+        cursors = ""
+        decode = _MSG_ONE_ROW
+        fmas = "\n".join(
+            f"            acc[j * {m} + {r}] += float(v{r}[ki]) * wj;" for r in range(m)
+        )
     else:
-        body = f"""
-        for (int pair = int(lane); pair < K_by_p; pair += 32) {{
-            int k_base = pair * 8;
-            int gi = k_base / GS;
-            {xloads}
-            _Pragma("unroll")
-            for (int wsel = 0; wsel < 2; ++wsel) {{
-                int koff = wsel * 4;
-                uint32_t p0 = w_q[(n0 + 0) * (K / 4) + pair * 2 + wsel];
-                uint32_t p1 = w_q[(n0 + 1) * (K / 4) + pair * 2 + wsel];
-                uint32_t p2 = w_q[(n0 + 2) * (K / 4) + pair * 2 + wsel];
-                uint32_t p3 = w_q[(n0 + 3) * (K / 4) + pair * 2 + wsel];
-                float s0 = float(scales[(n0 + 0) * K_by_gs + gi]);
-                float s1 = float(scales[(n0 + 1) * K_by_gs + gi]);
-                float s2 = float(scales[(n0 + 2) * K_by_gs + gi]);
-                float s3 = float(scales[(n0 + 3) * K_by_gs + gi]);
-                float b0 = float(biases[(n0 + 0) * K_by_gs + gi]);
-                float b1 = float(biases[(n0 + 1) * K_by_gs + gi]);
-                float b2 = float(biases[(n0 + 2) * K_by_gs + gi]);
-                float b3 = float(biases[(n0 + 3) * K_by_gs + gi]);
-                _Pragma("unroll")
-                {_fma_block(m, 8)}
-            }}
-        }}
-        """
-
-    n_acc = 4 * m
-    source = f"""
-        using namespace metal;
-        constexpr int GS = {group_size};
-        constexpr int NSG = {nsg};
-        constexpr int MROWS = {m};
-
-        uint sg = simdgroup_index_in_threadgroup;
-        uint lane = thread_index_in_simdgroup;
-        uint tg_n = threadgroup_position_in_grid.y;
-
-        int K = int(K_size);
-        int N = int(N_size);
-        int K_by_p = {"K / 8" if bits == 4 else "K / 8"};
-        int K_by_gs = K / GS;
-        int n0 = (int(tg_n) * NSG + int(sg)) * 4;
-        if (n0 + 3 >= N) {{ return; }}
-
-        float acc[{n_acc}];
-        _Pragma("unroll")
-        for (int i = 0; i < {n_acc}; ++i) {{
-            acc[i] = 0.0f;
-        }}
-
-        using Vec8 = vec<T, 8>;
-        const device Vec8 *xv = (const device Vec8*)x;
-
-        {body}
-
-        _Pragma("unroll")
-        for (int i = 0; i < {n_acc}; ++i) {{
-            acc[i] = simd_sum(acc[i]);
-        }}
-
-        if (lane < {n_acc}) {{
-            int j = int(lane) / MROWS;
-            int row = int(lane) - j * MROWS;
-            y[row * N + n0 + j] = T(acc[int(lane)]);
-        }}
-    """
-
-    dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
-    kernel = mx.fast.metal_kernel(
-        name=f"omlx_vk_m{m}_q{bits}_nsg{nsg}_gs{group_size}_{dtype_tag}",
-        input_names=["x", "w_q", "scales", "biases", "K_size", "N_size"],
-        output_names=["y"],
-        source=source,
+        cursors = _MSG_CURSORS
+        if face in _affine_tile_faces(4):
+            # Keep full-width row arithmetic, rebasing at n0 only once.
+            cursors = """\
+      const R r0(w, size_t(n0));
+      const F four{(const device uint8_t*)r0.c, r0.s, r0.b};
+      const R r1(four, size_t(1));
+      const R r2(four, size_t(2));
+      const R r3(four, size_t(3));"""
+        decode = _MSG_FOUR_ROWS
+        fmas = "\n".join(
+            f"          acc[{j} * {m} + {r}] += float(v{r}[ki]) * w{j};"
+            for j in range(4)
+            for r in range(m)
+        )
+    source = (
+        _MSG_SOURCE.replace("__NSG__", str(nsg))
+        .replace("__M__", str(m))
+        .replace("__FACE__", face.type)
+        .replace("__CURSORS__", cursors)
+        .replace("__XLOADS__\n", xloads)
+        .replace("__DECODE__", decode)
+        .replace("__FMAS__", fmas)
     )
-    _KERNEL_CACHE[key] = kernel
-    return kernel
+    return kernels.face_kernel(
+        f"omlx_vk_m{m}_nsg{nsg}", ("x", "w", "N_size"), {"w": face}, ("y",), "", source
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -426,155 +457,18 @@ _MMA_BK = 32
 _MMA_NSG = 8
 
 
-def _build_mma_kernel(
-    row_tiles: int, k_val: int, group_size: int, dtype, bits: int = 4
-):
-    """Rows padded to ``8 * row_tiles`` x 16 columns per threadgroup.
+# The simdgroup-matrix tile kernel (mma) of 7 to 24 rows over the tile face
+# ``F`` of its matrix ``w``: a threadgroup takes BN = 16 columns, its eight
+# simdgroups a K chunk each. Per 32-deep step a lane decodes two runs of 8
+# weights of its column into its simdgroup's tile, rounded to T; the
+# simdgroup multiplies the tile against every row tile; the parts are summed
+# once at the end, in simdgroup order.
+@cache
+def _mma_face(bits: int, group_size: int, dtype):
+    """The affine tile face of one signature, built once per signature."""
+    from omlx.formats import affine
 
-    Eight simdgroups each own one K chunk: they dequantize their BK x BN
-    weight tile into a private threadgroup buffer and multiply it against
-    every row tile with simdgroup matrices, so no cross-simdgroup barrier
-    sits in the K loop. Partial sums are reduced once at the end. K is a
-    template constant so the chunking folds into the code.
-    """
-    import mlx.core as mx
-
-    key = ("mma", row_tiles, int(k_val), group_size, dtype, bits)
-    if key in _KERNEL_CACHE:
-        return _KERNEL_CACHE[key]
-
-    if bits == 4:
-        # One uint32 holds the pack's eight nibbles.
-        unpack = """
-                uint32_t packed = w_q[n_global * K_by_8 + (k_base >> 3)];
-                _Pragma("unroll")
-                for (int ki = 0; ki < 8; ++ki) {
-                    uint32_t nib = (packed >> (ki * 4)) & 0xFu;
-                    B_tile[sg_id][(dq_k * 8 + ki) * BN + dq_n] = T(float(nib) * s + b);
-                }"""
-    else:
-        # MLX affine packs eight values into ``bits`` little-endian bytes.
-        load = {
-            2: "uint64_t packed = uint64_t(*(const device ushort*)wb);",
-            6: "const device ushort* wh = (const device ushort*)wb;\n"
-            "                uint64_t packed = uint64_t(wh[0]) | (uint64_t(wh[1]) << 16)"
-            " | (uint64_t(wh[2]) << 32);",
-            8: "uint2 w2 = *(const device uint2*)wb;\n"
-            "                uint64_t packed = uint64_t(w2.x) | (uint64_t(w2.y) << 32);",
-        }.get(
-            bits,
-            "uint64_t packed = 0;\n"
-            '                _Pragma("unroll")\n'
-            f"                for (int i = 0; i < {bits}; ++i) "
-            "packed |= uint64_t(wb[i]) << (8 * i);",
-        )
-        unpack = f"""
-                const device uchar* wb = ((const device uchar*)w_q)
-                    + (long(n_global) * K_by_8 + (k_base >> 3)) * {bits};
-                {load}
-                _Pragma("unroll")
-                for (int ki = 0; ki < 8; ++ki) {{
-                    uint32_t nib = uint32_t((packed >> (ki * {bits})) & {(1 << bits) - 1}u);
-                    B_tile[sg_id][(dq_k * 8 + ki) * BN + dq_n] = T(float(nib) * s + b);
-                }}"""
-
-    decl = "\n        ".join(
-        f"simdgroup_matrix<T, 8, 8> a{r};"
-        f" simdgroup_matrix<float, 8, 8> c{r}L = simdgroup_matrix<float, 8, 8>(0.0f);"
-        f" simdgroup_matrix<float, 8, 8> c{r}R = simdgroup_matrix<float, 8, 8>(0.0f);"
-        for r in range(row_tiles)
-    )
-    loads = "\n                ".join(
-        f"simdgroup_load(a{r}, x + {r} * 8 * K + k0 + ks * BK_SUB, K);"
-        for r in range(row_tiles)
-    )
-    macs = "\n                ".join(
-        f"simdgroup_multiply_accumulate(c{r}L, a{r}, b_L, c{r}L);"
-        f" simdgroup_multiply_accumulate(c{r}R, a{r}, b_R, c{r}R);"
-        for r in range(row_tiles)
-    )
-    stores = "\n        ".join(
-        f"simdgroup_store(c{r}L, tg_partials[sg_id] + {r} * 8 * BN, BN);"
-        f" simdgroup_store(c{r}R, tg_partials[sg_id] + {r} * 8 * BN + 8, BN);"
-        for r in range(row_tiles)
-    )
-    source = f"""
-        using namespace metal;
-        constexpr int BM = {8 * row_tiles};
-        constexpr int BN = {_MMA_BN};
-        constexpr int BK = {_MMA_BK};
-        constexpr int BK_SUB = 8;
-        constexpr int NSG = {_MMA_NSG};
-        constexpr int GS = {group_size};
-        constexpr int K = {int(k_val)};
-        constexpr int K_by_8 = K / 8;
-        constexpr int K_by_gs = K / GS;
-        constexpr int K_chunk = K / NSG;
-
-        uint tid = thread_position_in_threadgroup.x;
-        uint sg_id = tid / 32;
-        uint lane = tid % 32;
-        uint tg_n = threadgroup_position_in_grid.y;
-
-        int N = int(N_size);
-        int n0 = int(tg_n) * BN;
-        int k_begin = int(sg_id) * K_chunk;
-        int k_end = k_begin + K_chunk;
-
-        threadgroup T B_tile[NSG][BK * BN];
-        threadgroup float tg_partials[NSG][BM * BN];
-
-        simdgroup_matrix<T, 8, 8> b_L, b_R;
-        {decl}
-
-        int dq_n = int(lane) % BN;
-        int dq_k_lane = int(lane) / BN;
-
-        for (int k0 = k_begin; k0 < k_end; k0 += BK) {{
-            _Pragma("unroll")
-            for (int pack_idx = 0; pack_idx < 2; ++pack_idx) {{
-                int dq_k = pack_idx * 2 + dq_k_lane;
-                int n_global = n0 + dq_n;
-                int k_base = k0 + dq_k * 8;
-                float s = float(scales[n_global * K_by_gs + (k_base / GS)]);
-                float b = float(biases[n_global * K_by_gs + (k_base / GS)]);
-                {unpack}
-            }}
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (int ks = 0; ks < BK / BK_SUB; ++ks) {{
-                {loads}
-                simdgroup_load(b_L, B_tile[sg_id] + ks * BK_SUB * BN, BN);
-                simdgroup_load(b_R, B_tile[sg_id] + ks * BK_SUB * BN + 8, BN);
-                {macs}
-            }}
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }}
-
-        {stores}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (int off = int(tid); off < BM * BN; off += NSG * 32) {{
-            float acc = 0.0f;
-            _Pragma("unroll")
-            for (int g = 0; g < NSG; ++g) {{
-                acc += tg_partials[g][off];
-            }}
-            int row = off / BN;
-            int col = off - row * BN;
-            y[row * N + n0 + col] = T(acc);
-        }}
-    """
-
-    dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
-    kernel = mx.fast.metal_kernel(
-        name=f"omlx_vk_mma_rt{row_tiles}_k{int(k_val)}_q{bits}_gs{group_size}_"
-        f"{dtype_tag}",
-        input_names=["x", "w_q", "scales", "biases", "N_size"],
-        output_names=["y"],
-        source=source,
-    )
-    _KERNEL_CACHE[key] = kernel
-    return kernel
+    return affine.tile_face(bits, group_size, dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -602,12 +496,7 @@ def _operand_bits(pair: str, half: bool) -> str:
 
 
 def _sg8_source(mats: int, half: bool = False) -> str:
-    pair4 = _operand_bits("((wds[0] >> (4 * j)) & 0x000F000Fu)", half)
-    pair_split = _operand_bits(
-        "((wds[0] >> (BITS * j)) & MASK) | (((wds[1] >> (BITS * j)) & MASK) << 16)",
-        half,
-    )
-    names = [("w_q", "scales", "biases"), ("w_q2", "scales2", "biases2")][:mats]
+    pair = _operand_bits("R::pair(pack, j)", half)
     decl = "\n".join(
         f"    float2 out{m}[CT];\n"
         f"    for (int c = 0; c < CT; ++c) out{m}[c] = float2(0.0f);"
@@ -620,26 +509,27 @@ def _sg8_source(mats: int, half: bool = False) -> str:
         for m in range(mats)
     )
     mma = "\n".join(f"""                {{
-                    const device uchar* wg =
-                        (const device uchar*){w} + long(n) * ROW_BYTES + long(g) * WB;
-                    uint wds[2];
-                    load_words(wg, qd, wds);
+                    using R = typename omlx_code_runs<decltype(m{m}), K>::type;
+                    static_assert(R::GROUP == GS, "codes face: group size differs");
+                    R cursor(m{m}, size_t(n));
+                    const auto pack = cursor.fetch(kq / 8 + int(fn >> 1));
                     for (int j = 0; j < 4; ++j) {{
                         simdgroup_matrix<T, 8, 8> a, b;
-                        uint pair = operand_pair(wds, j);
+                        uint pair = {pair};
                         a.thread_elements()[0] = as_type<T>(ushort(pair));
                         a.thread_elements()[1] = as_type<T>(ushort(pair >> 16));
                         b.thread_elements()[0] = xa[j];
                         b.thread_elements()[1] = xb[j];
                         simdgroup_multiply_accumulate(acc{m}[c], a, b, acc{m}[c]);
                     }}
-                }}""" for m, (w, _, _) in enumerate(names))
+                }}""" for m in range(mats))
     fold = "\n".join(f"""            {{
-                float s = float({s}[n * GROUPS + g]);
-                float bias = float({b}[n * GROUPS + g]);
+                using R = typename omlx_code_runs<decltype(m{m}), K>::type;
+                const float2 map = R(m{m}, size_t(n)).params(g);
+                float s = map.x, bias = map.y;
                 float2 a2 = float2(acc{m}[c].thread_elements()[0], acc{m}[c].thread_elements()[1]);
                 out{m}[c] += s * a2 + (bias - 128.0f * s) * xsum;
-            }}""" for m, (_, s, b) in enumerate(names))
+            }}""" for m in range(mats))
     parts = "\n".join(
         f"    for (int c = 0; c < CT; ++c) part[(({m} * CT + c) * NSG + sg) * 32 + lane] = out{m}[c];"
         for m in range(mats)
@@ -663,12 +553,13 @@ def _sg8_source(mats: int, half: bool = False) -> str:
     uint fn = ((qid & 2) << 1) | ((lane & 1) << 1);
     constexpr int GROUPS = K / GS;
     constexpr int PER = GROUPS / NSG;
-    constexpr int WB = GS * BITS / 8;
-    constexpr long ROW_BYTES = long(K) * BITS / 8;
     int g_begin = int(sg) * PER;
     int nbase = int(threadgroup_position_in_grid.y) * 8 * CT;
     bool r0 = int(fn) < M;
     bool r1 = int(fn) + 1 < M;
+    static_assert(M >= 1 && M <= 8 && GS >= 32 && GS % 32 == 0 &&
+                  K > 0 && K % (GS * NSG) == 0 && N > 0 && N % (8 * CT) == 0,
+                  "sg8 launch geometry: whole row, column and K tiles required");
     // Step j of a 32-wide k block: A columns 2i and 2i + 1 are values j and
     // j + 4 of the lane's eight packed values i * 8 .. i * 8 + 7, so both
     // operands come from one shift and mask. Its x values over j are adjacent.
@@ -677,29 +568,6 @@ def _sg8_source(mats: int, half: bool = False) -> str:
     // loop has no row branches.
     const device T* x0 = x + min(int(fn), M - 1) * K + kx;
     const device T* x1 = x + min(int(fn) + 1, M - 1) * K + kx;
-    auto load_words = [&](const device uchar* wg, int qd, thread uint* wds) {{
-        if (BITS == 4) {{
-            wds[0] = ((const device uint*)(wg + qd * 16))[fn >> 1];
-        }} else {{
-            // Pack i holds eight values in BITS bytes at byte BITS * i.
-            // Read the second word only when the pack reaches it.
-            // The last pack of a row then stays inside the block.
-            const device uint* wp = (const device uint*)(wg + qd * 4 * BITS);
-            uint at = (fn >> 1) * BITS;
-            ulong v = ulong(wp[at / 4]);
-            if ((at % 4) * 8 + 8 * BITS > 32)
-                v |= ulong(wp[at / 4 + 1]) << 32;
-            v >>= (at % 4) * 8;
-            wds[0] = uint(v);
-            wds[1] = uint(v >> (4 * BITS));
-        }}
-    }};
-    constexpr uint MASK = (1u << BITS) - 1u;
-    auto operand_pair = [&](thread uint* wds, int j) {{
-        if (BITS == 4)
-            return {pair4};
-        return {pair_split};
-    }};
 {decl}
     for (int g = g_begin; g < g_begin + PER; ++g) {{
 {acc_decl}
@@ -770,29 +638,6 @@ def _with_group_sums(source: str) -> str:
     )
 
 
-def _build_sg8_kernel(mats: int = 1, sums: bool = False, half: bool = False):
-    import mlx.core as mx
-
-    key = ("sg8", mats, sums, half)
-    if key not in _KERNEL_CACHE:
-        inputs = ["x", "w_q", "scales", "biases"]
-        if mats == 2:
-            inputs += ["w_q2", "scales2", "biases2"]
-        source = _sg8_source(mats, half)
-        if sums:
-            inputs.append("xs")
-            source = _with_group_sums(source)
-        _KERNEL_CACHE[key] = mx.fast.metal_kernel(
-            name=f"omlx_vk_sg8_m{mats}"
-            + ("_xs" if sums else "")
-            + ("_fp16" if half else ""),
-            input_names=inputs,
-            output_names=["y"],
-            source=source,
-        )
-    return _KERNEL_CACHE[key]
-
-
 def _sg8_geometry(K: int, N: int) -> tuple[int, int]:
     """Simdgroups per threadgroup (K split) and 8-column tiles per simdgroup.
 
@@ -826,54 +671,164 @@ def sg8_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> b
     )
 
 
-def _sg8_call(x2, mats, weights, *, group_size: int, bits: int, sums=None):
+@cache
+def _sg8_launch(faces, rows, k, n, group_size, dtype, summed, operand_dtypes=None):
+    """Bind the Metal constants and launch dimensions for one input signature."""
     import mlx.core as mx
 
-    M = int(x2.shape[0])
-    K = int(x2.shape[1])
-    N = int(weights[0].shape[0])
-    nsg, ct = _sg8_geometry(K, N)
-    if sums is not None and int(group_size) != _SUM_GROUP:
-        sums = None
-    extra = [] if sums is None else [sums]
-    half = x2.dtype == mx.float16
-    (y,) = _build_sg8_kernel(mats, sums is not None, half)(
-        inputs=[x2, *weights, *extra],
-        template=[
-            ("T", x2.dtype),
-            ("K", K),
-            ("N", N),
-            ("M", M),
-            ("BITS", int(bits)),
-            ("GS", int(group_size)),
-            ("NSG", nsg),
-            ("CT", ct),
-        ],
-        grid=(32 * nsg, N // (8 * ct), 1),
-        threadgroup=(32 * nsg, 1, 1),
-        output_shapes=[(M, N)],
-        output_dtypes=[x2.dtype],
+    from omlx.formats import kernels
+
+    nsg, ct = _sg8_geometry(k, n)
+    half = dtype == mx.float16
+    matrices = {f"m{i}": face for i, face in enumerate(faces)}
+    inputs = ("x", *matrices)
+    source = _sg8_source(len(faces), half)
+    if summed:
+        inputs += ("xs",)
+        source = _with_group_sums(source)
+    constants = (
+        f"    constexpr int K = {k:d}, N = {n:d}, M = {rows:d};\n"
+        f"    constexpr int GS = {group_size:d}, NSG = {nsg:d}, CT = {ct:d};\n"
     )
-    return y
+    name = f"omlx_codes_sg8_k{k:d}_n{n:d}_m{rows:d}_g{group_size:d}"
+    if summed:
+        name += "_xs"
+    if half:
+        name += "_fp16"
+    kernel = kernels.face_kernel(name, inputs, matrices, ("y",), "", constants + source)
+    recorded = [False]
+
+    def launch(**call):
+        # The first call records the Metal; the wrapper's per-launch record
+        # is not paid on stock affine checkpoints' verify windows. Latch only
+        # after kernel(**call) succeeds so a failed first call still records.
+        if recorded[0]:
+            return kernel.native(**call)
+        result = kernel(**call)
+        recorded[0] = True
+        return result
+
+    return partial(
+        launch,
+        template=[("T", dtype)],
+        grid=(32 * nsg, n // (8 * ct), 1),
+        threadgroup=(32 * nsg, 1, 1),
+        output_shapes=[(rows, n)],
+        output_dtypes=[dtype],
+    )
+
+
+def _sg8_call(x2, faces, weights, n, group_size, sums):
+    rows, k = x2.shape
+    summed = group_size == _SUM_GROUP and sums is not None
+    inputs = [x2, *weights]
+    if summed:
+        inputs.append(sums)
+    launch = _sg8_launch(
+        faces,
+        rows,
+        k,
+        n,
+        group_size,
+        x2.dtype,
+        summed,
+        operand_dtypes=tuple(a.dtype for a in inputs[1:]),
+    )
+    return launch(inputs=inputs)[0]
+
+
+def sg8_codes(x2, face, operands, *, n, group_size, sums=None):
+    """Launch one eligible (rows, K) projection over its matrix's codes face.
+    The caller binds the weight and face tensors in order for (n, K)."""
+    import mlx.core as mx
+
+    from omlx.formats import FLOATS, Codes
+
+    if not isinstance(face, Codes):
+        raise ValueError(f"{face!r} is not a Codes face")
+    if x2.dtype not in (mx.bfloat16, mx.float16):
+        raise ValueError(f"sg8 reads bf16 or fp16 activations, not {x2.dtype}")
+    if not face.exact_for(x2.dtype):
+        exact = ", ".join(str(d) for d in face.dtypes or FLOATS)
+        raise ValueError(f"face {face.key} is exact for {exact}, not {x2.dtype}")
+    return _sg8_call(x2, (face,), operands, n, group_size, sums)
+
+
+@cache
+def _affine_sg8_launch(
+    bits, group_size, scale_dtype, bias_dtype, rows, k, n, dtype, summed
+):
+    from omlx.formats.affine import codes_face
+
+    face = codes_face(bits, group_size, scale_dtype, bias_dtype)
+    return _sg8_launch((face,), rows, k, n, group_size, dtype, summed)
 
 
 def vk_qmm_sg8(x2, w_q, scales, biases, *, group_size: int, bits: int = 4, sums=None):
-    """(M, K) x (N, K)^T -> (M, N) for M in 7..8 through the sg8 kernel."""
-    return _sg8_call(
-        x2, 1, (w_q, scales, biases), group_size=group_size, bits=bits, sums=sums
+    """An affine projection through the same integer-level kernel as a plugin."""
+    rows, k = x2.shape
+    summed = group_size == _SUM_GROUP and sums is not None
+    launch = _affine_sg8_launch(
+        bits,
+        group_size,
+        scales.dtype,
+        biases.dtype,
+        rows,
+        k,
+        w_q.shape[0],
+        x2.dtype,
+        summed,
     )
+    inputs = [x2, w_q, scales, biases]
+    if summed:
+        inputs.append(sums)
+    return launch(inputs=inputs)[0]
+
+
+@cache
+def _affine_swiglu_sg8_launch(
+    bits, group_size, g_sd, g_bd, u_sd, u_bd, rows, k, n, dtype, summed
+):
+    from omlx.formats.affine import codes_face
+
+    faces = (
+        codes_face(bits, group_size, g_sd, g_bd),
+        codes_face(bits, group_size, u_sd, u_bd),
+    )
+    return _sg8_launch(faces, rows, k, n, group_size, dtype, summed)
 
 
 def vk_swiglu_sg8(x2, gate, up, sums=None):
-    """silu(x gate^T) * (x up^T) for M in 7..8 in one pass over both weights."""
-    return _sg8_call(
-        x2,
-        2,
-        (gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases),
-        group_size=gate.group_size,
-        bits=gate.bits,
-        sums=sums,
+    """silu(x gate^T) * (x up^T) over the same codes traversal in one launch."""
+    rows, k = x2.shape
+    if (gate.bits, gate.group_size) != (up.bits, up.group_size):
+        raise ValueError("swiglu needs one bits and group size for its pair")
+    summed = gate.group_size == _SUM_GROUP and sums is not None
+    launch = _affine_swiglu_sg8_launch(
+        gate.bits,
+        gate.group_size,
+        gate.scales.dtype,
+        gate.biases.dtype,
+        up.scales.dtype,
+        up.biases.dtype,
+        rows,
+        k,
+        gate.weight.shape[0],
+        x2.dtype,
+        summed,
     )
+    inputs = [
+        x2,
+        gate.weight,
+        gate.scales,
+        gate.biases,
+        up.weight,
+        up.scales,
+        up.biases,
+    ]
+    if summed:
+        inputs.append(sums)
+    return launch(inputs=inputs)[0]
 
 
 # Inputs whose producer already wrote their per-64 group sums, by identity.
@@ -971,25 +926,100 @@ def mma_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> b
     )
 
 
+_AFFINE_MMA = re.compile(r"affine_tile_b([234568])g(32|64|128)_(bf16|fp16)")
+
+
+@cache
+def _mma_plan(row_tiles: int, face, k: int, dtype, policy=None):
+    """``(kernel, template)`` for one mma signature, built at construction.
+    The builtin affine faces take the byte-identical skeleton with K baked;
+    every other face binds tile_mma_ops into the same skeleton with K baked."""
+    import mlx.core as mx
+
+    from omlx.formats import verify_skeleton
+
+    suffix = (
+        ""
+        if policy is None or (policy.bn, policy.bk, policy.nsg) == (16, 32, 8)
+        else f"_bn{policy.bn}_bk{policy.bk}_nsg{policy.nsg}"
+    )
+    match = _AFFINE_MMA.fullmatch(face.key)
+    if match and face in _affine_tile_faces(int(match[1])):
+        bits, group, tag = int(match[1]), int(match[2]), match[3]
+        ops = verify_skeleton.affine_mma_ops(bits, group, policy=policy)
+        name = f"omlx_vk_mma_rt{row_tiles}_k{k}_q{bits}_gs{group}_{tag}{suffix}"
+        spec = verify_skeleton.emit_mma_kernel(ops, row_tiles, k, name)
+        return mx.fast.metal_kernel(**spec), [("T", dtype)]
+    from omlx.formats import kernels
+
+    ops = verify_skeleton.tile_mma_ops(face, policy=policy)
+    source = verify_skeleton.emit_mma_source(ops, row_tiles, k)
+    kernel = kernels.face_kernel(
+        f"omlx_vk_mma_rt{row_tiles}_k{k}{suffix}",
+        ("x", "w", "N_size"),
+        {"w": face},
+        ("y",),
+        ops.header,
+        source,
+    )
+    return kernel, [("T", dtype)]
+
+
+@cache
+def _mma_launch(
+    row_tiles: int, bits: int, group_size: int, scale_dtype, dtype, k: int, n: int
+):
+    """The whole launch descriptor for one signature: one cache lookup on
+    the hot path, the face, kernel, partial and N scalar built once."""
+    import mlx.core as mx
+
+    if k <= 0 or n <= 0:
+        raise ValueError(f"vk_qmm_mma takes K > 0 and N > 0, not {k} x {n}")
+    from omlx.formats import verify_skeleton
+
+    face = _mma_face(bits, group_size, scale_dtype)
+    policy = verify_skeleton.mma_tile_policy(
+        face, bits=bits, group=group_size, n=n, k=k, rows=8 * row_tiles, dtype=dtype
+    )
+    if k % (policy.bk * policy.nsg) or n % policy.bn:
+        raise ValueError(
+            f"vk_qmm_mma takes 1 to 24 rows, K in {policy.bk * policy.nsg}s and N in "
+            f"{policy.bn}s, not {8 * row_tiles} x {k} x {n}"
+        )
+    kernel, template = _mma_plan(row_tiles, face, k, dtype, policy)
+    launch = partial(
+        kernel,
+        template=template,
+        grid=(32 * policy.nsg, n // policy.bn, 1),
+        threadgroup=(32 * policy.nsg, 1, 1),
+        output_shapes=[(8 * row_tiles, n)],
+        output_dtypes=[dtype],
+    )
+    return launch, mx.array(n, dtype=mx.int32)
+
+
 def vk_qmm_mma(x2, w_q, scales, biases, *, group_size: int, bits: int = 4):
-    """(M, K) x (N, K)^T -> (M, N) for M in 7..24 through the mma tile kernel."""
+    """(M, K) x (N, K)^T -> (M, N) for M in 7..24 through the mma tile kernel
+    over the affine tile face; None for scales no tile face reads."""
     import mlx.core as mx
 
     M = int(x2.shape[0])
     K = int(x2.shape[1])
     N = int(w_q.shape[0])
+    if not 1 <= M <= 24:
+        raise ValueError(
+            f"vk_qmm_mma takes 1 to 24 rows, K in {_MMA_BK * _MMA_NSG}s and N in "
+            f"{_MMA_BN}s, not {M} x {K} x {N}"
+        )
+    if scales.dtype not in (mx.bfloat16, mx.float16) or biases.dtype != scales.dtype:
+        return None  # no tile face reads such scales
     row_tiles = (M + 7) // 8
     bm = 8 * row_tiles
-    xm, M0 = _pad_rows(mx, x2, bm)
-    kernel = _build_mma_kernel(row_tiles, K, group_size, x2.dtype, bits)
-    (y,) = kernel(
-        inputs=[xm, w_q, scales, biases, N],
-        template=[("T", x2.dtype)],
-        grid=(32 * _MMA_NSG, N // _MMA_BN, 1),
-        threadgroup=(32 * _MMA_NSG, 1, 1),
-        output_shapes=[(bm, N)],
-        output_dtypes=[x2.dtype],
+    launch, n_scalar = _mma_launch(
+        row_tiles, bits, group_size, scales.dtype, x2.dtype, K, N
     )
+    xm, M0 = _pad_rows(mx, x2, bm)
+    (y,) = launch(inputs=[xm, w_q, scales, biases, n_scalar])
     return y[:M0, :] if M0 < bm else y
 
 
@@ -1008,31 +1038,61 @@ def _pad_rows(mx, x2, m: int):
     return x2, M
 
 
+@cache
+def _msg_launch(m: int, face, nsg: int, dtype, k: int, n: int):
+    """The msg launch of ``(m, face, nsg, dtype, k, n)``, its Metal recorded
+    on the first call: a stock affine head's verify steps then call the
+    kernel directly."""
+    kernel = _msg_kernel(m, face, nsg)
+    cols = 4 * nsg
+    recorded = [False]
+
+    def launch(**call):
+        if recorded[0]:
+            return kernel.native(**call)
+        result = kernel(**call)
+        recorded[0] = True
+        return result
+
+    return partial(
+        launch,
+        template=[("T", dtype), ("K", k)],
+        grid=(32 * nsg, (n + cols - 1) // cols, 1),
+        threadgroup=(32 * nsg, 1, 1),
+        output_shapes=[(m, n)],
+        output_dtypes=[dtype],
+    )
+
+
 def vk_qmm(x2, w_q, scales, biases, *, bits: int, group_size: int):
     """Verify-shape qmm: (M, K) x (N, K)^T -> (M, N), M in 2..6.
 
     Rows are padded up to the kernel's M template. split-K for regular
-    shapes, msg tile for huge N (lm_head).
+    shapes, msg tile for huge N (lm_head). Its kernels take 6 rows at most
+    and columns in fours: other shapes are refused. None for a head whose
+    scales no tile face reads.
     """
     import mlx.core as mx
 
     M = int(x2.shape[0])
     K = int(x2.shape[1])
     N = int(w_q.shape[0])
+    if not 1 <= M <= 6 or N % 4:
+        raise ValueError(f"vk_qmm takes 1 to 6 rows and N in fours, not {M} x {N}")
     m = 4 if M <= 4 else 6
 
     if N >= 100000 and N % (4 * _MSG_NSG) == 0:
+        from omlx.formats import affine
+
+        if (
+            scales.dtype not in (mx.bfloat16, mx.float16)
+            or biases.dtype != scales.dtype
+        ):
+            return None  # no tile face reads such scales
         xm, M0 = _pad_rows(mx, x2, m)
-        kernel = _build_msg_kernel(m, bits, group_size, x2.dtype, _MSG_NSG)
-        cols = 4 * _MSG_NSG
-        (y,) = kernel(
-            inputs=[xm, w_q, scales, biases, K, N],
-            template=[("T", x2.dtype)],
-            grid=(32 * _MSG_NSG, (N + cols - 1) // cols, 1),
-            threadgroup=(32 * _MSG_NSG, 1, 1),
-            output_shapes=[(m, N)],
-            output_dtypes=[x2.dtype],
-        )
+        face = affine.tile_face(bits, group_size, scales.dtype)
+        launch = _msg_launch(m, face, _MSG_NSG, x2.dtype, K, N)
+        (y,) = launch(inputs=[xm, w_q, scales, biases, N])
         return y[:M0, :] if M0 < m else y
 
     # Small M gets a dedicated template (fewer wasted accumulators).

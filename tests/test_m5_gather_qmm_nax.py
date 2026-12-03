@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import importlib
 import io
+import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -22,10 +25,12 @@ import pytest
 
 import omlx.patches.m5_gather_qmm as patch_mod
 import omlx.patches.m5_gather_qmm_nax as nax
+from omlx.formats import affine as affine_format
 from omlx.patches import mlx_vlm_minimax_m3_compat as minimax_compat
 from omlx.patches import moe_gate_up_fusion as fusion
 from omlx.patches.m5_gather_qmm import apply_m5_gather_qmm_workaround
 from omlx.patches.moe_routes import sort_routes
+from tests.test_formats_tile import _TOY, _toy, _toy_decode, _toy_matrix
 
 
 def _on_nax() -> bool:
@@ -232,6 +237,335 @@ def test_bit_identical_to_stock_sorted_kernel(mode, bits, gs, dtype, plan, K):
     ref = _stock_sorted(x, wq, scales, biases, idx, mode, bits, gs)
     assert out.shape == ref.shape and out.dtype == ref.dtype
     assert mx.array_equal(out, ref).item()
+
+
+# ---------------------------------------------------------------------------
+# Any tile face (docs/quant-formats.md, The tile face)
+# ---------------------------------------------------------------------------
+
+
+def _toy_stack(E, N, K, dtype, seed):
+    """The page's toy face over a stack of E matrices of N rows: its
+    operands, and its weights as MLX's dense gather multiplies them."""
+    codes, group_scales, row_scales = _toy_matrix(E * N, K, seed=seed)
+    operands = (
+        codes.reshape(E, N, K),
+        group_scales.reshape(E, N, -1),
+        row_scales.reshape(E, N),
+    )
+    w = _toy_decode(codes, group_scales, row_scales).reshape(E, N, K)
+    return operands, w.astype(dtype)
+
+
+@needs_nax
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("plan", _PLANS, ids=_plan_id)
+# Whole K steps, a 64-deep K tail after 128-deep steps, 32-deep tails
+# (K 96, 544) with a ragged N (96).
+@pytest.mark.parametrize("K, N", [(256, 128), (320, 128), (96, 96), (544, 128)])
+def test_a_tile_face_runs_through_the_sorted_gather(K, N, plan, dtype):
+    """Not affine's bits alone: the toy face through the plain kernel is MLX's
+    sorted gather_mm over the face's weights rounded to the activations'
+    type, bit for bit (TILE-MEASURE.md, TM8)."""
+    if plan.sched == DB and (K % 64 or N % 64 or plan.bk != 64):
+        plan = plan._replace(sched=SEG)  # as sorted_gather_qmm does
+    E = len(_COUNTS)
+    operands, w = _toy_stack(E, N, K, dtype, seed=K + N)
+    x, idx = _rows(_COUNTS, K, dtype)
+    face = _toy("nax")
+    out = nax._launch_face(nax._face_kernel(face), x, operands, idx, plan, None)
+    ref = mx.gather_mm(x, w.swapaxes(-1, -2), rhs_indices=idx, sorted_indices=True)
+    assert out.shape == ref.shape == (int(idx.shape[0]), 1, N)
+    assert out.dtype == dtype
+    _assert_bitwise(out, ref)
+
+
+@needs_nax
+def test_the_gather_reads_through_a_const_cursor():
+    source = _TOY.replace(
+        "    Codes fetch(int run) const {",
+        "    Codes fetch(int run) = delete;\n    Codes fetch(int run) const {",
+    )
+    dtype = mx.bfloat16
+    ops, w = _toy_stack(len(_COUNTS), 64, 64, dtype, seed=71)
+    x, idx = _rows(_COUNTS, 64, dtype)
+    kernel = nax._face_kernel(_toy("nax_const_cursor", source))
+    out = nax._launch_face(kernel, x, ops, idx, P(DB, 64, 64, 0, 0), None)
+    ref = mx.gather_mm(x, w.swapaxes(-1, -2), rhs_indices=idx, sorted_indices=True)
+    _assert_bitwise(out, ref)
+
+
+@needs_nax
+def test_the_gather_compiler_refuses_a_zero_k():
+    # Bind device buffers with the normal ABI even for this invalid template.
+    # An empty MLX input would change its address space before the check runs.
+    ops, _ = _toy_stack(len(_COUNTS), 64, 64, mx.bfloat16, seed=73)
+    x, idx = _rows(_COUNTS, 64, mx.bfloat16)
+    kernel = nax._face_kernel(_toy("nax_zero_k"))
+
+    def zero_k(*, template, **rest):
+        return kernel(template=[(n, 0 if n == "K" else v) for n, v in template], **rest)
+
+    with pytest.raises(RuntimeError, match="NAX gather: K is whole 32-deep sub-steps"):
+        mx.eval(nax._launch_face(zero_k, x, ops, idx, P(SEG, 64, 64, 0, 0), None))
+
+
+@needs_nax
+def test_a_tile_face_that_breaks_a_rule_fails_the_gather_with_that_rule():
+    broken = _toy("nax_run16", _TOY.replace("RUN = 8;", "RUN = 16;"))
+    operands, _ = _toy_stack(len(_COUNTS), 128, 256, mx.bfloat16, seed=3)
+    x, idx = _rows(_COUNTS, 256, mx.bfloat16)
+    kernel = nax._face_kernel(broken)
+    with pytest.raises(RuntimeError) as failure:
+        mx.eval(nax._launch_face(kernel, x, operands, idx, _PLANS[1], None))
+    message = str(failure.value)
+    assert "tile face: Runs<K>::RUN must be 8" in message
+    assert message.count("error:") == 1
+
+
+@needs_nax
+@pytest.mark.parametrize(
+    "k, n, plan, rule",
+    [
+        (40, 128, P(SEG, 64, 64, 0, 0), "NAX gather: K is whole 32-deep sub-steps"),
+        (96, 128, P(DB, 64, 64, 0, 0), "NAX gather: the double-buffer schedule takes"),
+        (256, 96, P(DB, 64, 64, 0, 0), "NAX gather: the double-buffer schedule takes"),
+    ],
+)
+def test_a_face_gather_refuses_the_ks_its_schedule_cannot_run(k, n, plan, rule):
+    operands, _ = _toy_stack(len(_COUNTS), n, k, mx.bfloat16, seed=5)
+    x, idx = _rows(_COUNTS, k, mx.bfloat16)
+    kernel = nax._face_kernel(_toy(f"nax_k{k}_n{n}"))
+    with pytest.raises(RuntimeError) as failure:
+        mx.eval(nax._launch_face(kernel, x, operands, idx, plan, None))
+    assert rule in str(failure.value)
+
+
+def test_no_sorted_gather_of_rows_of_no_inputs():
+    experts, n = 2, 128
+    x, idx = mx.zeros((8, 1, 0), mx.bfloat16), mx.zeros((8,), mx.uint32)
+    w = mx.zeros((experts, n, 0), mx.uint32)
+    scales = mx.zeros((experts, n, 0), mx.bfloat16)
+    assert not nax.supports(x, w, scales, scales, idx, 32, 4, "affine")
+
+
+@pytest.mark.parametrize("k, tail", [(640, False), (320, True)])
+def test_a_verdict_of_a_call_s_k_says_whether_k_has_a_tail(k, tail):
+    key = (mx.bfloat16, "affine", 4, 64, P(SEG, 64, 128, 0, 0), True, k)
+    assert ("K tail" in nax._describe(key)) is tail
+
+
+@needs_nax
+def test_the_affine_self_test_proves_the_call_s_k(monkeypatch):
+    monkeypatch.setattr(nax, "_verified", {})
+    keys = []
+    self_test = nax._self_test
+    monkeypatch.setattr(
+        nax, "_self_test", lambda key: keys.append(key) or self_test(key)
+    )
+    canaries = []
+    problem = nax._canary_problem
+    monkeypatch.setattr(
+        nax, "_canary_problem", lambda *a: canaries.append(a[5]) or problem(*a)
+    )
+    E, N, K = len(_COUNTS), 128, 640
+    wq, scales, biases, _ = _quantized(E, N, K, "affine", 4, 64, mx.bfloat16)
+    x, idx = _rows(_COUNTS, K, mx.bfloat16)
+    out = _nax(x, wq, scales, biases, idx, "affine", 4, 64)
+    ((*_, k_key),) = keys
+    assert type(k_key) is int and k_key == K and canaries == [K]
+    _assert_bitwise(out, _stock_sorted(x, wq, scales, biases, idx, "affine", 4, 64))
+
+
+@needs_nax
+def test_the_affine_epilogue_self_tests_prove_the_call_s_k(monkeypatch):
+    monkeypatch.setattr(nax, "_verified", {})
+    keys = []
+    for name in ("_self_test", "_self_test_act", "_self_test_act_map"):
+        test = getattr(nax, name)
+        monkeypatch.setattr(
+            nax, name, lambda key, test=test: keys.append(key) or test(key)
+        )
+    experts, n, k = len(_COUNTS), 256, 640
+    wq, scales, biases, _ = _quantized(experts, n, k, "affine", 4, 64, mx.bfloat16)
+    x, idx = _rows(_COUNTS, k, mx.bfloat16)
+    rows = mx.arange(int(idx.shape[0]), dtype=mx.uint32)
+    out = nax.sorted_gather_qmm_swiglu(
+        x, wq, scales, biases, idx, group_size=64, bits=4, row_map=rows
+    )
+    assert out is not None and len(keys) == 3
+    assert all(type(key[6]) is int and key[6] == k for key in keys)
+
+
+def test_one_kernel_per_tile_face(monkeypatch):
+    monkeypatch.setattr(nax, "_kernels", {})
+    built = []
+    face_kernel = nax._face_kernel
+
+    def counted(face, kind="plain"):
+        built.append((face, kind))
+        return face_kernel(face, kind)
+
+    monkeypatch.setattr(nax, "_face_kernel", counted)
+    b4 = nax._affine_kernel(4, 64, mx.bfloat16, "plain")
+    assert b4 is not None and nax._affine_kernel(4, 64, mx.bfloat16, "plain") is b4
+    others = [
+        nax._affine_kernel(8, 64, mx.bfloat16, "plain"),
+        nax._affine_kernel(4, 32, mx.bfloat16, "plain"),
+        nax._affine_kernel(4, 64, mx.float16, "plain"),
+        nax._affine_kernel(4, 64, mx.bfloat16, "act"),
+        nax._affine_kernel(4, 64, mx.bfloat16, "act_map"),
+    ]
+    assert len({id(k) for k in [b4, *others]}) == 6
+    # Each affine kernel is the kernel of its kind over its layout's tile
+    # face, built once; a face's kernel is found by the face and the kind.
+    b4_face = affine_format.tile_face(4, 64, mx.bfloat16)
+    assert built == [
+        (b4_face, "plain"),
+        (affine_format.tile_face(8, 64, mx.bfloat16), "plain"),
+        (affine_format.tile_face(4, 32, mx.bfloat16), "plain"),
+        (affine_format.tile_face(4, 64, mx.float16), "plain"),
+        (b4_face, "act"),
+        (b4_face, "act_map"),
+    ]
+    assert face_kernel(b4_face) is b4 and face_kernel(b4_face, "act") is others[3]
+    toy = face_kernel(_toy("nax_kernel"))
+    assert toy is face_kernel(_toy("nax_kernel")) and toy is not b4
+
+
+def test_without_mlx_s_headers_no_kernel_over_a_face_is_built(monkeypatch, caplog):
+    monkeypatch.setattr(nax, "_kernels", {})
+    monkeypatch.setattr(nax, "_header_failed", False)
+    monkeypatch.setattr(nax, "_read_mlx_headers", lambda paths: None)
+    with caplog.at_level(logging.WARNING, logger=nax.__name__):
+        assert nax._face_kernel(_toy("nax_headers")) is None
+        assert nax._affine_kernel(4, 64, mx.bfloat16, "plain") is None
+    # Said once: the module's sorted gathers are off from then on.
+    (record,) = caplog.records
+    assert record.getMessage().endswith("NAX sorted gather_qmm disabled")
+    assert nax._header_failed and nax._kernels == {}
+
+
+@pytest.mark.parametrize("kind", ["fp", "fp_act", "face", "face_act"])
+def test_two_builders_report_missing_headers_once(kind, monkeypatch, caplog):
+    # Both callers have already seen a cold cache when either takes the lock.
+    barrier = threading.Barrier(2, timeout=10)
+    lock = nax._lock
+
+    class Together:
+        def __enter__(self):
+            barrier.wait()
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    monkeypatch.setattr(nax, "_lock", Together())
+    monkeypatch.setattr(nax, "_kernels", {})
+    monkeypatch.setattr(nax, "_header_failed", False)
+    monkeypatch.setattr(nax, "_act_header_failed", False)
+    monkeypatch.setattr(nax, "_read_mlx_headers", lambda paths: None)
+    face = _toy("racing_headers")
+
+    def build():
+        if kind == "face":
+            return nax._face_kernel(face)
+        if kind == "face_act":
+            return nax._face_kernel(face, "act")
+        return nax._get_kernel(kind)
+
+    with (
+        caplog.at_level(logging.WARNING, logger=nax.__name__),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        calls = [pool.submit(build) for _ in range(2)]
+        assert [call.result() for call in calls] == [None, None]
+    assert len(caplog.records) == 1
+    assert "disabled" in caplog.records[0].getMessage()
+
+
+def test_two_builders_publish_one_affine_kernel(monkeypatch):
+    key = ("affine", 8, 64, mx.bfloat16, "act_map")
+    barrier = threading.Barrier(2, timeout=10)
+    thread = threading.local()
+    publications = []
+
+    class ColdCache(dict):
+        def get(self, k):
+            entry = super().get(k)
+            if k == key and entry is None and not getattr(thread, "saw_miss", False):
+                thread.saw_miss = True
+                barrier.wait()
+            return entry
+
+        def __setitem__(self, k, value):
+            if k == key:
+                publications.append(value)
+            super().__setitem__(k, value)
+
+    monkeypatch.setattr(nax, "_kernels", ColdCache())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        calls = [pool.submit(nax._affine_kernel, *key[1:]) for _ in range(2)]
+        first, second = (call.result() for call in calls)
+    assert first is second and first is not None
+    assert publications == [first]
+
+
+def test_the_affine_kernels_read_the_affine_tile_face(monkeypatch):
+    monkeypatch.setattr(nax, "_kernels", {})
+    faces = []
+    face_kernel = nax._face_kernel
+
+    def recorded(face, kind="plain"):
+        faces.append((face, kind))
+        return face_kernel(face, kind)
+
+    monkeypatch.setattr(nax, "_face_kernel", recorded)
+    E, N, K = len(_COUNTS), 128, 256
+    for bits, gs, dtype in [(4, 64, mx.bfloat16), (8, 32, mx.float16)]:
+        wq, scales, biases, _ = _quantized(E, N, K, "affine", bits, gs, dtype)
+        x, idx = _rows(_COUNTS, K, dtype)
+        kw = dict(group_size=gs, bits=bits, verify=False)
+        nax.sorted_gather_qmm(x, wq, scales, biases, idx, **kw)
+        nax.sorted_gather_qmm_swiglu(x, wq, scales, biases, idx, **kw)
+        row_map = mx.arange(int(idx.shape[0]), dtype=mx.uint32)
+        nax.sorted_gather_qmm_swiglu(x, wq, scales, biases, idx, row_map=row_map, **kw)
+    assert faces == [
+        (affine_format.tile_face(bits, gs, dtype), kind)
+        for bits, gs, dtype in [(4, 64, mx.bfloat16), (8, 32, mx.float16)]
+        for kind in ("plain", "act", "act_map")
+    ]
+
+
+@needs_nax
+@pytest.mark.parametrize("plan", _PLANS, ids=_plan_id)
+@pytest.mark.parametrize("limit", [None, 10.0])
+@pytest.mark.parametrize("mapped", [False, True], ids=["rows", "row-map"])
+def test_a_tile_face_runs_through_the_epilogues(mapped, limit, plan):
+    """The toy face's fused [gate; up] rows through the activation epilogue
+    are its plain kernel's, split, then the models' activation, bit for bit;
+    through the row map, the same on the token rows the map names."""
+    if plan.sched == DB and plan.bk != 64:
+        plan = plan._replace(sched=SEG)  # as sorted_gather_qmm_swiglu does
+    k = 256
+    operands, _ = _toy_stack(len(_COUNTS), 128, k, mx.bfloat16, seed=11)
+    x, idx = _wide_rows(_COUNTS, k, mx.bfloat16)
+    face = _toy("nax_epi")
+    row_map = None
+    ref_x = x
+    if mapped:
+        rows = int(idx.shape[0])
+        tokens = rows // 3
+        x = x[:tokens]
+        row_map = (mx.arange(rows, dtype=mx.uint32) * 7 + 3) % tokens
+        ref_x = x[row_map]
+    plain = nax._launch_face(nax._face_kernel(face), ref_x, operands, idx, plan, None)
+    gate, up = mx.split(plain, 2, axis=-1)
+    ref = nax.reference_activation(up, gate, limit)
+    epi = nax._EPI_SWIGLU if limit is None else nax._EPI_CLAMPED
+    kernel = nax._face_kernel(face, "act_map" if mapped else "act")
+    out = nax._launch_face(kernel, x, operands, idx, plan, None, epi, limit, row_map)
+    _assert_bitwise(out, ref)
 
 
 @needs_nax
@@ -998,6 +1332,80 @@ def test_row_map_unsupported_calls_return_none():
     assert nax.supports(x_tok, w, s, s, idx, 64, 4, "affine", rmap)
 
 
+def test_oqh_swiglu_and_mapped_mxfp8_oqh_return_none():
+    e, k, n, t = 4, 128, 64, 40
+    idx = mx.zeros((64,), dtype=mx.uint32)
+    x_tok = mx.zeros((t, 1, k), dtype=mx.bfloat16)
+    x_mat = mx.zeros((64, 1, k), dtype=mx.bfloat16)
+    w4 = mx.zeros((e, 2 * n, k // 8), dtype=mx.uint32)
+    w8 = mx.zeros((e, 2 * n, k // 4), dtype=mx.uint32)
+    s_oqh = mx.zeros((e, 2 * n), dtype=mx.bfloat16)
+    s_fp8 = mx.zeros((e, 2 * n, k // 32), dtype=mx.uint8)
+    rmap = _row_map(64, t)
+
+    assert (
+        nax.sorted_gather_qmm_swiglu(
+            x_mat, w4, s_oqh, None, idx, group_size=64, bits=4, mode="oqh", verify=False
+        )
+        is None
+    )
+    assert not nax.supports(x_tok, w4, s_oqh, None, idx, 64, 4, "oqh", rmap)
+    assert not nax.supports(x_tok, w8, s_fp8, None, idx, 32, 8, "mxfp8", rmap)
+    assert (
+        nax.sorted_gather_qmm(
+            x_tok,
+            w4,
+            s_oqh,
+            None,
+            idx,
+            group_size=64,
+            bits=4,
+            mode="oqh",
+            verify=False,
+            row_map=rmap,
+        )
+        is None
+    )
+    assert (
+        nax.sorted_gather_qmm(
+            x_tok,
+            w8,
+            s_fp8,
+            None,
+            idx,
+            group_size=32,
+            bits=8,
+            mode="mxfp8",
+            verify=False,
+            row_map=rmap,
+        )
+        is None
+    )
+
+
+def test_non_face_headers_omit_unused_dequantizers():
+    assert "RowQ" not in nax._FP8_HEADER
+    assert "Packed3TileLoader" not in nax._FP8_HEADER
+    assert "Fp8Q" not in nax._ROW_HEADER
+    assert "kShort5" not in nax._ROW_HEADER
+    assert "kShort5" not in nax._AFFINE_SPLIT_HEADER
+    assert "AffineQ<T, GS, 5>" not in nax._AFFINE_SPLIT_HEADER
+
+
+def test_self_test_map_uses_exact_k_for_affine(monkeypatch):
+    seen_k = []
+
+    def fake_canary(dtype, mode, bits, group_size, n, k):
+        seen_k.append(k)
+        raise RuntimeError("stop after recording k")
+
+    monkeypatch.setattr(nax, "_canary_problem", fake_canary)
+    plan = nax.face_plan(64, 4, 384, 128)
+    key = (mx.bfloat16, "affine", 4, 64, plan, True, 384, "map")
+    assert nax._self_test_map(key) is False
+    assert seen_k == [384]
+
+
 def _dsa_problem(tokens=96, E=16, n=64, K=128, top_k=8):
     proj = _dsa_gate_up(E=E, n=n, K=K)
     scores = mx.random.uniform(shape=(1, tokens, E), key=mx.random.key(2))
@@ -1037,6 +1445,9 @@ def test_fused_gate_up_activation_reads_token_rows(installed, launches, monkeypa
     x_tok, row_map, idx, _ = sort_routes(mx.expand_dims(h, (-2, -3)), inds)
     x = x_tok[row_map]
     act = SwiGLU()
+    # The self-tests of this K's kernels launch their canaries once, first.
+    patch_mod.fused_gate_up_activation(proj, x, idx, act, token_rows=(x_tok, row_map))
+    del launches[:]
     got = patch_mod.fused_gate_up_activation(
         proj, x, idx, act, token_rows=(x_tok, row_map)
     )
@@ -1138,6 +1549,32 @@ def test_split_swiglu_oai_unsupported_calls_return_none():
     assert call(mode="affine", gs=64) is None
     assert call(n_up=2 * n) is None
     assert call(scales=(ones, mx.ones((M,)))) is None
+
+
+@needs_nax
+@pytest.mark.parametrize("bits", [3, 4])
+def test_split_affine_swiglu_bit_identical(bits):
+    """Separate affine gate/up with mapped rows and a clamp: 3-bit codes
+    cross 32-bit word boundaries, 4-bit codes do not, and both widths must
+    fuse and match the unfused gather bit for bit."""
+    experts, out_dim, k_len, gs, limit = 8, 64, 256, 64, 7.0
+    dtype = mx.bfloat16
+    gate = _quantized(experts, out_dim, k_len, "affine", bits, gs, dtype, seed=0)[:3]
+    up = _quantized(experts, out_dim, k_len, "affine", bits, gs, dtype, seed=3)[:3]
+    x, idx = _rows([16] * experts, k_len, dtype)
+    row_map = mx.arange(int(idx.shape[0]) - 1, -1, -1, dtype=mx.uint32)
+    nax._verified.pop(("split_affine", dtype, limit, bits, gs), None)
+    out = nax.split_affine_swiglu(
+        x, gate, up, idx, row_map, limit, bits=bits, group_size=gs
+    )
+    assert out is not None
+    rows = x[row_map]
+    want = nax.reference_activation(
+        _stock_sorted(rows, *up, idx, "affine", bits, gs),
+        _stock_sorted(rows, *gate, idx, "affine", bits, gs),
+        limit,
+    )
+    assert nax._bits_equal(out, want)
 
 
 # ---------------------------------------------------------------------------
@@ -1423,16 +1860,20 @@ def qwen_regroup(monkeypatch):
 
     verifier = Qwen3_5BatchInvariantForward
     monkeypatch.setattr(verifier, "_switch_glu", verifier._switch_glu)
-    saved = {cls: cls.__dict__.get("__call__") for cls in (SwitchGLU, VLMSwitchGLU)}
-    flags = ("_omlx_gate_up_fused_call", "_omlx_gate_up_original_call")
+    monkeypatch.setattr(gate_up, "_CALL_PATCHED", gate_up._CALL_PATCHED)
+    absent = object()
+    hooks = ("__call__", "_omlx_gate_up_fused_call", "_omlx_gate_up_original_call")
+    saved = [
+        (cls, name, vars(cls).get(name, absent))
+        for cls in (SwitchGLU, VLMSwitchGLU)
+        for name in hooks
+    ]
     yield gate_up
-    for cls, call in saved.items():
-        original = cls.__dict__.get("_omlx_gate_up_original_call", call)
-        cls.__call__ = original if original is not None else call
-        for attr in flags:
-            if attr in cls.__dict__:
-                delattr(cls, attr)
-    gate_up._CALL_PATCHED = False
+    for cls, name, value in saved:
+        if value is not absent:
+            setattr(cls, name, value)
+        elif name in vars(cls):
+            delattr(cls, name)
 
 
 def _regrouped(gate_up_mod, glu):
@@ -1513,3 +1954,57 @@ def test_qwen_regrouped_call_row_map(installed, launches, monkeypatch, qwen_regr
     for tokens in (96, 300):
         x, inds, _ = _inputs(tokens)
         _check_row_map_on_off(lambda: glu(x, inds), launches, monkeypatch)
+
+
+@needs_nax
+@pytest.mark.parametrize("plan", _PLANS, ids=_plan_id)
+def test_a_tile_face_with_a_table_runs_the_sorted_gather_to_the_bit(plan):
+    """The affine tile face reading its codes' values from a table the
+    kernel stages (and its pad gives back) has the face's bits."""
+    from tests.test_formats_tables import tabled_tile
+
+    K, N = 256, 128
+    if plan.sched == DB and (K % 64 or N % 64 or plan.bk != 64):
+        plan = plan._replace(sched=SEG)
+    E = len(_COUNTS)
+    mx.random.seed(9)
+    w = mx.random.normal((E, N, K)).astype(mx.bfloat16)
+    operands = mx.quantize(w, group_size=64, bits=4)
+    x, idx = _rows(_COUNTS, K, mx.bfloat16)
+    face = affine_format.tile_face(4, 64, mx.bfloat16)
+    want = nax._launch_face(nax._face_kernel(face), x, operands, idx, plan, None)
+    got = nax._launch_face(
+        nax._face_kernel(tabled_tile(face)), x, operands, idx, plan, None
+    )
+    _assert_bitwise(got, want)
+
+
+@needs_nax
+@pytest.mark.parametrize("mapped", [True, False], ids=["mapped", "materialized"])
+@pytest.mark.parametrize(
+    "plan", [P(DB, 96, 64, 32, 0), P(SEG, 128, 128, 32, 8192)], ids=_plan_id
+)
+def test_fused_gathers_stage_the_faces_table(plan, mapped):
+    from tests.test_formats_tables import tabled_tile
+
+    k = 256
+    dtype = mx.bfloat16
+    wq, scales, biases, _ = _quantized(len(_COUNTS), 256, k, "affine", 4, 64, dtype)
+    ops = wq, scales, biases
+    x, idx = _wide_rows(_COUNTS, k, dtype)
+    row_map = None
+    ref_x = x
+    if mapped:
+        tokens = idx.size // 3
+        x = x[:tokens]
+        row_map = (mx.arange(idx.size, dtype=mx.uint32) * 7 + 3) % tokens
+        ref_x = x[row_map]
+    face = affine_format.tile_face(4, 64, dtype)
+    plain = nax._launch_face(nax._face_kernel(face), ref_x, ops, idx, plan, None)
+    gate, up = mx.split(plain, 2, axis=-1)
+    limit = None if mapped else 10.0
+    ref = nax.reference_activation(up, gate, limit)
+    kernel = nax._face_kernel(tabled_tile(face), "act_map" if mapped else "act")
+    epi = nax._EPI_SWIGLU if mapped else nax._EPI_CLAMPED
+    got = nax._launch_face(kernel, x, ops, idx, plan, None, epi, limit, row_map)
+    _assert_bitwise(got, ref)
