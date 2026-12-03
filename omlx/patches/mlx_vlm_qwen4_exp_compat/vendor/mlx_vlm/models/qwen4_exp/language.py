@@ -32,6 +32,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_pl
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
+from omlx.patches.module_cache import stacked_weights
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -2914,26 +2915,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             for proj in projs
         )
 
-    def _fused_dense_projs(self, projs):
-        ids = tuple(id(p.weight) for p in projs)
-        cached = getattr(self, "_omlx_fused_dense_qkv_index", None)
-        if cached is None or cached[0] != ids:
-            weights = mx.concatenate([p.weight for p in projs], axis=0)
-            mx.eval(weights)
-            splits = []
-            offset = 0
-            for p in projs:
-                n = p.weight.shape[0]
-                p.weight = weights[offset : offset + n]
-                offset += n
-                splits.append(offset)
-            splits.pop()
-            mx.eval([p.weight for p in projs])
-            mx.clear_cache()
-            cached = (tuple(id(p.weight) for p in projs), weights, splits)
-            self._omlx_fused_dense_qkv_index = cached
-        return cached[1], cached[2]
-
     def _fused_prologue(self, x: mx.array, past: int, position_ids: Optional[mx.array]):
         """The four projections in one launch, then the q/k norms and MRoPE in
         one: ``(q_out [R, heads * 2 * D], index_out, v_out, queries, keys,
@@ -2948,7 +2929,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 *_fused_tile(rows),
             )
         else:
-            weights, splits = self._fused_dense_projs(projs)
+            weights, splits = stacked_weights(projs, "_omlx_fused_dense_qkv_index")
             projected = row_exact_gemv.linear(weights, x) if rows > 1 else None
             if projected is None:
                 projected = mx.matmul(x, weights.swapaxes(-1, -2))
@@ -2973,13 +2954,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
             if projected is not None:
                 return projected[0]
-        elif type(self.o_proj) is nn.Linear and "bias" not in self.o_proj:
-            if rows > 1:
-                projected = row_exact_gemv.linear(self.o_proj.weight, output)
-                if projected is not None:
-                    return projected
-            else:
-                return self.o_proj(output)
         return self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
 
     def _fused_forward(

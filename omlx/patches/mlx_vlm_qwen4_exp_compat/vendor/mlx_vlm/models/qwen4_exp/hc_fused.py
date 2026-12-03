@@ -34,6 +34,8 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.patches.module_cache import cached_per_module, stacked_weights
+
 from . import hc_prefill_nax
 from .hc_projection import _HEADER
 
@@ -1478,36 +1480,17 @@ def _check_dense_static_layout(module):
     return dtype
 
 
-def _fused_down_inject_weight(down, inject):
-    ids = (id(down.weight), id(inject.weight))
-    cached = getattr(down, "_omlx_hc_dense_down_inject", None)
-    if cached is None or cached[0] != ids:
-        d_rows = down.weight.shape[0]
-        combined = mx.concatenate([down.weight, inject.weight], axis=0)
-        mx.eval(combined)
-        down.weight = combined[:d_rows]
-        inject.weight = combined[d_rows:]
-        mx.eval(down.weight, inject.weight)
-        mx.clear_cache()
-        cached = ((id(down.weight), id(inject.weight)), combined, d_rows)
-        down._omlx_hc_dense_down_inject = cached
-    return cached[1], cached[2]
-
-
 def dense_compatible(module, hyper_input: mx.array) -> bool:
     rows = _rows_of(hyper_input)
     if not enabled() or hyper_input.ndim != 3 or rows is None or rows <= 0:
         return False
     if mx.default_device() != mx.gpu:
         return False
-    cached = getattr(module, "_omlx_hc_dense_layout", None)
-    if cached is None:
-        cached = _check_dense_static_layout(module)
-        module._omlx_hc_dense_layout = cached
-    if not cached:
-        return False
+    dtype = cached_per_module(
+        module, "_omlx_hc_dense_layout", _check_dense_static_layout
+    )
     return (
-        hyper_input.dtype == cached
+        hyper_input.dtype == dtype
         and hyper_input.shape[-1] == module.hc_count * module.hidden_size
     )
 
@@ -1539,7 +1522,9 @@ def dense_forward(module, hyper_input, write=None, target_verify=False):
             up_out = _target_verify_linear(up, mix)
             inj_out = None if inject is None else _target_verify_linear(inject, normed)
         elif inject is not None:
-            combined_w, d_rows = _fused_down_inject_weight(down, inject)
+            combined_w, (d_rows,) = stacked_weights(
+                (down, inject), "_omlx_hc_dense_down_inject"
+            )
             combined = mx.matmul(normed, combined_w.swapaxes(-1, -2))
             mix = _act(hc)(combined[..., :d_rows])
             up_out = up(mix)

@@ -25,8 +25,9 @@ from __future__ import annotations
 
 from itertools import chain
 from operator import is_
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
+import mlx.core as mx
 import mlx.nn as nn
 
 
@@ -67,4 +68,35 @@ def cached_per_module(
     return value
 
 
-__all__ = ["cached_per_module"]
+def stacked_weights(
+    linears: Sequence[nn.Module], slot: str
+) -> tuple[mx.array, list[int]]:
+    """The ``linears``' weights stacked by rows, and the row offsets to split them.
+
+    The stack is built once and each linear's weight becomes a view of it, so
+    the projections hold their weights once. It is cached in the first linear's
+    ``__dict__[slot]`` until any of those weights is replaced.
+    """
+    first = linears[0]
+    current = tuple(linear.weight for linear in linears)
+    entry = first.__dict__.get(slot)
+    if entry is not None and all(map(is_, entry[0], current)):
+        return entry[1], entry[2]
+    stacked = mx.concatenate(current, axis=0)
+    mx.eval(stacked)
+    offsets = []
+    offset = 0
+    for linear in linears:
+        rows = linear.weight.shape[0]
+        linear.weight = stacked[offset : offset + rows]
+        offset += rows
+        offsets.append(offset)
+    offsets.pop()
+    views = tuple(linear.weight for linear in linears)
+    mx.eval(views)
+    mx.clear_cache()
+    first.__dict__[slot] = (views, stacked, offsets)
+    return stacked, offsets
+
+
+__all__ = ["cached_per_module", "stacked_weights"]

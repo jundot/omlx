@@ -43,7 +43,7 @@ from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
 from . import qwen35_gdn_verify_fused, row_exact_gemv
-from .module_cache import cached_per_module
+from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
 
@@ -1514,25 +1514,7 @@ def _one_row_fused_dense_projections(linears, dtype):
         for linear in linears
     ):
         return None
-    first = linears[0]
-    ids = tuple(id(linear.weight) for linear in linears)
-    cached = getattr(first, "_fused_dense_decode_linears", None)
-    if cached is None or cached[0] != ids:
-        weights = mx.concatenate([linear.weight for linear in linears], axis=0)
-        mx.eval(weights)
-        split_indices = []
-        offset = 0
-        for linear in linears:
-            rows = linear.weight.shape[0]
-            linear.weight = weights[offset : offset + rows]
-            offset += rows
-            split_indices.append(offset)
-        split_indices.pop()
-        mx.eval([linear.weight for linear in linears])
-        mx.clear_cache()
-        cached = (tuple(id(linear.weight) for linear in linears), weights, split_indices)
-        first._fused_dense_decode_linears = cached
-    _, weights, split_indices = cached
+    weights, split_indices = stacked_weights(linears, "_fused_dense_decode_linears")
     return (weights, None, None, split_indices, None, None, "dense")
 
 
