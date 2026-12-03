@@ -85,7 +85,10 @@ def _decode_video_data_uri(
             f"{subject} must use a base64 video data URI.", field=field
         )
 
-    estimated_size = len(encoded) * 3 // 4
+    # Decoded-size bound: len * 3 // 4 counts the base64 padding as
+    # payload, so a payload exactly at the limit is rejected (#5411).
+    padding = 2 if encoded.endswith("==") else 1 if encoded.endswith("=") else 0
+    estimated_size = len(encoded) // 4 * 3 - padding
     if estimated_size > DEFAULT_MAX_VIDEO_BYTES:
         raise InvalidRequestError(
             f"Video payload exceeds {DEFAULT_MAX_VIDEO_BYTES} bytes.",

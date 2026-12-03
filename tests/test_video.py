@@ -117,6 +117,30 @@ def test_write_video_data_uri_rejects_remote_urls():
         write_video_data_uri("https://example.com/clip.mp4")
 
 
+@pytest.mark.parametrize("limit,payload_len", [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)])
+def test_write_video_data_uri_accepts_payload_at_the_byte_limit(
+    monkeypatch, limit, payload_len
+):
+    """Padding in the base64 must not count against the decoded limit."""
+    monkeypatch.setattr(
+        "omlx.utils.video.DEFAULT_MAX_VIDEO_BYTES", limit
+    )
+    payload = b"x" * payload_len
+    uri = "data:video/mp4;base64," + base64.b64encode(payload).decode()
+    path, _ = write_video_data_uri(uri)
+    try:
+        assert path.read_bytes() == payload
+    finally:
+        path.unlink()
+
+
+def test_write_video_data_uri_still_rejects_over_the_limit(monkeypatch):
+    monkeypatch.setattr("omlx.utils.video.DEFAULT_MAX_VIDEO_BYTES", 3)
+    uri = "data:video/mp4;base64," + base64.b64encode(b"xxxx").decode()
+    with pytest.raises(InvalidRequestError, match="exceeds 3 bytes"):
+        write_video_data_uri(uri)
+
+
 class _FakeCapture:
     def __init__(self, opened, frames=0, fps=0.0, width=0, height=0):
         self._opened = opened
