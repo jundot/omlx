@@ -179,8 +179,8 @@ _LATER_SYSTEM_SUPPORT = {"native": True, "patched": True, "unsupported": False}
 # Splash's reasoning levels, and the oMLX spellings that map onto them.
 _SPLASH_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_ALIASES = {"off": "none", "moderate": "medium", "maximum": "max"}
-# Template variables stream_chat already maps onto Splash's request fields.
-_SPLASH_REQUEST_FIELDS = frozenset(
+
+_HANDLED_TEMPLATE_KWARGS = frozenset(
     {"enable_thinking", "reasoning_effort", "preserve_thinking"}
 )
 
@@ -1773,7 +1773,7 @@ class SplashEngine(BaseEngine):
         variables = {
             key: value
             for key, value in template_kwargs.items()
-            if key not in _SPLASH_REQUEST_FIELDS
+            if key not in _HANDLED_TEMPLATE_KWARGS
         }
         if variables:
             body["chat_template_kwargs"] = variables

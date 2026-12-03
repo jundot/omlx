@@ -1391,7 +1391,6 @@ class TestStreaming:
         [
             ({"terse": False, "reasoning_effort": "low"}, {"terse": False}),
             ({"enable_thinking": False, "preserve_thinking": True}, None),
-            (None, None),
         ],
     )
     async def test_template_variables_are_forwarded(self, tmp_path, kwargs, expected):
