@@ -46,7 +46,7 @@ WINDOW = 12
 BLOCK = 4
 
 
-def _tiny_config(**overrides):
+def _tiny_params(**overrides):
     params = {
         "model_type": "qwen3",
         "hidden_size": HIDDEN,
@@ -74,7 +74,18 @@ def _tiny_config(**overrides):
         },
     }
     params.update(overrides)
-    return DFlash2Config.from_dict(params)
+    return params
+
+
+def _tiny_config(**overrides):
+    return DFlash2Config.from_dict(_tiny_params(**overrides))
+
+
+def test_dflash2_num_target_layers_derives_from_target_ids():
+    params = _tiny_params()
+    del params["num_target_layers"]
+    params["dflash_config"]["target_layer_ids"] = [30, 33, 40]
+    assert DFlash2Config.from_dict(params).num_target_layers == 41
 
 
 def _tiny_target():
