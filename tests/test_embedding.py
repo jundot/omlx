@@ -18,6 +18,8 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import pytest
 from mlx.utils import tree_flatten
+from mlx_embeddings.models.gemma3_text import Model as Gemma3Embedding
+from mlx_embeddings.models.gemma3_text import ModelArgs as Gemma3EmbeddingArgs
 from mlx_embeddings.models.siglip import Model as Siglip
 from mlx_embeddings.models.siglip import ModelArgs as SiglipArgs
 from mlx_embeddings.models.siglip import TextConfig as SiglipTextConfig
@@ -2192,6 +2194,52 @@ class TestDeclaredPoolingMode:
                     self._outputs(single),
                     mx.ones((1, keep), dtype=mx.int32)))[0])
             assert np.allclose(batched, np.stack(alone), atol=1e-5), mode
+
+    def test_dense_modules_run_between_pooling_and_normalize(self, tmp_path):
+        gemma = Gemma3Embedding(
+            Gemma3EmbeddingArgs(
+                model_type="gemma3_text",
+                hidden_size=32,
+                num_hidden_layers=2,
+                intermediate_size=64,
+                head_dim=16,
+                vocab_size=64,
+            )
+        )
+        mx.eval(gemma.parameters())
+        kinds = ["Transformer", "Pooling", "Dense", "Dense", "Normalize"]
+        modules = [
+            {"type": f"sentence_transformers.models.{kind}", "path": f"{i}_{kind}"}
+            for i, kind in enumerate(kinds)
+        ]
+        m = self._model(tmp_path, {"pooling_mode_mean_tokens": True}, modules=modules)
+        for i, dense in enumerate(gemma.dense, start=2):
+            path = tmp_path / f"{i}_Dense"
+            path.mkdir()
+            out_features, in_features = dense.weight.shape
+            config = {
+                "in_features": in_features,
+                "out_features": out_features,
+                "bias": False,
+                "activation_function": "torch.nn.modules.linear.Identity",
+            }
+            (path / "config.json").write_text(json.dumps(config))
+            save_file(
+                {"linear.weight": np.array(dense.weight)},
+                str(path / "model.safetensors"),
+            )
+        tokenizer = TestMlxVlmEmbeddingGemma2.MockTokenizer()
+        with patch("mlx_embeddings.load", return_value=(gemma, tokenizer)):
+            m.load()
+        texts = ["one two three", "four"]
+
+        output = m.embed(texts)
+
+        inputs = tokenizer(texts, max_length=8)
+        expected = gemma(inputs["input_ids"], inputs["attention_mask"]).text_embeds
+        np.testing.assert_allclose(
+            np.array(output.embeddings), np.array(expected), atol=1e-5
+        )
 
     # ── end-to-end, compile off ───────────────────────────────────────────
     @staticmethod

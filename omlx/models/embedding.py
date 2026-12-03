@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
+import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.embedding_loader import load_embedding_model
 from mlx_vlm.utils import load_audio, load_config, load_processor
@@ -166,6 +167,36 @@ class _SiglipEmbeddingInputs:
         )
 
 
+def sentence_transformers_dense_modules(
+    model_path: Path,
+) -> list[tuple[Path, dict[str, Any], str]]:
+    """List the sentence-transformers Dense modules of a checkpoint.
+
+    Returns ``(directory, config, activation)`` for each Dense module in
+    ``modules.json`` order, ``activation`` being a ``torch.nn`` class name.
+    Raises ValueError for a module other than Transformer, Pooling, Dense and
+    Normalize, and for an activation outside ``torch.nn``.
+    """
+    modules_path = model_path / "modules.json"
+    if not modules_path.is_file():
+        return []
+    dense = []
+    for module in json.loads(modules_path.read_text()):
+        kind = module["type"].rpartition(".")[2]
+        if kind in ("Transformer", "Pooling", "Normalize"):
+            continue
+        if kind != "Dense":
+            raise ValueError(f"oMLX does not run sentence-transformers {kind} modules")
+        path = model_path / module["path"]
+        config = json.loads((path / "config.json").read_text())
+        activation = config.get("activation_function", "torch.nn.Tanh")
+        package, _, name = activation.rpartition(".")
+        if not package.startswith("torch.nn"):
+            raise ValueError(f"oMLX does not run the Dense activation {activation}")
+        dense.append((path, config, name))
+    return dense
+
+
 class MLXEmbeddingModel:
     """
     Wrapper around mlx-embeddings for generating text embeddings.
@@ -221,6 +252,7 @@ class MLXEmbeddingModel:
         self._remap_input_ids_to_inputs = False
         self._pooling_mode: Optional[str] = None
         self._pooling_source: str = "not resolved"
+        self._dense = nn.Sequential()
         self._media_processor = None
         self._supports_audio = False
 
@@ -361,6 +393,27 @@ class MLXEmbeddingModel:
             if needle in haystack:
                 return mode, f"known family ({needle})"
         return None, "not declared"
+
+    def _load_dense(self) -> nn.Sequential:
+        layers = []
+        for path, config, activation in sentence_transformers_dense_modules(
+            Path(self.model_name)
+        ):
+            if not hasattr(nn, activation):
+                raise ValueError(
+                    f"The MLX engine does not run the Dense activation {activation}"
+                )
+            linear = nn.Linear(
+                config["in_features"],
+                config["out_features"],
+                bias=config.get("bias", True),
+            )
+            weights = mx.load(str(path / "model.safetensors"))
+            linear.load_weights(
+                [(key.removeprefix("linear."), value) for key, value in weights.items()]
+            )
+            layers += [linear, getattr(nn, activation)()]
+        return nn.Sequential(*layers)
 
     def _load_native(self) -> bool:
         """
@@ -523,6 +576,7 @@ class MLXEmbeddingModel:
                 f"Embedding pooling for {self.model_name}: "
                 f"{self._pooling_mode} (source: {self._pooling_source})"
             )
+            self._dense = self._load_dense()
 
         # 1. Try native loading first (xlm_roberta, bert)
         if self._load_native():
@@ -596,14 +650,14 @@ class MLXEmbeddingModel:
         last_hidden = getattr(outputs, "last_hidden_state", None)
         if self._pooling_mode and last_hidden is not None and last_hidden.ndim == 3:
             if self._pooling_mode == "cls":
-                return normalize_embeddings(last_hidden[:, 0, :])
+                return normalize_embeddings(self._dense(last_hidden[:, 0, :]))
             if self._pooling_mode == "lasttoken":
                 return normalize_embeddings(
-                    last_token_pool(last_hidden, attention_mask)
+                    self._dense(last_token_pool(last_hidden, attention_mask))
                 )
             if self._pooling_mode == "mean" and attention_mask is not None:
                 return normalize_embeddings(
-                    mean_pooling(last_hidden, attention_mask)
+                    self._dense(mean_pooling(last_hidden, attention_mask))
                 )
 
         if hasattr(outputs, "text_embeds") and outputs.text_embeds is not None:
@@ -958,6 +1012,7 @@ class MLXEmbeddingModel:
         self._media_processor = None
         self._supports_audio = False
         self._hidden_size = None
+        self._dense = nn.Sequential()
         self._loaded = False
         self._using_native = False
         self._remap_input_ids_to_inputs = False

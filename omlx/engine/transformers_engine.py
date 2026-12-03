@@ -24,7 +24,7 @@ from ..model_discovery import (
     CAUSAL_LM_RERANKER_ARCHITECTURES,
     MULTIMODAL_RERANKER_ARCHITECTURES,
 )
-from ..models.embedding import MLXEmbeddingModel
+from ..models.embedding import MLXEmbeddingModel, sentence_transformers_dense_modules
 from ..models.reranker import MLXRerankerModel
 from ..utils.metal_sync import record_torch_mps_bytes
 
@@ -134,24 +134,9 @@ def _load_on_mps(
 
 
 def _dense_modules(model_path: Path) -> list["torch.nn.Module"]:
-    modules_path = model_path / "modules.json"
-    if not modules_path.is_file():
-        return []
     layers = []
-    for module in json.loads(modules_path.read_text()):
-        kind = module["type"].rpartition(".")[2]
-        if kind in ("Transformer", "Pooling", "Normalize"):
-            continue
-        if kind != "Dense":
-            raise ValueError(
-                f"The Transformers engine does not run sentence-transformers {kind} "
-                "modules"
-            )
-        path = model_path / module["path"]
-        config = json.loads((path / "config.json").read_text())
-        activation = config.get("activation_function", "torch.nn.Tanh")
-        package, _, name = activation.rpartition(".")
-        if not package.startswith("torch.nn") or not hasattr(torch.nn, name):
+    for path, config, activation in sentence_transformers_dense_modules(model_path):
+        if not hasattr(torch.nn, activation):
             raise ValueError(
                 f"The Transformers engine does not run the Dense activation {activation}"
             )
@@ -162,7 +147,7 @@ def _dense_modules(model_path: Path) -> list["torch.nn.Module"]:
             linear.load_state_dict(
                 {key: fh.get_tensor(f"linear.{key}") for key in linear.state_dict()}
             )
-        layers += [linear, getattr(torch.nn, name)()]
+        layers += [linear, getattr(torch.nn, activation)()]
     return layers
 
 
