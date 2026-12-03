@@ -661,10 +661,26 @@ def _qwen38_gguf(vocab: list[str]) -> dict:
 
 class TestGguf:
 
-    @pytest.mark.parametrize("with_projector", [False, True])
+    @pytest.mark.parametrize(
+        "with_projector, tokenizer_contract",
+        [
+            (False, "generated"),
+            (True, "generated"),
+            (True, "native"),
+            (True, "declared-class"),
+            (True, "custom-mapping"),
+        ],
+    )
     @pytest.mark.parametrize("arch, layers", [("inkling2", 48), ("inkling2_loop", 24)])
     def test_inkling2_gguf_discovers_and_resolves(
-        self, tmp_path, launchers, write_gguf, arch, layers, with_projector
+        self,
+        tmp_path,
+        launchers,
+        write_gguf,
+        arch,
+        layers,
+        with_projector,
+        tokenizer_contract,
     ):
         vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
         metadata = {
@@ -704,6 +720,26 @@ class TestGguf:
         target, reason = resolve_splash_target(folder, None, [str(draft)])
         assert reason == ""
         assert target.family == "Inkling-2-Mini"
+
+        if tokenizer_contract == "native":
+            config_path = folder / "config.json"
+            config = json.loads(config_path.read_text())
+            del config["omlx_gguf"]
+            config_path.write_text(json.dumps(config))
+        elif tokenizer_contract in ("declared-class", "custom-mapping"):
+            tokenizer_path = folder / "tokenizer_config.json"
+            tokenizer_config = json.loads(tokenizer_path.read_text())
+            if tokenizer_contract == "declared-class":
+                tokenizer_config["tokenizer_class"] = "Qwen3_5Tokenizer"
+            else:
+                tokenizer_config["auto_map"] = {
+                    "AutoTokenizer": ["custom.Tokenizer", "custom.Tokenizer"]
+                }
+            tokenizer_path.write_text(json.dumps(tokenizer_config))
+        if tokenizer_contract != "generated":
+            with pytest.raises(AttributeError, match="text_hidden_size"):
+                SplashEngine._load_tokenizer(SimpleNamespace(_path=folder))
+            return
 
         engine = SimpleNamespace(_path=folder)
         SplashEngine._load_tokenizer(engine)
