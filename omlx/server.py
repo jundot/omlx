@@ -4624,9 +4624,6 @@ async def create_completion(
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
-    # echo/logprobs are parsed but not implemented; without
-    # this guard a client sending them (lm-eval multiple choice) gets a
-    # silent 200 with plain text instead of logprob data.
     unsupported = [
         name
         for name, value in (("logprobs", request.logprobs), ("echo", request.echo))
