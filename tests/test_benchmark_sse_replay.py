@@ -348,6 +348,9 @@ class _FakePool:
     def get_entry(self, model_id):
         return self._entries.get(model_id)
 
+    def _distributed_deployment_for_entry(self, entry):
+        return None
+
 
 @pytest.fixture
 def bench_client(monkeypatch):

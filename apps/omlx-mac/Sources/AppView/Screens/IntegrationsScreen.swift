@@ -18,6 +18,7 @@ struct IntegrationsScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ExternalEnginesSection(vm: vm, client: services.client)
+            TransformersEngineSection(vm: vm, client: services.client)
             MarkItDownSection(vm: vm, client: services.client)
             WebSearchSection(vm: vm, client: services.client)
             ApplicationsSection(vm: vm, client: services.client)
@@ -232,6 +233,234 @@ private struct ExternalEnginesSection: View {
             }
             .buttonStyle(.omlx(.primary))
             .disabled(!vm.hasPendingSplashLimits)
+        }
+    }
+}
+
+private struct TransformersEngineSection: View {
+    @Bindable var vm: IntegrationsScreenVM
+    let client: OMLXClient
+
+    @Environment(AppServices.self) private var services
+
+    private var runtimeText: String {
+        guard let status = vm.transformers else { return "" }
+        let runtime = status.runtime
+        if let version = status.torchVersion, !runtime.active {
+            return String(localized: "integrations.transformers.runtime.system",
+                          defaultValue: "Uses PyTorch \(version) from this Python environment.",
+                          comment: "PyTorch runtime row when the server already has PyTorch; placeholder is its version")
+        }
+        switch runtime.state {
+        case "installing":
+            let done = formatBytes(Int64(runtime.downloadedBytes))
+            let total = formatBytes(Int64(runtime.downloadBytes))
+            return String(localized: "integrations.transformers.runtime.downloading",
+                          defaultValue: "Downloading \(done) of \(total)…",
+                          comment: "PyTorch runtime download progress; placeholders are downloaded and total sizes")
+        case "installed":
+            let size = formatBytes(Int64(runtime.sizeBytes ?? 0))
+            return String(localized: "integrations.transformers.runtime.installed",
+                          defaultValue: "PyTorch \(runtime.version) installed, \(size) on disk.",
+                          comment: "PyTorch runtime row when installed; placeholders are the version and disk size")
+        default:
+            let size = formatBytes(Int64(runtime.downloadBytes))
+            return String(localized: "integrations.transformers.runtime.not_installed",
+                          defaultValue: "PyTorch \(runtime.version) is not included in the app. The download is \(size).",
+                          comment: "PyTorch runtime row before download; placeholders are the version and download size")
+        }
+    }
+
+    var body: some View {
+        SectionHeader(
+            "Transformers",
+            subtitle: String(localized: "integrations.transformers.sub",
+                             defaultValue: "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced.",
+                             comment: "Subtitle for the Transformers engine section")
+        )
+
+        let runtime = vm.transformers?.runtime
+        let restartRequired = vm.transformers?.restartRequired == true
+        ListGroup {
+            Row(label: String(localized: "integrations.transformers.runtime",
+                              defaultValue: "PyTorch Runtime",
+                              comment: "Row label for the downloadable PyTorch runtime"),
+                sublabel: runtimeText,
+                warning: runtime?.state == "error" ? runtime?.error : nil) {
+                if runtime?.state == "installing" {
+                    ProgressView(value: Double(runtime?.downloadedBytes ?? 0),
+                                 total: Double(runtime?.downloadBytes ?? 0))
+                        .frame(width: 120)
+                } else if runtime?.state == "installed" {
+                    Button(String(localized: "integrations.transformers.remove",
+                                  defaultValue: "Remove",
+                                  comment: "Button that deletes the PyTorch runtime")) {
+                        Task { await vm.removeTorchRuntime(client: client) }
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(runtime?.active == true)
+                    .help(runtime?.active == true
+                          ? String(localized: "integrations.transformers.remove.in_use",
+                                   defaultValue: "The server is using it. Turn off the engine and restart the server to remove it.",
+                                   comment: "Tooltip on the disabled Remove button while the server uses the PyTorch runtime")
+                          : "")
+                } else if vm.transformers?.torchVersion == nil {
+                    Button(String(localized: "integrations.transformers.download",
+                                  defaultValue: "Download",
+                                  comment: "Button that downloads the PyTorch runtime")) {
+                        Task { await vm.downloadTorchRuntime(client: client) }
+                    }
+                    .buttonStyle(.omlx(.primary, size: .small))
+                }
+            }
+
+            Row(label: String(localized: "integrations.transformers.enabled",
+                              defaultValue: "Enable Transformers Engine",
+                              comment: "Row label for the Transformers engine switch"),
+                sublabel: vm.canEnableTransformersEngine
+                    ? String(localized: "integrations.transformers.enabled.sub",
+                             defaultValue: "PyTorch loads when the server starts.",
+                             comment: "Sublabel for the Transformers engine switch")
+                    : String(localized: "integrations.transformers.enabled.needs_runtime",
+                             defaultValue: "Download the PyTorch runtime first.",
+                             comment: "Sublabel for the Transformers engine switch before the runtime is downloaded"),
+                warning: restartRequired
+                    ? String(localized: "integrations.transformers.restart_notice",
+                             defaultValue: "Restart the server to apply this change.",
+                             comment: "Warning after the Transformers engine switch or runtime changes")
+                    : nil) {
+                HStack(spacing: 7) {
+                    if restartRequired {
+                        Button(String(localized: "integrations.transformers.restart",
+                                      defaultValue: "Restart Server",
+                                      comment: "Button that restarts the server to apply the Transformers engine switch")) {
+                            Task { await vm.restartServer(services: services, client: client) }
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                    }
+                    RowSwitch(isOn: vm.bind($vm.transformersEngineEnabled, save: {
+                        Task { await vm.save(.transformersEngineEnabled, client: client) }
+                    }))
+                    .disabled(!vm.canEnableTransformersEngine)
+                }
+            }
+
+            LatestTransformersRows(vm: vm, client: client)
+        }
+        .task { await vm.loadLatestTransformersOnPyPI(client: client) }
+    }
+}
+
+private struct LatestTransformersRows: View {
+    @Bindable var vm: IntegrationsScreenVM
+    let client: OMLXClient
+
+    @Environment(AppServices.self) private var services
+
+    private var latestText: String {
+        guard let latest = vm.transformers?.latest else { return "" }
+        if latest.state == "installing" {
+            if latest.downloadBytes > 0, latest.downloadedBytes >= latest.downloadBytes {
+                return String(localized: "integrations.transformers.latest.checking",
+                              defaultValue: "Checking that oMLX starts with it…",
+                              comment: "Latest transformers row while the downloaded packages are import-checked")
+            }
+            let done = formatBytes(Int64(latest.downloadedBytes))
+            let total = formatBytes(Int64(latest.downloadBytes))
+            return String(localized: "integrations.transformers.runtime.downloading",
+                          defaultValue: "Downloading \(done) of \(total)…",
+                          comment: "PyTorch runtime download progress; placeholders are downloaded and total sizes")
+        }
+        var parts = [String(localized: "integrations.transformers.latest.bundled",
+                            defaultValue: "Bundled \(latest.bundledVersion ?? "")",
+                            comment: "Latest transformers row: the transformers version the app ships")]
+        if let version = latest.version {
+            parts.append(String(localized: "integrations.transformers.latest.downloaded",
+                                defaultValue: "downloaded \(version)",
+                                comment: "Latest transformers row: the downloaded transformers version"))
+        }
+        if let pypi = vm.latestTransformersOnPyPI {
+            parts.append(String(localized: "integrations.transformers.latest.pypi",
+                                defaultValue: "latest on PyPI \(pypi.version)",
+                                comment: "Latest transformers row: the newest transformers release on PyPI"))
+        }
+        if !latest.packages.isEmpty {
+            let packages = latest.packages.joined(separator: ", ")
+            parts.append(String(localized: "integrations.transformers.latest.packages",
+                                defaultValue: "with \(packages)",
+                                comment: "Latest transformers row: dependencies downloaded with it"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let latest = vm.transformers?.latest
+        let inUse = latest?.state == "installed" && latest?.version == latest?.activeVersion
+        let pypi = vm.latestTransformersOnPyPI
+        let failure = latest?.failure ?? ""
+        Row(label: String(localized: "integrations.transformers.latest",
+                          defaultValue: "Latest Transformers",
+                          comment: "Row label for the downloadable newer transformers"),
+            sublabel: latestText,
+            warning: failure.isEmpty ? latest?.error : failure) {
+            if latest?.state == "installing" {
+                ProgressView(value: Double(latest?.downloadedBytes ?? 0),
+                             total: Double(max(latest?.downloadBytes ?? 0, 1)))
+                    .frame(width: 120)
+            } else {
+                HStack(spacing: 7) {
+                    if let pypi, pypi.newer, pypi.version != latest?.version {
+                        Button(String(localized: "integrations.transformers.latest.download",
+                                      defaultValue: "Download Latest",
+                                      comment: "Button that downloads the newest transformers from PyPI")) {
+                            Task { await vm.downloadLatestTransformers(client: client) }
+                        }
+                        .buttonStyle(.omlx(.primary, size: .small))
+                    }
+                    if latest?.state == "installed" {
+                        Button(String(localized: "integrations.transformers.remove",
+                                      defaultValue: "Remove",
+                                      comment: "Button that deletes the PyTorch runtime")) {
+                            Task { await vm.removeLatestTransformers(client: client) }
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                        .disabled(inUse)
+                        .help(inUse
+                              ? String(localized: "integrations.transformers.latest.in_use",
+                                       defaultValue: "The server is using it. Turn it off and restart the server to remove it.",
+                                       comment: "Tooltip on the disabled Remove button while the server uses the downloaded transformers")
+                              : "")
+                    }
+                }
+            }
+        }
+
+        Row(label: String(localized: "integrations.transformers.latest.enabled",
+                          defaultValue: "Use Latest Transformers",
+                          comment: "Row label for the switch that puts the downloaded transformers in front of the bundled one"),
+            sublabel: vm.canEnableLatestTransformers
+                ? nil
+                : String(localized: "integrations.transformers.latest.needs_download",
+                         defaultValue: "Download a newer transformers first.",
+                         comment: "Sublabel for the latest transformers switch before a download"),
+            warning: String(localized: "integrations.transformers.latest.warning",
+                            defaultValue: "Experimental. Also used by MLX models. Restart required.",
+                            comment: "Warning under the latest transformers switch"),
+            isLast: true) {
+            HStack(spacing: 7) {
+                if latest?.restartRequired == true {
+                    Button(String(localized: "integrations.transformers.restart",
+                                  defaultValue: "Restart Server",
+                                  comment: "Button that restarts the server to apply the Transformers engine switch")) {
+                        Task { await vm.restartServer(services: services, client: client) }
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                }
+                RowSwitch(isOn: vm.bind($vm.latestTransformersEnabled, save: {
+                    Task { await vm.save(.latestTransformersEnabled, client: client) }
+                }))
+                .disabled(!vm.canEnableLatestTransformers)
+            }
         }
     }
 }

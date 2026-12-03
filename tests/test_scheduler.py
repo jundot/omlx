@@ -4338,7 +4338,7 @@ class TestSchedulerRotatingBlockAlignment:
             config=SchedulerConfig(paged_cache_block_size=256),
         )
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
 
         # window_size=128 is below _ROTATING_BLOCK_SIZE_MIN (512),
         # so it gets rounded up to 512 (smallest multiple of 128 >= 512).
@@ -4369,7 +4369,7 @@ class TestSchedulerRotatingBlockAlignment:
             config=SchedulerConfig(paged_cache_block_size=256),
         )
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
 
         # PoolingCache models (DeepSeek V4 family) target 2048 so prefill
         # chunks reach the regime where the native prefill kernels pay off.
@@ -4406,7 +4406,7 @@ class TestSchedulerRotatingBlockAlignment:
         scheduler = self._mimo_scheduler(mock_tokenizer)
         scheduler._qwen35_prefill_floor = floor
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
         assert scheduler.config.paged_cache_block_size == expected
 
     @pytest.mark.parametrize(
@@ -4452,7 +4452,7 @@ class TestSchedulerRotatingBlockAlignment:
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
 
         with pytest.raises(ValueError):
-            scheduler._align_block_size_with_rotating_window()
+            scheduler._align_paged_cache_block_size()
 
     def test_cleanup_finished_always_calls_remove_for_mapped_uid(
         self, mock_model, mock_tokenizer

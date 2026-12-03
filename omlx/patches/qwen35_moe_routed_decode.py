@@ -36,10 +36,10 @@ dependent launches instead of four. Other shapes run the softmax and top-k
 as their own launch (``qwen35_moe_router.softmax_topk_row``).
 
 The result is bit-identical to the composed path. The quantized dot products
-reuse the MLX 0.32.4 transcription in ``moe_verify_gather`` (4, 5, 6 and
-8 bits; group size 32, 64 or 128), one instantiation per weight format. MLX
+reuse the MLX 0.32.4 transcription in ``moe_verify_gather`` (3, 4, 5, 6
+and 8 bits; group size 32, 64 or 128), one instantiation per weight format. MLX
 picks ``qmv_fast`` when K is a multiple of its kernel block
-(512 for 4/5-bit, 256 for 6/8-bit weights) and ``qmv`` otherwise. Gathered
+(512 for 3/4/5-bit, 256 for 6/8-bit weights) and ``qmv`` otherwise. Gathered
 expert projections also require N % 8 == 0; shared projections do not.
 Routed experts are taken where gate+up takes ``qmv_fast``: one bf16 or fp16
 token, top-k 8 or 10, affine experts with scales in the activation dtype
@@ -87,7 +87,7 @@ import mlx.nn as nn
 import numpy as np
 
 from .module_cache import cached_per_module
-from .moe_verify_gather import _BITS, _GROUP_SIZES, qmv_fast_layout
+from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
 from .qwen35_moe_router import (
     TOPK_HEADER,
@@ -108,6 +108,7 @@ logger = logging.getLogger(__name__)
 
 # Top-k widths whose k-sum order in the combine matches MLX's reduction.
 TOP_KS = (8, 10)
+_BITS = (3, 4, 5, 6, 8)
 _GATE_UP_ROWS = 2  # gate rows (and as many up rows) per simdgroup
 _GATE_UP_SIMDGROUPS = 2
 _DOWN_ROWS = 4  # down rows per simdgroup unless tuned by window width

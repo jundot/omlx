@@ -246,6 +246,7 @@ from .exceptions import (
     SchedulerQueueFullError,
 )
 from .model_settings import (
+    ModelSettings,
     forced_ct_keys,
     merge_chat_template_request_kwargs,
     specprefill_draft,
@@ -1266,18 +1267,34 @@ async def prefill_memory_exceeded_handler(
     return JSONResponse(status_code=status_code, content=content)
 
 
+def _metal_compiler_daemon_down(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if "MTLCompilerService" in str(exc):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: FastAPIRequest, exc: Exception):
     """Log unhandled exceptions as 500 errors."""
+    status_code, message = 500, "Internal server error"
+    if _metal_compiler_daemon_down(exc):
+        status_code = 503
+        message = (
+            "Apple's Metal shader compiler service is unreachable; "
+            "restart the oMLX server, and restart the Mac if it recurs."
+        )
     logger.error(
-        "%s %s → 500 (unhandled): %s",
+        "%s %s → %d (unhandled): %s",
         request.method,
         request.url.path,
+        status_code,
         exc,
         exc_info=exc,
     )
-    content = _error_body_for(request, "Internal server error", 500)
-    return JSONResponse(status_code=500, content=content)
+    content = _error_body_for(request, message, status_code)
+    return JSONResponse(status_code=status_code, content=content)
 
 
 _TEXTUAL_BODY_CONTENT_TYPES = (
@@ -1912,6 +1929,20 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
     return engine
 
 
+def _resolve_max_tokens(
+    req_max_tokens: int | None,
+    model_settings: ModelSettings | None,
+    ocr_defaults: dict | None,
+) -> int:
+    if req_max_tokens is not None:
+        return req_max_tokens
+    if model_settings is not None and model_settings.max_tokens is not None:
+        return model_settings.max_tokens
+    if ocr_defaults and "max_tokens" in ocr_defaults:
+        return ocr_defaults["max_tokens"]
+    return _server_state.sampling.max_tokens
+
+
 def get_sampling_params(
     req_temperature: float | None,
     req_top_p: float | None,
@@ -2040,16 +2071,7 @@ def get_sampling_params(
     else:
         frequency_penalty = 0.0
 
-    # Max tokens is an output length cap, not a sampling knob. Honor request
-    # bounds even when force_sampling pins token-selection parameters.
-    if req_max_tokens is not None:
-        max_tokens = req_max_tokens
-    elif model_settings and model_settings.max_tokens is not None:
-        max_tokens = model_settings.max_tokens
-    elif ocr_defaults and "max_tokens" in ocr_defaults:
-        max_tokens = ocr_defaults["max_tokens"]
-    else:
-        max_tokens = global_sampling.max_tokens
+    max_tokens = _resolve_max_tokens(req_max_tokens, model_settings, ocr_defaults)
 
     # XTC probability: request > default (0.0 = disabled)
     xtc_probability = req_xtc_probability if req_xtc_probability is not None else 0.0
@@ -4052,8 +4074,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         m["reasoning_levels"] = reasoning_levels(m)
         source_model_id = m.get("source_model_id") or model_id
 
-        # Resolve effective max_tokens: model setting > global default
-        max_tokens = _server_state.sampling.max_tokens
+        ms = None
         if _server_state.settings_manager:
             sm = _server_state.settings_manager
             if hasattr(sm, "get_settings_for_request"):
@@ -4068,12 +4089,12 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
                 m["model_alias"] = base_ms.model_alias
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
-            if ms and ms.max_tokens is not None:
-                max_tokens = ms.max_tokens
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
-        m["max_tokens"] = max_tokens
+        m["max_tokens"] = _resolve_max_tokens(
+            None, ms, _get_ocr_defaults(source_model_id)
+        )
     return status
 
 
@@ -4692,6 +4713,17 @@ async def create_completion(
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
+    unsupported = [
+        name
+        for name, value in (("logprobs", request.logprobs), ("echo", request.echo))
+        if value
+    ]
+    if unsupported:
+        names = " and ".join(unsupported)
+        raise InvalidRequestError(
+            f"{names} not supported on /v1/completions; use /v1/chat/completions "
+            "for logprobs or drop the flag."
+        )
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -5523,6 +5555,9 @@ async def create_chat_completion(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -6601,6 +6636,8 @@ def _nonstream_recovery_text(
     output: GenerationOutput,
     tokenizer: object,
     tools: object,
+    *,
+    start_in_thinking: bool,
 ) -> tuple[str | None, bool]:
     """Return (recovered answer, withheld_payload).
 
@@ -6619,6 +6656,7 @@ def _nonstream_recovery_text(
     _, generated = extract_thinking(
         output.text or "",
         truncated=output.finish_reason == "length",
+        start_in_thinking=start_in_thinking,
         leading_only=leading_thinking_only(tokenizer),
     )
     probe = ToolCallStreamFilter(tokenizer, tools=tools)
@@ -8352,6 +8390,9 @@ async def create_anthropic_message(
                     output,
                     engine.tokenizer,
                     internal_tools,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -9181,6 +9222,9 @@ async def create_response(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
