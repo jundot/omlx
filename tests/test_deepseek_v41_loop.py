@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import struct
 from dataclasses import replace
 from pathlib import Path
@@ -50,20 +52,15 @@ from omlx.patches.deepseek_v41.model import Model
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection
 from omlx.request import Request, SamplingParams
 
-# Real extracted adapters synced for studio / local verification (skipped if absent).
-_REAL_ADAPTER_CANDIDATES = (
-    Path("/Users/homecorpstudio/ple-remote/wt-dsv41loop-m3u/adapters"),
-    Path(
-        "/Users/bearzi/handoffs/omlx-quant-plugins-2026-11-15/studies/"
-        "dsv41-loop-eval/adapter-r5a-000300/adapters"
-    ),
-)
 
-
+# Optional path to real extracted adapters for local verification (skipped if unset).
 def _find_real_adapters_dir() -> Path | None:
-    for p in _REAL_ADAPTER_CANDIDATES:
-        if (p / "r5a-000300" / "loop.json").is_file():
-            return p
+    raw = os.environ.get("DSV41_LOOP_ADAPTERS_DIR")
+    if not raw:
+        return None
+    p = Path(raw)
+    if (p / "r5a-000300" / "loop.json").is_file():
+        return p
     return None
 
 
@@ -3751,3 +3748,1167 @@ def test_language_extra_cache_ratio_and_ced_skip_clears_extra_rings(tmp_path):
     assert cache[5].has_pending()
     assert cache[10][1] is not None and cache[10][1].shape[1] == 0
     assert cache[11][1] is not None and cache[11][1].shape[1] == 0
+
+
+# ── Fused decode with active LoRA, skip_shared MoE, and 429238004 review polish ──
+
+
+def _build_affine_loop_model(cfg: ModelConfig, seed: int = 5151) -> LanguageModel:
+    """Build an affine-quantized LanguageModel passing decode_fused.supported()."""
+    model = LanguageModel(cfg)
+    load_reference_weights(model, seed=seed, scale=0.03)
+    fp32_keys = ("hc_", "attn_sink", "gate.bias", "compressor.")
+    retyped = []
+    for name, value in tree_flatten(model.parameters()):
+        dt = mx.float32 if any(k in name for k in fp32_keys) else mx.bfloat16
+        retyped.append((name, value.astype(dt)))
+    model.load_weights(retyped, strict=True)
+    bits_map = {
+        "wq_a": 8,
+        "wkv": 4,
+        "wq_b": 4,
+        "wo_b": 6,
+        "w1": 2,
+        "w3": 2,
+        "w2": 3,
+        "shared": 8,
+    }
+    for layer in model.layers:
+        att, ffn = layer.attn, layer.ffn
+        for name in ("wq_a", "wkv", "wq_b", "wo_b"):
+            b = bits_map[name]
+            p, s, bi = mx.quantize(
+                getattr(att, name).weight.astype(mx.bfloat16), group_size=64, bits=b
+            )
+            setattr(
+                att,
+                name,
+                QuantizedProjection(p, s, b, "affine", biases=bi, group_size=64),
+            )
+        p_woa, s_woa = mx.quantize(
+            att.wo_a.weight.astype(mx.bfloat16), group_size=32, bits=8, mode="mxfp8"
+        )[:2]
+        att.wo_a.weight = mx.dequantize(
+            p_woa, s_woa, None, group_size=32, bits=8, mode="mxfp8", dtype=mx.bfloat16
+        )
+        for name in ("w1", "w2", "w3"):
+            be = bits_map[name]
+            pe, se, bie = mx.quantize(
+                getattr(ffn.experts, name).weight.astype(mx.bfloat16),
+                group_size=64,
+                bits=be,
+            )
+            setattr(
+                ffn.experts,
+                name,
+                QuantizedProjection(pe, se, be, "affine", biases=bie, group_size=64),
+            )
+            bs = bits_map["shared"]
+            ps, ss, bis = mx.quantize(
+                getattr(ffn.shared_experts, name).weight.astype(mx.bfloat16),
+                group_size=64,
+                bits=bs,
+            )
+            setattr(
+                ffn.shared_experts,
+                name,
+                QuantizedProjection(ps, ss, bs, "affine", biases=bis, group_size=64),
+            )
+    mx.eval(model.parameters())
+    return model
+
+
+def _make_site_adapter(
+    cfg: ModelConfig,
+    sites: set[str],
+    *,
+    rank: int = 8,
+    scale: float = 2.0,
+    rounding: str = "trainer",
+    seed: int = 123,
+) -> SideAdapter:
+    rng = np.random.default_rng(seed)
+
+    def pair2d(in_d: int, out_d: int) -> LoraPair:
+        return LoraPair.create(
+            mx.array(rng.standard_normal((in_d, rank)).astype(np.float32) * 0.05),
+            mx.array(rng.standard_normal((rank, out_d)).astype(np.float32) * 0.05),
+            scale,
+            rounding,
+        )
+
+    q_out = cfg.n_heads * cfg.head_dim
+    g_in = q_out // cfg.o_groups
+    o_in = cfg.o_groups * cfg.o_lora_rank
+    kwargs: dict[str, LoraPair] = {}
+    if "q" in sites:
+        kwargs["q"] = pair2d(cfg.dim, cfg.q_lora_rank)
+    if "kv" in sites:
+        kwargs["kv"] = pair2d(cfg.dim, cfg.head_dim)
+    if "qb" in sites:
+        kwargs["qb"] = pair2d(cfg.q_lora_rank, q_out)
+    if "oa" in sites:
+        kwargs["oa"] = LoraPair.create(
+            mx.array(
+                rng.standard_normal((cfg.o_groups, g_in, rank)).astype(np.float32)
+                * 0.05
+            ),
+            mx.array(
+                rng.standard_normal((cfg.o_groups, rank, cfg.o_lora_rank)).astype(
+                    np.float32
+                )
+                * 0.05
+            ),
+            scale,
+            rounding,
+        )
+    if "o" in sites:
+        kwargs["o"] = pair2d(o_in, cfg.dim)
+    if "sh1" in sites:
+        kwargs["sh1"] = pair2d(cfg.dim, cfg.moe_inter_dim)
+    if "sh3" in sites:
+        kwargs["sh3"] = pair2d(cfg.dim, cfg.moe_inter_dim)
+    if "sh2" in sites:
+        kwargs["sh2"] = pair2d(cfg.moe_inter_dim, cfg.dim)
+    return SideAdapter(**kwargs)
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="fused decode kernels are Metal-only"
+)
+@pytest.mark.parametrize("fmt", ["mxfp", "affine"])
+@pytest.mark.parametrize("tiles", [False, True])
+def test_fused_decode_moe_skip_shared_matches_routed_sum(fmt, tiles):
+    """skip_shared=True returns exact FP32 routed sum without running the shared expert."""
+    from omlx.patches.deepseek_v41 import decode_moe
+
+    cfg = _loop_config(quantized_shapes=True)
+    model = (
+        _build_quantized_loop_model(cfg, seed=801)
+        if fmt == "mxfp"
+        else _build_affine_loop_model(cfg, seed=802)
+    )
+    moe = model.layers[6].ffn
+    rng = np.random.default_rng(803)
+    x = mx.array(rng.standard_normal((1, 1, cfg.dim)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    mx.eval(x)
+
+    if tiles:
+        full_out, full_idx, full_w = decode_moe.fused_decode_moe_nb(
+            moe, x.reshape(1, -1), cfg, mma=True, skip_shared=False
+        )
+        routed_fp32, r_idx, r_w = decode_moe.fused_decode_moe_nb(
+            moe, x.reshape(1, -1), cfg, mma=True, skip_shared=True
+        )
+        full_out = full_out.reshape(-1)
+        routed_fp32 = routed_fp32.reshape(-1)
+    else:
+        full_out, full_idx, full_w = decode_moe.fused_decode_moe(
+            moe, x, cfg, skip_shared=False
+        )
+        routed_fp32, r_idx, r_w = decode_moe.fused_decode_moe(
+            moe, x, cfg, skip_shared=True
+        )
+        full_out = full_out.reshape(-1)
+        routed_fp32 = routed_fp32.reshape(-1)
+
+    assert routed_fp32.dtype == mx.float32
+    assert mx.array_equal(full_idx, r_idx).item()
+    assert mx.array_equal(full_w, r_w).item()
+
+    # Recompute shared expert via unfused Expert and verify combine matches full_out
+    shared_out = moe.shared_experts(x).reshape(-1)
+    combined = (routed_fp32 + shared_out.astype(mx.float32)).astype(mx.bfloat16)
+    mx.eval(full_out, combined)
+    ref = np.asarray(full_out.astype(mx.float32))
+    got = np.asarray(combined.astype(mx.float32))
+    rel = float(np.max(np.abs(got - ref)) / max(float(np.max(np.abs(ref))), 1e-6))
+    assert rel < 0.02, f"skip_shared combine mismatch: rel={rel}"
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="fused decode kernels are Metal-only"
+)
+@pytest.mark.parametrize(
+    "sites",
+    [
+        {"q"},
+        {"kv"},
+        {"q", "kv"},
+        {"qb"},
+        {"oa"},
+        {"o"},
+        {"oa", "o"},
+        {"q", "kv", "qb", "oa", "o"},  # attention-only -> has_shared=False!
+        {"sh1"},
+        {"sh3"},
+        {"sh1", "sh3"},
+        {"sh2"},
+        {"sh1", "sh2"},
+        {"q", "kv", "qb", "oa", "o", "sh1", "sh3", "sh2"},
+    ],
+)
+@pytest.mark.parametrize("rounding", ["trainer", "sushi"])
+def test_fused_decode_block_with_adapter_matches_unfused_every_site(
+    monkeypatch, sites, rounding
+):
+    """Fused decode_block runs with every LoRA site subset and matches unfused Block."""
+    from omlx.patches.deepseek_v41 import decode_moe
+
+    cfg = _loop_config(quantized_shapes=True)
+    model = _build_quantized_loop_model(cfg, seed=811)
+    blk = model.layers[6]
+    assert decode_fused.supported(blk, cfg)
+    adapter = _make_site_adapter(
+        cfg, sites, rank=8, scale=1.5 if rounding == "sushi" else 2.0, rounding=rounding
+    )
+
+    # Prefill to populate window + compressed caches
+    c_unfused = model.make_cache()
+    c_fused = model.make_cache()
+    c_base = model.make_cache()
+    prompt = mx.array([[3, 5, 7, 11, 13, 17, 19]])
+    for c in (c_unfused, c_fused, c_base):
+        mx.eval(model(prompt, cache=c))
+
+    rng = np.random.default_rng(812)
+    h = mx.array(
+        rng.standard_normal((1, 1, cfg.hc_mult, cfg.dim)).astype(np.float32) * 0.5
+    ).astype(mx.bfloat16)
+    pre = mx.array(rng.uniform(0.1, 0.5, (1, 1, cfg.hc_mult)).astype(np.float32))
+    shared_u = {
+        "kv": c_unfused[5][2],
+        "index_k": c_unfused[5][3],
+        "idx": mx.array([[[0, 1, 2]]], mx.int32),
+        "candidates": mx.array([[[0, 1]]], mx.int32),
+    }
+    shared_f = {
+        "kv": c_fused[5][2],
+        "index_k": c_fused[5][3],
+        "idx": mx.array([[[0, 1, 2]]], mx.int32),
+        "candidates": mx.array([[[0, 1]]], mx.int32),
+    }
+    shared_b = {
+        "kv": c_base[5][2],
+        "index_k": c_base[5][3],
+        "idx": mx.array([[[0, 1, 2]]], mx.int32),
+        "candidates": mx.array([[[0, 1]]], mx.int32),
+    }
+
+    # Unfused reference (force decode_fused.supported -> False)
+    real_supported = decode_fused.supported
+    monkeypatch.setattr(decode_fused, "supported", lambda *a, **kw: False)
+    h_ref, fp_ref = blk(h, pre, c_unfused[6], shared_u, 7, None, adapter=adapter)
+    mx.eval(h_ref, fp_ref)
+    monkeypatch.setattr(decode_fused, "supported", real_supported)
+
+    # Track fused decode_block & skip_shared calls
+    calls = {"decode_block": 0, "skip_shared": []}
+    real_db = decode_fused.decode_block
+    real_moe = decode_moe.fused_decode_moe
+
+    def counted_db(*args, **kwargs):
+        calls["decode_block"] += 1
+        return real_db(*args, **kwargs)
+
+    def counted_moe(*args, **kwargs):
+        calls["skip_shared"].append(bool(kwargs.get("skip_shared", False)))
+        return real_moe(*args, **kwargs)
+
+    monkeypatch.setattr(decode_fused, "decode_block", counted_db)
+    monkeypatch.setattr(decode_moe, "fused_decode_moe", counted_moe)
+
+    h_got, fp_got = blk(h, pre, c_fused[6], shared_f, 7, None, adapter=adapter)
+    mx.eval(h_got, fp_got)
+
+    assert calls["decode_block"] == 1, "Block.__call__ bailed out of decode_fused!"
+    assert calls["skip_shared"] == [adapter.has_shared]
+
+    # Compare vs unfused Block output
+    ref_np = np.asarray(h_ref.astype(mx.float32))
+    got_np = np.asarray(h_got.astype(mx.float32))
+    rel = float(
+        np.max(np.abs(got_np - ref_np)) / max(float(np.max(np.abs(ref_np))), 1e-6)
+    )
+    assert rel < 0.03, f"sites={sorted(sites)} rounding={rounding}: rel={rel}"
+
+    # Verify adapter actually changed the fused output vs adapter=None
+    h_base, _ = blk(h, pre, c_base[6], shared_b, 7, None, adapter=None)
+    mx.eval(h_base)
+    assert not mx.array_equal(
+        h_got, h_base
+    ).item(), f"site {sites} had no effect on fused output"
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="fused decode kernels are Metal-only"
+)
+@pytest.mark.parametrize("fmt", ["mxfp", "affine"])
+@pytest.mark.parametrize("tiles", [False, True])
+def test_fused_decode_block_with_adapter_affine_and_tiles(monkeypatch, fmt, tiles):
+    """Fused decode_block with full 8-site adapter works for both MXFP/Affine and tiles=False/True."""
+    cfg = _loop_config(quantized_shapes=True)
+    model = (
+        _build_quantized_loop_model(cfg, seed=821)
+        if fmt == "mxfp"
+        else _build_affine_loop_model(cfg, seed=822)
+    )
+    blk = model.layers[6]
+    if tiles:
+        object.__setattr__(blk, "_omlx_verify_exact", True)
+    assert decode_fused.supported(blk, cfg)
+    all_sites = {"q", "kv", "qb", "oa", "o", "sh1", "sh3", "sh2"}
+    adapter = _make_site_adapter(cfg, all_sites, rank=20, scale=2.0, rounding="trainer")
+
+    c_u, c_f = model.make_cache(), model.make_cache()
+    prompt = mx.array([[3, 5, 7, 11, 13, 17, 19]])
+    mx.eval(model(prompt, cache=c_u), model(prompt, cache=c_f))
+
+    rng = np.random.default_rng(823)
+    h = mx.array(
+        rng.standard_normal((1, 1, cfg.hc_mult, cfg.dim)).astype(np.float32) * 0.5
+    ).astype(mx.bfloat16)
+    pre = mx.array(rng.uniform(0.1, 0.5, (1, 1, cfg.hc_mult)).astype(np.float32))
+    su = {
+        "kv": c_u[5][2],
+        "index_k": c_u[5][3],
+        "idx": mx.array([[[0, 1, 2]]], mx.int32),
+        "candidates": mx.array([[[0, 1]]], mx.int32),
+    }
+    sf = {
+        "kv": c_f[5][2],
+        "index_k": c_f[5][3],
+        "idx": mx.array([[[0, 1, 2]]], mx.int32),
+        "candidates": mx.array([[[0, 1]]], mx.int32),
+    }
+
+    real_sup = decode_fused.supported
+    monkeypatch.setattr(decode_fused, "supported", lambda *a, **kw: False)
+    h_ref, _ = blk(h, pre, c_u[6], su, 7, None, adapter=adapter)
+    mx.eval(h_ref)
+    monkeypatch.setattr(decode_fused, "supported", real_sup)
+
+    calls = {"decode_block": 0}
+    real_db = decode_fused.decode_block
+
+    def counted_db(*args, **kwargs):
+        calls["decode_block"] += 1
+        return real_db(*args, **kwargs)
+
+    monkeypatch.setattr(decode_fused, "decode_block", counted_db)
+
+    h_got, _ = blk(h, pre, c_f[6], sf, 7, None, adapter=adapter)
+    mx.eval(h_got)
+    assert (
+        calls["decode_block"] == 1
+    ), "affine/tiles adapted block bailed out of decode_fused!"
+    ref_np = np.asarray(h_ref.astype(mx.float32))
+    got_np = np.asarray(h_got.astype(mx.float32))
+    rel = float(
+        np.max(np.abs(got_np - ref_np)) / max(float(np.max(np.abs(ref_np))), 1e-6)
+    )
+    assert rel < 0.05, f"fmt={fmt} tiles={tiles}: rel={rel}"
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="fused decode kernels are Metal-only"
+)
+def test_fused_decode_loop_end_to_end_uses_fused_all_visits(tmp_path, monkeypatch):
+    """End-to-end looped decode uses decode_fused.decode_block on ALL visits (including adapted core & coda)."""
+    from omlx.patches.deepseek_v41.language import Block
+
+    cfg = _loop_config(quantized_shapes=True)
+    exp = _write_sushi_export(tmp_path / "fused_e2e", cfg)
+    model = _build_quantized_loop_model(cfg, seed=831)
+    assert all(decode_fused.supported(layer, cfg) for layer in model.layers)
+    plan = load_export(exp, cfg, depth=2, cd_omega=0.3, cd_ref="prev")
+    model.attach_loop(plan)
+
+    calls = {"fused": 0}
+    real_db = decode_fused.decode_block
+
+    def counted_db(*args, **kwargs):
+        calls["fused"] += 1
+        return real_db(*args, **kwargs)
+
+    monkeypatch.setattr(decode_fused, "decode_block", counted_db)
+
+    prompt = mx.array([[3, 5, 7, 11, 13, 17]])
+    c_fused = model.make_cache()
+    mx.eval(model(prompt, cache=c_fused))
+
+    # Decode 3 tokens; 10 layers + 2 extra core visits = 12 visits/token -> 36 fused calls
+    for tok in (21, 23, 25):
+        out = model(mx.array([[tok]]), cache=c_fused)
+        mx.eval(out)
+        assert bool(mx.all(mx.isfinite(out)).item())
+    assert calls["fused"] == 3 * 12
+
+    # Layer-by-layer fused vs unfused parity on an active loop step
+    c_u = model.make_cache()
+    c_f = model.make_cache()
+    mx.eval(model(prompt, cache=c_u), model(prompt, cache=c_f))
+    real_sup = decode_fused.supported
+    fused_on = [False]
+    monkeypatch.setattr(
+        decode_fused, "supported", lambda layer, c: fused_on[0] and real_sup(layer, c)
+    )
+    unfused_rec, worst = [], 0.0
+    real_block_call = Block.__call__
+
+    def layer_by_layer(self, h, pre, *args, **kwargs):
+        nonlocal worst
+        if not fused_on[0]:
+            res = real_block_call(self, h, pre, *args, **kwargs)
+            unfused_rec.append((h, pre, res))
+            return res
+        h0, pre0, (expected, _) = unfused_rec.pop(0)
+        out = real_block_call(self, h0, pre0, *args, **kwargs)
+        ref = np.asarray(expected.astype(mx.float32))
+        got = np.asarray(out[0].astype(mx.float32))
+        worst = max(
+            worst, float(np.abs(got - ref).max() / max(float(np.abs(ref).max()), 1e-6))
+        )
+        return out
+
+    monkeypatch.setattr(Block, "__call__", layer_by_layer)
+    for tok in (21, 23, 25):
+        for fused_on[0], cache in ((False, c_u), (True, c_f)):
+            mx.eval(model(mx.array([[tok]]), cache=cache))
+        assert not unfused_rec
+    assert worst < 0.03, worst
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="Metal LoRA decode helpers require GPU"
+)
+@pytest.mark.parametrize("rounding", ["trainer", "sushi"])
+@pytest.mark.parametrize("scale", [2.0, 1.5])
+@pytest.mark.parametrize("rank", [8, 16, 40])
+def test_metal_lora_decode_helpers_parity(rounding, scale, rank):
+    """Metal fused LoRA decode helpers match MLX reference across ranks, scales, and rounding."""
+    from omlx.patches.deepseek_v41.activation import rope_activation
+    from omlx.patches.deepseek_v41.loop import (
+        lora_decode_add_fp32,
+        lora_decode_grouped_aq,
+        lora_decode_pair,
+        lora_decode_rope,
+        lora_decode_single,
+        lora_decode_swiglu_aq,
+    )
+    from omlx.patches.deepseek_v41.quantization import quantize_activation
+
+    rng = np.random.default_rng(900 + rank)
+    dim, d1, d2, hd, rd, og, gin, ol, inter = 512, 256, 128, 256, 64, 4, 256, 128, 256
+    nq = 2 * hd
+
+    def bf16(shape):
+        return mx.array(rng.standard_normal(shape).astype(np.float32)).astype(
+            mx.bfloat16
+        )
+
+    def pair(i, o):
+        return LoraPair.create(
+            mx.array(rng.standard_normal((i, rank)).astype(np.float32) * 0.03),
+            mx.array(rng.standard_normal((rank, o)).astype(np.float32) * 0.03),
+            scale,
+            rounding,
+        )
+
+    x, y1, y2 = bf16((dim,)), bf16((d1,)), bf16((d2,))
+    p1, p2 = pair(dim, d1), pair(dim, d2)
+    # 1. Single
+    got_s = lora_decode_single(x, y1, p1)
+    ref_s = apply_lora(x.reshape(1, dim), y1.reshape(1, d1), p1).reshape(-1)
+    mx.eval(got_s, ref_s)
+    np.testing.assert_allclose(
+        np.asarray(got_s.astype(mx.float32)),
+        np.asarray(ref_s.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+    # 2. Pair (both, left-only, right-only)
+    g1, g2 = lora_decode_pair(x, y1, p1, y2, p2)
+    r2 = apply_lora(x.reshape(1, dim), y2.reshape(1, d2), p2).reshape(-1)
+    mx.eval(g1, g2, r2)
+    np.testing.assert_allclose(
+        np.asarray(g1.astype(mx.float32)),
+        np.asarray(ref_s.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(g2.astype(mx.float32)),
+        np.asarray(r2.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    g1_only, g2_pass = lora_decode_pair(x, y1, p1, y2, None)
+    assert mx.array_equal(g2_pass, y2).item()
+    g1_pass, g2_only = lora_decode_pair(x, y1, None, y2, p2)
+    assert mx.array_equal(g1_pass, y1).item()
+
+    # 3. RoPE fused
+    qr, yqb = bf16((d1,)), bf16((nq,))
+    pqb = pair(d1, nq)
+    cos = mx.array(np.cos(rng.uniform(-3, 3, (rd // 2,))).astype(np.float32))
+    sin = mx.array(np.sin(rng.uniform(-3, 3, (rd // 2,))).astype(np.float32))
+    got_r = lora_decode_rope(qr, yqb, pqb, cos, sin, hd, rd)
+    ref_qb = apply_lora(qr.reshape(1, d1), yqb.reshape(1, nq), pqb)
+    ref_r = rope_activation(ref_qb.reshape(1, 1, 2, hd), cos[None], sin[None]).reshape(
+        -1
+    )
+    mx.eval(got_r, ref_r)
+    np.testing.assert_allclose(
+        np.asarray(got_r.astype(mx.float32)),
+        np.asarray(ref_r.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+    # 4. Grouped wo_a + act_quant (both fp32 and bf16 aq_dtype)
+    xo, yo = bf16((og * gin,)), bf16((og * ol,))
+    poa = LoraPair.create(
+        mx.array(rng.standard_normal((og, gin, rank)).astype(np.float32) * 0.03),
+        mx.array(rng.standard_normal((og, rank, ol)).astype(np.float32) * 0.03),
+        scale,
+        rounding,
+    )
+    for aq_dt in (mx.float32, mx.bfloat16):
+        y_raw, yq = lora_decode_grouped_aq(xo, yo, poa, aq_dt)
+        ref_y = apply_lora(
+            xo.reshape(1, 1, og, gin), yo.reshape(1, 1, og, ol), poa
+        ).reshape(-1)
+        ref_yq = quantize_activation(ref_y.reshape(1, -1)).reshape(-1).astype(aq_dt)
+        mx.eval(y_raw, yq, ref_y, ref_yq)
+        assert y_raw.dtype == mx.bfloat16 and yq.dtype == aq_dt
+        np.testing.assert_allclose(
+            np.asarray(y_raw.astype(mx.float32)),
+            np.asarray(ref_y.astype(mx.float32)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(yq.astype(mx.float32)),
+            np.asarray(ref_yq.astype(mx.float32)),
+            rtol=0.1,
+            atol=0.1,
+        )
+
+    # 5. SwiGLU + act_quant (all 4 combinations of sh1/sh3 presence)
+    gb, ub = bf16((inter,)), bf16((inter,))
+    psh1, psh3 = pair(dim, inter), pair(dim, inter)
+    for s1, s3 in ((psh1, psh3), (psh1, None), (None, psh3), (None, None)):
+        mid_g, midq_g = lora_decode_swiglu_aq(x, gb, ub, s1, s3, 7.0, mx.float32)
+        g_ref = (
+            apply_lora(x.reshape(1, dim), gb.reshape(1, inter), s1).reshape(-1)
+            if s1
+            else gb
+        )
+        u_ref = (
+            apply_lora(x.reshape(1, dim), ub.reshape(1, inter), s3).reshape(-1)
+            if s3
+            else ub
+        )
+        gf = mx.minimum(g_ref.astype(mx.float32), 7.0)
+        uf = mx.clip(u_ref.astype(mx.float32), -7.0, 7.0)
+        mid_ref = (
+            (mx.nn.silu(gf) * uf).astype(mx.bfloat16)
+            if hasattr(mx, "nn")
+            else (gf * mx.sigmoid(gf) * uf).astype(mx.bfloat16)
+        )
+        midq_ref = (
+            quantize_activation(mid_ref.reshape(1, -1)).reshape(-1).astype(mx.float32)
+        )
+        mx.eval(mid_g, midq_g, mid_ref, midq_ref)
+        assert mid_g.dtype == mx.bfloat16 and midq_g.dtype == mx.float32
+        np.testing.assert_allclose(
+            np.asarray(mid_g.astype(mx.float32)),
+            np.asarray(mid_ref.astype(mx.float32)),
+            rtol=3e-2,
+            atol=3e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(midq_g.astype(mx.float32)),
+            np.asarray(midq_ref.astype(mx.float32)),
+            rtol=0.1,
+            atol=0.1,
+        )
+        # Verify act_quant actually ran (not raw mid_g pass-through)
+        assert not mx.array_equal(
+            midq_g, mid_g.astype(mx.float32)
+        ).item(), "midq must be FP8 act-quantized, not raw mid"
+
+    # 6. sh2 + fused FP32 routed add
+    mid_in, sh_b = bf16((inter,)), bf16((dim,))
+    psh2 = pair(inter, dim)
+    routed_fp32 = mx.array(rng.standard_normal((dim,)).astype(np.float32))
+    got_add = lora_decode_add_fp32(mid_in, sh_b, psh2, routed_fp32)
+    ref_sh = apply_lora(mid_in.reshape(1, inter), sh_b.reshape(1, dim), psh2).reshape(
+        -1
+    )
+    ref_add = (routed_fp32 + ref_sh.astype(mx.float32)).astype(mx.bfloat16)
+    mx.eval(got_add, ref_add)
+    np.testing.assert_allclose(
+        np.asarray(got_add.astype(mx.float32)),
+        np.asarray(ref_add.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+
+def test_vlm_start_forwards_raw_loopcd_settings(tmp_path, monkeypatch):
+    """429238004 Review Finding 1 (LOW): VLMBatchedEngine.start forwards raw loopcd_omega / loopcd_ref."""
+    import asyncio
+
+    from omlx.engine.vlm import VLMBatchedEngine
+    from omlx.patches.deepseek_v41 import loading as v41_loading
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
+    eng = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    eng._loaded = False
+    eng._model_name = str(tmp_path)
+    eng._trust_remote_code = False
+    eng._model_settings = SimpleNamespace(
+        loop_adapter="/e",
+        loop_depth=2,
+        loopcd_omega=True,
+        loopcd_ref=123,
+    )
+    captured = {}
+
+    def fake_load(*args, **kwargs):
+        captured.update(kwargs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(v41_loading, "load", fake_load)
+    with pytest.raises(RuntimeError, match="stop"):
+        asyncio.run(eng.start())
+    assert captured["loopcd_omega"] is True
+    assert captured["loopcd_ref"] == 123
+
+
+def test_loop_adapter_resident_bytes_non_path_returns_zero():
+    """429238004 Review Finding 2 (LOW): non-pathlike inputs return 0 instead of raising TypeError."""
+    assert loop_adapter_resident_bytes(123) == 0  # type: ignore[arg-type]
+    assert loop_adapter_resident_bytes(None) == 0  # type: ignore[arg-type]
+
+
+def test_load_and_load_export_refuse_non_path_loop_adapter(tmp_path):
+    """429238004 Review Finding 3 (LOW): non-pathlike loop_adapter raises LoopError / ValueError."""
+    from omlx.patches.deepseek_v41 import loading
+    from omlx.patches.deepseek_v41.loop import LoopError
+
+    cfg = _loop_config()
+    with pytest.raises(LoopError):
+        load_export(123, cfg)  # type: ignore[arg-type]
+    with pytest.raises(LoopError):
+        load_export(None, cfg)  # type: ignore[arg-type]
+
+    ckpt = tmp_path / "ckpt_non_path"
+    ckpt.mkdir()
+    raw_cfg = {
+        "model_type": "deepseek_v41",
+        "dim": cfg.dim,
+        "moe_inter_dim": cfg.moe_inter_dim,
+        "n_layers": cfg.n_layers,
+        "n_heads": cfg.n_heads,
+        "q_lora_rank": cfg.q_lora_rank,
+        "head_dim": cfg.head_dim,
+        "rope_head_dim": cfg.rope_head_dim,
+        "o_groups": cfg.o_groups,
+        "o_lora_rank": cfg.o_lora_rank,
+        "index_n_heads": cfg.index_n_heads,
+        "index_head_dim": cfg.index_head_dim,
+        "index_topk": cfg.index_topk,
+        "n_routed_experts": cfg.n_routed_experts,
+        "num_experts_per_tok": cfg.n_activated_experts,
+        "sliding_window": cfg.window_size,
+        "compress_ratios": list(cfg.compress_ratios),
+        "kv_source_layer_ids": list(cfg.kv_source_layers),
+        "index_source_layer_ids": list(cfg.index_source_layers),
+        "candidate_source_layer_id": cfg.candidate_source_layer,
+        "candidate_block_size": cfg.candidate_block_size,
+        "candidate_topk_blocks": cfg.candidate_topk_blocks,
+        "vocab_size": cfg.vocab_size,
+        "omlx_deepseek_v41": {
+            "version": 1,
+            "quantized_modules": {},
+            "engram_tables": {},
+        },
+    }
+    (ckpt / "config.json").write_text(json.dumps(raw_cfg))
+    (ckpt / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
+
+    for bad_adapter in (False, 123):
+        with pytest.raises(ValueError, match="loop_adapter must be a path"):
+            loading.load(ckpt, loop_adapter=bad_adapter)  # type: ignore[arg-type]
+
+
+def test_entry_weights_eval_now_false_and_429238004_mutants(tmp_path):
+    """Test EntryWeights.create(eval_now=False) + kill surviving mutants from 429238004 review."""
+    from omlx.patches.deepseek_v41.loop import (
+        ADAPTER_FORMAT_BASE,
+        LoopError,
+        _is_power_of_two_fold_scale,
+    )
+    from omlx.scheduler import Scheduler
+
+    # EntryWeights.create(..., eval_now=False)
+    ew = EntryWeights.create(
+        mx.ones((4, 32), mx.float32) * 0.1,
+        mx.ones((4, 32), mx.float32) * 0.1,
+        mx.zeros((64, 4), mx.float32),
+        mx.zeros((4, 32), mx.float32),
+        eval_now=False,
+    )
+    mx.eval(ew.gs, ew.gm, ew.a, ew.b, ew.tanh_gs)
+    assert not ew.is_zero and ew.tanh_gs is not None
+
+    # Mutant 1: negative large exponent 2**-25 must NOT fold
+    assert _is_power_of_two_fold_scale(2.0**-25) is False
+    assert _is_power_of_two_fold_scale(2.0**-10) is True
+
+    # Mutant 2: base adapter format declaring "targets" raises LoopError
+    cfg = _loop_config()
+    exp_base = _write_sushi_export(tmp_path / "base_with_targets", cfg)
+    core_cfg_path = exp_base / "core" / "adapter_config.json"
+    core_cfg = json.loads(core_cfg_path.read_text())
+    core_cfg["format"] = ADAPTER_FORMAT_BASE
+    core_cfg["targets"] = ["wq_a", "wo_b"]
+    core_cfg_path.write_text(json.dumps(core_cfg))
+    with pytest.raises(LoopError, match="must not declare targets"):
+        load_export(exp_base, cfg)
+
+    # Mutant 3: unknown key in loop.json["adapters"] raises LoopError
+    exp_unk = _write_sushi_export(tmp_path / "unknown_role", cfg)
+    lj = json.loads((exp_unk / "loop.json").read_text())
+    lj["adapters"]["extra_role"] = {}
+    (exp_unk / "loop.json").write_text(json.dumps(lj))
+    with pytest.raises(LoopError, match="unknown adapter roles"):
+        load_export(exp_unk, cfg)
+
+    # Mutant 4: attach_loop(None) detaches cleanly
+    exp_ok = _write_sushi_export(tmp_path / "ok_detach", cfg)
+    model = LanguageModel(cfg)
+    load_reference_weights(model, seed=414)
+    model.attach_loop(load_export(exp_ok, cfg, depth=2, cd_omega=0.3))
+    assert model._loop_plan is not None and model._omlx_loop_revision is not None
+    model.attach_loop(None)
+    assert model._loop_plan is None
+    assert model._loop_visits is None
+    assert model._omlx_loop_revision is None
+
+    # Mutant 5: list/tuple loop_thinking kwarg in _forward
+    model.attach_loop(load_export(exp_ok, cfg, depth=2, cd_omega=0.3))
+    c_batch = [
+        type(a).merge([a, b]) for a, b in zip(model.make_cache(), model.make_cache())
+    ]
+    out_batch = model(
+        mx.array([[3, 5], [3, 5]]), cache=c_batch, loop_thinking=[True, False]
+    )
+    mx.eval(out_batch)
+    assert not mx.array_equal(out_batch[0], out_batch[1]).item()
+
+    # Mutant 6: 1-token _do_external_prefill tags _loop_thinking on cache
+    vlm_model = Model(cfg)
+    vlm_model.language_model.attach_loop(
+        load_export(exp_ok, cfg, depth=2, cd_omega=0.3)
+    )
+    adapter = VLMModelAdapter(vlm_model)
+    sched = Scheduler.__new__(Scheduler)
+    sched.model = adapter
+    sched.config = SimpleNamespace()
+    sched._turboquant_kv_bits = None
+    sched._dflash_model = None
+    req = Request(
+        request_id="r1tok",
+        prompt="hi",
+        sampling_params=SamplingParams(max_tokens=4),
+        loop_thinking=False,
+    )
+    req.prompt_token_ids = [7]
+    cache_1tok, rem_toks = sched._do_external_prefill(req, [7], None)
+    assert rem_toks == [7]
+    assert getattr(cache_1tok[0], "_loop_thinking", True) is False
+
+
+def test_lora_decode_rope_fallback_cpu_and_small_dims():
+    """Review Finding 1 (HIGH): lora_decode_rope fallback works on CPU and non-mult32/small head_dim."""
+    from omlx.patches.deepseek_v41.language import _rope_apply
+    from omlx.patches.deepseek_v41.loop import lora_decode_rope
+
+    rng = np.random.default_rng(1601)
+    k, rank, head_dim, rope_head_dim, dout = 16, 4, 16, 4, 16
+    x = mx.array(rng.standard_normal((k,)).astype(np.float32)).astype(mx.bfloat16)
+    y = mx.array(rng.standard_normal((dout,)).astype(np.float32)).astype(mx.bfloat16)
+    pair = LoraPair.create(
+        mx.array(rng.standard_normal((k, rank)).astype(np.float32) * 0.05),
+        mx.array(rng.standard_normal((rank, dout)).astype(np.float32) * 0.05),
+        2.0,
+        "trainer",
+    )
+    angles = rng.uniform(-2.0, 2.0, (rope_head_dim // 2,)).astype(np.float32)
+    cos = mx.array(np.cos(angles))
+    sin = mx.array(np.sin(angles))
+    mx.eval(x, y, cos, sin)
+
+    ref_qb = apply_lora(x.reshape(1, k), y.reshape(1, dout), pair)
+    ref_rope = _rope_apply(
+        ref_qb.reshape(1, 1, dout // head_dim, head_dim),
+        cos.reshape(1, rope_head_dim // 2),
+        sin.reshape(1, rope_head_dim // 2),
+        False,
+    ).reshape(-1)
+    mx.eval(ref_rope)
+
+    # (a) GPU fallback (dout=16 not divisible by 32)
+    got_gpu = lora_decode_rope(x, y, pair, cos, sin, head_dim, rope_head_dim)
+    mx.eval(got_gpu)
+    assert mx.array_equal(got_gpu, ref_rope).item()
+
+    # (b) CPU device fallback (must never call Metal-only rope_activation)
+    prev_dev = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        got_cpu = lora_decode_rope(x, y, pair, cos, sin, head_dim, rope_head_dim)
+        mx.eval(got_cpu)
+        assert mx.array_equal(got_cpu, ref_rope).item()
+        # (c) rope_head_dim == 0 returns unrotated LoRA output
+        got_rd0 = lora_decode_rope(
+            x,
+            y,
+            pair,
+            mx.zeros((0,), mx.float32),
+            mx.zeros((0,), mx.float32),
+            head_dim,
+            0,
+        )
+        mx.eval(got_rd0)
+        assert mx.array_equal(got_rd0, ref_qb.reshape(-1)).item()
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="Metal kernel compile check is GPU-only"
+)
+def test_lora_decode_single_and_add_fp32_non_mult32_dout():
+    """Review Finding 2 (MEDIUM): MODE=0 and MODE=3 Metal kernels compile/run for dout % 32 != 0."""
+    from omlx.patches.deepseek_v41.loop import lora_decode_add_fp32, lora_decode_single
+
+    rng = np.random.default_rng(1602)
+    k, dout, rank = 64, 16, 4
+    x = mx.array(rng.standard_normal((k,)).astype(np.float32)).astype(mx.bfloat16)
+    y = mx.array(rng.standard_normal((dout,)).astype(np.float32)).astype(mx.bfloat16)
+    routed = mx.array(rng.standard_normal((dout,)).astype(np.float32))
+    pair = LoraPair.create(
+        mx.array(rng.standard_normal((k, rank)).astype(np.float32) * 0.05),
+        mx.array(rng.standard_normal((rank, dout)).astype(np.float32) * 0.05),
+        1.5,
+        "trainer",
+    )
+    got_s = lora_decode_single(x, y, pair)
+    ref_s = apply_lora(x.reshape(1, k), y.reshape(1, dout), pair).reshape(-1)
+    got_add = lora_decode_add_fp32(x, y, pair, routed)
+    ref_add = (routed + ref_s.astype(mx.float32)).astype(mx.bfloat16)
+    mx.eval(got_s, ref_s, got_add, ref_add)
+    np.testing.assert_allclose(
+        np.asarray(got_s.astype(mx.float32)),
+        np.asarray(ref_s.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(got_add.astype(mx.float32)),
+        np.asarray(ref_add.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+
+def test_lora_decode_fallbacks_aq_dtype_float32_and_empty():
+    """Review Finding 3 (MEDIUM): aq_dtype=float16 fallback, float32/negative-limit swiglu, empty dout=0."""
+    from omlx.patches.deepseek_v41.loop import (
+        lora_decode_add_fp32,
+        lora_decode_grouped_aq,
+        lora_decode_pair,
+        lora_decode_rope,
+        lora_decode_single,
+        lora_decode_swiglu_aq,
+    )
+
+    rng = np.random.default_rng(1603)
+    # (a) aq_dtype=mx.float16 must cleanly fall back instead of failing Metal compile
+    xo = mx.array(rng.standard_normal((2 * 32,)).astype(np.float32)).astype(mx.bfloat16)
+    yo = mx.array(rng.standard_normal((2 * 32,)).astype(np.float32)).astype(mx.bfloat16)
+    poa = LoraPair.create(
+        mx.array(rng.standard_normal((2, 32, 4)).astype(np.float32) * 0.05),
+        mx.array(rng.standard_normal((2, 4, 32)).astype(np.float32) * 0.05),
+        1.0,
+        "trainer",
+    )
+    y_raw, yq = lora_decode_grouped_aq(xo, yo, poa, mx.float16)
+    mx.eval(y_raw, yq)
+    assert y_raw.dtype == mx.bfloat16 and yq.dtype == mx.float16 and yq.shape == (64,)
+
+    x = mx.array(rng.standard_normal((32,)).astype(np.float32)).astype(mx.bfloat16)
+    gb = mx.array(rng.standard_normal((32,)).astype(np.float32)).astype(mx.bfloat16)
+    ub = mx.array(rng.standard_normal((32,)).astype(np.float32)).astype(mx.bfloat16)
+    p32 = LoraPair.create(
+        mx.array(rng.standard_normal((32, 4)).astype(np.float32) * 0.05),
+        mx.array(rng.standard_normal((4, 32)).astype(np.float32) * 0.05),
+        1.0,
+        "trainer",
+    )
+    m_f16, mq_f16 = lora_decode_swiglu_aq(x, gb, ub, p32, p32, 7.0, mx.float16)
+    mx.eval(m_f16, mq_f16)
+    assert m_f16.dtype == mx.bfloat16 and mq_f16.dtype == mx.float16
+
+    # (b) float32 swiglu fallback preserves float32, ignores negative limit, clamps positive limit
+    x_f32 = mx.zeros((32,), mx.float32)
+    g_big = mx.full((32,), 6.0, mx.float32)
+    u_big = mx.full((32,), 6.0, mx.float32)
+    mid_neg, mq_neg = lora_decode_swiglu_aq(
+        x_f32, g_big, u_big, None, None, -1.0, mx.float32
+    )
+    mid_pos, mq_pos = lora_decode_swiglu_aq(
+        x_f32, g_big, u_big, None, None, 1.0, mx.float32
+    )
+    mx.eval(mid_neg, mq_neg, mid_pos, mq_pos)
+    assert mid_neg.dtype == mx.float32 and mid_pos.dtype == mx.float32
+    expected_unclamped = float(6.0 * (1.0 / (1.0 + math.exp(-6.0))) * 6.0)
+    expected_clamped = float(1.0 * (1.0 / (1.0 + math.exp(-1.0))) * 1.0)
+    np.testing.assert_allclose(
+        np.asarray(mid_neg), expected_unclamped, rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(mid_pos), expected_clamped, rtol=1e-5, atol=1e-5
+    )
+
+    # (c) Empty dout=0 across all lora_decode_* helpers + non-fp32 cos/sin on lora_decode_rope
+    p_empty = LoraPair.create(
+        mx.zeros((32, 4), mx.float32), mx.zeros((4, 0), mx.float32), 1.0, "trainer"
+    )
+    y0 = mx.zeros((0,), mx.bfloat16)
+    r0 = mx.zeros((0,), mx.float32)
+    assert lora_decode_single(x, y0, p_empty).shape == (0,)
+    o1, o2 = lora_decode_pair(x, y0, p_empty, y0, p_empty)
+    assert o1.shape == (0,) and o2.shape == (0,)
+    # lora_decode_pair with both None returns inputs unchanged
+    p1_n, p2_n = lora_decode_pair(x, gb, None, ub, None)
+    assert p1_n is gb and p2_n is ub
+    assert lora_decode_rope(x, y0, p_empty, r0, r0, 16, 4).shape == (0,)
+    assert lora_decode_add_fp32(x, y0, p_empty, r0).shape == (0,)
+    # Empty inter=0 on lora_decode_swiglu_aq
+    m0, mq0 = lora_decode_swiglu_aq(x, y0, y0, None, None, 7.0, mx.float32)
+    assert m0.shape == (0,) and mq0.shape == (0,) and mq0.dtype == mx.float32
+    p_grp_empty = LoraPair.create(
+        mx.zeros((2, 32, 4), mx.float32),
+        mx.zeros((2, 4, 0), mx.float32),
+        1.0,
+        "trainer",
+    )
+    gr, gq = lora_decode_grouped_aq(xo, y0, p_grp_empty, mx.float32)
+    assert gr.shape == (0,) and gq.shape == (0,)
+    # Non-fp32 cos/sin falls back cleanly
+    cos_bf = mx.ones((2,), mx.bfloat16)
+    sin_bf = mx.zeros((2,), mx.bfloat16)
+    got_r_bf = lora_decode_rope(x, gb, p32, cos_bf, sin_bf, 32, 4)
+    mx.eval(got_r_bf)
+    assert got_r_bf.shape == (32,)
+
+
+def test_woa_nb_rejects_mma_false_for_bf16_and_raw():
+    """Review Finding 4 (LOW): woa_nb raises ValueError (not AssertionError) when mma=False."""
+    cfg = _loop_config(quantized_shapes=True)
+    model = _build_quantized_loop_model(cfg, seed=1604)
+    att = model.layers[6].attn
+    oq = mx.zeros((1, cfg.n_heads * cfg.head_dim), mx.float32)
+    with pytest.raises(ValueError, match="matrix tiles"):
+        decode_fused.woa_nb(att, oq, cfg, mma=False, quantize_out=False)
+    with pytest.raises(ValueError, match="matrix tiles"):
+        decode_fused.woa_nb(att, oq, cfg, mma=False, return_y=True)
+
+
+def test_lora_pair_scale_arr_is_1d():
+    """Review Finding 5 (OPT): LoraPair.scale_arr is preallocated as 1D shape (1,)."""
+    p = LoraPair.create(
+        mx.zeros((8, 4), mx.float32),
+        mx.zeros((4, 8), mx.float32),
+        scale=1.5,
+        round_mode="trainer",
+    )
+    assert p.scale_arr is not None
+    assert p.scale_arr.shape == (1,)
+    assert p.scale_arr.dtype == mx.float32
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="Metal kernel rounding check is GPU-only"
+)
+def test_metal_lora_sushi_vs_trainer_rounding_exact():
+    """Kill SUSHI->false mutants across all Metal LoRA kernels with exact BF16 half-ULP boundary."""
+    from omlx.patches.deepseek_v41.loop import (
+        lora_decode_pair,
+        lora_decode_single,
+        lora_decode_swiglu_aq,
+    )
+
+    # At y=1.0 (bf16 0x3f80), half-ULP is 2^-8 = 0.00390625.
+    # For d = 2^-8 + 1e-5 = 0.00391625:
+    # - trainer: bf16(1.0 + d) = 1.0078125 (0x3f81)
+    # - sushi:   bf16(d) = 0.00390625 -> bf16(1.0 + 0.00390625) = 1.0 (0x3f80, round-to-even)
+    d_val = np.float32(2**-8 + 1e-5)
+    k, dout = 32, 32
+    x = mx.concatenate([mx.array([1.0], mx.bfloat16), mx.zeros((k - 1,), mx.bfloat16)])
+    y = mx.ones((dout,), mx.bfloat16)
+    a = mx.concatenate(
+        [mx.ones((1, 1), mx.float32), mx.zeros((k - 1, 1), mx.float32)], axis=0
+    )
+    b = mx.full((1, dout), float(d_val), mx.float32)
+
+    p_tr = LoraPair.create(a, b, 1.0, "trainer")
+    p_su = LoraPair.create(a, b, 1.0, "sushi")
+
+    # 1) _LORA_B_SRC (single)
+    s_tr = lora_decode_single(x, y, p_tr)
+    s_su = lora_decode_single(x, y, p_su)
+    mx.eval(s_tr, s_su)
+    assert mx.all(s_tr.view(mx.uint16) == 0x3F81).item()
+    assert mx.all(s_su.view(mx.uint16) == 0x3F80).item()
+
+    # 2) _LORA_B_PAIR_SRC (both slots)
+    p1_tr, p2_tr = lora_decode_pair(x, y, p_tr, y, p_tr)
+    p1_su, p2_su = lora_decode_pair(x, y, p_su, y, p_su)
+    mx.eval(p1_tr, p2_tr, p1_su, p2_su)
+    assert mx.all(p1_tr.view(mx.uint16) == 0x3F81).item()
+    assert mx.all(p2_tr.view(mx.uint16) == 0x3F81).item()
+    assert mx.all(p1_su.view(mx.uint16) == 0x3F80).item()
+    assert mx.all(p2_su.view(mx.uint16) == 0x3F80).item()
+
+    # 3) _LORA_B_SWIGLU_AQ_SRC (both gate=sh1 and up=sh3)
+    m_tr_g, _ = lora_decode_swiglu_aq(x, y, y, p_tr, None, 0.0, mx.float32)
+    m_su_g, _ = lora_decode_swiglu_aq(x, y, y, p_su, None, 0.0, mx.float32)
+    m_tr_u, _ = lora_decode_swiglu_aq(x, y, y, None, p_tr, 0.0, mx.float32)
+    m_su_u, _ = lora_decode_swiglu_aq(x, y, y, None, p_su, 0.0, mx.float32)
+    mx.eval(m_tr_g, m_su_g, m_tr_u, m_su_u)
+    assert not mx.array_equal(m_tr_g, m_su_g).item()
+    assert not mx.array_equal(m_tr_u, m_su_u).item()
+
+    # 4) Metal SwiGLU limit > 0 vs limit < 0 (kills lim > 0.0f -> lim != 0.0f / deleted clamp)
+    g_big = mx.full((dout,), 6.0, mx.bfloat16)
+    u_big = mx.full((dout,), 6.0, mx.bfloat16)
+    m_clamped, _ = lora_decode_swiglu_aq(x, g_big, u_big, None, None, 1.0, mx.float32)
+    m_neg_lim, _ = lora_decode_swiglu_aq(x, g_big, u_big, None, None, -1.0, mx.float32)
+    mx.eval(m_clamped, m_neg_lim)
+    exp_clamped = float(1.0 * (1.0 / (1.0 + math.exp(-1.0))) * 1.0)
+    exp_unclamped = float(6.0 * (1.0 / (1.0 + math.exp(-6.0))) * 6.0)
+    np.testing.assert_allclose(
+        np.asarray(m_clamped.astype(mx.float32)), exp_clamped, rtol=2e-2, atol=2e-2
+    )
+    np.testing.assert_allclose(
+        np.asarray(m_neg_lim.astype(mx.float32)), exp_unclamped, rtol=2e-2, atol=2e-2
+    )
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="Metal address-space test is GPU-only"
+)
+def test_metal_lora_decode_small_inputs_under_8_elems():
+    """Review 73de52c6f Finding 1 (MEDIUM): Metal kernels compile/run when inputs have < 8 elements."""
+    from omlx.patches.deepseek_v41.loop import (
+        lora_decode_add_fp32,
+        lora_decode_pair,
+        lora_decode_single,
+    )
+
+    rng = np.random.default_rng(7301)
+
+    def make_p(k, r, d):
+        return LoraPair.create(
+            mx.array(rng.standard_normal((k, r)).astype(np.float32) * 0.1),
+            mx.array(rng.standard_normal((r, d)).astype(np.float32) * 0.1),
+            1.5,
+            "trainer",
+        )
+
+    # (a) k=4, r=1, dout=4 (x, a, b all < 8 elems -> constant address space in MLX)
+    x4 = mx.array(rng.standard_normal((4,)).astype(np.float32)).astype(mx.bfloat16)
+    y4 = mx.array(rng.standard_normal((4,)).astype(np.float32)).astype(mx.bfloat16)
+    r4 = mx.array(rng.standard_normal((4,)).astype(np.float32))
+    p_4_1_4 = make_p(4, 1, 4)
+    got_s1 = lora_decode_single(x4, y4, p_4_1_4)
+    ref_s1 = apply_lora(x4.reshape(1, 4), y4.reshape(1, 4), p_4_1_4).reshape(-1)
+    got_a1 = lora_decode_add_fp32(x4, y4, p_4_1_4, r4)
+    ref_a1 = (r4 + ref_s1.astype(mx.float32)).astype(mx.bfloat16)
+
+    # (b) k=32, r=1, dout=4 (only b < 8 elems)
+    x32 = mx.array(rng.standard_normal((32,)).astype(np.float32)).astype(mx.bfloat16)
+    p_32_1_4 = make_p(32, 1, 4)
+    got_s2 = lora_decode_single(x32, y4, p_32_1_4)
+    ref_s2 = apply_lora(x32.reshape(1, 32), y4.reshape(1, 4), p_32_1_4).reshape(-1)
+
+    # (c) lora_decode_pair with mixed address spaces: a1 (4*1=4 -> constant), a2 (4*2=8 -> device)
+    p_4_2_4 = make_p(4, 2, 4)
+    g1, g2 = lora_decode_pair(x4, y4, p_4_1_4, y4, p_4_2_4)
+    ref_p2 = apply_lora(x4.reshape(1, 4), y4.reshape(1, 4), p_4_2_4).reshape(-1)
+
+    mx.eval(got_s1, ref_s1, got_a1, ref_a1, got_s2, ref_s2, g1, g2, ref_p2)
+    for got, ref in (
+        (got_s1, ref_s1),
+        (got_a1, ref_a1),
+        (got_s2, ref_s2),
+        (g1, ref_s1),
+        (g2, ref_p2),
+    ):
+        np.testing.assert_allclose(
+            np.asarray(got.astype(mx.float32)),
+            np.asarray(ref.astype(mx.float32)),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+
+@pytest.mark.skipif(
+    mx.default_device() != mx.gpu, reason="Metal kernel input check is GPU-only"
+)
+def test_lora_decode_rope_zero_rope_dim_gpu_mult32(monkeypatch):
+    """Review 73de52c6f Finding 2 (LOW): rope_head_dim=0 on GPU never sends 0-size inputs to Metal."""
+    from omlx.patches.deepseek_v41 import loop as loop_mod
+
+    rng = np.random.default_rng(7302)
+    k, r, dout = 32, 4, 32
+    x = mx.array(rng.standard_normal((k,)).astype(np.float32)).astype(mx.bfloat16)
+    y = mx.array(rng.standard_normal((dout,)).astype(np.float32)).astype(mx.bfloat16)
+    pair = LoraPair.create(
+        mx.array(rng.standard_normal((k, r)).astype(np.float32) * 0.05),
+        mx.array(rng.standard_normal((r, dout)).astype(np.float32) * 0.05),
+        1.0,
+        "trainer",
+    )
+    empty = mx.zeros((0,), mx.float32)
+
+    recorded_sizes: list[list[int]] = []
+    real_b_kernel = loop_mod._lora_b_kernel
+
+    def wrapped_b_kernel():
+        kern = real_b_kernel()
+
+        def call(*args, **kwargs):
+            inputs = kwargs.get("inputs") if "inputs" in kwargs else args[0]
+            recorded_sizes.append([int(a.size) for a in inputs])
+            return kern(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(loop_mod, "_lora_b_kernel", wrapped_b_kernel)
+    got = loop_mod.lora_decode_rope(x, y, pair, empty, empty, 32, 0)
+    ref = loop_mod.lora_decode_single(x, y, pair)
+    mx.eval(got, ref)
+    assert recorded_sizes, "expected _lora_b_kernel to be invoked"
+    assert all(sz > 0 for sizes in recorded_sizes for sz in sizes)
+    assert mx.array_equal(got, ref).item()

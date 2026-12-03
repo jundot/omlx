@@ -1096,15 +1096,16 @@ class Block(nn.Module):
         exact_rows=False,
     ):
         if (
-            adapter is None
-            and ced_tail is None
+            ced_tail is None
             and image_mask is None
             and h.shape[0] == 1
             and h.shape[1] == 1
             and getattr(cache, "_mtp_verify_state", None) is None
             and decode_fused.supported(self, self._config)
         ):
-            return decode_fused.decode_block(self, h, pre, cache, shared, start, self._config)
+            return decode_fused.decode_block(
+                self, h, pre, cache, shared, start, self._config, adapter=adapter
+            )
         if (
             adapter is None
             and shared.get("_verify_rows")
@@ -1443,6 +1444,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         shared["candidates"] = anchor_cand
                     else:
                         shared.pop("candidates", None)
+                    if visit.q == plan.depth - 1:
+                        anchor_h = anchor_pre = anchor_idx = anchor_cand = None
             if capture and i in self._config.dspark_target_layer_ids:
                 captured[i] = mx.mean(h, axis=2)
             layer = stage[i - self.start_idx][1]
@@ -1466,6 +1469,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         plan.cd_omega,
                         omega_arr=plan.cd_omega_arr,
                     )
+                    cd_ref_h = None
             mx.async_eval(h, pre)
         rc[mid].set_pending(None)
         return captured
@@ -1967,6 +1971,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                     shared["candidates"] = anchor_cand
                                 else:
                                     shared.pop("candidates", None)
+                                if visit.q == plan.depth - 1:
+                                    anchor_h = anchor_pre = anchor_idx = anchor_cand = None
                         if "engram" in layer:
                             ix = engram_ids.index(i)
                             if prefetch is not None:
@@ -2019,6 +2025,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                     exact_rows=exact_rows,
                                     omega_arr=plan.cd_omega_arr,
                                 )
+                                cd_ref_h = None
                         if prefill_backpressure:
                             mx.async_eval(h, pre)
                             if lagged is not None:

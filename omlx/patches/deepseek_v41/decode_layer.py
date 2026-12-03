@@ -280,6 +280,19 @@ _WOA = r"""
         store_aq(yq[threadgroup_position_in_grid.x * 32 + lane], act_quant_value(v, s));
     }
 """
+_WOA_BF16 = r"""
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint row0 = threadgroup_position_in_grid.x * 32 + sg * 4;    // 8 simdgroups x 4 rows
+    const uint g = row0 / R;
+    float acc[4];
+    fp8_rows<K, 4>(w, sc, row0, x + g * K, lane, acc);
+    if (lane < 4) y[row0 + lane] = bfloat16_t(acc[lane]);
+"""
+_WOA_RAW = _WOA.replace(
+    "        const float s = act_scale(",
+    "        y_raw[threadgroup_position_in_grid.x * 32 + lane] = bfloat16_t(v);\n        const float s = act_scale(",
+    1,
+)
 
 
 _KV_RUN = r"""
@@ -472,6 +485,11 @@ _O_MERGE = r"""
     const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
     store_aq(oq[idx], act_quant_value(v, s));
 """
+_O_MERGE_RAW = _O_MERGE.replace(
+    "    const float s = act_scale(",
+    "    o_raw[idx] = bfloat16_t(v);\n    const float s = act_scale(",
+    1,
+)
 
 # ---- batched decode (B requests, one token each) ------------------------------------------
 # Shared-weight GEMVs: each simdgroup decodes its 4 weight rows once and applies them to all
@@ -591,6 +609,26 @@ _WOA_MMA = r"""
         store_aq(yq[v * (G * R) + row32 + lane], act_quant_value(y, s));
     }
 """
+_WOA_MMA_BF16 = r"""
+    constexpr int CT = (NB + 7) / 8, NB0 = NB < 8 ? NB : 8, NB16 = NB > 8 ? NB : 9;
+    threadgroup float red[4][CT * KS * 64], tl[CT][4][64];
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_index_in_threadgroup;
+    const uint t = sg / KS, ks = sg % KS, row32 = threadgroup_position_in_grid.x * 32;
+    const uint g = row32 / R;
+    if constexpr (CT > 1)
+        fp8_mma16<K, KS, NB16>(w, sc, row32 + t * 8, x + g * K, uint(G * K), lane, ks, red[t], tl[0][t], tl[CT - 1][t]);
+    else
+        fp8_mma8<K, KS, NB0>(w, sc, row32 + t * 8, x + g * K, uint(G * K), lane, ks, red[t], tl[0][t]);
+    for (uint i = tid; i < uint(32 * NB); i += 4 * KS * 32) {
+        const uint r = i % 32, b = i / 32;
+        y[b * (G * R) + row32 + r] = bfloat16_t(tl[b / 8][r / 8][(r % 8) * 8 + b % 8]);
+    }
+"""
+_WOA_MMA_RAW = _WOA_MMA.replace(
+    "        const float s = act_scale(",
+    "        y_raw[v * (G * R) + row32 + lane] = bfloat16_t(y);\n        const float s = act_scale(",
+    1,
+)
 
 # Standalone hc_post (last step of a layer).
 _HC_POST = r"""
@@ -659,16 +697,21 @@ def kernel(name, formats=()):
         "attn_mid": (["qa", "kv", "qnw", "kvnw", "cosv", "sinv", "eps"], ["qr", "qrq", "packed"], _ATTN_MID),
         "wqb_rope": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE),
         "woa": (["x", "w", "sc"], ["yq"], _WOA),
+        "woa_bf16": (["x", "w", "sc"], ["y"], _WOA_BF16),
+        "woa_raw": (["x", "w", "sc"], ["yq", "y_raw"], _WOA_RAW),
         "hc_post": (["sub", "res", "post", "comb"], ["out"], _HC_POST),
         "attn_scores": (["q", "window", "pooled", "wi", "ci", "meta", "scalep"], ["S", "BMAX"], _ATTN_SCORES),
         "attn_pv": (["window", "pooled", "wi", "ci", "meta", "S", "BMAX"], ["PV", "DEN"], _ATTN_PV),
         "o_merge": (["PV", "DEN", "BMAX", "sink", "meta", "cosv", "sinv"], ["oq"], _O_MERGE),
+        "o_merge_raw": (["PV", "DEN", "BMAX", "sink", "meta", "cosv", "sinv"], ["oq", "o_raw"], _O_MERGE_RAW),
         "gemv_fp8_nb": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_NB),
         "wqb_rope_nb": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_NB),
         "woa_nb": (["x", "w", "sc"], ["yq"], _WOA_NB),
         "gemv_fp8_mma": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_MMA),
         "wqb_rope_mma": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_MMA),
         "woa_mma": (["x", "w", "sc"], ["yq"], _WOA_MMA),
+        "woa_mma_bf16": (["x", "w", "sc"], ["y"], _WOA_MMA_BF16),
+        "woa_mma_raw": (["x", "w", "sc"], ["yq", "y_raw"], _WOA_MMA_RAW),
         "attn_scores_bq": (["q_all", "window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "scalep"],
                            ["S_all", "BMAX_all"], _ATTN_SCORES_B),
         "attn_pv_bq": (["window_all", "pooled_all", "wi_all", "ci_all", "meta_all", "S_all", "BMAX_all"],

@@ -213,6 +213,8 @@ def load(
     if tensor is not None:
         for block in model.language_model.layers:
             block._tensor_group = tensor
+    if loop_adapter is not None and not isinstance(loop_adapter, (str, Path)):
+        raise ValueError("DeepSeek V4.1 loop_adapter must be a path or None")
     if isinstance(loop_adapter, str) and not loop_adapter.strip():
         loop_adapter = None
     if loop_adapter:

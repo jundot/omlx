@@ -14,11 +14,14 @@ import math
 import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
 
 import mlx.core as mx
+
+from .decode_nax import ACT_QUANT_HEADER
 
 ENTRY_EPS: float = 1e-6
 MAX_DEPTH: int = 8
@@ -343,6 +346,7 @@ class EntryWeights:
         b: mx.array,
         *,
         is_zero: bool | None = None,
+        eval_now: bool = True,
     ) -> EntryWeights:
         gs_c = mx.contiguous(gs.astype(mx.float32))
         gm_c = mx.contiguous(gm.astype(mx.float32))
@@ -353,10 +357,11 @@ class EntryWeights:
             mx.eval(nz)
             is_zero = not bool(nz.item())
         tanh_gs = None if is_zero else mx.contiguous(mx.tanh(gs_c))
-        if tanh_gs is not None:
-            mx.eval(gs_c, gm_c, a_c, b_c, tanh_gs)
-        else:
-            mx.eval(gs_c, gm_c, a_c, b_c)
+        if eval_now:
+            if tanh_gs is not None:
+                mx.eval(gs_c, gm_c, a_c, b_c, tanh_gs)
+            else:
+                mx.eval(gs_c, gm_c, a_c, b_c)
         return cls(
             gs=gs_c,
             gm=gm_c,
@@ -410,7 +415,7 @@ class LoraPair:
             if fold:
                 b_scaled = mx.contiguous(b_c * mx.array(float(scale), mx.float32))
             else:
-                scale_arr = mx.array(float(scale), mx.float32)
+                scale_arr = mx.array([float(scale)], mx.float32)
         if eval_now:
             to_eval = [a_c, b_c]
             if b_scaled is not None and b_scaled is not b_c:
@@ -681,27 +686,70 @@ def loop_cd(
     return _loop_cd_compiled(final, ref, resolved_omega)
 
 
-def _lora_delta_2d(
-    x: mx.array,
-    a: mx.array,
-    b: mx.array,
-    scale_arr: mx.array | None,
+@mx.compile
+def _lora_2d_trainer_folded(
+    x: mx.array, y: mx.array, a: mx.array, b: mx.array
 ) -> mx.array:
-    z = (x.astype(mx.float32) @ a) @ b
-    return z if scale_arr is None else z * scale_arr
+    return (y.astype(mx.float32) + (x.astype(mx.float32) @ a) @ b).astype(y.dtype)
 
 
-def _lora_delta_grouped(
-    x: mx.array,
-    a: mx.array,
-    b: mx.array,
-    scale_arr: mx.array | None,
+@mx.compile
+def _lora_2d_trainer_scaled(
+    x: mx.array, y: mx.array, a: mx.array, b: mx.array, scale_arr: mx.array
 ) -> mx.array:
-    # Single vectorized 3D matmul over all output groups:
-    # [..., L, G, in] -> [..., G, L, in] @ [G, in, r] @ [G, r, out] -> [..., L, G, out]
+    return (y.astype(mx.float32) + ((x.astype(mx.float32) @ a) @ b) * scale_arr).astype(
+        y.dtype
+    )
+
+
+@mx.compile
+def _lora_2d_sushi_folded(
+    x: mx.array, y: mx.array, a: mx.array, b: mx.array
+) -> mx.array:
+    return y + ((x.astype(mx.float32) @ a) @ b).astype(y.dtype)
+
+
+@mx.compile
+def _lora_2d_sushi_scaled(
+    x: mx.array, y: mx.array, a: mx.array, b: mx.array, scale_arr: mx.array
+) -> mx.array:
+    return y + (((x.astype(mx.float32) @ a) @ b) * scale_arr).astype(y.dtype)
+
+
+@mx.compile
+def _lora_grp_trainer_folded(
+    x: mx.array, y: mx.array, a: mx.array, b: mx.array
+) -> mx.array:
     xt = mx.swapaxes(x.astype(mx.float32), -3, -2)
     z = mx.swapaxes((xt @ a) @ b, -3, -2)
-    return z if scale_arr is None else z * scale_arr
+    return (y.astype(mx.float32) + z).astype(y.dtype)
+
+
+@mx.compile
+def _lora_grp_trainer_scaled(
+    x: mx.array, y: mx.array, a: mx.array, b: mx.array, scale_arr: mx.array
+) -> mx.array:
+    xt = mx.swapaxes(x.astype(mx.float32), -3, -2)
+    z = mx.swapaxes((xt @ a) @ b, -3, -2) * scale_arr
+    return (y.astype(mx.float32) + z).astype(y.dtype)
+
+
+@mx.compile
+def _lora_grp_sushi_folded(
+    x: mx.array, y: mx.array, a: mx.array, b: mx.array
+) -> mx.array:
+    xt = mx.swapaxes(x.astype(mx.float32), -3, -2)
+    z = mx.swapaxes((xt @ a) @ b, -3, -2)
+    return y + z.astype(y.dtype)
+
+
+@mx.compile
+def _lora_grp_sushi_scaled(
+    x: mx.array, y: mx.array, a: mx.array, b: mx.array, scale_arr: mx.array
+) -> mx.array:
+    xt = mx.swapaxes(x.astype(mx.float32), -3, -2)
+    z = mx.swapaxes((xt @ a) @ b, -3, -2) * scale_arr
+    return y + z.astype(y.dtype)
 
 
 def apply_lora(
@@ -718,31 +766,818 @@ def apply_lora(
     both ``trainer`` rounding (single round) and ``sushi`` rounding (separate
     round before add).
     """
-    if pair.b_scaled is not None:
-        b = pair.b_scaled
-        scale_arr = None
+    folded = pair.b_scaled is not None
+    b = pair.b_scaled if folded else pair.b
+    trainer = pair.round == "trainer"
+    grouped = pair.a.ndim == 3
+
+    if grouped:
+        axis = -3
+        if folded:
+            fn = _lora_grp_trainer_folded if trainer else _lora_grp_sushi_folded
+            extra: tuple[mx.array, ...] = (pair.a, b)
+        else:
+            fn = _lora_grp_trainer_scaled if trainer else _lora_grp_sushi_scaled
+            sc = (
+                pair.scale_arr
+                if pair.scale_arr is not None
+                else mx.array(pair.scale, mx.float32)
+            )
+            extra = (pair.a, b, sc)
     else:
-        b = pair.b
-        scale_arr = (
-            pair.scale_arr
-            if pair.scale_arr is not None
-            else mx.array(pair.scale, mx.float32)
+        axis = -2
+        if folded:
+            fn = _lora_2d_trainer_folded if trainer else _lora_2d_sushi_folded
+            extra = (pair.a, b)
+        else:
+            fn = _lora_2d_trainer_scaled if trainer else _lora_2d_sushi_scaled
+            sc = (
+                pair.scale_arr
+                if pair.scale_arr is not None
+                else mx.array(pair.scale, mx.float32)
+            )
+            extra = (pair.a, b, sc)
+
+    if exact_rows and x.shape[axis] > 1:
+        return _run_exact_rows(fn, (x, y), axis, *extra)
+    return fn(x, y, *extra)
+
+
+# ── Fused single-token (L=1) Metal decode LoRA kernels ───────────────────────
+# Pure FP32/BF16 side-branch math; zero quantized-weight format knowledge.
+# Stage 1 splits K across KS threadgroups (16 coalesced rank columns x 16 rows
+# per TG) writing deterministic partial[g, ks, r]. Stage 2 reduces partial in
+# fixed 0..KS-1 order into threadgroup memory, projects h @ B with coalesced
+# column reads, and fuses the site epilogue (RoPE / act_quant / SwiGLU / FP32
+# routed MoE combine).
+
+_LORA_A_PART_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint r_local = tid & 15u;
+    const uint k_lane = tid >> 4;
+    const uint ks = threadgroup_position_in_grid.x;
+    const uint rb = threadgroup_position_in_grid.y;
+    const uint g = threadgroup_position_in_grid.z;
+    const uint r = rb * 16u + r_local;
+
+    const uint chunk = (uint(K) + uint(KS) - 1u) / uint(KS);
+    const uint k_begin = ks * chunk;
+    const uint k_end = min(k_begin + chunk, uint(K));
+
+    float acc = 0.0f;
+    if (r < uint(R)) {
+        const auto xg = x + size_t(g) * size_t(K);
+        const auto ag = a + size_t(g) * size_t(K) * size_t(R) + r;
+        for (uint k = k_begin + k_lane; k < k_end; k += 16u) {
+            acc = fma(float(xg[k]), ag[size_t(k) * size_t(R)], acc);
+        }
+    }
+    threadgroup float red[16][16];
+    red[k_lane][r_local] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_lane == 0u && r < uint(R)) {
+        float s = 0.0f;
+        for (uint i = 0u; i < 16u; ++i) s += red[i][r_local];
+        part[(size_t(g) * size_t(KS) + size_t(ks)) * size_t(R) + r] = s;
+    }
+"""
+
+_LORA_A_PAIR_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint r_local = tid & 15u;
+    const uint k_lane = tid >> 4;
+    const uint ks = threadgroup_position_in_grid.x;
+    const uint rb = threadgroup_position_in_grid.y;
+    const bool is_second = rb >= uint(RB1);
+    const uint r = (is_second ? (rb - uint(RB1)) : rb) * 16u + r_local;
+    const uint r_dim = is_second ? uint(R2) : uint(R1);
+
+    const uint chunk = (uint(K) + uint(KS) - 1u) / uint(KS);
+    const uint k_begin = ks * chunk;
+    const uint k_end = min(k_begin + chunk, uint(K));
+
+    float acc = 0.0f;
+    if (r < r_dim) {
+        if (is_second) {
+            const auto am = a2 + r;
+            for (uint k = k_begin + k_lane; k < k_end; k += 16u) {
+                acc = fma(float(x[k]), am[size_t(k) * size_t(R2)], acc);
+            }
+        } else {
+            const auto am = a1 + r;
+            for (uint k = k_begin + k_lane; k < k_end; k += 16u) {
+                acc = fma(float(x[k]), am[size_t(k) * size_t(R1)], acc);
+            }
+        }
+    }
+    threadgroup float red[16][16];
+    red[k_lane][r_local] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_lane == 0u && r < r_dim) {
+        float s = 0.0f;
+        for (uint i = 0u; i < 16u; ++i) s += red[i][r_local];
+        if (is_second) part2[size_t(ks) * size_t(R2) + r] = s;
+        else part1[size_t(ks) * size_t(R1) + r] = s;
+    }
+"""
+
+_LORA_B_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint g = threadgroup_position_in_grid.y;
+    const uint j = threadgroup_position_in_grid.x * 256u + tid;
+
+    threadgroup float hv[R];
+    for (uint r = tid; r < uint(R); r += 256u) {
+        float s = 0.0f;
+        const size_t base = size_t(g) * size_t(KS) * size_t(R) + r;
+        for (uint ks = 0u; ks < uint(KS); ++ks) s += part[base + size_t(ks) * size_t(R)];
+        hv[r] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (j >= uint(DOUT)) return;
+    const size_t idx = size_t(g) * size_t(DOUT) + size_t(j);
+    const auto bg = b + size_t(g) * size_t(R) * size_t(DOUT) + size_t(j);
+    float d = 0.0f;
+    for (uint r = 0u; r < uint(R); ++r) {
+        d = fma(hv[r], bg[size_t(r) * size_t(DOUT)], d);
+    }
+    if constexpr (USE_SCALE) d *= scale[0];
+    float yv;
+    if constexpr (SUSHI) {
+        yv = float(bfloat16_t(float(y[idx]) + float(bfloat16_t(d))));
+    } else {
+        yv = float(bfloat16_t(float(y[idx]) + d));
+    }
+
+    if constexpr (MODE == 0) {
+        out[idx] = bfloat16_t(yv);
+    } else if constexpr (MODE == 1) {
+        static_assert(
+            MODE != 1 || (HD > 0 && RD >= 0 && RD <= HD && HD % 2 == 0 && RD % 2 == 0 && DOUT % 32 == 0),
+            "RoPE epilogue geometry"
+        );
+        const float partner = simd_shuffle_xor(yv, 1u);
+        const uint col = j % uint(HD);
+        if (col >= uint(HD - RD)) {
+            const uint p = (col - uint(HD - RD)) / 2u;
+            const float cs = cosv[p], sn = sinv[p];
+            const float a0 = (lane & 1u) ? partner : yv;
+            const float b0 = (lane & 1u) ? yv : partner;
+            yv = float(bfloat16_t((lane & 1u) ? a0 * sn + b0 * cs : a0 * cs - b0 * sn));
+        }
+        out[idx] = bfloat16_t(yv);
+    } else if constexpr (MODE == 2) {
+        static_assert(MODE != 2 || DOUT % 32 == 0, "act_quant epilogue requires 32-wide groups");
+        out[idx] = bfloat16_t(yv);
+        const float sc = act_scale(max(simd_max(abs(yv)), 1e-4f));
+        store_aq(yq[idx], act_quant_value(yv, sc));
+    } else if constexpr (MODE == 3) {
+        out[idx] = bfloat16_t(extra[idx] + yv);
+    }
+"""
+
+_LORA_B_PAIR_SRC = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint tg1 = (uint(D1) + 255u) / 256u;
+    const bool is_second = tg >= tg1;
+    const uint j = (is_second ? (tg - tg1) : tg) * 256u + tid;
+
+    threadgroup float hv[MAX_R];
+    if (is_second) {
+        for (uint r = tid; r < uint(R2); r += 256u) {
+            float s = 0.0f;
+            for (uint ks = 0u; ks < uint(KS); ++ks) s += part2[size_t(ks) * size_t(R2) + r];
+            hv[r] = s;
+        }
+    } else {
+        for (uint r = tid; r < uint(R1); r += 256u) {
+            float s = 0.0f;
+            for (uint ks = 0u; ks < uint(KS); ++ks) s += part1[size_t(ks) * size_t(R1) + r];
+            hv[r] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (is_second) {
+        if (j >= uint(D2)) return;
+        float d = 0.0f;
+        for (uint r = 0u; r < uint(R2); ++r) d = fma(hv[r], b2[size_t(r) * size_t(D2) + j], d);
+        if constexpr (USE_SCALE2) d *= scale2[0];
+        if constexpr (SUSHI2) {
+            out2[j] = bfloat16_t(float(y2[j]) + float(bfloat16_t(d)));
+        } else {
+            out2[j] = bfloat16_t(float(y2[j]) + d);
+        }
+    } else {
+        if (j >= uint(D1)) return;
+        float d = 0.0f;
+        for (uint r = 0u; r < uint(R1); ++r) d = fma(hv[r], b1[size_t(r) * size_t(D1) + j], d);
+        if constexpr (USE_SCALE1) d *= scale1[0];
+        if constexpr (SUSHI1) {
+            out1[j] = bfloat16_t(float(y1[j]) + float(bfloat16_t(d)));
+        } else {
+            out1[j] = bfloat16_t(float(y1[j]) + d);
+        }
+    }
+"""
+
+_LORA_B_SWIGLU_AQ_SRC = r"""
+    static_assert(INTER % 32 == 0, "SwiGLU act_quant requires 32-wide groups");
+    const uint tid = thread_index_in_threadgroup;
+    const uint j = threadgroup_position_in_grid.x * 256u + tid;
+
+    threadgroup float h1[R1_ALLOC], h3[R3_ALLOC];
+    if constexpr (HAS1) {
+        for (uint r = tid; r < uint(R1); r += 256u) {
+            float s = 0.0f;
+            for (uint ks = 0u; ks < uint(KS); ++ks) s += part1[size_t(ks) * size_t(R1) + r];
+            h1[r] = s;
+        }
+    }
+    if constexpr (HAS3) {
+        for (uint r = tid; r < uint(R3); r += 256u) {
+            float s = 0.0f;
+            for (uint ks = 0u; ks < uint(KS); ++ks) s += part3[size_t(ks) * size_t(R3) + r];
+            h3[r] = s;
+        }
+    }
+    if constexpr (HAS1 || HAS3) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (j >= uint(INTER)) return;
+    float gate = float(g_base[j]);
+    if constexpr (HAS1) {
+        float d1 = 0.0f;
+        for (uint r = 0u; r < uint(R1); ++r) d1 = fma(h1[r], b1[size_t(r) * size_t(INTER) + j], d1);
+        if constexpr (USE_SCALE1) d1 *= scale1[0];
+        if constexpr (SUSHI1) {
+            gate = float(bfloat16_t(gate + float(bfloat16_t(d1))));
+        } else {
+            gate = float(bfloat16_t(gate + d1));
+        }
+    }
+    float up = float(u_base[j]);
+    if constexpr (HAS3) {
+        float d3 = 0.0f;
+        for (uint r = 0u; r < uint(R3); ++r) d3 = fma(h3[r], b3[size_t(r) * size_t(INTER) + j], d3);
+        if constexpr (USE_SCALE3) d3 *= scale3[0];
+        if constexpr (SUSHI3) {
+            up = float(bfloat16_t(up + float(bfloat16_t(d3))));
+        } else {
+            up = float(bfloat16_t(up + d3));
+        }
+    }
+    const float lim = limit[0];
+    if (lim > 0.0f) {
+        gate = min(gate, lim);
+        up = clamp(up, -lim, lim);
+    }
+    const float neg_sig = 1.0f / (1.0f + metal::precise::exp(abs(gate)));
+    const float sig = gate < 0.0f ? neg_sig : 1.0f - neg_sig;
+    const float midv = float(bfloat16_t((gate * sig) * up));
+    mid_out[j] = bfloat16_t(midv);
+    const float sc = act_scale(max(simd_max(abs(midv)), 1e-4f));
+    store_aq(midq[j], act_quant_value(midv, sc));
+"""
+
+
+@cache
+def _f32_const(values: tuple[float, ...]) -> mx.array:
+    a = mx.array(list(values), mx.float32)
+    mx.eval(a)
+    return a
+
+
+@cache
+def _lora_a_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_loop_lora_a",
+        input_names=["x", "a"],
+        output_names=["part"],
+        source=_LORA_A_PART_SRC,
+    )
+
+
+@cache
+def _lora_a_pair_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_loop_lora_a_pair",
+        input_names=["x", "a1", "a2"],
+        output_names=["part1", "part2"],
+        source=_LORA_A_PAIR_SRC,
+    )
+
+
+@cache
+def _lora_b_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_loop_lora_b",
+        input_names=["part", "b", "y", "scale", "cosv", "sinv", "extra"],
+        output_names=["out", "yq"],
+        source=_LORA_B_SRC,
+        header=ACT_QUANT_HEADER,
+    )
+
+
+@cache
+def _lora_b_pair_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_loop_lora_b_pair",
+        input_names=["part1", "b1", "y1", "scale1", "part2", "b2", "y2", "scale2"],
+        output_names=["out1", "out2"],
+        source=_LORA_B_PAIR_SRC,
+    )
+
+
+@cache
+def _lora_b_swiglu_aq_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_loop_lora_b_swiglu_aq",
+        input_names=[
+            "part1",
+            "b1",
+            "g_base",
+            "scale1",
+            "part3",
+            "b3",
+            "u_base",
+            "scale3",
+            "limit",
+        ],
+        output_names=["mid_out", "midq"],
+        source=_LORA_B_SWIGLU_AQ_SRC,
+        header=ACT_QUANT_HEADER,
+    )
+
+
+def _lora_ks(k: int, groups: int) -> int:
+    if groups > 1:
+        return 8 if k >= 2048 else (4 if k >= 512 else 1)
+    return 32 if k >= 4096 else (16 if k >= 2048 else (8 if k >= 512 else 1))
+
+
+@cache
+def _zero_f32_8() -> mx.array:
+    a = mx.zeros((8,), mx.float32)
+    mx.eval(a)
+    return a
+
+
+@cache
+def _one_f32_8() -> mx.array:
+    a = mx.ones((8,), mx.float32)
+    mx.eval(a)
+    return a
+
+
+def _flat1d(arr: mx.array) -> mx.array:
+    return arr if arr.ndim == 1 else arr.reshape(-1)
+
+
+def _pair_b_scale(pair: LoraPair) -> tuple[mx.array, mx.array, bool]:
+    if pair.b_scaled is not None:
+        return pair.b_scaled, _one_f32_8(), False
+    sc = (
+        pair.scale_arr
+        if pair.scale_arr is not None
+        else mx.array([pair.scale], mx.float32)
+    )
+    return pair.b, _flat1d(sc), True
+
+
+def _lora_decode_run(
+    x: mx.array,
+    y: mx.array,
+    pair: LoraPair,
+    *,
+    mode: int = 0,
+    cos: mx.array | None = None,
+    sin: mx.array | None = None,
+    head_dim: int = 2,
+    rope_head_dim: int = 0,
+    extra: mx.array | None = None,
+    aq_dtype: mx.Dtype = mx.float32,
+) -> tuple[mx.array, mx.array]:
+    grouped = pair.a.ndim == 3
+    g = int(pair.a.shape[0]) if grouped else 1
+    k = int(pair.a.shape[1]) if grouped else int(pair.a.shape[0])
+    r = int(pair.a.shape[-1])
+    dout = int(pair.b.shape[-1])
+    ks = _lora_ks(k, g)
+    b_arr, sc_arr, use_scale = _pair_b_scale(pair)
+    dummy = _zero_f32_8()
+
+    part = _lora_a_kernel()(
+        inputs=[_flat1d(x), pair.a],
+        template=[("K", k), ("R", r), ("KS", ks)],
+        grid=(ks * 256, (r + 15) // 16, g),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(g * ks * r,)],
+        output_dtypes=[mx.float32],
+    )[0]
+    out, yq = _lora_b_kernel()(
+        inputs=[
+            part,
+            b_arr,
+            _flat1d(y),
+            sc_arr,
+            cos if cos is not None and cos.size else dummy,
+            sin if sin is not None and sin.size else dummy,
+            extra if extra is not None and extra.size else dummy,
+        ],
+        template=[
+            ("R", r),
+            ("KS", ks),
+            ("DOUT", dout),
+            ("USE_SCALE", use_scale),
+            ("SUSHI", pair.round == "sushi"),
+            ("MODE", mode),
+            ("HD", head_dim),
+            ("RD", rope_head_dim),
+        ],
+        grid=(((dout + 255) // 256) * 256, g, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(g * dout,), (g * dout if mode == 2 else 1,)],
+        output_dtypes=[mx.bfloat16, aq_dtype],
+    )
+    return out, yq
+
+
+def lora_decode_single(x: mx.array, y: mx.array, pair: LoraPair) -> mx.array:
+    """Single-token (L=1) 2D LoRA residual add on unquantized BF16 ``x`` and ``y``."""
+    if (
+        mx.default_device() != mx.gpu
+        or x.dtype != mx.bfloat16
+        or y.dtype != mx.bfloat16
+        or pair.a.ndim != 2
+        or pair.b.ndim != 2
+        or not 1 <= int(pair.a.shape[1]) <= MAX_RANK
+        or int(pair.a.shape[1]) != int(pair.b.shape[0])
+        or int(x.size) != int(pair.a.shape[0])
+        or int(y.size) != int(pair.b.shape[1])
+        or int(x.size) == 0
+        or int(y.size) == 0
+    ):
+        return apply_lora(x.reshape(1, -1), y.reshape(1, -1), pair).reshape(-1)
+    return _lora_decode_run(x, y, pair, mode=0)[0]
+
+
+def lora_decode_pair(
+    x: mx.array,
+    y1: mx.array,
+    p1: LoraPair | None,
+    y2: mx.array,
+    p2: LoraPair | None,
+) -> tuple[mx.array, mx.array]:
+    """Paired single-token (L=1) LoRA sharing unquantized BF16 input ``x``."""
+    if p1 is None and p2 is None:
+        return y1, y2
+    if p2 is None:
+        return lora_decode_single(x, y1, p1), y2
+    if p1 is None:
+        return y1, lora_decode_single(x, y2, p2)
+    if (
+        mx.default_device() != mx.gpu
+        or x.dtype != mx.bfloat16
+        or y1.dtype != mx.bfloat16
+        or y2.dtype != mx.bfloat16
+        or p1.a.ndim != 2
+        or p1.b.ndim != 2
+        or p2.a.ndim != 2
+        or p2.b.ndim != 2
+        or not 1 <= int(p1.a.shape[1]) <= MAX_RANK
+        or not 1 <= int(p2.a.shape[1]) <= MAX_RANK
+        or int(p1.a.shape[1]) != int(p1.b.shape[0])
+        or int(p2.a.shape[1]) != int(p2.b.shape[0])
+        or int(p1.a.shape[0]) != int(p2.a.shape[0])
+        or int(x.size) != int(p1.a.shape[0])
+        or int(y1.size) != int(p1.b.shape[1])
+        or int(y2.size) != int(p2.b.shape[1])
+        or int(x.size) == 0
+        or int(y1.size) == 0
+        or int(y2.size) == 0
+    ):
+        x2d = x.reshape(1, -1)
+        return (
+            apply_lora(x2d, y1.reshape(1, -1), p1).reshape(-1),
+            apply_lora(x2d, y2.reshape(1, -1), p2).reshape(-1),
+        )
+    k = int(p1.a.shape[0])
+    r1, d1 = int(p1.a.shape[1]), int(p1.b.shape[1])
+    r2, d2 = int(p2.a.shape[1]), int(p2.b.shape[1])
+    rb1 = (r1 + 15) // 16
+    rb2 = (r2 + 15) // 16
+    ks = _lora_ks(k, 1)
+    b1, sc1, use_sc1 = _pair_b_scale(p1)
+    b2, sc2, use_sc2 = _pair_b_scale(p2)
+
+    part1, part2 = _lora_a_pair_kernel()(
+        inputs=[_flat1d(x), p1.a, p2.a],
+        template=[("K", k), ("R1", r1), ("R2", r2), ("RB1", rb1), ("KS", ks)],
+        grid=(ks * 256, rb1 + rb2, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(ks * r1,), (ks * r2,)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    tg_total = (d1 + 255) // 256 + (d2 + 255) // 256
+    out1, out2 = _lora_b_pair_kernel()(
+        inputs=[part1, b1, _flat1d(y1), sc1, part2, b2, _flat1d(y2), sc2],
+        template=[
+            ("R1", r1),
+            ("R2", r2),
+            ("MAX_R", max(r1, r2)),
+            ("D1", d1),
+            ("D2", d2),
+            ("KS", ks),
+            ("USE_SCALE1", use_sc1),
+            ("USE_SCALE2", use_sc2),
+            ("SUSHI1", p1.round == "sushi"),
+            ("SUSHI2", p2.round == "sushi"),
+        ],
+        grid=(tg_total * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(d1,), (d2,)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return out1, out2
+
+
+def lora_decode_rope(
+    x: mx.array,
+    y: mx.array,
+    pair: LoraPair,
+    cos: mx.array,
+    sin: mx.array,
+    head_dim: int,
+    rope_head_dim: int,
+) -> mx.array:
+    """Single-token ``wq_b`` LoRA fused with head-tail RoPE."""
+    if rope_head_dim == 0:
+        return lora_decode_single(x, y, pair)
+    dout = int(pair.b.shape[-1])
+    if (
+        mx.default_device() != mx.gpu
+        or x.dtype != mx.bfloat16
+        or y.dtype != mx.bfloat16
+        or cos.dtype != mx.float32
+        or sin.dtype != mx.float32
+        or pair.a.ndim != 2
+        or pair.b.ndim != 2
+        or not 1 <= int(pair.a.shape[1]) <= MAX_RANK
+        or int(pair.a.shape[1]) != int(pair.b.shape[0])
+        or int(x.size) != int(pair.a.shape[0])
+        or int(x.size) == 0
+        or int(y.size) != dout
+        or dout == 0
+        or dout % 32 != 0
+        or head_dim <= 0
+        or rope_head_dim < 0
+        or rope_head_dim > head_dim
+        or dout % head_dim != 0
+        or head_dim % 2 != 0
+        or rope_head_dim % 2 != 0
+        or int(cos.size) < rope_head_dim // 2
+        or int(sin.size) < rope_head_dim // 2
+    ):
+        qb = apply_lora(x.reshape(1, -1), y.reshape(1, -1), pair)
+        if rope_head_dim == 0 or dout == 0:
+            return qb.reshape(-1)
+        from .language import _rope_apply
+
+        half = rope_head_dim // 2
+        c1 = _flat1d(cos)[:half].astype(mx.float32).reshape(1, half)
+        s1 = _flat1d(sin)[:half].astype(mx.float32).reshape(1, half)
+        return _rope_apply(
+            qb.reshape(1, 1, dout // head_dim, head_dim), c1, s1, False
+        ).reshape(-1)
+    return _lora_decode_run(
+        x,
+        y,
+        pair,
+        mode=1,
+        cos=_flat1d(cos),
+        sin=_flat1d(sin),
+        head_dim=head_dim,
+        rope_head_dim=rope_head_dim,
+    )[0]
+
+
+def lora_decode_grouped_aq(
+    x: mx.array,
+    y: mx.array,
+    pair: LoraPair,
+    aq_dtype: mx.Dtype,
+) -> tuple[mx.array, mx.array]:
+    """Single-token grouped ``wo_a`` LoRA fused with ``act_quant``, returning ``(y_raw, yq)``."""
+    dout = int(pair.b.shape[-1])
+    if (
+        mx.default_device() != mx.gpu
+        or x.dtype != mx.bfloat16
+        or y.dtype != mx.bfloat16
+        or aq_dtype not in (mx.float32, mx.bfloat16)
+        or pair.a.ndim != 3
+        or pair.b.ndim != 3
+        or int(pair.a.shape[0]) != int(pair.b.shape[0])
+        or int(pair.a.shape[0]) == 0
+        or int(pair.a.shape[1]) == 0
+        or int(pair.a.shape[2]) != int(pair.b.shape[1])
+        or not 1 <= int(pair.a.shape[2]) <= MAX_RANK
+        or int(x.size) != int(pair.a.shape[0]) * int(pair.a.shape[1])
+        or int(y.size) != int(pair.b.shape[0]) * dout
+        or dout == 0
+        or dout % 32 != 0
+    ):
+        from .quantization import quantize_activation
+
+        g, gin = int(pair.a.shape[0]), int(pair.a.shape[1])
+        y_raw = apply_lora(
+            x.reshape(1, 1, g, gin), y.reshape(1, 1, g, dout), pair
+        ).reshape(-1)
+        if y_raw.size == 0:
+            return y_raw, y_raw.astype(aq_dtype)
+        yq = quantize_activation(y_raw.reshape(1, -1)).reshape(-1).astype(aq_dtype)
+        return y_raw, yq
+    return _lora_decode_run(x, y, pair, mode=2, aq_dtype=aq_dtype)
+
+
+def lora_decode_swiglu_aq(
+    x: mx.array,
+    gate_base: mx.array,
+    up_base: mx.array,
+    sh1: LoraPair | None,
+    sh3: LoraPair | None,
+    limit: float,
+    aq_dtype: mx.Dtype,
+) -> tuple[mx.array, mx.array]:
+    """Single-token shared-expert ``sh1``/``sh3`` LoRA + SwiGLU + ``act_quant``.
+
+    Returns ``(mid_bf16, midq)`` where ``mid_bf16`` is the unquantized SwiGLU
+    output (input to ``sh2`` LoRA) and ``midq`` is its FP8 activation-quantized
+    form for fused ``shared.w2``.
+    """
+    inter = int(gate_base.size)
+    k = int(x.size)
+
+    def _pair_ok(p: LoraPair | None) -> bool:
+        return p is None or (
+            p.a.ndim == 2
+            and p.b.ndim == 2
+            and 1 <= int(p.a.shape[1]) <= MAX_RANK
+            and int(p.a.shape[1]) == int(p.b.shape[0])
+            and int(p.a.shape[0]) == k
+            and int(p.b.shape[1]) == inter
         )
 
-    if pair.a.ndim == 3:
-        if exact_rows and x.shape[-3] > 1:
-            delta = _run_exact_rows(_lora_delta_grouped, (x,), -3, pair.a, b, scale_arr)
-        else:
-            delta = _lora_delta_grouped(x, pair.a, b, scale_arr)
-    else:
-        if exact_rows and x.shape[-2] > 1:
-            delta = _run_exact_rows(_lora_delta_2d, (x,), -2, pair.a, b, scale_arr)
-        else:
-            delta = _lora_delta_2d(x, pair.a, b, scale_arr)
+    if (
+        mx.default_device() != mx.gpu
+        or x.dtype != mx.bfloat16
+        or gate_base.dtype != mx.bfloat16
+        or up_base.dtype != mx.bfloat16
+        or aq_dtype not in (mx.float32, mx.bfloat16)
+        or int(up_base.size) != inter
+        or k == 0
+        or inter == 0
+        or inter % 32 != 0
+        or not _pair_ok(sh1)
+        or not _pair_ok(sh3)
+    ):
+        from .quantization import quantize_activation
 
-    if pair.round == "trainer":
-        return (y.astype(mx.float32) + delta).astype(y.dtype)
-    return y + delta.astype(y.dtype)
+        x2d = x.reshape(1, -1)
+        g = (
+            apply_lora(x2d, gate_base.reshape(1, -1), sh1).reshape(-1)
+            if sh1 is not None
+            else gate_base.reshape(-1)
+        )
+        u = (
+            apply_lora(x2d, up_base.reshape(1, -1), sh3).reshape(-1)
+            if sh3 is not None
+            else up_base.reshape(-1)
+        )
+        gf, uf = g.astype(mx.float32), u.astype(mx.float32)
+        if limit and limit > 0:
+            gf = mx.minimum(gf, limit)
+            uf = mx.clip(uf, -limit, limit)
+        mid = (gf * mx.sigmoid(gf) * uf).astype(gate_base.dtype)
+        if mid.size == 0:
+            return mid, mid.astype(aq_dtype)
+        midq = quantize_activation(mid.reshape(1, -1)).reshape(-1).astype(aq_dtype)
+        return mid, midq
+
+    ks = _lora_ks(k, 1)
+    dummy = _zero_f32_8()
+    lim_arr = _f32_const((float(limit or 0.0),))
+    has1 = sh1 is not None
+    has3 = sh3 is not None
+
+    if has1 and has3:
+        r1, r3 = int(sh1.a.shape[1]), int(sh3.a.shape[1])
+        rb1, rb3 = (r1 + 15) // 16, (r3 + 15) // 16
+        part1, part3 = _lora_a_pair_kernel()(
+            inputs=[_flat1d(x), sh1.a, sh3.a],
+            template=[("K", k), ("R1", r1), ("R2", r3), ("RB1", rb1), ("KS", ks)],
+            grid=(ks * 256, rb1 + rb3, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(ks * r1,), (ks * r3,)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        b1, sc1, use_sc1 = _pair_b_scale(sh1)
+        b3, sc3, use_sc3 = _pair_b_scale(sh3)
+    elif has1:
+        r1, r3 = int(sh1.a.shape[1]), 0
+        part1 = _lora_a_kernel()(
+            inputs=[_flat1d(x), sh1.a],
+            template=[("K", k), ("R", r1), ("KS", ks)],
+            grid=(ks * 256, (r1 + 15) // 16, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(ks * r1,)],
+            output_dtypes=[mx.float32],
+        )[0]
+        part3 = dummy
+        b1, sc1, use_sc1 = _pair_b_scale(sh1)
+        b3, sc3, use_sc3 = dummy, dummy, False
+    elif has3:
+        r1, r3 = 0, int(sh3.a.shape[1])
+        part1 = dummy
+        part3 = _lora_a_kernel()(
+            inputs=[_flat1d(x), sh3.a],
+            template=[("K", k), ("R", r3), ("KS", ks)],
+            grid=(ks * 256, (r3 + 15) // 16, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(ks * r3,)],
+            output_dtypes=[mx.float32],
+        )[0]
+        b1, sc1, use_sc1 = dummy, dummy, False
+        b3, sc3, use_sc3 = _pair_b_scale(sh3)
+    else:
+        r1 = r3 = 0
+        part1 = part3 = dummy
+        b1, sc1, use_sc1 = dummy, dummy, False
+        b3, sc3, use_sc3 = dummy, dummy, False
+
+    mid_out, midq = _lora_b_swiglu_aq_kernel()(
+        inputs=[
+            part1,
+            b1,
+            _flat1d(gate_base),
+            sc1,
+            part3,
+            b3,
+            _flat1d(up_base),
+            sc3,
+            lim_arr,
+        ],
+        template=[
+            ("R1", r1),
+            ("R3", r3),
+            ("R1_ALLOC", max(r1, 1)),
+            ("R3_ALLOC", max(r3, 1)),
+            ("INTER", inter),
+            ("KS", ks),
+            ("HAS1", has1),
+            ("HAS3", has3),
+            ("USE_SCALE1", use_sc1),
+            ("USE_SCALE3", use_sc3),
+            ("SUSHI1", bool(has1 and sh1.round == "sushi")),
+            ("SUSHI3", bool(has3 and sh3.round == "sushi")),
+        ],
+        grid=(((inter + 255) // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(inter,), (inter,)],
+        output_dtypes=[mx.bfloat16, aq_dtype],
+    )
+    return mid_out, midq
+
+
+def lora_decode_add_fp32(
+    x: mx.array,
+    y: mx.array,
+    pair: LoraPair,
+    routed_fp32: mx.array,
+) -> mx.array:
+    """Single-token ``sh2`` LoRA fused with FP32 routed-MoE combine -> BF16."""
+    if (
+        mx.default_device() != mx.gpu
+        or x.dtype != mx.bfloat16
+        or y.dtype != mx.bfloat16
+        or routed_fp32.dtype != mx.float32
+        or pair.a.ndim != 2
+        or pair.b.ndim != 2
+        or not 1 <= int(pair.a.shape[1]) <= MAX_RANK
+        or int(pair.a.shape[1]) != int(pair.b.shape[0])
+        or int(x.size) != int(pair.a.shape[0])
+        or int(y.size) != int(pair.b.shape[1])
+        or int(routed_fp32.size) != int(pair.b.shape[1])
+        or int(x.size) == 0
+        or int(y.size) == 0
+    ):
+        sh = apply_lora(x.reshape(1, -1), y.reshape(1, -1), pair).reshape(-1)
+        return (_flat1d(routed_fp32) + sh.astype(mx.float32)).astype(y.dtype)
+    return _lora_decode_run(x, y, pair, mode=3, extra=_flat1d(routed_fp32))[0]
 
 
 # ── Geometry & validation ────────────────────────────────────────────────────
@@ -1299,9 +2134,17 @@ def _load_sushi_export(
             entry_tensors[f"entry.p{q}.a"],
             entry_tensors[f"entry.p{q}.b"],
             is_zero=not bool(gate_nz[q - 1].item()),
+            eval_now=False,
         )
         for q in range(1, passes)
     )
+    entry_arrs: list[mx.array] = []
+    for ew in entries:
+        entry_arrs.extend((ew.gs, ew.gm, ew.a, ew.b))
+        if ew.tanh_gs is not None:
+            entry_arrs.append(ew.tanh_gs)
+    if entry_arrs:
+        mx.eval(*entry_arrs)
 
     core_adapters: dict[int, SideAdapter] = {}
     coda_adapters: dict[int, SideAdapter] = {}
@@ -1540,9 +2383,17 @@ def _load_trainer_export(
             tensors[f"loop.entry.p{q}.a"],
             tensors[f"loop.entry.p{q}.b"],
             is_zero=not bool(gate_nz[q - 1].item()),
+            eval_now=False,
         )
         for q in range(1, passes)
     )
+    entry_arrs: list[mx.array] = []
+    for ew in entries:
+        entry_arrs.extend((ew.gs, ew.gm, ew.a, ew.b))
+        if ew.tanh_gs is not None:
+            entry_arrs.append(ew.tanh_gs)
+    if entry_arrs:
+        mx.eval(*entry_arrs)
 
     def build_role(role: str) -> dict[int, SideAdapter]:
         lids = sorted(role_layers[role])
@@ -1606,7 +2457,10 @@ def load_export(
     """Load and validate a DeepSeek-V4.1 loop export (sushi or trainer layout)."""
     if isinstance(path, str) and not path.strip():
         raise LoopError("empty loop export path")
-    p = Path(path)
+    try:
+        p = Path(path)
+    except TypeError as exc:
+        raise LoopError(f"invalid loop export path: {path!r}") from exc
     if (p / "loop.json").is_file():
         return _load_sushi_export(
             p, config, depth=depth, cd_omega=cd_omega, cd_ref=cd_ref
@@ -1652,8 +2506,8 @@ def loop_adapter_resident_bytes(path: str | Path) -> int:
     """Estimate resident GPU bytes of a loop adapter from safetensors headers only."""
     if isinstance(path, str) and not path.strip():
         return 0
-    p = Path(path)
     try:
+        p = Path(path)
         if (p / "loop.json").is_file():
             meta = _read_json_object(p / "loop.json", "loop.json")
             total = _safetensors_tensor_bytes(p / "entry.safetensors")

@@ -2130,12 +2130,8 @@ class VLMBatchedEngine(BaseEngine):
                             else getattr(self._model_settings, "loop_adapter", None)
                         ),
                         loop_depth=getattr(self._model_settings, "loop_depth", None),
-                        loopcd_omega=float(
-                            getattr(self._model_settings, "loopcd_omega", 0.0)
-                        ),
-                        loopcd_ref=str(
-                            getattr(self._model_settings, "loopcd_ref", "prev")
-                        ),
+                        loopcd_omega=getattr(self._model_settings, "loopcd_omega", 0.0),
+                        loopcd_ref=getattr(self._model_settings, "loopcd_ref", "prev"),
                     )
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(
