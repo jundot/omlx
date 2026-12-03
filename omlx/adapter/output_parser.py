@@ -816,11 +816,19 @@ class MiniMaxM3OutputParserSession:
             except Exception as e:  # noqa: BLE001
                 logger.warning("MiniMax M3 tool-call parse failed: %s", e)
 
+        # The stream filters already hid the call markup from the client, so
+        # a call that did not parse would otherwise end the turn as a plain
+        # stop with nothing to act on (#5587). The start marker is a protocol
+        # token sequence, not prose, so its presence means the model opened a
+        # call. Same check as Inkling (#5722); the scheduler turns this into a
+        # tool_calls finish with no calls, which the API reports as an error.
         return OutputParserFinalizeResult(
             stream_text=stream_text,
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
+            tool_call_failed=not tool_calls
+            and _MINIMAX_TOOL_CALL_START in self._raw_text,
         )
 
 

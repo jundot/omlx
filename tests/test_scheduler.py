@@ -8462,6 +8462,38 @@ class TestStopStringOutputBuffer:
         assert outputs[-1].finish_reason == "tool_calls"
         assert outputs[-1].tool_calls is None
 
+    def test_minimax_m3_malformed_call_reports_tool_call_finish(
+        self, mock_model, monkeypatch
+    ):
+        ns = "]<]minimax[>["
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        request.tools = [{"type": "function", "function": {"name": "save"}}]
+        tokenizer = scheduler.tokenizer
+        # The <path> argument is never closed, so the parser raises.
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: "Saving it.",
+            101: f'{ns}<tool_call>{ns}<invoke name="save">{ns}<path>a.txt',
+            102: f"{ns}</invoke>{ns}</tool_call>",
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            output_parser_module,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = output_parser_module.MiniMaxM3OutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+        responses = [self._response(token) for token in (100, 101, 102)]
+        responses.append(self._response(tokenizer.eos_token_id, "stop"))
+
+        outputs, _ = scheduler._process_batch_responses(responses)
+
+        assert outputs[-1].finish_reason == "tool_calls"
+        assert outputs[-1].tool_calls is None
+
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)
         responses = [
