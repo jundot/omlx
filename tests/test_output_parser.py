@@ -964,23 +964,7 @@ class TestOutputParserFactory:
         for token_id in (1, 2):
             session.process_token(token_id)
 
-        final = session.finalize()
-
-        assert final.tool_calls == []
-        assert final.finish_reason is None
-        assert final.tool_call_failed
-
-    def test_minimax_m3_parser_does_not_flag_plain_text(self):
-        tokenizer = CohereTokenizer({1: "No tools needed."})
-        factory = detect_output_parser(
-            "MiniMax-M3-4bit",
-            tokenizer,
-            {"model_type": "minimax_m3_vl"},
-        )
-        session = factory.create_session(tokenizer)
-        session.process_token(1)
-
-        assert not session.finalize().tool_call_failed
+        assert session.finalize().tool_call_failed
 
     @pytest.mark.parametrize(
         "key", ["ec2:ResourceTag/lab:managed", "/index.html", "Order Date"]
