@@ -36,10 +36,10 @@ dependent launches instead of four. Other shapes run the softmax and top-k
 as their own launch (``qwen35_moe_router.softmax_topk_row``).
 
 The result is bit-identical to the composed path. The quantized dot products
-reuse the MLX 0.32.4 transcription in ``moe_verify_gather`` (4, 5, 6 and
-8 bits; group size 32, 64 or 128), one instantiation per weight format. MLX
+reuse the MLX 0.32.4 transcription in ``moe_verify_gather`` (3, 4, 5, 6
+and 8 bits; group size 32, 64 or 128), one instantiation per weight format. MLX
 picks ``qmv_fast`` when K is a multiple of its kernel block
-(512 for 4/5-bit, 256 for 6/8-bit weights) and ``qmv`` otherwise. Gathered
+(512 for 3/4/5-bit, 256 for 6/8-bit weights) and ``qmv`` otherwise. Gathered
 expert projections also require N % 8 == 0; shared projections do not.
 Routed experts are taken where gate+up takes ``qmv_fast``: one bf16 or fp16
 token, top-k 8 or 10, affine experts with scales in the activation dtype
