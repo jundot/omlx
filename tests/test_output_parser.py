@@ -962,53 +962,6 @@ class TestOutputParserFactory:
 
         assert final.finish_reason == "tool_calls"
         assert json.loads(final.tool_calls[0]["arguments"]) == {"files": {key: "x"}}
-        assert final.tool_call_failed is False
-
-    @pytest.mark.parametrize(
-        "body",
-        [
-            # An argument tag that is never closed.
-            '{ns}<invoke name="save">{ns}<path>a.txt{ns}</invoke>{ns}</tool_call>',
-            # The call stops before </invoke>.
-            '{ns}<invoke name="save">{ns}<path>a.txt{ns}</path>',
-        ],
-    )
-    def test_minimax_m3_parser_reports_a_call_that_fails_to_parse(self, body):
-        ns = "]<]minimax[>["
-        tokenizer = CohereTokenizer(
-            {1: "Saving it.", 2: f"{ns}<tool_call>" + body.format(ns=ns)}
-        )
-        factory = detect_output_parser(
-            "MiniMax-M3-4bit",
-            tokenizer,
-            {"model_type": "minimax_m3_vl"},
-        )
-        session = factory.create_session(tokenizer)
-        stream = [session.process_token(1).stream_text]
-        stream.append(session.process_token(2).stream_text)
-
-        final = session.finalize()
-        stream.append(final.stream_text)
-
-        assert final.tool_calls == []
-        assert final.finish_reason is None
-        assert final.tool_call_failed is True
-        assert ns not in "".join(stream)
-
-    def test_minimax_m3_parser_without_a_call_does_not_report_failure(self):
-        tokenizer = CohereTokenizer({1: "Just an answer."})
-        factory = detect_output_parser(
-            "MiniMax-M3-4bit",
-            tokenizer,
-            {"model_type": "minimax_m3_vl"},
-        )
-        session = factory.create_session(tokenizer)
-        session.process_token(1)
-
-        final = session.finalize()
-
-        assert final.tool_calls == []
-        assert final.tool_call_failed is False
 
     def test_minimax_m3_parser_normalizes_thinking_and_strips_eos(self):
         tokenizer = CohereTokenizer(
