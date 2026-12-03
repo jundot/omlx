@@ -493,6 +493,17 @@ def test_decode_rows_get_their_one_row_bits_on_release_formats():
         _each_row_matches_alone(moe, hidden, 1)
 
 
+def test_virtual_heads_follow_replaced_weights():
+    heads = language.VirtualHeads(8, 4)
+    o = mx.random.normal((1, 8, 8, 512)).astype(mx.bfloat16)
+    for _ in range(2):
+        heads.U = (0.1 * mx.random.normal((8, 4))).astype(mx.bfloat16)
+        heads.V = (0.1 * mx.random.normal((8, 4))).astype(mx.bfloat16)
+        mix = mx.eye(8) + heads.V.astype(mx.float32) @ heads.U.astype(mx.float32).T
+        expected = language.kernels.vha(o, mix.astype(mx.bfloat16), 2)
+        assert mx.array_equal(heads(o, 2), expected).item()
+
+
 def _real_shape_layer(module):
     params = tree_flatten(module.parameters())
     module.update(
