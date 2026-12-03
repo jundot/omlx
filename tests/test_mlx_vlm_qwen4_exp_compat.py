@@ -782,7 +782,8 @@ def test_qwen4_exp_sanitize_splits_quantized_fused_experts():
         assert mx.array_equal(got, want).item(), name
 
 
-def test_qwen4_resident_ple_looks_up_shard_windows_on_device():
+@pytest.mark.parametrize("storage", ["affine", "bf16", "fp8"])
+def test_qwen4_resident_ple_looks_up_shard_windows_on_device(storage):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     import mlx.nn as nn
     from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
@@ -790,15 +791,21 @@ def test_qwen4_resident_ple_looks_up_shard_windows_on_device():
     mx.random.seed(44)
     # 12 shards: the first two hold 11 rows, the rest 10.
     embedding = ShardedEmbedding(122, 64, 12)
-    embedding.shards = [
-        nn.QuantizedEmbedding.from_embedding(
-            shard,
-            group_size=32,
-            bits=4,
-            mode="affine",
-        )
-        for shard in embedding.shards
-    ]
+    for shard in embedding.shards:
+        if storage == "bf16":
+            shard.weight = shard.weight.astype(mx.bfloat16)
+        elif storage == "fp8":
+            shard.weight = mx.to_fp8(shard.weight)
+    if storage == "affine":
+        embedding.shards = [
+            nn.QuantizedEmbedding.from_embedding(
+                shard,
+                group_size=32,
+                bits=4,
+                mode="affine",
+            )
+            for shard in embedding.shards
+        ]
     # Columns spanning 1, 2, 5 and 9 shards, each with its range's first and
     # last rows and the rows on both sides of every shard boundary inside it.
     ranges = ((3, 9), (5, 30), (20, 70), (11, 102))

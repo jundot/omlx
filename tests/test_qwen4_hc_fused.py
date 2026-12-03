@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib
 from unittest.mock import Mock
 
 import mlx.core as mx
@@ -14,6 +15,9 @@ import pytest
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
+
+compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+hc_fused = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_fused")
 
 
 @pytest.fixture(autouse=True)
@@ -189,6 +193,59 @@ def test_fused_norm_is_bit_identical_to_rms_norm(hidden):
     expected = module.hc_norm(x).reshape(4, width)
     mx.eval(normed, expected)
     assert mx.array_equal(normed.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("use_combine", [True, False])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_bf16_rows_keep_decode_and_canonical_bits(monkeypatch, use_combine, with_write):
+    mx.random.seed(20261203)
+    module = _module(4, use_combine)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        if name in module:
+            quantized = module[name]
+            dense = nn.Linear(1, 1, bias=False)
+            dense.weight = mx.dequantize(
+                quantized.weight,
+                quantized.scales,
+                quantized.biases,
+                group_size=quantized.group_size,
+                bits=quantized.bits,
+            )
+            setattr(module, name, dense)
+    rows = 4
+    x = (mx.random.normal((1, rows, WIDTH)) * 0.5).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, rows, HIDDEN)) * 0.5).astype(mx.bfloat16)
+    gate = mx.random.uniform(shape=(1, rows, HC)).astype(mx.bfloat16)
+    mx.eval(module.parameters(), x, branch, gate)
+    assert hc_fused.dense_compatible(module, x)
+    served = []
+    dense_forward = hc_fused.dense_forward
+
+    def counted(*args, **kwargs):
+        out = dense_forward(*args, **kwargs)
+        served.append(out is not None)
+        return out
+
+    monkeypatch.setattr(hc_fused, "dense_forward", counted)
+
+    def run(window, **kwargs):
+        write = (branch[:, window], gate[:, window]) if with_write else None
+        out = module(x[:, window], write=write, **kwargs)
+        out = [out] if isinstance(out, mx.array) else list(out)
+        mx.eval(out)
+        return out
+
+    verify = run(slice(None), target_verify=True)
+    decode = [run(slice(r, r + 1)) for r in range(rows)]
+    assert served == [True] * (1 + rows)
+    monkeypatch.setattr(hc_fused, "_DISABLED", True)
+    canonical = run(slice(0, 1))
+    for r, outputs in enumerate(decode):
+        for got, want in zip(verify, outputs, strict=True):
+            assert mx.array_equal(got[:, r : r + 1], want).item(), r
+    for got, want in zip(decode[0], canonical, strict=True):
+        assert mx.array_equal(got, want).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")

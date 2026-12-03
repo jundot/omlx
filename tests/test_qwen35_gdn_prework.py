@@ -1211,6 +1211,10 @@ def _bits(array):
 
 def _random_projection(input_dims, output_dims, bits, group_size, dtype=mx.bfloat16):
     weight = (mx.random.normal((output_dims, input_dims)) * 0.05).astype(dtype)
+    if bits is None:
+        linear = nn.Linear(input_dims, output_dims, bias=False)
+        linear.weight = weight
+        return linear
     linear = nn.QuantizedLinear(
         input_dims, output_dims, bias=False, group_size=group_size, bits=bits
     )
@@ -1249,10 +1253,13 @@ def _real_qwen4_decode_module(
     for name, rows, (bits, group) in zip(
         ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"),
         (conv_dim, value_heads * DV, value_heads, value_heads),
-        signatures,
+        signatures or ((None, None),) * 4,
     ):
         setattr(module, name, _random_projection(hidden, rows, bits, group, dtype))
-    module.out_proj = _random_projection(value_heads * DV, hidden, 5, 128, dtype)
+    out_bits, out_group = (5, 128) if signatures else (None, None)
+    module.out_proj = _random_projection(
+        value_heads * DV, hidden, out_bits, out_group, dtype
+    )
     module.eval()
     mx.eval(module.parameters())
     return module
@@ -1310,6 +1317,7 @@ def patched_decode(monkeypatch):
         (((6, 64),) * 4, False, False),
         (((4, 64), (5, 128), (5, 128), (5, 128)), True, True),
         (((8, 64),) * 4, True, True),
+        (None, True, True),
     ],
 )
 def test_qwen4_planned_decode_is_bit_identical_to_per_call_path(
@@ -1337,7 +1345,7 @@ def test_qwen4_planned_decode_is_bit_identical_to_per_call_path(
     _assert_planned_decode_matches_per_call_path(monkeypatch, module, 3, 3)
     # The planned steps ran the new launches: the step kernel, the out-projection
     # and, when the four projections share one allocation, the in-projection.
-    projections = (1 + (len(set(signatures)) == 1)) if qmv else 0
+    projections = (1 + (len(set(signatures)) == 1)) if qmv and signatures else 0
     assert launches.count("step") == (3 if step_fused else 0)
     assert launches.count("qmv") == 3 * projections
 
@@ -1465,7 +1473,7 @@ _PARAVIRTUAL_GPU = mx.metal.is_available() and not str(
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.skipif(_PARAVIRTUAL_GPU, reason="per-op reference is not row-exact here")
-@pytest.mark.parametrize("signatures", [((6, 64),) * 4, ((8, 64),) * 4])
+@pytest.mark.parametrize("signatures", [((6, 64),) * 4, ((8, 64),) * 4, None])
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8, 9])
 @pytest.mark.parametrize("seed", [3, 11])
 @pytest.mark.parametrize("deferred", [True, False])
@@ -1536,8 +1544,9 @@ def test_qwen4_fused_verify_equals_per_op_verify_and_rollback(
     [(2, mx.bfloat16), (4, mx.float16), (5, mx.bfloat16), (9, mx.float16)],
 )
 @pytest.mark.parametrize("hidden, value_heads", [(2560, HV), (2048, 32)])
+@pytest.mark.parametrize("signatures", [((6, 64),) * 4, None])
 def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
-    monkeypatch, qwen4_verify, dtype, rows, hidden, value_heads
+    monkeypatch, qwen4_verify, dtype, rows, hidden, value_heads, signatures
 ):
     """Row t, the state after it and the conv window equal the t-th planned
     one-token decode step; a partial accept restores that step's states."""
@@ -1553,7 +1562,7 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
         return decode_step(*args)
 
     monkeypatch.setattr(prework_mod, "qwen4_decode_step_fused", counted)
-    module = _real_qwen4_decode_module(((6, 64),) * 4, 5, dtype, hidden, value_heads)
+    module = _real_qwen4_decode_module(signatures, 5, dtype, hidden, value_heads)
     inputs, conv_state, recurrent_state = _verify_inputs(
         rows, 5, dtype, hidden, value_heads
     )
@@ -1595,6 +1604,7 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
         (mx.bfloat16, ((8, 64),) * 4, 3),
         (mx.float16, ((8, 64),) * 4, 2),
         (mx.float16, ((6, 64),) * 4, 3),
+        (mx.bfloat16, None, 3),
     ],
 )
 @pytest.mark.parametrize("hidden, value_heads", [(2560, HV), (2048, 32)])
