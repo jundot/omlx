@@ -145,11 +145,16 @@ _MODEL_TYPE = "qwen4_exp"
 
 
 def model_is_qwen4_exp(model) -> bool:
-    """The qwen4_exp family as oMLX sees it on a loaded mlx-vlm model."""
+    """The qwen4_exp family as oMLX sees it on a loaded mlx-vlm model.
+
+    ``Qwen4ExpModel.args`` is the checkpoint's ``text_config``, whose own
+    ``model_type`` is ``qwen4_exp_text``, so the family is the prefix the trunk's
+    own config types share and either of the two types a load can carry.
+    """
     language_model = getattr(model, "language_model", None) or model
     args = getattr(language_model, "args", None) or getattr(language_model, "config", None)
     model_type = getattr(args, "model_type", None) or getattr(language_model, "model_type", None)
-    return str(model_type).lower() == "qwen4_exp"
+    return str(model_type).lower().startswith(_MODEL_TYPE)
 
 
 def apply_qwen4_loop_adapter(model, settings) -> None:

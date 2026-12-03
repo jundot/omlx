@@ -104,8 +104,17 @@ def test_family_detection_reads_a_plain_lm_with_model_type_directly():
     assert model_is_qwen4_exp(SimpleNamespace(model_type="qwen4_exp"))
 
 
+def test_family_detection_reads_the_text_config_type_a_qwen4_exp_load_carries():
+    """Given the trunk of a loaded checkpoint, When the family is read, Then the
+    text_config's own qwen4_exp_text type identifies it."""
+    assert model_is_qwen4_exp(
+        SimpleNamespace(args=SimpleNamespace(model_type="qwen4_exp_text"))
+    )
+
+
 def test_family_detection_is_false_for_foreign_and_bare_models():
     assert not model_is_qwen4_exp(SimpleNamespace(language_model=SimpleNamespace(args=SimpleNamespace(model_type="qwen3_5"))))
+    assert not model_is_qwen4_exp(SimpleNamespace(language_model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_arena"))))
     assert not model_is_qwen4_exp(SimpleNamespace())
 
 
