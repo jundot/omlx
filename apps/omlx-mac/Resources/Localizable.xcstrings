@@ -33125,7 +33125,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "0.0.0.0（所有网络）"
+            "value" : "0.0.0.0（仅 IPv4）"
           }
         }
       }
