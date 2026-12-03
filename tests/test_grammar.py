@@ -1312,13 +1312,18 @@ _INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
 
 
 def _budget_processors(
-    compiled, think_end=_THINK_END, think_start=_THINK_START, trailing=None
+    compiled,
+    think_end=_THINK_END,
+    think_start=_THINK_START,
+    trailing=None,
+    native_start=_THINK_START,
+    marker_ids=None,
 ):
     scheduler = MagicMock(spec=Scheduler)
     scheduler._xtc_special_tokens = set()
     scheduler._model_suppress_tokens = set()
     scheduler._get_model_vocab_size.return_value = len(_BUDGET_VOCAB)
-    scheduler._get_think_token_id.return_value = _THINK_START
+    scheduler._get_think_token_id.return_value = native_start
     scheduler._resolve_think_end_token_ids.return_value = [think_end]
     scheduler._resolve_think_close_pattern.return_value = (None, None)
     scheduler._resolve_output_parser_thinking_trailing_ids.return_value = trailing
@@ -1328,9 +1333,12 @@ def _budget_processors(
     scheduler._get_output_parser_thinking_start_text.return_value = (
         _BUDGET_VOCAB[think_start].decode()
     )
-    scheduler._encode_thinking_marker.side_effect = (
-        lambda text: [_BUDGET_VOCAB.index(text.encode())]
-    )
+    if marker_ids is None:
+        scheduler._encode_thinking_marker.side_effect = (
+            lambda text: [_BUDGET_VOCAB.index(text.encode())]
+        )
+    else:
+        scheduler._encode_thinking_marker.return_value = marker_ids
     scheduler._thinking_budget_token_to_piece.side_effect = (
         lambda token: _BUDGET_VOCAB[token]
     )
@@ -1778,3 +1786,52 @@ class TestListGrammarParsers:
         by_value = {p["value"]: p for p in data}
         assert by_value["qwen"]["models"] == ["Qwen3"]
         assert by_value["harmony"]["models"] == ["gpt-oss"]
+
+def _only_budget_processor(processors):
+    return next(
+        p for p in processors if isinstance(p, ThinkingBudgetProcessor)
+    )
+
+
+def test_parser_marker_fills_missing_native_think_start():
+    """Inkling declares no think_start_id; the parser marker must fill it.
+
+    Without the fallback the budget processor stays done after the first
+    thinking block and a reopened block runs unbudgeted (#5727).
+    """
+    processors = _budget_processors(
+        None, think_start=_INK_THINKING, native_start=None
+    )
+    assert _only_budget_processor(processors)._think_start_id == _INK_THINKING
+
+
+def test_native_think_start_wins_over_parser_marker():
+    processors = _budget_processors(
+        None, think_start=_INK_THINKING, native_start=_THINK_START
+    )
+    assert _only_budget_processor(processors)._think_start_id == _THINK_START
+
+
+def test_multi_token_parser_marker_does_not_fill_think_start():
+    processors = _budget_processors(
+        None,
+        think_start=_INK_THINKING,
+        native_start=None,
+        marker_ids=[_INK_THINKING, _INK_TEXT],
+    )
+    assert _only_budget_processor(processors)._think_start_id is None
+
+
+def test_budget_reopens_on_repeated_thinking_marker():
+    """State machine: a second thinking marker after close re-opens the budget."""
+    processor = ThinkingBudgetProcessor(
+        think_end_token_ids=[_THINK_END],
+        budget=0,
+        think_start_token_id=_INK_THINKING,
+    )
+    processor._update_state(_THINK_END)
+    assert processor._done
+    processor._update_state(_INK_THINKING)
+    assert processor._in_thinking
+    assert not processor._done
+

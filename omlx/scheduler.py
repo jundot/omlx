@@ -8991,7 +8991,10 @@ class Scheduler:
                     )
                     is True
                 )
-                if optional_thinking:
+                # Tokenizers without a declared think_start_id (e.g. Inkling,
+                # whose <|content_thinking|> is one token) need the parser
+                # marker so a reopened thinking block stays under budget.
+                if think_start_id is None or optional_thinking:
                     parser_start = self._get_output_parser_thinking_start_text()
                     start_ids = (
                         self._encode_thinking_marker(parser_start)
