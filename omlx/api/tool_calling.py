@@ -35,6 +35,15 @@ from .thinking import extract_thinking, leading_thinking_only
 
 logger = logging.getLogger(__name__)
 
+_DSV41_CALL_START = "<｜DSML｜ calls>"
+_DSV41_ORPHAN_START = '<parameter name="'
+_DSV41_ORPHAN_PENDING = "dsv41_orphan"
+_DSV41_ORPHAN = regex.compile(
+    regex.escape(_DSV41_ORPHAN_START)
+    + r'[^"<>\r\n]++">[^<]*+</｜DSML｜ parameter>\s*+</｜DSML｜ invoke>'
+    + r"\s*+</｜DSML｜ calls>"
+)
+
 
 def _template_safe_description(value: Any) -> str:
     """Return a string description safe for strict chat templates."""
@@ -2560,7 +2569,7 @@ def extract_tool_calls_with_thinking(
     if (
         tools
         and not tool_calls
-        and dsml_start == "<｜DSML｜ calls>"
+        and dsml_start == _DSV41_CALL_START
         and dsml_start in regular_content
     ):
         # V4.1's output parser returns rejected envelopes as text.
@@ -2582,6 +2591,16 @@ def extract_tool_calls_with_thinking(
             errors.append("incomplete")
         parse_errors = tuple(errors)
         rejected = []
+    if (
+        tools
+        and not tool_calls
+        and dsml_start == _DSV41_CALL_START
+        and _DSV41_ORPHAN_START in cleaned_text
+    ):
+        visible, orphans = _DSV41_ORPHAN.subn("", cleaned_text)
+        if orphans:
+            cleaned_text = visible.strip()
+            parse_errors += ("malformed",)
 
     cleaned_thinking = sanitize_tool_call_markup(thinking_content, tokenizer, tools=tools)
     tool_calls_from_thinking = False
@@ -2589,7 +2608,7 @@ def extract_tool_calls_with_thinking(
     if (
         not tool_calls
         and thinking_content
-        and getattr(tokenizer, "tool_call_start", None) != "<｜DSML｜ calls>"
+        and dsml_start != _DSV41_CALL_START
     ):
         _, tool_calls = parse_tool_calls(thinking_content, tokenizer, tools)
         tool_calls_from_thinking = bool(tool_calls)
@@ -2734,8 +2753,12 @@ class ToolCallStreamFilter:
         marker = getattr(tokenizer, "tool_call_start", None)
         marker_end = getattr(tokenizer, "tool_call_end", None)
         self._opaque_reasoning = (
-            not consume_dsml_separator and marker == "<｜DSML｜ calls>"
+            not consume_dsml_separator and marker == _DSV41_CALL_START
         )
+        self._scan_dsv41_orphans = (
+            bool(tools) and marker == _DSV41_CALL_START and not self._opaque_reasoning
+        )
+        self._dsv41_orphan_parts: list[str] = []
         # Normalize None-like values but preserve empty strings.
         if marker is None:
             marker = ""
@@ -3208,6 +3231,8 @@ class ToolCallStreamFilter:
         text: str,
         start: int = 0,
         cache: Optional[Dict[Any, Any]] = None,
+        *,
+        partial_orphan: bool = False,
     ) -> Optional[Tuple[int, int, Optional[str]]]:
         """Find earliest complete opening envelope at or after ``start``.
 
@@ -3244,6 +3269,27 @@ class ToolCallStreamFilter:
                 return None if idx < 0 else (idx, len(marker), close)
 
             hit = lookup(("pair", marker), compute_pair)
+            if hit is not None:
+                starts.append(hit)
+        if self._scan_dsv41_orphans:
+
+            def compute_dsv41_orphan() -> Optional[Tuple[int, int, Optional[str]]]:
+                if text.find(_DSV41_ORPHAN_START, start) < 0:
+                    return None
+                match = _DSV41_ORPHAN.search(text, start, partial=partial_orphan)
+                if match is None:
+                    return None
+                if not match.partial:
+                    return match.start(), match.end() - match.start(), None
+                if not text.startswith(_DSV41_ORPHAN_START, match.start()):
+                    return None
+                return (
+                    match.start(),
+                    len(_DSV41_ORPHAN_START),
+                    _DSV41_ORPHAN_PENDING,
+                )
+
+            hit = lookup("dsv41_orphan", compute_dsv41_orphan)
             if hit is not None:
                 starts.append(hit)
 
@@ -3406,6 +3452,8 @@ class ToolCallStreamFilter:
         cap = 128
         for marker, _close in self._marker_pairs:
             keep = max(keep, self._partial_prefix_len(text, marker))
+        if self._scan_dsv41_orphans:
+            keep = max(keep, self._partial_prefix_len(text, _DSV41_ORPHAN_START))
 
         last_lt = text.rfind("<")
         if last_lt >= 0:
@@ -3657,7 +3705,7 @@ class ToolCallStreamFilter:
                 result = result.replace(close, "")
         return result
 
-    def feed(self, text: str) -> str:
+    def feed(self, text: str, *, _at_eof: bool = False) -> str:
         """Feed a content delta, return the portion safe to emit."""
         if self._opaque_reasoning:
             return text
@@ -3665,6 +3713,9 @@ class ToolCallStreamFilter:
             return ""
         if self._ifm_pending_parts is not None:
             self._ifm_pending_parts.append(text)
+            return ""
+        if self._dsv41_orphan_parts:
+            self._dsv41_orphan_parts.append(text)
             return ""
         if not self.active:
             return text
@@ -3746,7 +3797,7 @@ class ToolCallStreamFilter:
                 self._clear_pending_envelope()
                 continue
 
-            start = self._find_start_envelope(self._buffer)
+            start = self._find_start_envelope(self._buffer, partial_orphan=not _at_eof)
             if start:
                 idx, consume_len, close_marker = start
                 opening_marker = self._buffer[idx : idx + consume_len]
@@ -3756,6 +3807,11 @@ class ToolCallStreamFilter:
                         self._sanitize_prefix_before_suppression(self._buffer[:idx])
                     )
                 self._buffer = self._buffer[idx + consume_len :]
+                if close_marker == _DSV41_ORPHAN_PENDING:
+                    # Wait for EOF rather than rescanning the value on every chunk.
+                    self._dsv41_orphan_parts = [opening_marker, self._buffer]
+                    self._buffer = ""
+                    break
                 if close_marker == "</ifm|tool_calls>":
                     self._ifm_pending_parts = [opening_marker, self._buffer]
                     self._buffer = ""
@@ -3795,6 +3851,11 @@ class ToolCallStreamFilter:
         """
         if self._opaque_reasoning:
             return ""
+        orphan_tail = ""
+        if self._dsv41_orphan_parts:
+            candidate = "".join(self._dsv41_orphan_parts)
+            self._dsv41_orphan_parts.clear()
+            orphan_tail = self.feed(candidate, _at_eof=True)
         if self._after_naked_function:
             stripped = self._buffer.lstrip(" \t\r\n")
             if stripped == "</tool_call>":
@@ -3804,19 +3865,19 @@ class ToolCallStreamFilter:
             raw = "".join(self._ifm_pending_parts)
             self._ifm_pending_parts = None
             cleaned, _ = _parse_k2_tool_calls(raw)
-            return cleaned
+            return orphan_tail + cleaned
         if self._suppressing:
             self._buffer = ""
             self._suppressing_until = None
             self._clear_pending_envelope()
-            return ""
+            return orphan_tail
 
         # An envelope still suppressing at EOF means the payload scan never
         # confirmed where the value ends.  A literal close marker is then the
         # best evidence available, so trust it rather than withholding to EOF:
         # prose the model resumed after the envelope survives, as it did before
         # the #2507 span scanning.
-        recovered = ""
+        recovered = orphan_tail
         if self._suppressing_until is not None:
             marker = self._suppressing_until
             self._pending_envelope_parts.append(self._buffer)
@@ -3825,7 +3886,7 @@ class ToolCallStreamFilter:
             self._buffer = ""
             self._suppressing_until = None
             self._clear_pending_envelope()
-            recovered = self._unwind_withheld_at_eof(candidate, marker, start_marker)
+            recovered += self._unwind_withheld_at_eof(candidate, marker, start_marker)
             if self._suppressing:
                 return recovered
 

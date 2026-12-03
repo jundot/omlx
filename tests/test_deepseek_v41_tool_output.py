@@ -5,7 +5,7 @@ import pytest
 from test_output_parser import CohereTokenizer
 
 from omlx.adapter.output_parser import detect_output_parser
-from omlx.api.tool_calling import extract_tool_calls_with_thinking
+from omlx.api.tool_calling import ToolCallStreamFilter, extract_tool_calls_with_thinking
 from omlx.patches.deepseek_v41.tool_parser import parse_tool_call
 
 
@@ -109,10 +109,51 @@ def test_http_extraction_reports_rejected_dsml(text, errors):
     assert not result.tool_calls
 
 
-def test_server_thinking_filter_preserves_literal_dsml():
-    from omlx.api.tool_calling import ToolCallStreamFilter
+@pytest.mark.parametrize(
+    "argument,expected,errors",
+    [
+        (
+            '<parameter name="city">서울</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            "",
+            ("malformed",),
+        ),
+        (
+            '<parameter name="city">서울</parameter>',
+            '<parameter name="city">서울</parameter>',
+            (),
+        ),
+    ],
+    ids=["orphaned-tool-fragment", "literal-xml"],
+)
+def test_orphaned_dsml_does_not_escape_as_content(argument, expected, errors):
+    tools = [{"type": "function", "function": {"name": "get"}}]
+    tokenizer = Tokenizer({})
+    text = f"Before {argument} after."
+    visible = f"Before {expected} after."
+    result = extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+    assert (result.cleaned_text, result.parse_errors, result.tool_calls) == (
+        visible,
+        errors,
+        None,
+    )
+    for split in range(len(text) + 1):
+        stream = ToolCallStreamFilter(tokenizer, tools=tools)
+        emitted = (
+            stream.feed(text[:split]) + stream.feed(text[split:]) + stream.finish()
+        )
+        assert emitted == visible, split
+    stream = ToolCallStreamFilter(tokenizer, tools=tools)
+    assert "".join(stream.feed(char) for char in text) + stream.finish() == visible
 
-    stream = ToolCallStreamFilter(Tokenizer({}), consume_dsml_separator=False)
+
+def test_server_thinking_filter_preserves_literal_dsml():
+    tools = [{"type": "function", "function": {"name": "get"}}]
+    stream = ToolCallStreamFilter(
+        Tokenizer({}), tools=tools, consume_dsml_separator=False
+    )
     assert "".join(stream.feed(char) for char in CALL) + stream.finish() == CALL
 
 
