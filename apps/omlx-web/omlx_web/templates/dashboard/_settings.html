@@ -1514,7 +1514,7 @@
                                             <div x-show="transformersStatus.runtime.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
                                                 <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) + '%'"></div>
                                             </div>
-                                            <p x-show="transformersStatus.runtime.state === 'error'" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="transformersStatus.runtime.error"></p>
+                                            <p x-show="transformersStatus.runtime.state === 'error'" x-cloak class="text-xs text-red-600 mt-1 break-words" x-text="transformersStatus.runtime.error"></p>
                                             <p x-show="transformersStatus.runtime.state === 'installed' && transformersStatus.runtime.active" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.remove_in_use') }}</p>
                                         </div>
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1558,8 +1558,8 @@
                                             <div x-show="latestTransformers.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
                                                 <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) + '%'"></div>
                                             </div>
-                                            <p x-show="latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.error || latestTransformersPypi?.error"></p>
-                                            <p x-show="latestTransformers.failure" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.failure"></p>
+                                            <p x-show="latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)" x-cloak class="text-xs text-red-600 mt-1 break-words" x-text="latestTransformers.error || latestTransformersPypi?.error"></p>
+                                            <p x-show="latestTransformers.failure" x-cloak class="text-xs text-red-600 mt-1 break-words" x-text="latestTransformers.failure"></p>
                                             <p x-show="latestTransformers.state === 'installed' && latestTransformers.version === latestTransformers.active_version" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_in_use') }}</p>
                                         </div>
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1600,7 +1600,7 @@
                                                 :disabled="restartServer.status === 'restarting' || restartServer.status === 'waiting'"
                                                 class="px-4 py-2 text-sm font-medium border border-amber-300 text-amber-800 rounded-full hover:bg-amber-100 transition-colors disabled:opacity-50 shrink-0">{{ t('settings.server.restart_button') }}</button>
                                     </div>
-                                    <p x-show="transformersError" x-cloak class="px-4 sm:px-6 py-3 text-xs text-red-500 break-words" x-text="transformersError"></p>
+                                    <p x-show="transformersError" x-cloak class="px-4 sm:px-6 py-3 text-xs text-red-600 break-words" x-text="transformersError"></p>
                                 </div>
                             </div>
                         </div>
