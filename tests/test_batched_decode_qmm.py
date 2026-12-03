@@ -55,7 +55,7 @@ def _routes_taken(monkeypatch, linear, x):
     return taken, linear(x)
 
 
-@pytest.mark.parametrize("rows,route", [(3, "m1"), (4, "m1"), (5, "m1_mma")])
+@pytest.mark.parametrize("rows,route", [(4, "m1"), (5, "m1_mma")])
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_few_decode_rows_take_the_m1_kernels(
     monkeypatch, m1_batched_decode, rows, route, dtype
@@ -92,11 +92,17 @@ def test_one_row_and_mismatched_dtype_keep_the_stock_path(
     assert taken == []
 
 
-def test_two_rows_keep_the_stock_path(monkeypatch, m1_batched_decode):
+@pytest.mark.parametrize("rows", [2, 3])
+def test_two_and_three_rows_keep_the_stock_path(
+    monkeypatch, m1_batched_decode, rows
+):
     # Two-row calls measured slower through the M1 kernels even at the large
-    # projections the size floor admits, so the floor starts at three rows.
+    # projections the size floor admits. Three rows showed no cell that
+    # clearly won and one that clearly lost, so the floor starts at four.
     taken, _ = _routes_taken(
-        monkeypatch, _linear(4, mx.float16), mx.ones((2, 1, K), dtype=mx.float16)
+        monkeypatch,
+        _linear(4, mx.float16),
+        mx.ones((rows, 1, K), dtype=mx.float16),
     )
     assert taken == []
 

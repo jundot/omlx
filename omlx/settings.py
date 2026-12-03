@@ -223,7 +223,7 @@ class ServerSettings:
     # 5 minutes). A client that talks to the server less often than this pays
     # the first-command stall on every request; raise it to cover that gap.
     gpu_keep_warm_idle_window: float = 300.0
-    # Opt-in: route decode batches of 3-5 rows through the small-batch affine
+    # Opt-in: route decode batches of 4 or 5 rows through the small-batch affine
     # kernels on supported Apple GPUs. The rows sharing a decode step then
     # affect each other's output, so even identical requests sent the same
     # way may not give identical text. Off by default.
