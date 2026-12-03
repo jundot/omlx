@@ -1223,7 +1223,7 @@ private struct AdvancedPage: View {
         // server excludes them from profiles) and save on commit. The other
         // rows are profile fields that auto-save after a short pause.
         ListGroup {
-            if showsLLMRows, let engines = vm.model?.externalEngines, !engines.isEmpty {
+            if !vm.isDiffusionModel, let engines = vm.model?.externalEngines, !engines.isEmpty {
                 ExternalEngineRow(vm: vm, client: client, engines: engines)
             }
             // Security-sensitive row — flagged red to match the HTML
@@ -1359,6 +1359,30 @@ private struct AdvancedPage: View {
                                  comment: "Subtitle for the chat-template kwargs section")
             )
             ChatTemplateKwargsEditor(vm: vm, client: client)
+        }
+
+        if showsLLMRows {
+            SectionHeader(
+                String(localized: "settings.advanced.lora_adapter.section",
+                       defaultValue: "LoRA Adapter",
+                       comment: "Section header above the LoRA adapter picker"),
+                subtitle: String(localized: "settings.advanced.lora_adapter.subtitle",
+                                 defaultValue: "Apply a LoRA adapter from the model folders on top of these weights.",
+                                 comment: "Subtitle for the LoRA adapter section")
+            )
+            ListGroup {
+                Row(label: String(localized: "settings.advanced.lora_adapter.label",
+                                  defaultValue: "Adapter",
+                                  comment: "Row label for the LoRA adapter picker"),
+                    sublabel: vm.loraAdapterDetail,
+                    isLast: true) {
+                    Popup(
+                        selection: vm.bindProfile($vm.loraAdapter),
+                        width: .controlWide,
+                        options: vm.loraAdapterOptions()
+                    )
+                }
+            }
         }
 
         if vm.embeddingAudioSupported {
@@ -1884,8 +1908,19 @@ private struct ExternalEngineRow: View {
         if let selected, !selected.compatible, let reason = selected.reason, !reason.isEmpty {
             return reason
         }
-        if usableEngine == nil, let reason = engines.first?.reason, !reason.isEmpty {
-            return reason
+        if usableEngine == nil {
+            let reasons = engines.compactMap { engine in
+                engine.reason.flatMap { $0.isEmpty ? nil : engines.count > 1 ? "\(engine.label): \($0)" : $0 }
+            }
+            if !reasons.isEmpty { return reasons.joined(separator: " ") }
+        }
+        if let selected, let note = selected.note, !note.isEmpty {
+            return note
+        }
+        if (selected?.id ?? engines.first?.id) == "transformers" {
+            return String(localized: "settings.advanced.external_engine.transformers",
+                          defaultValue: "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first.",
+                          comment: "Sublabel for the engine toggle when the Transformers engine is picked or is the only engine")
         }
         if isGGUF {
             return String(localized: "settings.advanced.external_engine.gguf",
@@ -1893,7 +1928,7 @@ private struct ExternalEngineRow: View {
                           comment: "Sublabel for the external engine toggle of a GGUF model")
         }
         return String(localized: "settings.advanced.external_engine.sub",
-                      defaultValue: "Serve this model with another inference engine in its own process instead of oMLX's MLX engines.",
+                      defaultValue: "Serve this model with another inference engine instead of oMLX's MLX engines.",
                       comment: "Sublabel for the external engine toggle")
     }
 
@@ -2811,6 +2846,27 @@ private struct ExperimentalSection: View {
                                       placeholder: "4", mono: true, width: .controlNarrow)
                         }
                         RowSwitch(isOn: vm.bindProfile($vm.indexCacheEnabled))
+                    }
+                }
+            }
+
+            if vm.loopcdSupported {
+                Row(label: String(localized: "settings.experimental.loopcd.label",
+                                  defaultValue: "LoopCD",
+                                  comment: "Row label for the LoopCD toggle"),
+                    sublabel: String(localized: "settings.experimental.loopcd.sub",
+                                     defaultValue: "Contrast the last loop pass with the first to choose tokens. Can improve answers, but is slower and uses more memory.",
+                                     comment: "Sublabel describing LoopCD")) {
+                    RowSwitch(isOn: vm.bindProfile($vm.loopcdEnabled))
+                }
+                if vm.loopcdEnabled {
+                    Row(label: String(localized: "settings.experimental.loopcd.skip_thinking.label",
+                                      defaultValue: "Exclude Thinking Blocks",
+                                      comment: "Row label for the toggle that keeps LoopCD out of thinking blocks"),
+                        sublabel: String(localized: "settings.experimental.loopcd.skip_thinking.sub",
+                                         defaultValue: "Apply LoopCD only to the answer and tool calls. Recommended by its authors for coding agents.",
+                                         comment: "Sublabel for the toggle that keeps LoopCD out of thinking blocks")) {
+                        RowSwitch(isOn: vm.bindProfile($vm.loopcdSkipThinking))
                     }
                 }
             }

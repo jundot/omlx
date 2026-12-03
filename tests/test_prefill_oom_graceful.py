@@ -14,6 +14,7 @@ cases execute a small initialized MLX model with controlled footprint readings;
 no downloaded checkpoint is required.
 """
 
+import dataclasses
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -29,6 +30,7 @@ from omlx.memory_monitor import (
     MemoryMonitor,
     make_prefill_memory_profile,
 )
+from omlx.patches.moe_expert_offload import release_moe_offload_slots
 from omlx.prefill_transient_tracker import PrefillTransientTracker
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import (
@@ -166,6 +168,7 @@ def _throttle_ctx(
         _PREFILL_ABORT_MARGIN=Scheduler._PREFILL_ABORT_MARGIN,
         _PREFILL_TRANSIENT_SAFETY=Scheduler._PREFILL_TRANSIENT_SAFETY,
         _last_mlx_active_memory_bytes=0,
+        _pool_release=None,
     )
     # Bind the real helper methods so the stand-in behaves like a Scheduler.
     ns._snap_chunk_size = Scheduler._snap_chunk_size.__get__(ns, Scheduler)
@@ -1304,6 +1307,44 @@ def test_prefill_reserve_sizes_growing_caches_once():
     assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 0
 
 
+def test_prefill_reserve_adds_decode_headroom_for_long_prompts():
+    mx = sched_mod.mx
+    keys, kv, inner, rotating, pool, caches = _filled_caches()
+    ns = _reserve_ctx()
+
+    with patch.object(sched_mod, "_sync_and_clear_cache"):
+        assert Scheduler._reserve_prefill_capacity(ns, caches, 290_000) == 3
+    for c in (kv, inner):
+        assert c.keys.shape[2] == c.values.shape[2] == 290_048 + 4352
+        assert c.offset == 3
+        assert bool(mx.array_equal(c.keys[..., :3, :], keys))
+    assert pool._pool_buf.shape[1] == (290_000 + 4352) // 4
+    assert rotating.keys.shape[2] == 3
+    per_token = (kv.keys.nbytes + kv.values.nbytes) // kv.keys.shape[2]
+    assert sched_mod._reserved_spare_bytes([kv]) == (294_400 - 3) * per_token
+    assert sched_mod._reserved_spare_bytes([kv], 290_000) == (290_048 - 3) * per_token
+    assert Scheduler._reserve_prefill_capacity(ns, caches, 290_000) == 0
+
+
+def test_prefill_reserve_drops_decode_headroom_without_room_for_a_chunk():
+    cap = 10 * _GB
+    _, kv, _, _, _, caches = _filled_caches()
+    per_token = (kv.keys.nbytes + kv.values.nbytes) // kv.keys.shape[2]
+    exact = 2 * (290_048 - 256) * per_token
+    pool = caches[1].caches[1]
+    hook = pool.prefill_capacity_bytes(290_000)
+    spare = 2 * 4352 * per_token + pool.prefill_capacity_bytes(294_352) - hook
+
+    for room, capacity in ((1024, 290_048), (8192, 290_048 + 4352)):
+        _, kv, _, _, _, caches = _filled_caches()
+        ns = _reserve_ctx(
+            current=cap - exact - hook - spare - room, cap=cap, floor_transient=4096
+        )
+        with patch.object(sched_mod, "_sync_and_clear_cache"):
+            assert Scheduler._reserve_prefill_capacity(ns, caches, 290_000) == 3
+        assert kv.keys.shape[2] == capacity
+
+
 def test_prefill_reserve_keeps_room_for_a_floor_chunk():
     """With other requests in flight, a reserve that would starve their next
     chunk falls back to growth; a lone prompt only has to fit itself."""
@@ -1366,6 +1407,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         _reserve_qsa_index_capacity=MagicMock(),
     )
     ns.running = {}
+    ns._pool_release = None
     ns._decode_fairness = True
     ns._decode_time_owed_s = 0.0
     ns._decode_activity_key = "test-engine"
@@ -1396,9 +1438,15 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         patch.object(sched_mod.mx, "stream"),
         patch.object(sched_mod.mx, "eval", lambda *args: events.append("eval")),
         patch.object(
-            sched_mod.mx, "get_active_memory", side_effect=[10 * _GB, 10 * _GB + 64]
+            sched_mod.mx,
+            "get_active_memory",
+            side_effect=[10 * _GB, 10 * _GB + 64, 10 * _GB + 64],
         ),
-        patch.object(sched_mod.mx, "get_cache_memory", side_effect=[0, 2 * _GB]),
+        patch.object(
+            sched_mod.mx,
+            "get_cache_memory",
+            side_effect=[0, 0, 2 * _GB, 2 * _GB, 2 * _GB],
+        ),
         # The previous chunk's released pool still sits in both ledgers, so
         # only the MLX counters show this chunk's growth.
         patch.object(sched_mod, "get_phys_footprint", return_value=41 * _GB),
@@ -1841,7 +1889,7 @@ def test_generic_prefill_loop_submits_chunks_with_fixed_reclaim_charge(
     else:
         ns._do_external_prefill(req, prompt, cache)
 
-    assert submitted == [192, 192, 192, 192, 192, 64]
+    assert submitted == [192, 192, 192, 160, 160, 128]
     assert all(layer.offset == len(prompt) - 1 for layer in cache)
     # Sized once for the whole prompt after the first chunk; step growth
     # would have ended at 1216.
@@ -2207,6 +2255,24 @@ def test_glm5_next_profile_prices_exact_block_expansion_for_small_chunks():
     )
 
 
+def test_glm5_next_fused_kernel_pricing_is_monotone_and_covers_short_routes():
+    profile = make_prefill_memory_profile(_glm5_next_config(), compute_dtype_size=2)
+    fused = dataclasses.replace(profile, fused_sparse_kernels=True)
+    unfused = dataclasses.replace(profile, fused_sparse_kernels=False)
+
+    long_fused = fused.estimate_prefill_transient_bytes(4096, 131072)
+    long_unfused = unfused.estimate_prefill_transient_bytes(4096, 131072)
+    assert long_fused < long_unfused / 4
+    by_rows = [
+        fused.estimate_prefill_transient_bytes(rows, 131072)
+        for rows in (1, 8, 16, 31, 32, 64, 512, 4096)
+    ]
+    assert by_rows == sorted(by_rows)
+    assert fused.estimate_prefill_transient_bytes(
+        8, 131072
+    ) >= unfused.estimate_prefill_transient_bytes(8, 131072)
+
+
 def test_glm5_next_flat_overhead_guard_admits_full_chunk_at_1948_numbers():
     """Retained pool memory must not be charged twice during admission."""
     monitor = _glm5_next_monitor()
@@ -2425,6 +2491,65 @@ def test_v41_flat_overhead_charges_pool_once_and_releases_on_reclaim():
     assert charged == pytest.approx(static * 1.3 + flat, rel=1e-6)
 
 
+def test_v41_flat_overhead_ignores_pool_the_chunk_did_not_fill():
+    monitor = _v41_monitor()
+    clean = _throttle_ctx(current=0, hard=int(123.5 * _GB), monitor=monitor)
+    mixed = _throttle_ctx(current=0, hard=int(123.5 * _GB), monitor=monitor)
+    for ns, post, unowned in ((clean, 3 * _GB, 0), (mixed, 5 * _GB, 2 * _GB)):
+        Scheduler._record_chunk_transient(
+            ns,
+            512,
+            pre_bytes=0,
+            post_bytes=post,
+            request_id="r",
+            loop_label="test",
+            kv_len=2048,
+            unowned_pool_bytes=unowned,
+        )
+    clean_tracker = clean._prefill_transient_tracker
+    mixed_tracker = mixed._prefill_transient_tracker
+    for tracker in (clean_tracker, mixed_tracker):
+        tracker.record_flat_reclaim(16 * _GB)
+    assert clean_tracker.flat_overhead_charge_for(False, 512) > 0
+    assert mixed_tracker.flat_overhead_charge_for(
+        False, 512
+    ) == clean_tracker.flat_overhead_charge_for(False, 512)
+
+
+def test_guard_reclaim_measures_after_the_kernel_releases_the_pool(monkeypatch):
+    now = [100.0]
+    mlx = {"active": 223 * _GB, "cache": int(7.75 * _GB)}
+    graphics = [231 * _GB]
+
+    def sleep(seconds):
+        now[0] += seconds
+        if now[0] >= 100.1:
+            graphics[0] = int(223.25 * _GB)
+
+    def sync_and_clear(stream):
+        mlx["cache"] = 0
+
+    ns = _throttle_ctx(current=0, hard=int(123.5 * _GB))
+    ns._stream = None
+    ns._reclaim_prefill_headroom = Scheduler._reclaim_prefill_headroom.__get__(
+        ns, Scheduler
+    )
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(sched_mod.time, "sleep", sleep)
+    monkeypatch.setattr(sched_mod, "_sync_and_clear_cache", sync_and_clear)
+    monkeypatch.setattr(sched_mod.mx, "get_active_memory", lambda: mlx["active"])
+    monkeypatch.setattr(sched_mod.mx, "get_cache_memory", lambda: mlx["cache"])
+    monkeypatch.setattr(sched_mod, "get_graphics_footprint", lambda: graphics[0])
+    monkeypatch.setattr(
+        sched_mod, "get_phys_footprint", lambda: graphics[0] + int(0.5 * _GB)
+    )
+    monkeypatch.setattr(sched_mod, "unreleased_graphics_bytes", lambda *a, **k: 0)
+    Scheduler._clear_cache(ns)
+    mlx["cache"] = 16 * 1024**2
+    Scheduler._clear_cache(ns)
+    assert Scheduler._reclaim_settled_headroom(ns) == int(223.75 * _GB)
+
+
 # --------------------------------------------------------------------------
 # Bounded SDPA256 route: what the guard sees
 # --------------------------------------------------------------------------
@@ -2501,3 +2626,133 @@ def test_concurrent_admission_race_is_documented_not_fixed(monkeypatch):
         32, q_len, kv_len, 256, SDPA256_UNFUSED_SCORE_DTYPE_SIZE
     )
     assert 2 * bounded_charge < unfused
+
+
+# --------------------------------------------------------------------------
+# MoE offload slot release vs the per-request pause limit
+# --------------------------------------------------------------------------
+
+
+class _SlotCache:
+    """ExpertCache's release surface: capacity, floor and byte accounting."""
+
+    def __init__(self, full, floor, expert_bytes):
+        self.full_capacity = self.capacity = full
+        self.floor = floor
+        self.expert_bytes = expert_bytes
+
+    def release_slots(self, capacity=None):
+        capacity = self.floor if capacity is None else max(capacity, self.floor)
+        if capacity >= self.capacity:
+            return 0
+        freed = (self.capacity - capacity) * self.expert_bytes
+        self.capacity = capacity
+        return freed
+
+
+def _long_offloaded_prefill(sized, chunks=10, growth=3 * _GB):
+    """Drive the pre-chunk guard through a long prompt with 32GB of slots above
+    the floor, 0.5GB short at the start and ``growth`` more per chunk. Each
+    pause runs the sized release (``sized``) or the release to the floor."""
+    hard = 43 * _GB
+    ns = _throttle_ctx(current=0, hard=hard, samples_bpt=1024 * 1024, min_chunk=256)
+    caches = [_SlotCache(full=34, floor=2, expert_bytes=_GB)]
+    min_transient = ns._admission_transient_bound(256, 0)
+    ns._fake_current = ns._prefill_abort_cap() - min_transient + _GB // 2
+    request = SimpleNamespace(prefill_eviction_retries=0)
+    ns.requests = {"r": request}
+    ns.running = {}
+    ns.config = SimpleNamespace(model_name="model-b")
+    ns.moe_offload_releasable = lambda: sum(
+        (c.capacity - c.floor) * c.expert_bytes for c in caches
+    )
+    ns._raise_prefill_eviction_if_available = (
+        Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
+    )
+    pauses = 0
+    for _ in range(chunks):
+        while True:
+            try:
+                with (
+                    patch.object(sched_mod.mx, "get_active_memory", return_value=0),
+                    patch.object(
+                        sched_mod, "get_phys_footprint", return_value=ns._fake_current
+                    ),
+                ):
+                    Scheduler._guard_prefill_chunk(
+                        ns,
+                        256,
+                        kv_len=0,
+                        progress=0,
+                        loop_label="test",
+                        request_id="r",
+                    )
+                break
+            except _PrefillEvictionNeeded as e:
+                pauses += 1
+                ev = e.request
+                short = (
+                    ns._fake_current
+                    + ev.predicted_transient_bytes
+                    - ev.target_cap_bytes
+                )
+                freed = release_moe_offload_slots(caches, short if sized else None)
+                ns._fake_current -= freed
+        ns._fake_current += growth
+    return pauses, request, caches[0]
+
+
+def test_sized_slot_release_completes_a_prompt_main_completes():
+    """The sized release takes four pauses to reach the floor. They must not
+    spend the two-pause limit, or a later shortfall fails the prefill."""
+    pauses, request, cache = _long_offloaded_prefill(sized=False)
+    assert (pauses, cache.capacity) == (1, cache.floor)
+
+    pauses, request, cache = _long_offloaded_prefill(sized=True)
+    assert (pauses, cache.capacity) == (4, cache.floor)
+    assert request.prefill_eviction_retries == 0
+
+
+def _pause_ctx(releasable, running=()):
+    ns = _throttle_ctx(current=50 * _GB, hard=58 * _GB, samples_bpt=2 * 1024**2)
+    ns._fake_current = 50 * _GB
+    request = SimpleNamespace(prefill_eviction_retries=0, prefill_offload_pauses=0)
+    ns.requests = {"r": request}
+    ns.running = {rid: object() for rid in running}
+    ns.config = SimpleNamespace(model_name="model-b")
+    ns.moe_offload_releasable = lambda: releasable[0]
+    ns._raise_prefill_eviction_if_available = (
+        Scheduler._raise_prefill_eviction_if_available.__get__(ns, Scheduler)
+    )
+    return ns, request
+
+
+def test_offload_slot_pauses_do_not_count_until_the_floor():
+    """Slot pauses are free up to four; at the floor pauses count, then it throttles."""
+    releasable = [32 * _GB]
+    ns, request = _pause_ctx(releasable)
+    for n in range(1, Scheduler._MAX_OFFLOAD_SLOT_PAUSES + 1):
+        with pytest.raises(_PrefillEvictionNeeded):
+            _call(ns, 2048)
+        assert (request.prefill_offload_pauses, request.prefill_eviction_retries) == (
+            n,
+            0,
+        )
+    # At most one free pause per release step, even if slots remain.
+    with pytest.raises(_PrefillEvictionNeeded):
+        _call(ns, 2048)
+    assert request.prefill_eviction_retries == 1
+    releasable[0] = 0  # at the floor
+    with pytest.raises(_PrefillEvictionNeeded):
+        _call(ns, 2048)
+    assert (request.prefill_offload_pauses, request.prefill_eviction_retries) == (4, 2)
+    assert _call(ns, 2048) < 2048  # pauses spent: throttle
+
+
+@pytest.mark.parametrize("releasable, running", [(32 * _GB, ("other",)), (0, ())])
+def test_offload_slot_pause_counts_without_a_release(releasable, running):
+    """The release is skipped while another request runs or at the floor."""
+    ns, request = _pause_ctx([releasable], running=running)
+    with pytest.raises(_PrefillEvictionNeeded):
+        _call(ns, 2048)
+    assert (request.prefill_offload_pauses, request.prefill_eviction_retries) == (0, 1)

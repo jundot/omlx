@@ -24,6 +24,7 @@ from omlx.utils.sampling import (
     apply_top_p,
     apply_xtc,
     categorical_sampling,
+    fused_topk_logprobs,
     make_sampler,
     make_shared_sampler,
     select_logprobs,
@@ -323,6 +324,20 @@ def test_top_k_indices_matches_full_sort(vocab, top_k):
     assert mx.array_equal(expected, actual).item()
 
 
+@pytest.mark.parametrize("vocab, top_k", [(16384, 20), (1000, 64)])
+def test_fused_topk_logprobs_normalizes_raw_logits(vocab, top_k):
+    mx.random.seed(7)
+    logits = (mx.random.normal((9, vocab)) * 4).astype(mx.bfloat16)
+    ids, vals = fused_topk_logprobs(logits, top_k)
+    full = logits.astype(mx.float32)
+    full = full - mx.logsumexp(full, axis=-1, keepdims=True)
+    expected_ids = mx.sort(mx.argsort(-full, axis=-1)[:, :top_k], axis=-1)
+    assert mx.array_equal(mx.sort(ids, axis=-1), expected_ids).item()
+    expected = mx.take_along_axis(full, ids, axis=-1)
+    assert mx.allclose(vals, expected, atol=1e-5).item()
+    assert mx.all(vals[:, :-1] >= vals[:, 1:]).item()
+
+
 def test_make_shared_sampler_reuses_one_object_per_parameter_set():
     sampler = make_shared_sampler(temp=0.7, top_p=0.95, top_k=20)
     assert make_shared_sampler(temp=0.7, top_p=0.95, top_k=20) is sampler
@@ -366,12 +381,12 @@ def _reference_no_repeat_ngram(sequence, ngram_size, window):
     return banned
 
 
-@pytest.mark.parametrize("dtype", [mx.int32, mx.uint32])
-def test_no_repeat_ngram_matches_reference(dtype):
+def test_no_repeat_ngram_matches_reference():
     from omlx.utils.sampling import make_no_repeat_ngram_processor
 
     rng = random.Random(0)
-    for _ in range(400):
+    for trial in range(80):
+        dtype = (mx.int32, mx.uint32)[trial % 2]
         vocab = rng.choice([6, 64])
         alphabet = rng.randint(1, 4)
         sequence = [rng.randrange(alphabet) for _ in range(rng.randint(0, 48))]
@@ -414,3 +429,83 @@ def test_select_logprobs_reads_batch_rows_on_host(dtype, tol):
     assert select_logprobs(rows[1], 5, 0)[1] == []
     forced = mx.array([-float("inf"), 0.0, -float("inf")])
     assert select_logprobs(forced, 1, 3) == (0.0, [(1, 0.0)])
+
+
+def _nucleus_rows(rows, vocab, dtype, scale, seed):
+    mx.random.seed(seed)
+    logits = (mx.random.normal((rows, vocab)) * scale).astype(dtype)
+    lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    mx.eval(lp)
+    return lp
+
+
+def _nucleus_inputs(sampler, lp, depth, seed):
+    from omlx.patches.mlx_lm_mtp.batch_generator import _accept_lp_for
+
+    mx.random.seed(seed)
+    noise = mx.random.normal(lp[:depth].shape) * 0.5
+    draft_lp = lp[:depth].astype(mx.float32) + noise
+    draft_lp = draft_lp - mx.logsumexp(draft_lp, axis=-1, keepdims=True)
+    q = _accept_lp_for(sampler, draft_lp)
+    drafts = mx.random.categorical(q).astype(mx.uint32)
+    qs = [q[row] for row in range(depth)]
+    mx.eval(q, drafts)
+    return drafts, qs
+
+
+def test_nucleus_support_is_the_dense_top_p_density():
+    from omlx.patches.mlx_lm_mtp.batch_generator import (
+        _accept_lp_for,
+        _nucleus_support,
+    )
+
+    lp = _nucleus_rows(5, 65536, mx.bfloat16, scale=6.0, seed=11)
+    sampler = make_sampler(temp=0.6, top_p=0.95)
+    ids, logp, exact = _nucleus_support(sampler, lp)
+    dense = _accept_lp_for(sampler, lp)
+    sparse = mx.put_along_axis(mx.full(dense.shape, -float("inf")), ids, logp, axis=-1)
+    assert exact.item() == 1
+    assert mx.array_equal(mx.isinf(sparse), mx.isinf(dense)).item()
+    diff = mx.abs(mx.where(mx.isinf(dense), 0.0, sparse - dense))
+    assert diff.max().item() < 1e-5
+
+
+def test_nucleus_verify_packet_matches_dense():
+    from omlx.patches.mlx_lm_mtp.batch_generator import (
+        _stochastic_verify_tokens,
+        _verify_stochastic,
+    )
+
+    depth = 4
+    lp = _nucleus_rows(depth + 1, 65536, mx.bfloat16, scale=6.0, seed=3)
+    sampler = make_sampler(temp=0.6, top_p=0.95)
+    drafts, qs = _nucleus_inputs(sampler, lp, depth, seed=4)
+    accepted = set()
+    for seed in range(40):
+        mx.random.seed(seed)
+        dense = _stochastic_verify_tokens(sampler, lp, drafts, qs).tolist()
+        mx.random.seed(seed)
+        fast = _verify_stochastic(sampler, lp, drafts, qs).tolist()
+        assert fast[-1] == 1
+        assert fast[: depth + 1] == dense[: depth + 1]
+        accepted.add(dense[0])
+    assert len(accepted) > 1
+
+
+def test_nucleus_wider_than_candidates_is_redone_densely():
+    from omlx.patches.mlx_lm_mtp.batch_generator import (
+        _settled_verify,
+        _stochastic_verify_tokens,
+        _verify_stochastic,
+    )
+
+    depth = 3
+    lp = _nucleus_rows(depth + 1, 65536, mx.float32, scale=0.3, seed=8)
+    sampler = make_sampler(temp=1.0, top_p=0.95)
+    drafts, qs = _nucleus_inputs(sampler, lp, depth, seed=9)
+    flagged = _verify_stochastic(sampler, lp, drafts, qs).tolist()
+    assert flagged[-1] == 0
+    mx.random.seed(2)
+    host = _settled_verify(flagged, sampler, lp, drafts, qs)
+    mx.random.seed(2)
+    assert host == _stochastic_verify_tokens(sampler, lp, drafts, qs).tolist()

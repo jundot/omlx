@@ -3,7 +3,9 @@
 
 #include "mma_dsa_indexer_score.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
@@ -37,6 +39,40 @@ bool row_contiguous(const array& arr) {
 
 array ensure_row_contiguous(const array& arr, Stream stream) {
   return contiguous(arr, false, stream);
+}
+
+constexpr float kOneThreadgroupFixedMs = 0.023f;
+constexpr float kOneThreadgroupMsPerKey = 7.3e-7f;
+constexpr float kOneThreadgroupExtraRowMs = 0.0008f;
+constexpr float kRowParallelFixedMs = 0.0425f;
+constexpr float kRowParallelExtraRowMs = 0.0077f;
+constexpr float kMinModelledSaving = 0.05f;
+constexpr int kMaxRowParallelRows = 8;
+
+constexpr float kModelledSingleWeight = 1.0f - kMinModelledSaving;
+constexpr float kRowParallelKeyFloor =
+    (kRowParallelFixedMs - kModelledSingleWeight * kOneThreadgroupFixedMs) /
+    (kModelledSingleWeight * kOneThreadgroupMsPerKey);
+constexpr float kRowParallelKeyFloorPerRow =
+    (kRowParallelExtraRowMs -
+     kModelledSingleWeight * kOneThreadgroupExtraRowMs) /
+    (kModelledSingleWeight * kOneThreadgroupMsPerKey);
+
+bool dsa_topk_row_parallel_pays_off(int keys, int64_t rows) {
+  if (rows <= 0 || rows > kMaxRowParallelRows) {
+    return false;
+  }
+  return float(keys) >=
+      kRowParallelKeyFloor + kRowParallelKeyFloorPerRow * float(rows - 1);
+}
+
+constexpr int kTopKThreads = 1024;
+constexpr int kKeysPerTopKBlock = 8 * kTopKThreads;
+constexpr int kMaxTopKBlocks = 16;
+
+int dsa_topk_row_parallel_nb(int keys) {
+  const int nb = (keys + kKeysPerTopKBlock - 1) / kKeysPerTopKBlock;
+  return std::min(nb, kMaxTopKBlocks);
 }
 
 class DSAIndexerScoresPrimitive : public Primitive {
@@ -82,7 +118,9 @@ class DSAIndexerScoresPrimitive : public Primitive {
       return true;
     }
     const bool weights_lh = weights.ndim() == 3;
-    if ((q.shape(1) != 32 && q.shape(1) != 64) || k.shape(1) != 1) {
+    // The head loop runs to H at runtime; Hy4-flash's compressed indexer has 16.
+    const int heads = q.shape(1);
+    if ((heads != 16 && heads != 32 && heads != 64) || k.shape(1) != 1) {
       return true;
     }
     if (weights_lh) {
@@ -625,6 +663,193 @@ class DSATopKIndicesPrimitive : public Primitive {
   bool causal_valid_prefix_;
 };
 
+class DSATopKRowParallelPrimitive : public Primitive {
+ public:
+  DSATopKRowParallelPrimitive(
+      Stream stream,
+      int topk,
+      bool causal_valid_prefix,
+      int nb)
+      : Primitive(stream),
+        topk_(topk),
+        causal_valid_prefix_(causal_valid_prefix),
+        nb_(nb) {}
+
+  void eval_cpu(
+      const std::vector<array>& /* inputs */,
+      std::vector<array>& /* outputs */) override {
+    throw std::runtime_error(
+        "DSATopKRowParallelPrimitive has no CPU path.");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    auto& s = stream();
+    auto& d = metal::device(s.device);
+    auto& out = outputs[0];
+    const auto& scores = inputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+
+    constexpr int threads = kTopKThreads;
+    const int B = scores.shape(0);
+    const int L = scores.shape(2);
+    const int K = scores.shape(3);
+    const size_t rows = size_t(B) * size_t(L);
+    const int nb = nb_;
+
+    array hist_hi({int(rows * 256)}, uint32, nullptr, {});
+    array hist_lo({int(rows * 256)}, uint32, nullptr, {});
+    array state({int(rows * 4)}, uint32, nullptr, {});
+    array block_counts({int(rows * nb * 2)}, uint32, nullptr, {});
+    array thread_counts({int(rows * nb * threads * 2)}, uint32, nullptr, {});
+    hist_hi.set_data(allocator::malloc(hist_hi.nbytes()));
+    hist_lo.set_data(allocator::malloc(hist_lo.nbytes()));
+    state.set_data(allocator::malloc(state.nbytes()));
+    block_counts.set_data(allocator::malloc(block_counts.nbytes()));
+    thread_counts.set_data(allocator::malloc(thread_counts.nbytes()));
+
+    DSATopKParams params{int(rows), L, K, topk_, causal_valid_prefix_};
+
+    auto lib = d.get_library("omlx_sparse_index_kernels", binary_dir());
+    auto& compute_encoder = metal::get_command_encoder(s);
+    compute_encoder.add_temporary(hist_hi);
+    compute_encoder.add_temporary(hist_lo);
+    compute_encoder.add_temporary(state);
+    compute_encoder.add_temporary(block_counts);
+    compute_encoder.add_temporary(thread_counts);
+
+    const std::string type_name = type_to_name(scores);
+
+    {
+      auto kernel = d.get_kernel("dsa_topk_rp_clear_t256", lib);
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_output_array(hist_hi, 0);
+      compute_encoder.set_bytes(params, 1);
+      compute_encoder.dispatch_threadgroups(
+          MTL::Size(rows, 1, 1), MTL::Size(256, 1, 1));
+    }
+    {
+      std::string name;
+      concatenate(
+          name,
+          "dsa_topk_rp_hist_hi_",
+          type_name,
+          "_topk",
+          topk_,
+          "_t",
+          threads);
+      auto kernel = d.get_kernel(name, lib);
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(scores, 0);
+      compute_encoder.set_output_array(hist_hi, 1);
+      compute_encoder.set_bytes(params, 2);
+      compute_encoder.set_bytes(nb, 3);
+      compute_encoder.dispatch_threadgroups(
+          MTL::Size(nb, rows, 1), MTL::Size(threads, 1, 1));
+    }
+    {
+      auto kernel = d.get_kernel("dsa_topk_rp_reduce_hi_t256", lib);
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(hist_hi, 0);
+      compute_encoder.set_output_array(hist_lo, 1);
+      compute_encoder.set_output_array(state, 2);
+      compute_encoder.set_bytes(params, 3);
+      compute_encoder.dispatch_threadgroups(
+          MTL::Size(rows, 1, 1), MTL::Size(256, 1, 1));
+    }
+    {
+      std::string name;
+      concatenate(
+          name,
+          "dsa_topk_rp_hist_lo_",
+          type_name,
+          "_topk",
+          topk_,
+          "_t",
+          threads);
+      auto kernel = d.get_kernel(name, lib);
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(scores, 0);
+      compute_encoder.set_output_array(hist_lo, 1);
+      compute_encoder.set_input_array(state, 2);
+      compute_encoder.set_bytes(params, 3);
+      compute_encoder.set_bytes(nb, 4);
+      compute_encoder.dispatch_threadgroups(
+          MTL::Size(nb, rows, 1), MTL::Size(threads, 1, 1));
+    }
+    {
+      auto kernel = d.get_kernel("dsa_topk_rp_reduce_lo_t32", lib);
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(hist_lo, 0);
+      compute_encoder.set_output_array(state, 1);
+      compute_encoder.set_bytes(params, 2);
+      compute_encoder.dispatch_threadgroups(
+          MTL::Size(rows, 1, 1), MTL::Size(32, 1, 1));
+    }
+    {
+      std::string name;
+      concatenate(
+          name,
+          "dsa_topk_rp_count_",
+          type_name,
+          "_topk",
+          topk_,
+          "_t",
+          threads);
+      auto kernel = d.get_kernel(name, lib);
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(scores, 0);
+      compute_encoder.set_input_array(state, 1);
+      compute_encoder.set_output_array(block_counts, 2);
+      compute_encoder.set_output_array(thread_counts, 3);
+      compute_encoder.set_bytes(params, 4);
+      compute_encoder.set_bytes(nb, 5);
+      compute_encoder.dispatch_threadgroups(
+          MTL::Size(nb, rows, 1), MTL::Size(threads, 1, 1));
+    }
+    {
+      std::string name;
+      concatenate(
+          name,
+          "dsa_topk_rp_emit_",
+          type_name,
+          "_topk",
+          topk_,
+          "_t",
+          threads);
+      auto kernel = d.get_kernel(name, lib);
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(scores, 0);
+      compute_encoder.set_output_array(out, 1);
+      compute_encoder.set_input_array(state, 2);
+      compute_encoder.set_input_array(thread_counts, 3);
+      compute_encoder.set_input_array(block_counts, 4);
+      compute_encoder.set_bytes(params, 5);
+      compute_encoder.set_bytes(nb, 6);
+      compute_encoder.dispatch_threadgroups(
+          MTL::Size(nb, rows, 1), MTL::Size(threads, 1, 1));
+    }
+  }
+
+  DEFINE_NAME(OMLXDSATopKRowParallelIndices)
+  DEFINE_INPUT_OUTPUT_SHAPE()
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& rhs =
+        static_cast<const DSATopKRowParallelPrimitive&>(other);
+    return topk_ == rhs.topk_ &&
+        causal_valid_prefix_ == rhs.causal_valid_prefix_ && nb_ == rhs.nb_;
+  }
+  auto state() const {
+    return std::make_tuple(topk_, causal_valid_prefix_, nb_);
+  }
+
+ private:
+  int topk_;
+  bool causal_valid_prefix_;
+  int nb_;
+};
+
 class FP32TopKIndicesPrimitive : public Primitive {
  public:
   explicit FP32TopKIndicesPrimitive(Stream stream) : Primitive(stream) {}
@@ -879,8 +1104,21 @@ array dsa_topk_indices_impl(
         "[sparse_index.dsa_topk_indices] unsupported M3 GLM shape.");
   }
 
-  Shape out_shape{
-      scores_contiguous.shape(0), 1, scores_contiguous.shape(2), topk};
+  const int L = scores_contiguous.shape(2);
+  Shape out_shape{scores_contiguous.shape(0), 1, L, topk};
+  if (!bucketed) {
+    const int keys = scores_contiguous.shape(-1);
+    const int64_t rows = int64_t(scores_contiguous.shape(0)) * L;
+    if (dsa_topk_row_parallel_pays_off(keys, rows)) {
+      const int nb = dsa_topk_row_parallel_nb(keys);
+      return array(
+          std::move(out_shape),
+          uint32,
+          std::make_shared<DSATopKRowParallelPrimitive>(
+              stream, topk, causal_valid_prefix, nb),
+          std::move(inputs));
+    }
+  }
   return array(
       std::move(out_shape),
       uint32,

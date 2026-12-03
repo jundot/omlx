@@ -18,10 +18,13 @@ import argparse
 import errno
 import faulthandler
 import math
+import os
 import socket
 import sys
+from pathlib import Path
 
 from ._version import __version__
+from .torch_runtime import latest_transformers, torch_runtime
 
 
 def _positive_float(value: str) -> float:
@@ -86,9 +89,7 @@ def _has_cli_overrides(args) -> bool:
 
 def _migrate_saved_network_auth(settings, args) -> None:
     import json
-    import os
     import tempfile
-    from pathlib import Path
 
     from .utils.network import is_valid_bind_host, network_auth_error
 
@@ -149,15 +150,35 @@ def _migrate_saved_network_auth(settings, args) -> None:
             temporary.unlink(missing_ok=True)
 
     if notice_path:
-        print(f"Warning: {message}", flush=True)
+        _post_startup_notice(message)
 
-        notice = Path(notice_path)
-        temporary = notice.with_suffix(".tmp")
-        try:
-            temporary.write_text(message, encoding="utf-8")
-            os.replace(temporary, notice)
-        finally:
-            temporary.unlink(missing_ok=True)
+
+def _post_startup_notice(message: str) -> None:
+    print(f"Warning: {message}", flush=True)
+    notice_path = os.environ.get("OMLX_STARTUP_NOTICE_PATH")
+    if not notice_path:
+        return
+    notice = Path(notice_path)
+    earlier = notice.read_text(encoding="utf-8") + "\n\n" if notice.exists() else ""
+    temporary = notice.with_suffix(".tmp")
+    try:
+        temporary.write_text(earlier + message, encoding="utf-8")
+        os.replace(temporary, notice)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _activate_runtimes(settings) -> str:
+    latest = latest_transformers(settings.base_path)
+    failure = latest.activate(settings.integrations.latest_transformers_enabled)
+    if failure:
+        settings.save_setting("integrations", "latest_transformers_enabled", False)
+    if latest.active_path:
+        print(f"Transformers {latest.active_version}: {latest.active_path}", flush=True)
+    runtime = torch_runtime(settings.base_path)
+    if settings.integrations.transformers_engine_enabled and runtime.activate():
+        print(f"PyTorch runtime: {runtime.site_packages}", flush=True)
+    return failure
 
 
 def _is_local_address(host: str) -> bool:
@@ -179,7 +200,11 @@ def serve_command(args):
     from ._version import __version__
     from . import process_title
     from .integrations.base import bracket_host
-    from .settings import burst_decode_env, init_settings
+    from .settings import (
+        GRACEFUL_SHUTDOWN_TIMEOUT_S,
+        burst_decode_env,
+        init_settings,
+    )
     from .logging_config import (
         AdminStatsAccessFilter,
         configure_file_logging,
@@ -206,6 +231,7 @@ def serve_command(args):
 
     # Initialize global settings first (to get log_level from file if not specified)
     settings = init_settings(base_path=args.base_path, cli_args=args)
+    runtime_failure = _activate_runtimes(settings)
 
     # The native ANE compile-cache gate reads this env var once, at the first
     # compile, so it must be exported before any engine loads. setdefault
@@ -287,6 +313,8 @@ def serve_command(args):
     except (OSError, ValueError) as error:
         print(f"Configuration error: {error}")
         sys.exit(1)
+    if runtime_failure:
+        _post_startup_notice(runtime_failure)
     errors = settings.validate()
     if errors:
         for error in errors:
@@ -294,9 +322,10 @@ def serve_command(args):
         sys.exit(1)
 
     # Save CLI args to settings.json if non-default values provided
+    saved_overrides: list[str] = []
     if _has_cli_overrides(args):
         try:
-            settings.save_cli_overrides(args)
+            saved_overrides = settings.save_cli_overrides(args)
             print("Saved CLI arguments to settings.json")
         except Exception as e:
             print(f"Warning: Failed to save settings: {e}")
@@ -310,6 +339,11 @@ def serve_command(args):
         retention_days=settings.logging.retention_days,
     )
     print(f"Log directory: {log_dir}")
+    for change in saved_overrides:
+        logging.getLogger("omlx.cli").info(
+            "CLI flag changed a saved setting, it also applies to future runs: %s",
+            change,
+        )
 
     # Enable native crash diagnostics (SIGABRT, SIGSEGV, SIGFPE, SIGBUS).
     # On Metal/MLX crashes (#511, #520), this dumps all Python thread
@@ -341,6 +375,7 @@ def serve_command(args):
         port=settings.server.port,
         log_level=uvicorn_level,
         access_log=show_access_log,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
     # Bind a socket per host so an occupied port fails fast before model preload.
     # uvicorn.Server.run(sockets=[...]) accepts a list and listens on all of them.
@@ -456,6 +491,7 @@ def serve_command(args):
             api_key=settings.auth.api_key,
             global_settings=settings,
         )
+        latest_transformers(settings.base_path).finish_boot()
 
         for h in bind_hosts:
             print(f"Starting server at http://{bracket_host(h)}:{settings.server.port}")
@@ -939,6 +975,10 @@ def diagnose_menubar() -> int:
     print()
     print("Note: Restore edits ControlCenter's own StatusKit approval, which")
     print("needs Full Disk Access. Without it, use the System Settings toggle.")
+    print()
+    print("If the log shows notch=true, the icon is behind the camera notch:")
+    print("  the menu bar is full. Quit or turn off a few other menu bar icons,")
+    print("  or use a menubar manager like Ice or Bartender.")
     return 0
 
 

@@ -84,8 +84,8 @@ float32 with the per-expert gate and up scales.
 Supported: ``transpose=True``, rhs-indices only, ``x`` of shape
 ``[M, 1, K]`` with a flat sorted ``uint32`` index of length ``M``, bf16/fp16
 activations, N a multiple of 32, affine 4/8-bit with group 32/64/128
-(scales and biases in the activation dtype), MXFP4 (group 32) and NVFP4
-(group 16, no global scale); the epilogue additionally needs
+(scales and biases in the activation dtype), MXFP4 and MXFP8 (group 32) and
+NVFP4 (group 16, no global scale); the epilogue additionally needs
 ``2 * n % 64 == 0``, the row map a uint32 ``[M]`` map and fewer than 2**32
 token-row elements. Anything else returns None and the caller keeps the
 stock path.
@@ -350,6 +350,31 @@ struct AffineQ {
   }
 };
 
+template <typename T, int GS, int BITS>
+struct RowQ {
+  using WT = T;
+  STEEL_CONST int kBits = BITS;
+  STEEL_CONST int kGroup = GS;
+  const device T* rscale;
+  int row_groups;
+
+  struct P {
+    float s;
+    float b;
+  };
+
+  METAL_FUNC void advance(const size_t n) thread {
+    rscale += n / row_groups;
+  }
+  METAL_FUNC P params(const int) const thread {
+    const float s = float(rscale[0]);
+    return P{s, -0.5f * float((1 << BITS) - 1) * s};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    return static_cast<WT>(p.s * float(q) + p.b);
+  }
+};
+
 // FP4: e2m1 values times the group scale, dequantized to bfloat like
 // mlx's fp QuantizedBlockLoader (Wtype = bfloat).
 // GS 32 is MXFP4 (e8m0 scales), GS 16 is NVFP4 (e4m3 scales).
@@ -378,6 +403,30 @@ struct Fp4Q {
   METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
     uint8_t qb = uint8_t(q);
     return static_cast<WT>(p.s * float(*(thread fp4_e2m1*)(&qb)));
+  }
+};
+
+template <int GS>
+struct Fp8Q {
+  using WT = bfloat;
+  STEEL_CONST int kBits = 8;
+  STEEL_CONST int kGroup = GS;
+  const device uint8_t* scales;
+
+  struct P {
+    float s;
+  };
+
+  METAL_FUNC void advance(const size_t n) thread {
+    scales += n;
+  }
+  METAL_FUNC P params(const int g) const thread {
+    uint8_t sb = scales[g];
+    return P{float(static_cast<bfloat>(*(thread fp8_e8m0*)(&sb)))};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    uint8_t qb = uint8_t(q);
+    return static_cast<WT>(p.s * float(*(thread fp8_e4m3*)(&qb)));
   }
 };
 
@@ -434,21 +483,25 @@ struct TileLoader {
   using P = typename Q::P;
   STEEL_CONST int kBits = Q::kBits;
   STEEL_CONST int kVPT = G::kVPT;
-  STEEL_CONST int kWords = kVPT * kBits / 32;
+  STEEL_CONST bool kShort5 = (kBits == 5 && (kVPT * kBits) % 32 != 0);
+  STEEL_CONST int kWords = kShort5 ? 1 : (kVPT * kBits / 32);
+  STEEL_CONST int kShorts = kShort5 ? (kVPT * kBits / 16) : 1;
   STEEL_CONST int kPer = 32 / kBits;
   STEEL_CONST uint32_t kMask = (1u << kBits) - 1u;
   STEEL_CONST int kGV = kVPT < Q::kGroup ? kVPT : Q::kGroup;
   STEEL_CONST int kNG = kVPT / kGV;
-  STEEL_CONST int kWPG = kGV * kBits / 32;
+  STEEL_CONST int kWPG = kShort5 ? 1 : (kGV * kBits / 32);
   STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
-  static_assert(kWords * 32 == kVPT * kBits, "whole words per thread");
-  static_assert(kWPG >= 1 && kNG * kWPG == kWords, "group split");
+  static_assert(kShort5 ? (kShorts * 16 == kVPT * kBits) : (kWords * 32 == kVPT * kBits), "whole words per thread");
+  static_assert(kShort5 || (kWPG >= 1 && kNG * kWPG == kWords), "group split");
 
   const device uint32_t* src;
+  const device uint16_t* src16;
   Q q;
   const short row;
   const short col;
   uint32_t raw[kWords];
+  uint16_t raw16[kShorts];
   P p[kNG];
 
   METAL_FUNC TileLoader(
@@ -461,16 +514,25 @@ struct TileLoader {
         row(short(lid / G::kTPR)),
         col(short((lid % G::kTPR) * kVPT)) {
     const size_t w_off = PAIR ? size_t(pair_row(row, half_n)) : size_t(row);
-    src = (const device uint32_t*)(w_tile + w_off * (K * kBits / 8) +
-                                   col * kBits / 8);
+    const device uint8_t* base = w_tile + w_off * (K * kBits / 8) + col * kBits / 8;
+    src = (const device uint32_t*)base;
+    src16 = (const device uint16_t*)base;
     q.advance(w_off * (K / Q::kGroup));
   }
 
   METAL_FUNC void fetch(const int kb) thread {
-    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kWords; i++) {
-      raw[i] = ptr[i];
+    if constexpr (kShort5) {
+      const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kShorts; i++) {
+        raw16[i] = ptr[i];
+      }
+    } else {
+      const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kWords; i++) {
+        raw[i] = ptr[i];
+      }
     }
     STEEL_PRAGMA_UNROLL
     for (short g = 0; g < kNG; g++) {
@@ -479,11 +541,25 @@ struct TileLoader {
   }
 
   METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
-    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kWords; i++) {
-      if (col + i * kPer < k_valid) {
-        raw[i] = ptr[i];
+    if constexpr (kShort5) {
+      const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kShorts; i++) {
+        if (col + (i * 16) / kBits < k_valid) {
+          raw16[i] = ptr[i];
+        }
+      }
+    } else {
+      const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kWords; i++) {
+        if constexpr (kBits == 3 || kBits == 5) {
+          if (col + (i * 32) / kBits < k_valid) {
+            raw[i] = ptr[i];
+          }
+        } else if (col + i * kPer < k_valid) {
+          raw[i] = ptr[i];
+        }
       }
     }
     STEEL_PRAGMA_UNROLL
@@ -497,15 +573,45 @@ struct TileLoader {
   METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
       thread {
     threadgroup WT* dst = Ws + row * kBKP + col;
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kWords; i++) {
-      if (col + i * kPer < k_valid) {
-        vec<WT, kPer> v;
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < kPer; j++) {
-          v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+    if constexpr (kShort5) {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kVPT; ++i) {
+        if (col + i < k_valid) {
+          const short bit = i * 5;
+          const short word = bit / 16;
+          const short shift = bit % 16;
+          uint32_t code = uint32_t(raw16[word]) >> shift;
+          if (shift > 11 && word + 1 < kShorts) {
+            code |= uint32_t(raw16[word + 1]) << (16 - shift);
+          }
+          dst[i] = Q::dq(p[i / kGV], code & kMask);
         }
-        *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
+      }
+    } else if constexpr (kBits == 3 || kBits == 5) {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kVPT; ++i) {
+        if (col + i < k_valid) {
+          const short bit = i * kBits;
+          const short word = bit / 32;
+          const short shift = bit % 32;
+          uint32_t code = raw[word] >> shift;
+          if (shift > 32 - kBits && word + 1 < kWords) {
+            code |= raw[word + 1] << (32 - shift);
+          }
+          dst[i] = Q::dq(p[i / kGV], code & kMask);
+        }
+      }
+    } else {
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kWords; i++) {
+        if (col + i * kPer < k_valid) {
+          vec<WT, kPer> v;
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < kPer; j++) {
+            v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+          }
+          *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
+        }
       }
     }
   }
@@ -1043,26 +1149,39 @@ _MM_SOURCE_TMPL = """
     }}
     {q_init}
     if constexpr (SCHED == 1) {{
-        omlx_gqmm::gather_db<T, Q, G>(
-            x, tiles, (const device uint8_t*)w, q, desc, y_col, y, params[0],
+        omlx_gqmm::gather_db<T, Q, G, 0, {mapped}>(
+            x, {rmap}, (const device uint8_t*)w, q, desc, y_col, y, params[0],
             params[1], Ws, simdgroup_index_in_threadgroup,
             thread_index_in_simdgroup);
     }} else {{
-        omlx_gqmm::gather_seg<T, Q, G, ALIGN_N, ALIGN_K>(
-            x, tiles, (const device uint8_t*)w, q, desc, y_col, y, params[0],
+        omlx_gqmm::gather_seg<T, Q, G, ALIGN_N, ALIGN_K, 0, {mapped}>(
+            x, {rmap}, (const device uint8_t*)w, q, desc, y_col, y, params[0],
             params[1], Ws, simdgroup_index_in_threadgroup,
             thread_index_in_simdgroup);
     }}
 """
 
-_AFFINE_SOURCE = _MM_SOURCE_TMPL.format(
-    q_type="using Q = omlx_gqmm::AffineQ<T, GS, BITS>;",
-    q_init="Q q{scales, biases};",
-)
 
-_FP_SOURCE = _MM_SOURCE_TMPL.format(
-    q_type="using Q = omlx_gqmm::Fp4Q<GS>;",
-    q_init="Q q{scales};",
+def _mm_source(q_type: str, q_init: str, mapped: bool) -> str:
+    return _MM_SOURCE_TMPL.format(
+        q_type=q_type,
+        q_init=q_init,
+        mapped="true" if mapped else "false",
+        rmap="rmap" if mapped else "tiles",
+    )
+
+
+_AFFINE_MM_Q = ("using Q = omlx_gqmm::AffineQ<T, GS, BITS>;", "Q q{scales, biases};")
+_FP_MM_Q = ("using Q = omlx_gqmm::Fp4Q<GS>;", "Q q{scales};")
+_AFFINE_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=False)
+_FP_SOURCE = _mm_source(*_FP_MM_Q, mapped=False)
+_AFFINE_MAP_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=True)
+_FP_MAP_SOURCE = _mm_source(*_FP_MM_Q, mapped=True)
+
+_FP8_SOURCE = _mm_source("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};", False)
+
+_ROW_SOURCE = _mm_source(
+    "using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};", False
 )
 
 # ---------------------------------------------------------------------------
@@ -1211,6 +1330,19 @@ _FP_ACT_MAP_SOURCE = _act_source(*_FP_Q, mapped=True)
 _FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, oai=True)
 _FP_OAI_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, oai=True)
 
+_AFFINE_SPLIT_ACT = _ACT_SOURCE_TMPL.format(
+    q_type=_AFFINE_Q[0],
+    q_init="""const bool up_row = omlx_gqmm::loads_up<G>(
+        simdgroup_index_in_threadgroup * 32 + thread_index_in_simdgroup);
+    Q q{up_row ? su : scales, up_row ? bu : biases};
+    const device uint8_t* w_sel = (const device uint8_t*)(up_row ? wu : w);""",
+    args="lim[0]",
+    mapped="true",
+    split="true",
+    rmap="rmap",
+    w="w_sel",
+)
+
 # Epilogue kinds (the kernel's EPI): silu(gate) * up, and the clamped form.
 # _EPI_OAI is the scaled SwiGLU-OAI of split gate/up operands.
 _EPI_SWIGLU = 1
@@ -1279,7 +1411,11 @@ def _get_act_kernel(kind: str):
         mapped = kind.endswith("_map")
         family = kind.removesuffix("_map")
         inputs = ["x", "w", "scales"]
-        inputs += {"affine_act": ["biases"], "fp_oai": ["wu", "su"]}.get(family, [])
+        inputs += {
+            "affine_act": ["biases"],
+            "affine_split_act": ["biases", "wu", "su", "bu"],
+            "fp_oai": ["wu", "su"],
+        }.get(family, [])
         inputs += ["tiles", "tile_count", "params"]
         inputs += ["oai", "gsc", "usc"] if family == "fp_oai" else ["lim"]
         if mapped:
@@ -1289,11 +1425,13 @@ def _get_act_kernel(kind: str):
             "fp_act": _FP_ACT_SOURCE,
             "fp_oai": _FP_OAI_SOURCE,
             "affine_act_map": _AFFINE_ACT_MAP_SOURCE,
+            "affine_split_act_map": _AFFINE_SPLIT_ACT,
             "fp_act_map": _FP_ACT_MAP_SOURCE,
             "fp_oai_map": _FP_OAI_MAP_SOURCE,
         }[kind]
         name = {
             "affine_act": "omlx_gqmm_affine_swiglu",
+            "affine_split_act": "omlx_gqmm_affine_split_swiglu",
             "fp_act": "omlx_gqmm_mxfp4_swiglu",
             "fp_oai": "omlx_gqmm_fp4_swiglu_oai",
         }[family]
@@ -1309,10 +1447,8 @@ def _get_act_kernel(kind: str):
 
 
 def _get_kernel(kind: str):
-    """Build (once) the ``scan``, ``affine`` or ``fp`` kernel object (and
-    the ``*_act`` / ``fp_oai`` epilogue variants)."""
     global _header_failed
-    if kind.endswith(("_act", "_oai", "_map")):
+    if kind.removesuffix("_map").endswith(("_act", "_oai")):
         return _get_act_kernel(kind)
     kernel = _kernels.get(kind)
     if kernel is not None or _header_failed:
@@ -1339,30 +1475,27 @@ def _get_kernel(kind: str):
                     Path(mx.__file__).parent / "include",
                 )
                 return None
-            if kind == "affine":
-                kernel = mx.fast.metal_kernel(
-                    name="omlx_gqmm_affine_v2",
-                    input_names=[
-                        "x",
-                        "w",
-                        "scales",
-                        "biases",
-                        "tiles",
-                        "tile_count",
-                        "params",
-                    ],
-                    output_names=["y"],
-                    header=mlx_src + _MM_HEADER,
-                    source=_AFFINE_SOURCE,
-                )
-            else:
-                kernel = mx.fast.metal_kernel(
-                    name="omlx_gqmm_mxfp4_v2",
-                    input_names=["x", "w", "scales", "tiles", "tile_count", "params"],
-                    output_names=["y"],
-                    header=mlx_src + _MM_HEADER,
-                    source=_FP_SOURCE,
-                )
+            mapped = kind.endswith("_map")
+            affine = kind.removesuffix("_map") == "affine"
+            inputs = ["x", "w", "scales"] + (["biases"] if affine else [])
+            inputs += ["tiles", "tile_count", "params"]
+            if mapped:
+                inputs.append("rmap")
+            name, source = {
+                "affine": ("omlx_gqmm_affine_v2", _AFFINE_SOURCE),
+                "affine_map": ("omlx_gqmm_affine_v2_map", _AFFINE_MAP_SOURCE),
+                "fp": ("omlx_gqmm_mxfp4_v2", _FP_SOURCE),
+                "fp_map": ("omlx_gqmm_mxfp4_v2_map", _FP_MAP_SOURCE),
+                "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
+                "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
+            }[kind]
+            kernel = mx.fast.metal_kernel(
+                name=name,
+                input_names=inputs,
+                output_names=["y"],
+                header=mlx_src + _MM_HEADER,
+                source=source,
+            )
         _kernels[kind] = kernel
         return kernel
 
@@ -1409,6 +1542,8 @@ def supports(
     bits: int,
     mode: str,
     row_map: Optional[mx.array] = None,
+    *,
+    allow_low_bit_affine: bool = False,
 ) -> bool:
     """True when ``sorted_gather_qmm`` handles this call (layout/dtypes).
 
@@ -1440,7 +1575,11 @@ def supports(
     if E == 0 or E > _MAX_EXPERTS or N == 0 or N % 32 or K % 32:
         return False
     if mode == "affine":
-        if bits not in (4, 8) or group_size not in (32, 64, 128):
+        if bits not in (4, 5, 8) and not (allow_low_bit_affine and bits in (2, 3)):
+            return False
+        if group_size not in (32, 64, 128):
+            return False
+        if bits in (2, 3) and (group_size != 64 or K % 64):
             return False
         if biases is None or K % group_size:
             return False
@@ -1453,10 +1592,22 @@ def supports(
             return False
         if scales.dtype != mx.uint8:
             return False
+    elif mode == "mxfp8":
+        if bits != 8 or group_size != 32 or biases is not None:
+            return False
+        if scales.dtype != mx.uint8:
+            return False
+    elif mode == "oqh":
+        if bits not in (2, 3, 4) or group_size != 64 or K % 64 or biases is not None:
+            return False
+        if scales.dtype != x.dtype:
+            return False
     else:
         return False
     if w.shape[2] * 32 != K * bits:
         return False
+    if mode == "oqh":
+        return scales.shape == (E, N)
     return scales.shape == (E, N, K // group_size)
 
 
@@ -1477,20 +1628,17 @@ def _launch(
     up=None,
     expert_scales=None,
 ):
-    """Tile pre-pass + matmul. ``epi`` > 0 runs the activation epilogue on
-    the ``[gate; up]`` rows of ``w`` (``N % 64 == 0``) and returns
-    ``[M, 1, N / 2]``; with it, ``row_map`` reads the sorted rows as
-    ``x[row_map]`` in place. ``_EPI_OAI`` takes the gate rows in ``w`` and the
-    up operand in ``up`` = ``(w, scales)``, ``limit`` = ``(alpha, limit,
-    beta)`` and ``expert_scales`` = ``(gate, up)``."""
     scan = _get_kernel("scan")
-    kind = "affine" if mode == "affine" else "fp"
-    if row_map is not None and not epi:
+    kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
+    if row_map is not None and not epi and kind not in ("affine", "fp"):
         return None
     if epi:
-        kind += "_oai" if epi == _EPI_OAI else "_act"
-        if row_map is not None:
-            kind += "_map"
+        if mode == "affine" and up is not None:
+            kind = "affine_split_act"
+        else:
+            kind += "_oai" if epi == _EPI_OAI else "_act"
+    if row_map is not None:
+        kind += "_map"
     mm = _get_kernel(kind)
     if scan is None or mm is None:
         return None
@@ -1514,6 +1662,7 @@ def _launch(
     template = [("T", x.dtype), ("GS", group_size)]
     if mode == "affine":
         inputs.append(biases)
+    if mode in ("affine", "oqh"):
         template.append(("BITS", bits))
     if up is not None:
         inputs += up
@@ -1529,10 +1678,10 @@ def _launch(
         inputs.append(mx.array(bound, dtype=x.dtype).reshape(1))
     if epi:
         template.append(("EPI", int(epi)))
-        if row_map is not None:
-            inputs.append(row_map)
     else:
         template.append(("ALIGN_N", N % _BN == 0))
+    if row_map is not None:
+        inputs.append(row_map)
     template += [
         ("ALIGN_K", K % plan.bk == 0),
         ("BM", bm),
@@ -1611,11 +1760,21 @@ def _self_test(key: tuple) -> Optional[bool]:
     dtype, mode, bits, group_size, plan, align_n, align_k = key
     N = 128 if align_n else 96
     K = _canary_k(plan, align_k)
+    ref_mode = "affine" if mode == "oqh" else mode
     try:
         wq, scales, biases, wd, x, idx = _canary_problem(
-            dtype, mode, bits, group_size, N, K
+            dtype, ref_mode, bits, group_size, N, K
         )
-        out = _launch(x, wq, scales, biases, idx, group_size, bits, mode, plan, None)
+        kernel_scales, kernel_biases = scales, biases
+        if mode == "oqh":
+            steps = mx.random.randint(8, 16, scales.shape[:2], key=mx.random.key(5))
+            kernel_scales = (steps.astype(mx.float32) / 512).astype(dtype)
+            kernel_biases = None
+            scales = mx.repeat(kernel_scales[..., None], K // group_size, axis=-1)
+            biases = scales * -((2**bits - 1) / 2)
+        out = _launch(
+            x, wq, kernel_scales, kernel_biases, idx, group_size, bits, mode, plan, None
+        )
         if out is None:
             return False
         if K % 64 == 0:
@@ -1628,7 +1787,7 @@ def _self_test(key: tuple) -> Optional[bool]:
                 transpose=True,
                 group_size=group_size,
                 bits=bits,
-                mode=mode,
+                mode=ref_mode,
                 sorted_indices=True,
             )
             ok = bool(mx.array_equal(out, ref).item())
@@ -1829,6 +1988,40 @@ def _self_test_act_map(key: tuple) -> Optional[bool]:
     return ok
 
 
+def _self_test_map(key: tuple) -> bool | None:
+    dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
+    n = 128 if align_n else 96
+    k = _canary_k(plan, align_k)
+    try:
+        m = sum(_CANARY_COUNTS)
+        t = m // 3
+        wq, scales, biases, _, _, idx = _canary_problem(
+            dtype, mode, bits, group_size, n, k
+        )
+        x_tok = (mx.random.normal((t, 1, k), key=mx.random.key(0x70D))).astype(dtype)
+        row_map = ((mx.arange(m, dtype=mx.uint32) * 7 + 3) % t).astype(mx.uint32)
+        tail = (idx, group_size, bits, mode, plan, None)
+        out = _launch(x_tok, wq, scales, biases, *tail, row_map=row_map)
+        ref = _launch(x_tok[row_map], wq, scales, biases, *tail)
+        if out is None or ref is None:
+            return False
+        ok = _bits_equal(out, ref)
+    except Exception as e:
+        if "transformation" in str(e):
+            return None
+        logger.warning(
+            "NAX sorted row-map self-test raised for %s: %s", _describe(key[:7]), e
+        )
+        return False
+    if not ok:
+        logger.warning(
+            "NAX sorted row map disabled for %s: canary not bit-identical to "
+            "the materialised rows",
+            _describe(key[:7]),
+        )
+    return ok
+
+
 def _checked(key: tuple, test) -> bool:
     """The cached self-test verdict for ``key`` (running ``test`` once)."""
     ok = _verified.get(key)
@@ -1855,19 +2048,22 @@ def sorted_gather_qmm(
     stream=None,
     plan: Optional[Plan] = None,
     verify: bool = True,
+    row_map: mx.array | None = None,
 ) -> Optional[mx.array]:
     """``x @ w[indices].T`` for sorted rows on the tensor units.
 
     ``indices`` must group each expert's rows in one contiguous run (see
     the module docstring). ``plan`` pins a configuration (testing); by
-    default ``_plan`` picks one. Returns None when the call is not
-    supported (see ``supports``), the kernels cannot be
+    default ``_plan`` picks one. With ``row_map`` (uint32 ``[M]``) the
+    sorted rows are ``x[row_map]``, read in place (bit-identical, checked
+    per instantiation as for ``sorted_gather_qmm_swiglu``). Returns None
+    when the call is not supported (see ``supports``), the kernels cannot be
     built or the instantiation failed its one-time self-test; the caller
     then keeps the stock path.
     """
-    if not supports(x, w, scales, biases, indices, group_size, bits, mode):
+    if not supports(x, w, scales, biases, indices, group_size, bits, mode, row_map):
         return None
-    M, K = int(x.shape[0]), int(x.shape[2])
+    M, K = int(indices.shape[0]), int(x.shape[2])
     E, N = int(w.shape[0]), int(w.shape[1])
     if plan is None:
         plan = _plan(M, E, K, N)
@@ -1878,7 +2074,21 @@ def sorted_gather_qmm(
         key = (x.dtype, mode, bits, group_size, plan, N % _BN == 0, K % plan.bk == 0)
         if not _checked(key, _self_test):
             return None
-    return _launch(x, w, scales, biases, indices, group_size, bits, mode, plan, stream)
+        if row_map is not None and not _checked(key + ("map",), _self_test_map):
+            return None
+    return _launch(
+        x,
+        w,
+        scales,
+        biases,
+        indices,
+        group_size,
+        bits,
+        mode,
+        plan,
+        stream,
+        row_map=row_map,
+    )
 
 
 def sorted_gather_qmm_swiglu(
@@ -1922,7 +2132,9 @@ def sorted_gather_qmm_swiglu(
     not verified; the caller then
     keeps the unfused path (materialising ``x[row_map]``).
     """
-    if not supports(x, w, scales, biases, indices, group_size, bits, mode, row_map):
+    if mode == "mxfp8" or not supports(
+        x, w, scales, biases, indices, group_size, bits, mode, row_map
+    ):
         return None
     M, K = int(indices.shape[0]), int(x.shape[2])
     E, N = int(w.shape[0]), int(w.shape[1])
@@ -2019,4 +2231,111 @@ def sorted_gather_qmm_swiglu_oai(
         x, w, scales, None, indices, group_size, bits, mode, plan, stream,
         epi=_EPI_OAI, limit=consts, row_map=row_map, up=(wu, su),
         expert_scales=expert_scales,
+    )
+
+
+_SPLIT_AFFINE_PLAN = Plan(_SCHED_SEG, 64, 64, 0, 0)
+# Retain the existing gather for affine 4-bit g128, which regressed on short runs.
+_SPLIT_AFFINE_GROUPS = {2: (64,), 3: (64,), 4: (32, 64), 8: (32, 64, 128)}
+
+
+def _check_split_affine(key):
+    _, dtype, limit, bits, group_size = key
+    count = sum(_CANARY_COUNTS)
+    row_scale = mx.power(10.0, mx.linspace(-1.0, 1.2, count)).reshape(count, 1, 1)
+    w, scales, biases, _, x, idx = _canary_problem(
+        dtype, "affine", bits, group_size, 128, 256, x_scale=row_scale
+    )
+    gate = (w[:, :64], scales[:, :64], biases[:, :64])
+    up = (w[:, 64:], scales[:, 64:], biases[:, 64:])
+    mapping = mx.arange(count - 1, -1, -1, dtype=mx.uint32)
+    expanded = x[mapping]
+    stock = _stock_gather_qmm()
+
+    def project(gather, packed):
+        return gather(
+            expanded,
+            *packed,
+            rhs_indices=idx,
+            group_size=group_size,
+            bits=bits,
+            sorted_indices=True,
+        )
+
+    actual = _launch(
+        x,
+        *gate,
+        idx,
+        group_size,
+        bits,
+        "affine",
+        _SPLIT_AFFINE_PLAN,
+        None,
+        epi=_EPI_CLAMPED,
+        limit=limit,
+        row_map=mapping,
+        up=up,
+    )
+    if actual is None:
+        return False
+    # Also match the active oMLX gather when it overrides the stock MLX path.
+    return all(
+        _bits_equal(
+            reference_activation(project(gather, up), project(gather, gate), limit),
+            actual,
+        )
+        for gather in (stock, mx.gather_qmm)
+    )
+
+
+def split_affine_swiglu(x, gate, up, indices, row_map, limit, *, bits, group_size):
+    """Fuse sorted, separate affine gate/up with mapped rows and a clamp."""
+    w, _, _ = gate
+    min_rows_per_expert = 4 if bits == 3 else 16
+    if (
+        group_size not in _SPLIT_AFFINE_GROUPS.get(bits, ())
+        or limit is None
+        or not math.isfinite(limit)
+        or w.ndim != 3
+        or indices.size // max(w.shape[0], 1) < min_rows_per_expert
+        or x.shape[-1] % 64
+        or up[0].shape != w.shape
+    ):
+        return None
+    if not all(
+        supports(
+            x,
+            *weights,
+            indices,
+            group_size,
+            bits,
+            "affine",
+            row_map,
+            allow_low_bit_affine=True,
+        )
+        for weights in (gate, up)
+    ):
+        return None
+    key = ("split_affine", x.dtype, float(limit), bits, group_size)
+    try:
+        supported = _checked(key, _check_split_affine)
+    except (RuntimeError, TypeError, ValueError) as error:
+        logger.warning("Split affine gate/up canary failed: %s", error)
+        _verified[key] = False
+        return None
+    if not supported:
+        return None
+    return _launch(
+        x,
+        *gate,
+        indices,
+        group_size,
+        bits,
+        "affine",
+        _SPLIT_AFFINE_PLAN,
+        None,
+        epi=_EPI_CLAMPED,
+        limit=limit,
+        row_map=row_map,
+        up=up,
     )
