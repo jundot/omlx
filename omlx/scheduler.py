@@ -4663,7 +4663,7 @@ class Scheduler:
                 self, request, len(request.prompt_token_ids) - n_tokens
             )
             cache = existing_cache or make_prompt_cache(self.model)
-            self._tag_loop_thinking_cache(cache, request)
+            Scheduler._tag_loop_thinking_cache(cache, request)
             # TurboQuant: a TQ cache here makes _merge_caches() build a
             # BatchTurboQuantKVCache (via the monkey-patched merge), so the
             # one decode token quantizes against TQ history. An empty fresh
@@ -4683,7 +4683,7 @@ class Scheduler:
             prompt_cache = existing_cache
         else:
             prompt_cache = make_prompt_cache(self.model)
-        self._tag_loop_thinking_cache(prompt_cache, request)
+        Scheduler._tag_loop_thinking_cache(prompt_cache, request)
 
         # Fresh TurboQuant requests run fp16 during the cold prefill loop and
         # are quantized once at the end. A restored TurboQuant prefix runs a
@@ -7151,7 +7151,7 @@ class Scheduler:
             if existing_cache is not None
             else make_prompt_cache(self.model)
         )
-        self._tag_loop_thinking_cache(prompt_cache, request)
+        Scheduler._tag_loop_thinking_cache(prompt_cache, request)
         Scheduler._dequantize_restored_turboquant_prefix(
             self, prompt_cache, len(tokens) - 1, request.request_id
         )
@@ -7165,7 +7165,7 @@ class Scheduler:
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
             and not getattr(request, "skip_cache_store", False)
-            and not self._loopcd_bypasses_cache(request)
+            and not Scheduler._loopcd_bypasses_cache(self, request)
         )
         if getattr(request, "benchmark_trace", False):
             request.benchmark_boundary_enabled = boundary_enabled

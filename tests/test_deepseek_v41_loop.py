@@ -1445,7 +1445,12 @@ def test_mtp_verify_and_randomized_partial_rollback_with_loop(
             patch.setattr(m_sparse, "_forward", _fail_forward)
             assert m_sparse.mtp_partial_rollback(c_verify, accepted, 3)
         assert c_verify[0]._mtp_draft_stash is None
-        m_sparse(block[:, : accepted + 1], cache=c_replay, return_hidden=True)
+        m_sparse(
+            block[:, : accepted + 1],
+            cache=c_replay,
+            return_hidden=True,
+            _loop_exact_rows=True,
+        )
         token_cursor += accepted + 1
 
         assert len(c_verify) == len(c_replay) == cfg_sparse.n_layers + (depth - 1) * 2
