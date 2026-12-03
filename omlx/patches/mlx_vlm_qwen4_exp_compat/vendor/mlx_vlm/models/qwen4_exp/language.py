@@ -29,7 +29,8 @@ from omlx.memory_monitor import (
 )
 
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
-from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity, _roll_logical_prefix
+from omlx.patches.kv_roll import _roll_logical_prefix
+from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_qmv
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
@@ -3625,7 +3626,13 @@ class DiskBackedShardedEmbedding(nn.Module):
         register_ple_resource(self, priority=1)
         model_path = Path(model_path)
         index_path = model_path / "model.safetensors.index.json"
-        weight_map = json.loads(index_path.read_text()).get("weight_map", {})
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text()).get("weight_map", {})
+        else:
+            # A checkpoint saved as one model.safetensors has no index.
+            reader = _SafeTensorMMap(model_path / "model.safetensors")
+            self._readers[reader.path.name] = reader
+            weight_map = dict.fromkeys(reader._header, reader.path.name)
 
         def register_reader(key: str) -> _SafeTensorMMap:
             filename = weight_map[key]

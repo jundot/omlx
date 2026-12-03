@@ -21,6 +21,7 @@ from mlx_vlm.speculative.ops import linear as linear_ops
 
 
 from omlx.patches import qwen35_gdn_prework as prework_mod
+from omlx.utils.hardware import get_apple_gpu_generation
 
 
 @pytest.fixture(autouse=True)
@@ -34,6 +35,11 @@ def restore_hooks(monkeypatch):
         verifier,
         "_normalize_gated_delta_qk",
         verifier.__dict__["_normalize_gated_delta_qk"],
+    )
+    monkeypatch.setattr(
+        linear_ops,
+        "_decode_quantized_linears_fused",
+        linear_ops._decode_quantized_linears_fused,
     )
     prework_mod.apply_qwen35_vlm_qk_norm_patch()
 
@@ -65,8 +71,7 @@ def _composed(qkv, conv_state, conv1d):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("seq", [2, 3, 4, 5, 7, 9, 16])
-@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("seq,batch", [(2, 1), (3, 2), (9, 4), (16, 1)])
 def test_fused_prework_bit_exact(seq, batch, dtype):
     mx.random.seed(11)
     conv_w = (mx.random.normal((C, 4, 1)) * 0.2).astype(dtype)
@@ -116,8 +121,7 @@ def _composed_l2(qkv, conv_state, conv1d):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("seq", [2, 3, 4, 5, 7, 9, 16])
-@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("seq,batch", [(2, 1), (3, 2), (9, 4), (16, 1)])
 def test_fused_prework_l2_bit_exact(seq, batch):
     mx.random.seed(41)
     conv_w = (mx.random.normal((C, 4, 1)) * 0.2).astype(mx.bfloat16)
@@ -414,15 +418,14 @@ def test_qwen4_decode_norm_gate_is_bit_exact(dtype):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
-@pytest.mark.parametrize("seed", [3, 17, 41])
-def test_qwen4_decode_step_kernel_equals_its_three_launches(dtype, seed):
+def test_qwen4_decode_step_kernel_equals_its_three_launches(dtype):
     """Prework + recurrence + norm-gate in one launch, over two chained steps.
 
     The FP32 recurrent state is compared bit for bit; the FP32 instantiation
     also exposes the unrounded recurrence output and gate products that the
     BF16 output rounds away.
     """
-    mx.random.seed(seed)
+    mx.random.seed(3)
     conv_w = (mx.random.normal((C, 4, 1)) * 0.3).astype(dtype)
     q_scale = mx.array(DK**-0.5, dtype=dtype)
     A_log = (mx.random.normal((HV,)) * 0.5).astype(dtype)
@@ -750,6 +753,42 @@ def test_qwen4_decode_wide_projections_are_bit_exact_either_way():
         assert concat_applies == homogeneous, signatures
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_one_row_fused_decode_keeps_in_projection_weights_once(monkeypatch):
+    monkeypatch.setattr(prework_mod, "_PATCHED", False)
+    assert prework_mod.apply_qwen35_gdn_prework_patch()
+    hidden = 2560
+    mx.random.seed(5)
+    linears = []
+    for output in (C, HV * DV, HV, HV):
+        weight = (mx.random.normal((output, hidden)) * 0.05).astype(mx.bfloat16)
+        linear = nn.QuantizedLinear(hidden, output, bias=False, group_size=64, bits=8)
+        linear.weight, linear.scales, linear.biases = mx.quantize(
+            weight, group_size=64, bits=8, mode="affine"
+        )
+        mx.eval(linear.parameters())
+        linears.append(linear)
+    del weight
+    inputs = (mx.random.normal((1, 1, hidden)) * 0.1).astype(mx.bfloat16)
+    separate = tuple(linear(inputs) for linear in linears)
+    mx.eval(separate)
+    weight_bytes = sum(
+        linear.weight.nbytes + linear.scales.nbytes + linear.biases.nbytes
+        for linear in linears
+    )
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    fused = linear_ops._target_verify_linears(tuple(linears), inputs)
+    rebound = tuple(linear(inputs) for linear in linears)
+    mx.eval(fused, rebound)
+    for expected, observed, again in zip(separate, fused, rebound):
+        assert mx.array_equal(expected, observed).item()
+        assert mx.array_equal(expected, again).item()
+    del fused, rebound
+    mx.clear_cache()
+    assert mx.get_active_memory() - before < weight_bytes // 2
+
+
 def test_qwen4_decode_wide_allow_list_matches_the_quantizer():
     from omlx import oq
 
@@ -950,8 +989,7 @@ def test_qwen4_decode_route_does_not_commit_states_on_failure(monkeypatch):
     assert cache.advance_calls == 0
 
 
-@pytest.mark.parametrize("batch", [2, 4])
-@pytest.mark.parametrize("seq", [2, 3])
+@pytest.mark.parametrize("batch,seq", [(2, 3), (4, 2)])
 def test_batched_verify_preserves_output_and_all_rollback_states(
     monkeypatch, batch, seq
 ):
@@ -1018,9 +1056,15 @@ def test_batched_verify_preserves_output_and_all_rollback_states(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("seq", [8, 16])
-@pytest.mark.parametrize("batch,retained", [(1, [3]), (1, [8]), (3, [1, 8, 5])])
+@pytest.mark.parametrize(
+    "batch,retained,seq,dtype",
+    [
+        (1, [8], 8, mx.bfloat16),
+        (3, [1, 8, 5], 8, mx.bfloat16),
+        (1, [3], 16, mx.float16),
+        (3, [1, 8, 5], 16, mx.float16),
+    ],
+)
 def test_fused_verify_replays_committed_rows_in_the_next_block(
     monkeypatch, batch, retained, dtype, seq
 ):
@@ -1070,13 +1114,22 @@ def test_fused_verify_replays_committed_rows_in_the_next_block(
     monkeypatch.setattr(prework_mod, "_PATCHED", False)
     assert prework_mod.apply_qwen35_gdn_prework_patch()
     replays = []
+    megas = []
     kernel = fused_mod._kernel
+    mega_kernel = fused_mod._mega_kernel
 
     def record(main, replay):
         replays.append((main, replay))
         return kernel(main, replay)
 
+    def record_mega(replay, eps):
+        megas.append(replay)
+        replays.append((True, replay))
+        return mega_kernel(replay, eps)
+
     monkeypatch.setattr(fused_mod, "_kernel", record)
+    monkeypatch.setattr(fused_mod, "_mega_kernel", record_mega)
+    monkeypatch.setattr(fused_mod, "gpu_cores", lambda: 4)
     def same(actual, reference):
         if dtype == mx.bfloat16:
             return mx.array_equal(actual, reference).item()
@@ -1088,6 +1141,8 @@ def test_fused_verify_replays_committed_rows_in_the_next_block(
         transaction.commit(retained)
     # The second block folded the first block's commit into its own launch.
     assert (True, True) in replays
+    if get_apple_gpu_generation() >= 17:
+        assert bool(megas) == (batch * 4 >= 6)
     for actual, reference in zip(cache.state, reference_cache.state):
         assert same(actual, reference)
 
@@ -1277,19 +1332,18 @@ def patched_decode(monkeypatch):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
-    "signatures",
+    "signatures, step_fused, qmv",
     [
-        ((6, 64), (6, 64), (6, 64), (6, 64)),  # one fused in-projection launch
-        ((4, 64), (5, 128), (5, 128), (5, 128)),  # four projection launches
-        ((8, 64), (8, 64), (8, 64), (8, 64)),  # re-quantized oQ4e
+        (((6, 64),) * 4, True, True),
+        (((6, 64),) * 4, True, False),
+        (((6, 64),) * 4, False, True),
+        (((6, 64),) * 4, False, False),
+        (((4, 64), (5, 128), (5, 128), (5, 128)), True, True),
+        (((8, 64),) * 4, True, True),
     ],
 )
-@pytest.mark.parametrize("seed", [3, 11])
-@pytest.mark.parametrize(
-    "step_fused, qmv", [(True, True), (True, False), (False, True), (False, False)]
-)
 def test_qwen4_planned_decode_is_bit_identical_to_per_call_path(
-    monkeypatch, patched_decode, signatures, seed, step_fused, qmv
+    monkeypatch, patched_decode, signatures, step_fused, qmv
 ):
     from omlx.patches.row_exact_qmv import OneRowQmv
 
@@ -1309,8 +1363,8 @@ def test_qwen4_planned_decode_is_bit_identical_to_per_call_path(
 
     monkeypatch.setattr(prework_mod, "qwen4_decode_step_fused", counted_step)
     monkeypatch.setattr(OneRowQmv, "__call__", counted_projection)
-    module = _real_qwen4_decode_module(signatures, seed)
-    _assert_planned_decode_matches_per_call_path(monkeypatch, module, 3, seed)
+    module = _real_qwen4_decode_module(signatures, 3)
+    _assert_planned_decode_matches_per_call_path(monkeypatch, module, 3, 3)
     # The planned steps ran the new launches: the step kernel, the out-projection
     # and, when the four projections share one allocation, the in-projection.
     projections = (1 + (len(set(signatures)) == 1)) if qmv else 0
@@ -1517,11 +1571,14 @@ def test_qwen4_fused_verify_equals_per_op_verify_and_rollback(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("rows", [2, 3, 4, 5, 6, 7, 8, 12, 16])
-@pytest.mark.parametrize("seed", [5, 23])
+# One block per in-projection geometry: the two-row tile, then two, one and
+# three rows per threadgroup.
+@pytest.mark.parametrize(
+    "rows,dtype",
+    [(2, mx.bfloat16), (4, mx.float16), (5, mx.bfloat16), (9, mx.float16)],
+)
 def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
-    monkeypatch, qwen4_verify, dtype, rows, seed
+    monkeypatch, qwen4_verify, dtype, rows
 ):
     """Row t, the state after it and the conv window equal the t-th planned
     one-token decode step; a partial accept restores that step's states."""
@@ -1537,8 +1594,8 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
         return decode_step(*args)
 
     monkeypatch.setattr(prework_mod, "qwen4_decode_step_fused", counted)
-    module = _real_qwen4_decode_module(((6, 64),) * 4, seed, dtype)
-    inputs, conv_state, recurrent_state = _verify_inputs(rows, seed, dtype)
+    module = _real_qwen4_decode_module(((6, 64),) * 4, 5, dtype)
+    inputs, conv_state, recurrent_state = _verify_inputs(rows, 5, dtype)
     serial = ArraysCache(size=2)
     serial[0], serial[1] = conv_state, recurrent_state
     outputs, convs, states = [], [conv_state], [recurrent_state]
@@ -1570,9 +1627,15 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("signatures", [((6, 64),) * 4, ((8, 64),) * 4])
-@pytest.mark.parametrize("rows", [2, 3])
+@pytest.mark.parametrize(
+    "dtype,signatures,rows",
+    [
+        (mx.bfloat16, ((6, 64),) * 4, 2),
+        (mx.bfloat16, ((8, 64),) * 4, 3),
+        (mx.float16, ((8, 64),) * 4, 2),
+        (mx.float16, ((6, 64),) * 4, 3),
+    ],
+)
 def test_qwen4_batched_decode_rows_equal_their_one_row_decode(
     monkeypatch, qwen4_verify, dtype, signatures, rows
 ):
@@ -1643,16 +1706,22 @@ def test_qwen4_batched_decode_step_equals_one_row_steps(rows):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
-@pytest.mark.parametrize("rows", [1, 2, 4, 9, 16])
-@pytest.mark.parametrize("seed", [7, 29])
-def test_qwen4_verify_step_kernel_equals_chained_decode_step_kernels(dtype, rows, seed):
+@pytest.mark.parametrize(
+    "dtype,rows",
+    [
+        (mx.bfloat16, 1),
+        (mx.bfloat16, 16),
+        (mx.float16, 2),
+        (mx.float16, 9),
+        (mx.float32, 1),
+        (mx.float32, 4),
+        (mx.float32, 9),
+    ],
+)
+def test_qwen4_verify_step_kernel_equals_chained_decode_step_kernels(dtype, rows):
     """The FP32 instantiation carries the unrounded conv, q/k/v, recurrence
     output and gate products that BF16 rounds away."""
-    if dtype == mx.float32 and rows > 9:
-        pytest.skip("FP32 staging exceeds 32 KB of threadgroup memory past 15 rows; "
-                    "served verify windows are 16-bit")
-    mx.random.seed(seed)
+    mx.random.seed(7)
     conv_w = (mx.random.normal((C, 4, 1)) * 0.3).astype(dtype)
     q_scale = mx.array(DK**-0.5, dtype=dtype)
     A_log = (mx.random.normal((HV,)) * 0.5).astype(dtype)

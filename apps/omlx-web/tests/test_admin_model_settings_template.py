@@ -423,7 +423,10 @@ def test_embedding_audio_toggle_is_outside_the_llm_only_list():
     html = _model_settings_template()
     finder = _GateFinder("Embedding audio input")
     finder.feed(html)
-    assert finder.gates == ["{{ ms_llm }} || selectedModel?.embedding_audio_supported"]
+    assert finder.gates == [
+        "{{ ms_llm }} || selectedModel?.embedding_audio_supported"
+        " || modelSettings.external_engines.length"
+    ]
 
     section = _section(
         html,

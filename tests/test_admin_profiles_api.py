@@ -56,6 +56,7 @@ class _FakePool:
             "models": [
                 {
                     "id": "model-a",
+                    "model_path": "/fake",
                     "loaded": False,
                     "pinned": False,
                     "engine_type": "batched",

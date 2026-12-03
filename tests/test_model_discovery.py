@@ -379,7 +379,11 @@ class TestDetectModelType:
 
     @pytest.mark.parametrize(
         "model_type,architecture",
-        [("cohere2_moe", "Cohere2MoeForCausalLM"), ("flint", "FlintForCausalLM")],
+        [
+            ("cohere2_moe", "Cohere2MoeForCausalLM"),
+            ("flint", "FlintForCausalLM"),
+            ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
+        ],
     )
     def test_detect_native_text_model_as_vlm(self, tmp_path, model_type, architecture):
         """Text-only families implemented by mlx-vlm route to the VLM engine."""
@@ -1614,7 +1618,7 @@ class TestAdapterDetection:
         assert _is_adapter_dir(tmp_path) is False
 
     def test_discover_skips_lora_adapter(self, tmp_path):
-        """discover_models should skip LoRA adapter directories."""
+        """discover_models collects LoRA adapters apart from the models."""
         # Normal model
         model_dir = tmp_path / "llama-3b"
         model_dir.mkdir()
@@ -1628,12 +1632,14 @@ class TestAdapterDetection:
         (adapter_dir / "adapter_config.json").write_text("{}")
         (adapter_dir / "adapters.safetensors").write_bytes(b"0" * 100)
 
-        models = discover_models(tmp_path)
+        adapters = {}
+        models = discover_models(tmp_path, adapters=adapters)
         assert "llama-3b" in models
         assert "my-lora" not in models
+        assert adapters == {"my-lora": str(adapter_dir)}
 
     def test_discover_skips_nested_lora_adapter(self, tmp_path):
-        """discover_models should skip LoRA adapters in org folders."""
+        """discover_models collects LoRA adapters in org folders too."""
         org_dir = tmp_path / "my-org"
         org_dir.mkdir()
 
@@ -1649,9 +1655,11 @@ class TestAdapterDetection:
         (adapter_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}))
         (adapter_dir / "adapter_config.json").write_text("{}")
 
-        models = discover_models(tmp_path)
+        adapters = {}
+        models = discover_models(tmp_path, adapters=adapters)
         assert "llama-3b" in models
         assert "my-lora" not in models
+        assert adapters == {"my-lora": str(adapter_dir)}
 
 
 class TestDiscoveredModel:
@@ -2344,6 +2352,65 @@ class TestHfCacheDiscovery:
         assert ("Jundot--DeepSeek-V4.1-oQ3e-mtp" in discover_models(tmp_path)) is (
             discovered
         )
+
+    @pytest.mark.parametrize(
+        "org, name, config, discovered",
+        [
+            (
+                "thinkingmachines",
+                "Inkling-2-Mini",
+                {
+                    "model_type": "inkling2_loop",
+                    "quantization_config": {"quant_method": "modelopt"},
+                },
+                True,
+            ),
+            (
+                "baidu",
+                "ERNIE-5.5-Flash-Preview",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                True,
+            ),
+            (
+                "acme",
+                "ERNIE-5.5-Channel-FP8",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [1, 128],
+                    },
+                },
+                False,
+            ),
+            (
+                "deepseek-ai",
+                "DeepSeek-V4-Flash-DSpark",
+                {
+                    "model_type": "deepseek_v4",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                False,
+            ),
+        ],
+    )
+    def test_hf_cache_repackable_release_needs_no_mlx_metadata(
+        self, tmp_path, org, name, config, discovered
+    ):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, org, name)
+        (snapshot / "config.json").write_text(json.dumps(config))
+        (snapshot / "model.safetensors").write_bytes(b"0" * 64)
+
+        assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
 
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):
         """HF cache entries with safetensors format=mlx metadata are discovered."""

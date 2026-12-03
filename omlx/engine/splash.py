@@ -2,8 +2,8 @@
 """Splash engine: serve a model through a Splash server process.
 
 Splash (https://github.com/incoai/splash) runs Qwen3.8-27B,
-Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next and
-Flint on its own Metal engine with DFlash2 speculative decoding.
+Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next,
+Flint and Inkling-2-Mini on its own Metal engine with DFlash2 speculative decoding.
 It is a separate program, so this engine does not load weights in-process.
 ``start()`` stages the oMLX model folder as an entry of a private Hugging Face
 cache, launches ``splash serve --offline`` for it on a loopback port and
@@ -35,7 +35,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +44,8 @@ from transformers import AutoTokenizer
 
 from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
-from ..gguf import SPLIT_VARIANT
+from ..gguf import SPLIT_VARIANT, tensor_bytes
+from ..oqh.format import is_oqh_config
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
@@ -124,7 +125,7 @@ _BREW_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 _USER_BIN_DIR = Path.home() / ".local" / "bin"
 
 STARTUP_TIMEOUT_SECONDS = 600  # the first start hashes the model files once
-STARTUP_POLL_SECONDS = 2
+STARTUP_POLL_SECONDS = 0.5
 STOP_TIMEOUT_SECONDS = 60
 STOP_POLL_SECONDS = 0.2
 WATCHDOG_POLL_SECONDS = 2
@@ -151,10 +152,22 @@ PRUNED_EXPERTS_VERSION = (1, 4, 1)
 # release on M5+ `auto` quantizes attention queries to int8, so oMLX pins bf16
 # by default and only sends the flag where it is understood.
 ACTIVATIONS_VERSION = (1, 6, 1)
+PLE_STREAM_VERSION = (1, 6, 1)
+PLE_ROW_CACHE_BYTES = 237 * 1024 * 1024
+_PLE_TENSOR = "per_layer_token_embd.weight"
+# Older launchers reject --max-concurrent-requests.
+MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
-SPLASH_MAX_CONTEXT = 262144
+SPLASH_NATIVE_CONTEXT = 262144
+SPLASH_YARN_CONTEXT = 1010000
+YARN_VERSION = (1, 4, 0)
+_INKLING2_FAMILY = "Inkling-2-Mini"
+_INKLING2_TEXT_TYPE = "inkling2_loop_text"
+_INKLING2_CONTEXT = 1010000
+_INKLING2_LAYER_VISITS = 48
+_INKLING2_FULL_ATTENTION_VISITS = 8
 SPLASH_INSTALL_HINT = (
     "Splash is not installed: brew install incoai/tap/splash (M3 or later), "
     "or splash-m1 for M1/M2 Macs (https://github.com/paperniuk/splash/releases)"
@@ -228,17 +241,30 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "num_experts": 256,
         "num_experts_per_tok": 6,
     },
+    _INKLING2_FAMILY: {
+        "model_type": _INKLING2_TEXT_TYPE,
+        "hidden_size": 2304,
+        "num_hidden_layers": 24,
+        "vocab_size": 201024,
+        "n_routed_experts": 128,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "num_experts_per_tok": 8,
+    },
 }
 # The first Splash release that serves each family, where later than 1.3.0.
 _FAMILY_VERSIONS = {
     "Qwen3.8-Flash-Next": FLASH_NEXT_VERSION,
     "Qwen3.5-122B-A10B": (1, 4, 1),
     "Flint": (1, 4, 1),
+    _INKLING2_FAMILY: (1, 7, 3),
 }
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
 _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
-# Families without a vision tower; Splash serves their models text only.
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
+# Families without YaRN; a longer --max-context stops their startup.
+_NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY})
 _REQUIRED_MODEL_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -252,12 +278,15 @@ SPLASH_DRAFT_REPOS = {
     "Qwen3.8-Flash-Next": "incoai/Qwen3.8-Flash-Next-DFlash2",
     "Qwen3.5-122B-A10B": "incoai/Ornith-1.5-122B-DFlash2",
     "Flint": "incoai/Flint-DFlash2",
+    _INKLING2_FAMILY: "incoai/Inkling-2-Mini-DFlash2",
 }
 
 # Splash quantizes the BF16 DFlash2 draft to 4 bits when it loads it.
 _DRAFT_LOAD_RATIO = 1 / 3
 # Scratch Splash plans beside the weights: prefill, decode and lane states.
 _RUNTIME_RESERVE_BYTES = 3 * 1024**3
+_KV_SLOTS_PAST_CONTEXT = 15
+_LOOKUP_INDEX_BYTES_PER_TOKEN = 89
 # Content parts Splash takes beside text: images (it also reads PDFs, which
 # oMLX's request models do not carry).
 _SPLASH_MEDIA_TYPES = frozenset({"image_url", "input_image", "image"})
@@ -300,6 +329,10 @@ class SplashBinary:
     @property
     def accepts_activations(self) -> bool:
         return self.version_tuple >= ACTIVATIONS_VERSION
+
+    @property
+    def accepts_max_concurrent_requests(self) -> bool:
+        return self.version_tuple >= MAX_CONCURRENT_REQUESTS_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -545,6 +578,8 @@ def _is_nvfp4_or_fp8(quant_config: dict) -> bool:
 
 
 def _quantization_problem(config: dict, binary: SplashBinary) -> str:
+    if is_oqh_config(config):
+        return "Splash does not read oQh weights"
     quant = config.get("quantization")
     if not isinstance(quant, dict):
         quant_config = config.get("quantization_config") or {}
@@ -572,18 +607,21 @@ def _quantization_problem(config: dict, binary: SplashBinary) -> str:
 
 def _is_splash_draft(draft: dict, text: dict) -> bool:
     architectures = draft.get("architectures") or []
+    target_layers = text.get("num_hidden_layers")
+    if text.get("model_type") == _INKLING2_TEXT_TYPE:
+        target_layers = _INKLING2_LAYER_VISITS
     return (
         "DFlash2DraftModel" in architectures
         and draft.get("hidden_size") == text.get("hidden_size")
         and draft.get("vocab_size") == text.get("vocab_size")
-        and draft.get("num_target_layers") == text.get("num_hidden_layers")
+        and draft.get("num_target_layers") == target_layers
     )
 
 
 def find_splash_draft(text_config: dict, candidates: Iterable[str]) -> Path | None:
     """The first DFlash2 draft among ``candidates`` that fits ``text_config``."""
     for candidate in candidates:
-        path = Path(candidate)
+        path = Path(candidate).expanduser()
         draft = _read_config(path)
         if draft is not None and _is_splash_draft(draft, text_config):
             return path
@@ -597,6 +635,22 @@ class SplashTarget:
     binary: SplashBinary
     family: str
     draft_path: Path
+
+    @property
+    def native_context(self) -> int:
+        if self.family == _INKLING2_FAMILY:
+            return _INKLING2_CONTEXT
+        return SPLASH_NATIVE_CONTEXT
+
+    @property
+    def max_context(self) -> int:
+        """The largest ``--max-context`` Splash starts with."""
+        if (
+            self.family in _NATIVE_CONTEXT_FAMILIES
+            or self.binary.version_tuple < YARN_VERSION
+        ):
+            return self.native_context
+        return SPLASH_YARN_CONTEXT
 
 
 def _check_model(
@@ -726,7 +780,7 @@ def _splash_projector_rank(name: str) -> int:
     return len(_SPLASH_PROJECTOR_ORDER)
 
 
-def _weight_bytes(path: Path) -> int:
+def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     """Bytes of the weights Splash loads: the safetensors, or for a GGUF its
     file and the projector Splash pairs it with."""
     config = _read_config(path) or {}
@@ -737,14 +791,25 @@ def _weight_bytes(path: Path) -> int:
     projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
     # A family without a vision tower never loads the projector.
     loaded = projectors[:1] if splash_has_vision(config) else []
-    names = [*(source.get("parts") or []), *loaded]
-    return sum((path / name).stat().st_size for name in names)
+    parts = source.get("parts") or []
+    size = sum((path / name).stat().st_size for name in [*parts, *loaded])
+    version = _version_tuple(splash_version or "")
+    if (
+        version is not None
+        and version >= PLE_STREAM_VERSION
+        and splash_family(config) == "Qwen3.8-Flash-Next"
+    ):
+        table = sum(tensor_bytes(path / part, _PLE_TENSOR) for part in parts)
+        size -= table - min(table, PLE_ROW_CACHE_BYTES)
+    return size
 
 
 def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     layer_types = text.get("layer_types") or []
     layers = sum(1 for kind in layer_types if kind == "full_attention")
-    if not layers:
+    if text.get("model_type") == _INKLING2_TEXT_TYPE:
+        layers = _INKLING2_FULL_ATTENTION_VISITS
+    elif not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
     values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
     # int8 pages carry one 1-byte scale per 64 values.
@@ -756,6 +821,7 @@ def splash_memory_estimate(
     draft_path: Path,
     max_context: int | None,
     kv_format: str,
+    splash_version: str | None = None,
 ) -> int:
     """Memory for Splash to hold ``max_context`` tokens of context.
 
@@ -767,10 +833,10 @@ def splash_memory_estimate(
     """
     path = Path(model_path)
     text = _text_config(_read_config(path) or {}) or {}
-    context = min(max_context or SPLASH_MAX_CONTEXT, SPLASH_MAX_CONTEXT)
+    context = max_context or SPLASH_NATIVE_CONTEXT
     kv = _kv_bytes_per_token(text, kv_format) * context
     draft = int(_safetensors_bytes(draft_path) * _DRAFT_LOAD_RATIO)
-    return _weight_bytes(path) + draft + _RUNTIME_RESERVE_BYTES + kv
+    return _weight_bytes(path, splash_version) + draft + _RUNTIME_RESERVE_BYTES + kv
 
 
 # -- model staging -------------------------------------------------------------
@@ -822,8 +888,10 @@ def _snapshot_additions(model_path: Path) -> dict[str, Path | bytes]:
         index = {**index, "weight_map": weight_map}
         additions[_SHARD_INDEX] = json.dumps(index, indent=2).encode()
     config = _read_config(model_path) or {}
-    if splash_has_vision(config) and not any(
-        (model_path / name).is_file() for name in _PROCESSOR_FILES
+    if (
+        splash_has_vision(config)
+        and splash_family(config) != _INKLING2_FAMILY
+        and not any((model_path / name).is_file() for name in _PROCESSOR_FILES)
     ):
         vision = config["vision_config"]
         processor = {
@@ -1062,7 +1130,7 @@ class _StreamState:
     def add_choice(self, choice: dict[str, Any]) -> tuple[str, bool]:
         """Apply one streamed choice; returns (new text, produced output)."""
         self.finish_reason = choice.get("finish_reason") or self.finish_reason
-        delta = choice.get("delta") or {}
+        delta = choice.get("delta") or {"content": choice.get("text")}
         piece = ""
         if delta.get("reasoning_content"):
             piece += ("" if self.in_think else "<think>") + delta["reasoning_content"]
@@ -1209,6 +1277,7 @@ class SplashOptions:
     ane_prefill: bool = True
     cache_disk_bytes: int = 0
     cache_dir: Path | None = None
+    max_concurrent_requests: int | None = None
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1367,14 +1436,19 @@ class SplashEngine(BaseEngine):
         # Without a limit Splash fits its context to the memory budget; a
         # limit the budget cannot hold makes it refuse to start.
         if options.max_context:
-            command += [
-                "--max-context",
-                str(min(options.max_context, SPLASH_MAX_CONTEXT)),
-            ]
+            command += ["--max-context", str(options.max_context)]
         if options.max_memory_bytes > 0:
             command += ["--max-memory", str(options.max_memory_bytes)]
         if not options.ane_prefill:
             command.append("--disable-ane")
+        if (
+            options.max_concurrent_requests
+            and self._target.binary.accepts_max_concurrent_requests
+        ):
+            command += [
+                "--max-concurrent-requests",
+                str(options.max_concurrent_requests),
+            ]
         if options.cache_disk_bytes > 0 and options.cache_dir is not None:
             command += [
                 "--max-cache-disk",
@@ -1536,7 +1610,13 @@ class SplashEngine(BaseEngine):
             "repetition_penalty": repetition_penalty,
             "presence_penalty": presence_penalty,
         }
-        for key in ("frequency_penalty", "stop", "seed", "response_format"):
+        for key in (
+            "frequency_penalty",
+            "stop",
+            "seed",
+            "response_format",
+            "ignore_eos",
+        ):
             if kwargs.get(key) is not None:
                 body[key] = kwargs[key]
         # oMLX's resolved budget (request over model settings); the in-process
@@ -1547,9 +1627,12 @@ class SplashEngine(BaseEngine):
         return body
 
     async def _stream(
-        self, body: dict[str, Any], request_id: str | None = None
+        self,
+        body: dict[str, Any],
+        request_id: str | None = None,
+        path: str = "/v1/chat/completions",
     ) -> AsyncIterator[GenerationOutput]:
-        """POST a streaming chat request to Splash and yield oMLX outputs.
+        """POST a streaming request to Splash and yield oMLX outputs.
 
         Timestamps use time.perf_counter(), the clock oMLX measures time to
         first token and generation speed with.
@@ -1569,9 +1652,7 @@ class SplashEngine(BaseEngine):
         self._active += 1
         self._requests += 1
         try:
-            async with self._client.stream(
-                "POST", "/v1/chat/completions", json=body
-            ) as response:
+            async with self._client.stream("POST", path, json=body) as response:
                 if response.status_code != 200:
                     detail = (await response.aread()).decode(errors="replace")
                     if 400 <= response.status_code < 500:
@@ -1723,14 +1804,33 @@ class SplashEngine(BaseEngine):
     # -- plain completions -----------------------------------------------------------
 
     async def stream_generate(
-        self, prompt: str | list[int], **kwargs
+        self,
+        prompt: str | list[int],
+        max_tokens: int = 256,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        top_k: int = 0,
+        min_p: float = 0.0,
+        repetition_penalty: float = 1.0,
+        presence_penalty: float = 0.0,
+        **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
-        # oMLX forwards chat requests only; there is no plain text path.
-        raise InvalidRequestError(
-            "Splash models serve chat requests only; use /v1/chat/completions, "
-            "/v1/responses or /v1/messages"
+        body = self._request_body(
+            max_tokens,
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            repetition_penalty,
+            presence_penalty,
+            kwargs,
         )
-        yield  # pragma: no cover - makes this an async generator
+        body.pop("thinking_token_budget", None)
+        body["prompt"] = prompt
+        async for output in self._stream(
+            body, kwargs.get("_request_id"), "/v1/completions"
+        ):
+            yield output
 
     async def generate(self, prompt: str | list[int], **kwargs) -> GenerationOutput:
         return await self._collect(self.stream_generate(prompt, **kwargs))
@@ -1828,6 +1928,27 @@ class SplashEngine(BaseEngine):
         budget = ((self._status or {}).get("memory_plan") or {}).get("budget") or {}
         return int(budget.get("hard_budget_bytes") or 0)
 
+    def budget_for_context(self, context: int) -> int | None:
+        """The budget that keeps ``context`` tokens of KV in memory, or None when
+        the planned budget already does."""
+        budget = ((self._status or {}).get("memory_plan") or {}).get("budget") or {}
+        bounds = budget.get("context_bounds") or {}
+        tokens = min(context, bounds.get("window", 0))
+        if bounds.get("resident", 0) >= tokens:
+            return None
+        extent_pages = budget["kv_extent_pages"]
+        extent_tokens = extent_pages * budget["kv_page_tokens"]
+        extent_bytes = budget["kv_extent_bytes"]
+        extent_bytes += extent_tokens * _LOOKUP_INDEX_BYTES_PER_TOKEN
+        extents = -(-(tokens + _KV_SLOTS_PAST_CONTEXT) // extent_tokens)
+        missing = extents - budget["kv_capacity_pages"] // extent_pages
+        return budget["hard_budget_bytes"] + missing * extent_bytes
+
+    async def restart(self, max_memory_bytes: int) -> None:
+        await self.stop()
+        self._options = replace(self._options, max_memory_bytes=max_memory_bytes)
+        await self.start()
+
     def _group_pids(self) -> list[int]:
         if self._process is None or self._process.poll() is not None:
             return []
@@ -1836,7 +1957,9 @@ class SplashEngine(BaseEngine):
     def _weights_bytes(self) -> int:
         if self._weights_size is None:
             if _gguf_source(_read_config(self._path) or {}) is not None:
-                self._weights_size = _weight_bytes(self._path)
+                self._weights_size = _weight_bytes(
+                    self._path, self._target.binary.version
+                )
             else:
                 self._weights_size = sum(
                     f.stat().st_size for f in _model_files(self._path)

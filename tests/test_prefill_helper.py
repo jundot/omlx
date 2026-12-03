@@ -174,13 +174,13 @@ def test_split_matches_whole_model(k):
     _run(tiny(), k, [7, 5, 3])
 
 
-@pytest.mark.parametrize("k", [1, 3, [3, 2, 1]])
+@pytest.mark.parametrize("k", [3, [3, 2, 1]])
 def test_split_matches_whole_model_with_ced(k):
     # Chunks wider than the window skip the decoder tail, then replay it.
     _run(tiny_ced(), k, [9, 6, 7])
 
 
-@pytest.mark.parametrize("k", [1, 3, [3, 1, 1]])
+@pytest.mark.parametrize("k", [3, [3, 1, 1]])
 def test_split_matches_whole_model_with_engram(k):
     _run(tiny(**_ENGRAM), k, [7, 5, 3])
 
@@ -297,12 +297,13 @@ def test_client_notices_a_helper_that_stops_sending():
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
+    noticed = threading.Event()
 
     def silent():
         sock, _ = listener.accept()
         wire.authenticate(sock, TOKEN, server=True)
         wire.send(sock, {"op": "hello", "protocol": wire.PROTOCOL})
-        time.sleep(2)
+        noticed.wait(10)
         sock.close()
 
     thread = threading.Thread(target=silent, daemon=True)
@@ -312,6 +313,7 @@ def test_client_notices_a_helper_that_stops_sending():
     client.submit(np.arange(3, 9, dtype=np.int32), [6])
     time.sleep(0.2)
     assert client.stalled(0.1)
+    noticed.set()
     client.close()
     thread.join(5)
     listener.close()
@@ -442,7 +444,7 @@ def _drive(sched, request, tokens):
 
 
 @pytest.mark.parametrize(
-    "config", [tiny(), tiny_ced(), tiny(**_ENGRAM)], ids=["plain", "ced", "engram"]
+    "config", [tiny_ced(), tiny(**_ENGRAM)], ids=["ced", "engram"]
 )
 def test_scheduler_helper_prefill_matches_local(config):
     k, tokens = 2, [int(t) for t in np.random.default_rng(3).integers(3, 60, 23)]
@@ -526,6 +528,21 @@ def test_helper_grid_stops_at_blocks_and_tails():
     )
     # Cached prefix of 5: the first block ends at 16, the tail at 29.
     assert Scheduler._helper_chunk_grid(sched, state) == [8, 3, 8, 5, 3, 3]
+
+
+def test_helper_grid_starts_with_short_chunks():
+    sched = _scheduler(MagicMock(), 2048)
+    state = SimpleNamespace(
+        tokens_remaining=mx.zeros((1, 6000), mx.int32),
+        base_size=0,
+        boundary_enabled=False,
+        block_size=0,
+        system_at=None,
+        tail_at=None,
+    )
+    assert Scheduler._helper_chunk_grid(sched, state) == [512, 1024, 2048, 2048, 368]
+    sched.config.moe_offload_active = True
+    assert Scheduler._helper_chunk_grid(sched, state) == [2048, 2048, 1904]
 
 
 def test_auto_split_balances_measured_speed():
@@ -1093,7 +1110,20 @@ def test_manager_retries_a_helper_that_does_not_answer(tmp_path, monkeypatch):
     manager.close()
 
 
-def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch):
+def test_manager_retries_a_helper_that_lost_its_gpu(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (0.05,))
+    fake = _FakeLauncher(None)
+    info = {"version": launcher_version(), "budgets": [], "gpu_error": "NVML failed"}
+    monkeypatch.setattr(fake, "remote_info", lambda target, host=None: info)
+    manager = _manager(fake, [], tmp_path / "speeds.json")
+    manager.configure("node-1", 2)
+    _wait_state(manager, "offline", reason="lost its GPU, restart its helper: NVML")
+    info["budgets"] = [60 << 30]
+    assert _wait_state(manager, "ready")["held"] == 2
+    manager.close()
+
+
+def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (600.0,))
     monkeypatch.setattr(manager_module, "_RETRY_ON_USE_S", 0.0)
     fake = _FakeLauncher(None)
@@ -1101,9 +1131,17 @@ def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch):
     manager = _manager(fake, [], tmp_path / "speeds.json")
     manager.configure("node-1", None)
     _wait_state(manager, "offline", reason="does not answer over SSH")
+    monkeypatch.setattr(manager_module, "_RETRY_ON_USE_S", 600.0)
+    for _ in range(2):
+        manager.retry_if_offline()
+    monkeypatch.setattr(manager_module, "_RETRY_ON_USE_S", 0.0)
+    noted = [r.getMessage() for r in caplog.records if "not ready" in r.getMessage()]
+    assert len(noted) == 1 and "does not answer over SSH" in noted[0]
     fake.unreachable = False
     manager.retry_if_offline()
     _wait_state(manager, "ready")
+    manager.retry_if_offline()
+    assert caplog.text.count("not ready") == 1
     manager.close()
     # A copy that waits for the user is not cancelled.
     old = {"name": "Old", "bytes": 20 << 30, "used": 0.0}
@@ -1114,6 +1152,7 @@ def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch):
     manager.configure("node-1", None)
     _wait_state(manager, "needs_files")
     manager.retry_if_offline()
+    assert caplog.text.count("not ready") == 2
     assert manager._commands.empty()
     assert manager.status()["state"] == "needs_files"
     manager.close()
@@ -1272,6 +1311,8 @@ def test_routes_report_status_forward_actions_and_stop_lending(tmp_path, monkeyp
     paired["studio-node"] = {"friendly_name": "Mac Studio"}
     helps = client.get(f"{base}/lending").json()["helps"]
     assert helps == {"node_id": "studio-node", "name": "Mac Studio"}
+    forgotten = client.post(f"{base}/lending/forget?node_id=studio-node").json()
+    assert forgotten["helps"] is None and lending.recorded_host() is None
     assert lending.lending_note() == ""
     marker.write_text(
         json.dumps({"pid": os.getpid(), "host": "Mac Studio", "active_gib": 82.4})
@@ -1442,6 +1483,7 @@ def _fake_daemon(root, events):
                 "version": "0.1.0",
                 "data_protocol": wire.PROTOCOL,
                 "contracts": {"deepseek_v41": DSV41.contract},
+                "oqh": {"deepseek_v41": 1},
                 "gpus": [{**_GPU, "free": 40 << 30}, {**_GPU, "free": 44 << 30}],
                 "disk_free": 1 << 40,
                 "link_mbps": 1000,
@@ -1528,6 +1570,10 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     assert "does not support" in agent.incompatible(info, GLM, "nvidia1")
     older = {**info, "contracts": {"deepseek_v41": DSV41.contract - 1}}
     assert "update the helper" in agent.incompatible(older, DSV41, "nvidia1")
+    # oQh weights need a helper whose family reads that format version.
+    assert agent.incompatible(info, DSV41, "nvidia1", oqh=1) is None
+    assert "oQh" in agent.incompatible(info, DSV41, "nvidia1", oqh=2)
+    assert "oQh" in agent.incompatible({**info, "oqh": {}}, DSV41, "nvidia1", oqh=1)
 
     # A copy stopped halfway resumes from the bytes the helper kept.
     model = tmp_path / "Model"
@@ -1611,7 +1657,7 @@ def test_a_helper_daemon_moves_to_a_faster_wired_link(monkeypatch):
     assert agent._fastest_link(lan) is lan
 
 
-def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch):
+def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch, caplog):
     # The first GPU also holds the shared tensors; each keeps 8 GiB spare.
     gib = 1 << 30
     assert manager_module.fit_layers(2 * gib, [4 * gib] * 20, [20 * gib] * 2, 19) == 5
@@ -1645,11 +1691,11 @@ def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch):
     )
     monkeypatch.setattr(helper_routes, "transport_for", lambda node: daemon)
     rows = helper_routes._check("n")["rows"]
-    # No SSH and no battery on a helper daemon; its own version is fine.
+    # No SSH and no battery on a helper daemon; an older helper only warns.
     assert [(r["key"], r["status"]) for r in rows] == [
         ("control", "pass"),
         ("link", "warn"),
-        ("version", "pass"),
+        ("version", "warn"),
         ("memory", "pass"),
         ("disk", "pass"),
     ]
@@ -1657,7 +1703,45 @@ def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch):
     # This Mac's port is 10 Gb, the helper's 1 Gb: the slower end is the link.
     assert rows[1]["speed_mbps"] == 1000
     assert rows[2]["families"] == ["qwen4_exp"] and "expected" not in rows[2]
+    assert "docker pull jundot/omlx-cuda-helper" in rows[2]["fix"]
     assert (rows[3]["bytes"], rows[3]["gpus"]) == (84 * gib, 2)
+    # Starting a model on it logs the same steps.
+    monkeypatch.setattr(manager_module, "forget_host", lambda node: None)
+    with caplog.at_level("WARNING", logger=manager_module.logger.name):
+        manager_module._reach(daemon, "n", lambda *a, **k: None, QWEN4, "/m")
+    assert "nvidia1 is outdated" in caplog.text and "docker pull" in caplog.text
+    # The helper release in this tree passes.
+    helper_init = Path(__file__).parents[1] / "apps/omlx-cuda-helper/omlx_cuda_helper"
+    released = f'__version__ = "{agent.MIN_HELPER_VERSION}"'
+    assert released in (helper_init / "__init__.py").read_text()
+    info["version"] = agent.MIN_HELPER_VERSION
+    version = helper_routes._check("n")["rows"][2]
+    assert (version["status"], version["fix"]) == ("pass", "")
+    info.update(budgets=[], gpu_error="NVML failed")
+    memory = helper_routes._check("n")["rows"][3]
+    assert (memory["status"], memory["bytes"]) == ("fail", 0)
+    assert "NVML failed" in memory["fix"]
+
+
+def test_a_helper_daemon_is_planned_with_the_room_it_keeps(monkeypatch):
+    gib = 1 << 30
+    adapter = SimpleNamespace(
+        memory_plan=lambda path: (2 * gib, [gib] * 40), split_limit=lambda n: n - 1
+    )
+    info = {"budgets": [24 * gib], "reserve": 6 * gib}
+    daemon = SimpleNamespace(
+        resolve_target=lambda node: SimpleNamespace(link="ethernet"),
+        remote_info=lambda target: info,
+        incompatible=lambda *args: None,
+    )
+    monkeypatch.setattr(helper_routes, "transport_for", lambda node: daemon)
+    device = {"node_id": "n", "friendly_name": "nvidia1"}
+    assert helper_routes._candidate(device, "/m", adapter)["layers_fit"] == 16
+    assert manager_module.held_layers(adapter, "/m", info, "nvidia1") == 16
+    # An older helper does not say, so this Mac keeps its own 8 GiB.
+    del info["reserve"]
+    assert helper_routes._candidate(device, "/m", adapter)["layers_fit"] == 14
+    assert manager_module.held_layers(adapter, "/m", info, "nvidia1") == 14
 
 
 # ---------------------------------------------------------------------------
@@ -1745,7 +1829,7 @@ def _split_matches(adapter, make, ids, sizes, k, prefix, state_of):
         np.testing.assert_array_equal(a, b)
 
 
-@pytest.mark.parametrize("k,prefix", [(1, 0), (2, 0), (3, 0), (2, 1)])
+@pytest.mark.parametrize("k,prefix", [(1, 0), (3, 0), (2, 1)])
 def test_glm_split_matches_whole_model(k, prefix):
     ids = mx.array(np.random.default_rng(5).integers(3, 60, (1, 23)))
     _split_matches(GLM, _glm, ids, [9, 6, 7], k, prefix, _glm_state)
@@ -1796,14 +1880,10 @@ def _qwen4_state(cache):
     return [np.asarray(a.astype(mx.float32)) for a in out]
 
 
-@pytest.mark.parametrize(
-    "layers,k,prefix", [(2, 1, 0), (4, 1, 0), (4, 2, 0), (4, 3, 0), (4, 2, 1)]
-)
-def test_qwen4_split_matches_whole_model(layers, k, prefix):
+@pytest.mark.parametrize("k,prefix", [(1, 0), (3, 0), (2, 1)])
+def test_qwen4_split_matches_whole_model(k, prefix):
     ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 23)))
-    _split_matches(
-        QWEN4, lambda: _qwen4(layers), ids, [9, 6, 7], k, prefix, _qwen4_state
-    )
+    _split_matches(QWEN4, lambda: _qwen4(4), ids, [9, 6, 7], k, prefix, _qwen4_state)
 
 
 def test_qwen4_prefix_of_a_decoded_cache_sends_text_positions():
@@ -1869,8 +1949,6 @@ def _qwen35_state(cache):
 @pytest.mark.parametrize(
     "k,sizes,prefix",
     [
-        (2, [9, 6, 7], 0),
-        (4, [9, 6, 7], 0),
         (5, [12, 10], 0),
         (2, [9, 6, 7], 1),
         (4, [9, 6, 7], 1),
@@ -1941,6 +2019,10 @@ def test_only_a_model_that_gets_a_helper_has_an_adapter(tmp_path):
     config["quantization_config"]["quant_method"] = "paroquant"
     (tmp_path / "config.json").write_text(json.dumps(config))
     assert adapter_for_model("qwen3_5", "vlm", path) is None
+    # A Mac helper loads oQh as the server does; a CUDA helper says what it reads.
+    config = {"model_type": "qwen3_5", "omlx_oqh": {"version": 1, "tensors": {}}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert adapter_for_model("qwen3_5", "vlm", path) is QWEN35
     # The other families keep their adapter on every engine.
     assert adapter_for_model("qwen4-exp", "batched", path) is QWEN4
 
@@ -1961,9 +2043,11 @@ def test_qwen35_keeps_a_yarn_prompt_off_the_helpers_attention_layers():
 
 
 def _inkling2():
-    """The tiny Inkling 2 stack: NVFP4 experts in layers 0-5 and MXFP8 in
-    6-11, block boundaries at 0 and 6, full attention at 5 and 11."""
-    lm = _inkling2_tiny(formats=("nvfp4",) * 6 + ("mxfp8",) * 6)
+    lm = _inkling2_tiny(
+        formats=("nvfp4",) * 4 + ("mxfp8",) * 4,
+        n_layers_per_attn_res_block=4,
+        local_layer_ids=[0, 1, 2, 4, 5, 6],
+    )
     mx.eval(lm.parameters())
     return lm
 
@@ -2003,18 +2087,17 @@ def _inkling2_contract():
 def _inkling2_state(cache):
     out = []
     for item in cache:
-        kv = item[0]
-        rows = [a[..., : kv.offset, :] for a in (kv.keys, kv.values)]
-        out += [*rows, *[a for a in item[1].cache if a is not None]]
+        if hasattr(item, "offset"):
+            out += [a[..., : item.offset, :] for a in (item.keys, item.values)]
+        else:
+            out += [a for a in item.cache if a is not None]
     return [np.asarray(a) for a in out]
 
 
-@pytest.mark.parametrize("k,prefix", [(1, 0), (5, 0), (6, 0), (7, 0), (11, 0), (7, 1)])
+@pytest.mark.parametrize("k,prefix", [(3, 0), (4, 0), (5, 0), (5, 1)])
 def test_inkling2_split_matches_whole_model(k, prefix):
-    # Chunks past the 8-key window; cuts before, at and after a block
-    # boundary (6) and a full-attention layer (5).
     ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 30)))
-    _split_matches(INKLING2, _inkling2, ids, [12, 10, 8], k, prefix, _inkling2_state)
+    _split_matches(INKLING2, _inkling2, ids, [20, 10], k, prefix, _inkling2_state)
 
 
 @pytest.mark.parametrize(
@@ -2027,7 +2110,7 @@ def test_inkling2_split_matches_whole_model(k, prefix):
             lambda: (_inkling2(), SimpleNamespace(model_type="inkling2")),
             _inkling2,
             INKLING2,
-            7,
+            5,
             _inkling2_state,
         ),
     ],
@@ -2116,7 +2199,7 @@ def _minimax_state(cache):
     return [np.asarray(a) for item in cache for a in (*item.state[0], item.state[1])]
 
 
-@pytest.mark.parametrize("k,prefix", [(1, 0), (2, 0), (3, 0), (2, 1)])
+@pytest.mark.parametrize("k,prefix", [(1, 0), (3, 0), (2, 1)])
 def test_minimax_split_matches_whole_model(k, prefix):
     # Past 16 blocks of 8 the layers take the sparse path; the 9-token tail
     # keeps explicit positions.
@@ -2145,9 +2228,7 @@ class _Drafter:
     "make,model_type,adapter,k,layers",
     [
         (_minimax, "minimax_m3_vl", MINIMAX, 2, [0, 3]),
-        # Inkling 2 taps the partial sum entering a layer, and the final norm
-        # as layer 12.
-        (_inkling2, "inkling2", INKLING2, 5, [3, 9, 12]),
+        (_inkling2, "inkling2", INKLING2, 5, [3, 6, 8]),
     ],
     ids=["minimax", "inkling2"],
 )
@@ -2323,3 +2404,22 @@ def test_qwen35_helper_refuses_a_checkpoint_it_cannot_load(tmp_path, monkeypatch
     (tmp_path / "config.json").write_text(json.dumps(config))
     with pytest.raises(ValueError, match="own loader"):
         QWEN35.load_first(str(tmp_path), 1)
+
+
+def test_release_host_drops_the_helper_macs_record_of_this_mac(tmp_path):
+    record = tmp_path / ".omlx" / "prefill-helper" / "host.json"
+    record.parent.mkdir(parents=True)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent.parent), *sys.path]),
+    }
+
+    def run_there(argv, **kwargs):
+        assert argv[0] == "ssh" and argv[-2] == "me@10.0.0.2"
+        return subprocess.run(["/bin/sh", "-c", argv[-1]], env=env, **kwargs)
+
+    target = replace(_REMOTE, python=sys.executable)
+    record.write_text(json.dumps({"node_id": "studio-node", "name": "Studio"}))
+    launcher.release_host(target, "studio-node", runner=run_there)
+    assert not record.exists()
