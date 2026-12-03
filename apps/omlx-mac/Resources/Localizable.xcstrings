@@ -18522,7 +18522,7 @@
       }
     },
     "menubar.item.chat" : {
-      "comment" : "Menubar item that opens the browser-based chat dashboard",
+      "comment" : "Menubar item that opens the chat (in the app window)",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
@@ -61708,6 +61708,1734 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "复制命令"
+          }
+        }
+      }
+    },
+    "sidebar.chat" : {
+      "comment" : "Sidebar row label / navigation title for the in-app Chat section",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat"
+          }
+        }
+      }
+    },
+    "chat.offline.title" : {
+      "comment" : "Title shown on the Chat screen while the oMLX server is stopped",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server läuft nicht"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server is not running"
+          }
+        }
+      }
+    },
+    "chat.offline.message" : {
+      "comment" : "Message shown on the Chat screen while the oMLX server is stopped",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Starten Sie den Server, um mit Ihren Modellen zu chatten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start the server to chat with your models."
+          }
+        }
+      }
+    },
+    "chat.button.start_server" : {
+      "comment" : "Button on the Chat screen that starts the oMLX server",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server starten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start Server"
+          }
+        }
+      }
+    },
+    "chat.button.open_browser" : {
+      "comment" : "Toolbar button that opens the chat in the default web browser",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Im Browser öffnen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open in Browser"
+          }
+        }
+      }
+    },
+    "chat.button.new_chat" : {
+      "comment" : "Button that starts a new conversation on the Chat screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neuer Chat"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "New Chat"
+          }
+        }
+      }
+    },
+    "chat.message.copy" : {
+      "comment" : "Tooltip on the button that copies one chat message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nachricht kopieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy message"
+          }
+        }
+      }
+    },
+    "chat.message.regenerate" : {
+      "comment" : "Tooltip on the button that writes the last chat answer again",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neu generieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Regenerate"
+          }
+        }
+      }
+    },
+    "chat.sidebar.empty" : {
+      "comment" : "Shown in the chat list while there are no saved chats",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Noch keine Chats"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No chats yet"
+          }
+        }
+      }
+    },
+    "chat.menu.rename" : {
+      "comment" : "Context menu item that renames a chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Umbenennen …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rename…"
+          }
+        }
+      }
+    },
+    "chat.menu.delete" : {
+      "comment" : "Context menu item that deletes a chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Löschen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete"
+          }
+        }
+      }
+    },
+    "chat.rename.title" : {
+      "comment" : "Title of the alert that renames a chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat umbenennen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rename Chat"
+          }
+        }
+      }
+    },
+    "chat.rename.field" : {
+      "comment" : "Text field label in the alert that renames a chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Titel"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Title"
+          }
+        }
+      }
+    },
+    "chat.rename.save" : {
+      "comment" : "Button that confirms renaming a chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Umbenennen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rename"
+          }
+        }
+      }
+    },
+    "chat.delete.title" : {
+      "comment" : "Title of the confirmation before a chat is deleted",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diesen Chat löschen?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete this chat?"
+          }
+        }
+      }
+    },
+    "chat.delete.message" : {
+      "comment" : "Message of the confirmation before a chat is deleted",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Chat und seine Bilder werden entfernt. Das lässt sich nicht rückgängig machen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The chat and its images are removed. This can't be undone."
+          }
+        }
+      }
+    },
+    "chat.empty.title" : {
+      "comment" : "Title on the Chat screen before the first message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterhaltung beginnen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start a conversation"
+          }
+        }
+      }
+    },
+    "chat.empty.message" : {
+      "comment" : "Subtitle on the Chat screen before the first message; the argument is the model name",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nachrichten gehen an %@ auf Ihrem oMLX-Server."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Messages go to %@ on your oMLX server."
+          }
+        }
+      }
+    },
+    "chat.system_prompt.button" : {
+      "comment" : "Button that edits the system prompt of the current chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Systemprompt"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System Prompt"
+          }
+        }
+      }
+    },
+    "chat.model.placeholder" : {
+      "comment" : "Model picker entry on the Chat screen when no model is chosen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modell wählen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a model"
+          }
+        }
+      }
+    },
+    "chat.model.loaded" : {
+      "comment" : "Model picker section with models already in memory",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geladen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loaded"
+          }
+        }
+      }
+    },
+    "chat.model.available" : {
+      "comment" : "Model picker section with models that load on first use",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht geladen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Not Loaded"
+          }
+        }
+      }
+    },
+    "chat.model.unavailable" : {
+      "comment" : "Tooltip on the Chat model picker when the server model list failed to load",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Modellliste konnte nicht geladen werden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The model list couldn't be loaded."
+          }
+        }
+      }
+    },
+    "chat.model.help" : {
+      "comment" : "Tooltip on the Chat model picker",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modell für diesen Chat"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model for this chat"
+          }
+        }
+      }
+    },
+    "chat.system_prompt.title" : {
+      "comment" : "Title of the popover that edits a chat's system prompt",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Systemprompt für diesen Chat"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System prompt for this chat"
+          }
+        }
+      }
+    },
+    "chat.system_prompt.done" : {
+      "comment" : "Button that closes the system prompt popover",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fertig"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Done"
+          }
+        }
+      }
+    },
+    "chat.message.stopped" : {
+      "comment" : "Marker under a chat answer that was stopped early",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abgebrochen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stopped"
+          }
+        }
+      }
+    },
+    "chat.button.attach" : {
+      "comment" : "Tooltip on the Chat button that attaches images to the next message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bilder anhängen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attach Images"
+          }
+        }
+      }
+    },
+    "chat.input.placeholder" : {
+      "comment" : "Placeholder in the Chat prompt field",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nachricht an oMLX …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Message oMLX…"
+          }
+        }
+      }
+    },
+    "chat.button.stop" : {
+      "comment" : "Tooltip on the button that stops a streaming chat answer",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stopp (Esc)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop (Esc)"
+          }
+        }
+      }
+    },
+    "chat.button.send" : {
+      "comment" : "Tooltip on the button that sends the chat message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Senden (↩)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send (↩)"
+          }
+        }
+      }
+    },
+    "chat.error.save_failed" : {
+      "comment" : "Notice on the Chat screen when a conversation cannot be written to disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Chat konnte nicht gespeichert werden: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn't save the chat: %@"
+          }
+        }
+      }
+    },
+    "chat.notice.model_no_images" : {
+      "comment" : "Notice on the Chat screen when images are attached for a text-only model",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ kann keine Bilder lesen. Für Nachrichten mit Bildern ein Vision-Modell (VLM) wählen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ can't read images. Pick a vision (VLM) model for messages with images."
+          }
+        }
+      }
+    },
+    "chat.notice.no_model" : {
+      "comment" : "Notice on the Chat screen when no model is selected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bitte zuerst ein Modell wählen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pick a model first."
+          }
+        }
+      }
+    },
+    "chat.notice.too_many_images" : {
+      "comment" : "Notice on the Chat screen when more images are attached than allowed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine Nachricht kann höchstens 4 Bilder enthalten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A message can carry at most 4 images."
+          }
+        }
+      }
+    },
+    "chat.title.image" : {
+      "comment" : "Title of a chat whose first message has only an image",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bild"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Image"
+          }
+        }
+      }
+    },
+    "chat.export.markdown" : {
+      "comment" : "Menu item that saves the shown chat as Markdown",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat als Markdown exportieren …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export Chat as Markdown…"
+          }
+        }
+      }
+    },
+    "chat.export.json" : {
+      "comment" : "Menu item that saves the shown chat in the web chat's JSON format",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat als JSON exportieren …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export Chat as JSON…"
+          }
+        }
+      }
+    },
+    "chat.export.all_json" : {
+      "comment" : "Menu item that saves every chat in the web chat's JSON format",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle Chats als JSON exportieren …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export All Chats as JSON…"
+          }
+        }
+      }
+    },
+    "chat.import.json" : {
+      "comment" : "Menu item that imports chats from a web chat JSON export",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chats importieren …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Import Chats…"
+          }
+        }
+      }
+    },
+    "chat.button.export" : {
+      "comment" : "Toolbar menu with chat export and import",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exportieren und importieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export and Import"
+          }
+        }
+      }
+    },
+    "chat.message.edit" : {
+      "comment" : "Tooltip on the button that edits a sent chat message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nachricht bearbeiten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit message"
+          }
+        }
+      }
+    },
+    "chat.message.delete" : {
+      "comment" : "Tooltip on the button that deletes a chat message with its answer",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nachricht löschen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete message"
+          }
+        }
+      }
+    },
+    "chat.sampling.button" : {
+      "comment" : "Button that opens the sampling settings of the current chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sampling-Einstellungen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sampling Settings"
+          }
+        }
+      }
+    },
+    "chat.tools.web_search" : {
+      "comment" : "Toggle that offers the built-in web search and page fetch tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Websuche"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Web Search"
+          }
+        }
+      }
+    },
+    "chat.tools.web_search.on" : {
+      "comment" : "Tooltip on the Chat web search button while it is on",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Websuche ist an"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Web search is on"
+          }
+        }
+      }
+    },
+    "chat.tools.web_search.off" : {
+      "comment" : "Tooltip on the Chat web search button while it is off",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Websuche ist aus"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Web search is off"
+          }
+        }
+      }
+    },
+    "chat.tools.title" : {
+      "comment" : "Title of the Chat tools popover",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tools für diesen Chat"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tools for this chat"
+          }
+        }
+      }
+    },
+    "chat.edit.hint" : {
+      "comment" : "Hint under the editor of a sent chat message",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spätere Nachrichten werden durch eine neue Antwort ersetzt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Later messages are replaced by a new answer."
+          }
+        }
+      }
+    },
+    "chat.edit.send" : {
+      "comment" : "Button that saves an edited chat message and answers it again",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speichern und senden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save and Send"
+          }
+        }
+      }
+    },
+    "chat.tool.arguments" : {
+      "comment" : "Label above the arguments of a tool call",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Argumente"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arguments"
+          }
+        }
+      }
+    },
+    "chat.tool.result" : {
+      "comment" : "Label above the result of a tool call",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ergebnis"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Result"
+          }
+        }
+      }
+    },
+    "chat.tool.running" : {
+      "comment" : "Status of a tool call that is running",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "läuft …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "running…"
+          }
+        }
+      }
+    },
+    "chat.tool.no_result" : {
+      "comment" : "Status of a tool call without a result (stopped)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kein Ergebnis"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "no result"
+          }
+        }
+      }
+    },
+    "chat.tool.failed" : {
+      "comment" : "Status of a tool call that failed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fehlgeschlagen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "failed"
+          }
+        }
+      }
+    },
+    "chat.tool.done" : {
+      "comment" : "Status of a tool call that finished",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fertig"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "done"
+          }
+        }
+      }
+    },
+    "chat.web.searched" : {
+      "comment" : "Title of a web search source card; the argument is the query",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Websuche: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Web search: %@"
+          }
+        }
+      }
+    },
+    "chat.web.fetched" : {
+      "comment" : "Title of a fetched page card; the argument is the site",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seite gelesen: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read page: %@"
+          }
+        }
+      }
+    },
+    "chat.voice.transcribing" : {
+      "comment" : "Tooltip while recorded speech is transcribed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird transkribiert …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcribing…"
+          }
+        }
+      }
+    },
+    "chat.voice.stop" : {
+      "comment" : "Tooltip on the mic button while recording",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme beenden und transkribieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop Recording and Transcribe"
+          }
+        }
+      }
+    },
+    "chat.voice.start" : {
+      "comment" : "Tooltip on the mic button that starts voice input",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diktieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dictate"
+          }
+        }
+      }
+    },
+    "chat.sampling.title" : {
+      "comment" : "Title of the Chat sampling settings popover",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einstellungen für diesen Chat"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Settings for this chat"
+          }
+        }
+      }
+    },
+    "chat.sampling.hint" : {
+      "comment" : "Hint in the Chat sampling settings popover",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leere Felder verwenden die Einstellungen des Modells."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Empty fields use the model's own settings."
+          }
+        }
+      }
+    },
+    "chat.sampling.temperature" : {
+      "comment" : "Chat sampling field label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Temperatur"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Temperature"
+          }
+        }
+      }
+    },
+    "chat.sampling.top_p" : {
+      "comment" : "Chat sampling field label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Top P"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Top P"
+          }
+        }
+      }
+    },
+    "chat.sampling.top_k" : {
+      "comment" : "Chat sampling field label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Top K"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Top K"
+          }
+        }
+      }
+    },
+    "chat.sampling.min_p" : {
+      "comment" : "Chat sampling field label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Min P"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Min P"
+          }
+        }
+      }
+    },
+    "chat.sampling.max_tokens" : {
+      "comment" : "Chat sampling field label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max. Tokens"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max Tokens"
+          }
+        }
+      }
+    },
+    "chat.sampling.repetition_penalty" : {
+      "comment" : "Chat sampling field label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Repetition Penalty"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Repetition Penalty"
+          }
+        }
+      }
+    },
+    "chat.sampling.presence_penalty" : {
+      "comment" : "Chat sampling field label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Presence Penalty"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Presence Penalty"
+          }
+        }
+      }
+    },
+    "chat.sampling.thinking" : {
+      "comment" : "Chat sampling field label for the thinking switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Denken"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thinking"
+          }
+        }
+      }
+    },
+    "chat.sampling.thinking.auto" : {
+      "comment" : "Thinking option: leave it to the model",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modellstandard"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model Default"
+          }
+        }
+      }
+    },
+    "chat.sampling.thinking.on" : {
+      "comment" : "Thinking option: on without limit",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On"
+          }
+        }
+      }
+    },
+    "chat.sampling.thinking.on_limit" : {
+      "comment" : "Thinking option: on with a token budget",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein, mit Limit"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On, with Limit"
+          }
+        }
+      }
+    },
+    "chat.sampling.thinking.off" : {
+      "comment" : "Thinking option: off",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off"
+          }
+        }
+      }
+    },
+    "chat.sampling.thinking_budget" : {
+      "comment" : "Chat sampling field label for the thinking token budget",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Denk-Budget"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Thinking Budget"
+          }
+        }
+      }
+    },
+    "chat.sampling.reasoning_effort" : {
+      "comment" : "Chat sampling field label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Denkaufwand"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reasoning Effort"
+          }
+        }
+      }
+    },
+    "chat.sampling.reset" : {
+      "comment" : "Button that clears every chat sampling override",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modellstandard verwenden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use Model Defaults"
+          }
+        }
+      }
+    },
+    "chat.sampling.apply" : {
+      "comment" : "Button that saves the chat sampling settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Übernehmen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apply"
+          }
+        }
+      }
+    },
+    "chat.tools.web_search.hint" : {
+      "comment" : "Hint under the Chat web search toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "web_search und fetch_url, ausgeführt über den Suchanbieter des Servers."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "web_search and fetch_url, run by the server's search provider."
+          }
+        }
+      }
+    },
+    "chat.tools.mcp" : {
+      "comment" : "Toggle that offers the server's MCP tools in a chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MCP-Tools"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MCP Tools"
+          }
+        }
+      }
+    },
+    "chat.tools.mcp.none" : {
+      "comment" : "Hint when the server offers no MCP tools",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Am Server sind keine MCP-Server verbunden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server has no MCP servers connected."
+          }
+        }
+      }
+    },
+    "chat.tools.mcp.count" : {
+      "comment" : "Hint with the number of MCP tools and servers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Tools von %lld Servern"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld tools from %lld servers"
+          }
+        }
+      }
+    },
+    "chat.notice.nothing_to_export" : {
+      "comment" : "Notice when Export is chosen but there is no chat",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es gibt keine Chats zum Exportieren."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "There are no chats to export."
+          }
+        }
+      }
+    },
+    "chat.notice.imported" : {
+      "comment" : "Notice after chats were imported; the argument is the number of chats",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Chats importiert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Imported %lld chats."
+          }
+        }
+      }
+    },
+    "chat.error.max_tool_rounds" : {
+      "comment" : "Error under a chat answer when the model kept calling tools; the argument is the limit",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nach %lld Tool-Runden ohne endgültige Antwort abgebrochen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stopped after %lld tool rounds without a final answer."
+          }
+        }
+      }
+    },
+    "chat.error.import_invalid" : {
+      "comment" : "Error when an imported file holds no chats in the web chat export format",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Datei ist kein Chat-Export."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The file is not a chat export."
+          }
+        }
+      }
+    },
+    "chat.export.user" : {
+      "comment" : "Heading of a user message in a chat exported as Markdown",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sie"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You"
+          }
+        }
+      }
+    },
+    "chat.export.assistant" : {
+      "comment" : "Heading of an answer in a chat exported as Markdown",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Assistent"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Assistant"
+          }
+        }
+      }
+    },
+    "chat.voice.error.microphone" : {
+      "comment" : "Error when voice input cannot use the microphone",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Mikrofon konnte nicht geöffnet werden. Erlauben Sie oMLX den Zugriff unter Systemeinstellungen → Datenschutz & Sicherheit → Mikrofon."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The microphone couldn't be opened. Allow oMLX in System Settings → Privacy & Security → Microphone."
+          }
+        }
+      }
+    },
+    "chat.voice.error.no_model" : {
+      "comment" : "Error when voice input is used but the server has no speech-to-text model",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es ist kein Spracherkennungsmodell installiert. Laden Sie eines (Modelltyp Audio STT, z. B. Whisper), um die Spracheingabe zu nutzen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No speech-to-text model is installed. Download one (model type Audio STT, e.g. Whisper) to use voice input."
+          }
+        }
+      }
+    },
+    "chat.voice.error.not_available" : {
+      "comment" : "Error when the server's transcription endpoint is missing (HTTP 404)",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server kann kein Audio transkribieren."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server can't transcribe audio."
+          }
+        }
+      }
+    },
+    "chat.sampling.positive_int" : {
+      "comment" : "Validation error for a token count in the chat settings; the argument is the field name",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ muss eine ganze Zahl über 0 sein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ must be a whole number above 0."
+          }
+        }
+      }
+    },
+    "chat.error.details" : {
+      "comment" : "Button that shows the full text of a long error in the chat transcript",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details"
+          }
+        }
+      }
+    },
+    "chat.error.hide_details" : {
+      "comment" : "Button that hides the full text of a long error in the chat transcript",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details ausblenden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide Details"
+          }
+        }
+      }
+    },
+    "chat.error.copy" : {
+      "comment" : "Tooltip on the button that copies the full text of an error in the chat transcript",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fehler kopieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy error"
           }
         }
       }

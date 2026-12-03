@@ -162,6 +162,13 @@ struct ChatCompletionBody: Encodable {
     let chatTemplateKwargs: TemplateKwargs?
     let gpuPowerLimitW: Int?
     let tools: [Tool]?
+    /// Extra top-level fields as a JSON object, merged over the encoded body
+    /// as is. Keys are not converted, so tool schemas keep their own names.
+    var extra: Data?
+
+    private enum CodingKeys: String, CodingKey {
+        case model, messages, stream, chatTemplateKwargs, gpuPowerLimitW, tools
+    }
 
     /// Thinking off sends `enable_thinking: false`. Thinking on sends nothing,
     /// so the model's own setting applies. The server ignores the value for
@@ -181,7 +188,14 @@ struct ChatCompletionBody: Encodable {
     func encoded() throws -> Data {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
-        return try encoder.encode(self)
+        let data = try encoder.encode(self)
+        guard let extra,
+              let fields = try JSONSerialization.jsonObject(with: extra) as? [String: Any],
+              !fields.isEmpty,
+              var object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return data }
+        object.merge(fields) { _, new in new }
+        return try JSONSerialization.data(withJSONObject: object)
     }
 }
 
