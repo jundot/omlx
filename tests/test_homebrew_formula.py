@@ -24,6 +24,8 @@ The formula and workflow use Ruby and shell syntax, so these are text-level
 assertions that the guards stay present.
 """
 
+import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -152,3 +154,26 @@ class TestCustomKernelBuild:
         """`xcrun -f metal` succeeds whenever the shim exists, which it does even
         when the Metal toolchain behind it cannot run, so it cannot be the guard."""
         assert 'quiet_system("/usr/bin/xcrun", "-f", "metal")' not in formula
+
+
+class TestService:
+    def test_missing_interpreter_is_reported_on_stderr(self, formula, tmp_path):
+        """A removed venv python makes launchd's exec of bin/omlx fail before any
+        process exists, so the service script has to report it on stderr, which
+        launchd writes to error_log_path."""
+        body = formula.split('run ["/bin/sh", "-c", <<~SH]\n', 1)[1]
+        script = textwrap.dedent(body.split("    SH\n", 1)[0])
+        omlx = tmp_path / "omlx"
+        omlx.write_text("#!/nonexistent/python3.11\n")
+        omlx.chmod(0o755)
+        result = subprocess.run(
+            ["/bin/sh", "-c", script.replace("#{bin_path}", str(omlx))],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 1
+        assert result.stderr == (
+            "omlx: interpreter '/nonexistent/python3.11' is missing - a brew python "
+            "was upgraded or removed under the keg. Reinstall the formula: brew "
+            "reinstall omlx\n"
+        )
