@@ -39,19 +39,9 @@ LETTERS = [chr(code) for code in range(ord("A"), ord("Z") + 1)] + [
 READOUT_TEMPERATURE = 0.85
 NOUL_TEMPERATURE = 1.829074
 NOUL_BIAS = 0.0
-# Per-release calibration from each model's published serving guide; the
-# module defaults are OpenJev 27B's.
 _RELEASE_CALIBRATION = {
     "openjev-flash-9b": (1.07, 1.074766, 0.0),
 }
-
-
-def calibration_for(model_path) -> tuple[float, float, float]:
-    key = str(model_path).lower()
-    for name, values in _RELEASE_CALIBRATION.items():
-        if name in key:
-            return values
-    return (READOUT_TEMPERATURE, NOUL_TEMPERATURE, NOUL_BIAS)
 NOUL_CLIP = 1e-4
 # Longer strings in state.screenshot / state.image are raw base64 images.
 RAW_IMAGE_MIN_CHARS = 2000
@@ -216,6 +206,14 @@ def score_confidence(probs: list[float]) -> float:
     center = (count - 1) / 2
     uniform_spread = sum(abs(i - center) for i in range(count)) / count
     return max(0.0, 1.0 - spread / uniform_spread)
+
+
+def calibration_for(model_path) -> tuple[float, float, float]:
+    key = str(model_path).lower()
+    for name, values in _RELEASE_CALIBRATION.items():
+        if name in key:
+            return values
+    return (READOUT_TEMPERATURE, NOUL_TEMPERATURE, NOUL_BIAS)
 
 
 def noul_probability(
