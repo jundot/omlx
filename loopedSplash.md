@@ -137,13 +137,47 @@ only when `inDims == gdnValueHeads*gdnHeadDimension == 48*128 == 6144`; per row
 - `runsLoopCd`/`savesCdRef`: `omega==0 => NEVER` (Flash-Next config). The
   contrastive exit is off here; the loop is gated-workspace + cross-pass mixers.
 
+## Where each adapter term runs (RESOLVED from PR #921's application builder)
+
+Source: `runtime/model/LoopedQwen4ExpTarget.cpp` `addPrefillLayer` /
+`addPrefillExperts`, `runtime/model/LoopedQwen4Exp.cpp` `loadLayerLora`. Three
+facts the notes previously got wrong, now pinned to that source:
+
+- **The cross-pass mixer is per core *application*, not per pass start.**
+  `runsWorkspaceEntry(app)` fires only at `coreIndex == 0`, but
+  `usesCoreAdapter(app)` is true for **every** core application with `pass > 0`,
+  and each of them runs `addHcCrossPassMixer(mixers[coreIndex],
+  passes[pass-1].mixerGates[coreIndex])`. So a pass runs `coreLayers` mixers,
+  one per layer, selected by `core_index`. The mixer result replaces the stream
+  (`copyF32Rows(mixed, h.streams)`), which is why it is stream-level here and in
+  `math.cross_pass_mixer`.
+- **LoRA is per projection, never stream-level.** `addLoraSlice(pair, input,
+  dst, dstStride, dstOffset)` adds `(input @ a^T) @ b_eff^T` into a *column
+  slice of a projection output*: GDN `qkv`/`z`/`b`/`a` read `normalized` into the
+  packed GDN projection at offsets `0`, `convDim`, `convDim+attnWidth`,
+  `convDim+attnWidth+valueHeads`; `gdnOut` reads the GDN hidden into the output
+  projection; attention `q`/`k`/`v` read `normalized` into the packed QKV and
+  `attnO` reads the attention hidden into `o_proj`; `mlp.gate` is an **F32** LoRA
+  on the routing scores (`addLoraSliceF32`, input `normalized`); the shared
+  expert's `gate`/`up` read `normalized` and `down` reads the SwiGLU input. A
+  layer carries the GDN family or the attention family (`hasGdnLora()` /
+  `hasAttnLora()`), plus the MoE/shared-expert family.
+- **Boundary saves run after the layer's final combine** (`addPrefillExperts`
+  does `addRouted` -> shared expert -> `addCombine` -> `savesAnchor`/`savesMPrev`
+  /`savesCdRef` -> `runsLoopCd`), and `loraForApplication` picks
+  `passes[pass-1].coreLoras[coreIndex]` for a core application and
+  `codaLoras[codaIndex]` for a coda application, else no LoRA.
+
+`anchor`, `m_prev` and `m_ref` are `hc_count*hidden` wide (the 4-stream
+residual), so oMLX's `hc_count*hidden_size` residual *is* the same tensor Splash
+copies into `ls.anchor` / `ls.mPrev` / `ls.mRef`. That closes the earlier open
+question about where the 4-stream state lives.
+
 ## Open assumptions (honest)
 
 - Per-pass cache isolation (KV/GDN/QSA pending keys, 48->96) against streaming
   experts and the PLE table: the riskiest part, inside the vendored qwen4
   forward, not in the math. Requires a checkpoint to validate end to end.
-- oMLX's stock qwen4_exp HC mixing vs Splash's HC stream semantics: Slice C
-  must reconcile where m_prev/anchor (the 4-stream state) lives.
 
 ## On/off toggle (opt-in, always switchable)
 
@@ -162,6 +196,11 @@ pattern in `omlx/patches/inkling2/loopcd.py` (`if not getattr(settings,
   `math.py`.
 - Guard: family `qwen4_exp` only; a path set without the flag, or a wrong
   family, ignores the adapter with a log line (never silently wrong output).
+  The family check is `host.model_is_qwen4_exp`, the only reader of the shapes
+  an mlx-vlm load carries, so the guard and the load path cannot disagree.
+- A checkpoint whose staged LoRA does not fit the projection it lands in fails
+  the load, naming both widths: `check_slot_widths` runs over every staged core
+  and coda slot against the layer that will read it, before anything is installed.
 
 ## Execution in slices
 
@@ -205,26 +244,28 @@ This sandbox runs no Python (Apple `python3` fails on a blocked `libxcrun`).
 Tests therefore run on the Mac (`pytest tests/test_qwen4_loop_*.py`). The math
 is deterministic and constructively faithful to the Metal kernels.
 
-## b_eff fold is per-application, not per-weight-layer (open, must verify vs
-## LoopedQwen4Exp.cpp before writing the host)
+## b_eff fold is per-application (CONFIRMED from `LoopedQwen4Exp.cpp`)
 
-Splash folds `b_eff` **per application**: a core weight layer visited on pass p
-uses `b_eff` gated by that visit's `pass_index` and remaining-pass index, so a
-layer has up to T distinct effective B matrices across the run. MLX holds one
-shared weight tensor per weight layer across all its visits, so the host cannot
-just fold once at load. Two viable strategies, both requiring the exact
-pass/rem semantics from the .cpp (NOT yet verified, so left to the host):
+`loadLoopedQwen4ExpAdapter` builds `passes[pIdx].coreLoras[ci]` in a loop over
+`p = 1 .. numPasses-1` with `pIdx = p - 1` and `remIdx = numPasses - 1 - p`
+(`LoopedQwen4Exp.cpp:210-211`), and `loadLoraPair` folds
+`rankScale *= 1 + pass_delta[clampSlot(pIdx)] + rem_delta[clampSlot(remIdx)]`.
+So a core weight layer visited on pass `p` does carry a distinct effective B
+matrix per pass -- up to T across the run -- and the gate is a *rank*-wide scale
+on `lora_b`, not a stream-wide vector. Our `fold_b_eff` matches that fold
+exactly, including `clampSlot` (`clamp_slot`).
 
-1. Fold `b_eff` on demand inside the loop per application (schedule supplies
-   `(pass_index, rem_index)`); `CoreLoRA.b_eff(alpha, p, r)` already supports it.
-   Cheapest memory, one dot per visit.
-2. Materialize T folded copies per layer and index by pass. More memory, one
-   dot per visit, simplest host indexing.
+Two consequences, both now settled:
 
-`materialize.py` deliberately stages raw `lora_b` + gate deltas instead of a
-single `b_eff` for the gated core so the host can choose; only the ungated coda
-(has no pass/rem dependence) is pre-folded. Do not fix this strategy until the
-.cpp pass/rem index is read.
+- `rem_index = num_passes - 1 - pass_index` is **not an assumption any more**:
+  the reference `p` is our 0-based `pass_index`, so `remIdx = T-1-pass_index`.
+  `schedule.rem_index` implements it, and `mapping.clamp_slot` keeps an
+  out-of-range row inside the stored delta height.
+- MLX holds one shared weight tensor per weight layer across all its visits, so
+  the host folds on demand per application (`CoreLoRA.b_eff(alpha, p, r)`)
+  rather than materializing T copies. `materialize.py` stages raw `lora_b` +
+  gate deltas for the gated core for exactly this; the ungated coda
+  (`std::nullopt` pass/rem indices in the reference) is pre-folded.
 
 ## Forward host design (GROUNDED — read from the vendored forward, not assumed)
 
@@ -266,9 +307,6 @@ every needed state through the `.state` getter/setter (`cache.py`: `KVCache`,
 
 ### Still open (must confirm before the risky edit)
 
-- The remaining-pass index the .cpp uses to gate `b_eff` (`rem_index`): the
-  schedule knows pass p and T; confirm whether `rem_index = T-1-p` or clamped
-  `pass_delta`/`rem_delta` row semantics from LoopedQwen4Exp.cpp.
 - Exact cache isolation cost: snapshotting `.state` for 16 core layers x T-1
   passes is cheap, but confirm no cache class has non-restorable derived state
   (the `.state` setters rebuild pooled indexers, so likely fine).
@@ -276,3 +314,43 @@ every needed state through the `.state` getter/setter (`cache.py`: `KVCache`,
   `Qwen3_5LanguageModel` in mlx_vlm (not vendored here) — confirm where to fold
   `build_adapter_weights` so the adapter tensors land without disturbing stock
   weight loading.
+
+## Router LoRA width and the shared expert (RESOLVED from PR #921's MoE patch)
+
+Source: `runtime/ops/MoE.cpp` `addRoutes`, `runtime/ops/MoE.hpp`
+`addRouting`/`addRoutes`, `runtime/model/LoopedQwen4ExpTarget.cpp`
+`addPrefillMoeRouting` / `addPrefillExperts`, `runtime/ops/LoopedQwen.cpp`
+`addExtractSharedGate`.
+
+- **The router LoRA is applied to the fp32 scores between the router projection
+  and the select kernel.** `addRoutes` runs `addGgufFloat(... router, scores,
+  rows, width, 0, Float32 ...)`, then `if (adjustScores) adjustScores(scores);`,
+  then the `moe_route_select_f32` kernel. The callback slices `width =
+  step.moe->shape().routerWidth()` columns at offset 0. So the delta is
+  pre-softmax and it feeds top-k, the score renormalisation and the routed-
+  expert weights.
+- **oMLX has no pre-softmax hook.** `Qwen3_5MoeSparseMoeBlock.__call__` runs
+  `gates = mx.softmax(self.gate(x), precise=True)` and only then selects.
+  A projection-level wrapper would land the delta *after* the softmax, which is
+  not the reference. The wrapper therefore replaces the whole MoE block call
+  (`mlp.__call__`), not `mlp.gate`, so the delta is added to raw scores before
+  the stock softmax and selection run on them.
+- **`routerWidth()` is not recoverable from the PR, and no width is invented.**
+  It is a `MoeShape` accessor outside the patch. Its two uses give bounds only:
+  `addLoraSliceF32` asserts `dstOffset + outWidth <= dstStride`, so
+  `routerWidth >= b_eff` rows for every shipped layer.
+- **The shared expert is a separate routing slot, and it is the checkpoint that
+  says where.** `addExtractSharedGate(graph, scratch.routingWeights,
+  sharedGate, rows, ms.routesPerToken(), ms.expertsPerToken)` reads and zeroes
+  `routingWeights[row*routesPerToken + expertsPerToken]`, so Splash's routing-
+  weights row holds the shared expert at index `expertsPerToken`. The PR test
+  uses a synthetic 11-wide row with slot 10 to prove the kernel; it is not a
+  geometry fact.
+- **oMLX selects the shared expert with a dedicated gate, so `mlp.gate` in this
+  model has `num_experts` routed slots only.** `self.gate = nn.Linear(dim,
+  num_experts)` plus a separate `shared_expert_gate = nn.Linear(dim, 1)` whose
+  sigmoid scales `shared_expert(x)`. There is no shared slot inside `mlp.gate`
+  to protect. The router slice width is therefore taken from the staged
+  `lora_b` row count (the checkpoint), which is the only source that cannot be
+  wrong, and it is bounds-checked against `mlp.gate.bias`-free output width.
+  Nothing here zeroes or re-scales a shared slot, because there is none.

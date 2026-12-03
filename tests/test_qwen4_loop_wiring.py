@@ -12,15 +12,19 @@ import copy
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from omlx.admin import routes as admin_routes
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.model_settings import ModelSettings
 from omlx.patches.qwen4_loop.host import (
+    apply_qwen4_loop_adapter,
     model_is_qwen4_exp,
     resolve_loop_adapter_request,
 )
+from omlx.patches.qwen4_loop.loader import LoopConfig
+from omlx.patches.qwen4_loop.materialize import CoreLoRA
 
 
 def _wiring_pool() -> tuple[EnginePool, EngineEntry]:
@@ -113,3 +117,28 @@ async def test_the_flag_stays_off_for_a_foreign_family_and_reloads_a_qwen4_load(
     signature = pool._engine_runtime_signature(entry.model_id, settings)
     settings.loop_adapter_path = "/ckpt/other"
     assert pool._engine_runtime_signature(entry.model_id, settings) != signature
+
+
+def test_a_staged_slot_wider_than_its_layer_projection_is_refused_before_the_forward():
+    slot_widths = "omlx.patches.qwen4_loop.lora_patch.projection_widths"
+    config = LoopConfig(core_start=16, core_end=32, num_passes=2, coda_lora_layers=2)
+    too_wide = CoreLoRA(
+        lora_a=np.zeros((4, 64), dtype=np.float32),
+        lora_b=np.ones((68, 4), dtype=np.float32),
+        pass_delta=np.zeros((1, 4), dtype=np.float32),
+        rem_delta=np.zeros((1, 4), dtype=np.float32),
+        gdn_reorder=False,
+    )
+    weights = SimpleNamespace(core_loras={0: {"out_proj": too_wide}}, coda_loras={})
+    model = SimpleNamespace(
+        language_model=SimpleNamespace(args=SimpleNamespace(model_type="qwen4_exp")),
+        layers=[SimpleNamespace() for _ in range(48)],
+    )
+    with (
+        patch("omlx.patches.qwen4_loop.loader.load_loop_config", return_value=config),
+        patch("omlx.patches.qwen4_loop.materialize.build_adapter_weights", return_value=weights),
+        patch(slot_widths, return_value={"out_proj": 64}),
+    ):
+        with pytest.raises(ValueError, match="68 wide but its projection is 64"):
+            apply_qwen4_loop_adapter(model, SimpleNamespace(loop_adapter_enabled=True, loop_adapter_path="/ckpt"))
+    assert getattr(model, "_omlx_loop_slot", None) is None

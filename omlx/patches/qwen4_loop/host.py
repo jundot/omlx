@@ -3,24 +3,26 @@
 
 Two layers, deliberately split by what can be proven where:
 
-* :class:`RecurrentState` and :func:`run_plan` are pure MLX (no ``mlx_vlm``, no
+* :class:`LoopState` and :func:`run_plan` are pure MLX (no ``mlx_vlm``, no
   vendored model): they walk a :class:`~.schedule.LoopSchedule` plan, thread the
   stream ``h`` through the workspace-entry / cross-pass mixer / contrastive exit
   from :mod:`~.math`, and hold the per-pass anchor / m_prev / cd_ref. They are
   unit-testable on CPU with a stub ``run_layer`` and small dims.
 
 * :func:`apply_qwen4_loop_adapter` runs at model load, mirrors ``apply_loopcd``,
-  and loads plus validates the adapter for a ``qwen4_exp`` model. It records the
-  adapter on the model but does not yet divert the vendored
-  ``Qwen4ExpModel.__call__``, so the stock forward still runs bit-identically.
-  Diverting the forward is the GPU-parity step; the ``disabled == stock`` guard
-  is what this file guarantees structurally.
+  and loads plus validates the adapter for a ``qwen4_exp`` model, then installs
+  :func:`~.forward_patch.apply_qwen4_loop_patch` so the model's transformer trunk
+  runs the plan. Inert loads never reach the patch, and a patched model whose
+  adapter is absent runs the stock trunk untouched -- that pair is the on/off
+  contract: disabled output is bit-identical, and T=1 plans are the 48 stock
+  applications with no adapter math.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Optional
 
 import mlx.core as mx
@@ -32,13 +34,14 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class RecurrentState:
-    """Per-run buffers the loop threads between applications.
+class LoopState:
+    """The streams the loop threads between applications.
 
-    ``anchor`` is the last prelude stream (workspace reference), ``m_prev`` the
-    previous pass's core-end stream (cross-pass mixer input), ``m_ref`` the
-    contrastive-exit reference. Each is ``[B, L, W]`` (or the HC stream). They
-    start ``None``; the host sets them at the boundary visits the schedule marks.
+    ``anchor`` is the last prelude stream (the workspace entry's reference),
+    ``m_prev`` the previous pass's core-end stream (the workspace entry's other
+    input and the cross-pass mixer's), ``m_ref`` the contrastive-exit reference.
+    Each is ``[B, L, hc_count*hidden]``. They start ``None``; the schedule marks
+    exactly where each is written, ahead of its first read.
     """
 
     anchor: Optional[mx.array] = None
@@ -66,9 +69,9 @@ def run_plan(
     run_layer: Callable[[mx.array, Visit], mx.array],
     *,
     workspace: Optional[dict] = None,
-    state: Optional[RecurrentState] = None,
+    state: Optional[LoopState] = None,
     omega: Optional[float] = None,
-) -> tuple[mx.array, RecurrentState]:
+) -> tuple[mx.array, LoopState]:
     """Thread ``h`` through the plan; ``run_layer(h, visit)`` applies one weight layer.
 
     The host holds the schedule-driven boundary math the schedule guarantees
@@ -79,15 +82,17 @@ def run_plan(
     The cross-pass mixer and per-application LoRA fold are wired in the GPU host
     (their math is :func:`~.math.cross_pass_mixer` and :meth:`CoreLoRA.b_eff`).
     """
-    state = state or RecurrentState()
+    state = state or LoopState()
     omega = schedule.config.loop_cd_omega if omega is None else omega
 
     for v in schedule.plan():
         if v.workspace_entry and workspace is not None:
-            gs = _gate(workspace, "g_state_base", workspace.get("g_state_pass"), workspace.get("g_state_rem"), v)
+            # The reference folds g_state through tanh and g_mix raw
+            # (LoopedQwen4Exp.cpp:219-221).
+            gs = mx.tanh(_gate(workspace, "g_state_base", workspace.get("g_state_pass"), workspace.get("g_state_rem"), v))
             gm = _gate(workspace, "g_mix_base", workspace.get("g_mix_pass"), workspace.get("g_mix_rem"), v)
             h = workspace_entry(
-                h, state.m_prev if state.m_prev is not None else h,
+                state.anchor, state.m_prev,
                 workspace["norm_s.weight"], workspace["norm_a.weight"],
                 workspace["entry_a"], workspace["entry_b"], gs, gm,
             )
@@ -136,6 +141,9 @@ def resolve_loop_adapter_request(
     return LoopAdapterRequest(path=str(path), enabled=True)
 
 
+_MODEL_TYPE = "qwen4_exp"
+
+
 def model_is_qwen4_exp(model) -> bool:
     """The qwen4_exp family as oMLX sees it on a loaded mlx-vlm model."""
     language_model = getattr(model, "language_model", None) or model
@@ -144,31 +152,32 @@ def model_is_qwen4_exp(model) -> bool:
     return str(model_type).lower() == "qwen4_exp"
 
 
-def apply_qwen4_loop_adapter(model, settings) -> None:  # pragma: no cover - needs a model + checkpoint
+def apply_qwen4_loop_adapter(model, settings) -> None:
     """Activate the loop adapter for a qwen4_exp load, mirroring ``apply_loopcd``.
 
     Inert unless ``loop_adapter_enabled`` is set for a qwen4_exp model with a
-    path. When active it loads and validates the adapter (:func:`build_adapter_weights`
-    + :class:`LoopSchedule`.valid()) and records it on the model, but does NOT
-    yet divert the forward — that wiring is the GPU-parity step in
-    loopedSplash.md. So the model still runs the stock forward bit-identically
-    while the enabled path proves the offline pipeline on the real checkpoint.
+    path. When active it loads and validates the adapter
+    (:func:`~.materialize.build_adapter_weights` plus
+    :class:`~.schedule.LoopSchedule`.valid()), records it on the model, and
+    installs both patches: the trunk diversion and the projection LoRA wrappers.
+    An inert load installs neither, so it runs the stock forward bit-identically.
     """
+    enabled = bool(getattr(settings, "loop_adapter_enabled", False))
+    is_qwen4_exp = model_is_qwen4_exp(model)
+    if enabled and not is_qwen4_exp:
+        logger.warning("loop_adapter_enabled but not a qwen4_exp model; using stock forward")
     request = resolve_loop_adapter_request(
-        enabled=getattr(settings, "loop_adapter_enabled", False),
+        enabled=enabled,
         path=getattr(settings, "loop_adapter_path", None),
-        model_type=getattr(getattr(model, "language_model", None) or model, "model_type", None)
-        or getattr(getattr(model, "args", None), "model_type", None),
+        model_type=_MODEL_TYPE if is_qwen4_exp else None,
     )
     if request is None:
         return
-    if not model_is_qwen4_exp(model):
-        logger.warning("loop_adapter_enabled but not a qwen4_exp model; using stock forward")
-        return
+    from .forward_patch import apply_qwen4_loop_patch, attach_loop_adapter
     from .loader import load_loop_config
+    from .lora_patch import apply_qwen4_lora_patch, check_slot_widths
     from .materialize import build_adapter_weights
     from .schedule import LoopSchedule
-    from pathlib import Path
 
     ckpt_dir = Path(request.path)
     config = load_loop_config(ckpt_dir / "ckpt_final.json")
@@ -176,8 +185,14 @@ def apply_qwen4_loop_adapter(model, settings) -> None:  # pragma: no cover - nee
     if not schedule.valid():
         raise ValueError(f"loop adapter {request.path} yields an invalid schedule: {config}")
     weights = build_adapter_weights(ckpt_dir / "ckpt_final.safetensors", config)
-    model._omlx_loop_adapter = (config, schedule, weights)
+    for step, slot in weights.core_loras.items():
+        check_slot_widths(model.layers[schedule.core_start + step], slot)
+    for coda_index, slot in weights.coda_loras.items():
+        check_slot_widths(model.layers[schedule.core_end + coda_index], slot)
+    attach_loop_adapter(model, config, schedule, weights)
+    apply_qwen4_loop_patch()
+    apply_qwen4_lora_patch(model)
     logger.info(
-        "loop adapter loaded from %s (T=%d, core %d..%d, %d applications); forward wiring pending, running stock forward",
+        "loop adapter loaded from %s (T=%d, core %d..%d, %d applications); forward diverted to the loop host",
         request.path, config.num_passes, config.core_start, config.core_end, schedule.applications,
     )

@@ -106,7 +106,12 @@ class LoopSchedule:
         return (app - self.core_start) % self.core_count
 
     def uses_core_adapter(self, app: int) -> bool:
-        """Any core pass after the first uses the gate + LoRA adapters."""
+        """Every core application after the first pass mixes and adapts.
+
+        ``usesCoreAdapter`` gates the cross-pass mixer and the LoRA slice, and the
+        reference applies it at *every* core layer of those passes, selecting the
+        mixer and LoRA slot by :meth:`core_index`.
+        """
         return self.is_core(app) and self.pass_index(app) > 0
 
     def saves_anchor(self, app: int) -> bool:
@@ -114,7 +119,7 @@ class LoopSchedule:
         return self.num_passes > 1 and app + 1 == self.core_start
 
     def runs_workspace_entry(self, app: int) -> bool:
-        """WorkspaceEntry runs at the first layer of every non-first pass."""
+        """WorkspaceEntry runs once per pass, at that pass's first core layer."""
         return self.is_core(app) and self.pass_index(app) > 0 and self.core_index(app) == 0
 
     def saves_m_prev(self, app: int) -> bool:
@@ -158,13 +163,13 @@ class LoopSchedule:
         return idx if idx < self.config.coda_lora_layers else None
 
     def rem_index(self, pass_index: int) -> int:
-        """The remaining-pass count used to gate ``b_eff`` on a core visit.
+        """The remaining-pass index used to gate ``b_eff`` on a core visit.
 
-        Splash gated ``b_eff`` by a pass index and a remaining index; the .cpp is
-        no longer retrievable, so this is the pinned contract: the number of
-        passes still to run *after* ``pass_index`` (``T-1-pass``). Row-clamping to
-        the ``rem_delta`` height stays in :func:`fold_b_eff`, so out-of-range
-        never reads out of bounds.
+        ``LoopedQwen4Exp.cpp:210-211`` builds pass weights for ``p = 1 .. T-1``
+        with ``pIdx = p - 1`` and ``remIdx = numPasses - 1 - p``; that ``pIdx`` is
+        this schedule's ``pass_index``, so the remaining index is
+        ``T-1-pass_index``. Row-clamping to the ``rem_delta`` height stays in
+        :func:`~.mapping.fold_b_eff`, mirroring ``clampSlot``.
         """
         return max(0, self.num_passes - 1 - pass_index)
 
@@ -179,6 +184,7 @@ class LoopSchedule:
             app=app,
             weight_layer=self.weight_layer(app),
             pass_index=self.pass_index(app),
+            core_index=self.core_index(app),
             use_adapter=self.uses_core_adapter(app),
             rem_index=self.rem_index(self.pass_index(app)),
             workspace_entry=self.runs_workspace_entry(app),
@@ -210,15 +216,19 @@ class LoopSchedule:
 class Visit:
     """Everything the host must decide for one application (layer visit).
 
-    ``weight_layer`` is the (repeating) weight layer to run; the boolean flags
-    say whether to fold+add the LoRA adapter, run the workspace entry, save the
-    anchor / m_prev / contrastive reference, apply the contrastive exit, and
-    ``coda_index`` is the ungated coda-LoRA slot or ``None``.
+    ``weight_layer`` is the (repeating) weight layer to run; ``core_index``
+    selects the core step whose mixer and LoRA slot the adapter supplies for this
+    application. The boolean flags say whether to fold+add the LoRA adapter, run
+    the workspace entry, save the anchor / m_prev / contrastive reference, apply
+    the contrastive exit, and ``coda_index`` is the ungated coda-LoRA slot or
+    ``None``.
     """
 
     app: int
     weight_layer: int
     pass_index: int
+    #: Offset within the core span, which selects the core step's mixer and LoRA.
+    core_index: int
     use_adapter: bool
     rem_index: int
     workspace_entry: bool

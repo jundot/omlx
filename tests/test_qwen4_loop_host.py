@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-from omlx.patches.qwen4_loop.host import RecurrentState, run_plan
+from omlx.patches.qwen4_loop.host import LoopState, run_plan
 from omlx.patches.qwen4_loop.loader import LoopConfig
 from omlx.patches.qwen4_loop.schedule import LoopSchedule
 
@@ -56,7 +56,7 @@ def test_run_plan_visits_the_core_span_ninety_six_times_when_flash():
 
 
 def test_run_plan_captures_anchor_and_m_prev_at_the_marked_layers_when_flash():
-    state = RecurrentState()
+    state = LoopState()
     run_plan(mx.zeros((1, 1, 8)), _flash(), lambda h, v: mx.full(h.shape, float(v.weight_layer)), state=state)
     # anchor saved before the first core layer runs: layer 15's output
     assert float(state.anchor.reshape(-1)[0]) == 15.0
@@ -65,7 +65,7 @@ def test_run_plan_captures_anchor_and_m_prev_at_the_marked_layers_when_flash():
 
 
 def test_run_plan_never_applies_the_contrastive_exit_when_omega_zero():
-    state = RecurrentState()
+    state = LoopState()
     out, state = run_plan(mx.zeros((1, 1, 8)), _flash(omega=0.0),
                           lambda h, v: mx.full(h.shape, float(v.weight_layer)), state=state)
     # final application is coda weight layer 47; no cd math touched it
@@ -77,7 +77,7 @@ def test_run_plan_never_applies_the_contrastive_exit_when_omega_zero():
 
 
 def test_run_plan_captures_cd_ref_and_mixes_it_out_when_omega_set():
-    state = RecurrentState()
+    state = LoopState()
     omega = 0.5
     out, state = run_plan(mx.zeros((1, 1, 8)), _flash(omega=omega),
                           lambda h, v: mx.full(h.shape, float(v.weight_layer)), state=state)
