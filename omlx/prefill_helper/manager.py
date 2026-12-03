@@ -31,6 +31,7 @@ from ..cluster.identity import get_node_identity
 from ..cluster.pairing import get_pairing_manager
 from ..cluster.registry import default_devices_path
 from ..exceptions import is_metal_out_of_memory
+from ..oqh import format as oqh_format
 from . import agent
 from . import launcher as default_launcher
 from .adapter import StageAdapter
@@ -41,7 +42,8 @@ from .session import PrefillHelperSession
 
 logger = logging.getLogger(__name__)
 
-# Activations of one chunk and allocator headroom on the helper.
+# Activations of one chunk and allocator headroom on a helper that does not
+# say what it keeps.
 _RESERVE_BYTES = 8 << 30
 # The OS and other apps on a helper with unified memory; the GPU budget alone
 # let the helper swap (105 GiB of layers on a 128 GB Mac or DGX Spark).
@@ -52,6 +54,9 @@ _RETRY_DELAYS_S = (15.0, 30.0, 60.0, 120.0, 300.0)
 # A prompt that could use a helper in backoff retries it at most this often.
 _RETRY_ON_USE_S = 15.0
 _WATCH_S = 2.0
+# Long prompts that run here while the helper is not ready log each of its
+# states at most this often.
+_NOTE_LOCAL_S = 60.0
 # A helper with open jobs that sends nothing for this long is gone.
 _STALL_S = 60.0
 _SPEEDS_LOCK = threading.Lock()
@@ -101,6 +106,19 @@ def helper_budget(info: dict) -> list[int]:
     return [budget]
 
 
+def helper_reserve(info: dict) -> int:
+    """Bytes the helper keeps free on each GPU besides its layers; a helper
+    daemon reports the reserve it plans its stages with."""
+    reserve = info.get("reserve")
+    return _RESERVE_BYTES if reserve is None else int(reserve)
+
+
+def no_gpu(info: dict, name: str) -> str:
+    """Why a helper daemon that answers has no GPU left."""
+    error = info.get("gpu_error")
+    return f"{name} lost its GPU, restart its helper" + (f": {error}" if error else "")
+
+
 def copy_plan(size: int, free: int, copies: list[dict]) -> dict:
     """How to fit *size* bytes of model files on the helper Mac.
 
@@ -122,7 +140,11 @@ def copy_plan(size: int, free: int, copies: list[dict]) -> dict:
 
 
 def fit_layers(
-    shared: int, per_layer: list[int], budgets: list[int], limit: int
+    shared: int,
+    per_layer: list[int],
+    budgets: list[int],
+    limit: int,
+    reserve: int = _RESERVE_BYTES,
 ) -> int:
     """How many leading layers fit in a helper's memory, one GPU after another.
 
@@ -131,7 +153,7 @@ def fit_layers(
     """
     held, layers = 0, per_layer[:limit]
     for index, budget in enumerate(sorted(budgets, reverse=True)[:2]):
-        start, used = held, _RESERVE_BYTES + (shared if index == 0 else 0)
+        start, used = held, reserve + (shared if index == 0 else 0)
         while held < len(layers) and used + layers[held] <= budget:
             used, held = used + layers[held], held + 1
         if held == start:
@@ -150,14 +172,18 @@ def _with_time_left(status: dict[str, Any]) -> dict[str, Any]:
 def held_layers(
     adapter: StageAdapter,
     model_path: str,
-    budgets: list[int],
+    info: dict,
     name: str,
     fixed: int | None = None,
 ) -> int:
     """Layers the helper holds: as many as fit, or the fixed number."""
     shared, per_layer = adapter.memory_plan(model_path)
     limit = adapter.split_limit(len(per_layer))
-    held = fit_layers(shared, per_layer, budgets, limit)
+    budgets = helper_budget(info)
+    if not budgets:
+        # A helper daemon starts only with a GPU, so a lost one may come back.
+        raise UnreachableError(no_gpu(info, name))
+    held = fit_layers(shared, per_layer, budgets, limit, helper_reserve(info))
     if fixed is not None:
         if fixed > limit:
             raise _PermanentError(
@@ -222,10 +248,27 @@ def this_host() -> dict | None:
     return {"node_id": identity.node_id, "name": identity.friendly_name}
 
 
+def release_helper(node_id: str) -> None:
+    """Best effort: *node_id* drops its record that this Mac uses it as its
+    helper. Only a check over SSH writes that record, so only SSH clears it."""
+    host = this_host()
+    if host is None or transport_for(node_id) is not default_launcher:
+        return
+    try:
+        target = default_launcher.resolve_target(node_id)
+        default_launcher.release_host(target, host["node_id"])
+    except (default_launcher.LaunchError, OSError, subprocess.SubprocessError) as error:
+        logger.info("Prefill helper %s keeps its host record: %s", node_id, error)
+
+
 def _reach(
-    launcher: Any, node_id: str, report: Callable[..., None], adapter: StageAdapter
+    launcher: Any,
+    node_id: str,
+    report: Callable[..., None],
+    adapter: StageAdapter,
+    model_path: str,
 ) -> tuple:
-    """The helper and its ``remote_info``, if it can serve this family."""
+    """The helper and its ``remote_info``, if it can serve this model."""
     try:
         target = launcher.resolve_target(node_id)
     except UnreachableError:
@@ -236,9 +279,13 @@ def _reach(
     forget_host(node_id)
     report("connecting", name=target.name, link=target.link)
     info = launcher.remote_info(target, host=this_host())
-    problem = launcher.incompatible(info, adapter, target.name)
+    oqh = oqh_format.checkpoint_version(model_path)
+    problem = launcher.incompatible(info, adapter, target.name, oqh)
     if problem is not None:
         raise _PermanentError(problem)
+    update = agent.outdated(info) if "contracts" in info else None
+    if update:
+        logger.warning("Prefill helper on %s is outdated. %s", target.name, update)
     return target, info
 
 
@@ -404,11 +451,13 @@ class FilePrep:
         try:
             if self._cancel.is_set():
                 raise _CancelledError
-            target, info = _reach(self.launcher, self.node_id, self._set, self.adapter)
+            target, info = _reach(
+                self.launcher, self.node_id, self._set, self.adapter, self.model_path
+            )
             held = held_layers(
                 self.adapter,
                 self.model_path,
-                helper_budget(info),
+                info,
                 target.name,
                 self.layers,
             )
@@ -548,6 +597,7 @@ class PrefillHelperManager:
         self._process = None
         self._session: PrefillHelperSession | None = None
         self._copy_ok = threading.Event()
+        self._noted: dict[str, float] = {}
         self._lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._run, name="omlx-prefill-helper", daemon=True
@@ -571,11 +621,27 @@ class PrefillHelperManager:
         self._commands.put(("retry",))
 
     def retry_if_offline(self) -> None:
-        """Only when offline: any queued command cancels a copy waiting for the user."""
+        """Log that a long prompt runs here, and retry a helper that is offline.
+
+        Only when offline: any queued command cancels a copy waiting for the user.
+        """
         with self._lock:
             status = self._status
+            state, now = status["state"], time.monotonic()
+            # A helper that is being detached still says ready.
             if (
-                status["state"] == "offline"
+                state not in ("off", "stopped", "ready")
+                and now - self._noted.get(state, float("-inf")) >= _NOTE_LOCAL_S
+            ):
+                self._noted[state] = now
+                logger.warning(
+                    "Prefill helper for %s is not ready (%s); a long prompt runs "
+                    "on this Mac alone",
+                    Path(self.model_path).name,
+                    status.get("reason") or state,
+                )
+            if (
+                state == "offline"
                 and time.time() - status["since"] >= _RETRY_ON_USE_S
                 and self._commands.empty()
             ):
@@ -709,11 +775,13 @@ class PrefillHelperManager:
         if adopted is not None:
             target, info, held, process = adopted
         else:
-            target, info = _reach(launcher, self.node_id, self._report, self.adapter)
+            target, info = _reach(
+                launcher, self.node_id, self._report, self.adapter, self.model_path
+            )
             held = held_layers(
                 self.adapter,
                 self.model_path,
-                helper_budget(info),
+                info,
                 target.name,
                 self.fixed_layers,
             )

@@ -1,8 +1,8 @@
 class Omlx < Formula
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/jundot/omlx"
-  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.0rc1.tar.gz"
-  sha256 "1e319d5c2cc2d0cfc309a256413087d3687cb291b1feaa1c8d249c28c0cdc6f2"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.5rc2.tar.gz"
+  sha256 "9baebd353bba59432abcf04694d48e160ff008efaca2069145a4e1361de91df8"
   license "Apache-2.0"
 
   head "https://github.com/jundot/omlx.git", branch: "main"
@@ -116,8 +116,10 @@ class Omlx < Formula
     end
 
     # [audio] is the only source of mlx-audio and of the Kokoro G2P stack
-    # (misaki, spaCy) that the spaCy model check below needs.
-    install_spec = build.with?("grammar") ? "#{buildpath}[audio,grammar]" : "#{buildpath}[audio]"
+    # (misaki, spaCy) that the spaCy model check below needs. [cluster] adds
+    # zeroconf, the only way the Cluster tab finds NVIDIA prefill helpers.
+    extras = build.with?("grammar") ? "audio,cluster,grammar" : "audio,cluster"
+    install_spec = "#{buildpath}[#{extras}]"
     system(*pip_install, install_spec)
 
     if build.with?("custom-kernel")

@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -730,7 +731,7 @@ def build_venvstacks():
 
 
 # mlx-audio git commit — aligned with pyproject.toml [audio] extra
-_MLX_AUDIO_GIT = "git+https://github.com/Neywa-Labs/mlx-audio@8c244a1faff44cfa69e3151c195f52a4c1c90be5"
+_MLX_AUDIO_GIT = "git+https://github.com/Neywa-Labs/mlx-audio@1157775c1999654b1ebde41ed03d88108e23f88b"
 
 
 def _install_mlx_audio(export_dir: Path):
@@ -770,10 +771,6 @@ def _install_mlx_audio(export_dir: Path):
     print("  ✓ mlx-audio installed")
 
 
-# paroquant version — keep in sync with pyproject.toml [paroquant] extra
-_PAROQUANT_VERSION = "0.1.14"
-
-
 def _install_paroquant(export_dir: Path):
     """Build paroquant wheel from PyPI and install --no-deps into framework."""
     print("\n  Building paroquant wheel...")
@@ -785,7 +782,7 @@ def _install_paroquant(export_dir: Path):
     run_cmd([
         sys.executable, "-m", "pip", "wheel",
         "--no-deps", "--wheel-dir", str(paro_wheels),
-        f"paroquant=={_PAROQUANT_VERSION}",
+        *_read_pyproject_requirements()["paroquant"],
     ])
 
     fw_site = (
@@ -821,7 +818,7 @@ try:
     _XGRAMMAR_VERSION = _TARGET_XGRAMMAR_VERSIONS[0]
     _TVM_FFI_VERSION = _TARGET_TVM_FFI_VERSIONS[0]
 except Exception:  # pragma: no cover — build runs may not have omlx on path yet
-    _XGRAMMAR_VERSION = "0.2.8"
+    _XGRAMMAR_VERSION = "0.2.9"
     _TVM_FFI_VERSION = "0.1.11"
 
 
@@ -922,6 +919,7 @@ _SPACY_MODEL_URL = (
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}/"
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}-py3-none-any.whl"
 )
+_SPACY_MODEL_SHA256 = "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
 
 
 def _install_spacy_model(export_dir: Path):
@@ -950,6 +948,11 @@ def _install_spacy_model(export_dir: Path):
 
     try:
         urllib.request.urlretrieve(_SPACY_MODEL_URL, whl_path)
+        digest = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+        if digest != _SPACY_MODEL_SHA256:
+            raise RuntimeError(
+                f"{whl_path.name}: sha256 {digest}, expected {_SPACY_MODEL_SHA256}"
+            )
         with zipfile.ZipFile(whl_path) as zf:
             zf.extractall(fw_site)
         print(f"  ✓ {_SPACY_MODEL} installed")
@@ -974,6 +977,12 @@ _STRIP_PACKAGES = [
 # Prefixes for dist-info directories to remove alongside the packages above.
 _STRIP_DIST_PREFIXES = [
     "torch-", "sympy-", "pyarrow-", "pandas-", "datasets-",
+]
+
+_JIEBA_DIRS_UNUSED_BY_MISAKI = [
+    "jieba/analyse",
+    "jieba/lac_small",
+    "jieba/posseg",
 ]
 
 
@@ -1006,6 +1015,13 @@ def _strip_unused_packages(export_dir: Path):
                 item.unlink()
             saved += size
             print(f"    Removed {name} ({size / 1024 / 1024:.0f} MB)")
+
+    for rel in _JIEBA_DIRS_UNUSED_BY_MISAKI:
+        item = fw_site / rel
+        size = sum(f.stat().st_size for f in item.rglob("*") if f.is_file())
+        shutil.rmtree(item)
+        saved += size
+        print(f"    Removed {rel} ({size / 1024 / 1024:.0f} MB)")
 
     print(f"  ✓ Stripped {saved / 1024 / 1024:.0f} MB total")
 

@@ -8,6 +8,7 @@ import math
 import mlx.core as mx
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
+from ...patches.mlx_lm_mtp import batched_head
 from ...utils.sampling import top_k_indices
 from .kernels import select_kernel
 
@@ -51,6 +52,11 @@ def select_markov(markov, logits, anchors, samplers) -> list[tuple]:
         step_logits = markov.apply_step_logits(logits[:, step], prev)
         if all(sampler is None for sampler in samplers):
             prev = mx.argmax(step_logits, axis=-1)
+        elif all(sampler is not None for sampler in samplers):
+            lp = step_logits - mx.logsumexp(step_logits, axis=-1, keepdims=True)
+            prev, density = batched_head._sample_rows(samplers, lp)
+            for index in range(batch):
+                accepts[index].append(density[index])
         else:
             lp = step_logits - mx.logsumexp(step_logits, axis=-1, keepdims=True)
             picks = []
@@ -119,22 +125,36 @@ def fused_select_eligible(selector, hidden) -> bool:
     )
 
 
-def select_fused(selector, hidden, logits, anchors, samplers) -> list[tuple]:
+def select_fused(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    *,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+) -> list[tuple]:
     """``select_sampled`` in one launch with sparse q over the candidates."""
     batch, length, vocab = logits.shape
-    candidates = top_k_indices(logits, selector.top_k).astype(mx.int32)
-    unary = mx.take_along_axis(logits, candidates, axis=-1)
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
+    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     projected = selector.hidden_projection(hidden)
+    cap = float(post_softcap or 0.0)
     params = mx.array(
         [
             (
-                [0.0, 0.0, 0.0, 0.0]
+                [0.0, 0.0, 0.0, 0.0, cap]
                 if sampler is None
                 else [
                     float(getattr(sampler, "temp", 1.0) or 1.0),
                     float(getattr(sampler, "top_p", 0.0) or 0.0),
                     float(int(getattr(sampler, "top_k", 0) or 0)),
                     float(getattr(sampler, "min_p", 0.0) or 0.0),
+                    cap,
                 ]
             )
             for sampler in samplers
@@ -178,7 +198,16 @@ def q_arrays(accept_lps) -> list:
     return list(accept_lps)
 
 
-def select_sampled(selector, hidden, logits, anchors, samplers) -> list[tuple]:
+def select_sampled(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    *,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+) -> list[tuple]:
     """DFlash2 selector path with per-row sampling over the candidate set.
 
     Mirrors ``CandidateSelector.select``: top-k candidates per position, a
@@ -187,8 +216,11 @@ def select_sampled(selector, hidden, logits, anchors, samplers) -> list[tuple]:
     candidate scores and expose that sparse distribution as q.
     """
     batch, length, vocab = logits.shape
-    candidates = top_k_indices(logits, selector.top_k)
-    unary = mx.take_along_axis(logits, candidates, axis=-1)
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    candidates = top_k_indices(search_logits, selector.top_k)
+    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     projected = selector.hidden_projection(hidden)
     predecessor = anchors.reshape(-1)
     tokens = [[] for _ in range(batch)]
@@ -201,6 +233,8 @@ def select_sampled(selector, hidden, logits, anchors, samplers) -> list[tuple]:
             axis=-1,
         )
         scores = unary[:, position] + edges  # (batch, top_k)
+        if post_softcap:
+            scores = post_softcap * mx.tanh(scores / post_softcap)
         chosen = []
         for index, sampler in enumerate(samplers):
             if sampler is None:
