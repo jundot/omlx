@@ -914,31 +914,39 @@ class TestHuggingFaceSettings:
         settings = HuggingFaceSettings(
             endpoint="https://hf-mirror.com",
             hf_cache_enabled=False,
+            token="hf_abc",
         )
         result = settings.to_dict()
         assert result == {
             "endpoint": "https://hf-mirror.com",
             "hf_cache_enabled": False,
+            "token": "hf_abc",
         }
 
     def test_to_dict_empty(self):
         """Test conversion to dictionary with empty endpoint."""
         settings = HuggingFaceSettings()
         result = settings.to_dict()
-        assert result == {"endpoint": "", "hf_cache_enabled": True}
+        assert result == {"endpoint": "", "hf_cache_enabled": True, "token": ""}
 
     def test_from_dict(self):
         """Test creation from dictionary."""
-        data = {"endpoint": "https://hf-mirror.com", "hf_cache_enabled": False}
+        data = {
+            "endpoint": "https://hf-mirror.com",
+            "hf_cache_enabled": False,
+            "token": "hf_abc",
+        }
         settings = HuggingFaceSettings.from_dict(data)
         assert settings.endpoint == "https://hf-mirror.com"
         assert settings.hf_cache_enabled is False
+        assert settings.token == "hf_abc"
 
     def test_from_dict_defaults(self):
         """Test creation from empty dictionary uses defaults."""
         settings = HuggingFaceSettings.from_dict({})
         assert settings.endpoint == ""
         assert settings.hf_cache_enabled is True
+        assert settings.token == ""
 
 
 class TestNetworkSettings:

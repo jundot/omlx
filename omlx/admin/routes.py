@@ -862,6 +862,7 @@ class GlobalSettingsRequest(BaseModel):
 
     # HuggingFace settings
     hf_endpoint: str | None = None
+    hf_token: str | None = None
     hf_cache_enabled: bool | None = None
 
     # ModelScope settings
@@ -1016,7 +1017,7 @@ class HFUploadRequest(BaseModel):
 
     model_path: str
     repo_id: str
-    hf_token: str
+    hf_token: str = ""
     readme_source_path: str = ""
     auto_readme: bool = True
     redownload_notice: bool = False
@@ -1026,7 +1027,7 @@ class HFUploadRequest(BaseModel):
 class HFValidateTokenRequest(BaseModel):
     """Request model for validating a HuggingFace token."""
 
-    hf_token: str
+    hf_token: str = ""
 
 
 # =============================================================================
@@ -5253,6 +5254,7 @@ def _global_settings_response(global_settings):
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
+            "token_set": bool(global_settings.huggingface.token),
             "hf_cache_path": str(global_settings.get_hf_cache_dir()),
         },
         "modelscope": {
@@ -6039,6 +6041,16 @@ async def update_global_settings(
         runtime_applied.append("hf_endpoint")
         logger.info(
             f"HuggingFace endpoint updated to: " f"{request.hf_endpoint or '(default)'}"
+        )
+    if request.hf_token is not None:
+        global_settings.huggingface.token = request.hf_token
+        if request.hf_token:
+            os.environ["HF_TOKEN"] = request.hf_token
+        elif "HF_TOKEN" in os.environ:
+            del os.environ["HF_TOKEN"]
+        runtime_applied.append("hf_token")
+        logger.info(
+            "HuggingFace token %s", "set" if request.hf_token else "cleared"
         )
     if request.hf_cache_enabled is not None:
         if global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled:
@@ -10540,7 +10552,7 @@ async def validate_upload_token(
     if _hf_uploader is None:
         raise HTTPException(status_code=503, detail="HF Uploader not initialized")
     try:
-        result = await _hf_uploader.validate_token(request.hf_token)
+        result = await _hf_uploader.validate_token(request.hf_token or None)
         return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -10568,7 +10580,7 @@ async def start_upload(
         task = await _hf_uploader.start_upload(
             model_path=request.model_path,
             repo_id=request.repo_id,
-            token=request.hf_token,
+            token=request.hf_token or None,
             readme_source_path=request.readme_source_path,
             auto_readme=request.auto_readme,
             redownload_notice=request.redownload_notice,
