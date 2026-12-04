@@ -254,6 +254,44 @@ def test_load_rejects_a_reduced_draft_vocabulary(monkeypatch):
         dflash.load_dflash_drafter("draft", _tiny_target())
 
 
+def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatch):
+    config = _tiny_params(architectures=["DFlash2DraftModel"])
+    config["dflash_config"]["target_layer_ids"] = [1, 3]
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(nn.utils.tree_flatten(model.parameters())),
+    )
+    config.update(num_target_layers=None, is_causal=True)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    target = _tiny_target()
+    target.language_model.model_type = "qwen4_moe_text"
+    draft = dd.load_dflash_drafter(str(tmp_path), target, window_size=3)
+    assert draft.model.config.num_target_layers == TARGET_LAYERS
+
+    masks = []
+    attention = mx.fast.scaled_dot_product_attention
+
+    def record(*args, mask, **kwargs):
+        masks.append(mask[0, 0].tolist())
+        return attention(*args, mask=mask, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", record)
+    state = SimpleNamespace(uid=0, depth=3)
+    hidden = [mx.zeros((1, 2, HIDDEN)) for _ in range(2)]
+    draft.draft([(None, state, hidden, mx.array([9]), None)])
+    # Context slots 0 and 1 hold history. The remaining ring slots are
+    # unwritten. The four proposal keys follow the ring.
+    assert [[i for i, valid in enumerate(row) if valid] for row in masks[0]] == [
+        [0, 1, 6],
+        [1, 6, 7],
+        [6, 7, 8],
+        [7, 8, 9],
+    ]
+    with pytest.raises(ValueError, match="num_target_layers"):
+        DFlash2Config.from_dict(config)
+
+
 def _captured(n, seed):
     mx.random.seed(seed)
     return [mx.random.normal((1, n, HIDDEN)) for _ in TARGET_LAYER_IDS]

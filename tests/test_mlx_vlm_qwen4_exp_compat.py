@@ -1487,6 +1487,47 @@ def _cache_arrays(cache):
     return arrays
 
 
+def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
+    config = _tiny_config()
+    config.text_config.model_type = "qwen4_moe_text"
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    seen = []
+    draft = SimpleNamespace(
+        target_layer_ids=[0],
+        scope_uids=(7,),
+        observe=lambda uids, hidden: seen.append((uids, hidden)),
+    )
+    model._omlx_drafter = draft
+    # The reference is the actual tensor consumed by layer 1 attention.
+    real = qwen4_language.Qwen4ExpAttention.__call__
+    inputs = []
+
+    def record(self, x, *args, **kwargs):
+        inputs.append(x)
+        return real(self, x, *args, **kwargs)
+
+    monkeypatch.setattr(qwen4_language.Qwen4ExpAttention, "__call__", record)
+    cache, replay = model.make_cache(), model.make_cache()
+    prefix = mx.array([[2, 3, 4]])
+    prefill = model(prefix, cache=cache, capture_layer_ids=[0])
+    assert mx.array_equal(prefill.hidden_states[0], inputs[-1]).item()
+    model(prefix, cache=replay)
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0], return_hidden=True
+    )
+    assert mx.array_equal(verified.hidden_states[0], inputs[-1]).item()
+    model.rollback_speculative_cache(
+        cache, verified.gdn_states, accepted=0, block_size=2
+    )
+    model(mx.array([[5]]), cache=replay)
+    expected = model(mx.array([[7]]), cache=replay)
+    got = model(mx.array([[7]]), cache=cache)
+    assert mx.allclose(got.logits, expected.logits, rtol=1e-3, atol=1e-3).item()
+    uids, hidden = seen[-1]
+    assert uids == (7,)
+    assert mx.array_equal(hidden[0], inputs[-1]).item()
+
+
 def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
     """A Lightning MTP window of one row (activation, depth-0 cycle) has no draft
     to roll back: it must be the serial decode step, cache and all, and leave
