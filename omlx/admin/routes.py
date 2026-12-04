@@ -548,10 +548,8 @@ class ModelSettingsRequest(BaseModel):
     # Realtime STT segmentation. Bounds keep a hand-edited or scripted value
     # from stalling a session; the segment cap is 30 s, so nothing above it
     # can take effect.
-    stt_quiet_rms: float | None = Field(default=None, gt=0, le=1)
     stt_pause_seconds: float | None = Field(default=None, ge=0, le=30)
     stt_min_voiced_seconds: float | None = Field(default=None, ge=0, le=30)
-    stt_preroll_seconds: float | None = Field(default=None, ge=0, le=30)
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -3755,14 +3753,10 @@ async def update_model_settings(
         current_settings.embedding_audio_max_seconds = (
             request.embedding_audio_max_seconds
         )
-    if "stt_quiet_rms" in sent:
-        current_settings.stt_quiet_rms = request.stt_quiet_rms
     if "stt_pause_seconds" in sent:
         current_settings.stt_pause_seconds = request.stt_pause_seconds
     if "stt_min_voiced_seconds" in sent:
         current_settings.stt_min_voiced_seconds = request.stt_min_voiced_seconds
-    if "stt_preroll_seconds" in sent:
-        current_settings.stt_preroll_seconds = request.stt_preroll_seconds
 
     if is_diffusion_model:
         _sanitize_diffusion_model_settings(current_settings)

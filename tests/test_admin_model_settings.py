@@ -317,17 +317,25 @@ async def test_stt_segmentation_never_reloads_a_non_stt_model():
 @pytest.mark.parametrize(
     ("field_name", "value"),
     [
-        ("stt_quiet_rms", 0),
-        ("stt_quiet_rms", 1.5),
         ("stt_pause_seconds", -0.1),
         ("stt_pause_seconds", 31),
         ("stt_min_voiced_seconds", -1),
-        ("stt_preroll_seconds", -1),
     ],
 )
 def test_stt_segmentation_bounds_are_enforced(field_name, value):
     with pytest.raises(ValueError):
         admin_routes.ModelSettingsRequest(**{field_name: value})
+
+
+@pytest.mark.parametrize("field_name", ["stt_quiet_rms", "stt_preroll_seconds"])
+def test_capture_path_tuning_is_refused_as_a_model_setting(field_name):
+    """Loud, so it cannot be parked on a model by mistake.
+
+    The request model forbids extra fields, which is what makes an attempt to
+    set one a 422 rather than a silently ignored key.
+    """
+    with pytest.raises(ValueError):
+        admin_routes.ModelSettingsRequest(**{field_name: 0.2})
 
 
 @pytest.mark.asyncio

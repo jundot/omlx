@@ -751,12 +751,63 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
     )
 
 
+# Inclusive bounds for a per-session tuning value; a strict lower bound means
+# the value must be strictly greater than it.
+_SESSION_TUNING_BOUNDS: dict[str, tuple[float, float, bool]] = {
+    "quiet_rms": (0.0, 1.0, True),
+    "pause_seconds": (0.0, 30.0, False),
+    "min_voiced_seconds": (0.0, 30.0, False),
+    "preroll_seconds": (0.0, 30.0, False),
+}
+
+
+def _parse_session_tuning(
+    message: dict[str, object],
+) -> dict[str, float]:
+    """Extract per-session segmentation overrides from a ``start`` message.
+
+    These values describe the speaker and the room, so they travel with the
+    session instead of with the model. An unknown key is refused rather than
+    dropped: a misspelled one would otherwise leave the default in place and
+    read as an applied setting.
+    """
+    from ..engine.stt import SESSION_TUNABLE_FIELDS
+
+    raw = message.get("tuning")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("'tuning' must be an object")
+    unknown = sorted(set(raw) - set(SESSION_TUNABLE_FIELDS))
+    if unknown:
+        raise ValueError(
+            "Unknown tuning field(s): %s. Known fields: %s"
+            % (", ".join(unknown), ", ".join(SESSION_TUNABLE_FIELDS))
+        )
+    parsed: dict[str, float] = {}
+    for name, value in raw.items():
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"tuning.{name} must be a number")
+        number = float(value)
+        low, high, strict_low = _SESSION_TUNING_BOUNDS[name]
+        if number > high or number < low or (strict_low and number == low):
+            lower = ">" if strict_low else ">="
+            raise ValueError(
+                f"tuning.{name} must be {lower}{low} and <= {high}, got {number}"
+            )
+        parsed[name] = number
+    return parsed
+
+
 @realtime_router.websocket("/v1/audio/transcriptions/realtime")
 async def realtime_transcription(websocket: WebSocket) -> None:
     """Push-based realtime transcription over WebSocket.
 
     Protocol:
-      client → {"type": "start", "model": ..., "api_key": ..., "language"?: ...}
+      client → {"type": "start", "model": ..., "api_key": ..., "language"?: ...,
+                "tuning"?: {"pause_seconds"?: float, ...}}
       server → {"type": "ready"} or {"type": "error", "detail": ...}
       client → binary frames: 16 kHz mono little-endian Int16 PCM
       server → {"type": "transcript.delta", "delta": ...} as text commits
@@ -797,6 +848,11 @@ async def realtime_transcription(websocket: WebSocket) -> None:
         await _reject("Missing 'model' in start message")
         return
     language = start.get("language") or None
+    try:
+        session_tuning = _parse_session_tuning(start)
+    except ValueError as exc:
+        await _reject(str(exc))
+        return
 
     resolved_model = _resolve_model(model_id)
     try:
@@ -825,7 +881,9 @@ async def realtime_transcription(websocket: WebSocket) -> None:
         )
         return
     try:
-        session = await engine.create_realtime_session(language=language)
+        session = await engine.create_realtime_session(
+            language=language, tuning=session_tuning
+        )
     except RuntimeError as exc:
         await _reject(str(exc))
         return

@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import threading
 import unicodedata
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -532,21 +532,48 @@ class _WhisperRealtimeBackend:
         return [text] if text else []
 
 
+# Realtime segmentation fields a session may set. These describe the speaker
+# and the room in front of the microphone, so they belong to a session rather
+# than to a model.
+SESSION_TUNABLE_FIELDS: tuple[str, ...] = (
+    "quiet_rms",
+    "pause_seconds",
+    "min_voiced_seconds",
+    "preroll_seconds",
+)
+
+# Subset of the above a model may carry as a DEFAULT. How long a model wants
+# before it commits, and the shortest input it can do anything with, have a
+# genuine model dimension; a noise floor and a preroll do not.
+MODEL_DEFAULT_FIELDS: tuple[str, ...] = (
+    "pause_seconds",
+    "min_voiced_seconds",
+)
+
+
 @dataclass(frozen=True)
 class SegmentedRealtimeTuning:
     """Segmentation parameters for :class:`_SegmentedRealtimeBackend`.
 
-    The four speaker-tuning fields are overridable per model through the
-    matching ``ModelSettings`` entry (``stt_<field>``, where None keeps the
-    value below), so the defaults are also the behaviour every existing
-    deployment has. ``frame_seconds`` and ``segment_seconds`` are structural
-    (analysis granularity and the hard cut for models that cannot stream) and
-    no setting exposes them.
+    The four speaker-tuning fields resolve in three layers, narrowest first:
 
-    They are tuned for conversational speech at an ordinary pace, and are
-    what limits a speaker who is slow, quiet or unsteady: ``pause_seconds``
-    ends an utterance after 0.7 s without sound, and ``min_voiced_seconds``
-    drops anything shorter than 0.3 s, which is about one short word.
+    1. these values, tuned for conversational speech at an ordinary pace;
+    2. ``pause_seconds`` and ``min_voiced_seconds`` as a per-model default
+       (``stt_<field>`` in ``ModelSettings``), because how long a model wants
+       before it commits, and the shortest input it can do anything with, are
+       partly properties of the model;
+    3. per-session overrides on the realtime ``start`` message, which win.
+
+    ``quiet_rms`` and ``preroll_seconds`` deliberately have NO per-model layer:
+    they describe the microphone and the room in front of it, which no model
+    ships an opinion about. They are reachable per session only.
+
+    They are what limits a speaker who is slow, quiet or unsteady:
+    ``pause_seconds`` ends an utterance after 0.7 s without sound, and
+    ``min_voiced_seconds`` drops anything shorter than 0.3 s, which is about
+    one short word. ``frame_seconds`` and ``segment_seconds`` are structural
+    (analysis granularity and the hard cut for models that cannot stream) and
+    nothing exposes them.
     """
 
     quiet_rms: float = 0.01
@@ -566,19 +593,48 @@ class SegmentedRealtimeTuning:
 
     @classmethod
     def from_settings(cls, settings: Any) -> "SegmentedRealtimeTuning":
-        """Read ``stt_*`` overrides from a per-model settings object.
+        """Read the per-model default from a settings object.
 
         ``settings=None`` (or an object without these fields) yields the
         defaults, so callers that load a model with no settings keep working.
+        Only :data:`MODEL_DEFAULT_FIELDS` is read: a capture-path field here
+        would be a microphone's noise floor disguised as a model property.
         """
         if settings is None:
             return cls()
         overrides = {
-            f.name: float(value)
-            for f in fields(cls)
-            if (value := getattr(settings, f"stt_{f.name}", None)) is not None
+            name: float(value)
+            for name in MODEL_DEFAULT_FIELDS
+            if (value := getattr(settings, f"stt_{name}", None)) is not None
         }
         return cls(**overrides)
+
+    def with_overrides(
+        self, overrides: Mapping[str, Any] | None
+    ) -> "SegmentedRealtimeTuning":
+        """Apply per-session values over these ones and return the result.
+
+        The session describes the speaker and the room, so it wins over the
+        model default. ``None`` values are ignored rather than written, so a
+        client may send a partial object. Anything outside
+        :data:`SESSION_TUNABLE_FIELDS` is refused instead of ignored: a
+        misspelled key would otherwise leave the default in place and read as
+        an applied setting.
+        """
+        if not overrides:
+            return self
+        unknown = sorted(set(overrides) - set(SESSION_TUNABLE_FIELDS))
+        if unknown:
+            raise ValueError(
+                "Unknown realtime tuning field(s): %s. Known fields: %s"
+                % (", ".join(unknown), ", ".join(SESSION_TUNABLE_FIELDS))
+            )
+        merged = {f.name: getattr(self, f.name) for f in fields(self)}
+        for name in SESSION_TUNABLE_FIELDS:
+            value = overrides.get(name)
+            if value is not None:
+                merged[name] = float(value)
+        return type(self)(**merged)
 
 
 class _SegmentedRealtimeBackend:
@@ -1376,14 +1432,22 @@ class STTEngine(BaseNonStreamingEngine):
         )
 
     async def create_realtime_session(
-        self, language: str | None = None
+        self,
+        language: str | None = None,
+        tuning: Mapping[str, Any] | None = None,
     ) -> RealtimeTranscriptionSession:
         """Create a push-input realtime transcription session.
+
+        ``tuning`` carries per-session segmentation overrides (see
+        :data:`SESSION_TUNABLE_FIELDS`), applied over the model's defaults.
+        It is resolved before the session is latched, so a bad value raises
+        without leaving the engine marked active.
 
         Only one realtime session may be active per engine at a time; a
         second concurrent request raises RuntimeError. The caller must
         always await ``session.release()`` when done.
         """
+        resolved_tuning = self._realtime_tuning.with_overrides(tuning)
         if self._model is None:
             raise RuntimeError("Engine not started. Call start() first.")
         if not self.supports_realtime_stt():
@@ -1411,7 +1475,7 @@ class STTEngine(BaseNonStreamingEngine):
                 backend = _WhisperRealtimeBackend(model, language=language)
             else:
                 backend = _SegmentedRealtimeBackend(
-                    model, language=language, tuning=self._realtime_tuning
+                    model, language=language, tuning=resolved_tuning
                 )
         except BaseException:
             await self._release_realtime_session(activity_id)

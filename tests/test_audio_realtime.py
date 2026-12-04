@@ -26,7 +26,11 @@ from mlx_vlm.models.lfm3_audio import ModelConfig as Lfm3AudioConfig
 from mlx_vlm.models.lfm3_audio.codec import CodecConfig, LiquidCodec
 from PIL import Image
 
-from omlx.api.audio_routes import _realtime_api_key, realtime_router
+from omlx.api.audio_routes import (
+    _parse_session_tuning,
+    _realtime_api_key,
+    realtime_router,
+)
 from omlx.engine import lfm3_realtime
 from omlx.engine.qwen3_omni_realtime import Qwen3OmniVoiceBackend
 from omlx.engine.realtime_voice import (
@@ -397,10 +401,9 @@ class TestSegmentedRealtimeTuning:
             assert backend.close_sync() == ["part1"]
             assert model.seconds == [pytest.approx(expected)]
 
-    def test_from_settings_maps_every_tuning_field(self):
-        # Each override is distinct from its default, so a field the mapping
-        # silently drops cannot pass by matching the value it would have
-        # fallen back to.
+    def test_from_settings_reads_only_the_model_dimension_fields(self):
+        # Each value is distinct from its default, so a field the mapping
+        # silently drops cannot pass by matching the value it falls back to.
         tune = SegmentedRealtimeTuning.from_settings(
             _FakeSttSettings(
                 quiet_rms=0.001,
@@ -409,10 +412,13 @@ class TestSegmentedRealtimeTuning:
                 preroll_seconds=1.5,
             )
         )
-        assert tune.quiet_rms == 0.001
         assert tune.pause_seconds == 2.0
         assert tune.min_voiced_seconds == 0.1
-        assert tune.preroll_seconds == 1.5
+        # A noise floor and a preroll describe the microphone and the room, so
+        # a model carrying them must not be able to move them.
+        defaults = SegmentedRealtimeTuning()
+        assert tune.quiet_rms == defaults.quiet_rms
+        assert tune.preroll_seconds == defaults.preroll_seconds
 
     def test_from_settings_leaves_an_unset_field_at_its_default(self):
         tune = SegmentedRealtimeTuning.from_settings(
@@ -463,6 +469,128 @@ class TestSegmentedRealtimeTuning:
 
     def test_engine_without_settings_uses_default_tuning(self):
         assert STTEngine("m")._realtime_tuning == SegmentedRealtimeTuning()
+
+
+class TestSessionTuningOverrides:
+    """A session describes the speaker and the room, so it wins."""
+
+    def test_overrides_apply_over_the_model_default(self):
+        default = SegmentedRealtimeTuning(
+            pause_seconds=2.0, min_voiced_seconds=0.1
+        )
+        tune = default.with_overrides({"pause_seconds": 0.4, "quiet_rms": 0.002})
+        assert tune.pause_seconds == 0.4  # session beats the model default
+        assert tune.min_voiced_seconds == 0.1  # untouched default survives
+        assert tune.quiet_rms == 0.002  # capture path, session-only
+        # The receiver is untouched: one session must not mutate the engine.
+        assert default.pause_seconds == 2.0
+        assert default.quiet_rms == SegmentedRealtimeTuning().quiet_rms
+
+    def test_every_session_field_is_reachable(self):
+        tune = SegmentedRealtimeTuning().with_overrides(
+            {
+                "quiet_rms": 0.002,
+                "pause_seconds": 1.5,
+                "min_voiced_seconds": 0.05,
+                "preroll_seconds": 0.9,
+            }
+        )
+        assert (
+            tune.quiet_rms,
+            tune.pause_seconds,
+            tune.min_voiced_seconds,
+            tune.preroll_seconds,
+        ) == (0.002, 1.5, 0.05, 0.9)
+
+    def test_a_none_value_keeps_the_inherited_value(self):
+        tune = SegmentedRealtimeTuning(pause_seconds=2.0).with_overrides(
+            {"pause_seconds": None}
+        )
+        assert tune.pause_seconds == 2.0
+
+    @pytest.mark.parametrize(
+        "field_name",
+        ["frame_seconds", "segment_seconds", "paused_seconds"],
+    )
+    def test_an_unknown_field_is_refused(self, field_name):
+        # Refused, not dropped: a misspelled key left in place reads as
+        # applied while the default is what actually runs.
+        with pytest.raises(ValueError, match=field_name):
+            SegmentedRealtimeTuning().with_overrides({field_name: 1.0})
+
+    def test_no_overrides_returns_the_same_object(self):
+        tune = SegmentedRealtimeTuning(pause_seconds=2.0)
+        assert tune.with_overrides(None) is tune
+        assert tune.with_overrides({}) is tune
+
+    @pytest.mark.asyncio
+    async def test_session_tuning_reaches_the_backend(self):
+        engine = STTEngine("m", model_settings=_FakeSttSettings(pause_seconds=2.0))
+        engine._model = SimpleNamespace(generate=lambda audio, **kw: None)
+        session = await engine.create_realtime_session(
+            tuning={"pause_seconds": 0.4, "quiet_rms": 0.002}
+        )
+        try:
+            tune = session._backend._tuning
+            assert tune.pause_seconds == 0.4  # beat the 2.0 model default
+            assert tune.quiet_rms == 0.002  # no model layer can set this
+        finally:
+            await session.release()
+
+    @pytest.mark.asyncio
+    async def test_a_bad_session_value_does_not_latch_the_engine(self):
+        engine = STTEngine("m")
+        engine._model = SimpleNamespace(generate=lambda audio, **kw: None)
+        with pytest.raises(ValueError):
+            await engine.create_realtime_session(tuning={"paused_seconds": 1.0})
+        assert engine._realtime_active is False
+        # A valid session must still be creatable afterwards.
+        session = await engine.create_realtime_session()
+        try:
+            assert session is not None
+        finally:
+            await session.release()
+
+
+class TestSessionTuningParsing:
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            ({}, {}),
+            ({"tuning": None}, {}),
+            ({"tuning": {}}, {}),
+            ({"tuning": {"pause_seconds": 2}}, {"pause_seconds": 2.0}),
+            (
+                {"tuning": {"pause_seconds": None, "quiet_rms": 0.005}},
+                {"quiet_rms": 0.005},
+            ),
+        ],
+    )
+    def test_accepted_shapes(self, message, expected):
+        assert _parse_session_tuning(message) == expected
+
+    @pytest.mark.parametrize(
+        "tuning",
+        [
+            {"quiet_rmss": 0.01},  # misspelled
+            {"frame_seconds": 0.1},  # structural, not a session knob
+            {"segment_seconds": 30.0},
+            {"pause_seconds": "long"},
+            {"pause_seconds": True},
+            {"quiet_rms": 0},
+            {"quiet_rms": 1.5},
+            {"pause_seconds": -0.1},
+            {"pause_seconds": 31},
+            {"preroll_seconds": -1},
+        ],
+    )
+    def test_refused_values(self, tuning):
+        with pytest.raises(ValueError):
+            _parse_session_tuning({"tuning": tuning})
+
+    def test_a_non_object_is_refused(self):
+        with pytest.raises(ValueError, match="object"):
+            _parse_session_tuning({"tuning": [1, 2]})
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +673,43 @@ class TestRealtimeWebSocket:
 
         assert stub.released
         assert len(stub.fed) == 3200
+
+    def test_session_tuning_from_the_start_message_reaches_the_engine(self):
+        stub = _StubRealtimeSession()
+        engine = _make_realtime_engine(stub)
+        p1, p2, p3, client = _ws_client(engine)
+        with p1, p2, p3, client, client.websocket_connect(WS_PATH) as ws:
+            ws.send_json(
+                {
+                    "type": "start",
+                    "model": "whisper-tiny",
+                    "api_key": "k",
+                    "language": "en",
+                    "tuning": {"pause_seconds": 2.5, "quiet_rms": 0.004},
+                }
+            )
+            assert ws.receive_json() == {"type": "ready"}
+        engine.create_realtime_session.assert_awaited_once_with(
+            language="en", tuning={"pause_seconds": 2.5, "quiet_rms": 0.004}
+        )
+
+    def test_an_unknown_tuning_field_is_refused_before_a_session_starts(self):
+        stub = _StubRealtimeSession()
+        engine = _make_realtime_engine(stub)
+        p1, p2, p3, client = _ws_client(engine)
+        with p1, p2, p3, client, client.websocket_connect(WS_PATH) as ws:
+            ws.send_json(
+                {
+                    "type": "start",
+                    "model": "whisper-tiny",
+                    "api_key": "k",
+                    "tuning": {"paused_seconds": 2.5},
+                }
+            )
+            msg = ws.receive_json()
+            assert msg["type"] == "error"
+            assert "paused_seconds" in msg["detail"]
+        engine.create_realtime_session.assert_not_awaited()
 
     def test_invalid_api_key_rejected(self):
         stub = _StubRealtimeSession()

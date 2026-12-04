@@ -1343,10 +1343,8 @@ class EnginePool:
         # entries on a model that is not an STT model are inert, and adding
         # them would reload an LLM for a setting nothing reads.
         if entry and entry.engine_type == "audio_stt":
-            add("stt_quiet_rms", data.get("stt_quiet_rms"))
             add("stt_pause_seconds", data.get("stt_pause_seconds"))
             add("stt_min_voiced_seconds", data.get("stt_min_voiced_seconds"))
-            add("stt_preroll_seconds", data.get("stt_preroll_seconds"))
 
         # Load-time model variants. Dependent fields only matter when their
         # feature is active; stale draft paths or tuning defaults must not

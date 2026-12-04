@@ -669,14 +669,16 @@ class ModelSettings:
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
     embedding_audio_max_seconds: Optional[float] = None
 
-    # Realtime STT segmentation (engine/stt.py SegmentedRealtimeTuning).
-    # These decide where a pushed audio stream is cut into utterances. The
-    # defaults suit conversational speech; a slow or quiet speaker is cut off
-    # by them, so they are overridable per model. None keeps the default.
-    stt_quiet_rms: Optional[float] = None
+    # Realtime STT segmentation DEFAULTS (engine/stt.py
+    # SegmentedRealtimeTuning), which decide where a pushed audio stream is cut
+    # into utterances. Only the two fields with a genuine model dimension live
+    # here: how long the model wants before it commits, and the shortest input
+    # it can do anything with. The noise floor and the preroll describe the
+    # microphone and the room, so they are set per session on the realtime
+    # `start` message and deliberately have no model default. None keeps the
+    # built-in value.
     stt_pause_seconds: Optional[float] = None
     stt_min_voiced_seconds: Optional[float] = None
-    stt_preroll_seconds: Optional[float] = None
 
     # Metadata
     display_name: Optional[str] = None

@@ -114,13 +114,20 @@ class TestModelSettings:
         """Only the segmented backend reads these; another model is not it."""
         from omlx.model_profiles import EXCLUDED_FROM_PROFILES
 
-        for name in (
-            "stt_quiet_rms",
-            "stt_pause_seconds",
-            "stt_min_voiced_seconds",
-            "stt_preroll_seconds",
-        ):
+        for name in ("stt_pause_seconds", "stt_min_voiced_seconds"):
             assert name in EXCLUDED_FROM_PROFILES, name
+
+    def test_capture_path_tuning_is_not_a_model_setting(self):
+        """A noise floor and a preroll describe the room, not the model.
+
+        They resolve per session only. As a model default they would be one
+        person's microphone applied to another person's audio.
+        """
+        from omlx.model_profiles import EXCLUDED_FROM_PROFILES
+
+        for name in ("stt_quiet_rms", "stt_preroll_seconds"):
+            assert name not in ModelSettings.__dataclass_fields__, name
+            assert name not in EXCLUDED_FROM_PROFILES, name
 
     def test_max_context_window(self):
         """Test max_context_window field."""

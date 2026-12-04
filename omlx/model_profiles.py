@@ -129,10 +129,8 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # backend, which a given model may not use (Whisper streams). Carrying
         # it to another model is inert at best, and to an LLM it is noise in
         # the load signature.
-        "stt_quiet_rms",
         "stt_pause_seconds",
         "stt_min_voiced_seconds",
-        "stt_preroll_seconds",
     }
 )
 
