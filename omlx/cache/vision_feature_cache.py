@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 import mlx.core as mx
 
 from .paged_ssd_cache import (
+    _STALE_TMP_CLEANUP_SECONDS,
     _extract_tensor_bytes,
     _fsync_parent_dir,
     _safetensors_header,
@@ -87,6 +88,7 @@ class _VisionSSDDirectory:
         self.total_size = 0
         self.pending: set[str] = set()
         self.unreclaimed: dict[Path, int] = {}
+        self.temporary: dict[Path, float] = {}
 
     def is_expired(self, entry: VisionFeatureSSDEntry, now: float) -> bool:
         return self.ttl_seconds > 0 and now - entry.last_access >= self.ttl_seconds
@@ -119,12 +121,27 @@ class _VisionSSDDirectory:
         self.discard_file(entry.file_path, f"remove {reason}", entry.file_size)
 
     def evict(self, incoming_size: int = 0) -> bool:
+        now = time.time()
+        for path, seen_mtime in tuple(self.temporary.items()):
+            if now - seen_mtime <= _STALE_TMP_CLEANUP_SECONDS:
+                continue
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                del self.temporary[path]
+            except OSError:
+                continue
+            else:
+                if now - stat.st_mtime > _STALE_TMP_CLEANUP_SECONDS:
+                    del self.temporary[path]
+                    self.discard_file(path, "clean up", stat.st_size)
+                else:
+                    self.temporary[path] = stat.st_mtime
         if self.total_size + incoming_size > self.max_size_bytes:
             for path in tuple(self.unreclaimed):
                 self.discard_file(path, "remove unusable")
                 if self.total_size + incoming_size <= self.max_size_bytes:
                     break
-        now = time.time()
         while self.index:
             key, oldest = next(iter(self.index.items()))
             if self.is_expired(oldest, now):
@@ -166,11 +183,12 @@ def configure_vision_ssd_directory(
                 _clear_vision_ssd_files(cache_dir)
             return
         with store.writer_lock, store.lock:
-            if not max_size_bytes:
+            if not max_size_bytes or not store.max_size_bytes:
                 _clear_vision_ssd_files(cache_dir)
                 store.generation += 1
                 store.index.clear()
                 store.unreclaimed.clear()
+                store.temporary.clear()
                 store.total_size = 0
             store.max_size_bytes = max_size_bytes
             store.ttl_seconds = ttl_seconds
@@ -236,7 +254,12 @@ class VisionFeatureSSDCache:
                         self._scan_existing_files()
                         self._ssd.evict()
                     else:
-                        _clear_vision_ssd_files(cache_dir)
+                        try:
+                            _clear_vision_ssd_files(cache_dir)
+                        except OSError as exc:
+                            logger.warning(
+                                "Unable to clear disabled vision SSD cache: %s", exc
+                            )
                     _SSD_DIRECTORIES[self._cache_dir] = self._ssd
             self._writer_thread = threading.Thread(
                 target=self._writer_loop, daemon=True, name="vision-cache-writer"
@@ -585,7 +608,7 @@ class VisionFeatureSSDCache:
                     file_stat = file_path.stat()
                     size = file_stat.st_size
                     if temporary:
-                        self._ssd.discard_file(file_path, "clean up", size)
+                        self._ssd.temporary[file_path] = file_stat.st_mtime
                         continue
                     _, metadata = mx.load(str(file_path), return_metadata=True)
                     image_hash = metadata.get("image_hash", "")
@@ -670,6 +693,8 @@ class VisionFeatureSSDCache:
             temp_path = None
             with self._ssd.writer_lock:
                 try:
+                    if file_path.parent.is_symlink():
+                        continue
                     _, file_size = _safetensors_header(tensors_raw, metadata)
                     with self._ssd.lock:
                         if (

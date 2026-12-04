@@ -300,6 +300,36 @@ class TestSSDCache:
         finally:
             cache.close()
 
+    def test_symlinked_shard_is_not_written_and_zero_keeps_ram(self, tmp_path):
+        root = tmp_path / "vision_features"
+        root.mkdir()
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        cache = VisionFeatureSSDCache(cache_dir=root)
+        file_path = cache._file_path_for_key(_composite_key("model", "image"))
+        file_path.parent.symlink_to(outside, target_is_directory=True)
+        features = mx.ones((4, 8))
+        try:
+            cache.put("image", "model", features)
+            assert _wait_until(lambda: _write_finished(cache, "image", "model"))
+            assert not list(outside.iterdir())
+        finally:
+            cache.close()
+
+        cache = VisionFeatureSSDCache(cache_dir=root, max_size_bytes=0)
+        try:
+            cache.put("image", "model", features)
+            assert mx.array_equal(cache.get("image", "model"), features)
+            with pytest.raises(OSError, match="cache shard is a symlink"):
+                configure_vision_ssd_directory(root, 10 * 1024**3, 0)
+            file_path.parent.unlink()
+            configure_vision_ssd_directory(root, 10 * 1024**3, 0)
+            cache.put("image", "model", features)
+            assert _wait_until(lambda: _write_finished(cache, "image", "model"))
+            assert file_path.is_file()
+        finally:
+            cache.close()
+
     def test_models_share_actual_ssd_budget_and_restart_prunes(self, tmp_cache_dir):
         a = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=500)
         b = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=500)
@@ -355,13 +385,19 @@ class TestSSDCache:
             finally:
                 cache.close()
 
-        shutil.copyfile(
-            first, first.with_name(f"{first.stem}_tmp_deadbeef.safetensors")
-        )
-        cache = VisionFeatureSSDCache(
-            cache_dir=tmp_cache_dir, max_size_bytes=first.stat().st_size
-        )
+        stale = first.with_name(f"{first.stem}_tmp_deadbeef.safetensors")
+        active = first.with_name(f"{first.stem}_tmp_abcdef12.safetensors")
+        shutil.copyfile(first, stale)
+        shutil.copyfile(first, active)
+        os.utime(stale, (100, 100))
+        active_mtime = active.stat().st_mtime
+        cap = first.stat().st_size
+        cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=cap)
         try:
+            assert set(tmp_cache_dir.rglob("*.safetensors")) == {first, active}
+            later = active_mtime + vfc_mod._STALE_TMP_CLEANUP_SECONDS + 1
+            with patch.object(vfc_mod, "time", SimpleNamespace(time=lambda: later)):
+                configure_vision_ssd_directory(tmp_cache_dir, cap, 0)
             assert list(tmp_cache_dir.rglob("*.safetensors")) == [first]
         finally:
             cache.close()
