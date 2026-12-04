@@ -10,6 +10,7 @@ import struct
 import time
 import weakref
 from bisect import bisect_right
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -29,6 +30,7 @@ from omlx.memory_monitor import (
 )
 
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
+from omlx.patches.mlx_lm_mtp.prompt_priming import suppress_capture
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
@@ -5190,6 +5192,36 @@ class LanguageModel(Qwen3_5LanguageModel):
             - attention_mask.sum(axis=-1, keepdims=True)
         )
         return mx.where(attention_mask == 0, mx.ones_like(positions), positions), deltas
+
+    def verify_prompt_copy(self, inputs, cache, capture_layer_ids):
+        """Verify a long copied span with causal prefill and commit its accepted prefix."""
+        forward = super().__call__
+        candidate = deepcopy(cache)
+        with suppress_capture():
+            result = forward(
+                inputs,
+                cache=candidate,
+                return_hidden=True,
+                capture_layer_ids=capture_layer_ids,
+            )
+        captured = result.hidden_states[:-1]
+
+        def commit(accepted):
+            length = accepted + 1
+            if length == inputs.shape[1]:
+                return candidate
+            with suppress_capture():
+                replay = forward(
+                    inputs[:, :length],
+                    cache=cache,
+                    return_hidden=True,
+                    capture_layer_ids=capture_layer_ids,
+                    skip_logits=True,
+                )
+            captured[:] = replay.hidden_states[:-1]
+            return cache
+
+        return (result.logits, result.hidden_states[-1], None, captured), commit
 
     def bind_mtp_owner(self, owner) -> None:
         """Reference a root-level Lightning MTP head without double registration."""

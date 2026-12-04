@@ -4567,15 +4567,20 @@ def _context_copy_drafts(
         # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
         # 16); without one only row-exact targets cover 16-row windows.
         cap = _max_verify_rows(gen_batch.model)
+        drafter = _drafter_for(gen_batch.model)
+        bulk_copy = (
+            getattr(drafter, "verify_prompt_copy", None) is not None
+            and _cluster_mtp(gen_batch.model) is None
+            and _is_greedy(gen_batch)
+        )
         state.context_copy = _context_copy.ContextCopy(
+            max_copy=255 if bulk_copy else _context_copy.MAX_COPY,
             wide_window=(
                 cap > _context_copy.MAX_COPY
                 if cap is not None
                 else _row_exact_verify(gen_batch.model)
             ),
-            wide_after_one_window=getattr(
-                _drafter_for(gen_batch.model), "wide_after_one_window", False
-            ),
+            wide_after_one_window=getattr(drafter, "wide_after_one_window", False),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -4677,6 +4682,16 @@ def _run_verify_cycle_chain(
             state,
             state.controller.cur if state.controller is not None else state.depth,
         )
+    bulk_verify = None
+    if (
+        state.copy_drafts
+        and verify_result is None
+        and state.drafts.size > _context_copy.MAX_COPY
+    ):
+        bulk_verify = drafter.verify_prompt_copy
+        boundary = _tokens_to_commit_boundary(gen_batch)
+        if boundary:
+            _clip_block_drafts(state, boundary)
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
@@ -4701,7 +4716,13 @@ def _run_verify_cycle_chain(
 
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
-    if verify_result is None:
+    if bulk_verify is not None and k > _context_copy.MAX_COPY:
+        verify_result, commit_cache = bulk_verify(
+            inputs[None, :],
+            gen_batch.prompt_cache,
+            _drafter_capture_ids(gen_batch.model),
+        )
+    elif verify_result is None:
         verify_result = _call_backbone_captured(
             gen_batch.model,
             inputs[None, :],

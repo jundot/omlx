@@ -1635,6 +1635,7 @@
   "modal.model_settings.dflash_long_context_tuning": "Ottimizzazione per contesti lunghi",
   "modal.model_settings.dflash_quantization": "Quantizzazione",
   "modal.model_settings.dflash_verify_adaptive": "adaptive (predefinita)",
+  "modal.model_settings.dflash_verify_bulk_copy": "Bulk prompt copy (Qwen4 MoE, may change greedy output)",
   "modal.model_settings.dflash_verify_hint": "Algoritmo di verifica. \"adaptive\" riduce il blocco verificato quando l'accettazione cala; \"dflash\" e \"off\" verificano sempre il blocco intero.",
   "modal.model_settings.dflash_verify_mode": "Modalità di verifica",
   "modal.model_settings.dflash_verify_off": "off",

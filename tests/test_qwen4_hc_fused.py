@@ -1557,6 +1557,26 @@ def _assert_identical(monkeypatch, seed, script):
         ).item(), f"output {index} differs"
 
 
+@pytest.mark.parametrize("accepted", [0, 8, 31])
+def test_prompt_copy_commits_only_accepted_inputs(accepted):
+    model, _ = _stack(27)
+    prefix = mx.arange(7)[None, :]
+    proposals = mx.arange(32)[None, :] + 10
+    reference, speculative = model.make_cache(), model.make_cache()
+    for cache in (reference, speculative):
+        mx.eval(model(prefix, cache=cache).logits)
+    result, commit = model.verify_prompt_copy(proposals, speculative, [0, 2])
+    committed = commit(accepted)
+    inputs = proposals[:, : accepted + 1]
+    reference_rows = model(inputs, cache=reference, capture_layer_ids=[0, 2])
+    for rows, expected in zip(result[3], reference_rows.hidden_states, strict=True):
+        assert mx.array_equal(rows, expected).item()
+    follow = mx.array([[11]])
+    assert mx.array_equal(
+        model(follow, cache=committed).logits, model(follow, cache=reference).logits
+    ).item()
+
+
 def _decode_and_verify(model, head, ids):
     outputs = []
     cache = model.make_cache()

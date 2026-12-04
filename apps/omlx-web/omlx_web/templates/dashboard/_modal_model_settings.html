@@ -678,6 +678,7 @@
                                                 class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                             <option value="adaptive">{{ t('modal.model_settings.dflash_verify_adaptive') }}</option>
                                             <option value="dflash">dflash</option>
+                                            <option x-show="['qwen4_moe', 'qwen4_exp'].includes(selectedModel?.config_model_type)" value="bulk_copy">{{ t('modal.model_settings.dflash_verify_bulk_copy') }}</option>
                                             <option value="off">{{ t('modal.model_settings.dflash_verify_off') }}</option>
                                         </select>
                                         <p class="text-xs text-neutral-400 mt-1">{{ t('modal.model_settings.dflash_verify_hint') }}</p>

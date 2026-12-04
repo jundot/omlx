@@ -1635,6 +1635,7 @@
   "modal.model_settings.dflash_long_context_tuning": "Doladění dlouhého kontextu",
   "modal.model_settings.dflash_quantization": "Kvantizace",
   "modal.model_settings.dflash_verify_adaptive": "adaptivní (výchozí)",
+  "modal.model_settings.dflash_verify_bulk_copy": "Bulk prompt copy (Qwen4 MoE, may change greedy output)",
   "modal.model_settings.dflash_verify_hint": "Algoritmus ověřování. „adaptive\" zmenšuje ověřovaný blok, když klesne míra akceptace; „dflash\" a „off\" vždy ověřují celý blok.",
   "modal.model_settings.dflash_verify_mode": "Režim ověřování",
   "modal.model_settings.dflash_verify_off": "vypnuto",
