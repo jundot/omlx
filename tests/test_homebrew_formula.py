@@ -68,6 +68,15 @@ class TestFormulaReleaseUpdate:
         assert f'sha256 "{SPACY_MODEL_SHA256}"' in resource_block
 
 
+class TestFormulaService:
+    def test_service_runs_as_interactive_process(self, formula):
+        """launchd throttles the CPU of a job without a ProcessType."""
+        service_start = formula.index("  service do")
+        service_block = formula[service_start : formula.index("\n  end", service_start)]
+
+        assert "process_type :interactive" in service_block
+
+
 class TestMacOS27Workarounds:
     def test_tokenizers_built_from_source_on_macos_27(self, formula):
         """Rust wheels with 4-byte-aligned LINKEDIT must be rebuilt natively."""

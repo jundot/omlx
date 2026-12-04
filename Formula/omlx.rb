@@ -36,6 +36,8 @@ class Omlx < Formula
     run [opt_bin/"omlx", "serve"]
     keep_alive true
     working_dir var
+    # Without a ProcessType, launchd throttles the job's CPU, which starves decode.
+    process_type :interactive
     log_path var/"log/omlx.log"
     error_log_path var/"log/omlx.log"
     # launchd KeepAlive respawns the process, so it is a supervisor in the
