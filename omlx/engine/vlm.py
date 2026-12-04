@@ -4347,7 +4347,7 @@ class VLMBatchedEngine(BaseEngine):
                     template_target,
                     formatted_messages,
                     template_kwargs,
-                    is_harmony=model_type == "gpt_oss",
+                    model_type=model_type,
                 )
             except TypeError:
                 # Fallback: template doesn't support some kwargs
@@ -4541,7 +4541,7 @@ class VLMBatchedEngine(BaseEngine):
                                     template_target,
                                     prefix_messages,
                                     prefix_template_kwargs,
-                                    is_harmony=model_type == "gpt_oss",
+                                    model_type=model_type,
                                 )
                             )
                         except TypeError:
@@ -4944,7 +4944,7 @@ class VLMBatchedEngine(BaseEngine):
                     self._tokenizer,
                     messages,
                     template_kwargs,
-                    is_harmony=self.model_type == "gpt_oss",
+                    model_type=self.model_type,
                 )
             except TypeError:
                 if chat_template_kwargs:
