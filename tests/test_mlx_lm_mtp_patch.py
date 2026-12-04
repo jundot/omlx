@@ -6850,6 +6850,40 @@ def test_coarse_draft_head_splits_qwen4_logits_source_from_chain_hidden():
     assert mx.argmax(exact).item() in ids.tolist()[0]
 
 
+def test_coarse_draft_head_supports_dense_bf16_lm_head_and_greedy():
+    class Mtp(nn.Module):
+        def __call__(self, hidden_states, tokens, embed_tokens, cache):
+            return hidden_states, hidden_states
+
+    class Language(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.model = SimpleNamespace(embed_tokens=None)
+            self.mtp = Mtp()
+            self.lm_head = nn.Linear(256, 1 << 16, bias=False)
+
+        def mtp_forward(self):
+            pass
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    mx.random.seed(11)
+    lang = Language()
+    lang.lm_head.weight = lang.lm_head.weight.astype(mx.bfloat16)
+    mx.eval(lang.parameters())
+
+    head = bg._coarse_draft_head(lang)
+    assert head is not None
+    assert head._w_view is not None
+
+    h = mx.random.normal((1, 1, 256)).astype(mx.bfloat16)
+    ids, lp = head.candidates(h)
+    exact = lang.lm_head(h[:, -1, :]).astype(mx.float32)
+    picked = mx.take_along_axis(exact, ids, axis=-1)
+    assert mx.allclose(lp, picked - mx.logsumexp(picked), atol=1e-3).item()
+    assert head.greedy_token(h).item() == mx.argmax(exact).item()
+
+
 def test_batch_park_verdict_outlives_its_cohort():
     """MTP parked at k rows keeps new cohorts of k or more rows parked for what
     is left of the park, until a cohort where MTP holds up clears it."""
