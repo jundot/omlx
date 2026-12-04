@@ -1724,7 +1724,58 @@ def _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up):
     )[0]
 
 
-def dense_forward(module, hyper_input, write=None, target_verify=False):
+def _nax_dense_prefill_ok(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
+    return (
+        not _NAX_DISABLED
+        and not _NAX_BROKEN
+        and hc == 4
+        and hidden % hc_prefill_nax.UP_COLS == 0
+        and lowrank % 32 == 0
+        and hc_prefill_nax.plain_qmm_nax(rows, hc * hidden)
+        and _nax_available()
+    )
+
+
+def _nax_dense_up_tail(mix, up, normed, rows: int, hc: int, hidden: int):
+    global _NAX_BROKEN
+    dtype = mix.dtype
+    lowrank = mix.shape[-1]
+    width = hc * hidden
+    try:
+        mixed = hc_prefill_nax.up_tail_dense(
+            mix.reshape(rows, lowrank),
+            up,
+            normed.reshape(rows, width),
+            rows,
+            hc,
+            hidden,
+        ).reshape(*mix.shape[:-1], hidden)
+        signature = ("dense_prefill_nax", dtype, hc, hidden, lowrank)
+        if signature not in _VALIDATED:
+            reference = _tail(hc, hidden)(up(mix), normed)
+            mx.eval(mixed, reference)
+            if not mx.array_equal(
+                mixed.view(mx.uint16), reference.view(mx.uint16)
+            ).item():
+                _NAX_BROKEN = True
+                logger.warning(
+                    "Qwen4 tensor-unit dense hyper-connection prefill kernel "
+                    "differs from this MLX's matmul; using the MLX matmul path"
+                )
+                return reference
+            _VALIDATED.add(signature)
+        return mixed
+    except Exception as exc:
+        _NAX_BROKEN = True
+        logger.warning(
+            "Qwen4 tensor-unit dense hyper-connection prefill kernel failed; "
+            "using the MLX matmul path: %s",
+            exc,
+        )
+        return None
+
+
+def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True):
     global _FAILURE_LOGGED
     try:
         hc, hidden, lowrank = module.hc_count, module.hidden_size, module.hc_lowrank
@@ -1772,19 +1823,23 @@ def dense_forward(module, hyper_input, write=None, target_verify=False):
             mix = _act(hc)(down_out)
             up_out = _target_verify_linear(up, mix)
             inj_out = None if inject is None else _target_verify_linear(inject, normed)
-        elif inject is not None:
-            combined_w, (d_rows,) = stacked_weights(
-                (down, inject), "_omlx_hc_dense_down_inject"
-            )
-            combined = mx.matmul(normed, combined_w.swapaxes(-1, -2))
-            mix = _act(hc)(combined[..., :d_rows])
-            up_out = up(mix)
-            inj_out = combined[..., d_rows:]
+            mixed = _tail(hc, hidden)(up_out, normed)
         else:
-            mix = _act(hc)(down(normed))
-            up_out = up(mix)
-            inj_out = None
-        mixed = _tail(hc, hidden)(up_out, normed)
+            if inject is not None:
+                combined_w, (d_rows,) = stacked_weights(
+                    (down, inject), "_omlx_hc_dense_down_inject"
+                )
+                combined = mx.matmul(normed, combined_w.swapaxes(-1, -2))
+                mix = _act(hc)(combined[..., :d_rows])
+                inj_out = combined[..., d_rows:]
+            else:
+                mix = _act(hc)(down(normed))
+                inj_out = None
+            mixed = None
+            if nax and _nax_dense_prefill_ok(rows, hc, hidden, lowrank):
+                mixed = _nax_dense_up_tail(mix, up, normed, rows, hc, hidden)
+            if mixed is None:
+                mixed = _tail(hc, hidden)(up(mix), normed)
         if inj_out is None:
             return mixed if write is None else (mixed, hyper_input)
         injection = _inj_act(hc)(inj_out)
