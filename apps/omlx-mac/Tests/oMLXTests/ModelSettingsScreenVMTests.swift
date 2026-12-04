@@ -398,8 +398,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     func testA8PrefillModelGateCoversExactFamilies() {
         let vm = ModelSettingsScreenVM()
-        for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "deepseek_v41",
-                     "minimax_m3", "minimax_m3_vl"] {
+        for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "qwen4_moe",
+                     "deepseek_v41", "minimax_m3", "minimax_m3_vl"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertTrue(vm.isA8PrefillModel, type)
         }
@@ -809,13 +809,11 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         var patch = ModelSettingsPatch()
         patch.deepseekV41EngramSsdOffload = true
         patch.deepseekV41CedPrefillEnabled = true
-        patch.qwen4GdnDecodeWideProj = true
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let object = try JSONSerialization.jsonObject(with: encoder.encode(patch)) as? [String: Any]
         XCTAssertEqual(object?["deepseek_v41_engram_ssd_offload"] as? Bool, true)
         XCTAssertEqual(object?["deepseek_v41_ced_prefill_enabled"] as? Bool, true)
-        XCTAssertEqual(object?["qwen4_gdn_decode_wide_proj"] as? Bool, true)
     }
 
     func testUndoingAnEditClearsTheUnsavedState() {

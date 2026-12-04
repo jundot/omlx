@@ -465,31 +465,6 @@ def test_a8_prefill_toggle_is_gated_to_supported_models():
     assert "modelSettings.a8_prefill_min_tokens" in section
 
 
-def test_qwen4_wide_decode_is_a_qwen4_acceleration_setting():
-    root = Path(__file__).resolve().parents[1]
-    html = _model_settings_template()
-    acceleration = _section(html, "<!-- Acceleration -->", "<!-- Memory Saving -->")
-    row = _section(
-        acceleration,
-        "<!-- Qwen4 Extended Fused Decode -->",
-        "<!-- INT8-activation (A8) prefill kernels -->",
-    )
-    assert 'x-show="modelSettings.qwen4_gdn_decode_wide_proj_supported"' in row
-    assert "modelSettings.qwen4_gdn_decode_wide_proj =" in row
-
-    js = _dashboard_script()
-    supported = js.split("qwen4_gdn_decode_wide_proj_supported:", 1)[1]
-    assert "=== 'qwen4_exp'" in supported.split("\n", 2)[1]
-    assert "!!ms.qwen4_gdn_decode_wide_proj," in js
-    assert "globalSettings.server.qwen4_gdn_decode_wide_proj" not in js
-    global_html = (root / "omlx_web/templates/dashboard/_settings.html").read_text()
-    assert "qwen4_gdn_decode_wide_proj" not in global_html
-
-    catalog = json.loads((root / "omlx_web/i18n/en.json").read_text())
-    assert "modal.model_settings.qwen4_gdn_decode_wide_proj" in catalog
-    assert "modal.model_settings.qwen4_gdn_decode_wide_proj_hint" in catalog
-
-
 def test_loop_adapter_settings_are_gated_to_qwen4_exp():
     """The native loop host only exists for qwen4_exp, so the modal hides the
     toggle for every other family and sends the pair only while it shows."""

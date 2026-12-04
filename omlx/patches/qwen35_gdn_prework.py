@@ -42,8 +42,8 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
-from . import qwen35_gdn_verify_fused
-from .module_cache import cached_per_module
+from . import qwen35_gdn_verify_fused, row_exact_gemv
+from .module_cache import cached_per_module, stacked_weights
 from .qwen4_loop.lora_patch import active_loras, add_projection_lora
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -966,7 +966,6 @@ def _qwen4_prefill_eligible(module, inputs, mask, cache) -> bool:
         or inputs.ndim != 3
         or inputs.shape[0] != 1
         or inputs.shape[1] < _QWEN4_PREFILL_MIN_ROWS
-        or inputs.shape[2] != _QWEN4_HIDDEN_SIZE
         or inputs.dtype not in _COMPUTE_DTYPES
         or mx.default_device() != mx.gpu
         or len(getattr(cache, "cache", ())) != 2
@@ -979,13 +978,13 @@ def _qwen4_prefill_eligible(module, inputs, mask, cache) -> bool:
     conv_state, recurrent_state = cache[0], cache[1]
     if conv_state is not None and not (
         isinstance(conv_state, mx.array)
-        and conv_state.shape == (1, 3, 10240)
+        and conv_state.shape == (1, 3, module.conv_dim)
         and conv_state.dtype == inputs.dtype
     ):
         return False
     if recurrent_state is not None and not (
         isinstance(recurrent_state, mx.array)
-        and recurrent_state.shape == (1, 48, 128, 128)
+        and recurrent_state.shape == _qwen4_state_shape(module, 1)
         and recurrent_state.dtype == mx.float32
     ):
         return False
@@ -1036,9 +1035,10 @@ def _qwen4_prefill(module, inputs, cache):
         output_dtypes=[inputs.dtype] * 4,
     )
     cache[0] = next_conv
-    out, _ = q35.gated_delta_update(
-        q, k, v, a, b, module.A_log, module.dt_bias, cache=cache, use_kernel=True
+    out, next_state = q35.gated_delta_update(
+        q, k, v, a, b, module.A_log, module.dt_bias, state=cache[1], use_kernel=True
     )
+    cache[1] = next_state
     if hasattr(cache, "advance"):
         cache.advance(length)
         q35._qwen3_5_advance_lengths_info(cache, length)
@@ -1312,32 +1312,36 @@ def qwen4_verify_step_fused(
     return conv_out, window, None, state_out, out
 
 
-def configure_qwen4_decode(model, *, wide_projections: bool) -> None:
-    """Capture the decode setting per layer when the model is loaded."""
-    for module in model.modules():
-        if (
-            type(module).__name__ == "Qwen4ExpGatedDeltaNet"
-            and type(module).__module__ == "mlx_vlm.models.qwen4_exp.language"
-        ):
-            module._omlx_qwen4_wide_projections = wide_projections
-
-
 _ALLOWED_BITS = frozenset({2, 3, 4, 5, 6, 8})
 _ALLOWED_GROUPS = frozenset({32, 64, 128})
-_QWEN4_HIDDEN_SIZE = 2560
+
+
+def _qwen4_state_shape(module, rows):
+    return (rows, module.num_v_heads, module.head_v_dim, module.head_k_dim)
+
+
+def _qwen4_states_ok(module, cache, rows, dtype) -> bool:
+    conv_state = cache[0]
+    recurrent_state = cache[1]
+    return (
+        isinstance(conv_state, mx.array)
+        and conv_state.shape == (rows, 3, module.conv_dim)
+        and conv_state.dtype == dtype
+        and isinstance(recurrent_state, mx.array)
+        and recurrent_state.shape == _qwen4_state_shape(module, rows)
+        and recurrent_state.dtype == mx.float32
+    )
 
 
 def _qwen4_gdn_geometry_ok(module) -> bool:
     """Require the supported Qwen4 GDN geometry, and convolution and gate weights
     in one 16-bit dtype (the layer's compute dtype)."""
 
-    conv_dim = 2 * 16 * 128 + 48 * 128
+    hv = module.num_v_heads
     if (
         type(module).__name__ != "Qwen4ExpGatedDeltaNet"
         or type(module).__module__ != "mlx_vlm.models.qwen4_exp.language"
         or module.training
-        or module.num_k_heads != 16
-        or module.num_v_heads != 48
         or module.head_k_dim != 128
         or module.head_v_dim != 128
         or module.conv_kernel_size != 4
@@ -1349,30 +1353,38 @@ def _qwen4_gdn_geometry_ok(module) -> bool:
     return not (
         conv is None
         or getattr(conv, "bias", None) is not None
-        or conv.weight.shape != (conv_dim, 4, 1)
+        or conv.weight.shape != (module.conv_dim, 4, 1)
         or conv.weight.dtype not in _COMPUTE_DTYPES
         or norm is None
         or getattr(norm, "activation", None) != "sigmoid"
         or norm.weight.shape != (128,)
         or norm.weight.dtype != conv.weight.dtype
-        or module.A_log.shape != (48,)
+        or module.A_log.shape != (hv,)
         or module.A_log.dtype != conv.weight.dtype
-        or module.dt_bias.shape != (48,)
+        or module.dt_bias.shape != (hv,)
         or module.dt_bias.dtype != conv.weight.dtype
     )
 
 
-def _canonical_projection(linear, rows, signatures, dtype, in_dim=_QWEN4_HIDDEN_SIZE):
+def _canonical_dense_projection(linear, rows, dtype, in_dim):
+    return (
+        type(linear) is nn.Linear
+        and linear.weight.shape == (rows, in_dim)
+        and linear.weight.dtype == dtype
+        and "bias" not in linear
+    )
+
+
+def _canonical_projection(linear, rows, dtype, in_dim):
+    if _canonical_dense_projection(linear, rows, dtype, in_dim):
+        return True
     # The q4 prefill routing reclasses these projections to a QuantizedLinear
     # subclass; the fused decode reads their packed storage, not their forward.
     if not isinstance(linear, nn.QuantizedLinear) or linear.mode != "affine":
         return False
-    signature = (linear.bits, linear.group_size)
-    if signatures is not None and signature not in signatures:
+    bits, group_size = linear.bits, linear.group_size
+    if bits not in _ALLOWED_BITS or group_size not in _ALLOWED_GROUPS:
         return False
-    if signature[0] not in _ALLOWED_BITS or signature[1] not in _ALLOWED_GROUPS:
-        return False
-    bits, group_size = signature
     if in_dim % group_size:
         return False
     packed_cols = in_dim * bits // 32
@@ -1395,46 +1407,16 @@ def _qwen4_decode_static_check(module) -> bool:
     if not _qwen4_gdn_geometry_ok(module):
         return False
     dtype = module.conv1d.weight.dtype
-    conv_dim = 2 * 16 * 128 + 48 * 128
-
-    # The shipped oQe allocation is intentionally mixed per tensor.  This
-    # kernel begins after those projections, so accept only the exact
-    # canonical layouts emitted by the converter rather than demanding that
-    # all four happen to share layer 0's q6/g64 allocation (the re-quantized
-    # oQ4e keeps all four at 8-bit/g64).  ``wide`` lifts the
-    # recipe allow-list only; every shape/dtype/bias check above still applies.
-    wide = getattr(module, "_omlx_qwen4_wide_projections", False)
-    qkv_signatures = None if wide else {(4, 64), (5, 64), (6, 64), (8, 64)}
-    aux_signatures = None if wide else {(5, 128), (6, 64), (8, 64)}
-    if not _canonical_projection(
-        module.in_proj_qkv,
-        conv_dim,
-        qkv_signatures,
-        dtype,
-    ):
-        return False
+    hidden = module.hidden_size
     for linear, rows in (
-        (module.in_proj_z, 48 * 128),
-        (module.in_proj_b, 48),
-        (module.in_proj_a, 48),
+        (module.in_proj_qkv, module.conv_dim),
+        (module.in_proj_z, module.value_dim),
+        (module.in_proj_b, module.num_v_heads),
+        (module.in_proj_a, module.num_v_heads),
     ):
-        if not _canonical_projection(linear, rows, aux_signatures, dtype):
+        if not _canonical_projection(linear, rows, dtype, hidden):
             return False
-
-    out = module.out_proj
-    # out_proj sits after the fused norm/gate, so its allocation cannot reach
-    # the fused kernels at all; in the opt-in arm only the canonical-layout
-    # checks remain. Its input is the concatenated value stream, not the
-    # residual stream. oQ gives it a 5-bit/g128 floor that its budget plan
-    # may raise to 6- or 8-bit/g64.
-    out_signatures = None if wide else {(5, 128), (6, 64), (8, 64)}
-    return _canonical_projection(
-        out,
-        _QWEN4_HIDDEN_SIZE,
-        out_signatures,
-        dtype,
-        in_dim=module.num_v_heads * module.head_v_dim,
-    )
+    return _canonical_projection(module.out_proj, hidden, dtype, module.value_dim)
 
 
 def _linear_ids(linears):
@@ -1525,6 +1507,28 @@ _QWEN4_IN_QMV_RPS = 2
 _QWEN4_OUT_QMV_RPS = 1
 
 
+def _one_row_fused_dense_projections(linears, dtype):
+    if not all(
+        type(linear) is nn.Linear
+        and linear.weight.dtype == dtype
+        and "bias" not in linear
+        for linear in linears
+    ):
+        return None
+    weights, split_indices = stacked_weights(linears, "_fused_dense_decode_linears")
+    return (weights, None, None, split_indices, None, None, "dense")
+
+
+def _dense_verify_proj(weight):
+    weight_t = weight.swapaxes(-1, -2)
+
+    def run(x):
+        out = row_exact_gemv.linear(weight, x)
+        return out if out is not None else mx.matmul(x, weight_t)
+
+    return run
+
+
 def _build_qwen4_decode_plan(module):
     """Resolved operands of the fused B1/T1 decode, or None when ineligible."""
     if not _qwen4_decode_static_check(module):
@@ -1543,16 +1547,22 @@ def _build_qwen4_decode_plan(module):
         in_qmv = one_row_qmv(
             weights, scales, biases, bits, group_size, mode, dtype, _QWEN4_IN_QMV_RPS
         )
+    else:
+        fused = _one_row_fused_dense_projections(projections, dtype)
     out = module.out_proj
-    out_qmv = one_row_qmv(
-        out.weight,
-        out.scales,
-        out.biases,
-        out.bits,
-        out.group_size,
-        out.mode,
-        dtype,
-        _QWEN4_OUT_QMV_RPS,
+    out_qmv = (
+        one_row_qmv(
+            out.weight,
+            out.scales,
+            out.biases,
+            out.bits,
+            out.group_size,
+            out.mode,
+            dtype,
+            _QWEN4_OUT_QMV_RPS,
+        )
+        if isinstance(out, nn.QuantizedLinear)
+        else None
     )
     return (
         projections,
@@ -1593,12 +1603,7 @@ def _qwen4_decode_plan(module):
     """The cached decode plan of an ``nn.Module`` Qwen4 GDN layer, else None."""
     if not _is_qwen4_gdn(module):
         return None
-    return cached_per_module(
-        module,
-        "_omlx_qwen4_decode_plan",
-        _build_qwen4_decode_plan,
-        flags=(module.__dict__.get("_omlx_qwen4_wide_projections", False),),
-    )
+    return cached_per_module(module, "_omlx_qwen4_decode_plan", _build_qwen4_decode_plan)
 
 
 def _qwen4_decode_static_eligible(module) -> bool:
@@ -1609,26 +1614,17 @@ def _qwen4_decode_static_eligible(module) -> bool:
     return _qwen4_decode_static_check(module)
 
 
-def _qwen4_decode_state_eligible(inputs, cache, dtype) -> bool:
+def _qwen4_decode_state_eligible(module, inputs, cache, dtype) -> bool:
     """One ``dtype`` row against a canonical, unpadded conv and recurrent state."""
     if (
         not isinstance(inputs, mx.array)
-        or inputs.shape != (1, 1, 2560)
+        or inputs.shape != (1, 1, module.hidden_size)
         or inputs.dtype != dtype
         or getattr(cache, "lengths", None) is not None
         or getattr(cache, "left_padding", None) is not None
     ):
         return False
-    conv_state = cache[0]
-    recurrent_state = cache[1]
-    return (
-        isinstance(conv_state, mx.array)
-        and conv_state.shape == (1, 3, 10240)
-        and conv_state.dtype == dtype
-        and isinstance(recurrent_state, mx.array)
-        and recurrent_state.shape == (1, 48, 128, 128)
-        and recurrent_state.dtype == mx.float32
-    )
+    return _qwen4_states_ok(module, cache, 1, dtype)
 
 
 def _qwen4_verify_in_geometry(rows):
@@ -1665,12 +1661,7 @@ def _qwen4_verify_out_tile(rows):
 
 
 def _build_qwen4_verify_plan(module):
-    """Resolved operands of the fused speculative verify, or None when ineligible.
-
-    The verify serves every canonical affine layout whose four in-projections
-    share one allocation (its projections run per row with one-row qmv_fast
-    bits, whatever the decode allow-list admits)."""
-    if not _qwen4_gdn_geometry_ok(module):
+    if not _qwen4_decode_static_check(module):
         return None
     dtype = module.conv1d.weight.dtype
     projections = (
@@ -1679,45 +1670,48 @@ def _build_qwen4_verify_plan(module):
         module.in_proj_b,
         module.in_proj_a,
     )
-    rows = (2 * 16 * 128 + 48 * 128, 48 * 128, 48, 48)
-    out = module.out_proj
-    if not (
-        all(
-            _canonical_projection(linear, n, None, dtype)
-            for linear, n in zip(projections, rows)
-        )
-        and _canonical_projection(out, _QWEN4_HIDDEN_SIZE, None, dtype, in_dim=48 * 128)
+    rows = (module.conv_dim, module.value_dim, module.num_v_heads, module.num_v_heads)
+    if any(
+        sum(rows) % (2 * _qwen4_verify_in_tile(n)[0])
+        for n in range(1, _QWEN4_VERIFY_MAX_ROWS + 1)
     ):
         return None
+    out = module.out_proj
     fused = _one_row_fused_projections(projections, dtype)
     if fused is None:
-        return None
-    weights, scales, biases, _, group_size, bits, mode = fused
-    # 2..8-row projections use the unrolled row-exact tile for their row count.
-    in_rows = rows_qmv(
-        weights,
-        scales,
-        biases,
-        bits,
-        group_size,
-        mode,
-        dtype,
-        _qwen4_verify_in_tile,
-        unrolled=True,
-    )
-    out_rows = rows_qmv(
-        out.weight,
-        out.scales,
-        out.biases,
-        out.bits,
-        out.group_size,
-        out.mode,
-        dtype,
-        _qwen4_verify_out_tile,
-        unrolled=True,
-    )
-    if in_rows is None or out_rows is None:
-        return None
+        dense_fused = _one_row_fused_dense_projections(projections, dtype)
+        if dense_fused is None or type(out) is not nn.Linear:
+            return None
+        in_rows = _dense_verify_proj(dense_fused[0])
+        out_rows = _dense_verify_proj(out.weight)
+    else:
+        if not isinstance(out, nn.QuantizedLinear):
+            return None
+        weights, scales, biases, _, group_size, bits, mode = fused
+        in_rows = rows_qmv(
+            weights,
+            scales,
+            biases,
+            bits,
+            group_size,
+            mode,
+            dtype,
+            _qwen4_verify_in_tile,
+            unrolled=True,
+        )
+        out_rows = rows_qmv(
+            out.weight,
+            out.scales,
+            out.biases,
+            out.bits,
+            out.group_size,
+            out.mode,
+            dtype,
+            _qwen4_verify_out_tile,
+            unrolled=True,
+        )
+        if in_rows is None or out_rows is None:
+            return None
     return (
         in_rows,
         out_rows,
@@ -1741,26 +1735,16 @@ def _qwen4_verify_plan(module):
     return cached_per_module(module, "_omlx_qwen4_verify_plan", _build_qwen4_verify_plan)
 
 
-def _qwen4_verify_state_eligible(inputs, cache, dtype) -> bool:
+def _qwen4_verify_state_eligible(module, inputs, cache, dtype) -> bool:
     """B1 ``dtype`` rows against a canonical conv and recurrent state."""
     if not (
         isinstance(inputs, mx.array)
         and inputs.ndim == 3
         and inputs.shape[0] == 1
-        and inputs.shape[2] == _QWEN4_HIDDEN_SIZE
         and inputs.dtype == dtype
     ):
         return False
-    conv_state = cache[0]
-    recurrent_state = cache[1]
-    return (
-        isinstance(conv_state, mx.array)
-        and conv_state.shape == (1, 3, 10240)
-        and conv_state.dtype == dtype
-        and isinstance(recurrent_state, mx.array)
-        and recurrent_state.shape == (1, 48, 128, 128)
-        and recurrent_state.dtype == mx.float32
-    )
+    return _qwen4_states_ok(module, cache, 1, dtype)
 
 
 def _qwen4_adapt_packed(module, inputs, packed, hk, hv, dk, dv):
@@ -1838,7 +1822,7 @@ def _qwen4_state_after(
     )[3]
 
 
-def _qwen4_batch_decode_state_eligible(inputs, cache, dtype) -> bool:
+def _qwen4_batch_decode_state_eligible(module, inputs, cache, dtype) -> bool:
     """2..16 one-token ``dtype`` rows against canonical per-row conv and
     recurrent states, outside a speculative transaction."""
     if not (
@@ -1846,23 +1830,12 @@ def _qwen4_batch_decode_state_eligible(inputs, cache, dtype) -> bool:
         and inputs.ndim == 3
         and 2 <= inputs.shape[0] <= _QWEN4_BATCH_DECODE_MAX_ROWS
         and inputs.shape[1] == 1
-        and inputs.shape[2] == _QWEN4_HIDDEN_SIZE
         and inputs.dtype == dtype
         and getattr(cache, "lengths", None) is None
         and not getattr(cache, "is_speculating", False)
     ):
         return False
-    rows = inputs.shape[0]
-    conv_state = cache[0]
-    recurrent_state = cache[1]
-    return (
-        isinstance(conv_state, mx.array)
-        and conv_state.shape == (rows, 3, 10240)
-        and conv_state.dtype == dtype
-        and isinstance(recurrent_state, mx.array)
-        and recurrent_state.shape == (rows, 48, 128, 128)
-        and recurrent_state.dtype == mx.float32
-    )
+    return _qwen4_states_ok(module, cache, inputs.shape[0], dtype)
 
 
 def _qwen4_batch_decode(module, plan, inputs, cache):
@@ -1889,10 +1862,13 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     elif fused is not None:
         weights, w_scales, w_biases, split, group_size, bits, mode = fused
-        proj = mx.quantized_matmul(
-            inputs, weights, scales=w_scales, biases=w_biases, transpose=True,
-            group_size=group_size, bits=bits, mode=mode,
-        )
+        if mode == "dense":
+            proj = mx.matmul(inputs, weights.swapaxes(-1, -2))
+        else:
+            proj = mx.quantized_matmul(
+                inputs, weights, scales=w_scales, biases=w_biases, transpose=True,
+                group_size=group_size, bits=bits, mode=mode,
+            )
         if active_loras(module) is not None:
             proj = _qwen4_adapt_packed(module, inputs, proj, hk, hv, dk, dv)
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
@@ -1930,7 +1906,9 @@ def _qwen4_decode_dynamic_eligible(
         and mask is None
         and cache is not None
         and _qwen4_decode_static_eligible(module)
-        and _qwen4_decode_state_eligible(inputs, cache, module.conv1d.weight.dtype)
+        and _qwen4_decode_state_eligible(
+            module, inputs, cache, module.conv1d.weight.dtype
+        )
     )
 
 
@@ -2069,7 +2047,9 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
         else:
             weights, w_scales, w_biases, split_indices, group_size, bits, mode = fused
-            if in_qmv is not None and _QWEN4_DECODE_QMV:
+            if mode == "dense":
+                projected = mx.matmul(inputs, weights.swapaxes(-1, -2))
+            elif in_qmv is not None and _QWEN4_DECODE_QMV:
                 projected = in_qmv(inputs)
             else:
                 projected = mx.quantized_matmul(
@@ -2122,9 +2102,9 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             plan = _qwen4_decode_plan(self)
             if plan is not None:
                 dtype = plan[2].dtype  # conv_w: the layer's compute dtype
-                if _qwen4_decode_state_eligible(inputs, cache, dtype):
+                if _qwen4_decode_state_eligible(self, inputs, cache, dtype):
                     return qwen4_decode(self, plan, inputs, cache)
-                if _qwen4_batch_decode_state_eligible(inputs, cache, dtype):
+                if _qwen4_batch_decode_state_eligible(self, inputs, cache, dtype):
                     return _qwen4_batch_decode(self, plan, inputs, cache)
         if _qwen4_prefill_eligible(self, inputs, mask, cache):
             return _qwen4_prefill(self, inputs, cache)
@@ -2251,7 +2231,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             plan = _qwen4_verify_plan(layer)
             # plan[2] is conv_w, which holds the layer's compute dtype.
             if plan is not None and _qwen4_verify_state_eligible(
-                inputs, cache, plan[2].dtype
+                layer, inputs, cache, plan[2].dtype
             ):
                 result = _qwen4_verify(layer, plan, inputs, cache)
                 if hasattr(cache, "advance"):

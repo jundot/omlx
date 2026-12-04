@@ -2297,12 +2297,8 @@
                         s.deepseek_v41_ced_prefill_enabled !== false,
                     deepseek_v41_ced_prefill_supported:
                         String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_') === 'deepseek_v41',
-                    qwen4_gdn_decode_wide_proj:
-                        s.qwen4_gdn_decode_wide_proj === true,
                     activation_fp16_enabled: s.activation_fp16_enabled === true,
                     activation_fp16_supported: model?.activation_fp16_supported === true,
-                    qwen4_gdn_decode_wide_proj_supported:
-                        String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_') === 'qwen4_exp',
                     deepseek_v41_engram_ssd_offload: model?.deepseek_v41_engram_ssd_offload_forced === true
                         || s.deepseek_v41_engram_ssd_offload === true,
                     deepseek_v41_engram_ssd_offload_requested:
@@ -3484,7 +3480,7 @@
             isA8PrefillModel(model) {
                 const type = String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_');
                 // Exact matches: only these validated families have routed-expert A8.
-                return ['qwen4_exp', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl'].includes(type)
+                return ['qwen4_exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl'].includes(type)
                     || ['qwen3_5', 'qwen3_6', 'qwen3_8'].some(prefix => type.startsWith(prefix));
             },
 
@@ -3656,8 +3652,6 @@
                     prefill_helper_layers: ms.prefill_helper_node_id && ms.prefill_helper_layers
                         ? parseInt(ms.prefill_helper_layers, 10)
                         : null,
-                    qwen4_gdn_decode_wide_proj:
-                        !!ms.qwen4_gdn_decode_wide_proj,
                     activation_fp16_enabled: !!ms.activation_fp16_enabled,
                     deepseek_v41_engram_ssd_offload:
                         ms.deepseek_v41_engram_ssd_offload_forced

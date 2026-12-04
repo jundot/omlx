@@ -1405,8 +1405,6 @@
   "modal.model_settings.prefill_helper_retry": "重试",
   "modal.model_settings.prefill_helper_start": "重新开始",
   "modal.model_settings.prefill_helper_stop": "停止",
-  "modal.model_settings.qwen4_gdn_decode_wide_proj": "Qwen4 扩展融合解码",
-  "modal.model_settings.qwen4_gdn_decode_wide_proj_hint": "在 Qwen4 oQ8e 及其他 GDN 布局（如部分旧版 oQ 下载和社区模型）上加快解码（最多额外占用 1.5 GiB 内存）。对当前的 oQ2.5e 到 oQ6e 和 fp16 版本无效，开启 Lightning MTP 后效果也很小。",
   "modal.model_settings.activation_fp16": "Float16 激活",
   "modal.model_settings.activation_fp16_hint": "加载时将此模型的 bfloat16 缩放、归一化和嵌入转换为 float16。M1 和 M2 GPU 会模拟 bfloat16，因此预填充和解码会更快。输出可能与 bfloat16 略有差异。启用 MoE 专家卸载时不可用。",
   "modal.model_settings.thinking_budget": "思考预算",
