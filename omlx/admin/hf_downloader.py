@@ -44,6 +44,7 @@ from huggingface_hub.utils import tqdm as _hf_tqdm
 from huggingface_hub.utils._xet import abort_xet_session
 
 from .. import gguf
+from ..model_discovery import CHECKPOINT_AUXILIARY_DIRS
 
 logger = logging.getLogger(__name__)
 
@@ -686,7 +687,6 @@ _OPTIONAL_SUFFIXES = (
     ".gguf", ".bin", ".pth", ".pt", ".onnx", ".onnx_data", ".h5",
     ".msgpack", ".ckpt", ".tflite",
 )
-_OPTIONAL_DIRS = frozenset({"original", "onnx", "openvino", "coreml"})
 
 
 def _repo_layout(names: list[str]) -> str:
@@ -708,7 +708,7 @@ def _optional_for_safetensors(name: str) -> bool:
         return True
     if parts[-1].startswith(("readme", "license")):
         return True
-    if "/" in lower and lower.split("/", 1)[0] in _OPTIONAL_DIRS:
+    if "/" in lower and lower.split("/", 1)[0] in CHECKPOINT_AUXILIARY_DIRS:
         return True
     return lower.endswith(_OPTIONAL_SUFFIXES)
 
@@ -816,7 +816,36 @@ def _default_safetensors_checkpoint(names: list[str]) -> str | None:
     return None
 
 
-def _update_files(files: list[dict], local_dir: Path | None) -> list[str]:
+def _safetensors_checkpoints(files: list[dict]) -> dict[str, list[dict]]:
+    names = {row["name"] for row in files}
+    if "config.json" in names or "adapter_config.json" in names:
+        return {}
+    checkpoints = {
+        folder: []
+        for folder in sorted(
+            {
+                _checkpoint_folder(row["name"])
+                for row in files
+                if row["kind"] == "weights" and row["name"].count("/") == 1
+            }
+        )
+        if not folder.startswith(".")
+        and folder.lower() not in CHECKPOINT_AUXILIARY_DIRS
+        and f"{folder}/config.json" in names
+        and f"{folder}/adapter_config.json" not in names
+    }
+    for row in files:
+        folder, _, relative = row["name"].partition("/")
+        if folder in checkpoints and not _optional_for_safetensors(relative):
+            checkpoints[folder].append(row)
+    return checkpoints
+
+
+def _update_files(
+    files: list[dict],
+    local_dir: Path | None,
+    checkpoints: dict[str, list[dict]],
+) -> list[str]:
     """Files that bring a downloaded copy up to date with the repo.
 
     Changed files plus required files the copy lacks. Empty unless hub
@@ -826,6 +855,17 @@ def _update_files(files: list[dict], local_dir: Path | None) -> list[str]:
     """
     if local_dir is None or not _has_download_records(local_dir):
         return []
+    if checkpoints:
+        return [
+            row["name"]
+            for rows in checkpoints.values()
+            if any(
+                row["kind"] == "weights" and (row["local"] or row["outdated"])
+                for row in rows
+            )
+            for row in rows
+            if not row["local"]
+        ]
     if not any(row["local"] or row["outdated"] for row in files):
         return []
     if all(row["local"] for row in files if row["required"]):
@@ -1616,7 +1656,10 @@ class HFDownloader(_QueuePersistenceMixin):
         layout = await asyncio.to_thread(
             _describe_repo_files, files, local_dir, _remote_etags(info.siblings)
         )
-        update_files = await asyncio.to_thread(_update_files, files, local_dir)
+        checkpoints = _safetensors_checkpoints(files)
+        update_files = await asyncio.to_thread(
+            _update_files, files, local_dir, checkpoints
+        )
 
         # Detect LoRA/adapter repos (adapter_config.json is peft standard)
         is_adapter = any(f["name"] == "adapter_config.json" for f in files)
@@ -1675,6 +1718,16 @@ class HFDownloader(_QueuePersistenceMixin):
             "description": "",  # kept for backward compat
             "files": files,
             "layout": layout,
+            "checkpoints": [
+                {
+                    "name": name,
+                    "files": [row["name"] for row in rows if not row["local"]],
+                    "download_size": sum(
+                        row["size"] for row in rows if not row["local"]
+                    ),
+                }
+                for name, rows in checkpoints.items()
+            ],
             "update_files": update_files,
             "download_all_size": download_all_size or 0,
             "unsupported_reason": _unsupported_repo_reason(info),
@@ -1758,7 +1811,9 @@ class HFDownloader(_QueuePersistenceMixin):
             local_dir = self._model_dir / repo_id
             files = _file_rows(info.siblings)
             _describe_repo_files(files, local_dir, _remote_etags(info.siblings))
-            names = set(_update_files(files, local_dir))
+            names = set(
+                _update_files(files, local_dir, _safetensors_checkpoints(files))
+            )
             if not names:
                 return None
             size = sum(row["size"] for row in files if row["name"] in names)

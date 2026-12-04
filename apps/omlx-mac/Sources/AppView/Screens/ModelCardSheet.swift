@@ -369,7 +369,40 @@ struct ModelCardSheet: View {
     @ViewBuilder
     private func filesBody(dto: ModelCardDTO) -> some View {
         let files = dto.files ?? []
-        if files.isEmpty {
+        if let checkpoints = dto.checkpoints, !checkpoints.isEmpty {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(checkpoints) { checkpoint in
+                        Toggle(isOn: Binding(
+                            get: { checkpoint.files.allSatisfy { selected.contains($0) } },
+                            set: { on in
+                                if on {
+                                    selected.formUnion(checkpoint.files)
+                                } else {
+                                    selected.subtract(checkpoint.files)
+                                }
+                            }
+                        )) {
+                            HStack {
+                                Text(checkpoint.name)
+                                Spacer()
+                                if checkpoint.files.isEmpty {
+                                    Text(String(localized: "downloads.card.files.downloaded",
+                                                defaultValue: "Downloaded",
+                                                comment: "Marker on a file in the model card's Files tab that is already in the model folder"))
+                                } else {
+                                    Text(formatBytes(checkpoint.downloadSize))
+                                }
+                            }
+                            .font(.omlxMono(DesignTokens.FontSize.callout))
+                        }
+                        .toggleStyle(.checkbox)
+                        .disabled(checkpoint.files.isEmpty)
+                    }
+                }
+                .padding(20)
+            }
+        } else if files.isEmpty {
             emptyStateView(
                 symbol: "doc.text.below.ecg",
                 message: String(localized: "downloads.card.files.empty",
@@ -486,7 +519,10 @@ struct ModelCardSheet: View {
     }
 
     private func selectedFiles(_ dto: ModelCardDTO) -> [ModelCardFile] {
-        (dto.files ?? []).filter(isSelected)
+        if let checkpoints = dto.checkpoints, !checkpoints.isEmpty {
+            return (dto.files ?? []).filter { selected.contains($0.name) }
+        }
+        return (dto.files ?? []).filter(isSelected)
     }
 
     private func fitsDisk(_ bytes: Int64, _ dto: ModelCardDTO) -> Bool {
@@ -740,7 +776,7 @@ struct ModelCardSheet: View {
             case .modelScope:
                 dto = try await client.getMSModelCard(modelId: target.repoId)
             }
-            selected = Set((dto.files ?? [])
+            selected = Set(dto.checkpoints?.isEmpty == false ? [] : (dto.files ?? [])
                 .filter { ($0.preselected == true || $0.outdated == true) && $0.local != true }
                 .map(\.name))
             state = .loaded(dto)

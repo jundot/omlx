@@ -47,6 +47,8 @@ struct ModelCardDTO: Decodable, Equatable, Sendable {
     /// admin's behavior (MS repos are usually opaque sharded blobs).
     let files: [ModelCardFile]?
 
+    let checkpoints: [ModelCardCheckpoint]?
+
     /// Free-form tag strings from the upstream API. Drives the Tags tab
     /// for both sources.
     let tags: [String]?
@@ -87,6 +89,14 @@ struct ModelCardFile: Decodable, Equatable, Sendable, Identifiable {
     let local: Bool?
     /// In the model folder but changed on the Hub.
     let outdated: Bool?
+
+    var id: String { name }
+}
+
+struct ModelCardCheckpoint: Decodable, Equatable, Sendable, Identifiable {
+    let name: String
+    let files: [String]
+    let downloadSize: Int64
 
     var id: String { name }
 }

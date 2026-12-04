@@ -42,6 +42,7 @@ from omlx.admin.hf_downloader import (
     _sum_safetensors_blob_bytes,
 )
 from omlx.engine_pool import EnginePool
+from omlx.model_discovery import discover_models
 
 # huggingface_hub 2.x sends requests through httpx2 instead of httpx.
 hub_httpx = importlib.import_module(
@@ -1523,6 +1524,45 @@ class TestHFDownloaderRoutes:
             routes_module._get_settings_manager = orig_mgr
             routes_module._hf_downloader = orig_downloader
             await downloader.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_delete_one_checkpoint_from_a_repository_bundle(self, tmp_path):
+        repo = tmp_path / "owner" / "bundle"
+        names = ["owner--bundle--12GB", "owner--bundle--16GB"]
+        for variant in ("12GB", "16GB"):
+            _write(repo / variant / "model.safetensors", 128)
+            (repo / variant / "config.json").write_text('{"model_type": "llama"}')
+        _write(repo / "broken" / "model.safetensors", 128)
+        _write(repo / "README.md", 64)
+
+        with (
+            patch.object(
+                admin_routes,
+                "_get_global_settings",
+                return_value=SimpleNamespace(
+                    get_effective_model_dirs=lambda: [tmp_path]
+                ),
+            ),
+            patch.object(admin_routes, "_get_engine_pool", return_value=None),
+            patch.object(admin_routes, "_hf_downloader", None),
+        ):
+            assert {
+                name: model.model_path
+                for name, model in discover_models(tmp_path).items()
+            } == {
+                names[0]: str(repo / "12GB"),
+                names[1]: str(repo / "16GB"),
+            }
+            rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
+            assert [(row["name"], row["display_name"]) for row in rows] == [
+                (names[0], "owner/bundle/12GB"),
+                (names[1], "owner/bundle/16GB"),
+            ]
+            await admin_routes.delete_hf_model(names[0], is_admin=True)
+            assert list(discover_models(tmp_path)) == [names[1]]
+            assert not (repo / "12GB").exists()
+            assert (repo / "16GB" / "model.safetensors").stat().st_size == 128
+            assert (repo / "README.md").is_file()
 
     @pytest.mark.asyncio
     async def test_delete_model_organized_drops_empty_org_folder(self, tmp_path):
@@ -4874,7 +4914,9 @@ class TestModelUpdates:
         hf_downloader_mod._describe_repo_files(
             files, local_dir, hf_downloader_mod._remote_etags(siblings)
         )
-        return files, hf_downloader_mod._update_files(files, local_dir)
+        return files, hf_downloader_mod._update_files(
+            files, local_dir, hf_downloader_mod._safetensors_checkpoints(files)
+        )
 
     def test_changed_and_missing_required_files_are_the_update(self, model_dir):
         repo_dir = model_dir / "owner" / "model"
@@ -4911,6 +4953,49 @@ class TestModelUpdates:
             "tokenizer.json",
             "chat_template.jinja",
         }
+
+    @pytest.mark.asyncio
+    async def test_bundle_offers_each_checkpoint_and_updates_only_installed_files(
+        self, tmp_path
+    ):
+        repo = tmp_path / "owner" / "bundle"
+        names = [
+            "README.md",
+            "12GB/config.json",
+            "12GB/model.safetensors",
+            "12GB/tokenizer.json",
+            "16GB/config.json",
+            "16GB/model-00001-of-00002.safetensors",
+            "16GB/model-00002-of-00002.safetensors",
+            "16GB/model.safetensors.index.json",
+        ]
+        info = MagicMock(siblings=[_remote(name, 100, "new") for name in names])
+        downloader = HFDownloader(model_dir=str(tmp_path))
+
+        with (
+            patch("omlx.admin.hf_downloader.HfApi") as api_cls,
+            patch("omlx.admin.hf_downloader.hf_hub_download", side_effect=OSError),
+        ):
+            api_cls.return_value.model_info.return_value = info
+            fresh = await HFDownloader.get_model_info("owner/bundle", local_dir=repo)
+            for name in names[1:4]:
+                _write(repo / name, 100)
+                write_download_metadata(
+                    repo, name, _OLD_COMMIT, "old" if name == names[1] else "new"
+                )
+            partial = await HFDownloader.get_model_info("owner/bundle", local_dir=repo)
+            updates = await downloader.check_updates(["owner/bundle"])
+
+        assert fresh["checkpoints"] == [
+            {"name": "12GB", "files": names[1:4], "download_size": 300},
+            {"name": "16GB", "files": names[4:], "download_size": 400},
+        ]
+        assert partial["checkpoints"] == [
+            {"name": "12GB", "files": [names[1]], "download_size": 100},
+            {"name": "16GB", "files": names[4:], "download_size": 400},
+        ]
+        assert partial["update_files"] == [names[1]]
+        assert updates["updates"] == {"owner/bundle": {"files": 1, "size": 100}}
 
     def test_card_edit_fresh_or_unrecorded_folder_is_not_an_update(self, model_dir):
         siblings = [

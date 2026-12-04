@@ -9568,7 +9568,7 @@
             // A selection starts from what "download all" fetches (nothing for GGUF repos) and changed local files.
             resetHfSelection() {
                 const picked = {};
-                for (const file of this.hfModelDetail?.files || []) {
+                for (const file of this.hfModelDetail.checkpoints?.length ? [] : this.hfModelDetail.files) {
                     if ((file.preselected || file.outdated) && !file.local) picked[file.name] = true;
                 }
                 this.hfSelectedFiles = picked;
@@ -9579,7 +9579,10 @@
             },
 
             isHfFileSelected(file) {
-                return !file.local && (file.required || !!this.hfSelectedFiles[file.name]);
+                return !file.local && (
+                    !!this.hfSelectedFiles[file.name] ||
+                    (file.required && !this.hfModelDetail.checkpoints?.length)
+                );
             },
 
             // A split GGUF's parts toggle together; a GGUF brings its vision projector.
@@ -9594,6 +9597,12 @@
                 }
                 const projector = on && file.mmproj && files.find(f => f.name === file.mmproj);
                 if (projector && !projector.local) picked[projector.name] = true;
+                this.hfSelectedFiles = picked;
+            },
+
+            toggleHfCheckpoint(checkpoint, selected) {
+                const picked = { ...this.hfSelectedFiles };
+                for (const name of checkpoint.files) picked[name] = selected;
                 this.hfSelectedFiles = picked;
             },
 

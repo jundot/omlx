@@ -77,6 +77,7 @@ from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
+    iter_repo_checkpoints,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -8892,6 +8893,11 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                         _add_model(
                             child, child.name, repo_id=f"{subdir.name}/{child.name}"
                         )
+                    else:
+                        for model_id, variant in iter_repo_checkpoints(child):
+                            _add_model(
+                                variant, model_id, repo_id=f"{subdir.name}/{child.name}"
+                            )
 
     # One row per GGUF model, as discovery found them. No repo_id: a repo
     # holds several GGUFs, so one of them does not make the repo downloaded.
@@ -8978,6 +8984,7 @@ async def delete_hf_model(
     # Search the discovery directories in flat, HF cache and org-folder layouts
     model_path = None
     parent_model_dir = None
+    download_dir = None
     for model_dir in model_dirs:
         if not model_dir.exists():
             continue
@@ -9009,6 +9016,26 @@ async def delete_hf_model(
                 model_path = candidate
                 parent_model_dir = model_dir
                 break
+            for repo in subdir.iterdir():
+                if (
+                    not repo.is_dir()
+                    or repo.name.startswith(".")
+                    or _is_listed_model_folder(repo)
+                ):
+                    continue
+                prefix = f"{subdir.name}--{repo.name}--"
+                if not model_name.startswith(prefix):
+                    continue
+                for variant_id, variant in iter_repo_checkpoints(repo):
+                    if variant_id == model_name:
+                        model_path = variant
+                        parent_model_dir = model_dir
+                        download_dir = repo
+                        break
+                if model_path is not None:
+                    break
+            if model_path is not None:
+                break
         if model_path is not None:
             break
 
@@ -9028,7 +9055,7 @@ async def delete_hf_model(
 
     # A download still writing here would recreate the tree.
     if _hf_downloader is not None:
-        await _hf_downloader.cancel_download_for_dir(model_path)
+        await _hf_downloader.cancel_download_for_dir(download_dir or model_path)
 
     # Unload model if loaded
     if engine_pool is not None:

@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -1505,6 +1506,23 @@ def _is_readable_dir(path: Path, context: str) -> bool:
         return False
 
 
+CHECKPOINT_AUXILIARY_DIRS = frozenset({"original", "onnx", "openvino", "coreml"})
+
+
+def iter_repo_checkpoints(repo: Path) -> Iterator[tuple[str, Path]]:
+    """Find standalone safetensors checkpoints inside a local Hub bundle."""
+    for variant in _iter_readable_entries(repo, "model repository"):
+        if (
+            variant.name.startswith(".")
+            or variant.name.lower() in CHECKPOINT_AUXILIARY_DIRS
+            or not _is_readable_dir(variant, "model variant")
+            or not _is_model_dir(variant)
+        ):
+            continue
+        if any(weight.is_file() for weight in variant.glob("*.safetensors")):
+            yield f"{repo.parent.name}--{repo.name}--{variant.name}", variant
+
+
 def _decode_hf_cache_model_id(path: Path) -> tuple[str, str] | None:
     """Decode models--org--repo into (route_safe_id, repo_id)."""
     name = path.name
@@ -2035,7 +2053,7 @@ def model_display_name(
 
         parts = rel.parts
         if len(parts) >= 2:
-            return f"{parts[0]}/{parts[1]}"
+            return "/".join(parts)
         return model_id
 
     return model_id
@@ -2084,6 +2102,8 @@ def discover_models(
 
     If a first-level subdirectory has config.json, it's treated as a model.
     Otherwise, its children are scanned for models (organization folder).
+    A repository folder may contain standalone safetensors checkpoints, each
+    with its own config and weights.
     A folder of GGUF files registers one model per GGUF, each backed by a
     folder generated under ``gguf_root`` (see omlx/gguf.py).
 
@@ -2170,6 +2190,10 @@ def discover_models(
                 elif _is_model_dir(child):
                     has_children = True
                     _register_model(models, child, child.name)
+                else:
+                    for model_id, variant in iter_repo_checkpoints(child):
+                        has_children = True
+                        _register_model(models, variant, model_id)
 
             if not has_children:
                 logger.debug(
