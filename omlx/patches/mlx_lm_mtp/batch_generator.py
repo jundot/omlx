@@ -4001,7 +4001,12 @@ def _feed_next_main_to_standard(
         )
         if drafter is not None:
             drafter.observe(gen_batch.uids, captured)
-        if retain_head and state.chain and state.head_history_primed:
+        if (
+            retain_head
+            and state.chain
+            and state.head_history_primed
+            and _dspark_host(gen_batch.model) is None
+        ):
             if not state.head_clone:
                 _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
             _prompt_priming.retain_parked_head_history(
