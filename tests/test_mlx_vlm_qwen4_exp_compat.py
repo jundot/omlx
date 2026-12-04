@@ -22,6 +22,7 @@ from transformers import PreTrainedTokenizerFast
 
 from omlx import memory_monitor
 from omlx.engine.vlm import (
+    _apply_template_thinking_mode,
     _force_qwen4_exp_sanitize_on_load,
     _splice_media_token_ids,
     _strip_vision_config_if_orphaned,
@@ -34,6 +35,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     qwen4_exp_residency_estimate,
 )
+from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
@@ -175,6 +177,53 @@ def test_segment_chat_takes_ids_from_a_compat_tokenizer():
     prompt = processor.apply_chat_template([{"role": "user", "content": "hi"}])
 
     assert prompt.token_ids == (0, 2, 4, 1, 0, 3)
+
+
+def test_qwen4_moe_thinking_mode_resolves_aliases_and_conflicts():
+    valid = ("off", "low", "high", "xhigh")
+
+    class _StrictQwen4Target:
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            enable_thinking=None,
+            reasoning_effort=None,
+            **kwargs,
+        ):
+            if reasoning_effort is not None and reasoning_effort not in valid:
+                raise ValueError(f"unsupported reasoning_effort: {reasoning_effort!r}")
+            if enable_thinking is True and reasoning_effort == "off":
+                raise ValueError("conflict thinking settings")
+            if enable_thinking is False and reasoning_effort in ("low", "high", "xhigh"):
+                raise ValueError("conflict thinking settings")
+            if reasoning_effort is not None:
+                return reasoning_effort
+            return "off" if enable_thinking is False else "high"
+
+    target = _StrictQwen4Target()
+    messages = [{"role": "user", "content": "hi"}]
+    cases = (
+        ({}, "high"),
+        ({"enable_thinking": False}, "off"),
+        ({"enable_thinking": True}, "high"),
+        ({"reasoning_effort": "none"}, "off"),
+        ({"reasoning_effort": "off", "enable_thinking": True}, "off"),
+        ({"reasoning_effort": "high", "enable_thinking": False}, "high"),
+        ({"reasoning_effort": "low", "enable_thinking": False}, "low"),
+        ({"reasoning_effort": "minimal"}, "low"),
+        ({"reasoning_effort": "medium"}, "high"),
+        ({"reasoning_effort": "max"}, "xhigh"),
+        ({"reasoning_effort": "maximum"}, "xhigh"),
+        ({"reasoning_effort": None, "enable_thinking": False}, "off"),
+    )
+    for raw_kwargs, expected in cases:
+        kwargs = dict(raw_kwargs)
+        _apply_template_thinking_mode("qwen4_moe", kwargs)
+        actual = apply_chat_template_with_reasoning_effort_fallback(
+            target, messages, kwargs
+        )
+        assert actual == expected, (raw_kwargs, kwargs, actual)
 
 
 def test_media_markers_expand_in_token_space():
