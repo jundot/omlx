@@ -387,7 +387,13 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         drafter is not None
         and captured is not None
         and callable(getattr(drafter, "predraft_batch", None))
-        and not getattr(drafter, "context_copy", False)
+        and (
+            not getattr(drafter, "context_copy", False)
+            or (
+                not getattr(batch.model, "_omlx_mtp_commit_align", 0)
+                and not any(state.copy_drafts for _, _, state in rows)
+            )
+        )
     )
     if depth > 0 and all(
         bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
