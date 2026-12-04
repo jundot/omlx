@@ -244,7 +244,6 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "num_experts": 256,
         "num_experts_per_tok": 6,
     },
-    # Its GGUFs use Flash-Next's qwen4exp architecture.
     _QWEN4_FAMILY: {
         "model_type": frozenset({"qwen4_moe_text", "qwen4_exp_text"}),
         "max_position_embeddings": _QWEN4_CONTEXT,
@@ -515,9 +514,11 @@ def splash_family(config: dict) -> str | None:
         return None
     for name, signature in SPLASH_FAMILIES.items():
         if all(
-            text.get(key) in value
-            if isinstance(value, frozenset)
-            else text.get(key) == value
+            (
+                text.get(key) in value
+                if isinstance(value, frozenset)
+                else text.get(key) == value
+            )
             for key, value in signature.items()
             if key != "num_experts"
         ):
@@ -631,7 +632,6 @@ def _is_splash_draft(draft: dict, text: dict) -> bool:
     if text.get("model_type") == _INKLING2_TEXT_TYPE:
         target_layers = _INKLING2_LAYER_VISITS
     elif splash_family({"text_config": text}) == _QWEN4_FAMILY:
-        # RadixArk's draft names no target layer count.
         target_layers = None
     return (
         "DFlash2DraftModel" in architectures
