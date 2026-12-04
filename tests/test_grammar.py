@@ -30,6 +30,7 @@ from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.server import (
     _compile_bare_grammar,
+    _compile_grammar_for_request,
     _compile_with_structural_tag,
     _grammar_reasoning_parser,
     _patch_output_format,
@@ -1372,6 +1373,55 @@ class TestGrammarThinkingBudget:
                 _BUDGET_VOCAB, xgr.VocabType.RAW, stop_token_ids=[_BUDGET_STOP]
             )
         )
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {},
+            {
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"],
+                "additionalProperties": False,
+            },
+        ],
+    )
+    @pytest.mark.parametrize(
+        "kwargs, thinks",
+        [
+            ({}, True),
+            ({"enable_thinking": True, "reasoning_effort": "high"}, True),
+            ({"enable_thinking": False}, False),
+            ({"reasoning_effort": "off"}, False),
+        ],
+    )
+    def test_qwen4_json_preserves_reasoning(self, compiler, schema, kwargs, thinks):
+        engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
+        response_format = (
+            {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
+            if schema
+            else {"type": "json_object"}
+        )
+        parser = _grammar_reasoning_parser(engine, None)
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format=response_format,
+            chat_template_kwargs=kwargs,
+            reasoning_parser=parser,
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        if thinks:
+            assert matcher.accept_string("Check the arithmetic.")
+            assert matcher.accept_token(_THINK_END)
+            assert matcher.accept_string("\n\n")
+        assert not matcher.accept_string("not JSON")
+        assert matcher.accept_string('{"n":')
+        if schema:
+            assert not matcher.accept_string('"wrong type"')
+        assert matcher.accept_string("791}")
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+        assert getattr(compiled, "_omlx_has_thinking_phase", False) is thinks
 
     @pytest.mark.parametrize(
         "fmt, expected",

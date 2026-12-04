@@ -5939,6 +5939,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "harmony"
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
+    if reasoning_parser is None and engine.model_type == "qwen4_moe":
+        return "qwen_3_5"
     return reasoning_parser
 
 
@@ -5964,7 +5966,10 @@ def _compile_with_structural_tag(
     if reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
     else:
-        reasoning = ct_kwargs.get("enable_thinking") is not False
+        reasoning = (
+            ct_kwargs.get("enable_thinking") is not False
+            and ct_kwargs.get("reasoning_effort") != "off"
+        )
     tag = xgr.get_builtin_structural_tag(reasoning_parser, reasoning=reasoning)
     tag_dict = tag.model_dump()
     _allow_reasoning_opener(tag_dict)
