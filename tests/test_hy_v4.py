@@ -661,6 +661,31 @@ def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
     assert len(drafts) > 2
 
 
+def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
+    """Each cycle extracts a row for its verify forward, in a buffer of one size.
+
+    MLX's pool reuses a released buffer only at the same size, so a row that
+    regrows to a new width every cycle leaves each old buffer in the pool.
+    768 is the ladder capacity of a row shorter than one 256-column step.
+    """
+    from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+    assert apply_mlx_lm_mtp_patch()
+    model = _quantized_model("flash", None, dfly=True, calm=True, dtype=mx.float32)
+    widths = []
+    verify = bg._run_verify_cycle
+
+    def tracked(row, state):
+        verify(row, state)
+        widths.append(row.prompt_cache[0].caches[0].keys.shape[2])
+
+    monkeypatch.setattr(bg, "_run_verify_cycle", tracked)
+    _generate(model, [_ids(11, n=26), _ids(12, n=19)], 10, use_mtp=True)
+    assert len(widths) > 4
+    assert set(widths) == {768}
+
+
 def _checkpoint(path, cfg, model):
     """Save a tiny model as an oMLX-layout BF16 checkpoint."""
     weights = {

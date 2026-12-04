@@ -20,6 +20,7 @@ except ImportError:
     vlm_cache = None
     SpeculativeCacheTransaction = ()
 
+from ..vlm_batch_kv_capacity import reserve_append_room
 from . import batch_generator as bg
 from . import batched_head
 
@@ -264,6 +265,7 @@ def advance(batch, batch_state):
             continue
         row = bg._make_row_batch(batch, index, state=state)
         if not state.chain or _independent_verify(batch.model):
+            reserve_append_room(row.prompt_cache)
             bg._set_singleton_mrope_delta(row)
             bg._run_verify_cycle(row, state)
             replacements[index] = row.prompt_cache
