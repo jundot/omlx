@@ -415,6 +415,7 @@ final class AppUpdater {
         // macOS: hdiutil is deprecated in 27; diskutil image attach exists since 13
         let mountDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("omlx-mount-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
         let result = try UpdateInstaller.runProcess(
             "/usr/sbin/diskutil",
             arguments: ["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mountDir.path, dmg.path]
