@@ -1480,7 +1480,7 @@ private struct EnginePage<Content: View, Live: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             if !vm.effectiveExternalEngine.isEmpty {
                 HintLine(text: String(localized: "settings.advanced.external_engine.section_note",
-                                      defaultValue: "These settings do not apply while an external engine serves this model.",
+                                      defaultValue: "Disabled settings do not apply while an external engine serves this model.",
                                       comment: "Note above MLX-only settings while an external engine serves the model"),
                          icon: "exclamationmark.triangle")
                     .padding(.horizontal, 28)

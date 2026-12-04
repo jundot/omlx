@@ -38495,25 +38495,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Diese Einstellungen gelten nicht, solange eine externe Engine dieses Modell ausführt."
+            "value" : "Deaktivierte Einstellungen gelten nicht, solange eine externe Engine dieses Modell ausführt."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "These settings do not apply while an external engine serves this model."
+            "value" : "Disabled settings do not apply while an external engine serves this model."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Queste impostazioni non si applicano finché il modello è eseguito da un motore esterno."
+            "value" : "Le impostazioni disattivate non si applicano finché il modello è eseguito da un motore esterno."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "外部引擎为此模型提供服务时，这些设置不适用。"
+            "value" : "外部引擎为此模型提供服务时，已禁用的设置不适用。"
           }
         }
       }

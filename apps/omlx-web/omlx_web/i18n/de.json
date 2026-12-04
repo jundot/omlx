@@ -1529,7 +1529,7 @@
   "modal.model_settings.external_engine_get_draft": "{repo_id} herunterladen",
   "modal.model_settings.external_engine_select": "Engine",
   "modal.model_settings.external_engine_select_hint": "Splash: Metal-Engine von incoai mit spekulativer DFlash2-Decodierung. Einrichtung unter Einstellungen → Integrationen.",
-  "modal.model_settings.external_engine_section_note": "Diese Einstellungen gelten nicht, solange eine externe Engine dieses Modell ausführt.",
+  "modal.model_settings.external_engine_section_note": "Deaktivierte Einstellungen gelten nicht, solange eine externe Engine dieses Modell ausführt.",
   "modal.model_settings.transformers_engine_hint": "Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first.",
   "modal.model_settings.trust_remote_code": "Remote-Code vertrauen",
   "modal.model_settings.trust_remote_code_hint": "Erlaubt dem Modell-Repository, beim Laden beliebigen Python-Code auszuführen. Nur für vertrauenswürdige Herausgeber aktivieren.",
