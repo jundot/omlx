@@ -253,6 +253,83 @@ def test_embedding_audio_length_must_be_positive():
         admin_routes.ModelSettingsRequest(embedding_audio_max_seconds=0)
 
 
+def _stt_pool() -> tuple[EnginePool, EngineEntry]:
+    """A loaded, idle STT model: the only place these settings are read."""
+    pool, entry = _failed_pool()
+    entry.engine_type = "audio_stt"
+    entry.engine = _idle_engine()
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+    return pool, entry
+
+
+@pytest.mark.asyncio
+async def test_stt_segmentation_is_stored_and_requires_reload():
+    """The parameters are read at engine construction, so a change reloads."""
+    pool, _ = _stt_pool()
+    settings = ModelSettings()
+
+    result = await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            stt_pause_seconds=2.0, stt_min_voiced_seconds=0.1
+        ),
+    )
+
+    assert settings.stt_pause_seconds == 2.0
+    assert settings.stt_min_voiced_seconds == 0.1
+    assert result["requires_reload"] is True
+
+
+@pytest.mark.asyncio
+async def test_resent_stt_segmentation_keeps_loaded_engine():
+    pool, _ = _stt_pool()
+
+    result = await _update_settings(
+        pool,
+        ModelSettings(stt_pause_seconds=2.0),
+        admin_routes.ModelSettingsRequest(stt_pause_seconds=2.0),
+    )
+
+    assert result["requires_reload"] is False
+    pool._unload_engine.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stt_segmentation_never_reloads_a_non_stt_model():
+    """Nothing reads these on an LLM, so a change must not reload it."""
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+
+    result = await _update_settings(
+        pool,
+        ModelSettings(),
+        admin_routes.ModelSettingsRequest(stt_pause_seconds=2.0),
+    )
+
+    assert result["requires_reload"] is False
+    pool._unload_engine.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("stt_quiet_rms", 0),
+        ("stt_quiet_rms", 1.5),
+        ("stt_pause_seconds", -0.1),
+        ("stt_pause_seconds", 31),
+        ("stt_min_voiced_seconds", -1),
+        ("stt_preroll_seconds", -1),
+    ],
+)
+def test_stt_segmentation_bounds_are_enforced(field_name, value):
+    with pytest.raises(ValueError):
+        admin_routes.ModelSettingsRequest(**{field_name: value})
+
+
 @pytest.mark.asyncio
 async def test_unchanged_load_time_setting_keeps_cached_failure():
     pool, entry = _failed_pool()

@@ -125,6 +125,14 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # Memory residency of an embedding model's audio tower; explicit per model.
         "embedding_audio_enabled",
         "embedding_audio_max_seconds",
+        # Realtime STT segmentation is read only by the segmented realtime
+        # backend, which a given model may not use (Whisper streams). Carrying
+        # it to another model is inert at best, and to an LLM it is noise in
+        # the load signature.
+        "stt_quiet_rms",
+        "stt_pause_seconds",
+        "stt_min_voiced_seconds",
+        "stt_preroll_seconds",
     }
 )
 

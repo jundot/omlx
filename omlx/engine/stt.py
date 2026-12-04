@@ -19,6 +19,7 @@ import subprocess
 import threading
 import unicodedata
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, fields
 from typing import Any
 
 import mlx.core as mx
@@ -531,25 +532,73 @@ class _WhisperRealtimeBackend:
         return [text] if text else []
 
 
+@dataclass(frozen=True)
+class SegmentedRealtimeTuning:
+    """Segmentation parameters for :class:`_SegmentedRealtimeBackend`.
+
+    The four speaker-tuning fields are overridable per model through the
+    matching ``ModelSettings`` entry (``stt_<field>``, where None keeps the
+    value below), so the defaults are also the behaviour every existing
+    deployment has. ``frame_seconds`` and ``segment_seconds`` are structural
+    (analysis granularity and the hard cut for models that cannot stream) and
+    no setting exposes them.
+
+    They are tuned for conversational speech at an ordinary pace, and are
+    what limits a speaker who is slow, quiet or unsteady: ``pause_seconds``
+    ends an utterance after 0.7 s without sound, and ``min_voiced_seconds``
+    drops anything shorter than 0.3 s, which is about one short word.
+    """
+
+    quiet_rms: float = 0.01
+    frame_seconds: float = 0.1
+    pause_seconds: float = 0.7
+    min_voiced_seconds: float = 0.3
+    preroll_seconds: float = 0.3
+    segment_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        for name in ("quiet_rms", "frame_seconds", "segment_seconds"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be > 0")
+        for name in ("pause_seconds", "min_voiced_seconds", "preroll_seconds"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0")
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> "SegmentedRealtimeTuning":
+        """Read ``stt_*`` overrides from a per-model settings object.
+
+        ``settings=None`` (or an object without these fields) yields the
+        defaults, so callers that load a model with no settings keep working.
+        """
+        if settings is None:
+            return cls()
+        overrides = {
+            f.name: float(value)
+            for f in fields(cls)
+            if (value := getattr(settings, f"stt_{f.name}", None)) is not None
+        }
+        return cls(**overrides)
+
+
 class _SegmentedRealtimeBackend:
     """Push-input adapter for STT models that only decode complete audio.
 
     Buffered audio is transcribed at each speech pause. Without a pause it
-    is cut at ``SEGMENT_SECONDS`` on a quiet point, like the segmented file
-    stream. All *_sync methods run on the MLX executor; ``feed`` is
+    is cut at ``tuning.segment_seconds`` on a quiet point, like the segmented
+    file stream. All *_sync methods run on the MLX executor; ``feed`` is
     thread-safe and cheap.
     """
 
-    QUIET_RMS = 0.01
-    FRAME_SECONDS = 0.1
-    PAUSE_SECONDS = 0.7
-    MIN_VOICED_SECONDS = 0.3
-    PREROLL_SECONDS = 0.3
-    SEGMENT_SECONDS = 30.0
-
-    def __init__(self, model: Any, language: str | None = None):
+    def __init__(
+        self,
+        model: Any,
+        language: str | None = None,
+        tuning: SegmentedRealtimeTuning | None = None,
+    ):
         self._model = model
         self._language = _normalize_stt_generate_language(model, language)
+        self._tuning = tuning if tuning is not None else SegmentedRealtimeTuning()
         self._pending: list[np.ndarray] = []
         self._lock = threading.Lock()
         self._audio = np.zeros(0, dtype=np.float32)
@@ -567,16 +616,17 @@ class _SegmentedRealtimeBackend:
 
     def _speech_stats(self) -> tuple[float, float]:
         """Return voiced seconds and trailing quiet seconds of the buffer."""
-        frame = int(self.FRAME_SECONDS * REALTIME_SAMPLE_RATE)
+        tune = self._tuning
+        frame = int(tune.frame_seconds * REALTIME_SAMPLE_RATE)
         n = len(self._audio) // frame
         if n == 0:
             return 0.0, 0.0
         frames = self._audio[: n * frame].reshape(n, frame).astype(np.float64)
-        voiced = np.sqrt(np.mean(frames**2, axis=1)) >= self.QUIET_RMS
+        voiced = np.sqrt(np.mean(frames**2, axis=1)) >= tune.quiet_rms
         if not voiced.any():
-            return 0.0, n * self.FRAME_SECONDS
+            return 0.0, n * tune.frame_seconds
         trailing = n - 1 - int(np.flatnonzero(voiced)[-1])
-        return int(voiced.sum()) * self.FRAME_SECONDS, trailing * self.FRAME_SECONDS
+        return int(voiced.sum()) * tune.frame_seconds, trailing * tune.frame_seconds
 
     def _transcribe(self, segments: list[np.ndarray]) -> list[str]:
         kwargs = {"language": self._language} if self._language else {}
@@ -592,30 +642,31 @@ class _SegmentedRealtimeBackend:
 
     def poll_sync(self) -> list[str]:
         self._take()
+        tune = self._tuning
         sr = REALTIME_SAMPLE_RATE
-        if len(self._audio) > self.SEGMENT_SECONDS * sr:
+        if len(self._audio) > tune.segment_seconds * sr:
             *done, self._audio = _split_audio_segments(
-                self._audio, sr, self.SEGMENT_SECONDS
+                self._audio, sr, tune.segment_seconds
             )
             return self._transcribe(done)
         voiced, quiet = self._speech_stats()
-        if voiced and quiet < self.PAUSE_SECONDS:
+        if voiced and quiet < tune.pause_seconds:
             return []
-        if voiced >= self.MIN_VOICED_SECONDS:
+        if voiced >= tune.min_voiced_seconds:
             audio, self._audio = self._audio, self._audio[:0]
             return self._transcribe([audio])
         # Silence or a short click: keep a lead-in for the next onset.
-        self._audio = self._audio[-int(self.PREROLL_SECONDS * sr) :]
+        self._audio = self._audio[-int(tune.preroll_seconds * sr) :]
         return []
 
     def close_sync(self) -> list[str]:
         self._take()
         voiced, _ = self._speech_stats()
-        if voiced < self.MIN_VOICED_SECONDS:
+        if voiced < self._tuning.min_voiced_seconds:
             return []
         return self._transcribe(
             _split_audio_segments(
-                self._audio, REALTIME_SAMPLE_RATE, self.SEGMENT_SECONDS
+                self._audio, REALTIME_SAMPLE_RATE, self._tuning.segment_seconds
             )
         )
 
@@ -706,18 +757,26 @@ class STTEngine(BaseNonStreamingEngine):
     for mlx-audio backends that expose ``generate(..., stream=True)``.
     """
 
-    def __init__(self, model_name: str, **kwargs):
+    def __init__(
+        self,
+        model_name: str,
+        model_settings: Any | None = None,
+        **kwargs,
+    ):
         """
         Initialize the STT engine.
 
         Args:
             model_name: HuggingFace model name or local path
+            model_settings: Per-model ``ModelSettings``. Its ``stt_*`` entries
+                tune realtime segmentation; None keeps the defaults.
             **kwargs: Additional model-specific parameters
         """
         super().__init__()
         self._model_name = model_name
         self._model = None
         self._kwargs = kwargs
+        self._realtime_tuning = SegmentedRealtimeTuning.from_settings(model_settings)
         self._realtime_active = False
 
     @property
@@ -1351,7 +1410,9 @@ class STTEngine(BaseNonStreamingEngine):
             elif hasattr(model, "generate_streaming"):
                 backend = _WhisperRealtimeBackend(model, language=language)
             else:
-                backend = _SegmentedRealtimeBackend(model, language=language)
+                backend = _SegmentedRealtimeBackend(
+                    model, language=language, tuning=self._realtime_tuning
+                )
         except BaseException:
             await self._release_realtime_session(activity_id)
             raise

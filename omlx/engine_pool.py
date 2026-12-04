@@ -1338,6 +1338,15 @@ class EnginePool:
         add("embedding_audio_enabled", audio_active)
         if audio_active:
             add("embedding_audio_max_seconds", data.get("embedding_audio_max_seconds"))
+        # Realtime STT segmentation is read when the STT engine is constructed,
+        # so a change to it on an STT model has to reload. Gated: the same
+        # entries on a model that is not an STT model are inert, and adding
+        # them would reload an LLM for a setting nothing reads.
+        if entry and entry.engine_type == "audio_stt":
+            add("stt_quiet_rms", data.get("stt_quiet_rms"))
+            add("stt_pause_seconds", data.get("stt_pause_seconds"))
+            add("stt_min_voiced_seconds", data.get("stt_min_voiced_seconds"))
+            add("stt_preroll_seconds", data.get("stt_preroll_seconds"))
 
         # Load-time model variants. Dependent fields only matter when their
         # feature is active; stale draft paths or tuning defaults must not
@@ -4516,7 +4525,10 @@ class EnginePool:
                         prefill_eviction_callback=prefill_eviction_callback,
                     )
                 elif entry.engine_type == "audio_stt":
-                    engine = STTEngine(model_name=entry.model_path)
+                    engine = STTEngine(
+                        model_name=entry.model_path,
+                        model_settings=model_settings,
+                    )
                 elif entry.engine_type == "audio_tts":
                     engine = TTSEngine(model_name=entry.model_path)
                 elif entry.engine_type == "audio_sts":

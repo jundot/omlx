@@ -41,6 +41,7 @@ from omlx.engine.realtime_voice import (
 )
 from omlx.engine.stt import (
     RealtimeTranscriptionSession,
+    SegmentedRealtimeTuning,
     STTEngine,
     _SegmentedRealtimeBackend,
     _split_audio_segments,
@@ -303,6 +304,165 @@ class TestSegmentedRealtimeBackend:
         assert backend.poll_sync() == ["part1"]
         assert backend.close_sync() == [" part2"]
         assert 26.9 < model.seconds[0] < 27.2
+
+
+class _FakeSttSettings:
+    """Stand-in for the per-model settings object (only stt_* is read)."""
+
+    def __init__(self, **overrides):
+        for name in (
+            "quiet_rms",
+            "pause_seconds",
+            "min_voiced_seconds",
+            "preroll_seconds",
+        ):
+            setattr(self, f"stt_{name}", overrides.get(name))
+
+
+class TestSegmentedRealtimeTuning:
+    """Per-model segmentation parameters, and that they reach the backend."""
+
+    def test_defaults_are_the_historical_constants(self):
+        tune = SegmentedRealtimeTuning()
+        assert (
+            tune.quiet_rms,
+            tune.frame_seconds,
+            tune.pause_seconds,
+            tune.min_voiced_seconds,
+            tune.preroll_seconds,
+            tune.segment_seconds,
+        ) == (0.01, 0.1, 0.7, 0.3, 0.3, 30.0)
+
+    def test_longer_pause_holds_the_utterance_open(self):
+        audio = np.concatenate([_tone(1.0), _silence(1.0)])
+
+        default = _SegmentedRealtimeBackend(_FakeWholeBufferModel())
+        default.feed(audio)
+        assert default.poll_sync() == ["part1"]
+
+        slow = _SegmentedRealtimeBackend(
+            _FakeWholeBufferModel(),
+            tuning=SegmentedRealtimeTuning(pause_seconds=2.0),
+        )
+        slow.feed(audio)
+        assert slow.poll_sync() == []
+        # Still open: one more second of quiet is not yet the 2 s pause.
+        slow.feed(_silence(1.0))
+        assert slow.poll_sync() == ["part1"]
+
+    def test_lower_min_voiced_keeps_a_short_word(self):
+        audio = np.concatenate([_tone(0.2), _silence(1.0)])
+
+        default = _SegmentedRealtimeBackend(_FakeWholeBufferModel())
+        default.feed(audio)
+        assert default.poll_sync() == []
+
+        permissive = _SegmentedRealtimeBackend(
+            _FakeWholeBufferModel(),
+            tuning=SegmentedRealtimeTuning(min_voiced_seconds=0.1),
+        )
+        permissive.feed(audio)
+        assert permissive.poll_sync() == ["part1"]
+        assert permissive._model.seconds == [pytest.approx(1.2)]
+
+    def test_lower_quiet_rms_hears_a_faint_speaker(self):
+        # RMS of this tone is 0.005/sqrt(2) ~= 0.0035, below the 0.01 default.
+        audio = np.concatenate([_tone(1.0, 0.005), _silence(1.0)])
+
+        default = _SegmentedRealtimeBackend(_FakeWholeBufferModel())
+        default.feed(audio)
+        assert default.poll_sync() == []
+        assert default._model.seconds == []
+
+        sensitive = _SegmentedRealtimeBackend(
+            _FakeWholeBufferModel(),
+            tuning=SegmentedRealtimeTuning(quiet_rms=0.001),
+        )
+        sensitive.feed(audio)
+        assert sensitive.poll_sync() == ["part1"]
+        assert sensitive._model.seconds == [pytest.approx(2.0)]
+
+    def test_preroll_sets_the_lead_in_kept_for_the_next_onset(self):
+        audio = np.concatenate([_silence(5.0), _tone(0.1), _silence(1.0)])
+
+        for preroll, expected in ((0.3, 1.3), (0.6, 1.6)):
+            model = _FakeWholeBufferModel()
+            backend = _SegmentedRealtimeBackend(
+                model, tuning=SegmentedRealtimeTuning(preroll_seconds=preroll)
+            )
+            backend.feed(audio)
+            assert backend.poll_sync() == []
+            assert model.seconds == []
+            backend.feed(_tone(1.0))
+            assert backend.close_sync() == ["part1"]
+            assert model.seconds == [pytest.approx(expected)]
+
+    def test_from_settings_maps_every_tuning_field(self):
+        # Each override is distinct from its default, so a field the mapping
+        # silently drops cannot pass by matching the value it would have
+        # fallen back to.
+        tune = SegmentedRealtimeTuning.from_settings(
+            _FakeSttSettings(
+                quiet_rms=0.001,
+                pause_seconds=2.0,
+                min_voiced_seconds=0.1,
+                preroll_seconds=1.5,
+            )
+        )
+        assert tune.quiet_rms == 0.001
+        assert tune.pause_seconds == 2.0
+        assert tune.min_voiced_seconds == 0.1
+        assert tune.preroll_seconds == 1.5
+
+    def test_from_settings_leaves_an_unset_field_at_its_default(self):
+        tune = SegmentedRealtimeTuning.from_settings(
+            _FakeSttSettings(pause_seconds=2.0, min_voiced_seconds=0.1)
+        )
+        assert tune.pause_seconds == 2.0
+        assert tune.min_voiced_seconds == 0.1
+        assert tune.quiet_rms == 0.01
+        assert tune.preroll_seconds == 0.3
+
+    def test_from_settings_without_settings_returns_defaults(self):
+        assert SegmentedRealtimeTuning.from_settings(None) == (
+            SegmentedRealtimeTuning()
+        )
+        # A settings object predating these fields reads as no overrides.
+        assert SegmentedRealtimeTuning.from_settings(object()) == (
+            SegmentedRealtimeTuning()
+        )
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"quiet_rms": 0.0},
+            {"frame_seconds": 0.0},
+            {"segment_seconds": -1.0},
+            {"pause_seconds": -0.1},
+            {"min_voiced_seconds": -1.0},
+            {"preroll_seconds": -1.0},
+        ],
+    )
+    def test_invalid_values_are_rejected(self, kwargs):
+        with pytest.raises(ValueError):
+            SegmentedRealtimeTuning(**kwargs)
+
+    @pytest.mark.asyncio
+    async def test_engine_passes_model_settings_to_the_session_backend(self):
+        engine = STTEngine("m", model_settings=_FakeSttSettings(pause_seconds=2.0))
+        engine._model = SimpleNamespace(generate=lambda audio, **kw: None)
+
+        session = await engine.create_realtime_session()
+        try:
+            assert isinstance(session._backend, _SegmentedRealtimeBackend)
+            assert session._backend._tuning.pause_seconds == 2.0
+            # Unset entries keep the default rather than becoming None.
+            assert session._backend._tuning.quiet_rms == 0.01
+        finally:
+            await session.release()
+
+    def test_engine_without_settings_uses_default_tuning(self):
+        assert STTEngine("m")._realtime_tuning == SegmentedRealtimeTuning()
 
 
 # ---------------------------------------------------------------------------

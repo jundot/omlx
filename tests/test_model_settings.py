@@ -109,6 +109,19 @@ class TestModelSettings:
         from omlx.model_profiles import EXCLUDED_FROM_PROFILES
         assert "trust_remote_code" in EXCLUDED_FROM_PROFILES
 
+
+    def test_stt_segmentation_excluded_from_profiles(self):
+        """Only the segmented backend reads these; another model is not it."""
+        from omlx.model_profiles import EXCLUDED_FROM_PROFILES
+
+        for name in (
+            "stt_quiet_rms",
+            "stt_pause_seconds",
+            "stt_min_voiced_seconds",
+            "stt_preroll_seconds",
+        ):
+            assert name in EXCLUDED_FROM_PROFILES, name
+
     def test_max_context_window(self):
         """Test max_context_window field."""
         settings = ModelSettings(max_context_window=4096)
