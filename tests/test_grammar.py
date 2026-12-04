@@ -1402,7 +1402,7 @@ class TestGrammarThinkingBudget:
             if schema
             else {"type": "json_object"}
         )
-        parser = _grammar_reasoning_parser(engine, None)
+        parser = _grammar_reasoning_parser(engine, None, kwargs)
         compiled = _compile_grammar_for_request(
             engine,
             response_format=response_format,
