@@ -432,6 +432,37 @@ class TestBinary:
 
 class TestCompatibility:
 
+    def test_qwen4_uses_radixark_draft_and_native_1m_context_on_splash_1_7_6(
+        self, tmp_path, launchers
+    ):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "Qwen4-35B-A3B", text)
+        qwen36 = _write_draft(tmp_path / "Qwen3.6-draft", text)
+        draft = _write_draft(tmp_path / "RadixArk-draft", text)
+        config = json.loads((draft / "config.json").read_text())
+        (draft / "config.json").write_text(
+            json.dumps({**config, "num_target_layers": None})
+        )
+
+        launchers("splash", version="1.7.5")
+        assert resolve_splash_target(model, None, [str(draft)]) == (
+            None,
+            "Qwen4-35B-A3B needs Splash 1.7.6 or later",
+        )
+
+        launchers("splash", version="1.7.6")
+        assert splash_mod.splash_draft_to_download(model, None, [str(qwen36)]) == (
+            "RadixArk/Qwen4-35B-A3B-Dflash2"
+        )
+        target, reason = resolve_splash_target(model, None, [str(qwen36), str(draft)])
+        assert reason == ""
+        assert target.family == "Qwen4-35B-A3B"
+        assert target.draft_path == draft
+        assert target.max_context == target.native_context == 1048576
+
     def test_inkling2_uses_its_loop_draft_on_splash_1_7_3(self, tmp_path, launchers):
         model = _write_model(tmp_path / "Inkling-2-Mini", INKLING2_TEXT)
         wrong = _write_draft(tmp_path / "24-layers", INKLING2_TEXT)
@@ -698,6 +729,51 @@ class TestGguf:
 
         tokenizer = AutoTokenizer.from_pretrained(folder)
         assert tokenizer.encode("123") == [vocab.index("123")]
+
+    def test_qwen4_gguf_resolves_with_a_derived_tokenizer(
+        self, tmp_path, monkeypatch, launchers, write_gguf
+    ):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
+        family = splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"]
+        monkeypatch.setitem(family, "vocab_size", len(vocab))
+        metadata = {
+            key: value
+            for key, value in _qwen38_gguf(vocab).items()
+            if key.startswith("tokenizer.")
+        }
+        metadata["tokenizer.ggml.pre"] = "qwen4"
+        fields = {
+            "block_count": 41,
+            "nextn_predict_layers": 1,
+            "context_length": 1048576,
+            "embedding_length": 2048,
+            "attention.head_count": 16,
+            "attention.head_count_kv": 2,
+            "attention.key_length": 256,
+            "full_attention_interval": 4,
+            "expert_count": 256,
+            "expert_used_count": 8,
+        }
+        metadata.update({f"qwen4exp.{key}": value for key, value in fields.items()})
+        metadata["general.architecture"] = "qwen4exp"
+        source = write_gguf(tmp_path / "models" / "Qwen4-35B-A3B-Q4.gguf", metadata)
+        text = {**family, "model_type": "qwen4_moe_text"}
+        draft = _write_draft(tmp_path / "draft", text)
+        config = json.loads((draft / "config.json").read_text())
+        (draft / "config.json").write_text(
+            json.dumps({**config, "num_target_layers": None})
+        )
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        folder = Path(models[source.stem].model_path)
+        launchers("splash", version="1.7.6")
+        target, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == ""
+        assert target.family == "Qwen4-35B-A3B"
+
+        tokenizer = json.loads((folder / "tokenizer.json").read_text())
+        assert tokenizer["normalizer"] is None
+        assert tokenizer["model"]["ignore_merges"] is True
 
     @pytest.mark.parametrize("layout", ["single", "split", "variant"])
     def test_flash_next_gguf_discovery_draft_and_engine(
