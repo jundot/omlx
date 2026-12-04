@@ -106,6 +106,7 @@ class DFlashDrafter:
         block_size: int,
         source_path: str,
         adaptive: bool = True,
+        confidence_width: bool = False,
         window_size: int | None = None,
         value_scale: float | None = None,
         mask_embedding: mx.array | None = None,
@@ -128,8 +129,9 @@ class DFlashDrafter:
         # Lightning MTP reads this as the maximum draft depth.
         self.depth = self.block_size - 1
         # Adaptive: Lightning MTP's depth controllers choose how many drafts
-        # of each block to verify. Otherwise the whole block is verified.
+        # of each block to verify. Confidence mode picks a prefix at selection.
         self.adaptive = bool(adaptive)
+        self.confidence_width = confidence_width
         attn = model.layers[0].self_attn
         # Laguna drafts with causal block attention; DFlash v1/v2 blocks
         # attend both ways unless the checkpoint says otherwise.
@@ -186,7 +188,9 @@ class DFlashDrafter:
 
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
-        if isinstance(tokens, list):
+        if isinstance(tokens, selection.GreedyPrefix):
+            tokens = tokens.tokens[:, : int(tokens.length.item())]
+        elif isinstance(tokens, list):
             # DSpark keeps one lazy token per position; only the prefix the
             # row's depth controller verifies next is evaluated.
             count = self._proposal_count(state)
@@ -570,7 +574,10 @@ class DFlashDrafter:
             if isinstance(tokens, list):
                 n = self._proposal_count(state)
                 tokens, accept_lps = tokens[:n], accept_lps[:n]
-            to_eval.append(tokens)
+            if isinstance(tokens, selection.GreedyPrefix):
+                to_eval.extend(tokens)
+            else:
+                to_eval.append(tokens)
             to_eval.extend(selection.q_arrays(accept_lps))
         mx.async_eval(*to_eval)
         return True
@@ -938,6 +945,7 @@ class DFlashDrafter:
                 logits,
                 anchors,
                 samplers,
+                confidence_width=self.confidence_width,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
             )

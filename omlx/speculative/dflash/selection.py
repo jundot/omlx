@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import mlx.core as mx
 
@@ -11,6 +12,13 @@ from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.mlx_lm_mtp import batched_head
 from ...utils.sampling import top_k_indices
 from .kernels import select_kernel
+
+
+class GreedyPrefix(NamedTuple):
+    """The selected draft tokens and their on-device verification length."""
+
+    tokens: mx.array
+    length: mx.array
 
 
 def greedy_proposals(logits: mx.array) -> mx.array:
@@ -132,14 +140,16 @@ def select_fused(
     anchors,
     samplers,
     *,
+    confidence_width: bool = False,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
 ) -> list[tuple]:
-    """``select_sampled`` in one launch with sparse q over the candidates."""
+    """Select draft tokens and, for a greedy confidence row, a verify length."""
     batch, length, vocab = logits.shape
     search_logits = (
         logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
     )
+    choose = confidence_width and batch == 1 and samplers[0] is None
     candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     projected = selector.hidden_projection(hidden)
@@ -173,12 +183,14 @@ def select_fused(
             params,
             mx.random.uniform(shape=(batch, length)),
         ],
-        template=[("P", length), ("R", pcb.shape[-1])],
+        template=[("P", length), ("R", pcb.shape[-1]), ("CONFIDENCE", choose)],
         grid=(32 * selector.top_k * batch, 1, 1),
         threadgroup=(32 * selector.top_k, 1, 1),
-        output_shapes=[(batch, length), (batch, length, selector.top_k)],
+        output_shapes=[(batch, length + int(choose)), (batch, length, selector.top_k)],
         output_dtypes=[mx.int32, mx.float32],
     )
+    if choose:
+        return [(GreedyPrefix(tokens[:, :length], tokens[0, length]), [])]
     return [
         (
             tokens[index : index + 1],

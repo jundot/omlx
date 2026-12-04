@@ -449,10 +449,12 @@ class ModelSettings:
         dflash_draft_window_size: Context tokens the drafter attends to
             (None = the draft checkpoint's sliding_window, else 2048).
         dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default).
-        dflash_verify_mode: "adaptive", "dflash" or "off" (None = "adaptive").
+        dflash_verify_mode: "adaptive", "dflash", "confidence" or "off" (None = "adaptive").
             "adaptive" verifies the number of drafts per cycle that the
             Lightning MTP depth controllers pick from measured cost and
-            acceptance; "dflash" and "off" verify the whole block. A stored
+            acceptance. "confidence" selects a prefix using the current draft
+            scores on fused single-row greedy DFlash2 requests. Other requests
+            in this mode, "dflash" and "off" verify the whole block. A stored
             "ddtree" from older versions loads as "adaptive".
         mtp_enabled: Enable native multi-token prediction (mlx-lm PR 990 / PR 15 monkey-patch).
             When True, BatchGenerator uses MTP draft+verify for singleton decode and
@@ -605,7 +607,7 @@ class ModelSettings:
     # None uses the draft checkpoint's sliding_window.
     dflash_draft_window_size: Optional[int] = None
     dflash_block_size: Optional[int] = None
-    dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "off"
+    dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "confidence" | "off"
 
     # Lightning MTP uses the embedded head for single and concurrent requests.
     # Equal-depth rows share target verification when supported by the backbone;

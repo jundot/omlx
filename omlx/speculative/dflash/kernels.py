@@ -88,6 +88,8 @@ _SELECT_SOURCE = """
     float min_p = params[b * 5 + 3];
     float post_softcap = params[b * 5 + 4];
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    float survival = 1.0f, expected = 1.0f, best_rate = 0.0f;
+    int prefix = 1;
     for (int p = 0; p < P; ++p) {
         int row = int(b) * P + p;
         int pred = pred_tg;
@@ -115,6 +117,20 @@ _SELECT_SOURCE = """
             int pick;
             float q = -INFINITY;
             if (temp <= 0.0f) {
+                if constexpr (CONFIDENCE) {
+                    float prob = 1.0f / simd_sum(live ? exp(s - m) : 0.0f);
+                    if (lane == 0) {
+                        // The top-16 score distribution overestimates target acceptance.
+                        // The measured fixed verify cost is about four extra rows.
+                        survival *= prob * prob;
+                        expected += survival;
+                        float rate = expected / (4.0f + float(p + 1));
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            prefix = p + 1;
+                        }
+                    }
+                }
                 pick = simd_min((live && s == m) ? int(lane) : C);
             } else {
                 float lp = s - m - log(simd_sum(live ? exp(s - m) : 0.0f));
@@ -157,11 +173,15 @@ _SELECT_SOURCE = """
                 logq[row * C + int(lane)] = q;
             if (lane == 0) {
                 int token = cand[row * C + pick];
-                tokens[row] = token;
+                tokens[row + (CONFIDENCE ? int(b) : 0)] = token;
                 pred_tg = token;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if constexpr (CONFIDENCE) {
+        if (sg == 0 && lane == 0)
+            tokens[b * (P + 1) + P] = prefix;
     }
 """
 _SELECT_KERNEL = None

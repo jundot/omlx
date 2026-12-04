@@ -929,6 +929,37 @@ def test_fused_selector_matches_candidate_sampling():
                 previous = tokens[position]
 
 
+@pytest.mark.parametrize(("sharp_rows", "expected"), [(0, 1), (3, 3), (7, 7)])
+def test_confidence_width_commits_a_prefix_of_the_same_greedy_proposals(sharp_rows, expected):
+    length, vocab, hidden = 7, 64, 32
+    selector = _Selector(vocab, 32, hidden)
+    states = mx.zeros((1, length, hidden))
+    logits = mx.zeros((1, length, vocab))
+    logits[:, :sharp_rows, 7] = 30
+    args = (selector, states, logits, mx.array([1]), [None])
+    full, _ = selection.select_fused(*args)[0]
+    prefix, accept = selection.select_fused(*args, confidence_width=True)[0]
+    assert prefix.length.item() == expected
+    state = SimpleNamespace()
+    _tiny_drafter()._commit_proposals(state, prefix, accept)
+    assert state.drafts.tolist() == full[0, :expected].tolist()
+    assert state.draft_lps == state.draft_accept_lps == []
+
+
+def test_confidence_width_keeps_sampled_and_batched_proposals_at_full_length():
+    from omlx.utils.sampling import make_sampler
+
+    selector = _Selector(64, 32, 32)
+    for samplers in ([make_sampler(temp=1.0)], [None, None]):
+        batch = len(samplers)
+        rows = selection.select_fused(
+            selector, mx.zeros((batch, 7, 32)), mx.zeros((batch, 7, 64)),
+            mx.zeros((batch,), dtype=mx.int32), samplers, confidence_width=True,
+        )
+        for tokens, _ in rows:
+            assert tokens.shape == (1, 7)
+
+
 def test_conv_kernel_matches_grouped_dynamic_convolve():
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import (
         GroupedDynamicCausalConv,
@@ -967,6 +998,7 @@ def test_verify_mode_selects_adaptive_depth():
     assert dd.resolve_verify_mode(None) is True
     assert dd.resolve_verify_mode("adaptive") is True
     assert dd.resolve_verify_mode("dflash") is False
+    assert dd.resolve_verify_mode("confidence") is False
     assert dd.resolve_verify_mode("off") is False
     with pytest.raises(ValueError):
         dd.resolve_verify_mode("tree")

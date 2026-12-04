@@ -92,10 +92,10 @@ def resolve_block_size(
 
 
 def resolve_verify_mode(mode: str | None) -> bool:
-    """Whether ``dflash_verify_mode`` lets the verified part of a block adapt."""
+    """Whether to use the throughput-based adaptive depth controller."""
     if mode in (None, "adaptive"):
         return True
-    if mode in ("dflash", "off"):
+    if mode in ("dflash", "confidence", "off"):
         return False
     raise ValueError(f"unknown dflash_verify_mode {mode!r}")
 
@@ -353,6 +353,7 @@ def load_dflash_drafter(
         block_size=block,
         source_path=path,
         adaptive=adaptive,
+        confidence_width=verify_mode == "confidence",
         window_size=window_size,
         value_scale=dflash_cfg.get("attention_value_scale"),
         mask_embedding=mask_embedding,
@@ -363,11 +364,12 @@ def load_dflash_drafter(
         drafter.context_copy = True
         drafter.wide_after_one_window = True
     logger.info(
-        "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
+        "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s confidence_width=%s target_layers=%s",
         path,
         drafter.kind,
         block,
         drafter.adaptive,
+        drafter.confidence_width,
         drafter.target_layer_ids,
     )
     return drafter
