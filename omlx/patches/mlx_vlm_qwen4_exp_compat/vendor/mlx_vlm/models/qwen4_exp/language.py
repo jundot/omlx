@@ -2992,6 +2992,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Whether ``_fused_prologue`` runs these rows: the grouped projection
         launch takes the four projections and ``prep_qk`` this layout."""
         projs = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+        if not (
+            position_ids is None
+            or tuple(position_ids.shape) in ((1, x.shape[1]), (3, 1, x.shape[1]))
+        ):
+            return False
         if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
             return False
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
@@ -3004,11 +3009,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
                 is not None
             )
-        return all(
-            type(proj) is nn.Linear
-            and proj.weight.dtype == x.dtype
-            and "bias" not in proj
-            for proj in projs
+        k = int(x.shape[-1])
+        return (
+            x.dtype in (mx.bfloat16, mx.float16)
+            and k >= 128
+            and k % 128 == 0
+            and mx.default_device() == mx.gpu
+            and all(
+                type(proj) is nn.Linear
+                and proj.weight.dtype == x.dtype
+                and "bias" not in proj
+                and 4 <= int(proj.weight.shape[0])
+                and k < 16 * int(proj.weight.shape[0])
+                for proj in projs
+            )
         )
 
     def _fused_prologue(self, x: mx.array, past: int, position_ids: Optional[mx.array]):

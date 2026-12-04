@@ -382,14 +382,17 @@ def _apply_qwen4_moe_reasoning_mode(
     if model_type != "qwen4_moe":
         return
     effort = template_kwargs.get("reasoning_effort")
-    if effort is None:
+    if not isinstance(effort, str):
         return
-    # Qwen4ChatEncoder rejects enable_thinking alongside a differing reasoning_effort.
-    template_kwargs.pop("enable_thinking", None)
-    if isinstance(effort, str):
-        mapped = _QWEN4_MOE_EFFORT_ALIASES.get(effort.strip().lower())
-        if mapped is not None:
-            template_kwargs["reasoning_effort"] = mapped
+    normalized = effort.strip().lower()
+    if not normalized:
+        template_kwargs.pop("reasoning_effort", None)
+        return
+    mapped = _QWEN4_MOE_EFFORT_ALIASES.get(normalized)
+    if mapped is not None:
+        # Qwen4ChatEncoder rejects enable_thinking alongside a differing reasoning_effort.
+        template_kwargs.pop("enable_thinking", None)
+        template_kwargs["reasoning_effort"] = mapped
 
 
 def _apply_template_thinking_mode(

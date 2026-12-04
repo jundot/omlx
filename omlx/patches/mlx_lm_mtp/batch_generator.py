@@ -1876,7 +1876,12 @@ def _dense_rescore(h_row: Any, head: Any, ids: Any, w_view: Any) -> Any:
 
     global _DENSE_RESCORE_KERNEL
     flat_ids = ids.reshape(-1)
-    if w_view is None or head.weight.shape[1] % 128 != 0:
+    if (
+        w_view is None
+        or head.weight.shape[1] % 128 != 0
+        or h_row.shape[0] != 1
+        or mx.default_device() != mx.gpu
+    ):
         return (h_row @ head.weight[flat_ids].T).astype(mx.float32)
     if _DENSE_RESCORE_KERNEL is None:
         _DENSE_RESCORE_KERNEL = mx.fast.metal_kernel(

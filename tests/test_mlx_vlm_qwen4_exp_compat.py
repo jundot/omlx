@@ -217,6 +217,9 @@ def test_qwen4_moe_thinking_mode_resolves_aliases_and_conflicts():
         ({"reasoning_effort": "max"}, "xhigh"),
         ({"reasoning_effort": "maximum"}, "xhigh"),
         ({"reasoning_effort": None, "enable_thinking": False}, "off"),
+        ({"reasoning_effort": "", "enable_thinking": False}, "off"),
+        ({"reasoning_effort": "   ", "enable_thinking": False}, "off"),
+        ({"reasoning_effort": "bogus", "enable_thinking": False}, "off"),
     )
     for raw_kwargs, expected in cases:
         kwargs = dict(raw_kwargs)

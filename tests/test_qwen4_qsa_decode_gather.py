@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import threading
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -1725,3 +1726,142 @@ def test_decode_block_selection_reuses_one_kernel_across_tail_lengths(monkeypatc
         _require_selection(actual)
         assert mx.array_equal(actual, _official_mask(scores, key_len)).item()
     assert len(qsa_fast._DECODE_SELECT_VALIDATED) == 1
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_masked_decode_sdpa_rows_concurrent_init_safe(monkeypatch):
+    monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "d")
+    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_DISABLED", False)
+    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_ROWS_KERNELS", None)
+    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_VALIDATED", set())
+
+    rows, past_len, kv_heads, query_heads, head_dim = 2, 1024, 2, 12, 256
+    queries = mx.zeros((1, query_heads, rows, head_dim), dtype=mx.bfloat16)
+    keys = mx.zeros((1, kv_heads, past_len + rows, head_dim), dtype=mx.bfloat16)
+    values = mx.zeros((1, kv_heads, past_len + rows, head_dim), dtype=mx.bfloat16)
+    masks = mx.ones((rows, past_len + rows), dtype=mx.bool_)
+    gate = mx.ones((1, rows, query_heads * head_dim), dtype=mx.bfloat16)
+    mx.eval(queries, keys, values, masks, gate)
+
+    barrier = threading.Barrier(2)
+    real_kernel = mx.fast.metal_kernel
+
+    def synced_kernel(*args, **kwargs):
+        name = kwargs.get("name") or (args[0] if args else "")
+        if name.endswith("_rows_1"):
+            try:
+                barrier.wait(timeout=2)
+            except threading.BrokenBarrierError:
+                pass
+        return real_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", synced_kernel)
+
+    results = [None, None]
+
+    def worker(slot):
+        results[slot] = qsa_fast.masked_decode_sdpa_rows(
+            queries, keys, values, masks, gate, 256**-0.5, past_len
+        )
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert all(not t.is_alive() for t in threads)
+    assert all(r is not None for r in results)
+    assert qsa_fast._DECODE_SDPA_DISABLED is False
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_masked_decode_sdpa_concurrent_init_safe(monkeypatch):
+    monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "d")
+    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_DISABLED", False)
+    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_KERNELS", None)
+    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_VALIDATED", set())
+
+    key_len, kv_heads, query_heads, head_dim = 1024, 2, 12, 256
+    queries = mx.zeros((1, query_heads, 1, head_dim), dtype=mx.bfloat16)
+    keys = mx.zeros((1, kv_heads, key_len, head_dim), dtype=mx.bfloat16)
+    values = mx.zeros((1, kv_heads, key_len, head_dim), dtype=mx.bfloat16)
+    mask = mx.ones((1, 1, 1, key_len), dtype=mx.bool_)
+    mx.eval(queries, keys, values, mask)
+
+    barrier = threading.Barrier(2)
+    real_kernel = mx.fast.metal_kernel
+
+    def synced_kernel(*args, **kwargs):
+        name = kwargs.get("name") or (args[0] if args else "")
+        if name.endswith("sdpa_1"):
+            try:
+                barrier.wait(timeout=2)
+            except threading.BrokenBarrierError:
+                pass
+        return real_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", synced_kernel)
+
+    results = [None, None]
+
+    def worker(slot):
+        results[slot] = qsa_fast.masked_decode_sdpa(
+            queries, keys, values, mask, 256**-0.5
+        )
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert all(not t.is_alive() for t in threads)
+    assert all(r is not None for r in results)
+    assert qsa_fast._DECODE_SDPA_DISABLED is False
+
+
+def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
+    monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "s")
+    assert qsa_fast._two_pass_blocks_rows(8, 1023) is None
+    assert qsa_fast._two_pass_blocks_rows(8, 1024) == 64
+    assert qsa_fast._two_pass_blocks_rows(8, 1025) == 128
+    assert qsa_fast._two_pass_blocks_rows(8, 8192) == 128
+    assert qsa_fast._two_pass_blocks_rows(8, 8193) == 256
+
+    if not mx.metal.is_available():
+        return
+    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_DISABLED", False)
+    rows, kv_heads, query_heads, head_dim = 2, 2, 16, 256
+    scale = head_dim**-0.5
+
+    def call_at(past_len):
+        n_last = past_len + rows
+        mx.random.seed(past_len)
+        q = mx.random.normal((1, query_heads, rows, head_dim)).astype(mx.bfloat16)
+        k = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
+        v = mx.random.normal((1, kv_heads, n_last, head_dim)).astype(mx.bfloat16)
+        masks = mx.ones((rows, n_last), dtype=mx.bool_)
+        gate = mx.sigmoid(
+            mx.random.normal((1, rows, query_heads * head_dim))
+        ).astype(mx.bfloat16)
+        out = qsa_fast.masked_decode_sdpa_rows(q, k, v, masks, gate, scale, past_len)
+        return out, q, k, v, masks, gate
+
+    straddling, *_ = call_at(1023)
+    assert straddling is None
+
+    aligned, q, k, v, masks, gate = call_at(1024)
+    assert aligned is not None
+    refs = []
+    for r in range(rows):
+        nr = 1024 + r + 1
+        row_out = mx.fast.scaled_dot_product_attention(
+            q[:, :, r : r + 1],
+            k[:, :, :nr],
+            v[:, :, :nr],
+            scale=scale,
+            mask=masks[r : r + 1, :nr].reshape(1, 1, 1, nr),
+        )
+        refs.append(row_out.transpose(0, 2, 1, 3).reshape(1, 1, -1))
+    expected = mx.concatenate(refs, axis=1) * gate
+    mx.eval(aligned, expected)
+    assert mx.array_equal(aligned.view(mx.uint16), expected.view(mx.uint16)).item()

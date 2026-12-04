@@ -6884,6 +6884,112 @@ def test_coarse_draft_head_supports_dense_bf16_lm_head_and_greedy():
     assert head.greedy_token(h).item() == mx.argmax(exact).item()
 
 
+def test_dense_rescore_falls_back_on_cpu(monkeypatch):
+    mx.random.seed(12)
+    head = nn.Linear(256, 1 << 16, bias=False)
+    head.weight = head.weight.astype(mx.bfloat16)
+    mx.eval(head.parameters())
+    w_view = bg._leading_row_view(head.weight)
+    assert w_view is not None
+
+    h_row = mx.random.normal((1, 256)).astype(mx.bfloat16)
+    ids = mx.array([[0, 7, 1024, 65535]], dtype=mx.int32)
+    mx.eval(h_row, ids)
+
+    monkeypatch.setattr(bg, "_DENSE_RESCORE_KERNEL", None)
+
+    def _forbid_metal(*args, **kwargs):
+        raise AssertionError("metal_kernel must not be invoked when default device is cpu")
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", _forbid_metal)
+
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        got = bg._dense_rescore(h_row, head, ids, w_view)
+        expected = (h_row @ head.weight[ids.reshape(-1)].T).astype(mx.float32)
+        mx.eval(got, expected)
+    finally:
+        mx.set_default_device(previous_device)
+    assert got.shape == expected.shape == (1, 4)
+    assert mx.array_equal(got, expected).item()
+
+
+def test_dense_rescore_falls_back_on_multi_row():
+    mx.random.seed(13)
+    head = nn.Linear(256, 1 << 16, bias=False)
+    head.weight = head.weight.astype(mx.bfloat16)
+    mx.eval(head.parameters())
+    w_view = bg._leading_row_view(head.weight)
+    assert w_view is not None
+
+    h_rows = mx.random.normal((2, 256)).astype(mx.bfloat16)
+    ids = mx.array([[0, 7, 1024, 65535]], dtype=mx.int32)
+    mx.eval(h_rows, ids)
+
+    got = bg._dense_rescore(h_rows, head, ids, w_view)
+    expected = (h_rows @ head.weight[ids.reshape(-1)].T).astype(mx.float32)
+    mx.eval(got, expected)
+    assert got.shape == expected.shape == (2, 4)
+    assert mx.array_equal(got, expected).item()
+
+
+def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
+    class Mtp(nn.Module):
+        def __call__(self, hidden_states, tokens, embed_tokens, cache):
+            return hidden_states, hidden_states
+
+    class Language(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.model = SimpleNamespace(embed_tokens=None)
+            self.mtp = Mtp()
+            self.lm_head = nn.Linear(256, 1 << 16, bias=False)
+
+        def mtp_forward(self, *args, **kwargs):
+            raise AssertionError("greedy coarse path must not call mtp_forward")
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    mx.random.seed(14)
+    lang = Language()
+    lang.lm_head.weight = lang.lm_head.weight.astype(mx.bfloat16)
+    mx.eval(lang.parameters())
+
+    greedy_calls = []
+    real_greedy = bg._CoarseDraftHead.greedy_token
+
+    def spy_greedy(self, source):
+        tok = real_greedy(self, source)
+        greedy_calls.append(tok)
+        return tok
+
+    monkeypatch.setattr(bg._CoarseDraftHead, "greedy_token", spy_greedy)
+
+    hidden = mx.random.normal((1, 2, 256)).astype(mx.bfloat16)
+    committed = mx.array([1, 2], dtype=mx.uint32)
+    mx.eval(hidden, committed)
+
+    state = bg._MtpState(uid=0, mtp_cache=[], depth=3)
+    gen_batch = SimpleNamespace(
+        model=lang,
+        samplers=[lambda lp: mx.argmax(lp, -1)],
+        logits_processors=None,
+    )
+    bg._chain_next_drafts(gen_batch, state, hidden, committed, None)
+    mx.eval(state.drafts)
+
+    expected_tok = mx.argmax(lang.lm_head(hidden[:, -1, :]).astype(mx.float32)).item()
+    assert len(greedy_calls) == 3
+    assert state.drafts.shape == (3,)
+    assert state.drafts.tolist() == [expected_tok] * 3
+    assert state.draft_accept_lps == []
+    assert state.draft_lps == []
+    assert state.hist_offset == 2
+
+
 def test_batch_park_verdict_outlives_its_cohort():
     """MTP parked at k rows keeps new cohorts of k or more rows parked for what
     is left of the park, until a cohort where MTP holds up clears it."""
