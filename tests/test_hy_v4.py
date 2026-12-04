@@ -662,12 +662,7 @@ def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
 
 
 def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
-    """Each cycle extracts a row for its verify forward, in a buffer of one size.
-
-    MLX's pool reuses a released buffer only at the same size, so a row that
-    regrows to a new width every cycle leaves each old buffer in the pool.
-    768 is the ladder capacity of a row shorter than one 256-column step.
-    """
+    """Each cycle verifies a row in the same ladder-sized buffer of 768 columns."""
     from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
     from omlx.patches.mlx_lm_mtp import batch_generator as bg
 

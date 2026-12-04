@@ -621,11 +621,7 @@ def _own_rows(caches) -> None:
 
 
 def reserve_append_room(caches) -> None:
-    """Move extracted mlx-lm rows into ladder-sized buffers before an append.
-
-    ``extract`` returns such a row at its exact width. A stock append then regrows it
-    to a width no released buffer has, so MLX's pool cannot reuse one.
-    """
+    """Move extracted mlx-lm rows into ladder-sized buffers that MLX's pool can reuse."""
     for c in caches:
         if type(c) is not LMKVCache:
             reserve_append_room(getattr(c, "caches", ()))
