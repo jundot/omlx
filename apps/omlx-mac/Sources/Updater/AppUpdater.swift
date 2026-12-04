@@ -413,7 +413,7 @@ final class AppUpdater {
 
     nonisolated static func mountDMG(at dmg: URL) throws -> URL {
         // macOS: hdiutil is deprecated in 27; diskutil image attach exists since 13
-        // and, unlike hdiutil, needs the mount point to exist.
+        // macOS 26: diskutil image attach needs the --mountPoint directory to exist
         let mountDir = dmg.deletingLastPathComponent().appendingPathComponent("mount", isDirectory: true)
         try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
         let result = try UpdateInstaller.runProcess(
