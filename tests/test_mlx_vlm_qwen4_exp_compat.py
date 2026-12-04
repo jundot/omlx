@@ -39,6 +39,7 @@ from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fall
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+qwen4_model = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
 
 
 def _tiny_config():
@@ -757,6 +758,38 @@ def test_qwen4_exp_sanitize_leaves_ambiguous_rmsnorms_unchanged(caplog):
     for key in target_keys:
         assert mx.array_equal(result[key], weights[key]).item()
     assert "RMSNorm checkpoint centering is ambiguous" in caplog.text
+
+
+def test_qwen4_exp_sanitize_zero_centered_at_exact_ten_percent_vote(caplog):
+    modules = []
+    weights = {}
+    for layer_idx in range(40):
+        path = (
+            f"language_model.model.layers.{layer_idx}."
+            "attn_hyper_connection.hc_norm"
+        )
+        modules.append((path, qwen4_language.Qwen4ExpRMSNorm(4)))
+        residual = 0.6 if layer_idx >= 36 else -0.06
+        weights[f"{path}.weight"] = mx.full((4,), residual, dtype=mx.bfloat16)
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            text_config=SimpleNamespace(
+                tie_word_embeddings=False,
+                num_hidden_layers=0,
+                num_experts=0,
+                ple_layer_ids=(),
+            )
+        ),
+        named_modules=lambda: iter(modules),
+    )
+
+    with caplog.at_level("WARNING"):
+        result = qwen4_model.Model.sanitize(model, dict(weights))
+
+    for key, value in weights.items():
+        assert mx.array_equal(result[key], value).item()
+    assert "RMSNorm checkpoint centering is ambiguous" not in caplog.text
 
 
 def test_qwen4_exp_sanitize_keeps_converted_ple_shared_scale():
