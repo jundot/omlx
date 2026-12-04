@@ -1707,3 +1707,21 @@ def test_batch_gather_rows_below_the_crossover_keep_the_dense_path(monkeypatch):
         pair.attention._gathered_batch_paddings(x, mask, pair.fast, None, None, False)
         is None
     )
+
+
+def test_decode_block_selection_reuses_one_kernel_across_tail_lengths(monkeypatch):
+    monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_VALIDATED", set())
+    blocks = 2080 // RATIO
+    scores = mx.array(_head_scores(blocks, "normal", 7).reshape(1, 4, 1, blocks))
+    for tail in (0, 1, 2, RATIO - 1):
+        key_len = blocks * RATIO + tail
+        actual = qsa_fast.decode_block_selection_mask(
+            scores,
+            head_dim=HEAD_DIM,
+            key_tokens=key_len,
+            compress_ratio=RATIO,
+            block_topk=TOPK,
+        )
+        _require_selection(actual)
+        assert mx.array_equal(actual, _official_mask(scores, key_len)).item()
+    assert len(qsa_fast._DECODE_SELECT_VALIDATED) == 1

@@ -347,7 +347,7 @@ _DECODE_SELECT_MASK_EPILOGUE = r"""
         }
     }
     // The incomplete tail block is always visible.
-    if (tid < TAIL) {
+    if (tid < uint(tail_in[0])) {
         mask[n * R + tid] = true;
     }
 """
@@ -380,10 +380,22 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
         }
         carry += simd_sum(v);
     }
-    if (tid < TAIL) {
+    if (tid < uint(tail_in[0])) {
         tokens[K * R + tid] = int(n * R + tid);
     }
 """
+
+
+_DECODE_SELECT_TAILS: dict[int, mx.array] = {}
+
+
+def _select_tail(tail: int) -> mx.array:
+    arr = _DECODE_SELECT_TAILS.get(tail)
+    if arr is None:
+        arr = mx.array([tail], dtype=mx.int32)
+        mx.eval(arr)
+        _DECODE_SELECT_TAILS[tail] = arr
+    return arr
 
 
 def _decode_block_selection(
@@ -417,7 +429,7 @@ def _decode_block_selection(
         return None
     heads = int(head_scores.shape[1] * head_scores.shape[2])
     output = "tokens" if tokens else "mask"
-    signature = (output, heads, block_topk, compress_ratio, tail, per_thread)
+    signature = (output, heads, block_topk, compress_ratio, per_thread)
     if signature in _DECODE_SELECT_FAILED:
         return None
     try:
@@ -425,7 +437,7 @@ def _decode_block_selection(
         if kernel is None:
             kernel = mx.fast.metal_kernel(
                 name=f"omlx_qwen4_qsa_decode_select_{output}",
-                input_names=["head_scores", "divisor"],
+                input_names=["head_scores", "divisor", "tail_in"],
                 output_names=[output],
                 header=_DECODE_SELECT_HEADER,
                 source=_DECODE_SELECT_SOURCE
@@ -440,12 +452,11 @@ def _decode_block_selection(
             mx.eval(divisor)
             _DECODE_SELECT_DIVISORS[head_dim] = divisor
         result = kernel(
-            inputs=[head_scores, divisor],
+            inputs=[head_scores, divisor, _select_tail(tail)],
             template=[
                 ("H", heads),
                 ("K", block_topk),
                 ("R", compress_ratio),
-                ("TAIL", tail),
                 ("PER", per_thread),
             ],
             grid=(_DECODE_SELECT_THREADS, 1, 1),
