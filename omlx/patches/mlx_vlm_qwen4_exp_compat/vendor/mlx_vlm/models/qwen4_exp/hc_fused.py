@@ -947,6 +947,11 @@ def _down_rps(rows: int) -> int:
     return 1 if rows <= 2 else 2
 
 
+@functools.lru_cache(maxsize=1)
+def _device_name() -> str:
+    return mx.device_info().get("device_name", "")
+
+
 def _up_outputs(rows: int) -> int:
     return 128 if rows > 1 and _gpu_class() == "s" else 32
 
@@ -955,13 +960,21 @@ def _down_row_groups(lowrank: int, inject: bool, rps: int) -> int:
     return lowrank // (8 * rps) + int(inject)
 
 
-def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inject: bool) -> bool:
-    """Whether the two-launch decode kernels apply: four streams, one stored
-    256-element strip per norm/down threadgroup, and each kernel's threadgroup
-    arrays within threadgroup memory."""
-    rps = _down_rps(rows)
+def _decode_v2_tile(
+    rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inject: bool
+) -> tuple[int, int] | None:
+    if (
+        rows in (2, 3)
+        and hidden == 2048
+        and lowrank == 256
+        and up_bits == 8
+        and _device_name() == "Apple M5 Pro"
+    ):
+        rps, up_threads = 4, 256
+    else:
+        rps, up_threads = _down_rps(rows), _V2_UP_THREADS
     chunks = _up_chunks(up_bits, lowrank)
-    return (
+    if (
         _DECODE_V2
         and rows <= _V2_MAX_ROWS
         and hc == 4
@@ -969,11 +982,13 @@ def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inje
         and -(-hidden // 256) <= _down_row_groups(lowrank, inject, rps)
         and hidden * 2 + 32 <= _TG_MEMORY_BYTES
         and lowrank * 2 + _up_outputs(rows) * (chunks + 1) * 4 <= _TG_MEMORY_BYTES
-        and chunks <= _V2_UP_THREADS
-    )
+        and chunks <= up_threads
+    ):
+        return rps, up_threads
+    return None
 
 
-def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject):
+def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject, rps):
     """(written or None, normed, parts): the stream norm (with the pending write)
     and the per-slice down/inject simd sums, parts[row][slice][R + HC], in one launch."""
     width = hc * hidden
@@ -989,7 +1004,6 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
         tensors["biases"],
     ]
     names = ["w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"]
-    rps = _down_rps(rows)
     launch = dict(
         template=[
             ("T", dtype),
@@ -1033,10 +1047,10 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
     return written, normed, parts
 
 
-def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: bool):
+def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: bool, up_threads):
     """(mixed, inj): slice-sum combine and activations, then the up projection and stream mix."""
     chunks = _up_chunks(up.bits, lowrank)
-    threads = chunks * (_V2_UP_THREADS // chunks)
+    threads = chunks * (up_threads // chunks)
     outputs = _up_outputs(rows)
     return _kernel(
         "omlx_qwen4_hc_decode_up",
@@ -1328,13 +1342,14 @@ def fused_forward(module, hyper_input, write=None):
             operands = _write_operands(hyper_input, write, hidden, hc)
             if operands is None:
                 return None
-        v2 = _decode_v2(rows, hc, hidden, lowrank, up.bits, inject is not None)
-        if v2:
+        tile = _decode_v2_tile(rows, hc, hidden, lowrank, up.bits, inject is not None)
+        if tile is not None:
+            rps, up_threads = tile
             written, normed, parts = _kernel_norm_down(
-                module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject
+                module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject, rps
             )
             mixed, injection = _kernel_up_mix(
-                normed, parts, rows, hc, hidden, lowrank, dtype, up, inject is not None
+                normed, parts, rows, hc, hidden, lowrank, dtype, up, inject is not None, up_threads
             )
         else:
             written, normed = (
@@ -1409,7 +1424,7 @@ def fused_forward(module, hyper_input, write=None):
             up.group_size,
             inject.group_size if inject is not None else None,
             write is not None,
-            v2,
+            tile,
         )
         if signature not in _VALIDATED:
             # Metal compilation is lazy. Validate once, without synchronizing
