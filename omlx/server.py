@@ -110,6 +110,7 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
+from .api.grammar import compile_qwen4_grammar
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -5939,6 +5940,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "harmony"
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
+    if reasoning_parser is None and engine.model_type == "qwen4_moe":
+        return "qwen4"
     return reasoning_parser
 
 
@@ -5957,6 +5960,16 @@ def _compile_with_structural_tag(
     import xgrammar as xgr
 
     ct_kwargs = chat_template_kwargs or {}
+    if reasoning_parser == "qwen4":
+        return compile_qwen4_grammar(
+            compiler,
+            fmt,
+            thinking=(
+                ct_kwargs.get("enable_thinking") is not False
+                and ct_kwargs.get("reasoning_effort") != "off"
+            ),
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
