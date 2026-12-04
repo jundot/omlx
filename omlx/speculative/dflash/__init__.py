@@ -266,14 +266,9 @@ def load_dflash_drafter(
     """
     adaptive = resolve_verify_mode(verify_mode)
     language_model = getattr(target_model, "language_model", target_model)
-    bulk_verify = None
-    if verify_mode == "bulk_copy":
-        bulk_verify = getattr(language_model, "verify_prompt_copy", None)
-        if (
-            getattr(language_model, "model_type", None) != "qwen4_moe_text"
-            or bulk_verify is None
-        ):
-            raise ValueError("bulk_copy verification requires a Qwen4 MoE target")
+    bulk_copy = verify_mode == "bulk_copy"
+    if bulk_copy and getattr(language_model, "model_type", None) != "qwen4_moe_text":
+        raise ValueError("bulk_copy verification requires a Qwen4 MoE target")
     inkling2_target = False
     local = None
     config: dict[str, Any] | None = None
@@ -369,7 +364,7 @@ def load_dflash_drafter(
     if getattr(language_model, "model_type", None) == "qwen4_moe_text":
         drafter.context_copy = True
         drafter.wide_after_one_window = True
-        drafter.verify_prompt_copy = bulk_verify
+        drafter.bulk_copy = bulk_copy
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
         path,

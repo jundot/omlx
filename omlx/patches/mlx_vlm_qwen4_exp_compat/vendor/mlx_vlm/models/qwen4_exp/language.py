@@ -5193,8 +5193,8 @@ class LanguageModel(Qwen3_5LanguageModel):
         )
         return mx.where(attention_mask == 0, mx.ones_like(positions), positions), deltas
 
-    def verify_prompt_copy(self, inputs, cache, capture_layer_ids):
-        """Verify a long copied span with causal prefill and commit its accepted prefix."""
+    def verify_prompt_copy(self, inputs, cache, capture_layer_ids, position_ids=None):
+        """Verify a copied span with causal prefill and commit its accepted prefix."""
         forward = super().__call__
         candidate = deepcopy(cache)
         with suppress_capture():
@@ -5203,6 +5203,7 @@ class LanguageModel(Qwen3_5LanguageModel):
                 cache=candidate,
                 return_hidden=True,
                 capture_layer_ids=capture_layer_ids,
+                position_ids=position_ids,
             )
         captured = result.hidden_states[:-1]
 
@@ -5216,6 +5217,7 @@ class LanguageModel(Qwen3_5LanguageModel):
                     cache=cache,
                     return_hidden=True,
                     capture_layer_ids=capture_layer_ids,
+                    position_ids=None if position_ids is None else position_ids[..., :length],
                     skip_logits=True,
                 )
             captured[:] = replay.hidden_states[:-1]
@@ -5246,6 +5248,10 @@ class LanguageModel(Qwen3_5LanguageModel):
         return getattr(owner, "mtp", None) if owner is not None else None
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
+        if kwargs.pop("bulk_prompt_copy", False):
+            return self.verify_prompt_copy(
+                inputs, cache, kwargs["capture_layer_ids"], kwargs.get("position_ids")
+            )
         return_hidden = bool(kwargs.get("return_hidden", False))
         mtp_capture = return_hidden and kwargs.get("capture_layer_ids") is None
         drafter = getattr(self, "_omlx_drafter", None)

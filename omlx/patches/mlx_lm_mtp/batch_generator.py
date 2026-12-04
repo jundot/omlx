@@ -4570,7 +4570,7 @@ def _context_copy_drafts(
         cap = _max_verify_rows(gen_batch.model)
         drafter = _drafter_for(gen_batch.model)
         bulk_copy = (
-            getattr(drafter, "verify_prompt_copy", None) is not None
+            getattr(drafter, "bulk_copy", False)
             and _cluster_mtp(gen_batch.model) is None
             and _is_greedy(gen_batch)
         )
@@ -4684,13 +4684,13 @@ def _run_verify_cycle_chain(
             state,
             state.controller.cur if state.controller is not None else state.depth,
         )
-    bulk_verify = None
+    bulk_verify = False
     if (
         state.copy_drafts
         and verify_result is None
         and state.drafts.size > _context_copy.MAX_COPY
     ):
-        bulk_verify = drafter.verify_prompt_copy
+        bulk_verify = True
         boundary = _tokens_to_commit_boundary(gen_batch)
         if boundary:
             _clip_block_drafts(state, boundary)
@@ -4718,11 +4718,12 @@ def _run_verify_cycle_chain(
 
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
-    if bulk_verify is not None and k > _context_copy.MAX_COPY:
-        verify_result, commit_cache = bulk_verify(
+    if bulk_verify and k > _context_copy.MAX_COPY:
+        verify_result, commit_cache = gen_batch.model(
             inputs[None, :],
-            gen_batch.prompt_cache,
-            _drafter_capture_ids(gen_batch.model),
+            cache=gen_batch.prompt_cache,
+            capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+            bulk_prompt_copy=True,
         )
     elif verify_result is None:
         verify_result = _call_backbone_captured(

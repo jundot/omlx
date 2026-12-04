@@ -1565,10 +1565,13 @@ def test_prompt_copy_commits_only_accepted_inputs(accepted):
     reference, speculative = model.make_cache(), model.make_cache()
     for cache in (reference, speculative):
         mx.eval(model(prefix, cache=cache).logits)
-    result, commit = model.verify_prompt_copy(proposals, speculative, [0, 2])
+    positions = mx.broadcast_to(mx.arange(12, 44)[None, None, :], (3, 1, 32))
+    result, commit = model(proposals, cache=speculative, capture_layer_ids=[0, 2],
+                           position_ids=positions, bulk_prompt_copy=True)
     committed = commit(accepted)
     inputs = proposals[:, : accepted + 1]
-    reference_rows = model(inputs, cache=reference, capture_layer_ids=[0, 2])
+    reference_rows = model(inputs, cache=reference, capture_layer_ids=[0, 2],
+                           position_ids=positions[..., :accepted + 1])
     for rows, expected in zip(result[3], reference_rows.hidden_states, strict=True):
         assert mx.array_equal(rows, expected).item()
     follow = mx.array([[11]])
