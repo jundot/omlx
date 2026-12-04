@@ -332,7 +332,7 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
         previous = mx.set_wired_limit(applied)
         if capped and effective_cap < suggestion:
             logger.warning(
-                "Metal cap (%s, %s) is below the oMLX static ceiling (%s); "
+                "Metal cap (%s, %s) is below the oMLX wired-memory target (%s); "
                 "Metal will clamp allocations to the cap and panic if a "
                 "request exceeds it. Raise it with: sudo sysctl "
                 "iogpu.wired_limit_mb=%d",
@@ -565,7 +565,7 @@ class ProcessMemoryEnforcer:
                 # The kernel-cap banner compares against this; the MLX wired
                 # limit itself is re-armed on the next start.
                 self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                    self._get_static_ceiling()
+                    self._get_wired_limit_target()
                 )
             self._propagate_memory_limit()
         logger.info(f"Memory guard tier changed: {old} -> {new_tier}")
@@ -584,6 +584,9 @@ class ProcessMemoryEnforcer:
         if self._running:
             if self._prefill_memory_guard:
                 self._refresh_effective_metal_cap_bytes()
+                self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
+                    self._get_wired_limit_target()
+                )
             self._propagate_memory_limit()
         logger.info(
             "Memory guard custom ceiling changed: %s -> %s",
@@ -599,7 +602,8 @@ class ProcessMemoryEnforcer:
     def start(self) -> None:
         """Start the background enforcement loop.
 
-        Also mirrors the static ceiling into MLX's wired-memory limit when
+        Also mirrors the static ceiling (the custom ceiling instead, when the
+        tier is custom and that is lower) into MLX's wired-memory limit when
         the user explicitly raised iogpu.wired_limit_mb. When the kernel
         sysctl is unset, the scheduler still clamps against Apple's default
         Metal cap, but oMLX leaves MLX allocator state untouched.
@@ -614,9 +618,9 @@ class ProcessMemoryEnforcer:
         ceiling = self._get_hard_limit_bytes()
 
         if self._prefill_memory_guard:
-            static_ceiling = self._get_static_ceiling()
+            static_ceiling = self._get_wired_limit_target()
             applied, previous = _apply_metal_wired_limit(static_ceiling)
-            # Store the *recommended* limit (static ceiling clamped below
+            # Store the *recommended* limit (wired-limit target clamped below
             # physical RAM, see _wired_limit_suggestion_bytes) rather than
             # the post-clamp applied value. The admin UI compares this
             # against the live iogpu.wired_limit_mb so a kernel cap below
@@ -678,6 +682,15 @@ class ProcessMemoryEnforcer:
 
         system_bytes = get_system_memory()
         return max(0, system_bytes - self._tier_reserve_bytes(system_bytes))
+
+    def _get_wired_limit_target(self) -> int:
+        static_ceiling = self._get_static_ceiling()
+        if (
+            self._memory_guard_tier == "custom"
+            and self._memory_guard_custom_ceiling_bytes > 0
+        ):
+            return min(static_ceiling, self._memory_guard_custom_ceiling_bytes)
+        return static_ceiling
 
     def _tier_reserve_bytes(self, system_bytes: int | None = None) -> int:
         """Memory the current tier leaves for the OS and other apps."""

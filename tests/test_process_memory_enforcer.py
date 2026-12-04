@@ -1556,6 +1556,31 @@ class TestMetalWiredLimit:
             (total - total // 20) // 1024**2 * 1024**2
         )
 
+    def test_start_targets_custom_ceiling_below_static(self, mock_engine_pool):
+        """A custom ceiling below the static one is what oMLX wires and asks for."""
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=460.0,
+        )
+        cap = 471859 * 1024**2
+        with (
+            patch("omlx.settings.get_system_memory", return_value=512 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=cap,
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_iogpu_wired_limit_bytes",
+                return_value=cap,
+            ),
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(asyncio, "create_task", side_effect=_close_coro),
+        ):
+            enforcer.start()
+        mock_mx.set_wired_limit.assert_called_once_with(460 * 1024**3)
+        assert enforcer._metal_wired_limit_request == 460 * 1024**3
+
     def test_start_skips_set_wired_limit_when_sysctl_unset(
         self, mock_engine_pool, caplog
     ):
