@@ -46,6 +46,8 @@ from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
 from ..api.utils import _try_parse_json
+from ..cache.vision_feature_cache import configure_vision_ssd_directory
+from ..config import parse_size, validate_vision_ssd_cache_max_size
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -843,6 +845,8 @@ class GlobalSettingsRequest(BaseModel):
     cache_enabled: bool | None = None
     ssd_cache_dir: str | None = None
     ssd_cache_max_size: str | None = None
+    vision_ssd_cache_max_size: str | None = None
+    vision_ssd_cache_ttl_seconds: int | None = Field(default=None, ge=0, strict=True)
     hot_cache_only: bool | None = None
     hot_cache_write_through: bool | None = None
     ane_compile_cache: bool | None = None
@@ -945,6 +949,13 @@ class GlobalSettingsRequest(BaseModel):
     skip_api_key_verification: bool | None = None
     allow_unauthenticated_inference: bool | None = None
 
+    @field_validator("vision_ssd_cache_max_size")
+    @classmethod
+    def _validate_vision_ssd_cache_max_size(cls, value: str | None) -> str | None:
+        if value is not None:
+            validate_vision_ssd_cache_max_size(value)
+        return value
+
     @field_validator("idle_timeout_seconds", mode="before")
     @classmethod
     def _normalize_idle_timeout(cls, v):
@@ -1045,8 +1056,6 @@ def _format_cache_size(size_bytes: int) -> str:
 
 def _parse_hot_cache_max_size(value: str) -> int:
     """Parse hot cache max size. Hot cache does not support an auto sentinel."""
-    from ..config import parse_size
-
     normalized = value.strip()
     if normalized.lower() == "auto":
         raise ValueError(
@@ -1639,7 +1648,6 @@ async def _apply_cache_settings_runtime(
     Returns:
         Tuple of (success, message)
     """
-    from ..config import parse_size
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
@@ -5232,6 +5240,8 @@ def _global_settings_response(global_settings):
                 global_settings.cache.is_ssd_cache_dir_unavailable()
             ),
             "ssd_cache_max_size": global_settings.cache.ssd_cache_max_size,
+            "vision_ssd_cache_max_size": global_settings.cache.vision_ssd_cache_max_size,
+            "vision_ssd_cache_ttl_seconds": global_settings.cache.vision_ssd_cache_ttl_seconds,
             "ssd_cache_auto_size_bytes": get_auto_ssd_cache_size(Path(cache_dir)),
             "hot_cache_only": global_settings.cache.hot_cache_only,
             "hot_cache_write_through": global_settings.cache.hot_cache_write_through,
@@ -5541,8 +5551,6 @@ async def update_global_settings(
             request.distributed_inference_enabled
         )
     if request.max_audio_upload_size is not None:
-        from ..config import parse_size
-
         try:
             audio_upload_size = parse_size(request.max_audio_upload_size)
         except (AttributeError, TypeError, ValueError) as exc:
@@ -5884,8 +5892,6 @@ async def update_global_settings(
             detail="gdn_ssd_split_enabled cannot be used with hot_cache_only",
         )
     if request.gdn_ssd_pending_max_size is not None:
-        from ..config import parse_size
-
         try:
             pending_size = parse_size(request.gdn_ssd_pending_max_size)
         except (TypeError, ValueError) as exc:
@@ -5995,6 +6001,48 @@ async def update_global_settings(
         else:
             os.environ.pop("OMLX_QWEN35_ANE_COMPILE_CACHE", None)
 
+    cache = global_settings.cache
+    vision_size = (
+        cache.vision_ssd_cache_max_size
+        if request.vision_ssd_cache_max_size is None
+        else request.vision_ssd_cache_max_size
+    )
+    vision_ttl = (
+        cache.vision_ssd_cache_ttl_seconds
+        if request.vision_ssd_cache_ttl_seconds is None
+        else request.vision_ssd_cache_ttl_seconds
+    )
+    if (
+        vision_size != cache.vision_ssd_cache_max_size
+        or vision_ttl != cache.vision_ssd_cache_ttl_seconds
+    ):
+        vision_limit = parse_size(vision_size)
+        pool = _get_engine_pool()
+        if pool is not None:
+            pool._scheduler_config.vision_ssd_cache_max_size = vision_limit
+            pool._scheduler_config.vision_ssd_cache_ttl_seconds = vision_ttl
+        try:
+            await asyncio.to_thread(
+                configure_vision_ssd_directory,
+                cache.get_ssd_cache_dir(global_settings.base_path) / "vision_features",
+                vision_limit,
+                vision_ttl,
+            )
+        except OSError as exc:
+            if pool is not None:
+                pool._scheduler_config.vision_ssd_cache_max_size = parse_size(
+                    cache.vision_ssd_cache_max_size
+                )
+                pool._scheduler_config.vision_ssd_cache_ttl_seconds = (
+                    cache.vision_ssd_cache_ttl_seconds
+                )
+            raise HTTPException(
+                status_code=503, detail=f"Unable to update vision SSD cache: {exc}"
+            ) from exc
+        cache.vision_ssd_cache_max_size = vision_size
+        cache.vision_ssd_cache_ttl_seconds = vision_ttl
+        runtime_applied.append("cache")
+
     if cache_changed:
         success, msg = await _apply_cache_settings_runtime(
             request.cache_enabled,
@@ -6002,7 +6050,8 @@ async def update_global_settings(
             hot_cache_max_size=request.hot_cache_max_size,
         )
         if success:
-            runtime_applied.append("cache")
+            if "cache" not in runtime_applied:
+                runtime_applied.append("cache")
             logger.info(msg)
         else:
             logger.warning(f"Failed to apply cache settings runtime: {msg}")

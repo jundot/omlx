@@ -1336,6 +1336,39 @@ def test_cache_settings_roundtrip_preserves_engines(tmp_path, cache_size):
         assert pool._scheduler_config.initial_cache_blocks == 512
 
 
+def test_vision_ssd_settings_update_runtime(tmp_path):
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.cache.ssd_cache_max_size = "20GB"
+    pool = MagicMock()
+    pool._scheduler_config = gs.to_scheduler_config()
+    pool.get_loaded_model_ids.return_value = ["loaded-model"]
+    pool._unload_engine = AsyncMock()
+    kv_dir = tmp_path / "cache" / "a"
+    vision_dir = tmp_path / "cache" / "vision_features" / "a"
+    for directory in (kv_dir, vision_dir):
+        directory.mkdir(parents=True)
+        (directory / "cache.safetensors").write_bytes(b"cached")
+
+    with _patched_global_settings(gs), patch.object(_server_state, "engine_pool", pool):
+        request = GlobalSettingsRequest(
+            vision_ssd_cache_max_size="0", vision_ssd_cache_ttl_seconds=120
+        )
+        result = asyncio.run(
+            admin_routes.update_global_settings(request, is_admin=True)
+        )
+        data = asyncio.run(admin_routes.get_global_settings(is_admin=True))
+
+    assert "cache" in result["runtime_applied"]
+    assert data["cache"]["vision_ssd_cache_max_size"] == "0"
+    assert data["cache"]["vision_ssd_cache_ttl_seconds"] == 120
+    assert pool._scheduler_config.vision_ssd_cache_max_size == 0
+    assert pool._scheduler_config.vision_ssd_cache_ttl_seconds == 120
+    assert pool._scheduler_config.paged_ssd_cache_max_size == 20 * 1024**3
+    pool._unload_engine.assert_not_awaited()
+    assert not list(vision_dir.iterdir())
+    assert (kv_dir / "cache.safetensors").read_bytes() == b"cached"
+
+
 @pytest.mark.parametrize("alias, split", [("ssd", True), ("hot", False)])
 def test_gdn_storage_alias_only_rebuilds_on_policy_change(alias, split):
     gs = GlobalSettings()

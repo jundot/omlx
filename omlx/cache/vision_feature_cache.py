@@ -23,10 +23,12 @@ import os
 import queue
 import threading
 import time
+import weakref
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import mlx.core as mx
 
@@ -73,12 +75,93 @@ class VisionFeatureSSDEntry:
     grid: Optional[List[int]] = None  # Per-image patch grid [t, h, w].
 
 
+class _VisionSSDDirectory:
+    def __init__(self, max_size_bytes: int, ttl_seconds: int):
+        self.max_size_bytes = max_size_bytes
+        self.ttl_seconds = ttl_seconds
+        self.index: OrderedDict[str, VisionFeatureSSDEntry] = OrderedDict()
+        self.lock = threading.Lock()
+        self.writer_lock = threading.Lock()
+        self.generation = 0
+        self.total_size = 0
+        self.pending: set[str] = set()
+
+
+    def remove(self, key: str, reason: str) -> None:
+        entry = self.index.pop(key)
+        self.total_size -= entry.file_size
+        try:
+            entry.file_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Failed to remove %s vision cache file %s: %s",
+                reason,
+                entry.file_path,
+                exc,
+            )
+
+    def evict(self, incoming_size: int = 0) -> None:
+        now = time.time()
+        while self.index:
+            key, oldest = next(iter(self.index.items()))
+            if (
+                self.ttl_seconds
+                and now - oldest.last_access >= self.ttl_seconds
+            ):
+                self.remove(key, "expired")
+            elif self.total_size + incoming_size > self.max_size_bytes:
+                self.remove(key, "evicted")
+            else:
+                break
+
+
+_SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _VisionSSDDirectory] = (
+    weakref.WeakValueDictionary()
+)
+_SSD_DIRECTORIES_LOCK = threading.Lock()
+
+
+def _clear_vision_ssd_files(cache_dir: Path) -> None:
+    if cache_dir.is_symlink():
+        raise OSError(f"Vision SSD cache directory is a symlink: {cache_dir}")
+    for shard in _SUBDIR_CHARS:
+        directory = cache_dir / shard
+        if directory.is_symlink():
+            raise OSError(f"Vision SSD cache shard is a symlink: {directory}")
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if path.suffix == ".safetensors":
+                    path.unlink(missing_ok=True)
+
+
+def configure_vision_ssd_directory(
+    cache_dir: Path, max_size_bytes: int, ttl_seconds: int
+) -> None:
+    """Apply vision SSD settings without changing model or KV cache state."""
+    with _SSD_DIRECTORIES_LOCK:
+        store = _SSD_DIRECTORIES.get(cache_dir.resolve())
+        if store is None:
+            if not max_size_bytes:
+                _clear_vision_ssd_files(cache_dir)
+            return
+        with store.writer_lock, store.lock:
+            if not max_size_bytes:
+                _clear_vision_ssd_files(cache_dir)
+                store.generation += 1
+                store.index.clear()
+                store.total_size = 0
+            store.max_size_bytes = max_size_bytes
+            store.ttl_seconds = ttl_seconds
+            store.evict()
+
+
 class VisionFeatureSSDCache:
     """Two-tier vision feature cache: in-memory LRU + SSD persistence.
 
     Args:
         cache_dir: SSD storage directory. None for memory-only mode.
-        max_size_bytes: Maximum SSD cache size in bytes (default 10GB).
+        max_size_bytes: Maximum SSD cache size in bytes (default 10 GiB).
+        ttl_seconds: SSD idle expiration in seconds. Zero disables expiration.
         max_memory_entries: Maximum in-memory LRU entries (default 20).
         max_memory_bytes: Maximum in-memory LRU size in bytes (default 1GB).
         numerics: The model's numerics revision. Features stored under another
@@ -87,15 +170,15 @@ class VisionFeatureSSDCache:
 
     def __init__(
         self,
-        cache_dir: Optional[Path] = None,
+        cache_dir: Path | None = None,
         max_size_bytes: int = 10 * 1024**3,
         max_memory_entries: int = 20,
         max_memory_bytes: int = 1024**3,
-        numerics: Optional[str] = None,
+        numerics: str | None = None,
+        ttl_seconds: int = 0,
     ):
-        self._cache_dir = cache_dir
+        self._cache_dir = cache_dir.resolve() if cache_dir is not None else None
         self._numerics = numerics
-        self._max_size_bytes = max_size_bytes
         self._max_memory_entries = max_memory_entries
         self._max_memory_bytes = max_memory_bytes
 
@@ -107,16 +190,10 @@ class VisionFeatureSSDCache:
         self._memory_grid: Dict[str, List[int]] = {}
         self._memory_lock = threading.Lock()
 
-        # SSD index: composite_key -> VisionFeatureSSDEntry
-        self._ssd_index: OrderedDict[str, VisionFeatureSSDEntry] = OrderedDict()
-        self._ssd_lock = threading.RLock()
-        self._ssd_total_size: int = 0
-
-        # Background writer
+        self._ssd: _VisionSSDDirectory | None = None
         self._write_queue: queue.Queue = queue.Queue(maxsize=32)
         self._writer_shutdown = threading.Event()
-        self._pending_write_keys: set = set()
-        self._pending_lock = threading.Lock()
+        self._writer_thread: threading.Thread | None = None
 
         # Stats
         self._stats: Dict[str, int] = {
@@ -127,16 +204,22 @@ class VisionFeatureSSDCache:
             "errors": 0,
         }
 
-        # Initialize SSD directory and scan existing files
         if self._cache_dir is not None:
-            self._cache_dir.mkdir(parents=True, exist_ok=True)
-            self._scan_existing_files()
-
-        # Start background writer thread
-        self._writer_thread = threading.Thread(
-            target=self._writer_loop, daemon=True, name="vision-cache-writer"
-        )
-        self._writer_thread.start()
+            with _SSD_DIRECTORIES_LOCK:
+                self._ssd = _SSD_DIRECTORIES.get(self._cache_dir)
+                if self._ssd is None:
+                    self._ssd = _VisionSSDDirectory(max_size_bytes, ttl_seconds)
+                    if max_size_bytes:
+                        self._cache_dir.mkdir(parents=True, exist_ok=True)
+                        self._scan_existing_files()
+                        self._ssd.evict()
+                    else:
+                        _clear_vision_ssd_files(cache_dir)
+                    _SSD_DIRECTORIES[self._cache_dir] = self._ssd
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop, daemon=True, name="vision-cache-writer"
+            )
+            self._writer_thread.start()
 
     def get(self, image_hash: str, model_name: str) -> Optional[Any]:
         """Look up cached vision features.
@@ -153,20 +236,24 @@ class VisionFeatureSSDCache:
         model_name = self._model_key(model_name)
         key = _composite_key(model_name, image_hash)
 
-        # Check memory LRU
         with self._memory_lock:
-            if key in self._memory_cache:
+            features = self._memory_cache.get(key)
+            if features is not None:
                 self._memory_cache.move_to_end(key)
-                self._stats["hits"] += 1
-                return self._memory_cache[key]
+        if features is not None:
+            if self._ssd is not None:
+                with self._ssd.lock:
+                    self._touch_ssd(key)
+            self._stats["hits"] += 1
+            return features
 
         # Check SSD
-        if self._cache_dir is not None:
+        if self._ssd is not None:
             features = self._load_from_ssd(key)
             if features is not None:
                 # Promote to memory cache
-                with self._ssd_lock:
-                    entry = self._ssd_index.get(key)
+                with self._ssd.lock:
+                    entry = self._ssd.index.get(key)
                     grid = entry.grid if entry is not None else None
                 with self._memory_lock:
                     resident = self._memory_put(key, features)
@@ -214,7 +301,7 @@ class VisionFeatureSSDCache:
                 self._memory_grid[key] = list(grid)
 
         # Enqueue SSD write
-        if self._cache_dir is not None:
+        if self._ssd is not None:
             self._enqueue_ssd_write(key, image_hash, model_name, features, grid)
 
         self._stats["saves"] += 1
@@ -226,9 +313,9 @@ class VisionFeatureSSDCache:
             grid = self._memory_grid.get(key)
         if grid is not None:
             return grid
-        if self._cache_dir is not None:
-            with self._ssd_lock:
-                entry = self._ssd_index.get(key)
+        if self._ssd is not None:
+            with self._ssd.lock:
+                entry = self._ssd.index.get(key)
                 return entry.grid if entry is not None else None
         return None
 
@@ -245,13 +332,14 @@ class VisionFeatureSSDCache:
             self._memory_grid.clear()
             self._memory_entry_bytes.clear()
             self._memory_bytes = 0
-        self._writer_shutdown.set()
-        # Send sentinel to unblock the writer
-        try:
-            self._write_queue.put_nowait(None)
-        except queue.Full:
-            pass
-        self._writer_thread.join(timeout=10.0)
+        if self._writer_thread is not None:
+            self._writer_shutdown.set()
+            with suppress(queue.Full):
+                self._write_queue.put_nowait(None)
+            self._writer_thread.join(timeout=10.0)
+            if not self._writer_thread.is_alive():
+                self._ssd = None
+                self._writer_thread = None
         logger.debug(
             "Vision feature cache closed: %s",
             {k: v for k, v in self._stats.items() if v > 0},
@@ -319,102 +407,79 @@ class VisionFeatureSSDCache:
         grid: Optional[List[int]] = None,
     ) -> None:
         """Extract tensor bytes and enqueue background SSD write."""
-        with self._pending_lock:
-            if key in self._pending_write_keys:
-                return  # Already pending
-            self._pending_write_keys.add(key)
-
-        # Check if already on SSD. Entries without grid metadata are not
-        # rewritten: a failed rewrite would unlink the valid old file.
-        with self._ssd_lock:
-            if key in self._ssd_index:
-                self._ssd_index[key].last_access = time.time()
-                self._ssd_index.move_to_end(key)
-                with self._pending_lock:
-                    self._pending_write_keys.discard(key)
+        with self._ssd.lock:
+            if key in self._ssd.pending or self._touch_ssd(key):
                 return
+            if (
+                not self._ssd.max_size_bytes
+                or self._features_bytes(features) > self._ssd.max_size_bytes
+            ):
+                return
+            self._ssd.pending.add(key)
+            generation = self._ssd.generation
 
         try:
-            # Extract raw bytes on the Metal-safe thread
-            tensors_raw: Dict[str, Tuple[bytes, str, List[int]]] = {}
-            num_tensors = 1
-
-            if isinstance(features, list):
-                num_tensors = len(features)
-                for i, feat in enumerate(features):
-                    tensors_raw[f"feature_{i}"] = _extract_tensor_bytes(feat)
+            if isinstance(features, (list, tuple)):
+                tensors_raw = {
+                    f"feature_{i}": _extract_tensor_bytes(feat)
+                    for i, feat in enumerate(features)
+                }
             else:
-                tensors_raw["feature"] = _extract_tensor_bytes(features)
+                tensors_raw = {"feature": _extract_tensor_bytes(features)}
 
+            now = time.time()
             metadata = {
                 "image_hash": image_hash,
                 "model_name": model_name,
-                "num_tensors": str(num_tensors),
-                "created_at": str(time.time()),
+                "num_tensors": str(len(tensors_raw)),
+                "created_at": str(now),
             }
             if grid is not None:
                 metadata["grid_thw"] = json.dumps(list(grid))
-
-            file_path = self._file_path_for_key(key)
-
-            # Estimate file size for index
-            estimated_size = sum(len(raw) for raw, _, _ in tensors_raw.values())
-
-            # Add to index immediately (size updated after write)
-            now = time.time()
             entry = VisionFeatureSSDEntry(
                 image_hash=image_hash,
                 model_name=model_name,
-                file_path=file_path,
-                file_size=estimated_size,
+                file_path=self._file_path_for_key(key),
+                file_size=0,
                 created_at=now,
                 last_access=now,
-                num_tensors=num_tensors,
+                num_tensors=len(tensors_raw),
                 grid=list(grid) if grid is not None else None,
             )
-            with self._ssd_lock:
-                self._ssd_index[key] = entry
-                self._ssd_total_size += estimated_size
-                # Evict old entries if over limit
-                self._evict_ssd_if_needed()
+            self._write_queue.put_nowait(
+                (key, tensors_raw, metadata, entry, generation)
+            )
+        except queue.Full:
+            with self._ssd.lock:
+                self._ssd.pending.discard(key)
+        except (BufferError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Failed to prepare vision feature for SSD write: %s", exc)
+            with self._ssd.lock:
+                self._ssd.pending.discard(key)
 
-            # Enqueue write
+    def _touch_ssd(self, key: str) -> bool:
+        entry = self._ssd.index.get(key)
+        if entry is None:
+            return False
+        now = time.time()
+        if self._ssd.ttl_seconds and now - entry.last_access >= self._ssd.ttl_seconds:
+            self._ssd.remove(key, "expired")
+            return False
+        if self._ssd.ttl_seconds:
             try:
-                self._write_queue.put_nowait(
-                    (key, tensors_raw, metadata, file_path)
-                )
-            except queue.Full:
-                logger.debug("Vision cache write queue full, dropping write for %s", key[:32])
-                with self._ssd_lock:
-                    if key in self._ssd_index:
-                        self._ssd_total_size -= self._ssd_index[key].file_size
-                        del self._ssd_index[key]
-                with self._pending_lock:
-                    self._pending_write_keys.discard(key)
-
-        except Exception as e:
-            logger.debug("Failed to prepare vision feature for SSD write: %s", e)
-            with self._pending_lock:
-                self._pending_write_keys.discard(key)
-
-    def _evict_ssd_if_needed(self) -> None:
-        """Evict oldest SSD entries until total size is under limit.
-
-        Caller must hold _ssd_lock.
-        """
-        while self._ssd_total_size > self._max_size_bytes and self._ssd_index:
-            _, oldest = self._ssd_index.popitem(last=False)
-            self._ssd_total_size -= oldest.file_size
-            # Delete file in background (non-blocking)
-            try:
-                if oldest.file_path.exists():
-                    oldest.file_path.unlink()
-            except Exception as e:
+                os.utime(entry.file_path, (now, now))
+            except FileNotFoundError:
+                self._ssd.remove(key, "missing")
+                return False
+            except OSError as exc:
                 logger.warning(
-                    "Failed to remove evicted vision cache file %s: %s",
-                    oldest.file_path,
-                    e,
+                    "Failed to update vision cache access time for %s: %s",
+                    entry.file_path,
+                    exc,
                 )
+        entry.last_access = now
+        self._ssd.index.move_to_end(key)
+        return True
 
     def _load_from_ssd(self, key: str) -> Optional[Any]:
         """Load cached features from SSD.
@@ -425,9 +490,15 @@ class VisionFeatureSSDCache:
         Returns:
             mx.array (or list[mx.array]) if found, None otherwise.
         """
-        with self._ssd_lock:
-            entry = self._ssd_index.get(key)
+        with self._ssd.lock:
+            entry = self._ssd.index.get(key)
             if entry is None:
+                return None
+            if (
+                self._ssd.ttl_seconds
+                and time.time() - entry.last_access >= self._ssd.ttl_seconds
+            ):
+                self._ssd.remove(key, "expired")
                 return None
             file_path = entry.file_path
             num_tensors = entry.num_tensors
@@ -435,10 +506,9 @@ class VisionFeatureSSDCache:
         try:
             if not file_path.exists():
                 # File was deleted externally
-                with self._ssd_lock:
-                    if key in self._ssd_index:
-                        self._ssd_total_size -= self._ssd_index[key].file_size
-                        del self._ssd_index[key]
+                with self._ssd.lock:
+                    if self._ssd.index.get(key) is entry:
+                        self._ssd.remove(key, "missing")
                 return None
 
             arrays = mx.load(str(file_path))
@@ -461,30 +531,18 @@ class VisionFeatureSSDCache:
                 raise ValueError("cached vision features contain NaN or Inf")
 
             # Update access time
-            with self._ssd_lock:
-                if key in self._ssd_index:
-                    self._ssd_index[key].last_access = time.time()
-                    self._ssd_index.move_to_end(key)
+            with self._ssd.lock:
+                if self._ssd.index.get(key) is not entry or not self._touch_ssd(key):
+                    return None
 
             return features
 
         except Exception as e:
             logger.warning("Failed to load vision features from %s: %s", file_path, e)
             self._stats["errors"] += 1
-            # Remove corrupted entry
-            with self._ssd_lock:
-                if key in self._ssd_index:
-                    self._ssd_total_size -= self._ssd_index[key].file_size
-                    del self._ssd_index[key]
-            try:
-                if file_path.exists():
-                    file_path.unlink()
-            except Exception as e:
-                logger.warning(
-                    "Failed to remove unusable vision cache file %s: %s",
-                    file_path,
-                    e,
-                )
+            with self._ssd.lock:
+                if self._ssd.index.get(key) is entry:
+                    self._ssd.remove(key, "unusable")
             return None
 
     def _scan_existing_files(self) -> None:
@@ -540,19 +598,25 @@ class VisionFeatureSSDCache:
                         num_tensors=num_tensors,
                         grid=grid,
                     )
-                    self._ssd_index[key] = entry
-                    self._ssd_total_size += file_stat.st_size
+                    self._ssd.index[key] = entry
+                    self._ssd.total_size += file_stat.st_size
                     indexed += 1
 
                 except Exception as e:
                     logger.debug("Failed to read vision cache file %s: %s", file_path, e)
                     errors += 1
 
+        self._ssd.index = OrderedDict(
+            sorted(self._ssd.index.items(), key=lambda item: item[1].last_access)
+        )
         if scanned > 0:
             logger.info(
                 "Vision feature SSD cache scan: scanned=%d, indexed=%d, errors=%d, "
                 "total_size=%.1fMB",
-                scanned, indexed, errors, self._ssd_total_size / (1024 * 1024),
+                scanned,
+                indexed,
+                errors,
+                self._ssd.total_size / (1024 * 1024),
             )
 
     # ── Background writer ───────────────────────────────────────────
@@ -560,57 +624,62 @@ class VisionFeatureSSDCache:
     def _writer_loop(self) -> None:
         """Background writer thread. Writes safetensors files using pure Python I/O."""
         while True:
+            with self._ssd.lock:
+                self._ssd.evict()
             try:
                 item = self._write_queue.get(timeout=1.0)
             except queue.Empty:
                 if self._writer_shutdown.is_set():
                     break
                 continue
-
-            if item is None:  # Sentinel for shutdown
+            if item is None:
                 break
 
-            key, tensors_raw, metadata, file_path = item
+            key, tensors_raw, metadata, entry, generation = item
+            file_path = entry.file_path
             temp_path = None
-
-            try:
-                file_path.parent.mkdir(parents=True, exist_ok=True)
-                temp_path = _unique_tmp_path(file_path)
-                actual_size = _write_safetensors_no_mx(
-                    str(temp_path), tensors_raw, metadata
-                )
-
-                # Atomic rename
-                os.rename(str(temp_path), str(file_path))
-                _fsync_parent_dir(file_path)
-
-                # Update index with actual file size
-                with self._ssd_lock:
-                    if key in self._ssd_index:
-                        old_size = self._ssd_index[key].file_size
-                        self._ssd_index[key].file_size = actual_size
-                        self._ssd_total_size += actual_size - old_size
-
-            except Exception as e:
-                if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
-                    logger.warning("Vision cache disk full: %s", e)
-                else:
-                    logger.warning("Vision cache background write failed: %s", e)
-                self._stats["errors"] += 1
-                # Remove from index since file wasn't written
-                with self._ssd_lock:
-                    if key in self._ssd_index:
-                        self._ssd_total_size -= self._ssd_index[key].file_size
-                        del self._ssd_index[key]
-                # Clean up temp/final files
-                for p in (temp_path, file_path):
-                    try:
-                        if p is not None and p.exists():
-                            p.unlink()
-                    except Exception as e:
-                        logger.warning(
-                            "Failed to clean up vision cache file %s: %s", p, e
-                        )
-            finally:
-                with self._pending_lock:
-                    self._pending_write_keys.discard(key)
+            with self._ssd.writer_lock:
+                try:
+                    with self._ssd.lock:
+                        if (
+                            generation != self._ssd.generation
+                            or not self._ssd.max_size_bytes
+                        ):
+                            continue
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    temp_path = _unique_tmp_path(file_path)
+                    actual_size = _write_safetensors_no_mx(
+                        str(temp_path), tensors_raw, metadata
+                    )
+                    with self._ssd.lock:
+                        if actual_size > self._ssd.max_size_bytes:
+                            temp_path.unlink()
+                            continue
+                        self._ssd.evict(actual_size)
+                        now = time.time()
+                        os.utime(temp_path, (now, now))
+                        os.replace(temp_path, file_path)
+                        entry.file_size = actual_size
+                        entry.last_access = now
+                        self._ssd.index[key] = entry
+                        self._ssd.total_size += actual_size
+                    _fsync_parent_dir(file_path)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                        logger.warning("Vision cache disk full: %s", exc)
+                    else:
+                        logger.warning("Vision cache background write failed: %s", exc)
+                    self._stats["errors"] += 1
+                    for path in (temp_path, file_path):
+                        if path is not None:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError as unlink_error:
+                                logger.warning(
+                                    "Failed to clean up vision cache file %s: %s",
+                                    path,
+                                    unlink_error,
+                                )
+                finally:
+                    with self._ssd.lock:
+                        self._ssd.pending.discard(key)

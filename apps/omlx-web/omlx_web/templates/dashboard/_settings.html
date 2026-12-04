@@ -775,6 +775,24 @@
                                     <input type="text" x-model="globalSettings.cache.ssd_cache_dir"
                                            class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
                                 </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label for="vision-ssd-cache-max-size" class="text-sm text-neutral-700">{{ t('settings.cache.vision_ssd_max_size') }}</label>
+                                        <p id="vision-ssd-cache-max-size-hint" class="text-xs text-neutral-400 mt-0.5">{{ t('settings.cache.vision_ssd_max_size_hint') }}</p>
+                                    </div>
+                                    <input id="vision-ssd-cache-max-size" type="text" x-model.trim="globalSettings.cache.vision_ssd_cache_max_size"
+                                           aria-describedby="vision-ssd-cache-max-size-hint"
+                                           class="w-full sm:w-48 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label for="vision-ssd-cache-ttl" class="text-sm text-neutral-700">{{ t('settings.cache.vision_ssd_ttl') }}</label>
+                                        <p id="vision-ssd-cache-ttl-hint" class="text-xs text-neutral-400 mt-0.5">{{ t('settings.cache.vision_ssd_ttl_hint') }}</p>
+                                    </div>
+                                    <input id="vision-ssd-cache-ttl" type="number" min="0" step="1" x-model.number="globalSettings.cache.vision_ssd_cache_ttl_seconds"
+                                           aria-describedby="vision-ssd-cache-ttl-hint"
+                                           class="w-full sm:w-48 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                </div>
                             </div>
                         </div>
 

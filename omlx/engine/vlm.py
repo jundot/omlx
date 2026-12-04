@@ -2535,14 +2535,16 @@ class VLMBatchedEngine(BaseEngine):
         # Initialize vision feature cache
         vision_ssd_dir = None
         if not self.is_diffusion_model:
-            if self._scheduler_config and getattr(
-                self._scheduler_config, "paged_ssd_cache_dir", None
+            config = self._scheduler_config or SchedulerConfig()
+            if (
+                config.paged_ssd_cache_dir
+                and not config.hot_cache_only
             ):
-                vision_ssd_dir = (
-                    Path(self._scheduler_config.paged_ssd_cache_dir) / "vision_features"
-                )
+                vision_ssd_dir = Path(config.paged_ssd_cache_dir) / "vision_features"
             self._vision_cache = VisionFeatureSSDCache(
                 cache_dir=vision_ssd_dir,
+                max_size_bytes=config.vision_ssd_cache_max_size,
+                ttl_seconds=config.vision_ssd_cache_ttl_seconds,
                 # Agent sessions resend 20-90 screenshots; bound by bytes.
                 max_memory_entries=4096,
                 max_memory_bytes=1024**3,
