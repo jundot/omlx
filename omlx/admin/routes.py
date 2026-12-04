@@ -575,7 +575,9 @@ class ModelSettingsRequest(BaseModel):
         if value == "ddtree":
             return "adaptive"
         if value not in (None, "", "dflash", "adaptive", "confidence", "off"):
-            raise ValueError("dflash_verify_mode must be adaptive, dflash, confidence, or off")
+            raise ValueError(
+                "dflash_verify_mode must be adaptive, dflash, confidence, or off"
+            )
         return value or None
 
     @field_validator("reasoning_parser")
