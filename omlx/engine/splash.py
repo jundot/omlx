@@ -3,7 +3,8 @@
 
 Splash (https://github.com/incoai/splash) runs Qwen3.8-27B,
 Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next,
-Flint and Inkling-2-Mini on its own Metal engine with DFlash2 speculative decoding.
+Flint, Inkling-2-Mini and Qwen4-35B-A3B on its own Metal engine with DFlash2
+speculative decoding.
 It is a separate program, so this engine does not load weights in-process.
 ``start()`` stages the oMLX model folder as an entry of a private Hugging Face
 cache, launches ``splash serve --offline`` for it on a loopback port and
@@ -168,6 +169,8 @@ _INKLING2_TEXT_TYPE = "inkling2_loop_text"
 _INKLING2_CONTEXT = 1010000
 _INKLING2_LAYER_VISITS = 48
 _INKLING2_FULL_ATTENTION_VISITS = 8
+_QWEN4_FAMILY = "Qwen4-35B-A3B"
+_QWEN4_CONTEXT = 1048576
 SPLASH_INSTALL_HINT = (
     "Splash is not installed: brew install incoai/tap/splash (M3 or later), "
     "or splash-m1 for M1/M2 Macs (https://github.com/paperniuk/splash/releases)"
@@ -241,6 +244,18 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "num_experts": 256,
         "num_experts_per_tok": 6,
     },
+    _QWEN4_FAMILY: {
+        "model_type": frozenset({"qwen4_moe_text", "qwen4_exp_text"}),
+        "max_position_embeddings": _QWEN4_CONTEXT,
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "vocab_size": 248320,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+    },
     _INKLING2_FAMILY: {
         "model_type": _INKLING2_TEXT_TYPE,
         "hidden_size": 2304,
@@ -259,12 +274,13 @@ _FAMILY_VERSIONS = {
     "Qwen3.5-122B-A10B": (1, 4, 1),
     "Flint": (1, 4, 1),
     _INKLING2_FAMILY: (1, 7, 3),
+    _QWEN4_FAMILY: (1, 7, 6),
 }
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
 _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
-_NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY})
+_NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
 _REQUIRED_MODEL_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -279,6 +295,7 @@ SPLASH_DRAFT_REPOS = {
     "Qwen3.5-122B-A10B": "incoai/Ornith-1.5-122B-DFlash2",
     "Flint": "incoai/Flint-DFlash2",
     _INKLING2_FAMILY: "incoai/Inkling-2-Mini-DFlash2",
+    _QWEN4_FAMILY: "RadixArk/Qwen4-35B-A3B-Dflash2",
 }
 
 # Splash quantizes the BF16 DFlash2 draft to 4 bits when it loads it.
@@ -497,7 +514,11 @@ def splash_family(config: dict) -> str | None:
         return None
     for name, signature in SPLASH_FAMILIES.items():
         if all(
-            text.get(key) == value
+            (
+                text.get(key) in value
+                if isinstance(value, frozenset)
+                else text.get(key) == value
+            )
             for key, value in signature.items()
             if key != "num_experts"
         ):
@@ -610,6 +631,8 @@ def _is_splash_draft(draft: dict, text: dict) -> bool:
     target_layers = text.get("num_hidden_layers")
     if text.get("model_type") == _INKLING2_TEXT_TYPE:
         target_layers = _INKLING2_LAYER_VISITS
+    elif splash_family({"text_config": text}) == _QWEN4_FAMILY:
+        target_layers = None
     return (
         "DFlash2DraftModel" in architectures
         and draft.get("hidden_size") == text.get("hidden_size")
@@ -640,6 +663,8 @@ class SplashTarget:
     def native_context(self) -> int:
         if self.family == _INKLING2_FAMILY:
             return _INKLING2_CONTEXT
+        if self.family == _QWEN4_FAMILY:
+            return _QWEN4_CONTEXT
         return SPLASH_NATIVE_CONTEXT
 
     @property
