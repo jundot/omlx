@@ -1504,6 +1504,7 @@ class EnginePool:
                     "dflash_draft_quant_group_size",
                     data.get("dflash_draft_quant_group_size", 64),
                 )
+            add("dflash_draft_entropy_tau", data.get("dflash_draft_entropy_tau"))
             add("dflash_draft_window_size", data.get("dflash_draft_window_size"))
             add("dflash_block_size", data.get("dflash_block_size"))
             add("dflash_verify_mode", data.get("dflash_verify_mode"))
@@ -4707,6 +4708,7 @@ class EnginePool:
                         window_size=getattr(
                             model_settings, "dflash_draft_window_size", None
                         ),
+                        entropy_tau=model_settings.dflash_draft_entropy_tau,
                     )
 
                 loop = asyncio.get_running_loop()

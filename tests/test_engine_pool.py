@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1849,6 +1850,33 @@ class TestEnginePoolAsync:
 
         assert load.call_args.args[0] == pool.get_entry("model-b").model_path
         engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+
+    @pytest.mark.asyncio
+    async def test_dflash_draft_entropy_tau_reaches_the_loader_and_the_signature(
+        self, pool_with_mock_engines
+    ):
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        pool._scheduler_config.max_num_seqs = 8
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        settings = ModelSettings(
+            dflash_enabled=True,
+            dflash_draft_model="model-b",
+            dflash_draft_entropy_tau=1.5,
+        )
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch("omlx.engine_pool.load_dflash_drafter") as load,
+        ):
+            await pool.get_engine("model-a", runtime_settings=settings)
+
+        assert load.call_args.kwargs["entropy_tau"] == 1.5
+        off = replace(settings, dflash_draft_entropy_tau=None)
+        assert pool._engine_runtime_signature(
+            "model-a", settings
+        ) != pool._engine_runtime_signature("model-a", off)
 
     @pytest.mark.asyncio
     async def test_runtime_settings_reload_rejected_while_leased(

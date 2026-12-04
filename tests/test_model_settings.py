@@ -1127,3 +1127,15 @@ def test_oq_a8_is_a_model_specific_profile_field():
     for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET
+
+
+def test_entropy_tau_setting_round_trips_as_a_float():
+    settings = ModelSettings.from_dict({"dflash_draft_entropy_tau": 2})
+    assert settings.dflash_draft_entropy_tau == 2.0
+    assert isinstance(settings.dflash_draft_entropy_tau, float)
+    restored = ModelSettings.from_dict(settings.to_dict())
+    assert restored.dflash_draft_entropy_tau == 2.0
+    assert ModelSettings().dflash_draft_entropy_tau is None
+    assert ModelSettings(dflash_draft_entropy_tau=0).dflash_draft_entropy_tau == 0.0
+    with pytest.raises(ValueError, match="dflash_draft_entropy_tau"):
+        ModelSettings(dflash_draft_entropy_tau=-0.5)

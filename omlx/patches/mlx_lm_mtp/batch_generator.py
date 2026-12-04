@@ -869,6 +869,9 @@ class _MtpState:
     # Pending draft tokens for the next verify forward: (depth,) uint32 array.
     # Host-side ids are read in the verify cycle's single sync, not here.
     drafts: Optional[Any] = None
+    # (drafts, lazy per-draft entropy) from a block drafter; it describes
+    # ``drafts`` only while that is still the same array.
+    draft_entropy: tuple[Any, Any] | None = None
     # Per-draft raw logprob rows (vocab,) — emitted as the accepted drafts'
     # logprobs (PR 990 contract) — and sampler-filtered rows for stochastic
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
@@ -4278,6 +4281,16 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
         state.draft_accept_lps = list(q)[:limit]
 
 
+def _entropy_depth(entropy: list[float], count: int, tau: float) -> int:
+    depth, total = 0, 0.0
+    for value in entropy[:count]:
+        total += value
+        if not total <= tau:
+            break
+        depth += 1
+    return max(1, depth)
+
+
 def _clip_to_shared_window(states: List[_MtpState]) -> None:
     """Clip the rows verifying this cycle to their shortest proposal.
 
@@ -4658,6 +4671,25 @@ def _run_verify_cycle_chain(
     procs = _proc_list(gen_batch)
     is_greedy = _is_greedy(gen_batch)
     drafter = _drafter_for(gen_batch.model)
+    tau = getattr(drafter, "entropy_tau", None)
+    if (
+        tau is not None
+        and verify_result is None
+        and state.chain
+        and not state.copy_drafts
+        and state.controller is None
+        and int(state.drafts.shape[0]) > 1
+        and len(gen_batch.uids) == 1
+        and is_greedy
+        and not procs
+        and sync is None
+        and state.draft_entropy is not None
+        and state.draft_entropy[0] is state.drafts
+    ):
+        k = int(state.drafts.shape[0])
+        depth = _entropy_depth(state.draft_entropy[1].tolist(), k, tau)
+        if depth < k:
+            _clip_block_drafts(state, depth)
     if (
         drafter is not None
         and verify_result is None

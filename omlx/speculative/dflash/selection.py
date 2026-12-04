@@ -125,6 +125,24 @@ def fused_select_eligible(selector, hidden) -> bool:
     )
 
 
+def _candidate_entropy(candidates, unary, projected, anchors, pcb, scb, tokens, cap):
+    f32 = mx.float32
+    pred = mx.concatenate(
+        [anchors.reshape(-1, 1).astype(mx.int32), tokens[:, :-1].astype(mx.int32)],
+        axis=1,
+    )
+    edge = mx.sum(
+        (pcb[pred].astype(f32) * projected.astype(f32))[:, :, None, :]
+        * scb[candidates].astype(f32),
+        axis=-1,
+    )
+    scores = unary.astype(f32) + edge
+    if cap > 0:
+        scores = cap * mx.tanh(scores / cap)
+    lp = scores - mx.logsumexp(scores, axis=-1, keepdims=True)
+    return (-mx.sum(mx.exp(lp) * lp, axis=-1))[0]
+
+
 def select_fused(
     selector,
     hidden,
@@ -134,8 +152,13 @@ def select_fused(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
+    entropy_out: list | None = None,
 ) -> list[tuple]:
-    """``select_sampled`` in one launch with sparse q over the candidates."""
+    """``select_sampled`` in one launch with sparse q over the candidates.
+
+    With ``entropy_out`` and a single row, appends the lazy ``(length,)``
+    entropy of each position's candidate softmax.
+    """
     batch, length, vocab = logits.shape
     search_logits = (
         logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
@@ -179,6 +202,19 @@ def select_fused(
         output_shapes=[(batch, length), (batch, length, selector.top_k)],
         output_dtypes=[mx.int32, mx.float32],
     )
+    if entropy_out is not None and len(samplers) == 1:
+        entropy = _candidate_entropy(
+            candidates,
+            unary,
+            projected,
+            anchors,
+            pcb,
+            selector.successor_codebook.weight,
+            tokens,
+            cap,
+        )
+        mx.async_eval(entropy)
+        entropy_out.append(entropy)
     return [
         (
             tokens[index : index + 1],

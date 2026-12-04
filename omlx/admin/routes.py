@@ -522,6 +522,7 @@ class ModelSettingsRequest(BaseModel):
     dflash_draft_quant_enabled: bool | None = None
     dflash_draft_quant_weight_bits: int | None = None
     dflash_draft_quant_group_size: int | None = None
+    dflash_draft_entropy_tau: float | None = Field(default=None, ge=0)
     dflash_draft_window_size: int | None = None
     dflash_block_size: int | None = None
     dflash_verify_mode: str | None = None
@@ -1192,6 +1193,7 @@ def _sanitize_diffusion_settings_dict(settings: dict) -> None:
         "dflash_draft_quant_enabled",
         "dflash_draft_quant_weight_bits",
         "dflash_draft_quant_group_size",
+        "dflash_draft_entropy_tau",
         "dflash_draft_window_size",
         "dflash_block_size",
         "dflash_verify_mode",
@@ -1294,6 +1296,7 @@ def _sanitize_diffusion_model_settings(settings) -> None:
     settings.dflash_draft_quant_enabled = None
     settings.dflash_draft_quant_weight_bits = None
     settings.dflash_draft_quant_group_size = None
+    settings.dflash_draft_entropy_tau = None
     settings.dflash_draft_window_size = None
     settings.dflash_block_size = None
     settings.dflash_verify_mode = None
@@ -3596,6 +3599,8 @@ async def update_model_settings(
             if request.dflash_draft_quant_group_size is not None
             else None
         )
+    if "dflash_draft_entropy_tau" in sent:
+        current_settings.dflash_draft_entropy_tau = request.dflash_draft_entropy_tau
     if "dflash_draft_window_size" in sent:
         # 0 / None / negative -> use the checkpoint's window.
         value = request.dflash_draft_window_size
@@ -3848,6 +3853,7 @@ async def update_model_settings(
         or "dflash_draft_quant_enabled" in sent
         or "dflash_draft_quant_weight_bits" in sent
         or "dflash_draft_quant_group_size" in sent
+        or "dflash_draft_entropy_tau" in sent
         or "dflash_draft_window_size" in sent
         or "dflash_block_size" in sent
         or "dflash_verify_mode" in sent

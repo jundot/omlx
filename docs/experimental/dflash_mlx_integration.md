@@ -30,6 +30,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 | `dflash_block_size` | Block size (anchor plus proposals); clamped to the trained block and to the Lightning MTP verify limit (9). |
 | `dflash_verify_mode` | `adaptive` (default) lets the Lightning MTP depth controllers choose how many drafts of each block to verify from measured cost and acceptance; `dflash` and `off` verify the whole block. A stored `ddtree` loads as `adaptive`. |
 | `dflash_draft_window_size` | Context tokens the drafter attends to (default: the draft's `sliding_window`, else 2048). |
+| `dflash_draft_entropy_tau` | Off by default. When set (nats, at least 0), a single greedy request outside `adaptive` verify mode verifies only the leading drafts whose summed draft entropy stays within it, and at least one. Batches, sampling, logits processors and the adaptive depth controllers verify the block as before. |
 
 DFlash is mutually exclusive with Lightning MTP, VLM MTP and MoE expert offload. Changing any DFlash setting on a loaded model reloads it.
 
