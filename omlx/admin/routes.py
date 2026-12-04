@@ -10463,6 +10463,13 @@ async def start_oq_quantization(
                 "oQ re-quantization is not supported"
             ),
         )
+    settings_manager = _get_settings_manager()
+    source = Path(request.model_path).resolve()
+    trust_remote_code = any(
+        settings_manager.get_settings(model_id).trust_remote_code
+        for model_id, entry in _get_engine_pool()._entries.items()
+        if Path(entry.model_path).resolve() == source
+    )
     try:
         task = await _oq_manager.start_quantization(
             model_path=request.model_path,
@@ -10482,6 +10489,7 @@ async def start_oq_quantization(
             mtp_assistant_model_path=request.mtp_assistant_model_path,
             preserve_ngram_table=request.preserve_ngram_table,
             hadamard=request.hadamard,
+            trust_remote_code=trust_remote_code,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
