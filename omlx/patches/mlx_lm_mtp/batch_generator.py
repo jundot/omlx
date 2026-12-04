@@ -4540,6 +4540,11 @@ def _max_verify_rows(model: Any) -> Optional[int]:
     return None
 
 
+def _tokens_to_commit_boundary(gen_batch):
+    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+    return align - len(gen_batch.tokens[0]) % align if align > 0 else 0
+
+
 def _context_copy_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -4893,9 +4898,7 @@ def _run_verify_cycle_chain(
     # Apply boundary alignment after the rollback clamp so its final accepted
     # count remains authoritative. If alignment itself requires more rollback,
     # re-run the model clamp against the shorter accepted prefix.
-    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
-    emitted = len(gen_batch.tokens[0])
-    to_boundary = ((emitted // align) + 1) * align - emitted if align > 0 else 0
+    to_boundary = _tokens_to_commit_boundary(gen_batch)
     if 0 < to_boundary < m:
         m = to_boundary
         if callable(clamp):
@@ -4942,7 +4945,7 @@ def _run_verify_cycle_chain(
     # A clamp can put the final verify token on the boundary, while a full
     # accept can put its bonus token there. Neither token is present in the
     # backbone cache yet, so materialize it before the queue reaches it.
-    materialize_boundary_emit = align > 0 and to_boundary > 0 and to_boundary == m + 1
+    materialize_boundary_emit = to_boundary == m + 1
     state.boundary_emit_pending = materialize_boundary_emit
     if materialize_boundary_emit:
         draft_jobs = None

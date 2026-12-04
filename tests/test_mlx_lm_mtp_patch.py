@@ -4022,13 +4022,16 @@ def test_shared_block_drafts_with_context_copy(monkeypatch, align):
     cohorts = []
 
     def predraft_batch(items):
-        cohorts.append([state.uid for _, state, _, _, _ in items])
+        cohorts.append([len(row.tokens[0]) for row, _, _, _, _ in items])
         return False
 
     monkeypatch.setattr(drafter, "predraft_batch", predraft_batch, raising=False)
     output, _ = generate(model, prompts, limits)
     assert output == expected
-    assert ([0, 1] in cohorts) == (align == 0)
+    assert cohorts
+    assert all(len(group) == 2 for group in cohorts)
+    if align:
+        assert all(n // align == (n + 3) // align for group in cohorts for n in group)
 
 
 class IllegalThenLegalDrafter(TableDrafter):
