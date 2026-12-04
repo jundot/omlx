@@ -535,6 +535,10 @@ class _Plan:
 
 
 _M5_PRO_VOCAB_SHAPE = (248320, 2048)
+_M5_PRO_VOCAB_TILES = {
+    3: (3, 4), 4: (2, 8), 5: (5, 2), 6: (3, 4),
+    7: (7, 2), 8: (2, 8), 16: (2, 8),
+}
 
 
 def _verified_vocab_plan(linear, x, rows):
@@ -544,11 +548,11 @@ def _verified_vocab_plan(linear, x, rows):
         or linear.group_size != 64
         or x.dtype != mx.bfloat16
         or (n, k) != _M5_PRO_VOCAB_SHAPE
-        or rows not in (3, 4, 8, 16)
+        or rows not in _M5_PRO_VOCAB_TILES
         or mx.device_info().get("device_name") != "Apple M5 Pro"
     ):
         return None
-    tile = (3, 4) if rows == 3 else (2, 8)
+    tile = _M5_PRO_VOCAB_TILES[rows]
     plan = _Plan(linear, x, rows, tile)
     shape = ("linear", linear.bits, linear.group_size, k, n, rows, tile, x.dtype)
     weights = [(linear.weight, linear.scales, linear.biases)]

@@ -171,7 +171,7 @@ def test_partial_shared_row_tiles_equal_serial(rows, dtype, grouped, monkeypatch
         assert _bit_equal(output, expected)
 
 
-@pytest.mark.parametrize("rows", [3, 4, 8, 16])
+@pytest.mark.parametrize("rows", [3, 4, 5, 6, 7, 8, 16])
 def test_m5_pro_vocab_verify_matches_serial(monkeypatch, rows):
     k, n = 2048, 256
     monkeypatch.setattr(row_exact_qmv, "_M5_PRO_VOCAB_SHAPE", (n, k))
