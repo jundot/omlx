@@ -135,6 +135,42 @@ class TestListModelsSettings:
         assert model["qwen4_ple_resident_bytes"] == 1000
         assert model["qwen4_ple_mmap_bytes"] == 400
 
+    def test_list_models_offers_ple_offload_for_a_gguf_splash_streams(self, tmp_path):
+        model_path = tmp_path / "flash-next"
+        model_path.mkdir()
+        pool = MagicMock()
+        pool.get_status.return_value = {
+            "models": [
+                {
+                    "id": "flash-next",
+                    "model_path": str(model_path),
+                    "config_model_type": "qwen4_exp",
+                    "estimated_size": 1000,
+                    "model_format": "gguf",
+                }
+            ]
+        }
+        pool._fallback_admission_ceiling.return_value = 500
+        pool.splash_ple_stream_supported.return_value = True
+        manager = MagicMock()
+        manager.get_all_settings.return_value = {}
+        state = MagicMock(default_model=None)
+
+        with (
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+            patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+            patch.object(admin_routes, "_get_server_state", return_value=state),
+            patch.object(admin_routes, "_get_global_settings", return_value=None),
+            patch.object(admin_routes, "_dflash_compat_for_model", return_value=(False, "")),
+            patch.object(admin_routes, "_mtp_compat_for_model", return_value=(False, "")),
+            patch.object(admin_routes, "_paroquant_compat_for_model", return_value=(False, "")),
+        ):
+            result = asyncio.run(admin_routes.list_models(is_admin=True))
+
+        model = result["models"][0]
+        assert model["qwen4_ple_ssd_offload_supported"] is True
+        pool.splash_ple_stream_supported.assert_called_once_with("flash-next", None)
+
     def test_list_models_reports_forced_deepseek_v41_engram_offload(self, tmp_path):
         from omlx.patches.deepseek_v41.residency import (
             EngramResidencyEstimate,

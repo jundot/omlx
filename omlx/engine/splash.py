@@ -171,6 +171,8 @@ _INKLING2_LAYER_VISITS = 48
 _INKLING2_FULL_ATTENTION_VISITS = 8
 _QWEN4_FAMILY = "Qwen4-35B-A3B"
 _QWEN4_CONTEXT = 1048576
+# The families whose GGUFs carry the PLE n-gram table that Splash streams.
+_PLE_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
 SPLASH_INSTALL_HINT = (
     "Splash is not installed: brew install incoai/tap/splash (M3 or later), "
     "or splash-m1 for M1/M2 Macs (https://github.com/paperniuk/splash/releases)"
@@ -346,6 +348,10 @@ class SplashBinary:
     @property
     def accepts_activations(self) -> bool:
         return self.version_tuple >= ACTIVATIONS_VERSION
+
+    @property
+    def accepts_ple_memory(self) -> bool:
+        return self.version_tuple >= PLE_STREAM_VERSION
 
     @property
     def accepts_max_concurrent_requests(self) -> bool:
@@ -805,6 +811,30 @@ def _splash_projector_rank(name: str) -> int:
     return len(_SPLASH_PROJECTOR_ORDER)
 
 
+def splash_ple_table_bytes(model_path: str | Path) -> int:
+    """Bytes of the PLE n-gram table in a model's GGUF parts; 0 when its family
+    has no such table, it is an MLX checkpoint, or no shard carries it."""
+    path = Path(model_path)
+    config = _read_config(path) or {}
+    source = _gguf_source(config)
+    if source is None or splash_family(config) not in _PLE_FAMILIES:
+        return 0
+    return sum(
+        tensor_bytes(path / part, _PLE_TENSOR) for part in source.get("parts") or []
+    )
+
+def splash_ple_stream_supported(
+    model_path: str | Path, splash_version: str | None
+) -> bool:
+    """Whether Splash can keep a model's PLE table in its SSD-streamed row cache."""
+    version = _version_tuple(splash_version or "")
+    return (
+        version is not None
+        and version >= PLE_STREAM_VERSION
+        and splash_ple_table_bytes(model_path) > 0
+    )
+
+
 def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     """Bytes of the weights Splash loads: the safetensors, or for a GGUF its
     file and the projector Splash pairs it with."""
@@ -819,12 +849,8 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     parts = source.get("parts") or []
     size = sum((path / name).stat().st_size for name in [*parts, *loaded])
     version = _version_tuple(splash_version or "")
-    if (
-        version is not None
-        and version >= PLE_STREAM_VERSION
-        and splash_family(config) == "Qwen3.8-Flash-Next"
-    ):
-        table = sum(tensor_bytes(path / part, _PLE_TENSOR) for part in parts)
+    if version is not None and version >= PLE_STREAM_VERSION:
+        table = splash_ple_table_bytes(path)
         size -= table - min(table, PLE_ROW_CACHE_BYTES)
     return size
 
@@ -861,7 +887,12 @@ def splash_memory_estimate(
     context = max_context or SPLASH_NATIVE_CONTEXT
     kv = _kv_bytes_per_token(text, kv_format) * context
     draft = int(_safetensors_bytes(draft_path) * _DRAFT_LOAD_RATIO)
-    return _weight_bytes(path, splash_version) + draft + _RUNTIME_RESERVE_BYTES + kv
+    return (
+        _weight_bytes(path, splash_version)
+        + draft
+        + _RUNTIME_RESERVE_BYTES
+        + kv
+    )
 
 
 # -- model staging -------------------------------------------------------------
@@ -1309,6 +1340,7 @@ class SplashOptions:
     cache_disk_bytes: int = 0
     cache_dir: Path | None = None
     max_concurrent_requests: int | None = None
+    ple_streaming: bool = False
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1472,6 +1504,11 @@ class SplashEngine(BaseEngine):
             command += ["--max-memory", str(options.max_memory_bytes)]
         if not options.ane_prefill:
             command.append("--disable-ane")
+        # The PLE row cache Splash auto-sizes on its own streams the whole
+        # table from the SSD at a smaller cap; the toggle pins it to the size
+        # the memory estimate charges. Unset leaves Splash's own choice.
+        if options.ple_streaming and self._target.binary.accepts_ple_memory:
+            command += ["--ple-memory", str(PLE_ROW_CACHE_BYTES)]
         if (
             options.max_concurrent_requests
             and self._target.binary.accepts_max_concurrent_requests

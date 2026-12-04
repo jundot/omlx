@@ -42508,6 +42508,18 @@
         }
       }
     },
+    "settings.memory.ssd_ngram_offload.splash_sub" : {
+      "comment" : "Sublabel for the SSD N-gram offload toggle while Splash serves the model",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Splash keeps the large N-gram table on SSD and caches the rows it needs in memory. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model."
+          }
+        }
+      }
+    },
     "settings.memory.ssd_ngram_offload.sub" : {
       "comment" : "Sublabel for the shared SSD N-gram offload toggle",
       "extractionState" : "manual",

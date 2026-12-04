@@ -62,6 +62,7 @@ Unloading the model stops the Splash process. Splash runs in its own process gro
 | Integrations → SSD cache, per Splash model (empty: the oMLX SSD cache size, 0: off) | `--max-cache-disk` with `--persistent-cache` under `<SSD cache dir>/splash/<model>/`; `--max-cache-disk 0` when it is 0 or the oMLX SSD cache is off (cache disabled or hot cache only) |
 | Integrations → Neural Engine prefill | off adds `--disable-ane` |
 | Integrations → Concurrent requests (Splash 1.7.1+; Auto: Splash's default of 4) | `--max-concurrent-requests`; requests beyond it wait in Splash's queue |
+| Model's SSD N-gram Offload (Qwen3.8-Flash-Next and Qwen4 GGUFs, Splash 1.6.1+) | on adds `--ple-memory 237M`, a RAM row cache of the PLE n-gram table with the rest streamed from the SSD; off leaves Splash's auto sizing, which streams as well and caps the cache at what the memory allows |
 | `reasoning_effort`, `enable_thinking: false` | `reasoning_effort` (`enable_thinking: false` becomes `none`); Flint and Inkling-2-Mini can still reason with thinking off |
 | Anthropic `output_config.effort` | `reasoning_effort`, only at the levels Splash knows (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and their aliases; a numeric effort is ignored, and `thinking: disabled` or `enable_thinking: false` makes it `none` |
 | `response_format` (JSON object / JSON schema) | enforced by Splash itself, no prompt injection |

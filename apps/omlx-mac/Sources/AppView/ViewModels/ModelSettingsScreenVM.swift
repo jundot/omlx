@@ -535,6 +535,12 @@ final class ModelSettingsScreenVM {
         usesQwen4PleOffload || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)
     }
 
+    /// The SSD N-gram row stays live when the external engine can stream
+    /// the table itself; every other engine ignores it.
+    var externalEnginePleStreaming: Bool {
+        effectiveExternalEngine == "splash" && qwen4PleSsdOffloadSupported
+    }
+
     var ssdNgramOffloadForced: Bool {
         usesQwen4PleOffload ? qwen4PleSsdOffloadForced : deepseekV41EngramSsdOffloadForced
     }

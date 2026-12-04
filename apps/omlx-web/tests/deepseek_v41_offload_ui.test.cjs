@@ -55,6 +55,39 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     console.log('PASS: forced/saved/toggled/other-model modal state and actual PUT payload');
 })().catch(error => {console.error(error); process.exitCode = 1});
 
+(async () => {
+    // Splash streams the PLE table itself: the SSD N-gram row stays live
+    // on it, while every other external engine locks the whole section.
+    const app = context.dashboard();
+    for (const [engine, supported, streaming] of [
+        ['splash', true, true],
+        ['splash', false, false],
+        ['transformers', true, false],
+        ['', true, false],
+    ]) {
+        app.modelSettings = {external_engine: engine, qwen4_ple_ssd_offload_supported: supported};
+        assert.equal(app.externalEnginePleStreaming(), streaming);
+    }
+
+    const html = fs.readFileSync(path.join(root,
+        'omlx_web/templates/dashboard/_modal_model_settings.html'), 'utf8');
+    const gate = html.split('id="ms-memory"')[1].match(/:class="([^"]+)"/)[1];
+    for (const [engine, supported, expected] of [
+        ['splash', true, ''],
+        ['splash', false, 'opacity-40 pointer-events-none'],
+        ['transformers', true, 'opacity-40 pointer-events-none'],
+        ['', false, ''],
+    ]) {
+        app.modelSettings = {external_engine: engine, qwen4_ple_ssd_offload_supported: supported};
+        const scope = {
+            effectiveExternalEngine: () => app.effectiveExternalEngine(),
+            externalEnginePleStreaming: () => app.externalEnginePleStreaming(),
+        };
+        assert.equal(vm.runInNewContext(gate, scope), expected);
+    }
+    console.log('PASS: SSD N-gram row stays live on Splash with PLE streaming');
+})().catch(error => {console.error(error); process.exitCode = 1});
+
 {
     const app = context.dashboard();
     app.oqModels = [

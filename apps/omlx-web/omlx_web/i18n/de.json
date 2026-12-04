@@ -1358,6 +1358,7 @@
   "modal.model_settings.enable_thinking_reset": "Auf Modellstandard zurücksetzen",
   "modal.model_settings.ssd_ngram_offload": "N-Gramm-Auslagerung auf SSD",
   "modal.model_settings.ssd_ngram_offload_hint": "Hält die große N-Gramm-Tabelle auf SSD und liest nur die benötigten Zeilen. Spart Arbeitsspeicher; die Geschwindigkeit hängt von den SSD-Lesevorgängen ab. Eine Änderung dieser Einstellung lädt das Modell neu.",
+  "modal.model_settings.ssd_ngram_offload_splash_hint": "Splash keeps the large N-gram table on SSD and caches the rows it needs in memory. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
   "modal.model_settings.ssd_ngram_offload_forced": "Erforderlich, da das Laden in den Arbeitsspeicher das konfigurierte Modellspeicherlimit überschreitet.",
   "modal.model_settings.deepseek_v41_ced_prefill": "CED-Prefill-Beschleunigung (DeepSeek V4.1)",
   "modal.model_settings.deepseek_v41_ced_prefill_hint": "Verbessert die Prefill-Geschwindigkeit in getesteten Konfigurationen um etwa 74–79%. Nutzt die Causal-Encoder-Decoder-Architektur des Modells, um den Rechenaufwand beim Decoder-Prefill zu senken.",

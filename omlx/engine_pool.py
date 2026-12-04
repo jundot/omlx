@@ -46,6 +46,7 @@ from .engine.splash import (
     resolve_splash_target,
     splash_draft_to_download,
     splash_memory_estimate,
+    splash_ple_stream_supported,
     splash_repo_id,
 )
 from .engine.splash import (
@@ -2270,6 +2271,19 @@ class EnginePool:
             self._splash_draft_candidates(model_settings),
         )
 
+    def splash_ple_stream_supported(
+        self, model_id: str, model_settings: object | None
+    ) -> bool:
+        """Whether the Splash serving ``model_id`` can stream its PLE table
+        from the SSD, which its launcher and GGUF shards must support."""
+        entry = self._entries.get(model_id)
+        if entry is None:
+            return False
+        target, _ = self.splash_target(model_id, model_settings)
+        if target is None:
+            return False
+        return splash_ple_stream_supported(entry.model_path, target.binary.version)
+
     def splash_draft_to_download(
         self, model_id: str, model_settings: object | None
     ) -> str | None:
@@ -2552,6 +2566,11 @@ class EnginePool:
                 cache_disk_bytes=cache_disk_bytes,
                 cache_dir=cache_dir,
                 max_concurrent_requests=integrations.splash_max_concurrent_requests,
+                ple_streaming=bool(
+                    getattr(model_settings, "qwen4_ple_ssd_offload", False)
+                ) and splash_ple_stream_supported(
+                    entry.model_path, target.binary.version
+                ),
             ),
         )
 

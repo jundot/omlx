@@ -1254,6 +1254,22 @@ class TestRequestTranslation:
 
         assert "--activations" not in engine._serve_command(9000)
 
+    @pytest.mark.parametrize(
+        ("version", "streaming", "sent"),
+        [
+            ("1.6.1", True, str(splash_mod.PLE_ROW_CACHE_BYTES)),
+            ("1.6.1", False, None),
+            ("1.6.0", True, None),
+        ],
+    )
+    def test_serve_command_ple_memory(self, tmp_path, version, streaming, sent):
+        engine = _engine(tmp_path, version=version, ple_streaming=streaming)
+
+        command = engine._serve_command(9000)
+
+        flag = "--ple-memory"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
     def test_default_activation_precision_keeps_bf16(self):
         assert SplashOptions().activations == "bf16"
 
@@ -1893,6 +1909,64 @@ class TestEnginePool:
         launchers("splash")
         engine = pool._external_engine_for(entry, ModelSettings(), "vlm")
         assert isinstance(engine, SplashEngine)
+
+    def test_ple_offload_setting_streams_the_gguf_table_on_splash(
+        self, tmp_path, launchers, global_settings, write_gguf
+    ):
+        launchers("splash", version="1.7.3")
+        model = _write_model(
+            tmp_path / "models" / "Flash-Next", text_config=FLASH_NEXT_TEXT
+        )
+        (model / "model.safetensors").unlink()
+        config = json.loads((model / "config.json").read_text())
+        config["omlx_gguf"] = {
+            "parts": ["Flash-Next.gguf"],
+            "directory": str(model),
+        }
+        (model / "config.json").write_text(json.dumps(config))
+        draft = _write_draft(tmp_path / "draft", FLASH_NEXT_TEXT)
+        pool = EnginePool()
+        entry = EngineEntry(
+            model_id="Flash-Next",
+            model_path=str(model),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=GIB,
+        )
+        pool._entries[entry.model_id] = entry
+        pool._entries["Flash-Next-DFlash2"] = EngineEntry(
+            model_id="Flash-Next-DFlash2",
+            model_path=str(draft),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=GIB,
+            is_helper=True,
+        )
+
+        # A shard without the PLE tensor has nothing to stream.
+        write_gguf(model / "Flash-Next.gguf", {})
+        off = pool._external_engine_for(
+            entry, ModelSettings(external_engine="splash", qwen4_ple_ssd_offload=True),
+            "batched",
+        )
+        assert off._options.ple_streaming is False
+        assert "--ple-memory" not in off._serve_command(9000)
+
+        write_gguf(
+            model / "Flash-Next.gguf",
+            {},
+            tensors=[("per_layer_token_embd.weight", (1024, 64))],
+        )
+        streamed = pool._external_engine_for(
+            entry, ModelSettings(external_engine="splash", qwen4_ple_ssd_offload=True),
+            "batched",
+        )
+        assert streamed._options.ple_streaming is True
+        command = streamed._serve_command(9000)
+        flag = "--ple-memory"
+        assert command[command.index(flag) + 1] == str(
+            splash_mod.PLE_ROW_CACHE_BYTES
+        )
 
     async def test_gguf_over_the_ceiling_reports_why_splash_cannot_serve(
         self, tmp_path, launchers, global_settings

@@ -91,7 +91,15 @@ struct ModelSettingsScreen: View {
                 }
             }
         case .memory:
-            EnginePage(vm: vm) { MemorySavingSection(vm: vm, client: services.client) }
+            EnginePage(vm: vm, liveContent: {
+                // Splash serves the model, but its PLE row cache honors the
+                // SSD N-gram toggle, so that row stays out of the locked set.
+                if vm.externalEnginePleStreaming {
+                    ListGroup { SsdNgramOffloadRow(vm: vm, client: services.client) }
+                }
+            }) {
+                MemorySavingSection(vm: vm, client: services.client)
+            }
         case .advanced:
             AdvancedPage(vm: vm, client: services.client)
         case .experimental:
@@ -1453,9 +1461,20 @@ private struct GrammarEditor: View {
 
 /// Page of MLX engine settings. An external engine serving the model
 /// bypasses all of them, so the page says so and locks its rows.
-private struct EnginePage<Content: View>: View {
+private struct EnginePage<Content: View, Live: View>: View {
     var vm: ModelSettingsScreenVM
+    @ViewBuilder var liveContent: () -> Live
     @ViewBuilder var content: () -> Content
+
+    init(
+        vm: ModelSettingsScreenVM,
+        @ViewBuilder liveContent: @escaping () -> Live = { EmptyView() },
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.vm = vm
+        self.liveContent = liveContent
+        self.content = content
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1467,6 +1486,7 @@ private struct EnginePage<Content: View>: View {
                     .padding(.horizontal, 28)
                     .padding(.bottom, 8)
             }
+            liveContent()
             content()
                 .disabled(!vm.effectiveExternalEngine.isEmpty)
         }
@@ -1786,23 +1806,10 @@ private struct MemorySavingSection: View {
     var body: some View {
         ListGroup {
             // Per-model residency choice: saves on commit and never enters
-            // a profile.
-            if vm.ssdNgramOffloadSupported {
-                Row(label: String(localized: "settings.memory.ssd_ngram_offload.label",
-                                  defaultValue: "SSD N-gram Offload",
-                                  comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"),
-                    sublabel: vm.ssdNgramOffloadForced
-                        ? String(localized: "settings.advanced.qwen4_ssd_offload.forced",
-                                 defaultValue: "Required because resident loading exceeds the configured model-memory limit.",
-                                 comment: "Sublabel when SSD N-gram offload is forced by memory limits")
-                        : String(localized: "settings.memory.ssd_ngram_offload.sub",
-                                 defaultValue: "Keeps the large N-gram table (Qwen4 PLE or DeepSeek V4.1 Engram) on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
-                                 comment: "Sublabel for the shared SSD N-gram offload toggle")) {
-                    RowSwitch(isOn: vm.bind($vm.ssdNgramOffload, save: {
-                        Task { await vm.save(.ssdNgramOffload, client: client) }
-                    }))
-                    .disabled(vm.ssdNgramOffloadForced)
-                }
+            // a profile. The row leaves the locked group, as its own group,
+            // when the external engine streams the table itself.
+            if vm.ssdNgramOffloadSupported && !vm.externalEnginePleStreaming {
+                SsdNgramOffloadRow(vm: vm, client: client)
             }
             if vm.moeExpertOffloadSupported {
                 Row(label: String(localized: "settings.memory.moe_offload.label",
@@ -1877,6 +1884,36 @@ private struct MemorySavingSection: View {
         return String(localized: "settings.experimental.turboquant.sub",
                       defaultValue: "Quantize the KV cache during prefill. Saves memory at a small quality cost.",
                       comment: "Sublabel describing TurboQuant KV cache")
+    }
+}
+
+/// The SSD N-gram Offload switch: Qwen4 PLE and DeepSeek V4.1 Engram keep
+/// their large N-gram table on SSD in-process; on Splash the same toggle
+/// picks Splash's own PLE row cache.
+private struct SsdNgramOffloadRow: View {
+    @Bindable var vm: ModelSettingsScreenVM
+    let client: OMLXClient
+
+    var body: some View {
+        Row(label: String(localized: "settings.memory.ssd_ngram_offload.label",
+                          defaultValue: "SSD N-gram Offload",
+                          comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"),
+            sublabel: vm.ssdNgramOffloadForced
+                ? String(localized: "settings.advanced.qwen4_ssd_offload.forced",
+                         defaultValue: "Required because resident loading exceeds the configured model-memory limit.",
+                         comment: "Sublabel when SSD N-gram offload is forced by memory limits")
+                : vm.externalEnginePleStreaming
+                    ? String(localized: "settings.memory.ssd_ngram_offload.splash_sub",
+                             defaultValue: "Splash keeps the large N-gram table on SSD and caches the rows it needs in memory. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
+                             comment: "Sublabel for the SSD N-gram offload toggle while Splash serves the model")
+                    : String(localized: "settings.memory.ssd_ngram_offload.sub",
+                             defaultValue: "Keeps the large N-gram table (Qwen4 PLE or DeepSeek V4.1 Engram) on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
+                             comment: "Sublabel for the shared SSD N-gram offload toggle")) {
+            RowSwitch(isOn: vm.bind($vm.ssdNgramOffload, save: {
+                Task { await vm.save(.ssdNgramOffload, client: client) }
+            }))
+            .disabled(vm.ssdNgramOffloadForced)
+        }
     }
 }
 
