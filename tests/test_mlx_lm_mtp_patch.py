@@ -1714,6 +1714,30 @@ class TestBatchGeneratorDispatch:
         assert batch._next_tokens.tolist() == [5]
         assert not hasattr(batch, "_omlx_mtp_state")
 
+    def test_dspark_park_keeps_the_committed_cache(self, monkeypatch):
+        bg, batch, state, backbone_calls = self._make_handoff_batch(
+            monkeypatch,
+            queue_entries=[],
+            next_main=mx.array([7], dtype=mx.uint32),
+        )
+        backbone = bg._call_backbone
+
+        def dspark_taps(model, inputs, cache):
+            logits, _, _ = backbone(model, inputs, cache)
+            return logits, mx.zeros((1, inputs.shape[1], 3 * 4)), None
+
+        monkeypatch.setattr(bg, "_call_backbone", dspark_taps)
+        batch.model = SimpleNamespace(
+            _omlx_dspark_decode_enabled=True,
+            model=SimpleNamespace(norm=nn.RMSNorm(4)),
+        )
+        state.chain = True
+        state.head_history_primed = True
+        state.mtp_cache = []
+
+        assert bg._park_mtp_to_standard(batch, state) is True
+        assert backbone_calls == [1]
+
     def test_failed_reentry_probe_doubles_cooldown(self, monkeypatch):
         import mlx.core as mx
 
