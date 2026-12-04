@@ -282,6 +282,7 @@ _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
 _REQUIRED_MODEL_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
+_COMPAT_TOKENIZER_FILE = Path("tokenizer-compat") / "tokenizer.json"
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
 _PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
@@ -714,10 +715,18 @@ def _check_model(
         problem = _quantization_problem(config, binary)
         if problem:
             return problem
-    missing = [name for name in _REQUIRED_MODEL_FILES if not (path / name).is_file()]
+    missing = [name for name in _REQUIRED_MODEL_FILES if not _has_model_file(path, name)]
     if missing:
         return f"Splash needs {', '.join(missing)} in the model folder"
     return binary, family, text
+
+
+def _has_model_file(path: Path, name: str) -> bool:
+    if (path / name).is_file():
+        return True
+    if name == "tokenizer.json":
+        return (path / _COMPAT_TOKENIZER_FILE).is_file()
+    return False
 
 
 def resolve_splash_target(
@@ -900,8 +909,16 @@ def _snapshot_additions(model_path: Path) -> dict[str, Path | bytes]:
     - A vision checkpoint without a processor file gets one with the
       preprocessing Splash runs. Patch and merge sizes come from the vision
       config, so Splash still refuses a tower it cannot prepare images for.
+    - A Qwen4 checkpoint that ships ``tokenizer.json`` under
+      ``tokenizer-compat/`` gets a root ``tokenizer.json`` link so Splash finds
+      it without copying files into the model folder.
     """
     additions: dict[str, Path | bytes] = {}
+    if (
+        not (model_path / "tokenizer.json").is_file()
+        and (model_path / _COMPAT_TOKENIZER_FILE).is_file()
+    ):
+        additions["tokenizer.json"] = model_path / _COMPAT_TOKENIZER_FILE
     nested = _nested_shards(model_path)
     if nested:
         index = _read_json(model_path / _SHARD_INDEX)
