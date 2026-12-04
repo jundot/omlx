@@ -3105,7 +3105,6 @@ class Qwen4ExpGatedResidual(nn.Module):
             and hyper_input.ndim == 3
             and hyper_input.shape[:2] == (1, 1)
             and hyper_input.dtype == self.hc_norm.weight.dtype
-            and not get_mtp_runtime().enabled
         ):
             return compiled_forward(hyper_input)
         return self._forward(hyper_input, target_verify=target_verify)
@@ -3118,7 +3117,6 @@ class Qwen4ExpGatedResidual(nn.Module):
             and not target_verify
             and hyper_input.shape == (1, 1, self.hc_count * self.hidden_size)
             and hyper_input.dtype == self.hc_norm.weight.dtype
-            and not get_mtp_runtime().enabled
         ):
             from .hc_projection import hybrid_projection
 

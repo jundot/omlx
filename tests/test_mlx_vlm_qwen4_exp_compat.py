@@ -493,7 +493,7 @@ def test_qwen4_exp_load_enables_hyper_connection_optimizations(monkeypatch, capl
     assert "Fused 1 resident Qwen4-Exp PLE table" in caplog.text
 
 
-def test_qwen4_exp_load_skips_projection_fusion_during_mtp_verify(
+def test_qwen4_exp_load_keeps_projection_fusion_for_non_verify_decode_when_mtp_enabled(
     monkeypatch, caplog
 ):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -520,12 +520,11 @@ def test_qwen4_exp_load_skips_projection_fusion_during_mtp_verify(
 
     assert model.load_weights([], strict=False) is model
 
-    fuse.assert_not_called()
+    fuse.assert_called_once_with(model)
     fuse_ple.assert_called_once_with(model)
     compile_connections.assert_called_once_with(model)
-    assert "Skipped Qwen4-Exp exact hybrid projections" in caplog.text
     assert (
-        "0 exact hybrid projection pairs, 100 compiled decode paths"
+        "96 exact hybrid projection pairs, 100 compiled decode paths"
         in caplog.text
     )
 
