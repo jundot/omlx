@@ -30,6 +30,7 @@ from omlx.utils.sampling import fused_topk_logprobs
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
+from .edit_copy import EditContextCopy
 
 logger = logging.getLogger(__name__)
 
@@ -4573,7 +4574,8 @@ def _context_copy_drafts(
             and _cluster_mtp(gen_batch.model) is None
             and _is_greedy(gen_batch)
         )
-        state.context_copy = _context_copy.ContextCopy(
+        copier_type = EditContextCopy if bulk_copy else _context_copy.ContextCopy
+        state.context_copy = copier_type(
             max_copy=255 if bulk_copy else _context_copy.MAX_COPY,
             wide_window=(
                 cap > _context_copy.MAX_COPY

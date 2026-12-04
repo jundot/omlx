@@ -8,6 +8,7 @@ import copy
 import gc
 import importlib.util
 import json
+import random
 import sys
 from types import SimpleNamespace
 
@@ -36,6 +37,7 @@ from omlx.patches.mlx_lm_mtp import (
     qwen35_model,
 )
 from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
+from omlx.patches.mlx_lm_mtp.edit_copy import EditContextCopy
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
@@ -5674,6 +5676,28 @@ def test_block_drafter_widens_after_one_matched_window(short_match, width):
     assert bg._context_copy_drafts(batch, state, [], block=2) == source[18 : 18 + width]
     state.context_copy.observe(1, width)
     assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:20]
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_bulk_copy_predicts_edits_from_committed_tokens(periodic):
+    rng = random.Random(817)
+    prompt = [rng.randrange(100, 999) for _ in range(300)]
+    if periodic:
+        edited = [77 if i % 11 == 0 else token for i, token in enumerate(prompt)]
+        observed = 28
+    else:
+        for i in range(17, len(prompt), 11):
+            prompt[i] = 35
+        edited = [77 if token == 35 else token for token in prompt]
+        observed = 34
+    copier = EditContextCopy(True, wide_after_one_window=True, max_copy=255)
+    history = prompt.copy()
+    for i in range(0, observed, 2):
+        committed = edited[i : i + 2]
+        copier.extend(history, committed)
+        history.extend(committed)
+        proposal = copier.propose(2, wide_limit=65)
+    assert proposal == edited[observed : observed + 65]
 
 
 def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
