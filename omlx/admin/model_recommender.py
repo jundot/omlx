@@ -24,6 +24,7 @@ from huggingface_hub.utils import build_hf_headers, hf_raise_for_status
 
 from .. import settings as _settings
 from ..cluster.planner import _config_int, _kv_bytes_per_token_per_layer
+from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 from ..process_memory_enforcer import (
     _PREFILL_HEADROOM_SAFETY,
     _wired_limit_suggestion_bytes,
@@ -88,7 +89,7 @@ _NGRAM_EMBEDDING_MARKER = ".ngram_embedding."
 # acceptance, and the PLE-on-SSD cost the engine pool warns about (~2.5x).
 _BANDWIDTH_EFFICIENCY = 0.75
 _MTP_SPEEDUP = 1.5
-_SSD_TABLE_SPEED = {"qwen4_exp": 0.4}
+_SSD_TABLE_SPEED = dict.fromkeys(QWEN4_EXP_MODEL_TYPES, 0.4)
 _SPEED_LEVELS = ((60.0, 5), (35.0, 4), (18.0, 3), (9.0, 2))
 
 # Unified memory bandwidth in GB/s. Missing variants scale the base chip.
@@ -868,7 +869,9 @@ async def _fetch_families(author: str) -> tuple[list[Family], bool]:
         # is read, alongside the family config.
         listed = getattr(representative, "config", None) or {}
         table_rows = (
-            [row for row, _ in rows_] if _model_type(listed) == "qwen4_exp" else []
+            [row for row, _ in rows_]
+            if is_qwen4_exp_model_type(_model_type(listed))
+            else []
         )
         facts, *values = await asyncio.gather(
             cached(_facts_cache, representative, _family_facts, config_slots),
