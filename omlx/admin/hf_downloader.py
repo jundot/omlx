@@ -1930,11 +1930,15 @@ class HFDownloader(_QueuePersistenceMixin):
         return True
 
     async def cancel_download_for_dir(
-        self, target_dir: Path, files: list[str] | None = None
+        self,
+        target_dir: Path,
+        files: list[str] | None = None,
+        *,
+        subfolder: str | None = None,
     ) -> None:
         """Cancel the download writing into ``target_dir`` and wait for it.
 
-        With ``files``, only a download that fetches one of them is cancelled.
+        With ``files`` or ``subfolder``, only downloads that match are cancelled.
         """
         resolved = Path(target_dir).resolve()
         for task_id, active in list(self._active_tasks.items()):
@@ -1943,6 +1947,9 @@ class HFDownloader(_QueuePersistenceMixin):
                 continue
             if files is not None and task.files is not None:
                 if not set(task.files) & set(files):
+                    continue
+            if subfolder is not None and task.files is not None:
+                if not any(name.startswith(f"{subfolder}/") for name in task.files):
                     continue
             await self.cancel_download(task_id)
             await asyncio.gather(active, return_exceptions=True)

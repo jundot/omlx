@@ -2183,17 +2183,20 @@ def discover_models(
                 if _is_adapter_dir(child):
                     has_children = True
                     _register_adapter(adapters, child, child.name)
-                elif _register_gguf_folder(models, child, gguf_root):
-                    has_children = True
-                elif _skip_splash_package(child):
-                    has_children = True
-                elif _is_model_dir(child):
-                    has_children = True
-                    _register_model(models, child, child.name)
                 else:
-                    for model_id, variant in iter_repo_checkpoints(child):
+                    has_gguf = _register_gguf_folder(models, child, gguf_root)
+                    if _skip_splash_package(child):
                         has_children = True
-                        _register_model(models, variant, model_id)
+                        continue
+                    has_children |= has_gguf
+                    if _is_model_dir(child):
+                        if not has_gguf:
+                            has_children = True
+                            _register_model(models, child, child.name)
+                    else:
+                        for model_id, variant in iter_repo_checkpoints(child):
+                            has_children = True
+                            _register_model(models, variant, model_id)
 
             if not has_children:
                 logger.debug(

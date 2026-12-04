@@ -274,14 +274,11 @@ def _model_ggufs(folder: Path) -> list[Path]:
 
 def holds_checkpoint(folder: Path) -> bool:
     """Whether a subfolder of ``folder`` is a model checkpoint."""
-    try:
-        return any(
-            (path / "config.json").is_file()
-            for path in folder.iterdir()
-            if path.is_dir()
-        )
-    except OSError:
-        return False
+    return any(
+        config.is_file()
+        for pattern in ("*/config.json", "*/*/config.json")
+        for config in folder.glob(pattern)
+    )
 
 
 def find_models(folder: Path) -> list[GgufModel]:

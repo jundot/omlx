@@ -8385,7 +8385,7 @@
             },
 
             hfUpdateFor(model) {
-                if (!model.repo_id || !this.isModelDownloaded(model.repo_id)) return null;
+                if (!model.repo_id || (!model.checkpoint && !this.isModelDownloaded(model.repo_id))) return null;
                 return this.hfUpdates[model.repo_id.toLowerCase()];
             },
 
@@ -9043,7 +9043,18 @@
 
             // The model ID a finished download serves under.
             taskModelId(task) {
-                return task.gguf_model_id || task.repo_id.split('/').pop();
+                if (task.gguf_model_id) return task.gguf_model_id;
+                const variants = this.hfModels.filter(model =>
+                    model.checkpoint && model.repo_id?.toLowerCase() === task.repo_id.toLowerCase()
+                );
+                if (variants.length) {
+                    const matches = variants.filter(model =>
+                        !task.files || task.files.some(file => file.startsWith(model.checkpoint + '/'))
+                    );
+                    return matches.length === 1 ? matches[0].name : null;
+                }
+                const id = task.repo_id.split('/').pop();
+                return this.models.some(model => model.id === id) ? id : null;
             },
 
             // Every download picks its files in the detail modal first.
@@ -9060,7 +9071,7 @@
                     const latest = tasks.findLast(matches);
                     return latest && latest.status !== 'completed';
                 });
-                return !unfinished && this.hfModels.some(matches);
+                return !unfinished && this.hfModels.some(model => !model.checkpoint && matches(model));
             },
 
             // =================================================================
@@ -9616,7 +9627,8 @@
             hfShowsUpdate() {
                 const detail = this.hfModelDetail;
                 return !!(detail && !detail.unsupported_reason && detail.layout !== 'gguf'
-                    && detail.update_files?.length && this.isModelDownloaded(detail.repo_id));
+                    && detail.update_files?.length
+                    && (detail.checkpoints?.length || this.isModelDownloaded(detail.repo_id)));
             },
 
             hfUpdateSize() {

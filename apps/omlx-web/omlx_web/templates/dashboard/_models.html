@@ -840,7 +840,7 @@
                                                     <div class="flex items-center gap-2 flex-wrap">
                                                         <span class="text-sm font-medium text-neutral-900 truncate"
                                                               x-text="taskGgufFiles(task) ? task.repo_id + ' · ' + taskGgufFiles(task) : task.repo_id"></span>
-                                                        <button x-show="task.status === 'completed'" x-cloak x-data="{ copied: false }"
+                                                        <button x-show="task.status === 'completed' && taskModelId(task)" x-cloak x-data="{ copied: false }"
                                                                 @click.stop="copyToClipboard(apiModelName(taskModelId(task))); copied = true; setTimeout(() => copied = false, 2000)"
                                                                 class="p-1 rounded-md transition-all flex-shrink-0"
                                                                 :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
@@ -2279,7 +2279,7 @@
                                                 {{ t('models.detail.lora_info') }}
                                             </span>
                                         </template>
-                                        <span x-show="hfModelDetail.layout !== 'gguf' && isModelDownloaded(hfModelDetail.repo_id) && !hfShowsUpdate() && !hfModelDetail.checkpoints?.some(checkpoint => checkpoint.files.length)" x-cloak
+                                        <span x-show="hfModelDetail.layout !== 'gguf' && isModelDownloaded(hfModelDetail.repo_id) && !hfShowsUpdate()" x-cloak
                                               class="badge bg-green-50 text-green-700 border-green-200 shrink-0 gap-1">
                                             <i data-lucide="check" class="w-3 h-3"></i>
                                             {{ t('models.browse.downloaded') }}

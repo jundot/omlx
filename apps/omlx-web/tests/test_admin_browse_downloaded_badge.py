@@ -67,6 +67,15 @@ assert.equal(state.isModelDownloaded('someone-else/Qwen3-8B-4bit'), false);
 assert.equal(state.isModelDownloaded('someone/local-only'), false);
 assert.equal(state.isModelDownloaded(undefined), false);
 
+const bundle = 'owner/bundle';
+state.hfModels.push(
+    {name: 'owner--bundle--12GB', repo_id: bundle, checkpoint: '12GB'},
+    {name: 'owner--bundle--16GB', repo_id: bundle, checkpoint: '16GB'},
+);
+assert.equal(state.isModelDownloaded(bundle), false);
+assert.equal(state.taskModelId({repo_id: bundle, files: ['16GB/config.json']}), 'owner--bundle--16GB');
+assert.equal(state.taskModelId({repo_id: bundle, files: null}), null);
+
 state.hfTasks = [{repo_id: 'mlx-community/Qwen3-8B-4bit', status: 'failed'}];
 assert.equal(state.isModelDownloaded('mlx-community/Qwen3-8B-4bit'), false);
 state.hfTasks.push({repo_id: 'mlx-community/Qwen3-8B-4bit', status: 'completed'});
