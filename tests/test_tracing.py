@@ -1,0 +1,227 @@
+"""Tests for the OpenTelemetry tracing layer in omlx/tracing.py."""
+
+from __future__ import annotations
+
+
+import pytest
+from opentelemetry import trace
+from opentelemetry.context import get_current
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    InMemorySpanExporter,
+)
+
+from omlx import settings as settings_mod
+from omlx.request import Request, SamplingParams
+from omlx.tracing import (
+    build_sampling_params,
+    emit_phase_spans,
+    emit_scheduler_spans,
+    init_tracing,
+    mono_to_wall_ns,
+    record_genai_content,
+    record_genai_request_attrs,
+    record_genai_usage_attrs,
+)
+
+
+@pytest.fixture
+def exporter():
+    """Isolated SDK provider + in-memory exporter for the duration of a test."""
+    global_exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(global_exporter))
+    previous = trace._TRACER_PROVIDER  # noqa: SLF001
+    trace._TRACER_PROVIDER = provider  # noqa: SLF001
+    try:
+        yield global_exporter
+    finally:
+        provider.shutdown()
+        trace._TRACER_PROVIDER = previous  # noqa: SLF001
+
+
+@pytest.fixture
+def tracing_on():
+    """Force the settings singleton on, restoring it after the test."""
+    saved = settings_mod._global_settings  # noqa: SLF001
+    settings = settings_mod.GlobalSettings()
+    settings.tracing.enabled = True
+    settings.tracing.capture_content = True
+    settings_mod._global_settings = settings  # noqa: SLF001
+    try:
+        yield settings
+    finally:
+        settings_mod._global_settings = saved  # noqa: SLF001
+
+
+def test_mono_to_wall_ns_shifts_monotonic_into_wall_clock():
+    # 0.5s after the anchor, in the time_ns domain.
+    result = mono_to_wall_ns(anchor_wall_ns=1_000_000_000, anchor_mono=10.0, mono=10.5)
+    assert result == 1_500_000_000
+
+
+def test_record_request_attrs_default_sampling_is_omitted(exporter):
+    span = trace.get_tracer("t").start_span("chat")
+    # Defaults: temperature 0.7, top_p 0.9, max_tokens 256 -> none recorded.
+    record_genai_request_attrs(
+        span,
+        operation="chat",
+        provider="openai",
+        request_model="glm-4",
+        response_model="glm-4-resolved",
+        sampling=build_sampling_params(),
+    )
+    span.end()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.operation.name"] == "chat"
+    assert attrs["gen_ai.provider.name"] == "openai"
+    assert attrs["gen_ai.request.model"] == "glm-4"
+    assert attrs["gen_ai.response.model"] == "glm-4-resolved"
+    # Defaults must not leak into the span.
+    assert "gen_ai.request.temperature" not in attrs
+    assert "gen_ai.request.max_tokens" not in attrs
+
+
+def test_record_request_attrs_nondefault_sampling_is_written(exporter):
+    span = trace.get_tracer("t").start_span("chat")
+    record_genai_request_attrs(
+        span,
+        operation="chat",
+        provider="anthropic",
+        request_model="claude-x",
+        sampling=build_sampling_params(temperature=0.2, max_tokens=1024, seed=7),
+    )
+    span.end()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.request.temperature"] == 0.2
+    assert attrs["gen_ai.request.max_tokens"] == 1024
+    assert attrs["gen_ai.request.seed"] == 7
+
+
+def test_record_usage_attrs_exact_values(exporter):
+    span = trace.get_tracer("t").start_span("chat")
+    record_genai_usage_attrs(
+        span,
+        input_tokens=120,
+        output_tokens=45,
+        cached_tokens=30,
+        reasoning_tokens=10,
+        finish_reasons=["stop"],
+    )
+    span.end()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.usage.input_tokens"] == 120
+    assert attrs["gen_ai.usage.output_tokens"] == 45
+    assert attrs["gen_ai.usage.cache_read.input_tokens"] == 30
+    assert attrs["gen_ai.usage.reasoning.output_tokens"] == 10
+    assert attrs["gen_ai.response.finish_reasons"] == ("stop",)
+
+
+def test_record_content_gated_by_capture_setting(exporter):
+    from omlx.settings import GlobalSettings
+
+    # Off: content is not recorded.
+    saved = settings_mod._global_settings  # noqa: SLF001
+    off = GlobalSettings()
+    off.tracing.capture_content = False
+    settings_mod._global_settings = off  # noqa: SLF001
+    span = trace.get_tracer("t").start_span("chat")
+    record_genai_content(span, input_messages=[{"role": "user", "content": "hi"}])
+    span.end()
+    assert "gen_ai.input.messages" not in exporter.get_finished_spans()[0].attributes
+
+    # On: content is recorded as an AnyValue part list.
+    on = GlobalSettings()
+    on.tracing.capture_content = True
+    settings_mod._global_settings = on  # noqa: SLF001
+    span2 = trace.get_tracer("t").start_span("chat")
+    record_genai_content(span2, input_messages=[{"role": "user", "content": "hi"}])
+    span2.end()
+    msgs = exporter.get_finished_spans()[1].attributes["gen_ai.input.messages"]
+    assert msgs[0]["role"] == "user"
+    assert msgs[0]["parts"][0] == {"type": "text", "content": "hi"}
+    settings_mod._global_settings = saved  # noqa: SLF001
+
+
+def test_emit_scheduler_spans_children_and_durations(exporter):
+    tracer = trace.get_tracer("t")
+    request = Request(request_id="r1", prompt="hello", sampling_params=SamplingParams())
+    request.output_token_ids = [1, 2, 3, 4, 5]
+    request.cached_tokens = 2
+    request.arrival_wall_ns = 1_000_000_000
+
+    with tracer.start_as_current_span("chat glm") as parent:
+        request.otel_context = get_current()
+        request.arrival_time = 0.0
+        request.prefill_started_at = 0.5
+        request.generation_started_at = 1.5
+        request.finished_at = 3.5
+    parent_span_id = parent.context.span_id
+
+    emit_scheduler_spans(request)
+
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {"chat glm", "llm.queued", "llm.prefill", "llm.decode"}
+    for phase in ("llm.queued", "llm.prefill", "llm.decode"):
+        assert spans[phase].parent.span_id == parent_span_id
+
+    # queued: [arrival, prefill_started] = 0.5s
+    queued = spans["llm.queued"]
+    assert (queued.end_time - queued.start_time) == 500_000_000
+    # prefill: [prefill_started, gen_started] = 1.0s, records cached_tokens
+    prefill = spans["llm.prefill"]
+    assert (prefill.end_time - prefill.start_time) == 1_000_000_000
+    assert prefill.attributes["omlx.cached_tokens"] == 2
+    # decode: [gen_started, finished] = 2.0s, 5 tokens -> 2.5 tok/s
+    decode = spans["llm.decode"]
+    assert (decode.end_time - decode.start_time) == 2_000_000_000
+    assert decode.attributes["omlx.output_tokens"] == 5
+    assert decode.attributes["omlx.tokens_per_second"] == 2.5
+
+def test_emit_phase_spans_skips_queue_and_missing_phases(exporter):
+    tracer = trace.get_tracer("t")
+    with tracer.start_as_current_span("chat inkling") as parent:
+        ctx = get_current()
+    parent_span_id = parent.context.span_id
+
+    # Splash shape: prefill and decode only, no queued phase.
+    emit_phase_spans(
+        ctx,
+        1_000_000_000,
+        0.0,
+        prefill_started=0.0,
+        gen_started=1.0,
+        finished=3.0,
+        cached_tokens=4,
+        output_tokens=6,
+    )
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {"chat inkling", "llm.prefill", "llm.decode"}
+    assert spans["llm.prefill"].parent.span_id == parent_span_id
+    assert spans["llm.decode"].parent.span_id == parent_span_id
+    assert (spans["llm.prefill"].end_time - spans["llm.prefill"].start_time) == 1_000_000_000
+    assert (spans["llm.decode"].end_time - spans["llm.decode"].start_time) == 2_000_000_000
+    assert spans["llm.decode"].attributes["omlx.output_tokens"] == 6
+
+    # A missing gen_started drops both downstream spans.
+    exporter.clear()
+    with tracer.start_as_current_span("chat inkling 2") as p2:
+        ctx2 = get_current()
+    emit_phase_spans(ctx2, 1_000_000_000, 0.0, prefill_started=0.0, gen_started=None, finished=3.0)
+    assert {s.name for s in exporter.get_finished_spans()} == {"chat inkling 2"}
+
+
+def test_init_tracing_shuts_down_previous_provider():
+    first = TracerProvider()
+    trace._TRACER_PROVIDER = first  # noqa: SLF001
+
+    class _S:
+        otlp_endpoint = ""  # console exporter, no network
+        otlp_protocol = "http/protobuf"
+        sample_ratio = 1.0
+        otlp_headers = ""
+
+    init_tracing(_S())
+    # The new provider is registered; the old one is not the global anymore.
+    assert trace.get_tracer_provider() is not first

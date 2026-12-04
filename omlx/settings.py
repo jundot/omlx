@@ -1115,6 +1115,47 @@ class IntegrationSettings:
         )
 
 
+@dataclass
+class TracingSettings:
+    """OpenTelemetry tracing and OTLP export settings."""
+
+    enabled: bool = False
+    # Empty endpoint exports to the console (debug mode, no collector).
+    otlp_endpoint: str = ""
+    # "http/protobuf" | "grpc"
+    otlp_protocol: str = "http/protobuf"
+    # TraceIdRatioBased head sampler ratio, 0.0..1.0
+    sample_ratio: float = 1.0
+    # Gates gen_ai.input.messages / output.messages / system_instructions
+    capture_content: bool = False
+    # Comma-separated k=v pairs for authenticated collectors
+    otlp_headers: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary."""
+        return {
+            "enabled": self.enabled,
+            "otlp_endpoint": self.otlp_endpoint,
+            "otlp_protocol": self.otlp_protocol,
+            "sample_ratio": self.sample_ratio,
+            "capture_content": self.capture_content,
+            "otlp_headers": self.otlp_headers,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TracingSettings:
+        """Create from dictionary."""
+        return cls(
+            enabled=data.get("enabled", False),
+            otlp_endpoint=data.get("otlp_endpoint", ""),
+            otlp_protocol=data.get("otlp_protocol", "http/protobuf"),
+            sample_ratio=data.get("sample_ratio", 1.0),
+            capture_content=data.get("capture_content", False),
+            otlp_headers=data.get("otlp_headers", ""),
+        )
+
+
+
 _CREDENTIAL_SECTIONS = frozenset({"auth", "network", "huggingface", "modelscope"})
 
 
@@ -1166,6 +1207,7 @@ class GlobalSettings:
     integrations: IntegrationSettings = field(default_factory=IntegrationSettings)
     ui: UISettings = field(default_factory=UISettings)
     usage: UsageSettings = field(default_factory=UsageSettings)
+    tracing: TracingSettings = field(default_factory=TracingSettings)
     idle_timeout: ModelIdleTimeoutSettings = field(
         default_factory=ModelIdleTimeoutSettings
     )
@@ -1264,6 +1306,8 @@ class GlobalSettings:
                 self.ui = UISettings.from_dict(data["ui"])
             if "usage" in data:
                 self.usage = UsageSettings.from_dict(data["usage"])
+            if "tracing" in data:
+                self.tracing = TracingSettings.from_dict(data["tracing"])
             if "idle_timeout" in data:
                 self.idle_timeout = ModelIdleTimeoutSettings.from_dict(
                     data["idle_timeout"]
@@ -1457,6 +1501,33 @@ class GlobalSettings:
                 markitdown_pdf_processing_engine.strip() or "markitdown"
             )
 
+        # Tracing settings
+        if tracing_enabled := os.getenv("OMLX_TRACING_ENABLED"):
+            self.tracing.enabled = tracing_enabled.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+        if otlp_endpoint := os.getenv("OMLX_OTLP_ENDPOINT"):
+            self.tracing.otlp_endpoint = otlp_endpoint
+        if otlp_protocol := os.getenv("OMLX_OTLP_PROTOCOL"):
+            self.tracing.otlp_protocol = otlp_protocol
+        if sample_ratio := os.getenv("OMLX_TRACING_SAMPLE_RATIO"):
+            try:
+                self.tracing.sample_ratio = float(sample_ratio)
+            except ValueError:
+                logger.warning(f"Invalid OMLX_TRACING_SAMPLE_RATIO: {sample_ratio}")
+        if capture_content := os.getenv("OMLX_TRACING_CAPTURE_CONTENT"):
+            self.tracing.capture_content = capture_content.strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+        if otlp_headers := os.getenv("OMLX_OTLP_HEADERS"):
+            self.tracing.otlp_headers = otlp_headers
+
     def _apply_cli_overrides(self, args: Any, *, include_api_key: bool = True) -> None:
         """
         Apply CLI argument overrides.
@@ -1643,6 +1714,7 @@ class GlobalSettings:
             "integrations": self.integrations.to_dict(),
             "ui": self.ui.to_dict(),
             "usage": self.usage.to_dict(),
+            "tracing": self.tracing.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
         }
 
@@ -2118,6 +2190,7 @@ class GlobalSettings:
             "integrations": self.integrations.to_dict(),
             "ui": self.ui.to_dict(),
             "usage": self.usage.to_dict(),
+            "tracing": self.tracing.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
         }
 

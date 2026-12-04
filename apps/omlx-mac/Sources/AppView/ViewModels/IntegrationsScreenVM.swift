@@ -99,6 +99,24 @@ final class IntegrationsScreenVM {
     private(set) var webSearchTestMessage: String?
     private(set) var webSearchTestOK: Bool?
 
+    // Tracing (OpenTelemetry OTLP)
+    enum TracingField: CaseIterable {
+        case enabled, otlpEndpoint, otlpProtocol, sampleRatio, captureContent, otlpHeaders
+    }
+
+    struct TracingForm: Equatable {
+        var enabled = false
+        var otlpEndpoint = ""
+        var otlpProtocol = "http/protobuf"
+        var sampleRatio = "1"
+        var captureContent = false
+        var otlpHeaders = ""
+    }
+
+    var tracing = TracingForm()
+    private var tracingLoaded = TracingForm()
+    private(set) var savingTracingFields: Set<TracingField> = []
+
     // MCP
     var mcpConfigPath: String = ""
     /// Last value persisted to the server. Drives the Apply button's
@@ -337,6 +355,17 @@ final class IntegrationsScreenVM {
                 contentMaxChars: String(settings.integrations?.webSearchContentMaxChars ?? 20000)
             )
             self.webSearchLoaded = webSearch
+            if let tracing = settings.tracing {
+                self.tracing = TracingForm(
+                    enabled: tracing.enabled ?? false,
+                    otlpEndpoint: tracing.otlpEndpoint ?? "",
+                    otlpProtocol: tracing.otlpProtocol ?? "http/protobuf",
+                    sampleRatio: tracing.sampleRatio.map { String($0) } ?? "1",
+                    captureContent: tracing.captureContent ?? false,
+                    otlpHeaders: tracing.otlpHeaders ?? ""
+                )
+                self.tracingLoaded = self.tracing
+            }
             self.splash = settings.externalEngines?.splash
             self.transformers = settings.externalEngines?.transformers
             if let mcp = settings.mcp {
@@ -658,6 +687,68 @@ final class IntegrationsScreenVM {
         case .contentMode: target.contentMode = source.contentMode
         case .contentTruncate: target.contentTruncate = source.contentTruncate
         case .contentMaxChars: target.contentMaxChars = source.contentMaxChars
+        }
+    }
+
+    func saveTracing(_ field: TracingField, client: OMLXClient) async {
+        guard !savingTracingFields.contains(field) else { return }
+        var submitted = tracing
+        var patch = GlobalSettingsPatch()
+        switch field {
+        case .enabled:
+            guard submitted.enabled != tracingLoaded.enabled else { lastError = nil; return }
+            patch.tracingEnabled = submitted.enabled
+        case .otlpEndpoint:
+            submitted.otlpEndpoint = Self.trimmed(submitted.otlpEndpoint)
+            guard submitted.otlpEndpoint != tracingLoaded.otlpEndpoint else { lastError = nil; return }
+            patch.tracingOtlpEndpoint = submitted.otlpEndpoint
+        case .otlpProtocol:
+            guard submitted.otlpProtocol != tracingLoaded.otlpProtocol else { lastError = nil; return }
+            patch.tracingOtlpProtocol = submitted.otlpProtocol
+        case .sampleRatio:
+            guard let value = Double(Self.trimmed(submitted.sampleRatio)), (0.0...1.0).contains(value) else {
+                lastError = String(localized: "integrations.tracing.ratio_invalid",
+                                   defaultValue: "Enter a number between 0 and 1.",
+                                   comment: "Invalid tracing sample ratio")
+                return
+            }
+            submitted.sampleRatio = String(value)
+            guard submitted.sampleRatio != tracingLoaded.sampleRatio else { lastError = nil; return }
+            patch.tracingSampleRatio = value
+        case .captureContent:
+            guard submitted.captureContent != tracingLoaded.captureContent else { lastError = nil; return }
+            patch.tracingCaptureContent = submitted.captureContent
+        case .otlpHeaders:
+            submitted.otlpHeaders = Self.trimmed(submitted.otlpHeaders)
+            guard submitted.otlpHeaders != tracingLoaded.otlpHeaders else { lastError = nil; return }
+            patch.tracingOtlpHeaders = submitted.otlpHeaders
+        }
+        savingTracingFields.insert(field)
+        defer { savingTracingFields.remove(field) }
+        do {
+            _ = try await client.updateGlobalSettings(patch)
+            Self.copy(field, from: submitted, to: &tracingLoaded)
+            Self.copy(field, from: submitted, to: &tracing)
+            lastError = nil
+        } catch {
+            switch field {
+            case .enabled, .otlpProtocol, .captureContent:
+                Self.copy(field, from: tracingLoaded, to: &tracing)
+            case .otlpEndpoint, .sampleRatio, .otlpHeaders:
+                break
+            }
+            lastError = error.omlxDescription
+        }
+    }
+
+    private static func copy(_ field: TracingField, from source: TracingForm, to target: inout TracingForm) {
+        switch field {
+        case .enabled: target.enabled = source.enabled
+        case .otlpEndpoint: target.otlpEndpoint = source.otlpEndpoint
+        case .otlpProtocol: target.otlpProtocol = source.otlpProtocol
+        case .sampleRatio: target.sampleRatio = source.sampleRatio
+        case .captureContent: target.captureContent = source.captureContent
+        case .otlpHeaders: target.otlpHeaders = source.otlpHeaders
         }
     }
 

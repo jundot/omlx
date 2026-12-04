@@ -108,6 +108,16 @@ dependencies = [
     "jsonschema>=4.0.0",
     # Harmony format parser for gpt-oss models
     "openai-harmony",
+    # OpenTelemetry distributed tracing: OTLP export, FastAPI/ASGI and httpx
+    # instrumentation. The gRPC exporter drags in grpcio (compiled extension),
+    # the only new non-pure-Python package in this set.
+    "opentelemetry-api==1.45.2",
+    "opentelemetry-sdk==1.45.2",
+    "opentelemetry-semantic-conventions==0.66b2",
+    "opentelemetry-exporter-otlp-proto-http==1.45.2",
+    "opentelemetry-exporter-otlp-proto-grpc==1.45.2",
+    "opentelemetry-instrumentation-fastapi==0.66b2",
+    "opentelemetry-instrumentation-httpx==0.66b2",
     # Cohere Command/Cohere2 output parser for reasoning and tool calls
     "cohere_melody>=0.9.0",
     # mlx-vlm from commit 36494b4 (v0.8.1). oMLX model implementations remain registered
@@ -207,6 +217,14 @@ bundle = [
     "mistral-common[audio]>=1.10",
     # realtime STT WebSocket endpoint
     "wsproto==1.2.0",
+    # OpenTelemetry tracing (mirror of [project] deps for the DMG build)
+    "opentelemetry-api==1.45.2",
+    "opentelemetry-sdk==1.45.2",
+    "opentelemetry-semantic-conventions==0.66b2",
+    "opentelemetry-exporter-otlp-proto-http==1.45.2",
+    "opentelemetry-exporter-otlp-proto-grpc==1.45.2",
+    "opentelemetry-instrumentation-fastapi==0.66b2",
+    "opentelemetry-instrumentation-httpx==0.66b2",
     # [cluster] mDNS, which finds the NVIDIA prefill helpers; the newest
     # release before the exclude-newer date in packaging/venvstacks.toml.
     "zeroconf==0.148.0",

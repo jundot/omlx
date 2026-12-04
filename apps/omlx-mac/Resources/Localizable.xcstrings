@@ -61569,6 +61569,426 @@
         }
       }
     },
+    "integrations.tracing.capture_content" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nachrichteninhalt erfassen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Capture message content"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cattura il contenuto dei messaggi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "捕获消息内容"
+          }
+        }
+      }
+    },
+    "integrations.tracing.capture_content_hint" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prompts und Vervollständigungen als Span-Attribute aufzeichnen. Standardmäßig aus, damit Nutzertext nicht exportiert wird."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Record prompts and completions as span attributes. Off by default so user text is not exported."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Registra prompt e completamenti come attributi di span. Disattivato di default per non esportare il testo utente."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将提示和补全记录为跨度属性。默认关闭，避免导出用户文本。"
+          }
+        }
+      }
+    },
+    "integrations.tracing.enabled" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tracing aktivieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable tracing"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abilita tracing"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用跟踪"
+          }
+        }
+      }
+    },
+    "integrations.tracing.enabled_hint" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OpenTelemetry-Spans für jede /v1-Inferenzanfrage an einen OTLP-Collector wie Jaeger exportieren."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector such as Jaeger."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esporta gli span OpenTelemetry di ogni richiesta di inferenza /v1 verso un collettore OTLP come Jaeger."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将每个 /v1 推理请求的 OpenTelemetry 跨度导出到 Jaeger 等 OTLP 收集器。"
+          }
+        }
+      }
+    },
+    "integrations.tracing.endpoint" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OTLP-Endpunkt"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OTLP endpoint"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Endpoint OTLP"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OTLP 端点"
+          }
+        }
+      }
+    },
+    "integrations.tracing.endpoint_hint" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Collector-Traces-URL. Für Jaeger http://localhost:4318/v1/traces verwenden; manche Collector akzeptieren nur Host:Port."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Collector traces URL. For Jaeger use http://localhost:4318/v1/traces; some collectors accept the bare host:port."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "URL traces del collettore. Per Jaeger usa http://localhost:4318/v1/traces; alcuni collettori accettano host:port."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收集器 traces URL。Jaeger 请使用 http://localhost:4318/v1/traces；某些收集器也可接受裸 host:port。"
+          }
+        }
+      }
+    },
+    "integrations.tracing.headers" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export-Header"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Export headers"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Header di esportazione"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导出请求头"
+          }
+        }
+      }
+    },
+    "integrations.tracing.headers_hint" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zusätzliche OTLP-Anfrageheader als key=value-Paare, durch Kommas getrennt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extra OTLP request headers, as key=value pairs separated by commas."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Header di richiesta OTLP aggiuntivi, come coppie chiave=valore separate da virgole."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "额外的 OTLP 请求头，以逗号分隔的 key=value 对表示。"
+          }
+        }
+      }
+    },
+    "integrations.tracing.protocol" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protokoll"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protocol"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protocollo"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "协议"
+          }
+        }
+      }
+    },
+    "integrations.tracing.protocol_hint" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OTLP-Transport. http/protobuf braucht keine zusätzliche Abhängigkeit; grpc benötigt grpcio."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OTLP transport. http/protobuf needs no extra dependency; grpc requires grpcio."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trasporto OTLP. http/protobuf non richiede dipendenze extra; grpc richiede grpcio."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OTLP 传输方式。http/protobuf 无需额外依赖；grpc 需要 grpcio。"
+          }
+        }
+      }
+    },
+    "integrations.tracing.ratio_invalid" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geben Sie eine Zahl zwischen 0 und 1 ein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter a number between 0 and 1."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inserisci un numero compreso tra 0 e 1."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入 0 到 1 之间的数字。"
+          }
+        }
+      }
+    },
+    "integrations.tracing.sample_ratio" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stichprobenverhältnis"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sample ratio"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rapporto di campionamento"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "采样比例"
+          }
+        }
+      }
+    },
+    "integrations.tracing.sample_ratio_hint" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anteil der verfolgten Anfragen, 0,0 bis 1,0. 1,0 verfolgt alles."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fraction of requests traced, 0.0 to 1.0. 1.0 traces everything."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Frazione di richieste tracciate, da 0,0 a 1,0. 1,0 traccia tutto."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "被跟踪的请求比例，0.0 到 1.0。1.0 跟踪所有请求。"
+          }
+        }
+      }
+    },
+    "integrations.tracing.section_label" : {
+      "comment" : "OpenTelemetry tracing settings",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Observability"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Observability"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Osservabilità"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可观测性"
+          }
+        }
+      }
+    },
     "integrations.claude.desktop.sub" : {
       "comment" : "Sublabel explaining the Claude Desktop tier-alias toggle",
       "extractionState" : "manual",

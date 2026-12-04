@@ -702,6 +702,81 @@ private struct WebSearchSection: View {
     }
 }
 
+// MARK: - Tracing
+
+private struct TracingSection: View {
+    @Bindable var vm: IntegrationsScreenVM
+    let client: OMLXClient
+
+    @Environment(\.omlxTheme) private var theme
+    @FocusState private var focusedField: IntegrationsScreenVM.TracingField?
+
+    var body: some View {
+        SectionHeader(String(localized: "integrations.tracing.section_label", defaultValue: "Observability", comment: "OpenTelemetry tracing settings"))
+        ListGroup {
+            Row(label: String(localized: "integrations.tracing.enabled", defaultValue: "Enable tracing", comment: "OpenTelemetry tracing settings"),
+                sublabel: String(localized: "integrations.tracing.enabled_hint", defaultValue: "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector such as Jaeger.", comment: "OpenTelemetry tracing settings")) {
+                RowSwitch(isOn: vm.bind($vm.tracing.enabled, save: { save(.enabled) }))
+                    .disabled(vm.savingTracingFields.contains(.enabled))
+                    .accessibilityLabel(Text("integrations.tracing.enabled"))
+            }
+            if vm.tracing.enabled {
+                Row(label: String(localized: "integrations.tracing.endpoint", defaultValue: "OTLP endpoint", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.tracing.endpoint_hint", defaultValue: "Collector traces URL. For Jaeger use http://localhost:4318/v1/traces; some collectors accept the bare host:port.", comment: "OpenTelemetry tracing settings")) {
+                    TextInput("integrations.tracing.endpoint", text: $vm.tracing.otlpEndpoint, placeholder: "http://localhost:4318/v1/traces", width: .controlMedium)
+                        .focused($focusedField, equals: .otlpEndpoint)
+                        .onSubmit { save(.otlpEndpoint) }
+                        .onDisappear { save(.otlpEndpoint) }
+                        .disabled(vm.savingTracingFields.contains(.otlpEndpoint))
+                        .accessibilityLabel(Text("integrations.tracing.endpoint"))
+                }
+                Row(label: String(localized: "integrations.tracing.protocol", defaultValue: "Protocol", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.tracing.protocol_hint", defaultValue: "OTLP transport. http/protobuf needs no extra dependency; grpc requires grpcio.", comment: "OpenTelemetry tracing settings")) {
+                    Popup("integrations.tracing.protocol", selection: vm.bind($vm.tracing.otlpProtocol, save: { save(.otlpProtocol) }),
+                          width: .controlMedium, options: [
+                        ("http/protobuf", "http/protobuf"),
+                        ("grpc", "grpc")
+                    ])
+                        .disabled(vm.savingTracingFields.contains(.otlpProtocol))
+                        .accessibilityLabel(Text("integrations.tracing.protocol"))
+                }
+                Row(label: String(localized: "integrations.tracing.sample_ratio", defaultValue: "Sample ratio", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.tracing.sample_ratio_hint", defaultValue: "Fraction of requests traced, 0.0 to 1.0. 1.0 traces everything.", comment: "OpenTelemetry tracing settings")) {
+                    TextInput("integrations.tracing.sample_ratio", text: $vm.tracing.sampleRatio, isNumeric: true, range: 0...1, step: 0.1, width: .controlNarrow,
+                              onStep: { save(.sampleRatio) })
+                        .focused($focusedField, equals: .sampleRatio)
+                        .onSubmit { save(.sampleRatio) }
+                        .onDisappear { save(.sampleRatio) }
+                        .disabled(vm.savingTracingFields.contains(.sampleRatio))
+                        .accessibilityLabel(Text("integrations.tracing.sample_ratio"))
+                }
+                Row(label: String(localized: "integrations.tracing.capture_content", defaultValue: "Capture message content", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.tracing.capture_content_hint", defaultValue: "Record prompts and completions as span attributes. Off by default so user text is not exported.", comment: "OpenTelemetry tracing settings")) {
+                    RowSwitch(isOn: vm.bind($vm.tracing.captureContent, save: { save(.captureContent) }))
+                        .disabled(vm.savingTracingFields.contains(.captureContent))
+                        .accessibilityLabel(Text("integrations.tracing.capture_content"))
+                }
+                Row(label: String(localized: "integrations.tracing.headers", defaultValue: "Export headers", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.tracing.headers_hint", defaultValue: "Extra OTLP request headers, as key=value pairs separated by commas.", comment: "OpenTelemetry tracing settings")) {
+                    TextInput("integrations.tracing.headers", text: $vm.tracing.otlpHeaders, placeholder: "authorization=Bearer xyz", width: .controlMedium)
+                        .focused($focusedField, equals: .otlpHeaders)
+                        .onSubmit { save(.otlpHeaders) }
+                        .onDisappear { save(.otlpHeaders) }
+                        .disabled(vm.savingTracingFields.contains(.otlpHeaders))
+                        .accessibilityLabel(Text("integrations.tracing.headers"))
+                }
+            }
+        }
+        .onChange(of: focusedField) { previous, _ in
+            if let previous { save(previous) }
+        }
+    }
+
+    private func save(_ field: IntegrationsScreenVM.TracingField) {
+        Task { await vm.saveTracing(field, client: client) }
+    }
+}
+
 // MARK: - Applications
 
 /// One tile per tool, with the selected tool's panel underneath. Mirrors the

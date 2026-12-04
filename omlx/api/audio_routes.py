@@ -59,6 +59,13 @@ from .audio_models import AudioSpeechRequest, AudioTranscriptionResponse
 
 logger = logging.getLogger(__name__)
 
+
+def _extract_ws_context(websocket: WebSocket):
+    """Extract propagated OTel context from WebSocket handshake headers."""
+    from opentelemetry.propagate import extract
+
+    return extract(dict(websocket.headers))
+
 router = APIRouter()
 
 # Separate router for the realtime WebSocket: the main audio router is
@@ -344,6 +351,7 @@ async def _stream_speech_response(
     request: AudioSpeechRequest,
     ref_audio_path: Optional[str],
     streaming_interval: float,
+    span=None,
 ) -> AsyncIterator[bytes]:
     """Stream sentence-level TTS as a single WAV header plus PCM chunks."""
     try:
@@ -438,6 +446,9 @@ async def _stream_speech_response(
             if pcm_bytes:
                 yield pcm_bytes
     finally:
+        if span is not None and span.is_recording():
+            span.set_attribute("gen_ai.response.model", request.model)
+            span.end()
         _cleanup_tempfile(ref_audio_path)
 
 
@@ -471,12 +482,14 @@ async def _stream_transcription_events(
     tmp_path: str,
     model_id: str,
     transcribe_kwargs: dict,
+    span=None,
 ) -> AsyncIterator[str]:
     """Yield OpenAI-compatible transcript.text.* SSE events.
 
     Owns the uploaded temp file: it is deleted when the stream finishes,
     errors, or is cancelled by a client disconnect.
     """
+    from ..tracing import record_genai_usage_attrs
     full_text: list[str] = []
     prompt_tokens = 0
     generation_tokens = 0
@@ -507,6 +520,13 @@ async def _stream_transcription_events(
         yield _sse_event(done)
         _record_audio_request(model_id)
     finally:
+        if span is not None and span.is_recording():
+            record_genai_usage_attrs(
+                span,
+                input_tokens=prompt_tokens,
+                output_tokens=generation_tokens,
+            )
+            span.end()
         _cleanup_tempfile(tmp_path)
 
 
@@ -565,6 +585,30 @@ async def create_transcription(
 
     pool = _get_engine_pool()
     resolved_model = _resolve_model(model)
+    from opentelemetry.trace import SpanKind, Status, StatusCode
+
+    from ..tracing import (
+        get_tracer,
+        record_genai_request_attrs,
+        record_genai_usage_attrs,
+        tracing_enabled,
+    )
+
+    trace_on = tracing_enabled()
+    span = None
+    if trace_on:
+        span = get_tracer().start_span(
+            f"transcribe {resolved_model}", kind=SpanKind.INTERNAL
+        )
+        record_genai_request_attrs(
+            span,
+            operation="transcribe",
+            provider="omlx",
+            request_model=model,
+            response_model=resolved_model,
+            stream=stream,
+            token_modality="audio",
+        )
 
     # Load the engine via pool (handles model loading and LRU eviction)
     try:
@@ -641,7 +685,7 @@ async def create_transcription(
             # deletes the file once the stream completes or errors — the
             # route's finally must not remove it while chunks are pending.
             events = _stream_transcription_events(
-                engine, tmp_path, resolved_model, transcribe_kwargs
+                engine, tmp_path, resolved_model, transcribe_kwargs, span=span
             )
             tmp_path = None
             first_event = await events.__anext__()
@@ -652,9 +696,14 @@ async def create_transcription(
             )
 
         result = await engine.transcribe(tmp_path, **transcribe_kwargs)
-    except HTTPException:
+    except HTTPException as exc:
+        if trace_on and span.is_recording():
+            span.set_status(Status(StatusCode.ERROR, str(exc.detail)))
         raise
     except Exception as exc:
+        if trace_on and span.is_recording():
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR))
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -664,6 +713,13 @@ async def create_transcription(
                 pass
 
     _record_audio_request(resolved_model)
+    if trace_on and span.is_recording():
+        record_genai_usage_attrs(
+            span,
+            input_tokens=int(result.get("prompt_tokens", 0) or 0),
+            output_tokens=int(result.get("generation_tokens", 0) or 0),
+        )
+        span.end()
 
     # Build response directly from the dict returned by STTEngine
     segments = result.get("segments") or None
@@ -753,6 +809,23 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
 
 @realtime_router.websocket("/v1/audio/transcriptions/realtime")
 async def realtime_transcription(websocket: WebSocket) -> None:
+    """Push-based realtime transcription inside a SERVER span."""
+    from opentelemetry.trace import SpanKind
+
+    from ..tracing import get_tracer, tracing_enabled
+
+    if not tracing_enabled():
+        await _realtime_transcription_body(websocket)
+        return
+
+    context = _extract_ws_context(websocket)
+    with get_tracer().start_as_current_span(
+        "realtime transcription", kind=SpanKind.SERVER, context=context
+    ):
+        await _realtime_transcription_body(websocket)
+
+
+async def _realtime_transcription_body(websocket: WebSocket) -> None:
     """Push-based realtime transcription over WebSocket.
 
     Protocol:
@@ -799,6 +872,14 @@ async def realtime_transcription(websocket: WebSocket) -> None:
     language = start.get("language") or None
 
     resolved_model = _resolve_model(model_id)
+    from opentelemetry.trace import get_current_span
+
+    cur = get_current_span()
+    if cur.is_recording():
+        cur.set_attribute("gen_ai.operation.name", "transcribe")
+        cur.set_attribute("gen_ai.provider.name", "omlx")
+        cur.set_attribute("gen_ai.token.modality", "audio")
+        cur.set_attribute("gen_ai.request.model", resolved_model)
     try:
         pool = _get_engine_pool()
     except HTTPException as exc:
@@ -1169,16 +1250,27 @@ async def realtime_voice(websocket: WebSocket, model: str | None = None) -> None
                 "session": _realtime_session_object(session_id, model, session),
             }
         )
-        await _run_realtime_voice(
-            websocket,
-            send,
-            send_error,
-            session,
-            session_id,
-            model,
-            resolved_model,
-            pool,
-        )
+        from opentelemetry.trace import SpanKind
+
+        from ..tracing import GEN_AI_REALTIME_SESSION_ID, get_tracer, tracing_enabled
+
+        if not tracing_enabled():
+            await _run_realtime_voice(
+                websocket, send, send_error, session, session_id, model,
+                resolved_model, pool,
+            )
+            return
+
+        context = _extract_ws_context(websocket)
+        with get_tracer().start_as_current_span(
+            "realtime session", kind=SpanKind.SERVER, context=context
+        ) as session_span:
+            session_span.set_attribute(GEN_AI_REALTIME_SESSION_ID, session_id)
+            session_span.set_attribute("gen_ai.request.model", resolved_model)
+            await _run_realtime_voice(
+                websocket, send, send_error, session, session_id, model,
+                resolved_model, pool, tracer=get_tracer(),
+            )
     except WebSocketDisconnect:
         pass
     except Exception as exc:
@@ -1210,6 +1302,7 @@ async def _run_realtime_voice(
     model: str,
     resolved_model: str,
     pool,
+    tracer=None,
 ) -> None:
     items: list[str] = []
     last_reply: str | None = None
@@ -1218,6 +1311,9 @@ async def _run_realtime_voice(
         ids = {"response_id": response_id, "item_id": item_id}
         part = {"output_index": 0, "content_index": 0}
         transcript: list[str] = []
+        turn_span = None
+        if tracer is not None:
+            turn_span = tracer.start_span(f"realtime_inference {resolved_model}")
 
         async def send_delta(event: dict) -> None:
             try:
@@ -1327,6 +1423,19 @@ async def _run_realtime_voice(
                     },
                 }
             )
+            if turn_span is not None:
+                turn_span.set_attribute("gen_ai.operation.name", "chat")
+                turn_span.set_attribute("gen_ai.provider.name", "omlx")
+                turn_span.set_attribute("gen_ai.request.model", resolved_model)
+                turn_span.set_attribute("gen_ai.token.modality", "audio")
+                turn_span.set_attribute("gen_ai.response.id", response_id)
+                turn_span.set_attribute(
+                    "gen_ai.usage.input_tokens", result.input_tokens
+                )
+                turn_span.set_attribute(
+                    "gen_ai.usage.output_tokens", result.output_slots
+                )
+                turn_span.end()
             _record_audio_request(resolved_model)
 
         return on_text, on_audio, on_done
@@ -1616,6 +1725,29 @@ async def create_speech(request: AudioSpeechRequest):
             )
         streaming_interval = _resolve_tts_streaming_interval(request)
 
+    from opentelemetry.trace import SpanKind
+
+    from ..tracing import (
+        get_tracer,
+        record_genai_request_attrs,
+        tracing_enabled,
+    )
+
+    trace_on = tracing_enabled()
+    span = None
+    if trace_on:
+        span = get_tracer().start_span(
+            f"speak {request.model}", kind=SpanKind.INTERNAL
+        )
+        record_genai_request_attrs(
+            span,
+            operation="generate_content",
+            provider="omlx",
+            request_model=request.model,
+            stream=request.stream,
+            token_modality="audio",
+        )
+
     from omlx.server import _server_state
 
     if request.model == macos_say.MODEL_ID and macos_say.enabled(
@@ -1638,6 +1770,9 @@ async def create_speech(request: AudioSpeechRequest):
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         _record_audio_request(macos_say.MODEL_ID)
+        if span is not None and span.is_recording():
+            span.set_attribute("gen_ai.response.model", macos_say.MODEL_ID)
+            span.end()
         return Response(
             content=wav_bytes, media_type=_SPEECH_RESPONSE_FORMATS[response_format]
         )
@@ -1674,6 +1809,7 @@ async def create_speech(request: AudioSpeechRequest):
             request,
             ref_audio_path,
             streaming_interval,
+            span=span,
         )
         try:
             first_chunk = await stream.__anext__()
@@ -1711,6 +1847,9 @@ async def create_speech(request: AudioSpeechRequest):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
+        if span is not None and span.is_recording():
+            span.set_attribute("gen_ai.response.model", resolved_model)
+            span.end()
         _cleanup_tempfile(ref_audio_path)
 
     _record_audio_request(resolved_model)

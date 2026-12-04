@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from opentelemetry.context import get_current
 from transformers import AutoTokenizer
 
 from ..api.utils import _consolidate_system_messages
@@ -48,6 +49,7 @@ from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
+from ..tracing import emit_phase_spans, tracing_enabled
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
 from .base import BaseEngine, GenerationOutput
@@ -1092,6 +1094,8 @@ class _LiveRequest:
     last_token_at: float | None = None
     generated_tokens: int = 0
     decode_marks: DecodeMarks = ()
+    otel_context: Any = None
+    arrival_wall_ns: int = 0
 
     def add_progress(self, progress: dict[str, Any]) -> None:
         self.prompt_tokens = int(progress.get("total", self.prompt_tokens))
@@ -1679,6 +1683,9 @@ class SplashEngine(BaseEngine):
         state = _StreamState()
         request_id = request_id or uuid.uuid4().hex
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
+        if tracing_enabled():
+            live.otel_context = get_current()
+            live.arrival_wall_ns = time.time_ns()
         self._live[request_id] = live
         self._active += 1
         self._requests += 1
@@ -1711,6 +1718,16 @@ class SplashEngine(BaseEngine):
                         )
             yield self._final_output(state)
         finally:
+            emit_phase_spans(
+                live.otel_context,
+                live.arrival_wall_ns,
+                live.started_at,
+                prefill_started=live.started_at,
+                gen_started=live.first_token_at,
+                finished=live.last_token_at,
+                cached_tokens=live.cached_tokens,
+                output_tokens=live.generated_tokens,
+            )
             self._live.pop(request_id, None)
             self._active -= 1
             # Pick up the request's cache counters without waiting for the

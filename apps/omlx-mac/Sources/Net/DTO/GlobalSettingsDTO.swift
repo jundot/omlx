@@ -52,6 +52,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     let externalEngines: ExternalEnginesStatus?
     let mcp: MCPSettings?
     let usage: UsageSettings?
+    let tracing: TracingSettings?
 
     struct ServerSettings: Codable, Equatable, Sendable {
         let host: String
@@ -290,6 +291,19 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let usageHistory: Bool?
     }
 
+    /// Mirrors `omlx.settings.TracingSettings`. OpenTelemetry OTLP export
+    /// config for `/v1/*` inference spans. Patched via the flat `tracing_*`
+    /// keys; toggling `enabled`, `otlpEndpoint`, `otlpProtocol`, `sampleRatio`
+    /// or `otlpHeaders` re-initializes the provider live on save.
+    struct TracingSettings: Codable, Equatable, Sendable {
+        let enabled: Bool?
+        let otlpEndpoint: String?
+        let otlpProtocol: String?
+        let sampleRatio: Double?
+        let captureContent: Bool?
+        let otlpHeaders: String?
+    }
+
     /// Mirrors `omlx.settings.ModelScopeSettings`. Empty string means
     /// "use the default" (modelscope.cn). Patched via `ms_endpoint`.
     struct ModelScopeDTO: Codable, Equatable, Sendable {
@@ -388,6 +402,16 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// runtime; turning it off keeps the existing usage.sqlite3 so turning
     /// it back on resumes the same history.
     var usageHistory: Bool? = nil
+
+    /// OpenTelemetry OTLP tracing. Flat `tracing_*` keys. Changing enabled,
+    /// endpoint, protocol, sampleRatio or headers re-initializes the
+    /// provider live; captureContent toggles without a restart.
+    var tracingEnabled: Bool? = nil
+    var tracingOtlpEndpoint: String? = nil
+    var tracingOtlpProtocol: String? = nil
+    var tracingSampleRatio: Double? = nil
+    var tracingCaptureContent: Bool? = nil
+    var tracingOtlpHeaders: String? = nil
 
     // Auth (PR 9)
     var skipApiKeyVerification: Bool? = nil
