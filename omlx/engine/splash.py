@@ -49,7 +49,7 @@ from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
-from ..tracing import emit_phase_spans, tracing_enabled
+from ..tracing import emit_phase_spans, genai_engine_span, tracing_enabled
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
 from .base import BaseEngine, GenerationOutput
@@ -1777,6 +1777,7 @@ class SplashEngine(BaseEngine):
 
     # -- chat ----------------------------------------------------------------------
 
+    @genai_engine_span("chat", stream=True)
     async def stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -1817,6 +1818,7 @@ class SplashEngine(BaseEngine):
         async for output in self._stream(body, kwargs.get("_request_id")):
             yield output
 
+    @genai_engine_span("chat")
     async def chat(self, messages: list[dict[str, Any]], **kwargs) -> GenerationOutput:
         return await self._collect(self.stream_chat(messages, **kwargs))
 
@@ -1851,6 +1853,7 @@ class SplashEngine(BaseEngine):
 
     # -- plain completions -----------------------------------------------------------
 
+    @genai_engine_span("text_completion", stream=True)
     async def stream_generate(
         self,
         prompt: str | list[int],
@@ -1880,6 +1883,7 @@ class SplashEngine(BaseEngine):
         ):
             yield output
 
+    @genai_engine_span("text_completion")
     async def generate(self, prompt: str | list[int], **kwargs) -> GenerationOutput:
         return await self._collect(self.stream_generate(prompt, **kwargs))
 

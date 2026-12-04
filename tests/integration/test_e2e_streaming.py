@@ -5425,26 +5425,6 @@ async def test_qwen_cancel_after_early_call_closes_model_generator():
     assert closed == [True]
 
 
-@pytest.mark.asyncio
-async def test_qwen_cancel_after_early_call_closes_model_generator_with_tracing():
-    # The tracing wrapper must not defer the body generator's cleanup to GC.
-    from unittest.mock import patch
-
-    from omlx import settings as settings_mod
-
-    settings = settings_mod.GlobalSettings()
-    settings.tracing.enabled = True
-    settings.tracing.capture_content = False
-    closed = []
-    with (
-        patch("omlx.tracing.tracing_enabled", return_value=True),
-        patch.object(settings_mod, "get_settings", return_value=settings),
-    ):
-        await _recovery_stream(
-            _RECOVERY_CALL + "more text", closed=closed, cancel=True
-        )
-    assert closed == [True]
-
 
 @pytest.mark.asyncio
 async def test_qwen_malformed_first_call_does_not_consume_later_valid_call():

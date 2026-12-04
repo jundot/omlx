@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +14,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 
 from omlx import settings as settings_mod
+from omlx.engine.base import GenerationOutput
 from omlx.request import Request, SamplingParams
 from omlx.tracing import (
     build_sampling_params,
@@ -218,7 +218,7 @@ def test_emit_phase_spans_skips_queue_and_missing_phases(exporter):
 
     # A missing gen_started drops both downstream spans.
     exporter.clear()
-    with tracer.start_as_current_span("chat inkling 2") as p2:
+    with tracer.start_as_current_span("chat inkling 2"):
         ctx2 = get_current()
     emit_phase_spans(ctx2, 1_000_000_000, 0.0, prefill_started=0.0, gen_started=None, finished=3.0)
     assert {s.name for s in exporter.get_finished_spans()} == {"chat inkling 2"}
@@ -254,3 +254,208 @@ def test_init_tracing_replaces_the_registered_provider():
         third.shutdown()
     finally:
         trace._TRACER_PROVIDER = previous  # noqa: SLF001
+
+
+def _engine_class():
+    """A fake engine with decorated chat / generate methods, batched-shaped."""
+    from omlx.tracing import genai_engine_span
+
+    class _Engine:
+        def __init__(self):
+            self.calls = []
+
+        @property
+        def model_name(self):
+            return "fake-model"
+
+        @genai_engine_span("chat")
+        async def chat(self, messages, **kwargs):
+            self.calls.append("chat")
+            result = await self.generate("prompt", **kwargs)
+            return result
+
+        @genai_engine_span("text_completion")
+        async def generate(self, prompt, max_tokens=256, temperature=0.7, **kwargs):
+            self.calls.append("generate")
+            return GenerationOutput(
+                text="hello",
+                prompt_tokens=12,
+                completion_tokens=5,
+                finish_reason="stop",
+                cached_tokens=4,
+            )
+
+    return _Engine
+
+
+@pytest.mark.asyncio
+async def test_engine_span_decorated_call_emits_one_span(exporter, tracing_on):
+    engine = _engine_class()()
+    result = await engine.chat([{"role": "user", "content": "hi"}], temperature=0.2)
+    assert result.text == "hello"
+    # chat delegates to generate; the nested decorated call runs uninstrumented.
+    assert engine.calls == ["chat", "generate"]
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["chat fake-model"]
+    attrs = spans[0].attributes
+    assert attrs["gen_ai.operation.name"] == "chat"
+    assert attrs["gen_ai.request.model"] == "fake-model"
+    assert attrs["gen_ai.request.temperature"] == 0.2
+    assert attrs["gen_ai.usage.input_tokens"] == 12
+    assert attrs["gen_ai.usage.output_tokens"] == 5
+    assert attrs["gen_ai.usage.cache_read.input_tokens"] == 4
+    assert attrs["gen_ai.response.finish_reasons"] == ("stop",)
+    # capture_content is on in the fixture.
+    msgs = attrs["gen_ai.input.messages"]
+    assert msgs[0]["parts"][0] == {"type": "text", "content": "hi"}
+
+
+@pytest.mark.asyncio
+async def test_engine_span_disabled_tracing_runs_untouched(exporter):
+    saved = settings_mod._global_settings  # noqa: SLF001
+    settings = settings_mod.GlobalSettings()
+    settings.tracing.enabled = False
+    settings_mod._global_settings = settings  # noqa: SLF001
+    try:
+        engine = _engine_class()()
+        result = await engine.chat([{"role": "user", "content": "hi"}])
+        assert result.text == "hello"
+        assert engine.calls == ["chat", "generate"]
+        assert exporter.get_finished_spans() == ()
+    finally:
+        settings_mod._global_settings = saved  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_engine_span_stream_closed_early_ends_span_with_error(
+    exporter, tracing_on
+):
+    from contextlib import aclosing
+
+    from omlx.tracing import genai_engine_span
+
+    closed = []
+
+    class _Engine:
+        @property
+        def model_name(self):
+            return "fake-model"
+
+        @genai_engine_span("chat", stream=True)
+        async def stream_chat(self, messages, **kwargs):
+            try:
+                for i in range(5):
+                    yield GenerationOutput(
+                        text="tok", prompt_tokens=3, completion_tokens=i + 1
+                    )
+            finally:
+                closed.append(True)
+
+    engine = _Engine()
+    stream = engine.stream_chat([{"role": "user", "content": "hi"}])
+    first = await anext(stream)
+    assert first.text == "tok"
+    async with aclosing(stream):
+        pass
+
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["chat fake-model"]
+    assert closed == [True]
+    from opentelemetry.trace import StatusCode
+
+    assert spans[0].status.status_code == StatusCode.ERROR
+    attrs = spans[0].attributes
+    assert attrs["gen_ai.usage.output_tokens"] == 1
+    assert attrs["gen_ai.request.stream"] is True
+
+
+def test_record_wire_request_attrs_from_openai_payload(exporter, tracing_on):
+    from omlx.tracing import record_genai_wire_request_attrs
+
+    span = trace.get_tracer("t").start_span("server")
+    record_genai_wire_request_attrs(
+        span,
+        {
+            "model": "gpt-thing",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "temperature": 0.3,
+            "max_tokens": 99,
+            "reasoning": {"effort": "high"},
+            "previous_response_id": "resp_42",
+        },
+    )
+    span.end()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.request.model"] == "gpt-thing"
+    assert attrs["gen_ai.request.stream"] is True
+    assert attrs["gen_ai.request.temperature"] == 0.3
+    assert attrs["gen_ai.request.max_tokens"] == 99
+    assert attrs["gen_ai.request.reasoning.level"] == "high"
+    assert attrs["gen_ai.request.previous_response.id"] == "resp_42"
+
+
+def test_record_usage_payload_shapes(exporter):
+    from omlx.tracing import record_genai_usage_payload
+
+    span = trace.get_tracer("t").start_span("server")
+    # OpenAI chat non-stream.
+    record_genai_usage_payload(
+        span,
+        {
+            "id": "chatcmpl-1",
+            "model": "m",
+            "choices": [{"finish_reason": "tool_calls"}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 6,
+                "completion_tokens_details": {"reasoning_tokens": 4},
+                "prompt_tokens_details": {"cached_tokens": 2},
+            },
+        },
+    )
+    span.end()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.response.id"] == "chatcmpl-1"
+    assert attrs["gen_ai.response.model"] == "m"
+    assert attrs["gen_ai.response.finish_reasons"] == ("tool_calls",)
+    assert attrs["gen_ai.usage.input_tokens"] == 10
+    assert attrs["gen_ai.usage.output_tokens"] == 6
+    assert attrs["gen_ai.usage.reasoning.output_tokens"] == 4
+    assert attrs["gen_ai.usage.cache_read.input_tokens"] == 2
+
+    # Anthropic messages shape.
+    span2 = trace.get_tracer("t").start_span("server2")
+    record_genai_usage_payload(
+        span2,
+        {
+            "id": "msg_1",
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 7, "output_tokens": 3},
+        },
+    )
+    span2.end()
+    attrs = exporter.get_finished_spans()[1].attributes
+    assert attrs["gen_ai.usage.input_tokens"] == 7
+    assert attrs["gen_ai.usage.output_tokens"] == 3
+    assert attrs["gen_ai.response.finish_reasons"] == ("end_turn",)
+
+
+def test_record_sse_attrs_reads_data_frames(exporter):
+    from omlx.tracing import record_genai_sse_attrs
+
+    span = trace.get_tracer("t").start_span("server")
+    record_genai_sse_attrs(
+        span,
+        'data: {"choices":[{"delta":{"content":"hi"}}]}\n'
+        "\n"
+        'data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2},'
+        '"id":"chatcmpl-9"}\n'
+        "\n"
+        "data: [DONE]\n",
+    )
+    span.end()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.usage.input_tokens"] == 8
+    assert attrs["gen_ai.usage.output_tokens"] == 2
+    assert attrs["gen_ai.response.id"] == "chatcmpl-9"

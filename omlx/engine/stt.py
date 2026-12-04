@@ -26,6 +26,7 @@ import numpy as np
 
 from ..engine_core import get_mlx_executor
 from ..patches.mlx_audio_compat import ensure_qwen3_asr_audio_quantization
+from ..tracing import genai_engine_span
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)
@@ -791,6 +792,7 @@ class STTEngine(BaseNonStreamingEngine):
         )
         logger.info(f"STT engine stopped: {self._model_name}")
 
+    @genai_engine_span("transcribe", token_modality="audio")
     async def transcribe(
         self,
         audio_path: str,
@@ -955,6 +957,7 @@ class STTEngine(BaseNonStreamingEngine):
             )
         return module.startswith(_VIBEVOICE_ASR_MODULE)
 
+    @genai_engine_span("transcribe", stream=True, token_modality="audio")
     async def transcribe_stream(
         self,
         audio_path: str,

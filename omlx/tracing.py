@@ -1,19 +1,24 @@
 """OpenTelemetry tracing for oMLX.
 
-Owner of the TracerProvider lifecycle, the gen_ai.* attribute writers, and the
-deferred scheduler-phase span emitter.
+Owner of the TracerProvider lifecycle, the gen_ai.* attribute writers, the
+engine-method span decorator, and the deferred scheduler-phase span emitter.
 """
 
 from __future__ import annotations
 
+import functools
+import inspect
+import json
 import logging
-from collections.abc import Iterator
-from contextlib import contextmanager
+import time
+from collections.abc import Callable
+from contextlib import aclosing
+from contextvars import ContextVar
 from typing import Any
 
 from opentelemetry import trace
-from opentelemetry.propagate import set_global_textmap
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
+from opentelemetry.propagate import set_global_textmap
 from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
@@ -23,13 +28,11 @@ from opentelemetry.sdk.trace.export import (
     SimpleSpanProcessor,
 )
 from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+from opentelemetry.semconv._incubating.attributes import gen_ai_attributes as genai
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import (
     TraceContextTextMapPropagator,
 )
-
-from opentelemetry.semconv._incubating.attributes import gen_ai_attributes as genai
-
 
 from ._version import __version__
 from .request import Request, SamplingParams
@@ -40,7 +43,9 @@ logger = logging.getLogger(__name__)
 GEN_AI_REQUEST_REASONING_LEVEL = "gen_ai.request.reasoning.level"
 GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID = "gen_ai.request.previous_response.id"
 GEN_AI_TOKEN_MODALITY = "gen_ai.token.modality"
-GEN_AI_REALTIME_SESSION_ID = "gen_ai.realtime_session.id"
+
+# Scope-state key carrying the gated SERVER span to the route handler.
+API_SPAN_STATE_KEY = "omlx.gen_ai.span"
 
 _TRACER_NAME = "omlx"
 
@@ -191,13 +196,8 @@ def record_genai_request_attrs(
     provider: str,
     request_model: str,
     response_model: str | None = None,
-    response_id: str | None = None,
     stream: bool = False,
     sampling: SamplingParams | None = None,
-    previous_response_id: str | None = None,
-    reasoning_level: str | None = None,
-    output_type: str | None = None,
-    choice_count: int | None = None,
     token_modality: str | None = None,
     request_id: str | None = None,
 ) -> None:
@@ -208,18 +208,6 @@ def record_genai_request_attrs(
     span.set_attribute(genai.GEN_AI_REQUEST_STREAM, stream)
     if response_model:
         span.set_attribute(genai.GEN_AI_RESPONSE_MODEL, response_model)
-    if response_id:
-        span.set_attribute(genai.GEN_AI_RESPONSE_ID, response_id)
-    if previous_response_id:
-        span.set_attribute(
-            GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID, previous_response_id
-        )
-    if reasoning_level:
-        span.set_attribute(GEN_AI_REQUEST_REASONING_LEVEL, reasoning_level)
-    if output_type:
-        span.set_attribute(genai.GEN_AI_OUTPUT_TYPE, output_type)
-    if choice_count is not None:
-        span.set_attribute(genai.GEN_AI_REQUEST_CHOICE_COUNT, choice_count)
     if token_modality:
         span.set_attribute(GEN_AI_TOKEN_MODALITY, token_modality)
     if request_id:
@@ -274,6 +262,158 @@ def record_genai_usage_attrs(
         span.set_attribute(genai.GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, ttft_s)
 
 
+def _first_choice_finish_reason(payload: dict[str, Any]) -> str | None:
+    """Finish reason of a chat/completion payload (OpenAI shapes)."""
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        return None
+    reasons = [
+        choice["finish_reason"]
+        for choice in choices
+        if isinstance(choice, dict) and choice.get("finish_reason")
+    ]
+    return reasons[0] if reasons else None
+
+
+def record_genai_usage_payload(span: Span, payload: dict[str, Any]) -> None:
+    """Record usage/finish/id/response-model from a wire request/response body.
+
+    Accepts the OpenAI chat/completions, Responses, Anthropic Messages and
+    rerank shapes plus their streaming chunk forms; anything unrecognized is
+    skipped, so an unknown payload costs one dict lookup per key.
+    """
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        input_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
+        output_tokens = usage.get("output_tokens", usage.get("completion_tokens"))
+        if input_tokens is not None:
+            span.set_attribute(genai.GEN_AI_USAGE_INPUT_TOKENS, int(input_tokens))
+        if output_tokens is not None:
+            span.set_attribute(genai.GEN_AI_USAGE_OUTPUT_TOKENS, int(output_tokens))
+        details = usage.get("input_tokens_details")
+        if not isinstance(details, dict):
+            details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and details.get("cached_tokens"):
+            span.set_attribute(
+                genai.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+                int(details["cached_tokens"]),
+            )
+        output_details = usage.get("output_tokens_details")
+        if not isinstance(output_details, dict):
+            output_details = usage.get("completion_tokens_details")
+        if isinstance(output_details, dict) and output_details.get("reasoning_tokens"):
+            span.set_attribute(
+                genai.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
+                int(output_details["reasoning_tokens"]),
+            )
+    response_model = payload.get("model")
+    if response_model:
+        span.set_attribute(genai.GEN_AI_RESPONSE_MODEL, str(response_model))
+    response_id = payload.get("id")
+    if response_id:
+        span.set_attribute(genai.GEN_AI_RESPONSE_ID, str(response_id))
+    delta = payload.get("delta")
+    finish = _first_choice_finish_reason(payload)
+    if finish is None:
+        # Anthropic: stop_reason on the message, message_delta, or message.
+        finish = payload.get("stop_reason")
+    if finish is None and isinstance(delta, dict):
+        finish = delta.get("stop_reason")
+    if finish:
+        span.set_attribute(genai.GEN_AI_RESPONSE_FINISH_REASONS, [str(finish)])
+
+
+def record_genai_wire_request_attrs(span: Span, payload: dict[str, Any]) -> None:
+    """Record the request-side gen_ai attributes a client sent, verbatim.
+
+    The wire form is the caller's contract: a default the server fills in for
+    an omitted field belongs to the engine span, not here.
+    """
+    model = payload.get("model")
+    if model:
+        span.set_attribute(genai.GEN_AI_REQUEST_MODEL, str(model))
+    if payload.get("stream") is not None:
+        span.set_attribute(genai.GEN_AI_REQUEST_STREAM, bool(payload.get("stream")))
+    if isinstance(n := payload.get("n"), int):
+        span.set_attribute(genai.GEN_AI_REQUEST_CHOICE_COUNT, n)
+    if payload.get("stop_sequences") or payload.get("stop"):
+        stop = payload.get("stop_sequences") or payload.get("stop")
+        if isinstance(stop, str):
+            stop = [stop]
+        if isinstance(stop, list):
+            span.set_attribute(genai.GEN_AI_REQUEST_STOP_SEQUENCES, list(stop))
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict) and reasoning.get("effort"):
+        span.set_attribute(GEN_AI_REQUEST_REASONING_LEVEL, str(reasoning["effort"]))
+    if payload.get("previous_response_id"):
+        span.set_attribute(
+            GEN_AI_REQUEST_PREVIOUS_RESPONSE_ID, str(payload["previous_response_id"])
+        )
+    sampling = {
+        genai.GEN_AI_REQUEST_MAX_TOKENS: payload.get(
+            "max_tokens", payload.get("max_completion_tokens")
+        )
+        or payload.get("max_output_tokens"),
+        genai.GEN_AI_REQUEST_TEMPERATURE: payload.get("temperature"),
+        genai.GEN_AI_REQUEST_TOP_P: payload.get("top_p"),
+        genai.GEN_AI_REQUEST_TOP_K: payload.get("top_k"),
+        genai.GEN_AI_REQUEST_FREQUENCY_PENALTY: payload.get("frequency_penalty"),
+        genai.GEN_AI_REQUEST_PRESENCE_PENALTY: payload.get("presence_penalty"),
+        genai.GEN_AI_REQUEST_SEED: payload.get("seed"),
+    }
+    for key, value in sampling.items():
+        if value is not None:
+            span.set_attribute(key, value)
+    record_genai_content(
+        span,
+        input_messages=_wire_input_messages(payload),
+        tool_definitions=payload.get("tools"),
+    )
+
+
+def _wire_input_messages(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Input messages of a wire request, in the gen_ai message shape."""
+    for key in ("messages", "input"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+    prompt = payload.get("prompt")
+    if isinstance(prompt, str):
+        return [{"role": "user", "content": prompt}]
+    if isinstance(prompt, list):
+        return [{"role": "user", "content": str(item)} for item in prompt]
+    documents = payload.get("documents")
+    if isinstance(documents, list):
+        return [
+            {"role": "user", "content": str(doc)}
+            for doc in documents
+            if isinstance(doc, (str, dict))
+        ]
+    return None
+
+
+def record_genai_sse_attrs(span: Span, text: str) -> None:
+    """Record usage/id/finish from the ``data:`` frames of an SSE body."""
+    for line in text.split("\n"):
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            payload = json.loads(data)
+        except ValueError:
+            continue
+        if isinstance(payload, dict):
+            record_genai_usage_payload(span, payload)
+            response = payload.get("response")
+            if isinstance(response, dict):
+                record_genai_usage_payload(span, response)
+            message = payload.get("message")
+            if isinstance(message, dict):
+                record_genai_usage_payload(span, message)
+
+
 def _messages_to_anyvalue(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Serialize plain ``{"role","content"}`` dicts to the AnyValue part shape."""
     out: list[dict[str, Any]] = []
@@ -316,40 +456,206 @@ def record_genai_content(
         span.set_attribute("gen_ai.tool.definitions", tool_definitions)
 
 
-@contextmanager
-def genai_inference_span(
-    tracer: trace.Tracer,
-    operation: str,
-    model: str,
-    *,
-    provider: str,
-    stream: bool = False,
-) -> Iterator[Span]:
-    """Yield an INTERNAL inference span named ``{operation} {model}``.
+_ENGINE_SPAN: ContextVar[Span | None] = ContextVar("omlx_engine_span", default=None)
 
-    Attaches the span to the current context so a Request created while it is
-    active (via EngineCore.add_request) inherits it as its deferred parent.
+
+def _input_messages(values: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Input carrier of an engine call: chat messages, prompt text, embed texts."""
+    messages = values.get("messages")
+    if isinstance(messages, list):
+        return messages
+    texts = values.get("texts")
+    if isinstance(texts, list):
+        return [
+            {"role": "user", "content": text}
+            for text in texts
+            if isinstance(text, str)
+        ]
+    prompt = values.get("prompt")
+    if isinstance(prompt, str):
+        return [{"role": "user", "content": prompt}]
+    return None
+
+
+def _record_engine_output(span: Span, output: Any, ttft_s: float | None) -> None:
+    """Record usage, finish reason and content from an engine call result.
+
+    Accepts a GenerationOutput, an EmbeddingOutput/RerankOutput (a single
+    token total), or the dict a streaming STT call yields. A result that
+    carries no token fields at all (a TTS wav, a decision answer set) gets
+    no usage attributes, not a row of zeros.
     """
-    with tracer.start_as_current_span(
-        f"{operation} {model}",
-        kind=SpanKind.INTERNAL,
-        attributes={
-            genai.GEN_AI_OPERATION_NAME: operation,
-            genai.GEN_AI_PROVIDER_NAME: provider,
-            genai.GEN_AI_REQUEST_MODEL: model,
-            genai.GEN_AI_REQUEST_STREAM: stream,
-        },
-    ) as span:
-        try:
-            yield span
-        except Exception as exc:
-            span.record_exception(exc)
-            span.set_status(Status(StatusCode.ERROR, str(exc)))
-            raise
-        except BaseException:
-            # Client disconnect / abort (asyncio.CancelledError).
-            span.set_status(Status(StatusCode.ERROR))
-            raise
+    if isinstance(output, dict):
+        if "prompt_tokens" not in output and "generation_tokens" not in output:
+            return
+        input_tokens = int(output.get("prompt_tokens") or 0)
+        output_tokens = int(output.get("generation_tokens") or 0)
+        text = output.get("text")
+        finish_reason = None
+        cached_tokens = 0
+    else:
+        input_tokens = int(getattr(output, "prompt_tokens", 0) or 0)
+        completion = getattr(output, "completion_tokens", None)
+        if completion is None:
+            total = int(getattr(output, "total_tokens", 0) or 0)
+            if total:
+                record_genai_usage_attrs(span, input_tokens=total, output_tokens=0)
+            return
+        output_tokens = int(completion)
+        text = getattr(output, "text", None)
+        finish_reason = getattr(output, "finish_reason", None)
+        cached_tokens = int(getattr(output, "cached_tokens", 0) or 0)
+    record_genai_usage_attrs(
+        span,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_tokens=cached_tokens,
+        finish_reasons=[finish_reason] if finish_reason else (),
+        ttft_s=ttft_s,
+    )
+    if text:
+        record_genai_content(
+            span, output_messages=[{"role": "assistant", "content": text}]
+        )
+
+
+def genai_engine_span(
+    operation: str,
+    *,
+    stream: bool = False,
+    provider: str = "omlx",
+    token_modality: str | None = None,
+) -> Callable:
+    """Decorate an engine inference method with a gen_ai INTERNAL span.
+
+    One span per model call. Request attributes (effective sampling, tools,
+    stream flag) are taken from the call arguments; usage, finish reason and
+    TTFT from the final GenerationOutput, the embed/rerank token total, or
+    the last chunk of a streaming transcription. The span is current while the
+    method runs, so EngineCore.add_request captures it as the deferred parent
+    of the scheduler phase spans.
+
+    A decorated call nested inside another decorated call (chat -> generate,
+    diffusion generate -> stream_generate) runs uninstrumented: the outer
+    span already brackets the model call.
+    """
+
+    def decorate(func: Callable) -> Callable:
+        signature = inspect.signature(func)
+
+        def open_span(self: Any, args: tuple, kwargs: dict) -> tuple[Any, Span | None]:
+            if not tracing_enabled() or _ENGINE_SPAN.get() is not None:
+                return None, None
+            bound = signature.bind(self, *args, **kwargs)
+            values = dict(bound.arguments)
+            values.update(values.pop("kwargs", {}))
+            model = getattr(self, "model_name", "") or ""
+            span_cm = get_tracer().start_as_current_span(
+                f"{operation} {model}",
+                kind=SpanKind.INTERNAL,
+                attributes={
+                    genai.GEN_AI_OPERATION_NAME: operation,
+                    genai.GEN_AI_PROVIDER_NAME: provider,
+                    genai.GEN_AI_REQUEST_MODEL: model,
+                    genai.GEN_AI_REQUEST_STREAM: stream,
+                },
+            )
+            span = span_cm.__enter__()
+            record_genai_request_attrs(
+                span,
+                operation=operation,
+                provider=provider,
+                request_model=model,
+                stream=stream,
+                token_modality=token_modality,
+                sampling=build_sampling_params(
+                    max_tokens=values.get("max_tokens"),
+                    temperature=values.get("temperature"),
+                    top_p=values.get("top_p"),
+                    top_k=values.get("top_k"),
+                    frequency_penalty=values.get("frequency_penalty"),
+                    presence_penalty=values.get("presence_penalty"),
+                    seed=values.get("seed"),
+                    stop=values.get("stop") or values.get("stop_sequences"),
+                ),
+                request_id=values.get("_request_id") or values.get("request_id"),
+            )
+            record_genai_content(
+                span,
+                input_messages=_input_messages(values),
+                tool_definitions=values.get("tools"),
+            )
+            return span_cm, span
+
+        if inspect.isasyncgenfunction(func):
+
+            @functools.wraps(func)
+            async def async_gen_wrapper(self: Any, *args: Any, **kwargs: Any):
+                span_cm, span = open_span(self, args, kwargs)
+                if span is None:
+                    # Close the body generator on early exit; an ``async for``
+                    # broken by GeneratorExit leaves it to GC otherwise.
+                    async with aclosing(func(self, *args, **kwargs)) as body:
+                        async for item in body:
+                            yield item
+                    return
+                token = _ENGINE_SPAN.set(span)
+                start = time.perf_counter()
+                last: Any = None
+                ttft_s: float | None = None
+                try:
+                    async with aclosing(func(self, *args, **kwargs)) as body:
+                        async for item in body:
+                            if ttft_s is None:
+                                ttft_s = time.perf_counter() - start
+                            last = item
+                            yield item
+                except GeneratorExit:
+                    # Consumer closed the stream: cleanup ran, the turn is cut.
+                    span.set_status(Status(StatusCode.ERROR))
+                    raise
+                except BaseException as exc:
+                    span.record_exception(exc)
+                    span.set_status(Status(StatusCode.ERROR, str(exc)))
+                    raise
+                finally:
+                    first_token_at = getattr(last, "first_token_at", None)
+                    if first_token_at is not None:
+                        ttft_s = max(0.0, first_token_at - start)
+                    if last is not None:
+                        _record_engine_output(span, last, ttft_s)
+                    _ENGINE_SPAN.reset(token)
+                    span_cm.__exit__(None, None, None)
+
+            return async_gen_wrapper
+
+        @functools.wraps(func)
+        async def async_wrapper(self: Any, *args: Any, **kwargs: Any):
+            span_cm, span = open_span(self, args, kwargs)
+            if span is None:
+                return await func(self, *args, **kwargs)
+            token = _ENGINE_SPAN.set(span)
+            start = time.perf_counter()
+            try:
+                result = await func(self, *args, **kwargs)
+            except BaseException as exc:
+                span.record_exception(exc)
+                span.set_status(Status(StatusCode.ERROR, str(exc)))
+                _ENGINE_SPAN.reset(token)
+                span_cm.__exit__(None, None, None)
+                raise
+            first_token_at = getattr(result, "first_token_at", None)
+            ttft_s = max(0.0, first_token_at - start) if first_token_at else None
+            _record_engine_output(span, result, ttft_s)
+            _ENGINE_SPAN.reset(token)
+            span_cm.__exit__(None, None, None)
+            return result
+
+        return async_wrapper
+
+    return decorate
+
+
 
 def emit_phase_spans(
     ctx: Any,

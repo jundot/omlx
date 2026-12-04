@@ -50,7 +50,7 @@ import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -66,7 +66,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
-from opentelemetry.trace import SpanKind
+from opentelemetry.semconv._incubating.attributes import gen_ai_attributes as genai
+from opentelemetry.trace import Span
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -261,6 +262,13 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
+from .tracing import (
+    API_SPAN_STATE_KEY,
+    record_genai_sse_attrs,
+    record_genai_usage_payload,
+    record_genai_wire_request_attrs,
+    tracing_enabled,
+)
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 
@@ -761,8 +769,8 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # pragma: no cover - never block startup
             logger.warning("MS download queue restore failed: %s", exc)
 
-    # OpenTelemetry tracing: register the provider, then instrument the ASGI app
-    # and httpx once. Gated so the disabled path is a single boolean check.
+    # OpenTelemetry tracing: register the provider, then instrument httpx once.
+    # Gated so the disabled path is a single boolean check.
     if _server_state.global_settings and _server_state.global_settings.tracing.enabled:
         from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
@@ -1487,33 +1495,153 @@ app.add_middleware(ClientDisconnectTrackingMiddleware)
 app.add_middleware(DebugRequestLoggingMiddleware)
 
 
-# OpenTelemetry inference SERVER spans. Added unconditionally; the gate skips
-# non-inference routes and the whole middleware when tracing is disabled.
-_INFERENCE_PATHS = (
-    "/v1/chat/completions", "/v1/completions", "/v1/responses",
-    "/v1/messages", "/v1/embeddings", "/v1/rerank", "/v1/audio",
-    "/v1/decisions", "/v1/systemone",
+# Inference routes get a propagating SERVER span. Added unconditionally; the
+# gate skips every other route and the whole middleware when tracing is off.
+# The gen_ai model/usage attributes live on the engine-layer spans; this span
+# carries the HTTP identity plus the wire request/response attributes.
+_INFERENCE_ROUTES: tuple[tuple[str, str, str], ...] = (
+    ("/v1/chat/completions", "chat", "openai"),
+    ("/v1/completions", "text_completion", "openai"),
+    ("/v1/responses", "chat", "openai"),
+    ("/v1/messages", "chat", "anthropic"),
+    ("/v1/embeddings", "embeddings", "openai"),
+    ("/v1/rerank", "retrieval", "cohere"),
+    ("/v1/audio/transcriptions", "transcribe", "openai"),
+    ("/v1/audio/speech", "generate_content", "openai"),
+    ("/v1/decisions", "systemone", "omlx"),
+    ("/v1/systemone", "systemone", "omlx"),
 )
+
+
+def _inference_route(path: str) -> tuple[str, str] | None:
+    """``(operation, provider)`` for an inference path, None for any other."""
+    if path.startswith("/v1/messages/count_tokens"):
+        return None
+    for prefix, operation, provider in _INFERENCE_ROUTES:
+        if path.startswith(prefix):
+            return operation, provider
+    return None
+
+
+def _record_route_attrs(span: Span, scope: dict) -> None:
+    """Expose the SERVER span to the route handler and tag its gen_ai route."""
+    scope[API_SPAN_STATE_KEY] = span
+    route = scope.get("omlx.inference_route")
+    if route is None or not span.is_recording():
+        return
+    operation, provider = route
+    span.set_attribute(genai.GEN_AI_OPERATION_NAME, operation)
+    span.set_attribute(genai.GEN_AI_PROVIDER_NAME, provider)
+
+
+class _InferenceWireCaptureMiddleware:
+    """Mirror the wire request/response of an inference route onto its SERVER span.
+
+    Request bodies are collected from ``receive`` without consuming them;
+    response bodies are sniffed from ``send``: a JSON body is parsed whole, an
+    SSE body line by line, so a streamed turn costs only the bytes of its
+    ``data:`` frames. All of it is recorded before the message is forwarded:
+    the OTel middleware ends the SERVER span on the last body frame, and an
+    attribute set after that is dropped. Each side is capped, and a body past
+    the cap is not recorded; the engine-layer spans carry its usage either
+    way.
+    """
+
+    _CAP = 128 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        span = scope.get(API_SPAN_STATE_KEY)
+        if span is None or not span.is_recording():
+            await self.app(scope, receive, send)
+            return
+
+        request_body = bytearray()
+        response_body = bytearray()
+        mode = None
+        # An SSE frame can straddle two send() calls; keep the partial tail.
+        pending_sse = b""
+
+        async def captured_receive():
+            message = await receive()
+            if message["type"] == "http.request" and len(request_body) <= self._CAP:
+                request_body.extend(message.get("body", b""))
+                if not message.get("more_body", False):
+                    payload = _json_object(request_body)
+                    if payload is not None:
+                        record_genai_wire_request_attrs(span, payload)
+            return message
+
+        async def captured_send(message):
+            nonlocal mode, pending_sse
+            if message["type"] == "http.response.start":
+                for key, value in message.get("headers", ()):
+                    if key.lower() != b"content-type":
+                        continue
+                    media = value.lower()
+                    if b"event-stream" in media:
+                        mode = "sse"
+                    elif b"json" in media:
+                        mode = "json"
+            elif message["type"] == "http.response.body" and mode is not None:
+                last = not message.get("more_body", False)
+                body = message.get("body", b"")
+                if mode == "sse":
+                    if body:
+                        *lines, pending_sse = (pending_sse + body).split(b"\n")
+                        for line in lines:
+                            if line.startswith(b"data:"):
+                                record_genai_sse_attrs(
+                                    span, line.decode("utf-8", "replace")
+                                )
+                    if last and pending_sse.startswith(b"data:"):
+                        record_genai_sse_attrs(
+                            span, pending_sse.decode("utf-8", "replace")
+                        )
+                        pending_sse = b""
+                elif len(response_body) <= self._CAP:
+                    response_body.extend(body)
+                    if last:
+                        payload = _json_object(response_body)
+                        if payload is not None:
+                            record_genai_usage_payload(span, payload)
+            await send(message)
+
+        await self.app(scope, captured_receive, captured_send)
+
+
+def _json_object(body: bytes) -> dict | None:
+    """The JSON object a body decodes to, None for anything else."""
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 class _GatedOpenTelemetryMiddleware(OpenTelemetryMiddleware):
     """``OpenTelemetryMiddleware`` for inference routes only, while tracing is on."""
 
     async def __call__(self, scope, receive, send):
-        from .tracing import tracing_enabled
-
-        if (
-            scope["type"] != "http"
-            or not scope["path"].startswith(_INFERENCE_PATHS)
-            or not tracing_enabled()
-        ):
+        route = _inference_route(scope["path"]) if scope["type"] == "http" else None
+        if route is None or not tracing_enabled():
             await self.app(scope, receive, send)
             return
+        scope["omlx.inference_route"] = route
         await super().__call__(scope, receive, send)
 
 
-# Added before the body limit so a rejected oversized body opens no span.
-app.add_middleware(_GatedOpenTelemetryMiddleware)
+# The wire capture is added first so it runs inside the OTel middleware, where
+# ``server_request_hook`` has already put the SERVER span on the scope. The OTel
+# middleware is added before the body limit so a rejected oversized body opens
+# no span.
+app.add_middleware(_InferenceWireCaptureMiddleware)
+app.add_middleware(
+    _GatedOpenTelemetryMiddleware,
+    server_request_hook=_record_route_attrs,
+)
 # Outermost so oversized bodies are rejected before any buffering below
 # (the debug middleware caches the whole textual body at trace level).
 app.add_middleware(RequestBodySizeLimitMiddleware)
@@ -4279,110 +4407,81 @@ async def create_embeddings(
     max_length = get_embedding_max_length(request.model, request.max_length)
 
     async def _build_embeddings():
-        from contextlib import nullcontext
+        start_time = time.perf_counter()
+        try:
+            async with acquire_embedding_engine(request.model) as engine:
+                output = await engine.embed(
+                    embedding_inputs,
+                    max_length=max_length,
+                    truncation=request.truncation,
+                )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except TypeError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
-        from .tracing import (
-            get_tracer,
-            record_genai_request_attrs,
-            record_genai_usage_attrs,
-            tracing_enabled,
-        )
+        elapsed = time.perf_counter() - start_time
+        resolved_model = resolve_model_id(request.model) or request.model
 
-        trace_on = tracing_enabled()
-        span_cm = (
-            get_tracer().start_as_current_span(
-                f"embeddings {request.model}", kind=SpanKind.INTERNAL
+        # A NaN/Inf vector has no JSON representation: FastAPI would ship it
+        # as null-filled arrays inside a 200, and a RAG pipeline stores the
+        # corrupt vectors without noticing. Fail the request instead.
+        non_finite = find_non_finite_embeddings(output.embeddings)
+        if non_finite:
+            logger.error(
+                f"Embedding: model={resolved_model} returned non-finite values "
+                f"for input item(s) {non_finite} of {len(embedding_inputs)}"
             )
-            if trace_on
-            else nullcontext(None)
-        )
-        with span_cm as span:
-            start_time = time.perf_counter()
-            try:
-                async with acquire_embedding_engine(request.model) as engine:
-                    output = await engine.embed(
-                        embedding_inputs,
-                        max_length=max_length,
-                        truncation=request.truncation,
-                    )
-            except (ValueError, TypeError) as e:
-                raise HTTPException(status_code=400, detail=str(e))
-
-            elapsed = time.perf_counter() - start_time
-            resolved_model = resolve_model_id(request.model) or request.model
-
-            non_finite = find_non_finite_embeddings(output.embeddings)
-            if non_finite:
-                logger.error(
-                    f"Embedding: model={resolved_model} returned non-finite "
-                    f"values for input item(s) {non_finite} of "
-                    f"{len(embedding_inputs)}"
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=(
-                        "Embedding model returned non-finite (NaN/Inf) values "
-                        f"for input item(s) {non_finite}. The response was "
-                        "rejected instead of returning null vectors; try "
-                        "sending the affected inputs one per request or "
-                        "batching inputs of equal length."
-                    ),
-                )
-
-            logger.info(
-                f"Embedding: model={resolved_model}, "
-                f"{len(embedding_inputs)} inputs, {output.dimensions} dims, "
-                f"{output.total_tokens} tokens, max_length={max_length}, "
-                f"truncation={request.truncation} in {elapsed:.3f}s"
-            )
-            get_server_metrics().record_request_complete(
-                prompt_tokens=output.total_tokens,
-                completion_tokens=0,
-                cached_tokens=0,
-                prefill_duration=elapsed,
-                model_id=resolved_model,
-                request_duration=elapsed,
-            )
-
-            data = []
-            for i, embedding in enumerate(output.embeddings):
-                if request.dimensions and request.dimensions < len(embedding):
-                    embedding = truncate_embedding(embedding, request.dimensions)
-
-                if request.encoding_format == "base64":
-                    formatted_embedding = encode_embedding_base64(embedding)
-                else:
-                    formatted_embedding = embedding
-
-                data.append(
-                    EmbeddingData(
-                        index=i,
-                        embedding=formatted_embedding,
-                    )
-                )
-
-            if trace_on:
-                record_genai_request_attrs(
-                    span,
-                    operation="embeddings",
-                    provider="openai",
-                    request_model=request.model,
-                    response_model=resolved_model,
-                )
-                record_genai_usage_attrs(
-                    span,
-                    input_tokens=output.total_tokens,
-                    output_tokens=0,
-                )
-
-            return EmbeddingResponse(
-                data=data,
-                model=request.model,
-                usage=EmbeddingUsage(
-                    prompt_tokens=output.total_tokens,
-                    total_tokens=output.total_tokens,
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Embedding model returned non-finite (NaN/Inf) values for "
+                    f"input item(s) {non_finite}. The response was rejected "
+                    "instead of returning null vectors; try sending the affected "
+                    "inputs one per request or batching inputs of equal length."
                 ),
-            ).model_dump_json()
+            )
+
+        logger.info(
+            f"Embedding: model={resolved_model}, "
+            f"{len(embedding_inputs)} inputs, {output.dimensions} dims, "
+            f"{output.total_tokens} tokens, max_length={max_length}, "
+            f"truncation={request.truncation} in {elapsed:.3f}s"
+        )
+        get_server_metrics().record_request_complete(
+            prompt_tokens=output.total_tokens,
+            completion_tokens=0,
+            cached_tokens=0,
+            prefill_duration=elapsed,
+            model_id=resolved_model,
+            request_duration=elapsed,
+        )
+
+        data = []
+        for i, embedding in enumerate(output.embeddings):
+            if request.dimensions and request.dimensions < len(embedding):
+                embedding = truncate_embedding(embedding, request.dimensions)
+
+            if request.encoding_format == "base64":
+                formatted_embedding = encode_embedding_base64(embedding)
+            else:
+                formatted_embedding = embedding
+
+            data.append(
+                EmbeddingData(
+                    index=i,
+                    embedding=formatted_embedding,
+                )
+            )
+
+        return EmbeddingResponse(
+            data=data,
+            model=request.model,
+            usage=EmbeddingUsage(
+                prompt_tokens=output.total_tokens,
+                total_tokens=output.total_tokens,
+            ),
+        ).model_dump_json()
 
     return await _json_response_or_keepalive(http_request, _build_embeddings())
 
@@ -4408,7 +4507,6 @@ def normalize_documents(documents: list[str] | list[dict]) -> list[str]:
 @app.post("/v1/rerank")
 async def create_rerank(
     request: RerankRequest,
-    http_request: FastAPIRequest,
     _: bool = Depends(verify_inference_api_key),
 ) -> RerankResponse:
     """
@@ -4458,85 +4556,57 @@ async def create_rerank(
     if not request.query:
         raise HTTPException(status_code=400, detail="Query cannot be empty")
 
-    from .tracing import (
-        get_tracer,
-        record_genai_request_attrs,
-        record_genai_usage_attrs,
-        tracing_enabled,
+    # Perform reranking
+    start_time = time.perf_counter()
+
+    max_length = get_rerank_max_length(request.model, request.max_length)
+
+    async with acquire_reranker_engine(request.model) as engine:
+        output = await engine.rerank(
+            query=request.query,
+            documents=documents_raw,
+            top_n=request.top_n,
+            max_length=max_length,
+            instruction=request.instruction,
+        )
+
+    elapsed = time.perf_counter() - start_time
+    resolved_model = resolve_model_id(request.model) or request.model
+    logger.info(
+        f"Rerank: model={resolved_model}, {len(documents_raw)} docs, "
+        f"{output.total_tokens} tokens in {elapsed:.3f}s"
+    )
+    get_server_metrics().record_request_complete(
+        prompt_tokens=output.total_tokens,
+        completion_tokens=0,
+        cached_tokens=0,
+        prefill_duration=elapsed,
+        model_id=resolved_model,
+        request_duration=elapsed,
     )
 
-    trace_on = tracing_enabled()
-    from contextlib import nullcontext
-
-    span_cm = (
-        get_tracer().start_as_current_span(
-            f"retrieval {request.model}", kind=SpanKind.INTERNAL
+    # Format response - results sorted by score (descending). Strings wrap
+    # into {"text": "..."}; dict inputs pass through as-is so multimodal
+    # callers get their original 'image' back.
+    results = []
+    for idx in output.indices:
+        if request.return_documents:
+            orig = documents_raw[idx]
+            display_doc = orig if isinstance(orig, dict) else {"text": orig}
+        else:
+            display_doc = None
+        result = RerankResult(
+            index=idx,
+            relevance_score=output.scores[idx],
+            document=display_doc,
         )
-        if trace_on
-        else nullcontext(None)
+        results.append(result)
+
+    return RerankResponse(
+        results=results,
+        model=request.model,
+        usage=RerankUsage(total_tokens=output.total_tokens),
     )
-    with span_cm as span:
-        if trace_on:
-            record_genai_request_attrs(
-                span,
-                operation="retrieval",
-                provider="omlx",
-                request_model=request.model,
-            )
-
-        start_time = time.perf_counter()
-        max_length = get_rerank_max_length(request.model, request.max_length)
-        async with acquire_reranker_engine(request.model) as engine:
-            output = await engine.rerank(
-                query=request.query,
-                documents=documents_raw,
-                top_n=request.top_n,
-                max_length=max_length,
-                instruction=request.instruction,
-            )
-
-        elapsed = time.perf_counter() - start_time
-        resolved_model = resolve_model_id(request.model) or request.model
-        logger.info(
-            f"Rerank: model={resolved_model}, {len(documents_raw)} docs, "
-            f"{output.total_tokens} tokens in {elapsed:.3f}s"
-        )
-        get_server_metrics().record_request_complete(
-            prompt_tokens=output.total_tokens,
-            completion_tokens=0,
-            cached_tokens=0,
-            prefill_duration=elapsed,
-            model_id=resolved_model,
-            request_duration=elapsed,
-        )
-
-        results = []
-        for idx in output.indices:
-            if request.return_documents:
-                orig = documents_raw[idx]
-                display_doc = orig if isinstance(orig, dict) else {"text": orig}
-            else:
-                display_doc = None
-            result = RerankResult(
-                index=idx,
-                relevance_score=output.scores[idx],
-                document=display_doc,
-            )
-            results.append(result)
-
-        if trace_on:
-            record_genai_usage_attrs(
-                span,
-                input_tokens=output.total_tokens,
-                output_tokens=0,
-            )
-            span.set_attribute("gen_ai.response.model", resolved_model)
-
-        return RerankResponse(
-            results=results,
-            model=request.model,
-            usage=RerankUsage(total_tokens=output.total_tokens),
-        )
 
 
 @app.post("/v1/systemone")
@@ -4903,222 +4973,149 @@ async def create_completion(
 
         # Non-streaming response with keepalive during prefill
         async def _build_completion():
-            from contextlib import nullcontext
+            await _raise_if_llm_lease_abort_requested(lease)
+            start_time = time.perf_counter()
+            choices = []
+            total_completion_tokens = 0
+            total_prompt_tokens = 0
+            total_cached_tokens = 0
 
-            from .tracing import (
-                build_sampling_params,
-                get_tracer,
-                record_genai_content,
-                record_genai_request_attrs,
-                record_genai_usage_attrs,
-                tracing_enabled,
+            (
+                temperature,
+                top_p,
+                top_k,
+                repetition_penalty,
+                min_p,
+                presence_penalty,
+                frequency_penalty,
+                max_tokens,
+                xtc_probability,
+                xtc_threshold,
+            ) = get_sampling_params(
+                request.temperature,
+                request.top_p,
+                request.model,
+                req_top_k=getattr(request, "top_k", None),
+                req_repetition_penalty=getattr(request, "repetition_penalty", None),
+                req_min_p=getattr(request, "min_p", None),
+                req_presence_penalty=getattr(request, "presence_penalty", None),
+                req_frequency_penalty=getattr(request, "frequency_penalty", None),
+                req_max_tokens=request.max_tokens,
+                req_xtc_probability=getattr(request, "xtc_probability", None),
+                req_xtc_threshold=getattr(request, "xtc_threshold", None),
             )
 
-            trace_on = tracing_enabled()
-            span_cm = (
-                get_tracer().start_as_current_span(
-                    f"text_completion {resolved_model}",
-                    kind=SpanKind.INTERNAL,
-                )
-                if trace_on
-                else nullcontext(None)
+            gen_kwargs = {}
+            thinking_budget = _resolve_thinking_budget(request, request.model)
+            if thinking_budget is not None:
+                gen_kwargs["thinking_budget"] = thinking_budget
+            # A list prompt runs one engine request per prompt, so no single id.
+            if len(prompts) == 1:
+                gen_kwargs["_request_id"] = inference_request_id
+            # Widen the repetition-penalty look-back window when the client
+            # asks for it (mlx-lm default window is 20 tokens).
+            repetition_context_size = getattr(
+                request, "repetition_context_size", None
             )
-            with span_cm as span:
-                await _raise_if_llm_lease_abort_requested(lease)
-                start_time = time.perf_counter()
-                choices = []
-                total_completion_tokens = 0
-                total_prompt_tokens = 0
-                total_cached_tokens = 0
+            if repetition_context_size is not None:
+                gen_kwargs["repetition_context_size"] = repetition_context_size
+            gen_kwargs.update(_no_repeat_ngram_kwargs(request))
+            gen_kwargs.update(_ignore_eos_kwargs(request))
+            gen_kwargs.update(_cache_store_kwargs(http_request))
+            gen_kwargs.update(
+                _specprefill_kwargs(engine, request.model, resolved_model)
+            )
 
-                (
-                    temperature,
-                    top_p,
-                    top_k,
-                    repetition_penalty,
-                    min_p,
-                    presence_penalty,
-                    frequency_penalty,
-                    max_tokens,
-                    xtc_probability,
-                    xtc_threshold,
-                ) = get_sampling_params(
-                    request.temperature,
-                    request.top_p,
-                    request.model,
-                    req_top_k=getattr(request, "top_k", None),
-                    req_repetition_penalty=getattr(
-                        request, "repetition_penalty", None
-                    ),
-                    req_min_p=getattr(request, "min_p", None),
-                    req_presence_penalty=getattr(
-                        request, "presence_penalty", None
-                    ),
-                    req_frequency_penalty=getattr(
-                        request, "frequency_penalty", None
-                    ),
-                    req_max_tokens=request.max_tokens,
-                    req_xtc_probability=getattr(request, "xtc_probability", None),
-                    req_xtc_threshold=getattr(request, "xtc_threshold", None),
+            # First prompt's first-token timestamp only: later prompts start
+            # after earlier generations, so their first_token_at would count
+            # prior generation time as prefill.
+            first_token_at = None
+            for i, prompt in enumerate(prompts):
+                output = await engine.generate(
+                    prompt=prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    repetition_penalty=repetition_penalty,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
+                    xtc_probability=xtc_probability,
+                    xtc_threshold=xtc_threshold,
+                    stop=request.stop,
+                    seed=request.seed,
+                    **gen_kwargs,
                 )
+                if i == 0:
+                    first_token_at = getattr(output, "first_token_at", None)
 
-                if trace_on:
-                    record_genai_request_attrs(
-                        span,
-                        operation="text_completion",
-                        provider="openai",
-                        request_model=request.model,
-                        response_model=resolved_model,
-                        stream=False,
-                        choice_count=len(prompts),
-                        sampling=build_sampling_params(
-                            max_tokens=max_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            frequency_penalty=frequency_penalty,
-                            presence_penalty=presence_penalty,
-                            seed=request.seed,
-                            stop=request.stop or None,
-                        ),
-                        request_id=inference_request_id,
+                choices.append(
+                    CompletionChoice(
+                        index=i,
+                        text=output.text,
+                        finish_reason=output.finish_reason,
                     )
+                )
+                total_completion_tokens += output.completion_tokens
+                total_prompt_tokens += output.prompt_tokens
+                total_cached_tokens += output.cached_tokens
 
-                gen_kwargs = {}
-                thinking_budget = _resolve_thinking_budget(request, request.model)
-                if thinking_budget is not None:
-                    gen_kwargs["thinking_budget"] = thinking_budget
-                if len(prompts) == 1:
-                    gen_kwargs["_request_id"] = inference_request_id
-                repetition_context_size = getattr(
-                    request, "repetition_context_size", None
-                )
-                if repetition_context_size is not None:
-                    gen_kwargs["repetition_context_size"] = repetition_context_size
-                gen_kwargs.update(_no_repeat_ngram_kwargs(request))
-                gen_kwargs.update(_ignore_eos_kwargs(request))
-                gen_kwargs.update(_cache_store_kwargs(http_request))
-                gen_kwargs.update(
-                    _specprefill_kwargs(engine, request.model, resolved_model)
-                )
+            elapsed = time.perf_counter() - start_time
+            tokens_per_sec = total_completion_tokens / elapsed if elapsed > 0 else 0
+            logger.info(
+                f"Completion: model={resolved_model}, "
+                f"{total_completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s), prompt: {total_prompt_tokens}"
+            )
 
-                first_token_at = None
-                for i, prompt in enumerate(prompts):
-                    output = await engine.generate(
-                        prompt=prompt,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        min_p=min_p,
-                        repetition_penalty=repetition_penalty,
-                        presence_penalty=presence_penalty,
-                        frequency_penalty=frequency_penalty,
-                        xtc_probability=xtc_probability,
-                        xtc_threshold=xtc_threshold,
-                        stop=request.stop,
-                        seed=request.seed,
-                        **gen_kwargs,
-                    )
-                    if i == 0:
-                        first_token_at = getattr(output, "first_token_at", None)
+            ttft = (
+                (first_token_at - start_time)
+                if first_token_at is not None
+                else None
+            )
+            prefill_duration = ttft if ttft is not None else 0.0
+            gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            get_server_metrics().record_request_complete(
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                cached_tokens=total_cached_tokens,
+                prefill_duration=prefill_duration,
+                generation_duration=gen_duration,
+                model_id=resolved_model,
+                request_duration=elapsed,
+            )
 
-                    choices.append(
-                        CompletionChoice(
-                            index=i,
-                            text=output.text,
-                            finish_reason=output.finish_reason,
-                        )
-                    )
-                    total_completion_tokens += output.completion_tokens
-                    total_prompt_tokens += output.prompt_tokens
-                    total_cached_tokens += output.cached_tokens
-
-                elapsed = time.perf_counter() - start_time
-                tokens_per_sec = (
-                    total_completion_tokens / elapsed if elapsed > 0 else 0
-                )
-                logger.info(
-                    f"Completion: model={resolved_model}, "
-                    f"{total_completion_tokens} tokens in {elapsed:.2f}s "
-                    f"({tokens_per_sec:.1f} tok/s), prompt: {total_prompt_tokens}"
-                )
-
-                ttft = (
-                    (first_token_at - start_time)
-                    if first_token_at is not None
-                    else None
-                )
-                prefill_duration = ttft if ttft is not None else 0.0
-                gen_duration = (
-                    elapsed - prefill_duration if prefill_duration > 0 else elapsed
-                )
-                get_server_metrics().record_request_complete(
+            return CompletionResponse(
+                model=request.model,
+                choices=choices,
+                usage=Usage(
                     prompt_tokens=total_prompt_tokens,
                     completion_tokens=total_completion_tokens,
-                    cached_tokens=total_cached_tokens,
-                    prefill_duration=prefill_duration,
-                    generation_duration=gen_duration,
-                    model_id=resolved_model,
-                    request_duration=elapsed,
-                )
-
-                response_payload = CompletionResponse(
-                    id=f"cmpl-{uuid.uuid4().hex[:8]}",
-                    model=request.model,
-                    choices=choices,
-                    usage=Usage(
-                        prompt_tokens=total_prompt_tokens,
-                        completion_tokens=total_completion_tokens,
-                        total_tokens=(
-                            total_prompt_tokens + total_completion_tokens
-                        ),
-                        prompt_tokens_details=PromptTokensDetails(
-                            cached_tokens=total_cached_tokens,
-                        ),
-                        model_load_duration=(
-                            round(model_load_duration, 2)
-                            if model_load_duration > 1.0
-                            else None
-                        ),
-                        total_time=round(elapsed, 2),
-                        **(
-                            _usage_timing_fields(
-                                total_prompt_tokens,
-                                total_completion_tokens,
-                                ttft=ttft,
-                                prefill_duration=prefill_duration,
-                                generation_duration=gen_duration,
-                                cached_tokens=total_cached_tokens,
-                            )
-                            if len(prompts) == 1
-                            else {}
-                        ),
-                    ),
-                )
-
-                if trace_on:
-                    finish = choices[0].finish_reason if choices else None
-                    record_genai_usage_attrs(
-                        span,
-                        input_tokens=total_prompt_tokens,
-                        output_tokens=total_completion_tokens,
+                    total_tokens=total_prompt_tokens + total_completion_tokens,
+                    prompt_tokens_details=PromptTokensDetails(
                         cached_tokens=total_cached_tokens,
-                        finish_reasons=[finish] if finish else (),
-                    )
-                    if len(prompts) == 1:
-                        record_genai_content(
-                            span,
-                            input_messages=[{"role": "user", "content": prompts[0]}],
-                            output_messages=[
-                                {"role": "assistant", "content": choices[0].text}
-                            ]
-                            if choices
-                            else None,
+                    ),
+                    model_load_duration=(
+                        round(model_load_duration, 2)
+                        if model_load_duration > 1.0
+                        else None
+                    ),
+                    total_time=round(elapsed, 2),
+                    **(
+                        _usage_timing_fields(
+                            total_prompt_tokens,
+                            total_completion_tokens,
+                            ttft=ttft,
+                            prefill_duration=prefill_duration,
+                            generation_duration=gen_duration,
+                            cached_tokens=total_cached_tokens,
                         )
-                    span.set_attribute("gen_ai.response.id", response_payload.id)
-
-                return response_payload.model_dump_json(exclude_none=True)
+                        if len(prompts) == 1
+                        else {}
+                    ),
+                ),
+            ).model_dump_json(exclude_none=True)
 
         completion_headers = None
         if len(prompts) == 1:
@@ -5650,249 +5647,176 @@ async def create_chat_completion(
 
         # Non-streaming response with keepalive during prefill
         async def _build_chat_completion():
-            from contextlib import nullcontext
+            await _raise_if_llm_lease_abort_requested(lease)
+            start_time = time.perf_counter()
 
-            from .tracing import (
-                build_sampling_params,
-                get_tracer,
-                record_genai_content,
-                record_genai_request_attrs,
-                record_genai_usage_attrs,
-                tracing_enabled,
+            output = await engine.chat(messages=messages, **chat_kwargs)
+
+            elapsed = time.perf_counter() - start_time
+            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
+            is_diffusion = getattr(engine, "is_diffusion_model", False)
+            speed_text = _format_generation_speed_for_log(
+                output,
+                tokens_per_sec,
+                is_diffusion=is_diffusion,
+            )
+            logger.info(
+                f"Chat completion: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({speed_text}), prompt: {output.prompt_tokens}, "
+                f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
+                f"request_max_tokens={request.max_tokens}"
+            )
+            first_token_at = getattr(output, "first_token_at", None)
+            ttft = (
+                (first_token_at - start_time)
+                if first_token_at is not None
+                else None
+            )
+            metric_prefill = ttft if ttft is not None else 0.0
+            gen_duration = (
+                elapsed - metric_prefill if metric_prefill > 0 else elapsed
+            )
+            metric_prefill_duration, metric_gen_duration = _resolve_metric_durations(
+                output,
+                is_diffusion=is_diffusion,
+                prefill_duration=metric_prefill,
+                generation_duration=gen_duration,
             )
 
-            trace_on = tracing_enabled()
-            span_cm = (
-                get_tracer().start_as_current_span(
-                    f"chat {resolved_model}", kind=SpanKind.INTERNAL
-                )
-                if trace_on
-                else nullcontext(None)
+            get_server_metrics().record_request_complete(
+                prompt_tokens=output.prompt_tokens,
+                completion_tokens=output.completion_tokens,
+                cached_tokens=output.cached_tokens,
+                prefill_duration=metric_prefill_duration,
+                generation_duration=metric_gen_duration,
+                model_id=resolved_model,
+                request_duration=elapsed,
             )
-            with span_cm as span:
-                if trace_on:
-                    record_genai_request_attrs(
-                        span,
-                        operation="chat",
-                        provider="openai",
-                        request_model=request.model,
-                        response_model=resolved_model,
-                        stream=False,
-                        sampling=build_sampling_params(
-                            max_tokens=max_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            frequency_penalty=frequency_penalty,
-                            presence_penalty=presence_penalty,
-                            seed=request.seed,
-                            stop=request.stop or None,
-                        ),
-                        request_id=inference_request_id,
-                    )
-                    record_genai_content(span, input_messages=messages)
 
-                await _raise_if_llm_lease_abort_requested(lease)
-                start_time = time.perf_counter()
+            # Separate thinking from content
+            raw_text = clean_special_tokens(output.text) if output.text else ""
+            thinking_content, regular_content = extract_thinking(
+                raw_text,
+                leading_only=_leading_thinking_only(engine),
+                truncated=output.finish_reason == "length",
+                start_in_thinking=_chat_prompt_opens_thinking(
+                    engine, messages, chat_kwargs
+                ),
+            )
+            cleaned_thinking = sanitize_tool_call_markup(
+                thinking_content, engine.tokenizer
+            )
 
-                output = await engine.chat(messages=messages, **chat_kwargs)
-
-                elapsed = time.perf_counter() - start_time
-                tokens_per_sec = (
-                    output.completion_tokens / elapsed if elapsed > 0 else 0
+            # Protocol parsers can return structured tool_calls directly.
+            if output.tool_calls:
+                tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                cleaned_text = regular_content
+            else:
+                extraction = extract_tool_calls_with_thinking(
+                    thinking_content,
+                    regular_content,
+                    tokenizer=engine.tokenizer,
+                    tools=tools_for_template,
+                    finish_reason=output.finish_reason,
                 )
-                is_diffusion = getattr(engine, "is_diffusion_model", False)
-                speed_text = _format_generation_speed_for_log(
+                cleaned_text = extraction.cleaned_text
+                tool_calls = extraction.tool_calls
+                recovered, withheld_payload = _nonstream_recovery_text(
+                    extraction,
+                    regular_content,
                     output,
-                    tokens_per_sec,
-                    is_diffusion=is_diffusion,
-                )
-                logger.info(
-                    f"Chat completion: model={resolved_model}, "
-                    f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                    f"({speed_text}), prompt: {output.prompt_tokens}, "
-                    f"finish_reason={output.finish_reason}, "
-                    f"max_tokens={max_tokens}, "
-                    f"request_max_tokens={request.max_tokens}"
-                )
-                first_token_at = getattr(output, "first_token_at", None)
-                ttft = (
-                    (first_token_at - start_time)
-                    if first_token_at is not None
-                    else None
-                )
-                metric_prefill = ttft if ttft is not None else 0.0
-                gen_duration = (
-                    elapsed - metric_prefill if metric_prefill > 0 else elapsed
-                )
-                metric_prefill_duration, metric_gen_duration = (
-                    _resolve_metric_durations(
-                        output,
-                        is_diffusion=is_diffusion,
-                        prefill_duration=metric_prefill,
-                        generation_duration=gen_duration,
-                    )
-                )
-
-                get_server_metrics().record_request_complete(
-                    prompt_tokens=output.prompt_tokens,
-                    completion_tokens=output.completion_tokens,
-                    cached_tokens=output.cached_tokens,
-                    prefill_duration=metric_prefill_duration,
-                    generation_duration=metric_gen_duration,
-                    model_id=resolved_model,
-                    request_duration=elapsed,
-                )
-
-                raw_text = clean_special_tokens(output.text) if output.text else ""
-                thinking_content, regular_content = extract_thinking(
-                    raw_text,
-                    leading_only=_leading_thinking_only(engine),
-                    truncated=output.finish_reason == "length",
+                    engine.tokenizer,
+                    tools_for_template,
                     start_in_thinking=_chat_prompt_opens_thinking(
                         engine, messages, chat_kwargs
                     ),
                 )
-                cleaned_thinking = sanitize_tool_call_markup(
-                    thinking_content, engine.tokenizer
+                if recovered is not None:
+                    cleaned_text = recovered
+                elif failure := _tool_call_failure(
+                    extraction,
+                    withheld_payload=withheld_payload,
+                    finish_reason=output.finish_reason,
+                ):
+                    raise _ToolCallGenerationError(failure["error"])
+                cleaned_thinking = extraction.cleaned_thinking
+
+            # Process response_format if specified
+            if response_format and not tool_calls:
+                cleaned_text, _, is_valid, error = parse_json_output(
+                    cleaned_text, response_format
                 )
+                if not is_valid:
+                    logger.warning(f"JSON validation failed: {error}")
 
-                if output.tool_calls:
-                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                    cleaned_text = regular_content
-                else:
-                    extraction = extract_tool_calls_with_thinking(
-                        thinking_content,
-                        regular_content,
-                        tokenizer=engine.tokenizer,
-                        tools=tools_for_template,
-                        finish_reason=output.finish_reason,
-                    )
-                    cleaned_text = extraction.cleaned_text
-                    tool_calls = extraction.tool_calls
-                    recovered, withheld_payload = _nonstream_recovery_text(
-                        extraction,
-                        regular_content,
-                        output,
-                        engine.tokenizer,
-                        tools_for_template,
-                        start_in_thinking=_chat_prompt_opens_thinking(
-                            engine, messages, chat_kwargs
-                        ),
-                    )
-                    if recovered is not None:
-                        cleaned_text = recovered
-                    elif failure := _tool_call_failure(
-                        extraction,
-                        withheld_payload=withheld_payload,
-                        finish_reason=output.finish_reason,
-                    ):
-                        raise _ToolCallGenerationError(failure["error"])
-                    cleaned_thinking = extraction.cleaned_thinking
+            # Reverse Gemma 4 parameter renaming (param_description -> description)
+            if tool_calls and "gemma" in (resolved_model or "").lower():
+                for tc in tool_calls:
+                    if tc.function and tc.function.arguments:
+                        try:
+                            args = json.loads(tc.function.arguments)
+                            args = restore_gemma4_param_names(args)
+                            tc.function.arguments = json.dumps(args, ensure_ascii=False)
+                        except (json.JSONDecodeError, AttributeError):
+                            pass
 
-                if response_format and not tool_calls:
-                    cleaned_text, _, is_valid, error = parse_json_output(
-                        cleaned_text, response_format
-                    )
-                    if not is_valid:
-                        logger.warning(f"JSON validation failed: {error}")
+            # A length stop can cut a later call, so it wins over tool_calls.
+            finish_reason = (
+                "tool_calls"
+                if tool_calls and output.finish_reason != "length"
+                else output.finish_reason
+            )
+            reasoning_token_count = _estimate_reasoning_tokens(
+                engine.tokenizer, cleaned_thinking, output.completion_tokens
+            )
 
-                if tool_calls and "gemma" in (resolved_model or "").lower():
-                    for tc in tool_calls:
-                        if tc.function and tc.function.arguments:
-                            try:
-                                args = json.loads(tc.function.arguments)
-                                args = restore_gemma4_param_names(args)
-                                tc.function.arguments = json.dumps(
-                                    args, ensure_ascii=False
-                                )
-                            except (json.JSONDecodeError, AttributeError):
-                                pass
-
-                finish_reason = (
-                    "tool_calls"
-                    if tool_calls and output.finish_reason != "length"
-                    else output.finish_reason
-                )
-                reasoning_token_count = _estimate_reasoning_tokens(
-                    engine.tokenizer, cleaned_thinking, output.completion_tokens
-                )
-
-                response_payload = ChatCompletionResponse(
-                    id=f"chatcmpl-{uuid.uuid4().hex[:8]}",
-                    model=request.model,
-                    serving_model_id=serving_attribution,
-                    choices=[
-                        ChatCompletionChoice(
-                            message=AssistantMessage(
-                                content=(
-                                    cleaned_text.strip() if cleaned_text else None
-                                ),
-                                reasoning_content=(
-                                    cleaned_thinking if cleaned_thinking else None
-                                ),
-                                tool_calls=tool_calls,
+            return ChatCompletionResponse(
+                model=request.model,
+                serving_model_id=serving_attribution,
+                choices=[
+                    ChatCompletionChoice(
+                        message=AssistantMessage(
+                            content=cleaned_text.strip() if cleaned_text else None,
+                            reasoning_content=(
+                                cleaned_thinking if cleaned_thinking else None
                             ),
-                            logprobs=(
-                                _choice_logprobs(output.logprobs)
-                                if request.logprobs
-                                else None
-                            ),
-                            finish_reason=finish_reason,
-                        )
-                    ],
-                    usage=Usage(
-                        prompt_tokens=output.prompt_tokens,
-                        completion_tokens=output.completion_tokens,
-                        total_tokens=(
-                            output.prompt_tokens + output.completion_tokens
+                            tool_calls=tool_calls,
                         ),
-                        prompt_tokens_details=PromptTokensDetails(
-                            cached_tokens=output.cached_tokens,
-                        ),
-                        completion_tokens_details=CompletionTokensDetails(
-                            reasoning_tokens=reasoning_token_count,
-                        ),
-                        model_load_duration=(
-                            round(model_load_duration, 2)
-                            if model_load_duration > 1.0
+                        logprobs=(
+                            _choice_logprobs(output.logprobs)
+                            if request.logprobs
                             else None
                         ),
-                        total_time=round(elapsed, 2),
-                        **_usage_timing_fields(
-                            output.prompt_tokens,
-                            output.completion_tokens,
-                            ttft=ttft,
-                            prefill_duration=metric_prefill_duration,
-                            generation_duration=metric_gen_duration,
-                            cached_tokens=output.cached_tokens,
-                        ),
-                    ),
-                )
-
-                if trace_on:
-                    record_genai_usage_attrs(
-                        span,
-                        input_tokens=output.prompt_tokens,
-                        output_tokens=output.completion_tokens,
+                        finish_reason=finish_reason,
+                    )
+                ],
+                usage=Usage(
+                    prompt_tokens=output.prompt_tokens,
+                    completion_tokens=output.completion_tokens,
+                    total_tokens=output.prompt_tokens + output.completion_tokens,
+                    prompt_tokens_details=PromptTokensDetails(
                         cached_tokens=output.cached_tokens,
+                    ),
+                    completion_tokens_details=CompletionTokensDetails(
                         reasoning_tokens=reasoning_token_count,
-                        finish_reasons=[finish_reason] if finish_reason else (),
-                    )
-                    record_genai_content(
-                        span,
-                        output_messages=[
-                            {
-                                "role": "assistant",
-                                "content": (
-                                    cleaned_text.strip() if cleaned_text else ""
-                                ),
-                            }
-                        ],
-                    )
-                    span.set_attribute("gen_ai.response.id", response_payload.id)
-
-                return response_payload.model_dump_json(exclude_none=True)
+                    ),
+                    model_load_duration=(
+                        round(model_load_duration, 2)
+                        if model_load_duration > 1.0
+                        else None
+                    ),
+                    total_time=round(elapsed, 2),
+                    **_usage_timing_fields(
+                        output.prompt_tokens,
+                        output.completion_tokens,
+                        ttft=ttft,
+                        prefill_duration=metric_prefill_duration,
+                        generation_duration=metric_gen_duration,
+                        cached_tokens=output.cached_tokens,
+                    ),
+                ),
+            ).model_dump_json(exclude_none=True)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
         if serving_attribution:
@@ -6473,48 +6397,7 @@ async def stream_completion(
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
 ) -> AsyncIterator[str]:
-    """Stream completion inside an INTERNAL gen_ai inference span."""
-    from .tracing import get_tracer, tracing_enabled
-
-    if not tracing_enabled():
-        async with aclosing(
-            _stream_completion_body(
-                engine, prompt, request, model_load_duration, prompt_token_ids,
-                resolved_model, response_id, inference_request_id, skip_cache_store,
-            )
-        ) as body:
-            async for chunk in body:
-                yield chunk
-        return
-
-    model = resolved_model or request.model
-    with get_tracer().start_as_current_span(
-        f"text_completion {model}", kind=SpanKind.INTERNAL
-    ) as span:
-        async with aclosing(
-            _stream_completion_body(
-                engine, prompt, request, model_load_duration, prompt_token_ids,
-                resolved_model, response_id, inference_request_id, skip_cache_store,
-                span=span,
-            )
-        ) as body:
-            async for chunk in body:
-                yield chunk
-
-
-async def _stream_completion_body(
-    engine: BaseEngine,
-    prompt: str,
-    request: CompletionRequest,
-    model_load_duration: float = 0.0,
-    prompt_token_ids: list[int] | None = None,
-    resolved_model: str | None = None,
-    response_id: str | None = None,
-    inference_request_id: str | None = None,
-    skip_cache_store: bool = False,
-    span=None,
-) -> AsyncIterator[str]:
-    """Completion token stream; ``span`` receives gen_ai attrs when tracing is on."""
+    """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
     start_time = time.perf_counter()
     first_token_time = None
@@ -6550,28 +6433,6 @@ async def _stream_completion_body(
         req_xtc_probability=getattr(request, "xtc_probability", None),
         req_xtc_threshold=getattr(request, "xtc_threshold", None),
     )
-    if span is not None:
-        from .tracing import build_sampling_params, record_genai_request_attrs
-
-        record_genai_request_attrs(
-            span,
-            operation="text_completion",
-            provider="openai",
-            request_model=request.model,
-            response_model=resolved_model,
-            stream=True,
-            sampling=build_sampling_params(
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                frequency_penalty=frequency_penalty,
-                presence_penalty=presence_penalty,
-                seed=request.seed,
-                stop=request.stop or None,
-            ),
-            request_id=inference_request_id,
-        )
     gen_kwargs = {}
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
@@ -6701,33 +6562,6 @@ async def _stream_completion_body(
             f"{total_duration:.2f}s ({speed_text}), "
             f"prompt: {last_output.prompt_tokens}"
         )
-
-        if span is not None:
-            from .tracing import record_genai_content, record_genai_usage_attrs
-
-            ttft_s = (
-                max(0.0, first_token_time - start_time)
-                if first_token_time is not None
-                else None
-            )
-            record_genai_usage_attrs(
-                span,
-                input_tokens=last_output.prompt_tokens,
-                output_tokens=last_output.completion_tokens,
-                cached_tokens=last_output.cached_tokens,
-                finish_reasons=[last_output.finish_reason]
-                if last_output.finish_reason
-                else (),
-                ttft_s=ttft_s,
-            )
-            record_genai_content(
-                span,
-                input_messages=[{"role": "user", "content": prompt}],
-                output_messages=[
-                    {"role": "assistant", "content": last_output.text}
-                ],
-            )
-            span.set_attribute("gen_ai.response.id", response_id)
 
         # Emit usage chunk if requested
         if request.stream_options and request.stream_options.include_usage:
@@ -7108,72 +6942,6 @@ async def stream_chat_completion(
     model_load_duration: float = 0.0,
     resolved_model: Optional[str] = None,
     response_id: Optional[str] = None,
-    **kwargs,
-) -> AsyncIterator[str]:
-    """Stream chat completion inside an INTERNAL gen_ai inference span."""
-    from .tracing import (
-        build_sampling_params,
-        get_tracer,
-        record_genai_content,
-        record_genai_request_attrs,
-        tracing_enabled,
-    )
-
-    if not tracing_enabled():
-        async with aclosing(
-            _stream_chat_completion_body(
-                engine, messages, request, model_load_duration, resolved_model,
-                response_id, **kwargs,
-            )
-        ) as body:
-            async for chunk in body:
-                yield chunk
-        return
-
-    tracer = get_tracer()
-    model = resolved_model or request.model
-    with tracer.start_as_current_span(
-        f"chat {model}", kind=SpanKind.INTERNAL
-    ) as span:
-        record_genai_request_attrs(
-            span,
-            operation="chat",
-            provider="openai",
-            request_model=request.model,
-            response_model=model,
-            stream=True,
-            sampling=build_sampling_params(
-                max_tokens=kwargs.get("max_tokens"),
-                temperature=kwargs.get("temperature"),
-                top_p=kwargs.get("top_p"),
-                top_k=kwargs.get("top_k"),
-                frequency_penalty=kwargs.get("frequency_penalty"),
-                presence_penalty=kwargs.get("presence_penalty"),
-                seed=kwargs.get("seed"),
-                stop=request.stop or None,
-            ),
-        )
-        record_genai_content(span, input_messages=messages)
-        async with aclosing(
-            _stream_chat_completion_body(
-                engine, messages, request, model_load_duration, resolved_model,
-                response_id, span=span, **kwargs,
-            )
-        ) as body:
-            async for chunk in body:
-                yield chunk
-        span.set_attribute("gen_ai.response.id", response_id)
-
-
-
-async def _stream_chat_completion_body(
-    engine: BaseEngine,
-    messages: list,
-    request: ChatCompletionRequest,
-    model_load_duration: float = 0.0,
-    resolved_model: Optional[str] = None,
-    response_id: Optional[str] = None,
-    span=None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response.
@@ -7835,29 +7603,6 @@ async def _stream_chat_completion_body(
             f"stream_visible_ttft={visible_ttft_text}"
         )
 
-        if span is not None:
-            from .tracing import record_genai_content, record_genai_usage_attrs
-
-            span_reasoning = _estimate_reasoning_tokens(
-                engine.tokenizer, accumulated_reasoning,
-                last_output.completion_tokens,
-            )
-            record_genai_usage_attrs(
-                span,
-                input_tokens=last_output.prompt_tokens,
-                output_tokens=last_output.completion_tokens,
-                cached_tokens=last_output.cached_tokens,
-                reasoning_tokens=span_reasoning,
-                finish_reasons=[finish_reason] if finish_reason else (),
-                ttft_s=model_ttft,
-            )
-            record_genai_content(
-                span,
-                output_messages=[
-                    {"role": "assistant", "content": accumulated_text}
-                ],
-            )
-
         # Emit usage chunk if requested
         if request.stream_options and request.stream_options.include_usage:
             total_time = end_time - start_time
@@ -7916,62 +7661,6 @@ async def stream_anthropic_messages(
     messages: list,
     request: AnthropicMessagesRequest,
     resolved_model: Optional[str] = None,
-    **kwargs,
-) -> AsyncIterator[str]:
-    """Stream Anthropic Messages inside an INTERNAL gen_ai inference span."""
-    from .tracing import (
-        build_sampling_params,
-        get_tracer,
-        record_genai_content,
-        record_genai_request_attrs,
-        tracing_enabled,
-    )
-
-    if not tracing_enabled():
-        async with aclosing(
-            _stream_anthropic_messages_body(
-                engine, messages, request, resolved_model, **kwargs
-            )
-        ) as body:
-            async for chunk in body:
-                yield chunk
-        return
-
-    model = resolved_model or request.model
-    with get_tracer().start_as_current_span(
-        f"chat {model}", kind=SpanKind.INTERNAL
-    ) as span:
-        record_genai_request_attrs(
-            span,
-            operation="chat",
-            provider="anthropic",
-            request_model=request.model,
-            response_model=model,
-            stream=True,
-            sampling=build_sampling_params(
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
-                top_p=request.top_p,
-                top_k=getattr(request, "top_k", None),
-                stop=request.stop_sequences or None,
-            ),
-        )
-        record_genai_content(span, input_messages=messages)
-        async with aclosing(
-            _stream_anthropic_messages_body(
-                engine, messages, request, resolved_model, span=span, **kwargs
-            )
-        ) as body:
-            async for chunk in body:
-                yield chunk
-
-
-async def _stream_anthropic_messages_body(
-    engine: BaseEngine,
-    messages: list,
-    request: AnthropicMessagesRequest,
-    resolved_model: Optional[str] = None,
-    span=None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """
@@ -8424,25 +8113,6 @@ async def _stream_anthropic_messages_body(
             f"({tokens_per_sec:.1f} tok/s)"
         )
 
-        if span is not None:
-            from .tracing import record_genai_content, record_genai_usage_attrs
-
-            record_genai_usage_attrs(
-                span,
-                input_tokens=last_output.prompt_tokens,
-                output_tokens=last_output.completion_tokens,
-                cached_tokens=last_output.cached_tokens,
-                finish_reasons=[stop_reason] if stop_reason else (),
-                ttft_s=ttft,
-            )
-            record_genai_content(
-                span,
-                output_messages=[
-                    {"role": "assistant", "content": accumulated_text}
-                ],
-            )
-            span.set_attribute("gen_ai.response.id", message_id)
-
     # 7. Send message_stop
     yield create_message_stop_event()
 
@@ -8829,176 +8499,108 @@ async def create_anthropic_message(
 
         # Non-streaming response with keepalive during prefill
         async def _build_anthropic_message():
-            from contextlib import nullcontext
+            await _raise_if_llm_lease_abort_requested(lease)
+            start_time = time.perf_counter()
 
-            from .tracing import (
-                build_sampling_params,
-                get_tracer,
-                record_genai_content,
-                record_genai_request_attrs,
-                record_genai_usage_attrs,
-                tracing_enabled,
+            output = await engine.chat(messages=messages, **chat_kwargs)
+
+            elapsed = time.perf_counter() - start_time
+            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
+            logger.info(
+                f"Anthropic message: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s)"
             )
 
-            trace_on = tracing_enabled()
-            span_cm = (
-                get_tracer().start_as_current_span(
-                    f"chat {resolved_model}", kind=SpanKind.INTERNAL
-                )
-                if trace_on
-                else nullcontext(None)
+            first_token_at = getattr(output, "first_token_at", None)
+            prefill_duration = (
+                (first_token_at - start_time)
+                if first_token_at is not None
+                else 0.0
             )
-            with span_cm as span:
-                if trace_on:
-                    record_genai_request_attrs(
-                        span,
-                        operation="chat",
-                        provider="anthropic",
-                        request_model=request.model,
-                        response_model=resolved_model,
-                        stream=False,
-                        sampling=build_sampling_params(
-                            max_tokens=max_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            frequency_penalty=frequency_penalty,
-                            presence_penalty=presence_penalty,
-                            stop=request.stop_sequences or None,
-                        ),
-                        request_id=inference_request_id,
-                    )
-                    record_genai_content(span, input_messages=messages)
+            gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            get_server_metrics().record_request_complete(
+                prompt_tokens=output.prompt_tokens,
+                completion_tokens=output.completion_tokens,
+                cached_tokens=output.cached_tokens,
+                prefill_duration=prefill_duration,
+                generation_duration=gen_duration,
+                model_id=resolved_model,
+                request_duration=elapsed,
+            )
 
-                await _raise_if_llm_lease_abort_requested(lease)
-                start_time = time.perf_counter()
-                output = await engine.chat(messages=messages, **chat_kwargs)
+            # Separate thinking from content
+            raw_text = clean_special_tokens(output.text) if output.text else ""
+            thinking_content, regular_content = extract_thinking(
+                raw_text,
+                leading_only=_leading_thinking_only(engine),
+                truncated=output.finish_reason == "length",
+                start_in_thinking=_chat_prompt_opens_thinking(
+                    engine, messages, chat_kwargs
+                ),
+            )
+            cleaned_thinking = sanitize_tool_call_markup(
+                thinking_content, engine.tokenizer
+            )
 
-                elapsed = time.perf_counter() - start_time
-                tokens_per_sec = (
-                    output.completion_tokens / elapsed if elapsed > 0 else 0
+            # Protocol parsers can return structured tool_calls directly.
+            if output.tool_calls:
+                tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                cleaned_text = regular_content
+            else:
+                extraction = extract_tool_calls_with_thinking(
+                    thinking_content,
+                    regular_content,
+                    tokenizer=engine.tokenizer,
+                    tools=internal_tools,
+                    finish_reason=output.finish_reason,
                 )
-                logger.info(
-                    f"Anthropic message: model={resolved_model}, "
-                    f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                    f"({tokens_per_sec:.1f} tok/s)"
-                )
-
-                first_token_at = getattr(output, "first_token_at", None)
-                prefill_duration = (
-                    (first_token_at - start_time)
-                    if first_token_at is not None
-                    else 0.0
-                )
-                gen_duration = (
-                    elapsed - prefill_duration
-                    if prefill_duration > 0
-                    else elapsed
-                )
-                get_server_metrics().record_request_complete(
-                    prompt_tokens=output.prompt_tokens,
-                    completion_tokens=output.completion_tokens,
-                    cached_tokens=output.cached_tokens,
-                    prefill_duration=prefill_duration,
-                    generation_duration=gen_duration,
-                    model_id=resolved_model,
-                    request_duration=elapsed,
-                )
-
-                raw_text = clean_special_tokens(output.text) if output.text else ""
-                thinking_content, regular_content = extract_thinking(
-                    raw_text,
-                    leading_only=_leading_thinking_only(engine),
-                    truncated=output.finish_reason == "length",
+                cleaned_text = extraction.cleaned_text
+                tool_calls = extraction.tool_calls
+                recovered, withheld_payload = _nonstream_recovery_text(
+                    extraction,
+                    regular_content,
+                    output,
+                    engine.tokenizer,
+                    internal_tools,
                     start_in_thinking=_chat_prompt_opens_thinking(
                         engine, messages, chat_kwargs
                     ),
                 )
-                cleaned_thinking = sanitize_tool_call_markup(
-                    thinking_content, engine.tokenizer
-                )
-
-                if output.tool_calls:
-                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                    cleaned_text = regular_content
-                else:
-                    extraction = extract_tool_calls_with_thinking(
-                        thinking_content,
-                        regular_content,
-                        tokenizer=engine.tokenizer,
-                        tools=internal_tools,
-                        finish_reason=output.finish_reason,
-                    )
-                    cleaned_text = extraction.cleaned_text
-                    tool_calls = extraction.tool_calls
-                    recovered, withheld_payload = _nonstream_recovery_text(
-                        extraction,
-                        regular_content,
-                        output,
-                        engine.tokenizer,
-                        internal_tools,
-                        start_in_thinking=_chat_prompt_opens_thinking(
-                            engine, messages, chat_kwargs
-                        ),
-                    )
-                    if recovered is not None:
-                        cleaned_text = recovered
-                    elif failure := _tool_call_failure(
-                        extraction,
-                        withheld_payload=withheld_payload,
-                        finish_reason=output.finish_reason,
-                    ):
-                        raise _ToolCallGenerationError(failure["error"])
-                    cleaned_thinking = extraction.cleaned_thinking
-
-                if tool_calls and "gemma" in (resolved_model or "").lower():
-                    for tc in tool_calls:
-                        if tc.function and tc.function.arguments:
-                            try:
-                                args = json.loads(tc.function.arguments)
-                                args = restore_gemma4_param_names(args)
-                                tc.function.arguments = json.dumps(
-                                    args, ensure_ascii=False
-                                )
-                            except (json.JSONDecodeError, AttributeError):
-                                pass
-
-                response = convert_internal_to_anthropic_response(
-                    text=cleaned_text.strip() if cleaned_text else "",
-                    model=request.model,
-                    prompt_tokens=output.prompt_tokens,
-                    completion_tokens=output.completion_tokens,
+                if recovered is not None:
+                    cleaned_text = recovered
+                elif failure := _tool_call_failure(
+                    extraction,
+                    withheld_payload=withheld_payload,
                     finish_reason=output.finish_reason,
-                    tool_calls=tool_calls,
-                    thinking=cleaned_thinking if cleaned_thinking else None,
-                    cached_tokens=output.cached_tokens,
-                    request_uses_cache_control=request_has_cache_control(request),
-                )
+                ):
+                    raise _ToolCallGenerationError(failure["error"])
+                cleaned_thinking = extraction.cleaned_thinking
 
-                if trace_on:
-                    record_genai_usage_attrs(
-                        span,
-                        input_tokens=output.prompt_tokens,
-                        output_tokens=output.completion_tokens,
-                        cached_tokens=output.cached_tokens,
-                        finish_reasons=[output.finish_reason]
-                        if output.finish_reason
-                        else (),
-                    )
-                    record_genai_content(
-                        span,
-                        output_messages=[
-                            {
-                                "role": "assistant",
-                                "content": (
-                                    cleaned_text.strip() if cleaned_text else ""
-                                ),
-                            }
-                        ],
-                    )
-                    span.set_attribute("gen_ai.response.id", response.id)
+            # Reverse Gemma 4 parameter renaming
+            if tool_calls and "gemma" in (resolved_model or "").lower():
+                for tc in tool_calls:
+                    if tc.function and tc.function.arguments:
+                        try:
+                            args = json.loads(tc.function.arguments)
+                            args = restore_gemma4_param_names(args)
+                            tc.function.arguments = json.dumps(args, ensure_ascii=False)
+                        except (json.JSONDecodeError, AttributeError):
+                            pass
 
-                return response.model_dump_json()
+            response = convert_internal_to_anthropic_response(
+                text=cleaned_text.strip() if cleaned_text else "",
+                model=request.model,
+                prompt_tokens=output.prompt_tokens,
+                completion_tokens=output.completion_tokens,
+                finish_reason=output.finish_reason,
+                tool_calls=tool_calls,
+                thinking=cleaned_thinking if cleaned_thinking else None,
+                cached_tokens=output.cached_tokens,
+                request_uses_cache_control=request_has_cache_control(request),
+            )
+
+            return response.model_dump_json()
 
         return await _json_response_or_keepalive(
             http_request,
@@ -9730,244 +9332,172 @@ async def create_response(
 
         # Non-streaming with keepalive during prefill
         async def _build_responses_api():
-            from contextlib import nullcontext
+            await _raise_if_llm_lease_abort_requested(lease)
+            start_time = time.perf_counter()
+            output = await engine.chat(messages=messages, **chat_kwargs)
 
-            from .tracing import (
-                build_sampling_params,
-                get_tracer,
-                record_genai_content,
-                record_genai_request_attrs,
-                record_genai_usage_attrs,
-                tracing_enabled,
+            elapsed = time.perf_counter() - start_time
+            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
+            logger.info(
+                f"Responses API: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s)"
             )
 
-            trace_on = tracing_enabled()
-            effort = (
-                request.reasoning.get("effort")
-                if isinstance(request.reasoning, dict)
-                else None
+            first_token_at = getattr(output, "first_token_at", None)
+            prefill_duration = (
+                (first_token_at - start_time)
+                if first_token_at is not None
+                else 0.0
             )
-            span_cm = (
-                get_tracer().start_as_current_span(
-                    f"chat {resolved_model}", kind=SpanKind.INTERNAL
-                )
-                if trace_on
-                else nullcontext(None)
+            gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            get_server_metrics().record_request_complete(
+                prompt_tokens=output.prompt_tokens,
+                completion_tokens=output.completion_tokens,
+                cached_tokens=output.cached_tokens,
+                prefill_duration=prefill_duration,
+                generation_duration=gen_duration,
+                model_id=resolved_model,
+                request_duration=elapsed,
             )
-            with span_cm as span:
-                if trace_on:
-                    record_genai_request_attrs(
-                        span,
-                        operation="chat",
-                        provider="openai",
-                        request_model=request.model,
-                        response_model=resolved_model,
-                        stream=False,
-                        sampling=build_sampling_params(
-                            max_tokens=request.max_output_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            seed=request.seed,
-                            stop=request.stop or None,
-                        ),
-                        reasoning_level=effort,
-                        previous_response_id=request.previous_response_id,
-                        request_id=inference_request_id,
-                    )
-                    record_genai_content(span, input_messages=current_input_messages)
 
-                await _raise_if_llm_lease_abort_requested(lease)
-                start_time = time.perf_counter()
-                output = await engine.chat(messages=messages, **chat_kwargs)
+            # Process output text
+            raw_text = clean_special_tokens(output.text) if output.text else ""
+            thinking_content, regular_content = extract_thinking(
+                raw_text,
+                leading_only=_leading_thinking_only(engine),
+                truncated=output.finish_reason == "length",
+                start_in_thinking=_chat_prompt_opens_thinking(
+                    engine, messages, chat_kwargs
+                ),
+            )
 
-                elapsed = time.perf_counter() - start_time
-                tokens_per_sec = (
-                    output.completion_tokens / elapsed if elapsed > 0 else 0
+            # Parse tool calls
+            if output.tool_calls:
+                tool_calls = _convert_parser_tool_calls(output.tool_calls)
+                cleaned_text = regular_content
+                cleaned_thinking = sanitize_tool_call_markup(
+                    thinking_content, engine.tokenizer
                 )
-                logger.info(
-                    f"Responses API: model={resolved_model}, "
-                    f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                    f"({tokens_per_sec:.1f} tok/s)"
+            else:
+                extraction = extract_tool_calls_with_thinking(
+                    thinking_content,
+                    regular_content,
+                    tokenizer=engine.tokenizer,
+                    tools=tools_for_template,
+                    finish_reason=output.finish_reason,
                 )
-
-                first_token_at = getattr(output, "first_token_at", None)
-                prefill_duration = (
-                    (first_token_at - start_time)
-                    if first_token_at is not None
-                    else 0.0
-                )
-                gen_duration = (
-                    elapsed - prefill_duration
-                    if prefill_duration > 0
-                    else elapsed
-                )
-                get_server_metrics().record_request_complete(
-                    prompt_tokens=output.prompt_tokens,
-                    completion_tokens=output.completion_tokens,
-                    cached_tokens=output.cached_tokens,
-                    prefill_duration=prefill_duration,
-                    generation_duration=gen_duration,
-                    model_id=resolved_model,
-                    request_duration=elapsed,
-                )
-
-                raw_text = clean_special_tokens(output.text) if output.text else ""
-                thinking_content, regular_content = extract_thinking(
-                    raw_text,
-                    leading_only=_leading_thinking_only(engine),
-                    truncated=output.finish_reason == "length",
+                cleaned_text = extraction.cleaned_text
+                tool_calls = extraction.tool_calls
+                recovered, withheld_payload = _nonstream_recovery_text(
+                    extraction,
+                    regular_content,
+                    output,
+                    engine.tokenizer,
+                    tools_for_template,
                     start_in_thinking=_chat_prompt_opens_thinking(
                         engine, messages, chat_kwargs
                     ),
                 )
+                if recovered is not None:
+                    cleaned_text = recovered
+                elif failure := _tool_call_failure(
+                    extraction,
+                    withheld_payload=withheld_payload,
+                    finish_reason=output.finish_reason,
+                ):
+                    raise _ToolCallGenerationError(failure["error"])
+                cleaned_thinking = extraction.cleaned_thinking
 
-                if output.tool_calls:
-                    tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                    cleaned_text = regular_content
-                    cleaned_thinking = sanitize_tool_call_markup(
-                        thinking_content, engine.tokenizer
-                    )
-                else:
-                    extraction = extract_tool_calls_with_thinking(
-                        thinking_content,
-                        regular_content,
-                        tokenizer=engine.tokenizer,
-                        tools=tools_for_template,
-                        finish_reason=output.finish_reason,
-                    )
-                    cleaned_text = extraction.cleaned_text
-                    tool_calls = extraction.tool_calls
-                    recovered, withheld_payload = _nonstream_recovery_text(
-                        extraction,
-                        regular_content,
-                        output,
-                        engine.tokenizer,
-                        tools_for_template,
-                        start_in_thinking=_chat_prompt_opens_thinking(
-                            engine, messages, chat_kwargs
-                        ),
-                    )
-                    if recovered is not None:
-                        cleaned_text = recovered
-                    elif failure := _tool_call_failure(
-                        extraction,
-                        withheld_payload=withheld_payload,
-                        finish_reason=output.finish_reason,
-                    ):
-                        raise _ToolCallGenerationError(failure["error"])
-                    cleaned_thinking = extraction.cleaned_thinking
+            # Reverse Gemma 4 parameter renaming
+            if tool_calls and "gemma" in (resolved_model or "").lower():
+                for tc in tool_calls:
+                    fn = getattr(tc, "function", None)
+                    if fn and fn.arguments:
+                        try:
+                            args = json.loads(fn.arguments)
+                            args = restore_gemma4_param_names(args)
+                            fn.arguments = json.dumps(args, ensure_ascii=False)
+                        except (json.JSONDecodeError, AttributeError):
+                            pass
 
-                if tool_calls and "gemma" in (resolved_model or "").lower():
-                    for tc in tool_calls:
-                        fn = getattr(tc, "function", None)
-                        if fn and fn.arguments:
-                            try:
-                                args = json.loads(fn.arguments)
-                                args = restore_gemma4_param_names(args)
-                                fn.arguments = json.dumps(args, ensure_ascii=False)
-                            except (json.JSONDecodeError, AttributeError):
-                                pass
-
-                if response_format and not tool_calls:
-                    cleaned_text, _, is_valid, error = parse_json_output(
-                        cleaned_text, response_format
-                    )
-                    if not is_valid:
-                        logger.warning(f"JSON validation failed: {error}")
-
-                output_items: list[OutputItem] = []
-                reasoning_text = (cleaned_thinking or "").strip()
-                if reasoning_text:
-                    output_items.append(build_reasoning_output_item(reasoning_text))
-                output_items.append(
-                    build_message_output_item(
-                        cleaned_text.strip() if cleaned_text else ""
-                    )
+            # Process response_format if specified
+            if response_format and not tool_calls:
+                cleaned_text, _, is_valid, error = parse_json_output(
+                    cleaned_text, response_format
                 )
+                if not is_valid:
+                    logger.warning(f"JSON validation failed: {error}")
 
-                if tool_calls:
-                    for tc in tool_calls:
-                        if hasattr(tc, "function"):
-                            call_id = tc.id
-                            name = tc.function.name
-                            arguments = tc.function.arguments
-                        elif isinstance(tc, dict):
-                            call_id = tc.get(
-                                "call_id", tc.get("id", f"call_{uuid.uuid4().hex[:8]}")
-                            )
-                            name = tc.get("name", "")
-                            arguments = tc.get("arguments", "{}")
-                        else:
-                            continue
-                        namespace, name = split_namespace_tool_name(
-                            name, namespace_aliases
+            # Build output items
+            output_items: list[OutputItem] = []
+            reasoning_text = (cleaned_thinking or "").strip()
+            if reasoning_text:
+                output_items.append(build_reasoning_output_item(reasoning_text))
+            output_items.append(
+                build_message_output_item(cleaned_text.strip() if cleaned_text else "")
+            )
+
+            if tool_calls:
+                for tc in tool_calls:
+                    if hasattr(tc, "function"):
+                        call_id = tc.id
+                        name = tc.function.name
+                        arguments = tc.function.arguments
+                    elif isinstance(tc, dict):
+                        call_id = tc.get(
+                            "call_id", tc.get("id", f"call_{uuid.uuid4().hex[:8]}")
                         )
-                        output_items.append(
-                            build_function_call_output_item(
-                                name=name,
-                                arguments=arguments,
-                                call_id=call_id,
-                                namespace=namespace,
-                            )
+                        name = tc.get("name", "")
+                        arguments = tc.get("arguments", "{}")
+                    else:
+                        continue
+                    namespace, name = split_namespace_tool_name(name, namespace_aliases)
+                    output_items.append(
+                        build_function_call_output_item(
+                            name=name,
+                            arguments=arguments,
+                            call_id=call_id,
+                            namespace=namespace,
                         )
-
-                reasoning_token_count = _estimate_reasoning_tokens(
-                    engine.tokenizer, reasoning_text, output.completion_tokens
-                )
-                usage = build_response_usage(
-                    input_tokens=output.prompt_tokens,
-                    output_tokens=output.completion_tokens,
-                    reasoning_tokens=reasoning_token_count,
-                    cached_tokens=output.cached_tokens,
-                )
-
-                truncated = getattr(output, "finish_reason", None) == "length"
-                response_obj = ResponseObject(
-                    model=request.model,
-                    status="incomplete" if truncated else "completed",
-                    output=output_items,
-                    usage=usage,
-                    tools=request.tools or [],
-                    tool_choice=request.tool_choice or "auto",
-                    temperature=temperature,
-                    top_p=top_p,
-                    max_output_tokens=request.max_output_tokens,
-                    previous_response_id=request.previous_response_id,
-                    incomplete_details=(
-                        {"reason": "max_output_tokens"} if truncated else None
-                    ),
-                )
-
-                if _should_store_response(request.store):
-                    _store_response_state(
-                        response_obj.model_dump(exclude_none=True),
-                        input_messages=current_input_messages,
                     )
 
-                if trace_on:
-                    record_genai_usage_attrs(
-                        span,
-                        input_tokens=output.prompt_tokens,
-                        output_tokens=output.completion_tokens,
-                        cached_tokens=output.cached_tokens,
-                        reasoning_tokens=reasoning_token_count,
-                        finish_reasons=["length" if truncated else "stop"],
-                    )
-                    record_genai_content(
-                        span,
-                        output_messages=[
-                            {
-                                "role": "assistant",
-                                "content": (
-                                    cleaned_text.strip() if cleaned_text else ""
-                                ),
-                            }
-                        ],
-                    )
-                    span.set_attribute("gen_ai.response.id", response_obj.id)
+            reasoning_token_count = _estimate_reasoning_tokens(
+                engine.tokenizer, reasoning_text, output.completion_tokens
+            )
+            usage = build_response_usage(
+                input_tokens=output.prompt_tokens,
+                output_tokens=output.completion_tokens,
+                reasoning_tokens=reasoning_token_count,
+                cached_tokens=output.cached_tokens,
+            )
 
-                return response_obj.model_dump_json()
+            # Surface max_output_tokens truncation so clients can tell an
+            # incomplete turn from a natural stop. The Responses API has no
+            # finish_reason field; status + incomplete_details is the signal.
+            truncated = getattr(output, "finish_reason", None) == "length"
+            response_obj = ResponseObject(
+                model=request.model,
+                status="incomplete" if truncated else "completed",
+                output=output_items,
+                usage=usage,
+                tools=request.tools or [],
+                tool_choice=request.tool_choice or "auto",
+                temperature=temperature,
+                top_p=top_p,
+                max_output_tokens=request.max_output_tokens,
+                previous_response_id=request.previous_response_id,
+                incomplete_details={"reason": "max_output_tokens"} if truncated else None,
+            )
+
+            # Store response
+            if _should_store_response(request.store):
+                _store_response_state(
+                    response_obj.model_dump(exclude_none=True),
+                    input_messages=current_input_messages,
+                )
+
+            return response_obj.model_dump_json()
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
         if response_format_warning:
@@ -9994,80 +9524,7 @@ async def stream_responses_api(
     stream_state: _ResponsesStreamState | None = None,
     **kwargs,
 ) -> AsyncIterator[str]:
-    """Stream Responses API inside an INTERNAL gen_ai inference span."""
-    from .tracing import (
-        build_sampling_params,
-        get_tracer,
-        record_genai_content,
-        record_genai_request_attrs,
-        tracing_enabled,
-    )
-
-    if not tracing_enabled():
-        async with aclosing(
-            _stream_responses_api_body(
-                engine, messages, request, input_messages, store_response,
-                model_load_duration, resolved_model, response_format,
-                namespace_aliases, stream_state, **kwargs,
-            )
-        ) as body:
-            async for chunk in body:
-                yield chunk
-        return
-
-    model = resolved_model or request.model
-    with get_tracer().start_as_current_span(
-        f"chat {model}", kind=SpanKind.INTERNAL
-    ) as span:
-        effort = (
-            request.reasoning.get("effort")
-            if isinstance(request.reasoning, dict)
-            else None
-        )
-        record_genai_request_attrs(
-            span,
-            operation="chat",
-            provider="openai",
-            request_model=request.model,
-            response_model=model,
-            stream=True,
-            sampling=build_sampling_params(
-                max_tokens=request.max_output_tokens,
-                temperature=request.temperature,
-                top_p=request.top_p,
-                top_k=getattr(request, "top_k", None),
-                seed=request.seed,
-                stop=request.stop or None,
-            ),
-            reasoning_level=effort,
-            previous_response_id=request.previous_response_id,
-        )
-        record_genai_content(span, input_messages=input_messages)
-        async with aclosing(
-            _stream_responses_api_body(
-                engine, messages, request, input_messages, store_response,
-                model_load_duration, resolved_model, response_format,
-                namespace_aliases, stream_state, span=span, **kwargs,
-            )
-        ) as body:
-            async for chunk in body:
-                yield chunk
-
-
-async def _stream_responses_api_body(
-    engine: BaseEngine,
-    messages: list,
-    request: ResponsesRequest,
-    input_messages: Optional[list[dict]] = None,
-    store_response: bool = True,
-    model_load_duration: float = 0.0,
-    resolved_model: Optional[str] = None,
-    response_format=None,
-    namespace_aliases: Optional[dict] = None,
-    stream_state: _ResponsesStreamState | None = None,
-    span=None,
-    **kwargs,
-) -> AsyncIterator[str]:
+    """Stream Responses API events (SSE with named event types)."""
     from .api.shared_models import IDPrefix, generate_id
 
     start_time = time.perf_counter()
@@ -10822,27 +10279,6 @@ async def _stream_responses_api_body(
             "input_tokens_details": {"cached_tokens": last_output.cached_tokens},
             "output_tokens_details": {"reasoning_tokens": reasoning_token_count},
         }
-        if span is not None:
-            from .tracing import record_genai_content, record_genai_usage_attrs
-
-            record_genai_usage_attrs(
-                span,
-                input_tokens=last_output.prompt_tokens,
-                output_tokens=last_output.completion_tokens,
-                cached_tokens=last_output.cached_tokens,
-                reasoning_tokens=reasoning_token_count,
-                finish_reasons=[last_output.finish_reason]
-                if last_output.finish_reason
-                else (),
-                ttft_s=ttft,
-            )
-            record_genai_content(
-                span,
-                output_messages=[
-                    {"role": "assistant", "content": accumulated_text}
-                ],
-            )
-            span.set_attribute("gen_ai.response.id", response_id)
 
     # 13. Emit the terminal event matching the final response status.
     truncated = getattr(last_output, "finish_reason", None) == "length"
