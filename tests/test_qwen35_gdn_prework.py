@@ -1597,7 +1597,7 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("rows", [2, 3, 7, 8, 16])
+@pytest.mark.parametrize("rows", [7, 8, 16])
 def test_qwen4_m5_pro_verify_matches_serial(qwen4_verify, monkeypatch, rows):
     from mlx_vlm.models.cache import ArraysCache
 

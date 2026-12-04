@@ -1649,8 +1649,8 @@ def _qwen4_verify_out_geometry(rows):
 # values per lane). Other block sizes keep the pairs above.
 _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3), 7: (8, 1), 8: (4, 2)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
-_M5_PRO_VERIFY_IN_TILES = {2: (4, 2), 7: (2, 7), 8: (4, 4), 16: (4, 4)}
-_M5_PRO_VERIFY_OUT_TILES = {2: (2, 1), 3: (2, 3), 7: (2, 7), 16: (4, 4)}
+_M5_PRO_VERIFY_IN_TILES = {7: (2, 7), 8: (4, 4), 16: (4, 4)}
+_M5_PRO_VERIFY_OUT_TILES = {7: (2, 7), 16: (4, 4)}
 
 
 def _qwen4_verify_in_tile(rows, m5_pro=False):
