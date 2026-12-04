@@ -605,3 +605,30 @@ def test_ssd_budget_skips_sysctl_unless_needed(monkeypatch):
     target = sushi_mod.wired_limit_target_mb(0, 128 * gib)
     assert sushi_mod.sushi_default_ssd_budget_gb("deepseek_v41", 128 * gib, target) == 108
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "version, chunk, expected, legacy",
+    [
+        ("1.7.4", 2048, ["--prefill-chunk", "2048"], True),
+        ("1.8.0", 2048, ["--prefill-chunk-max", "2048"], False),
+        ("1.9.1-dev1", 3000, ["--prefill-chunk-max", "2048"], False),
+        ("1.9.1", 100, ["--prefill-chunk-max", "512"], False),
+    ],
+)
+def test_prefill_flags_follow_sushi_version(
+    sushi_pack, fake_sushi, tmp_path, version, chunk, expected, legacy
+):
+    binary, _ = find_sushi_binary(str(fake_sushi))
+    binary = sushi_mod.SushiBinary(binary.path, version, False)
+    engine = SushiEngine(
+        model_name=str(sushi_pack), model_id="q",
+        target=SushiTarget(binary, "qwen4_exp", True),
+        log_dir=tmp_path, options=SushiOptions(prefill_chunk=chunk),
+    )
+    cmd = engine._serve_command(1)
+    i = cmd.index(expected[0])
+    assert cmd[i : i + 2] == expected
+    # Sushi 1.8 refuses both of these by name.
+    assert ("--prefill-chunk" in cmd) is legacy
+    assert ("--prefix-cache-entries" in cmd) is legacy
