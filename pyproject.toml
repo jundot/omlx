@@ -100,6 +100,8 @@ dependencies = [
     "setproctitle>=1.3.3",
     # Server
     "fastapi>=0.108.0",
+    # opentelemetry-api 1.46 made get_logger() keyword-only; fastapi 0.165.1 still calls it positionally.
+    "opentelemetry-api<1.46",
     "uvicorn>=0.23.0",
     # python-multipart is needed by audio_routes.py (File/Form uploads), which
     # server.py unconditionally imports regardless of the [audio] extra.
