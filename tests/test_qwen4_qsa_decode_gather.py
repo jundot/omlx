@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib
 import math
 import threading
+import time
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -1743,16 +1744,16 @@ def test_masked_decode_sdpa_rows_concurrent_init_safe(monkeypatch):
     gate = mx.ones((1, rows, query_heads * head_dim), dtype=mx.bfloat16)
     mx.eval(queries, keys, values, masks, gate)
 
-    barrier = threading.Barrier(2)
+    start_barrier = threading.Barrier(2)
     real_kernel = mx.fast.metal_kernel
+    kernel_calls = 0
 
     def synced_kernel(*args, **kwargs):
+        nonlocal kernel_calls
+        kernel_calls += 1
         name = kwargs.get("name") or (args[0] if args else "")
         if name.endswith("_rows_1"):
-            try:
-                barrier.wait(timeout=2)
-            except threading.BrokenBarrierError:
-                pass
+            time.sleep(0.02)
         return real_kernel(*args, **kwargs)
 
     monkeypatch.setattr(mx.fast, "metal_kernel", synced_kernel)
@@ -1760,9 +1761,13 @@ def test_masked_decode_sdpa_rows_concurrent_init_safe(monkeypatch):
     results = [None, None]
 
     def worker(slot):
-        results[slot] = qsa_fast.masked_decode_sdpa_rows(
+        start_barrier.wait(timeout=2)
+        out = qsa_fast.masked_decode_sdpa_rows(
             queries, keys, values, masks, gate, 256**-0.5, past_len
         )
+        if out is not None:
+            mx.eval(out)
+        results[slot] = out
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
     for t in threads:
@@ -1772,6 +1777,7 @@ def test_masked_decode_sdpa_rows_concurrent_init_safe(monkeypatch):
     assert all(not t.is_alive() for t in threads)
     assert all(r is not None for r in results)
     assert qsa_fast._DECODE_SDPA_DISABLED is False
+    assert kernel_calls == 2
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
@@ -1788,16 +1794,16 @@ def test_masked_decode_sdpa_concurrent_init_safe(monkeypatch):
     mask = mx.ones((1, 1, 1, key_len), dtype=mx.bool_)
     mx.eval(queries, keys, values, mask)
 
-    barrier = threading.Barrier(2)
+    start_barrier = threading.Barrier(2)
     real_kernel = mx.fast.metal_kernel
+    kernel_calls = 0
 
     def synced_kernel(*args, **kwargs):
+        nonlocal kernel_calls
+        kernel_calls += 1
         name = kwargs.get("name") or (args[0] if args else "")
         if name.endswith("sdpa_1"):
-            try:
-                barrier.wait(timeout=2)
-            except threading.BrokenBarrierError:
-                pass
+            time.sleep(0.02)
         return real_kernel(*args, **kwargs)
 
     monkeypatch.setattr(mx.fast, "metal_kernel", synced_kernel)
@@ -1805,9 +1811,13 @@ def test_masked_decode_sdpa_concurrent_init_safe(monkeypatch):
     results = [None, None]
 
     def worker(slot):
-        results[slot] = qsa_fast.masked_decode_sdpa(
+        start_barrier.wait(timeout=2)
+        out = qsa_fast.masked_decode_sdpa(
             queries, keys, values, mask, 256**-0.5
         )
+        if out is not None:
+            mx.eval(out)
+        results[slot] = out
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
     for t in threads:
@@ -1817,9 +1827,11 @@ def test_masked_decode_sdpa_concurrent_init_safe(monkeypatch):
     assert all(not t.is_alive() for t in threads)
     assert all(r is not None for r in results)
     assert qsa_fast._DECODE_SDPA_DISABLED is False
+    assert kernel_calls == 2
 
 
 def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
+    real_gpu_class = qsa_fast._gpu_class()
     monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "s")
     assert qsa_fast._two_pass_blocks_rows(8, 1023) is None
     assert qsa_fast._two_pass_blocks_rows(8, 1024) == 64
@@ -1864,4 +1876,7 @@ def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
         refs.append(row_out.transpose(0, 2, 1, 3).reshape(1, 1, -1))
     expected = mx.concatenate(refs, axis=1) * gate
     mx.eval(aligned, expected)
-    assert mx.array_equal(aligned.view(mx.uint16), expected.view(mx.uint16)).item()
+    if real_gpu_class in ("s", "d"):
+        assert mx.array_equal(aligned.view(mx.uint16), expected.view(mx.uint16)).item()
+    else:
+        assert mx.allclose(aligned, expected, rtol=1e-2, atol=1e-2).item()

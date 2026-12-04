@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
 from collections.abc import Callable
 
 import mlx.core as mx
@@ -797,6 +798,7 @@ _DECODE_SDPA_DISABLED = False
 _DECODE_SDPA_KERNELS: tuple | None = None
 _DECODE_SDPA_VALIDATED: set[tuple] = set()
 _DECODE_SDPA_SCALES: dict[float, mx.array] = {}
+_DECODE_SDPA_LOCK = threading.Lock()
 
 _DECODE_SDPA_PASS1_SOURCE = r"""
     constexpr int BD = 32;
@@ -997,28 +999,34 @@ def masked_decode_sdpa(
     try:
         kernels = _DECODE_SDPA_KERNELS
         if kernels is None:
-            pass_1 = mx.fast.metal_kernel(
-                name="omlx_qwen4_masked_decode_sdpa_1",
-                input_names=["queries", "keys", "values", "mask", "scale"],
-                output_names=["partials", "sums", "maxs"],
-                source=_DECODE_SDPA_PASS1_SOURCE,
-                ensure_row_contiguous=False,
-            )
-            pass_2 = mx.fast.metal_kernel(
-                name="omlx_qwen4_masked_decode_sdpa_2",
-                input_names=["partials", "sums", "maxs"],
-                output_names=["out"],
-                source=_DECODE_SDPA_PASS2_SOURCE,
-            )
-            kernels = (pass_1, pass_2)
-            _DECODE_SDPA_KERNELS = kernels
+            with _DECODE_SDPA_LOCK:
+                kernels = _DECODE_SDPA_KERNELS
+                if kernels is None:
+                    pass_1 = mx.fast.metal_kernel(
+                        name="omlx_qwen4_masked_decode_sdpa_1",
+                        input_names=["queries", "keys", "values", "mask", "scale"],
+                        output_names=["partials", "sums", "maxs"],
+                        source=_DECODE_SDPA_PASS1_SOURCE,
+                        ensure_row_contiguous=False,
+                    )
+                    pass_2 = mx.fast.metal_kernel(
+                        name="omlx_qwen4_masked_decode_sdpa_2",
+                        input_names=["partials", "sums", "maxs"],
+                        output_names=["out"],
+                        source=_DECODE_SDPA_PASS2_SOURCE,
+                    )
+                    kernels = (pass_1, pass_2)
+                    _DECODE_SDPA_KERNELS = kernels
         pass_1, pass_2 = kernels
         scale_array = _DECODE_SDPA_SCALES.get(scale)
         if scale_array is None:
-            # MLX hands the kernel the FP32 value of the Python float.
-            scale_array = mx.array([scale], dtype=mx.float32)
-            mx.eval(scale_array)
-            _DECODE_SDPA_SCALES[scale] = scale_array
+            with _DECODE_SDPA_LOCK:
+                scale_array = _DECODE_SDPA_SCALES.get(scale)
+                if scale_array is None:
+                    # MLX hands the kernel the FP32 value of the Python float.
+                    scale_array = mx.array([scale], dtype=mx.float32)
+                    mx.eval(scale_array)
+                    _DECODE_SDPA_SCALES[scale] = scale_array
         dtype = queries.dtype
         partials, sums, maxs = pass_1(
             inputs=[queries, keys, values, mask, scale_array],
@@ -1042,8 +1050,10 @@ def masked_decode_sdpa(
         )[0]
         signature = (dtype, head_dim, gqa_factor, blocks)
         if signature not in _DECODE_SDPA_VALIDATED:
-            mx.eval(output)
-            _DECODE_SDPA_VALIDATED.add(signature)
+            with _DECODE_SDPA_LOCK:
+                if signature not in _DECODE_SDPA_VALIDATED:
+                    mx.eval(output)
+                    _DECODE_SDPA_VALIDATED.add(signature)
         return output
     except Exception:
         _DECODE_SDPA_DISABLED = True
@@ -1300,28 +1310,34 @@ def masked_decode_sdpa_rows(
     try:
         kernels = _DECODE_SDPA_ROWS_KERNELS
         if kernels is None:
-            pass_1 = mx.fast.metal_kernel(
-                name="omlx_qwen4_masked_decode_sdpa_rows_1",
-                input_names=["queries", "keys", "values", "masks", "scale"],
-                output_names=["partials", "sums", "maxs"],
-                source=_DECODE_SDPA_ROWS_PASS1_SOURCE,
-                ensure_row_contiguous=False,
-            )
-            pass_2 = mx.fast.metal_kernel(
-                name="omlx_qwen4_masked_decode_sdpa_rows_2",
-                input_names=["partials", "sums", "maxs", "gate"],
-                output_names=["out"],
-                source=_DECODE_SDPA_ROWS_PASS2_SOURCE,
-                ensure_row_contiguous=True,
-            )
-            kernels = (pass_1, pass_2)
-            _DECODE_SDPA_ROWS_KERNELS = kernels
+            with _DECODE_SDPA_LOCK:
+                kernels = _DECODE_SDPA_ROWS_KERNELS
+                if kernels is None:
+                    pass_1 = mx.fast.metal_kernel(
+                        name="omlx_qwen4_masked_decode_sdpa_rows_1",
+                        input_names=["queries", "keys", "values", "masks", "scale"],
+                        output_names=["partials", "sums", "maxs"],
+                        source=_DECODE_SDPA_ROWS_PASS1_SOURCE,
+                        ensure_row_contiguous=False,
+                    )
+                    pass_2 = mx.fast.metal_kernel(
+                        name="omlx_qwen4_masked_decode_sdpa_rows_2",
+                        input_names=["partials", "sums", "maxs", "gate"],
+                        output_names=["out"],
+                        source=_DECODE_SDPA_ROWS_PASS2_SOURCE,
+                        ensure_row_contiguous=True,
+                    )
+                    kernels = (pass_1, pass_2)
+                    _DECODE_SDPA_ROWS_KERNELS = kernels
         pass_1, pass_2 = kernels
         scale_array = _DECODE_SDPA_SCALES.get(scale)
         if scale_array is None:
-            scale_array = mx.array([scale], dtype=mx.float32)
-            mx.eval(scale_array)
-            _DECODE_SDPA_SCALES[scale] = scale_array
+            with _DECODE_SDPA_LOCK:
+                scale_array = _DECODE_SDPA_SCALES.get(scale)
+                if scale_array is None:
+                    scale_array = mx.array([scale], dtype=mx.float32)
+                    mx.eval(scale_array)
+                    _DECODE_SDPA_SCALES[scale] = scale_array
         dtype = queries.dtype
         rpb = _DECODE_SDPA_ROWS_RPB
         nrg = (rows + rpb - 1) // rpb
@@ -1353,8 +1369,10 @@ def masked_decode_sdpa_rows(
         )[0]
         signature = ("rows", dtype, head_dim, gqa_factor, blocks)
         if signature not in _DECODE_SDPA_VALIDATED:
-            mx.eval(output)
-            _DECODE_SDPA_VALIDATED.add(signature)
+            with _DECODE_SDPA_LOCK:
+                if signature not in _DECODE_SDPA_VALIDATED:
+                    mx.eval(output)
+                    _DECODE_SDPA_VALIDATED.add(signature)
         return output
     except Exception:
         _DECODE_SDPA_DISABLED = True
