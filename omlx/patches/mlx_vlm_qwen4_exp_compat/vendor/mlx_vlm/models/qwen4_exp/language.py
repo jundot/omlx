@@ -5217,7 +5217,9 @@ class LanguageModel(Qwen3_5LanguageModel):
                     cache=cache,
                     return_hidden=True,
                     capture_layer_ids=capture_layer_ids,
-                    position_ids=None if position_ids is None else position_ids[..., :length],
+                    position_ids=(
+                        None if position_ids is None else position_ids[..., :length]
+                    ),
                     skip_logits=True,
                 )
             captured[:] = replay.hidden_states[:-1]
