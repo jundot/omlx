@@ -108,21 +108,39 @@ def test_non_qsa_cache_keeps_the_stock_commit(monkeypatch):
 def test_qsa_detection_by_hook_and_by_class_name():
     assert _is_qsa_cache(_QsaCache())
     assert not _is_qsa_cache(_PlainCache())
-    # The real caches are matched by name, including subclasses.
+    # The real caches are matched by name, including subclasses, and the
+    # batched layer type that ``to_batch()`` swaps in for a second request.
     qsa = type("QSAKVCache", (), {})()
+    batch_qsa = type("BatchQSAKVCache", (), {})()
+    quantized = type("QSAQuantizedKVCache", (), {})()
     wrapped = type("Affine4QSAKVCache", (type("QSAKVCache", (), {}),), {})()
     assert _is_qsa_cache(qsa)
+    assert _is_qsa_cache(batch_qsa)
+    assert _is_qsa_cache(quantized)
     assert _is_qsa_cache(wrapped)
 
 
-def test_qsa_detection_is_cached_on_the_batch():
-    """The scan runs once per batch; later steps read the cached flag."""
+def test_qsa_detection_is_cached_and_revalidated_on_cache_swap(monkeypatch):
+    """No rescan while the list is stable, recomputed when extend() swaps it."""
+    import omlx.patches.mlx_lm_decode_commit as dc
+
+    calls = []
+    monkeypatch.setattr(dc, "_is_qsa_cache", lambda cache: calls.append(cache) or True)
+
     batch = _fake_batch(caches=[_PlainCache()])
-    assert _batch_uses_qsa(batch) is False
-    assert batch._omlx_qsa_batch is False
-    # No rescan: appending a QSA cache to a live batch cannot flip the flag.
-    batch.prompt_cache.append(_QsaCache())
-    assert _batch_uses_qsa(batch) is False
+    assert dc._batch_uses_qsa(batch) is True
+    scanned = len(calls)
+    assert scanned == 1
+
+    # Same list, same length: cached, no scan.
+    assert dc._batch_uses_qsa(batch) is True
+    assert len(calls) == scanned
+
+    # extend() replaces prompt_cache with a new list (batch of 2 ->
+    # BatchQSAKVCache), so the answer must be recomputed.
+    batch.prompt_cache = [_QsaCache(), _QsaCache()]
+    assert dc._batch_uses_qsa(batch) is True
+    assert len(calls) > scanned
 
 
 def test_step_still_evaluates_returned_logprobs():

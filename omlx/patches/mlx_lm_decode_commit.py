@@ -13,11 +13,24 @@ the Qwen4 QSA gathered decode at 60k that measured ~65 ms per token, all of it
 in the next step's graph build. Deferring the logprobs lets that eval absorb
 the reduction instead.
 
-Measured on Qwen4-35B-A3B (affine4 KV, 60k-token paged prefix cache, warm
-40-token decode, wall clock per token, 8k / 32k / 60k):
+Measured on Qwen4-35B-A3B (affine4 KV, 60k-token paged prefix cache, 41 warm
+decode steps). Stock and patched steps toggled inside one process against one
+loaded model, so both variants see the same KV state:
 
-    commit logprobs (stock)   16.6 / 17.4 / 83.7 ms   (60k ~12 tok/s)
-    commit sampled token only 15.9 / 16.8 / 18.4 ms   (60k ~54 tok/s)
+    60k        build     eval    total
+    stock      220.5ms  65.9ms  298.7ms    3.3 tok/s
+    patched     47.2ms   7.6ms   74.8ms   13.4 tok/s
+    patched     72.0ms   5.8ms   97.1ms   10.3 tok/s   (repeat, drift)
+
+    ms per token, 8k / 32k / 60k:
+    commit logprobs (stock)   17.3 / 43.7 / 280.7
+    commit sampled token only 16.1 / 18.5 /  78.2
+
+Absolute 60k latency tracks whether the 23.5 GB PLE mmap is resident: with the
+weights resident the same step measures ~18 ms patched vs ~84 ms stock (54 vs
+12 tok/s); once those pages are evicted on a 32 GB machine the build phase
+pays for the gathers and the pair moves to the numbers above. The ratio holds
+either way, and 8k is unaffected.
 
 The sampled token still commits, so the GPU still starts as early as before;
 only the logprob read is deferred by one step. Numerics are unchanged: the
@@ -39,17 +52,14 @@ import mlx.core as mx
 from mlx_lm.generate import GenerationBatch
 
 # Qwen4 QSA caches as exposed by mlx_vlm's ``qwen4_exp`` language module:
-# ``QSAKVCache``, ``QSAQuantizedKVCache`` and the prefill-side
-# ``BatchQSAKVCache``. oMLX's compat patch also adds ``reserve_index_capacity``
-# to every QSA cache, including turboquant/affine wrappers around one.
-_QSA_CACHE_CLASS_NAMES = frozenset(
-    {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
-)
-
-
+# ``QSAKVCache`` for a single row, ``BatchQSAKVCache`` once a second request
+# joins the batch, and ``QSAQuantizedKVCache`` for the quantized path. Any
+# wrapper or subclass keeps ``QSA`` in its name. oMLX's compat patch also adds
+# ``reserve_index_capacity`` to every QSA cache, which catches wrappers that
+# rename the class.
 def _is_qsa_cache(cache) -> bool:
     """Whether ``cache`` is (or wraps) a Qwen4 QSA cache."""
-    if any(cls.__name__ in _QSA_CACHE_CLASS_NAMES for cls in type(cache).__mro__):
+    if any("QSA" in cls.__name__ for cls in type(cache).__mro__):
         return True
     return callable(getattr(cache, "reserve_index_capacity", None))
 
@@ -57,16 +67,20 @@ def _is_qsa_cache(cache) -> bool:
 def _batch_uses_qsa(batch) -> bool:
     """Whether this batch decodes over a QSA cache.
 
-    Computed once and cached on the batch: the cache list cannot change class
-    under a live ``GenerationBatch`` (``extend`` builds a new batch), so the
-    per-step cost stays a single attribute read.
+    Cached on the batch and keyed by the cache list, because ``extend``
+    mutates the same ``GenerationBatch`` and swaps in a new list: joining a
+    second request turns ``QSAKVCache`` layers into ``BatchQSAKVCache``, so a
+    bare boolean could go stale. The key check is two attribute reads, so the
+    per-step cost stays O(1) and the scan only runs when the list changes.
     """
-    cached = getattr(batch, "_omlx_qsa_batch", None)
-    if cached is None:
-        caches = getattr(batch, "prompt_cache", None) or ()
-        cached = any(_is_qsa_cache(cache) for cache in caches)
-        batch._omlx_qsa_batch = cached
-    return cached
+    caches = getattr(batch, "prompt_cache", None)
+    key = (id(caches), len(caches) if caches is not None else -1)
+    if getattr(batch, "_omlx_qsa_key", None) == key:
+        return batch._omlx_qsa_batch
+    flag = bool(caches) and any(_is_qsa_cache(cache) for cache in caches)
+    batch._omlx_qsa_key = key
+    batch._omlx_qsa_batch = flag
+    return flag
 
 
 def _step(self):
