@@ -402,6 +402,7 @@ _UPLOADED_SETTING_FIELDS = (
     "dflash_draft_quant_enabled",
     "dflash_draft_quant_weight_bits",
     "dflash_draft_quant_group_size",
+    "dflash_draft_head_bits",
     "dflash_draft_window_size",
     "dflash_block_size",
     "dflash_verify_mode",
