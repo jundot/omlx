@@ -5714,6 +5714,60 @@ class TestQuantizeOqStreamingPassthroughDtypes:
                 str(src), str(tmp_path / "out"), oq_level=4, text_only=True
             )
 
+    def test_unindexed_safetensors_file_is_not_read_as_a_shard(self, tmp_path):
+        from safetensors.numpy import save_file as np_save
+
+        src = tmp_path / "src"
+        src.mkdir()
+        hidden = 64
+        backbone = {
+            "model.layers.0.input_layernorm.weight": np.ones(hidden, dtype=np.float32),
+            "model.layers.0.self_attn.q_proj.weight": np.ones(
+                (hidden, hidden), dtype=np.float32
+            ),
+        }
+        shard = "model-00001-of-00001.safetensors"
+        np_save(backbone, str(src / shard))
+        (src / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {k: shard for k in backbone}})
+        )
+        np_save(
+            {
+                "model.layers.0.self_attn.q_proj.weight.B": np.ones(
+                    (hidden, 2), dtype=np.float32
+                ),
+                "model.layers.0.self_attn.q_proj.weight.s": np.ones(
+                    1, dtype=np.float32
+                ),
+            },
+            str(src / "edit.safetensors"),
+        )
+        (src / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["TestModelForCausalLM"],
+                    "model_type": "test_passthrough",
+                    "num_hidden_layers": 1,
+                    "hidden_size": hidden,
+                    "vocab_size": 256,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (src / "oq_sensitivity_map.json").write_text(
+            json.dumps({"0": 0.1}), encoding="utf-8"
+        )
+
+        out = tmp_path / "out"
+        quantize_oq_streaming(str(src), str(out), oq_level=4)
+
+        assert set(mx.load(str(out / "model.safetensors"))) == {
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_proj.scales",
+            "model.layers.0.self_attn.q_proj.biases",
+        }
+
     def test_float16_keeps_vision_audio_passthrough_tensors_float32(self, tmp_path):
         """Protected VLM/audio tensors must not be saved as FP16."""
         from safetensors.numpy import save_file as np_save
