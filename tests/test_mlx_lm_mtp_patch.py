@@ -18,7 +18,7 @@ import pytest
 from mlx.utils import tree_flatten
 from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
-from mlx_lm.generate import BatchGenerator
+from mlx_lm.generate import BatchGenerator, StopSequences
 from mlx_lm.models import qwen3, qwen3_5
 from mlx_lm.models.cache import KVCache, make_prompt_cache
 from mlx_vlm.models.cache import BatchPoolingCache
@@ -5658,6 +5658,27 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
     # Four tokens of room left: a copy that cannot fill the block is dropped.
     gen_batch.max_tokens = [5]
     assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
+
+
+def test_bulk_copy_ends_before_target_predicts_stop():
+    source = list(range(100, 180))
+    history = source + source[:16]
+    matcher = StopSequences([source[26:28]]).matcher()
+    batch = SimpleNamespace(
+        model=_model("qwen4"),
+        tokens=[history],
+        max_tokens=[128],
+        _num_tokens=[0],
+        _matchers=[matcher],
+    )
+    state = SimpleNamespace(
+        context_copy=EditContextCopy(True, wide_after_one_window=True, max_copy=255)
+    )
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[16:18]
+    state.context_copy.observe(2, 2)
+    batch.tokens = [history + source[16:18]]
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:27]
+    assert not matcher.advance(source[27])
 
 
 @pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])

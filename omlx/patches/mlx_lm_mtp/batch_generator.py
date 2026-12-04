@@ -19,6 +19,7 @@ import math
 import time
 import weakref
 from collections import deque
+from copy import copy
 from dataclasses import dataclass, field
 from statistics import median
 from types import SimpleNamespace
@@ -4598,6 +4599,14 @@ def _context_copy_drafts(
         return copier.propose(room)
     if copier.wide_window:
         copied = copier.propose(min(room, block), wide_limit=room)
+        if len(copied) > _context_copy.MAX_COPY:
+            matcher = copy(gen_batch._matchers[0])
+            for token in committed_ids:
+                matcher.advance(token)
+            for index, token in enumerate(copied):
+                if matcher.advance(token):
+                    # The target's bonus row predicts the stop or its correction.
+                    return copied[: max(1, index)]
         if len(copied) > block:
             return copied
     else:
@@ -4937,8 +4946,6 @@ def _run_verify_cycle_chain(
 
     remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
     limit = max(0, remaining - 1)
-    from copy import copy
-
     matcher = copy(gen_batch._matchers[0])
     for j, token in enumerate(draft_ids[:m] + [emit_last_id]):
         if matcher.advance(token):
