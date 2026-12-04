@@ -212,6 +212,19 @@ def sushi_min_version(config: dict) -> tuple[int, int, int] | None:
     return max(needs) if needs else None
 
 
+# Sushi 1.8.0 replaced --prefill-chunk with --prefill-chunk-max/-min (one of
+# these widths) and dropped --prefix-cache-entries (the RAM cache keeps one
+# conversation per --max-concurrent slot, default 1); both now refuse by name.
+_SPLIT_PREFILL_VERSION = (1, 8, 0)
+_PREFILL_CHUNK_WIDTHS = (512, 1024, 2048, 4096, 8192)
+
+
+def _prefill_chunk_width(chunk: int) -> int:
+    """The widest Sushi 1.8 chunk width not above ``chunk`` (512 at least)."""
+    fitting = [w for w in _PREFILL_CHUNK_WIDTHS if w <= chunk]
+    return fitting[-1] if fitting else _PREFILL_CHUNK_WIDTHS[0]
+
+
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", version or "")
     return tuple(int(x) for x in match.groups()) if match else None
@@ -719,6 +732,8 @@ class SushiEngine(SplashEngine):
 
     def _serve_command(self, port: int) -> list[str]:
         o = self._options
+        version = _version_tuple(self._target.binary.version)
+        split_prefill = version is not None and version >= _SPLIT_PREFILL_VERSION
         command = [
             str(self._target.binary.path),
             "serve",
@@ -748,7 +763,11 @@ class SushiEngine(SplashEngine):
             if o.ctx_size:
                 command += ["--ctx-size", str(o.ctx_size)]
             if o.prefill_chunk:
-                command += ["--prefill-chunk", str(o.prefill_chunk)]
+                if split_prefill:
+                    width = _prefill_chunk_width(o.prefill_chunk)
+                    command += ["--prefill-chunk-max", str(width)]
+                else:
+                    command += ["--prefill-chunk", str(o.prefill_chunk)]
             if o.max_tokens:
                 command += ["--max-tokens", str(o.max_tokens)]
             if o.temperature is not None:
@@ -757,7 +776,7 @@ class SushiEngine(SplashEngine):
             command += ["--ssd-budget-gb", f"{o.ssd_budget_gb:g}"]
         if o.prefix_cache_disk:
             command += ["--prefix-cache-disk", o.prefix_cache_disk]
-        if o.prefix_cache_entries:
+        if o.prefix_cache_entries and not split_prefill:
             command += ["--prefix-cache-entries", str(o.prefix_cache_entries)]
         if o.prefix_cache_mem:
             command += ["--prefix-cache-mem", o.prefix_cache_mem]
