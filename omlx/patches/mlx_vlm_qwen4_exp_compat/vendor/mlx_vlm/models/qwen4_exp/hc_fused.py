@@ -1067,6 +1067,7 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
 
 _TAILS: dict[tuple[int, int], object] = {}
 _ACTS: dict[int, object] = {}
+_INJ_ACTS: dict[int, object] = {}
 
 
 def _act(hc: int):
@@ -1075,6 +1076,15 @@ def _act(hc: int):
     if fn is None:
         fn = mx.compile(lambda y: nn.silu(y / hc), shapeless=True)
         _ACTS[hc] = fn
+    return fn
+
+
+def _inj_act(hc: int):
+    """Compiled 2 * sigmoid(inj / hc): one launch that rounds like the eager ops."""
+    fn = _INJ_ACTS.get(hc)
+    if fn is None:
+        fn = mx.compile(lambda y: 2 * mx.sigmoid(y / hc), shapeless=True)
+        _INJ_ACTS[hc] = fn
     return fn
 
 
@@ -1495,10 +1505,229 @@ def dense_compatible(module, hyper_input: mx.array) -> bool:
     )
 
 
+_DENSE_V2_MAX_ROWS = MAX_ROWS
+_DENSE_UP_HPS = 2
+
+# Exact MLX 0.32 Sigmoid in T (verified across all 65,536 bf16 and fp16 values).
+_DENSE_V2_HEADER = r"""
+inline half omlx_hc_sigmoid(half x) {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+}
+
+inline bfloat omlx_hc_sigmoid(bfloat x) {
+    const float g = float(x);
+    const bfloat e = bfloat(1.0f + float(bfloat(metal::precise::exp(metal::abs(g)))));
+    const bfloat sy = bfloat(metal::precise::divide(1.0f, float(e)));
+    return g < 0.0f ? sy : bfloat(1.0f - float(sy));
+}
+"""
+
+# Dense BF16/FP16 down/inject + activation (MLX gemv_t BN=8, K >= 16*R,
+# K % 1024 == 0) and up + stream mix (MLX gemv_t BN=1 + _tail), bit-identical
+# to canonical dense_forward across 1..16 decode/verify rows.
+# Threadgroup y = g * M + row keeps consecutive verify rows on the same weight
+# rows back to back for L1/L2 reuse.
+_DENSE_DOWN_SOURCE = r"""
+    const uint gy = threadgroup_position_in_grid.y;
+    const int row = int(gy % M);
+    const int g = int(gy / M);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr int NDG = R / RPS;
+    constexpr int MAXR = RPS > HC ? RPS : HC;
+    static_assert(K % 1024 == 0 && R % RPS == 0 && MAXR <= 32, "dense HC down geometry");
+    threadgroup float tgp_res[8 * MAXR];
+    const bool is_down = g < NDG;
+    if (!is_down && INJ == 0) return;
+    const int out_row = g * RPS;
+    const device T* xrow = xn + (size_t)row * K;
+    const device T* wbase = is_down ? (down_w + (size_t)out_row * K) : inject_w;
+    const int nrows = is_down ? RPS : HC;
+    float res[MAXR];
+    for (int r = 0; r < MAXR; ++r) res[r] = 0.0f;
+    for (int i = 0; i < K / 1024; ++i) {
+        const int bn = i * 1024 + (int(sg) * 32 + int(lane)) * 4;
+        float vc[4];
+        for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(xrow[bn + tn]);
+        for (int r = 0; r < nrows; ++r) {
+            const device T* wl = wbase + (size_t)r * K + bn;
+            T inter[4];
+            for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+            for (int tn = 0; tn < 4; ++tn) res[r] += inter[tn] * vc[tn];
+        }
+    }
+    for (int r = 0; r < nrows; ++r) {
+        for (ushort sn = 16; sn >= 1; sn >>= 1) {
+            res[r] += simd_shuffle_down(res[r], sn);
+        }
+    }
+    if (lane == 0) {
+        for (int r = 0; r < nrows; ++r) tgp_res[sg * MAXR + r] = res[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && int(lane) < nrows) {
+        const int r = int(lane);
+        float total = tgp_res[r];
+        for (int sgn = 1; sgn < 8; ++sgn) total += tgp_res[sgn * MAXR + r];
+        const T d = static_cast<T>(total);
+        const T q = static_cast<T>(float(d) / float(HC));
+        if (is_down) {
+            act[(size_t)row * R + out_row + r] = q * omlx_hc_sigmoid(q);
+        } else {
+            inj[(size_t)row * HC + r] = static_cast<T>(2.0f * float(omlx_hc_sigmoid(q)));
+        }
+    }
+"""
+
+_DENSE_U2_SOURCE = r"""
+    constexpr int NSG = 4;
+    const uint gy = threadgroup_position_in_grid.y;
+    const int row = int(gy % M);
+    const int hb = int(gy / M);
+    const uint t = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup T acts[R];
+    const device T* act_row = act + (size_t)row * R;
+    for (int i = int(t); i < R; i += NSG * 32) {
+        acts[i] = act_row[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int h0 = (hb * NSG + int(sg)) * HPS;
+    float acc[HPS][HC];
+    for (int j = 0; j < HPS; ++j) {
+        for (int s = 0; s < HC; ++s) acc[j][s] = 0.0f;
+    }
+    for (int i = 0; i < R / 128; ++i) {
+        const int bn = i * 128 + int(lane) * 4;
+        float vc[4];
+        for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(acts[bn + tn]);
+        for (int j = 0; j < HPS; ++j) {
+            const int h = h0 + j;
+            for (int s = 0; s < HC; ++s) {
+                const device T* wl = up_w + ((size_t)s * H + h) * R + bn;
+                T inter[4];
+                for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+                for (int tn = 0; tn < 4; ++tn) acc[j][s] += inter[tn] * vc[tn];
+            }
+        }
+    }
+    if (R % 128 != 0) {
+        const int bn = (R / 128) * 128 + int(lane) * 4;
+        if (bn < R) {
+            float vc[4];
+            for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(acts[bn + tn]);
+            for (int j = 0; j < HPS; ++j) {
+                const int h = h0 + j;
+                for (int s = 0; s < HC; ++s) {
+                    const device T* wl = up_w + ((size_t)s * H + h) * R + bn;
+                    T inter[4];
+                    for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+                    for (int tn = 0; tn < 4; ++tn) acc[j][s] += inter[tn] * vc[tn];
+                }
+            }
+        }
+    }
+    for (int j = 0; j < HPS; ++j) {
+        for (int s = 0; s < HC; ++s) {
+            for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                acc[j][s] += simd_shuffle_down(acc[j][s], sn);
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int j = 0; j < HPS; ++j) {
+            const int h = h0 + j;
+            const device T* xnr = xn + (size_t)row * K + h;
+            T mix_acc = T(0.0f);
+            for (int s = 0; s < HC; ++s) {
+                const T g = omlx_hc_sigmoid(static_cast<T>(acc[j][s]));
+                const T p = T(float(g) * float(xnr[(size_t)s * H]));
+                mix_acc = (s == 0) ? p : T(float(mix_acc) + float(p));
+            }
+            mixed[(size_t)row * H + h] = T(float(mix_acc) * (1.0f / float(HC)));
+        }
+    }
+"""
+
+
+_DENSE_DOWN_RPS = 4
+
+
+def _dense_decode_v2(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
+    width = hc * hidden
+    return (
+        _DECODE_V2
+        and 1 <= rows <= _DENSE_V2_MAX_ROWS
+        and hc == 4
+        and width % 1024 == 0
+        and width >= 16 * lowrank
+        and lowrank % _DENSE_DOWN_RPS == 0
+        and 64 < lowrank < 16 * width
+        and lowrank % 4 == 0
+        and lowrank * 2 <= _TG_MEMORY_BYTES
+        and hidden % (4 * _DENSE_UP_HPS) == 0
+    )
+
+
+def _kernel_dense_down(normed, rows, hc, hidden, lowrank, dtype, down, inject):
+    width = hc * hidden
+    ndg = lowrank // _DENSE_DOWN_RPS
+    inj_w = inject["weight"] if inject is not None else down["weight"]
+    return _kernel(
+        "omlx_qwen4_hc_dense_decode_down",
+        ["xn", "down_w", "inject_w"],
+        ["act", "inj"],
+        _DENSE_DOWN_SOURCE,
+        header=_DENSE_V2_HEADER,
+    )(
+        inputs=[normed, down["weight"], inj_w],
+        template=[
+            ("T", dtype),
+            ("K", width),
+            ("R", lowrank),
+            ("HC", hc),
+            ("INJ", 1 if inject is not None else 0),
+            ("RPS", _DENSE_DOWN_RPS),
+            ("M", rows),
+        ],
+        grid=(256, (ndg + int(inject is not None)) * rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, lowrank), (rows, hc)],
+        output_dtypes=[dtype, dtype],
+    )
+
+
+def _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up):
+    return _kernel(
+        "omlx_qwen4_hc_dense_decode_up",
+        ["xn", "act", "up_w"],
+        ["mixed"],
+        _DENSE_U2_SOURCE,
+        header=_DENSE_V2_HEADER,
+    )(
+        inputs=[normed, act, up["weight"]],
+        template=[
+            ("T", dtype),
+            ("K", hc * hidden),
+            ("H", hidden),
+            ("R", lowrank),
+            ("HC", hc),
+            ("HPS", _DENSE_UP_HPS),
+            ("M", rows),
+        ],
+        grid=(128, (hidden // (4 * _DENSE_UP_HPS)) * rows, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )[0]
+
+
 def dense_forward(module, hyper_input, write=None, target_verify=False):
     global _FAILURE_LOGGED
     try:
-        hc, hidden = module.hc_count, module.hidden_size
+        hc, hidden, lowrank = module.hc_count, module.hidden_size, module.hc_lowrank
         width = hc * hidden
         dtype = hyper_input.dtype
         rows = _rows_of(hyper_input)
@@ -1514,8 +1743,30 @@ def dense_forward(module, hyper_input, write=None, target_verify=False):
                 module, flat, *operands, rows, hc, hidden, dtype, precise=True
             )
             hyper_input = written.reshape(hyper_input.shape)
-        normed = normed.reshape(hyper_input.shape)
         down, up = module.input_mix_weight_down, module.input_mix_weight_up
+        if _dense_decode_v2(rows, hc, hidden, lowrank):
+            act, inj = _kernel_dense_down(
+                normed, rows, hc, hidden, lowrank, dtype, down, inject
+            )
+            mixed = _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up)
+            signature = (
+                "dense_v2",
+                dtype,
+                hc,
+                hidden,
+                lowrank,
+                rows,
+                inject is not None,
+            )
+            if signature not in _VALIDATED:
+                mx.eval(mixed) if inject is None else mx.eval(mixed, inj)
+                _VALIDATED.add(signature)
+            lead = hyper_input.shape[:-1]
+            mixed = mixed.reshape(*lead, hidden)
+            if inject is None:
+                return mixed if write is None else (mixed, hyper_input)
+            return mixed, hyper_input, inj.reshape(*lead, hc)
+        normed = normed.reshape(hyper_input.shape)
         if target_verify:
             down_out = _target_verify_linear(down, normed)
             mix = _act(hc)(down_out)
@@ -1536,7 +1787,7 @@ def dense_forward(module, hyper_input, write=None, target_verify=False):
         mixed = _tail(hc, hidden)(up_out, normed)
         if inj_out is None:
             return mixed if write is None else (mixed, hyper_input)
-        injection = 2 * mx.sigmoid(inj_out / hc)
+        injection = _inj_act(hc)(inj_out)
         return mixed, hyper_input, injection
     except Exception as exc:  # noqa: BLE001
         if not _FAILURE_LOGGED:

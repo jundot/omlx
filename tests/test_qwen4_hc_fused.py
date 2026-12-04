@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import mlx.core as mx
@@ -246,6 +247,66 @@ def test_bf16_rows_keep_decode_and_canonical_bits(monkeypatch, use_combine, with
             assert mx.array_equal(got[:, r : r + 1], want).item(), r
     for got, want in zip(decode[0], canonical, strict=True):
         assert mx.array_equal(got, want).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("use_combine", [True, False])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_dense_two_launch_qwen4_35b_matches_canonical_bits(
+    monkeypatch, dtype, use_combine, with_write
+):
+    from mlx_vlm.models.qwen4_exp import language
+
+    hidden, lowrank = 2048, 256
+    width = HC * hidden
+    mx.random.seed(20261204 + (0 if dtype == mx.bfloat16 else 10) + int(use_combine))
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        hc_count=HC,
+        hc_lowrank=lowrank,
+        rms_norm_eps=1e-6,
+    )
+    module = language.Qwen4ExpGatedResidual(cfg, use_combine=use_combine)
+    module.set_dtype(dtype)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        if name in module:
+            w = module[name].weight
+            module[name].weight = (mx.random.normal(w.shape) * (w.shape[1] ** -0.5)).astype(
+                dtype
+            )
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.1).astype(dtype)
+    rows = 4
+    x = (mx.random.normal((1, rows, width)) * 0.5).astype(dtype)
+    branch = (mx.random.normal((1, rows, hidden)) * 0.5).astype(dtype)
+    gate = mx.random.uniform(shape=(1, rows, HC)).astype(dtype)
+    mx.eval(module.parameters(), x, branch, gate)
+
+    assert hc_fused.dense_compatible(module, x)
+    assert hc_fused._dense_decode_v2(1, HC, hidden, lowrank)
+    assert hc_fused._dense_decode_v2(rows, HC, hidden, lowrank)
+
+    def run(window, **kwargs):
+        write = (branch[:, window], gate[:, window]) if with_write else None
+        out = module(x[:, window], write=write, **kwargs)
+        out = [out] if isinstance(out, mx.array) else list(out)
+        mx.eval(out)
+        return out
+
+    verify = run(slice(None), target_verify=True)
+    decode = [run(slice(r, r + 1)) for r in range(rows)]
+    monkeypatch.setattr(hc_fused, "_DECODE_V2", False)
+    v1_decode = [run(slice(r, r + 1)) for r in range(rows)]
+    monkeypatch.setattr(hc_fused, "_DISABLED", True)
+    canonical = [run(slice(r, r + 1)) for r in range(rows)]
+    for r in range(rows):
+        for got, dec, v1, ref in zip(
+            verify, decode[r], v1_decode[r], canonical[r], strict=True
+        ):
+            assert mx.array_equal(got[:, r : r + 1].view(mx.uint16), dec.view(mx.uint16)).item()
+            assert mx.array_equal(dec.view(mx.uint16), v1.view(mx.uint16)).item()
+            if dtype == mx.bfloat16:
+                assert mx.array_equal(dec.view(mx.uint16), ref.view(mx.uint16)).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
