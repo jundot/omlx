@@ -5196,7 +5196,11 @@ class LanguageModel(Qwen3_5LanguageModel):
     def verify_prompt_copy(self, inputs, cache, capture_layer_ids, position_ids=None):
         """Verify a copied span with causal prefill and commit its accepted prefix."""
         forward = super().__call__
-        candidate = deepcopy(cache)
+        # Pooled QSA keys use the live model indexer as an identity tag.
+        indexers = (
+            layer.self_attn.indexer for layer in self.layers if not layer.is_linear
+        )
+        candidate = deepcopy(cache, {id(indexer): indexer for indexer in indexers})
         with suppress_capture():
             result = forward(
                 inputs,

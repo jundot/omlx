@@ -1565,6 +1565,8 @@ def test_prompt_copy_commits_only_accepted_inputs(accepted):
     reference, speculative = model.make_cache(), model.make_cache()
     for cache in (reference, speculative):
         mx.eval(model(prefix, cache=cache).logits)
+    indexer = model.model.layers[2].self_attn.indexer
+    speculative[2]._pooled_index_tag = indexer
     positions = mx.broadcast_to(mx.arange(12, 44)[None, None, :], (3, 1, 32))
     result, commit = model(
         proposals,
@@ -1574,6 +1576,7 @@ def test_prompt_copy_commits_only_accepted_inputs(accepted):
         bulk_prompt_copy=True,
     )
     committed = commit(accepted)
+    assert committed[2]._pooled_index_tag is indexer
     inputs = proposals[:, : accepted + 1]
     reference_rows = model(
         inputs,
