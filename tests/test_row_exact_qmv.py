@@ -171,6 +171,18 @@ def test_partial_shared_row_tiles_equal_serial(rows, dtype, grouped, monkeypatch
         assert _bit_equal(output, expected)
 
 
+@pytest.mark.parametrize("rows", [3, 4, 8, 16])
+def test_m5_pro_vocab_verify_matches_serial(monkeypatch, rows):
+    k, n = 2048, 256
+    monkeypatch.setattr(row_exact_qmv, "_M5_PRO_VOCAB_SHAPE", (n, k))
+    monkeypatch.setattr(mx, "device_info", lambda: {"device_name": "Apple M5 Pro"})
+    linear = _linear(k, n, 6, 64, seed=rows)
+    linear.scales = linear.scales.astype(mx.bfloat16)
+    linear.biases = linear.biases.astype(mx.bfloat16)
+    x = mx.random.normal((1, rows, k)).astype(mx.bfloat16)
+    assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), _serial(linear, x))
+
+
 def test_partial_row_tile_plan_reads_current_weights():
     linear = _linear(2560, 65536, 8, 64, seed=7)
     x = mx.random.normal((1, 7, 2560)).astype(mx.bfloat16)
