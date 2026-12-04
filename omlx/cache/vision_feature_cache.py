@@ -177,6 +177,10 @@ def configure_vision_ssd_directory(
 ) -> None:
     """Apply vision SSD settings without changing model or KV cache state."""
     with _SSD_DIRECTORIES_LOCK:
+        if cache_dir.is_symlink():
+            if not max_size_bytes:
+                _clear_vision_ssd_files(cache_dir)
+            return
         store = _SSD_DIRECTORIES.get(cache_dir.resolve())
         if store is None:
             if not max_size_bytes:
@@ -217,6 +221,9 @@ class VisionFeatureSSDCache:
         numerics: str | None = None,
         ttl_seconds: int = 0,
     ):
+        if cache_dir is not None and cache_dir.is_symlink():
+            logger.warning("Vision SSD cache directory is a symlink: %s", cache_dir)
+            cache_dir = None
         self._cache_dir = cache_dir.resolve() if cache_dir is not None else None
         self._numerics = numerics
         self._max_memory_entries = max_memory_entries
@@ -391,6 +398,11 @@ class VisionFeatureSSDCache:
         )
 
     @property
+    def ssd_enabled(self) -> bool:
+        """Return whether this cache has an enabled SSD tier."""
+        return self._ssd is not None and self._ssd.max_size_bytes > 0
+
+    @property
     def stats(self) -> Dict[str, int]:
         """Return a copy of cache statistics."""
         return dict(self._stats)
@@ -497,7 +509,14 @@ class VisionFeatureSSDCache:
         except queue.Full:
             with self._ssd.lock:
                 self._ssd.pending.discard(key)
-        except (BufferError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        except (
+            BufferError,
+            KeyError,
+            MemoryError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ) as exc:
             logger.debug("Failed to prepare vision feature for SSD write: %s", exc)
             with self._ssd.lock:
                 self._ssd.pending.discard(key)
@@ -720,8 +739,11 @@ class VisionFeatureSSDCache:
                             file_path, 0
                         )
                     _fsync_parent_dir(file_path)
-                except OSError as exc:
-                    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                except (OSError, MemoryError) as exc:
+                    if isinstance(exc, OSError) and exc.errno in (
+                        errno.ENOSPC,
+                        errno.EDQUOT,
+                    ):
                         logger.warning("Vision cache disk full: %s", exc)
                     else:
                         logger.warning("Vision cache background write failed: %s", exc)

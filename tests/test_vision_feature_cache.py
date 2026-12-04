@@ -300,6 +300,31 @@ class TestSSDCache:
         finally:
             cache.close()
 
+    def test_symlinked_vision_root_preserves_paged_ssd_cache(self, tmp_path):
+        kv_root = tmp_path / "cache"
+        kv_file = kv_root / "a" / ("a" * 64 + ".safetensors")
+        kv_file.parent.mkdir(parents=True)
+        mx.save_safetensors(
+            str(kv_file), {"keys": mx.ones((4,))}, {"block_hash": "a" * 64}
+        )
+        data = kv_file.read_bytes()
+        vision = kv_root / "vision_features"
+        vision.symlink_to(kv_root, target_is_directory=True)
+
+        cache = VisionFeatureSSDCache(cache_dir=vision)
+        try:
+            features = mx.ones((4, 8))
+            cache.put("image", "model", features)
+            assert mx.array_equal(cache.get("image", "model"), features)
+            assert not cache.ssd_enabled
+        finally:
+            cache.close()
+
+        with pytest.raises(OSError, match="cache directory is a symlink"):
+            configure_vision_ssd_directory(vision, 0, 0)
+        assert list(kv_root.glob("?/*.safetensors")) == [kv_file]
+        assert kv_file.read_bytes() == data
+
     def test_symlinked_shard_is_not_written_and_zero_keeps_ram(self, tmp_path):
         root = tmp_path / "vision_features"
         root.mkdir()
@@ -508,6 +533,20 @@ class TestSSDCache:
             and "unlink denied" in r.getMessage()
             for r in caplog.records
         )
+
+    @pytest.mark.parametrize(
+        "stage", ["_extract_tensor_bytes", "_write_safetensors_no_mx"]
+    )
+    def test_memory_pressure_allows_same_image_to_retry(self, ssd_cache, stage):
+        features = mx.ones((4, 8))
+        with patch.object(vfc_mod, stage, side_effect=MemoryError("buffer allocation")):
+            ssd_cache.put("image", "model", features)
+            assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
+
+        ssd_cache.put("image", "model", features)
+        assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
+        file_path = ssd_cache._file_path_for_key(_composite_key("model", "image"))
+        assert file_path.is_file()
 
     def test_writer_cleanup_unlink_failure(self, ssd_cache, caplog):
         key = _composite_key("model", "image")

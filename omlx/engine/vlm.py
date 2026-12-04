@@ -2549,11 +2549,7 @@ class VLMBatchedEngine(BaseEngine):
             )
             logger.info(
                 "Vision feature cache enabled (SSD: %s)",
-                (
-                    vision_ssd_dir
-                    if vision_ssd_dir is not None and config.vision_ssd_cache_max_size
-                    else "disabled"
-                ),
+                vision_ssd_dir if self._vision_cache.ssd_enabled else "disabled",
             )
         else:
             self._vision_cache = None
