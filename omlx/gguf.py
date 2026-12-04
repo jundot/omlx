@@ -6,7 +6,7 @@ generated folder under ``<base path>/gguf`` with a config.json derived from
 the file's header and links to the file and its vision projectors, so
 discovery, settings and the engines handle it like any other model folder.
 
-A GGUF of the qwen35, flint or inkling2 tokenizer profile also gets a tokenizer.json
+A GGUF of the qwen35, qwen4, flint or inkling2 tokenizer profile also gets a tokenizer.json
 derived from its header, as Splash (https://github.com/incoai/splash,
 Apache-2.0) derives it in install/gguf.py.
 """
@@ -82,7 +82,7 @@ _HF_MODEL_TYPES = {
 CONFIG_FILE = "config.json"
 _CHAT_TEMPLATE_FILE = "chat_template.jinja"
 _GENERATION_CONFIG_FILE = "generation_config.json"
-_FOLDER_LAYOUT = 6
+_FOLDER_LAYOUT = 7
 
 # The qwen35 pre-tokenizer: Qwen2's letter class extended to combining
 # marks, then byte-level BPE.
@@ -111,6 +111,7 @@ _INKLING2_PATTERN = (
 )
 _TOKENIZER_PROFILES: dict[str, tuple[tuple[str, ...], bool, bool]] = {
     "qwen35": ((_QWEN35_PATTERN,), True, False),
+    "qwen4": ((_QWEN35_PATTERN,), False, True),
     "flint": (_FLINT_PATTERNS, False, False),
     "inkling2": ((_INKLING2_PATTERN,), False, True),
 }
