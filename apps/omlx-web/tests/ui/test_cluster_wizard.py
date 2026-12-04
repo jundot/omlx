@@ -1692,7 +1692,7 @@ component.switchAllToHeadless().then(() => {
     assert result["rolesBefore"] == {}, "parsing the error never flips roles"
     assert result["rolesAfter"] == ["headless", "headless"]
     assert result["replans"] == 1, "the click re-runs the plan"
-    assert result["label"] == "31.0 GB"
+    assert result["label"] == "31.0 GiB"
 
 
 # --- Execution strategy picker, catalogue recommendation, naming fixes -------

@@ -585,7 +585,7 @@ async def create_transcription(
 
     pool = _get_engine_pool()
     resolved_model = _resolve_model(model)
-    from opentelemetry.trace import SpanKind, Status, StatusCode
+    from opentelemetry.trace import SpanKind
 
     from ..tracing import (
         get_tracer,
@@ -615,27 +615,35 @@ async def create_transcription(
         engine = await pool.get_engine(resolved_model)
     except ModelNotFoundError as exc:
         avail = ", ".join(exc.available_models) if exc.available_models else "(none)"
-        raise HTTPException(
+        http = HTTPException(
             status_code=404,
             detail=f"Model '{resolved_model}' not found. Available: {avail}",
-        ) from exc
+        )
+        _trace_error(span, http)
+        raise http from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        http = HTTPException(status_code=500, detail=str(exc))
+        _trace_error(span, http)
+        raise http from exc
 
     if not isinstance(engine, STTEngine):
         engine = _lfm3_speech(engine)
     if engine is None:
-        raise HTTPException(
+        exc = HTTPException(
             status_code=400,
             detail=f"Model '{resolved_model}' is not a speech-to-text model",
         )
+        _trace_error(span, exc)
+        raise exc
     if diarized and not (
         isinstance(engine, STTEngine) and engine.supports_diarization()
     ):
-        raise HTTPException(
+        exc = HTTPException(
             status_code=400,
             detail=f"Model '{resolved_model}' does not return timed speaker labels.",
         )
+        _trace_error(span, exc)
+        raise exc
 
     # Save uploaded file to a temp path so the engine can open it by path.
     # Remap video container extensions to .m4a so mlx-audio routes them
@@ -688,6 +696,8 @@ async def create_transcription(
                 engine, tmp_path, resolved_model, transcribe_kwargs, span=span
             )
             tmp_path = None
+            # From the hand-off on, the generator ends the span on its own
+            # finally; a raise here closes it, which runs that finally too.
             first_event = await events.__anext__()
             return StreamingResponse(
                 _stream_with_prefetched_chunk(first_event, events),
@@ -697,13 +707,10 @@ async def create_transcription(
 
         result = await engine.transcribe(tmp_path, **transcribe_kwargs)
     except HTTPException as exc:
-        if trace_on and span.is_recording():
-            span.set_status(Status(StatusCode.ERROR, str(exc.detail)))
+        _trace_error(span, exc)
         raise
     except Exception as exc:
-        if trace_on and span.is_recording():
-            span.record_exception(exc)
-            span.set_status(Status(StatusCode.ERROR))
+        _trace_error(span, exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -778,6 +785,26 @@ async def create_transcription(
 def _lfm3_speech(engine):
     """Return the speech service of an LFM3-Audio or LFM3-Omni engine, or None."""
     return engine.speech if isinstance(engine, VLMBatchedEngine) else None
+
+
+def _trace_error(span, exc):
+    """End the route's span with this error.
+
+    A span that is never ended is never exported, so every raise between the
+    route's ``start_span`` and the hand-off to a streaming generator runs
+    through here. The generators guard ``is_recording`` themselves, so an end
+    here after one took the span (or after the success path ended it) is a
+    no-op.
+    """
+    from opentelemetry.trace import Status, StatusCode
+
+    if span is not None and span.is_recording():
+        if isinstance(exc, HTTPException):
+            span.set_status(Status(StatusCode.ERROR, str(exc.detail)))
+        else:
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, str(exc)))
+        span.end()
 
 
 def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
@@ -1765,10 +1792,13 @@ async def create_speech(request: AudioSpeechRequest):
                 wav_bytes = await asyncio.to_thread(
                     _transcode_speech_output, wav_bytes, response_format
                 )
-        except InvalidRequestError:
+        except InvalidRequestError as exc:
+            _trace_error(span, exc)
             raise
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            http = HTTPException(status_code=500, detail=str(exc))
+            _trace_error(span, http)
+            raise http from exc
         _record_audio_request(macos_say.MODEL_ID)
         if span is not None and span.is_recording():
             span.set_attribute("gen_ai.response.model", macos_say.MODEL_ID)
@@ -1777,7 +1807,11 @@ async def create_speech(request: AudioSpeechRequest):
             content=wav_bytes, media_type=_SPEECH_RESPONSE_FORMATS[response_format]
         )
 
-    audio_bytes = _decode_ref_audio_base64(request)
+    try:
+        audio_bytes = _decode_ref_audio_base64(request)
+    except HTTPException as exc:
+        _trace_error(span, exc)
+        raise
 
     pool = _get_engine_pool()
     resolved_model = _resolve_model(request.model)
@@ -1786,20 +1820,26 @@ async def create_speech(request: AudioSpeechRequest):
         engine = await pool.get_engine(resolved_model)
     except ModelNotFoundError as exc:
         avail = ", ".join(exc.available_models) if exc.available_models else "(none)"
-        raise HTTPException(
+        http = HTTPException(
             status_code=404,
             detail=f"Model '{resolved_model}' not found. Available: {avail}",
-        ) from exc
+        )
+        _trace_error(span, http)
+        raise http from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        http = HTTPException(status_code=500, detail=str(exc))
+        _trace_error(span, http)
+        raise http from exc
 
     if not isinstance(engine, TTSEngine):
         engine = _lfm3_speech(engine)
     if engine is None:
-        raise HTTPException(
+        exc = HTTPException(
             status_code=400,
             detail=f"Model '{resolved_model}' is not a text-to-speech model",
         )
+        _trace_error(span, exc)
+        raise exc
 
     ref_audio_path = _write_ref_audio_tempfile(audio_bytes)
 

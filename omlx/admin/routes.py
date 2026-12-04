@@ -6607,9 +6607,17 @@ async def update_global_settings(
         raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
 
     if tracing_changed:
-        from ..tracing import init_tracing
+        from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
-        init_tracing(global_settings.tracing)
+        from ..tracing import init_tracing, shutdown_tracing
+
+        # The lifespan only instruments httpx when tracing was already on.
+        if global_settings.tracing.enabled:
+            init_tracing(global_settings.tracing)
+            HTTPXClientInstrumentor().instrument()
+        else:
+            HTTPXClientInstrumentor().uninstrument()
+            shutdown_tracing()
         runtime_applied.append("tracing")
         logger.info(
             f"Tracing re-initialized: enabled={global_settings.tracing.enabled}, "

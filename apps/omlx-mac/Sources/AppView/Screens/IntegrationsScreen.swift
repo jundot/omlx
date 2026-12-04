@@ -21,6 +21,7 @@ struct IntegrationsScreen: View {
             TransformersEngineSection(vm: vm, client: services.client)
             MarkItDownSection(vm: vm, client: services.client)
             WebSearchSection(vm: vm, client: services.client)
+            TracingSection(vm: vm, client: services.client)
             ApplicationsSection(vm: vm, client: services.client)
             MCPSection(vm: vm, client: services.client)
 

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 
+from unittest.mock import patch
+
 import pytest
 from opentelemetry import trace
 from opentelemetry.context import get_current
@@ -23,6 +25,7 @@ from omlx.tracing import (
     record_genai_content,
     record_genai_request_attrs,
     record_genai_usage_attrs,
+    tracing_enabled,
 )
 
 
@@ -51,6 +54,15 @@ def tracing_on():
     settings_mod._global_settings = settings  # noqa: SLF001
     try:
         yield settings
+    finally:
+        settings_mod._global_settings = saved  # noqa: SLF001
+
+
+def test_tracing_enabled_is_false_before_settings_exist():
+    saved = settings_mod._global_settings  # noqa: SLF001
+    settings_mod._global_settings = None  # noqa: SLF001
+    try:
+        assert tracing_enabled() is False
     finally:
         settings_mod._global_settings = saved  # noqa: SLF001
 
@@ -212,16 +224,33 @@ def test_emit_phase_spans_skips_queue_and_missing_phases(exporter):
     assert {s.name for s in exporter.get_finished_spans()} == {"chat inkling 2"}
 
 
-def test_init_tracing_shuts_down_previous_provider():
-    first = TracerProvider()
-    trace._TRACER_PROVIDER = first  # noqa: SLF001
-
+def test_init_tracing_replaces_the_registered_provider():
     class _S:
         otlp_endpoint = ""  # console exporter, no network
         otlp_protocol = "http/protobuf"
         sample_ratio = 1.0
         otlp_headers = ""
 
-    init_tracing(_S())
-    # The new provider is registered; the old one is not the global anymore.
-    assert trace.get_tracer_provider() is not first
+    previous = trace._TRACER_PROVIDER  # noqa: SLF001
+    first = TracerProvider()
+    trace._TRACER_PROVIDER = first  # noqa: SLF001
+    try:
+        init_tracing(_S())
+        second = trace.get_tracer_provider()
+        assert second is not first
+        second.shutdown()
+
+        # set_tracer_provider() is a one-shot latch, so a re-init must replace
+        # the global by other means; otherwise every span keeps going to the
+        # shut-down provider and is dropped.
+        with patch(
+            "opentelemetry.sdk.trace.export.ConsoleSpanExporter.export"
+        ) as export:
+            init_tracing(_S(), use_simple_processor=True)
+            third = trace.get_tracer_provider()
+            assert third is not second
+            third.get_tracer("t").start_span("after-re-init").end()
+        assert export.called
+        third.shutdown()
+    finally:
+        trace._TRACER_PROVIDER = previous  # noqa: SLF001

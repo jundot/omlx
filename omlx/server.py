@@ -50,7 +50,7 @@ import shutil
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
@@ -1485,38 +1485,38 @@ class ClientDisconnectTrackingMiddleware:
 # passes through the same one-shot disconnect fan-out.
 app.add_middleware(ClientDisconnectTrackingMiddleware)
 app.add_middleware(DebugRequestLoggingMiddleware)
-# Outermost so oversized bodies are rejected before any buffering below
-# (the debug middleware caches the whole textual body at trace level).
-app.add_middleware(RequestBodySizeLimitMiddleware)
 
 
 # OpenTelemetry inference SERVER spans. Added unconditionally; the gate skips
 # non-inference routes and the whole middleware when tracing is disabled.
-from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
-
 _INFERENCE_PATHS = (
     "/v1/chat/completions", "/v1/completions", "/v1/responses",
     "/v1/messages", "/v1/embeddings", "/v1/rerank", "/v1/audio",
     "/v1/decisions", "/v1/systemone",
 )
 
-_otel_orig_call = OpenTelemetryMiddleware.__call__
+
+class _GatedOpenTelemetryMiddleware(OpenTelemetryMiddleware):
+    """``OpenTelemetryMiddleware`` for inference routes only, while tracing is on."""
+
+    async def __call__(self, scope, receive, send):
+        from .tracing import tracing_enabled
+
+        if (
+            scope["type"] != "http"
+            or not scope["path"].startswith(_INFERENCE_PATHS)
+            or not tracing_enabled()
+        ):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
-async def _otel_gated_call(self, scope, receive, send):
-    from .tracing import tracing_enabled
-
-    if (
-        scope["type"] != "http"
-        or not scope["path"].startswith(_INFERENCE_PATHS)
-        or not tracing_enabled()
-    ):
-        return await self.app(scope, receive, send)
-    return await _otel_orig_call(self, scope, receive, send)
-
-
-OpenTelemetryMiddleware.__call__ = _otel_gated_call
-app.add_middleware(OpenTelemetryMiddleware)
+# Added before the body limit so a rejected oversized body opens no span.
+app.add_middleware(_GatedOpenTelemetryMiddleware)
+# Outermost so oversized bodies are rejected before any buffering below
+# (the debug middleware caches the whole textual body at trace level).
+app.add_middleware(RequestBodySizeLimitMiddleware)
 
 
 # =============================================================================
@@ -6477,23 +6477,29 @@ async def stream_completion(
     from .tracing import get_tracer, tracing_enabled
 
     if not tracing_enabled():
-        async for chunk in _stream_completion_body(
-            engine, prompt, request, model_load_duration, prompt_token_ids,
-            resolved_model, response_id, inference_request_id, skip_cache_store,
-        ):
-            yield chunk
+        async with aclosing(
+            _stream_completion_body(
+                engine, prompt, request, model_load_duration, prompt_token_ids,
+                resolved_model, response_id, inference_request_id, skip_cache_store,
+            )
+        ) as body:
+            async for chunk in body:
+                yield chunk
         return
 
     model = resolved_model or request.model
     with get_tracer().start_as_current_span(
         f"text_completion {model}", kind=SpanKind.INTERNAL
     ) as span:
-        async for chunk in _stream_completion_body(
-            engine, prompt, request, model_load_duration, prompt_token_ids,
-            resolved_model, response_id, inference_request_id, skip_cache_store,
-            span=span,
-        ):
-            yield chunk
+        async with aclosing(
+            _stream_completion_body(
+                engine, prompt, request, model_load_duration, prompt_token_ids,
+                resolved_model, response_id, inference_request_id, skip_cache_store,
+                span=span,
+            )
+        ) as body:
+            async for chunk in body:
+                yield chunk
 
 
 async def _stream_completion_body(
@@ -7114,11 +7120,14 @@ async def stream_chat_completion(
     )
 
     if not tracing_enabled():
-        async for chunk in _stream_chat_completion_body(
-            engine, messages, request, model_load_duration, resolved_model,
-            response_id, **kwargs,
-        ):
-            yield chunk
+        async with aclosing(
+            _stream_chat_completion_body(
+                engine, messages, request, model_load_duration, resolved_model,
+                response_id, **kwargs,
+            )
+        ) as body:
+            async for chunk in body:
+                yield chunk
         return
 
     tracer = get_tracer()
@@ -7145,11 +7154,14 @@ async def stream_chat_completion(
             ),
         )
         record_genai_content(span, input_messages=messages)
-        async for chunk in _stream_chat_completion_body(
-            engine, messages, request, model_load_duration, resolved_model,
-            response_id, span=span, **kwargs,
-        ):
-            yield chunk
+        async with aclosing(
+            _stream_chat_completion_body(
+                engine, messages, request, model_load_duration, resolved_model,
+                response_id, span=span, **kwargs,
+            )
+        ) as body:
+            async for chunk in body:
+                yield chunk
         span.set_attribute("gen_ai.response.id", response_id)
 
 
@@ -7916,10 +7928,13 @@ async def stream_anthropic_messages(
     )
 
     if not tracing_enabled():
-        async for chunk in _stream_anthropic_messages_body(
-            engine, messages, request, resolved_model, **kwargs
-        ):
-            yield chunk
+        async with aclosing(
+            _stream_anthropic_messages_body(
+                engine, messages, request, resolved_model, **kwargs
+            )
+        ) as body:
+            async for chunk in body:
+                yield chunk
         return
 
     model = resolved_model or request.model
@@ -7942,10 +7957,13 @@ async def stream_anthropic_messages(
             ),
         )
         record_genai_content(span, input_messages=messages)
-        async for chunk in _stream_anthropic_messages_body(
-            engine, messages, request, resolved_model, span=span, **kwargs
-        ):
-            yield chunk
+        async with aclosing(
+            _stream_anthropic_messages_body(
+                engine, messages, request, resolved_model, span=span, **kwargs
+            )
+        ) as body:
+            async for chunk in body:
+                yield chunk
 
 
 async def _stream_anthropic_messages_body(
@@ -9986,12 +10004,15 @@ async def stream_responses_api(
     )
 
     if not tracing_enabled():
-        async for chunk in _stream_responses_api_body(
-            engine, messages, request, input_messages, store_response,
-            model_load_duration, resolved_model, response_format,
-            namespace_aliases, stream_state, **kwargs,
-        ):
-            yield chunk
+        async with aclosing(
+            _stream_responses_api_body(
+                engine, messages, request, input_messages, store_response,
+                model_load_duration, resolved_model, response_format,
+                namespace_aliases, stream_state, **kwargs,
+            )
+        ) as body:
+            async for chunk in body:
+                yield chunk
         return
 
     model = resolved_model or request.model
@@ -10022,12 +10043,15 @@ async def stream_responses_api(
             previous_response_id=request.previous_response_id,
         )
         record_genai_content(span, input_messages=input_messages)
-        async for chunk in _stream_responses_api_body(
-            engine, messages, request, input_messages, store_response,
-            model_load_duration, resolved_model, response_format,
-            namespace_aliases, stream_state, span=span, **kwargs,
-        ):
-            yield chunk
+        async with aclosing(
+            _stream_responses_api_body(
+                engine, messages, request, input_messages, store_response,
+                model_load_duration, resolved_model, response_format,
+                namespace_aliases, stream_state, span=span, **kwargs,
+            )
+        ) as body:
+            async for chunk in body:
+                yield chunk
 
 
 async def _stream_responses_api_body(

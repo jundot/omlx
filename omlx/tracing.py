@@ -1,7 +1,7 @@
 """OpenTelemetry tracing for oMLX.
 
 Owner of the TracerProvider lifecycle, the gen_ai.* attribute writers, and the
-deferred scheduler-phase span emitter. The disabled path costs one boolean read.
+deferred scheduler-phase span emitter.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from opentelemetry.sdk.trace.export import (
     ConsoleSpanExporter,
     SimpleSpanProcessor,
 )
-from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
+from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import (
     TraceContextTextMapPropagator,
@@ -82,14 +82,19 @@ def init_tracing(settings: Any, *, use_simple_processor: bool = False) -> None:
     )
     provider = TracerProvider(
         resource=resource,
-        sampler=TraceIdRatioBased(settings.sample_ratio),
+        # A sampled parent decides; the ratio only roots new traces.
+        sampler=ParentBased(root=TraceIdRatioBased(settings.sample_ratio)),
     )
     provider.add_span_processor(processor)
 
     existing = trace.get_tracer_provider()
     if isinstance(existing, TracerProvider):
         existing.shutdown()
-    trace.set_tracer_provider(provider)
+        # set_tracer_provider() is a one-shot latch: a second call is dropped
+        # with a log line, leaving the shut-down provider registered.
+        trace._TRACER_PROVIDER = provider  # noqa: SLF001
+    else:
+        trace.set_tracer_provider(provider)
 
     set_global_textmap(
         CompositePropagator(
@@ -133,10 +138,11 @@ def get_tracer() -> trace.Tracer:
 
 
 def tracing_enabled() -> bool:
-    """Cheap gate: one boolean read from global settings."""
-    from .settings import get_settings
+    """The live setting; False while settings are not initialized."""
+    from .settings import get_settings_if_initialized
 
-    return get_settings().tracing.enabled
+    settings = get_settings_if_initialized()
+    return settings is not None and settings.tracing.enabled
 
 
 def mono_to_wall_ns(anchor_wall_ns: int, anchor_mono: float, mono: float) -> int:

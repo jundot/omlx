@@ -252,6 +252,8 @@ module.exports = async ({ github, context, core }) => {
 
     const reopenedForTldr = pr.state === 'CLOSED';
     if (!reopenedForTldr && !ENTERS_REVIEW_ACTIONS.has(context.payload.action)) return;
+    // A deleted account is reported as a null author, and there is no login to query by.
+    if (!pr.author) return;
     const q = `repo:${owner}/${repo} is:pr is:open draft:false author:${pr.author.login}`;
     const { nodes } = (await github.graphql(OPEN_PRS_BY_AUTHOR_QUERY, { q })).search;
     const others = nodes.filter((n) => n.number !== pr.number).length;

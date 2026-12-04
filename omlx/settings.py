@@ -1501,33 +1501,6 @@ class GlobalSettings:
                 markitdown_pdf_processing_engine.strip() or "markitdown"
             )
 
-        # Tracing settings
-        if tracing_enabled := os.getenv("OMLX_TRACING_ENABLED"):
-            self.tracing.enabled = tracing_enabled.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-        if otlp_endpoint := os.getenv("OMLX_OTLP_ENDPOINT"):
-            self.tracing.otlp_endpoint = otlp_endpoint
-        if otlp_protocol := os.getenv("OMLX_OTLP_PROTOCOL"):
-            self.tracing.otlp_protocol = otlp_protocol
-        if sample_ratio := os.getenv("OMLX_TRACING_SAMPLE_RATIO"):
-            try:
-                self.tracing.sample_ratio = float(sample_ratio)
-            except ValueError:
-                logger.warning(f"Invalid OMLX_TRACING_SAMPLE_RATIO: {sample_ratio}")
-        if capture_content := os.getenv("OMLX_TRACING_CAPTURE_CONTENT"):
-            self.tracing.capture_content = capture_content.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
-        if otlp_headers := os.getenv("OMLX_OTLP_HEADERS"):
-            self.tracing.otlp_headers = otlp_headers
-
     def _apply_cli_overrides(self, args: Any, *, include_api_key: bool = True) -> None:
         """
         Apply CLI argument overrides.
@@ -2234,6 +2207,11 @@ def init_settings(
     global _global_settings
     _global_settings = GlobalSettings.load(base_path=base_path, cli_args=cli_args)
     logger.info(f"Initialized settings with base_path: {_global_settings.base_path}")
+    return _global_settings
+
+
+def get_settings_if_initialized() -> GlobalSettings | None:
+    """The global settings, or None before init_settings()."""
     return _global_settings
 
 
