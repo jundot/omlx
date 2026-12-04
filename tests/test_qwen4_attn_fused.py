@@ -122,7 +122,7 @@ _YARN_CONFIG = dataclasses.replace(
 )
 
 
-def _attention(seed: int, config=_CONFIG):
+def _attention(seed: int, config=_CONFIG, bits: int | None = 6):
     mx.random.seed(seed)
     attn = language.Qwen4ExpAttention(config)
     for _, module in attn.named_modules():
@@ -133,7 +133,10 @@ def _attention(seed: int, config=_CONFIG):
             )
     for norm in (attn.q_norm, attn.k_norm, attn.indexer.q_layernorm, attn.indexer.k_layernorm):
         norm.weight = (mx.random.normal(norm.weight.shape) * 0.1).astype(mx.bfloat16)
-    nn.quantize(attn, group_size=64, bits=6, class_predicate=lambda _, m: isinstance(m, nn.Linear))
+    if bits is not None:
+        nn.quantize(
+            attn, group_size=64, bits=bits, class_predicate=lambda _, m: isinstance(m, nn.Linear)
+        )
     for _, module in attn.named_modules():
         if isinstance(module, nn.QuantizedLinear):
             module.scales = module.scales.astype(mx.bfloat16)
@@ -254,6 +257,15 @@ def test_dense_rows_equal_mlx_path(monkeypatch, context, rows):
     dense = context + rows <= 2043 + 8
     if dense and attn_fused.row_plan(context + 1, context + rows) is not None:
         assert prologues == [rows, rows]
+
+
+@requires_kernels
+@pytest.mark.parametrize("context", [0, 700, 1500])
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_bf16_rows_equal_mlx_path(monkeypatch, context, rows):
+    attn = _attention(seed=3, bits=None)
+    cache = _prefill(attn, context, seed=4)
+    assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11,)) == [rows]
 
 
 # Past the block budget: a decode row (_masked_decode) and a row-exact verify

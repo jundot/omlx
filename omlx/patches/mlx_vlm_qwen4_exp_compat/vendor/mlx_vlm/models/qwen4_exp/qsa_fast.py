@@ -39,6 +39,7 @@ _NATIVE_SCORE_MIN_ROWS = 32
 _NATIVE_TOPK_MIN_ROWS = 8
 # Sparse GQA: gathered SDPA is faster below (NAX: 0.7 vs 1.6 ms, verify width).
 _NATIVE_MAIN_MIN_ROWS = 24
+_SPARSE_GQA_QUERY_HEADS = frozenset({16, 24})
 
 
 def contiguous_causal_query_chunk(key_tokens: int) -> int:
@@ -881,7 +882,7 @@ def _native_sparse_gqa_attention(
     if (
         queries.ndim != 4
         or queries.shape[0] != 1
-        or queries.shape[1] != 24
+        or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
         or queries.shape[-1] != 256
         or keys.ndim != 4
         or values.shape != keys.shape
@@ -949,7 +950,7 @@ def _nax_sparse_gqa_attention(
     if (
         queries.ndim != 4
         or queries.shape[0] != 1
-        or queries.shape[1] != 24
+        or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
         or queries.shape[-1] != 256
         or keys.ndim != 4
         or values.shape != keys.shape
@@ -1220,7 +1221,8 @@ def contiguous_causal_gathered_qsa(
         # to 128 MiB through 64K keys, then preserve the 1,024-row long-context
         # tile (256 MiB at the model's 256K context limit).
         if (
-            queries.shape[1:] == (24, query_tokens, 256)
+            queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
+            and queries.shape[3] == 256
             and keys.shape[1] == 2
             and queries.dtype in {mx.float16, mx.bfloat16}
             and not _NATIVE_QSA_MAIN_DISABLED

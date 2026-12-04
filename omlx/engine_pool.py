@@ -86,6 +86,7 @@ from .model_settings import (
     ced_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    is_qwen4_exp_model_type,
     specprefill_draft,
     validate_ane_prefill,
 )
@@ -899,7 +900,9 @@ class EnginePool:
         # else take the largest percent the forced mmap fits.
         best = largest(lambda pc: fit_size(probe(pc)))
         model_type = (entry.config_model_type or "").replace("-", "_").lower()
-        if best is None and model_type in ("qwen4_exp", "deepseek_v41"):
+        if best is None and (
+            is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41"
+        ):
             mmap = largest(lambda pc: fit_size(probe(pc, True), allow_forced=True))
             if mmap is not None and table_forced(probe(mmap[0])):
                 best = mmap
@@ -947,8 +950,7 @@ class EnginePool:
     ) -> tuple[bool, bool, object | None]:
         """Resolve requested/forced Qwen4 PLE mmap mode for this process."""
 
-        model_type = (entry.config_model_type or "").replace("-", "_").lower()
-        if model_type != "qwen4_exp":
+        if not is_qwen4_exp_model_type(entry.config_model_type):
             return False, False, None
         try:
             from .patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -1355,10 +1357,6 @@ class EnginePool:
         if entry is not None:
             qwen4_offload, _, _ = self._qwen4_ple_offload_status(entry, settings)
             add("qwen4_ple_ssd_offload", qwen4_offload)
-            add(
-                "qwen4_gdn_decode_wide_proj",
-                getattr(settings, "qwen4_gdn_decode_wide_proj", False),
-            )
             v41_offload, _, _ = self._deepseek_v41_engram_offload_status(
                 entry, settings
             )
@@ -2939,10 +2937,8 @@ class EnginePool:
                 runtime_settings,
             )
             ngram_admission_ceiling = None
-            if (entry.config_model_type or "").replace("-", "_").lower() in {
-                "qwen4_exp",
-                "deepseek_v41",
-            }:
+            model_type = (entry.config_model_type or "").replace("-", "_").lower()
+            if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
                 candidate = self._current_ceiling()
                 if candidate <= 0:
                     candidate = self._fallback_admission_ceiling()

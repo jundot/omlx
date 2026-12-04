@@ -167,8 +167,8 @@ def sparse_gqa_attention(
     The narrow native ABI consumes 512 chronological uint32 block IDs directly,
     expands each to four tokens, appends the causal tail in-kernel, and
     keeps QK scores, online softmax state, and the weighted output in fp32.
-    It supports only Qwen3.8-Flash-Next's batch-one ``24q/2kv/D256`` geometry;
-    callers own the portable gathered fallback for every other shape.
+    It supports the batch-one ``16q/2kv/D256`` and ``24q/2kv/D256`` Qwen4
+    geometries; callers own the portable gathered fallback for every other shape.
     """
 
     if _ext is None or not hasattr(_ext, "sparse_gqa_attention"):

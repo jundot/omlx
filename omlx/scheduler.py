@@ -70,6 +70,7 @@ from .exceptions import (
     is_cache_corruption_error,
 )
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
+from .model_settings import is_qwen4_exp_model_type
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -3654,7 +3655,7 @@ class Scheduler:
             # Wider chunks feed the Qwen3.5 MoE expert GEMMs more rows. Dense
             # Qwen3.5 gains under 2% and keeps the default chunk and block.
             is_qwen35_moe = model_type.startswith("qwen3_5_moe")
-            is_qwen4 = model_type.startswith("qwen4_exp")
+            is_qwen4 = is_qwen4_exp_model_type(model_type)
             if is_qwen4:
                 from .custom_kernels.attention import fast
 
@@ -3720,7 +3721,7 @@ class Scheduler:
                 model_type = str(
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
-            if not model_type.startswith("qwen4_exp"):
+            if not is_qwen4_exp_model_type(model_type):
                 return 0
             from .custom_kernels.attention import fast
             from .custom_kernels.nax import is_nax_available

@@ -14,6 +14,7 @@ _SUPPORTED_TYPES = frozenset(
         "deepseek_v41",
         "deepseek_v4",
         "qwen4_exp",
+        "qwen4_moe",
         "qwen3_5_moe",
         "gemma4",
         "olmoe",
@@ -120,7 +121,7 @@ def _inspect(path, signature):
         if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid"):
             parent = f"model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
-        elif kind in ("qwen4_exp", "qwen3_5_moe", "minicpmv4_7"):
+        elif kind in ("qwen4_exp", "qwen4_moe", "qwen3_5_moe", "minicpmv4_7"):
             parent = f"language_model.model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind == "deepseek_v4":
