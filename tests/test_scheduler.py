@@ -4331,7 +4331,7 @@ class TestSchedulerBoundarySnapshots:
         scheduler._boundary_snapshot_required = True
 
         mock_layer_cache = MagicMock()
-        type(mock_layer_cache).__name__ = "BatchArraysCache"
+        type(mock_layer_cache).__name__ = "ArraysCache"
         mock_layer_cache.offset = 6
 
         scheduler.batch_generator = MagicMock()
@@ -4366,7 +4366,7 @@ class TestSchedulerBoundarySnapshots:
         scheduler._boundary_snapshot_required = True
 
         mock_layer_cache = MagicMock()
-        type(mock_layer_cache).__name__ = "BatchArraysCache"
+        type(mock_layer_cache).__name__ = "ArraysCache"
         mock_layer_cache.offset = 8
 
         scheduler.batch_generator = MagicMock()
@@ -4398,7 +4398,7 @@ class TestSchedulerBoundarySnapshots:
         scheduler._boundary_snapshot_required = True
 
         mock_layer_cache = MagicMock()
-        type(mock_layer_cache).__name__ = "BatchArraysCache"
+        type(mock_layer_cache).__name__ = "ArraysCache"
         mock_layer_cache.offset = 5  # finish token was never fed back
 
         scheduler.batch_generator = MagicMock()
@@ -4429,7 +4429,7 @@ class TestSchedulerBoundarySnapshots:
         scheduler._boundary_snapshot_required = True
 
         mock_layer_cache = MagicMock()
-        type(mock_layer_cache).__name__ = "BatchArraysCache"
+        type(mock_layer_cache).__name__ = "ArraysCache"
         mock_layer_cache.offset = 7  # cache ran ahead of the emitted count
 
         scheduler.batch_generator = MagicMock()
