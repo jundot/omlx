@@ -315,3 +315,28 @@ def test_dense_verify_rows_equal_serial_decode_steps(shared_prefill, context, ro
     assert _bit_equal(verified, serial)
     for got, want in zip(verified_state, serial_state):
         assert _bit_equal(got, want)
+
+
+# Production fast path (no monkeypatch on aligned_row_mask): exercises fused
+# score+select or batched 4-D scores + multi-row radix-select + multi-row
+# masked SDPA across block boundaries (2062) and partition boundaries
+# (8190 on 's', 16382 on 'd').
+@pytest.mark.parametrize(
+    "context,rows",
+    [(2062, 3), (2062, 4), (2062, 8), (8190, 4), (16382, 4)],
+)
+def test_masked_verify_fast_multi_row_matches_serial(shared_prefill, context, rows):
+    attn, cache = shared_prefill(context)
+    mx.random.seed(41 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+
+    verified = _verify(attn, cache, x)
+    verified_state = _state(cache)
+    cache.trim(rows)
+
+    serial = _serial(attn, cache, x)
+    serial_state = _state(cache)
+
+    assert _bit_equal(verified, serial)
+    for got, want in zip(verified_state, serial_state):
+        assert _bit_equal(got, want)
