@@ -1073,6 +1073,10 @@ private struct UploadModalView: View {
                         Text(vm.uploadNamespace.isEmpty ? "<namespace>/" : "\(vm.uploadNamespace)/")
                             .font(.omlxMono(11.5))
                             .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                            .frame(maxWidth: 120, alignment: .trailing)
+                            .fixedSize()
                         TextInput(
                             text: $repoName,
                             placeholder: "model-id",
