@@ -110,6 +110,7 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
+from .api.grammar import compile_qwen4_grammar
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -5248,9 +5249,7 @@ async def create_chat_completion(
             structured_outputs is not None or response_format
         ):
             await engine.start()
-            reasoning_parser = _grammar_reasoning_parser(
-                engine, reasoning_parser, merged_ct_kwargs
-            )
+            reasoning_parser = _grammar_reasoning_parser(engine, reasoning_parser)
         compiled_grammar = (
             None
             if native_response_format is not None
@@ -5933,9 +5932,7 @@ def _end_harmony_final_on_stop(tag_dict: dict) -> None:
             tag["end"] = ""
 
 
-def _grammar_reasoning_parser(
-    engine, reasoning_parser: str | None, chat_template_kwargs: dict | None = None
-) -> str | None:
+def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | None:
     """Return the structural tag parser for a grammar-constrained request."""
     # gpt-oss output always goes through the Harmony parser, which needs the
     # channel headers that a bare grammar would mask.
@@ -5944,9 +5941,7 @@ def _grammar_reasoning_parser(
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
-        if (chat_template_kwargs or {}).get("reasoning_effort") == "off":
-            return None
-        return "qwen_3_5"
+        return "qwen4"
     return reasoning_parser
 
 
@@ -5965,6 +5960,16 @@ def _compile_with_structural_tag(
     import xgrammar as xgr
 
     ct_kwargs = chat_template_kwargs or {}
+    if reasoning_parser == "qwen4":
+        return compile_qwen4_grammar(
+            compiler,
+            fmt,
+            thinking=(
+                ct_kwargs.get("enable_thinking") is not False
+                and ct_kwargs.get("reasoning_effort") != "off"
+            ),
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
@@ -8939,7 +8944,7 @@ async def create_response(
                 if native_response_format is None:
                     await engine.start()
                     reasoning_parser = _grammar_reasoning_parser(
-                        engine, reasoning_parser, merged_ct_kwargs
+                        engine, reasoning_parser
                     )
                     rf = ResponseFormat(**response_format)
                     compiled_grammar = _compile_grammar_for_request(

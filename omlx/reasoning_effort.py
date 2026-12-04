@@ -83,15 +83,15 @@ def apply_chat_template_with_reasoning_effort_fallback(
     messages: Any,
     template_kwargs: dict[str, Any],
     *,
-    is_harmony: bool = False,
+    model_type: str | None = None,
 ) -> Any:
-    """Render with one alias retry, then the template's native default."""
+    """Render with model-specific native validation or compatible effort aliases."""
     original_kwargs = dict(template_kwargs)
-    if "reasoning_effort" not in original_kwargs:
+    if model_type == "qwen4_moe" or "reasoning_effort" not in original_kwargs:
         return target.apply_chat_template(messages, **original_kwargs)
 
     original_value = original_kwargs["reasoning_effort"]
-    if is_harmony:
+    if model_type == "gpt_oss":
         mapped = _harmony_effort(original_value)
         if mapped is None:
             original_kwargs.pop("reasoning_effort", None)
