@@ -35,6 +35,7 @@ import mlx.core as mx
 from .paged_ssd_cache import (
     _extract_tensor_bytes,
     _fsync_parent_dir,
+    _safetensors_header,
     _unique_tmp_path,
     _write_safetensors_no_mx,
 )
@@ -85,34 +86,54 @@ class _VisionSSDDirectory:
         self.generation = 0
         self.total_size = 0
         self.pending: set[str] = set()
+        self.unreclaimed: dict[Path, int] = {}
 
+    def is_expired(self, entry: VisionFeatureSSDEntry, now: float) -> bool:
+        return self.ttl_seconds > 0 and now - entry.last_access >= self.ttl_seconds
+
+    def lookup(self, key: str, now: float) -> VisionFeatureSSDEntry | None:
+        entry = self.index.get(key)
+        if entry is not None and self.is_expired(entry, now):
+            self.remove(key, "expired")
+            return None
+        return entry
+
+    def discard_file(self, path: Path, action: str, size_hint: int = 0) -> None:
+        previous_size = self.unreclaimed.pop(path, 0)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = previous_size or size_hint
+            self.unreclaimed[path] = size
+            self.total_size += size - previous_size
+            logger.warning("Failed to %s vision cache file %s: %s", action, path, exc)
+        else:
+            self.total_size -= previous_size
 
     def remove(self, key: str, reason: str) -> None:
         entry = self.index.pop(key)
         self.total_size -= entry.file_size
-        try:
-            entry.file_path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning(
-                "Failed to remove %s vision cache file %s: %s",
-                reason,
-                entry.file_path,
-                exc,
-            )
+        self.discard_file(entry.file_path, f"remove {reason}", entry.file_size)
 
-    def evict(self, incoming_size: int = 0) -> None:
+    def evict(self, incoming_size: int = 0) -> bool:
+        if self.total_size + incoming_size > self.max_size_bytes:
+            for path in tuple(self.unreclaimed):
+                self.discard_file(path, "remove unusable")
+                if self.total_size + incoming_size <= self.max_size_bytes:
+                    break
         now = time.time()
         while self.index:
             key, oldest = next(iter(self.index.items()))
-            if (
-                self.ttl_seconds
-                and now - oldest.last_access >= self.ttl_seconds
-            ):
+            if self.is_expired(oldest, now):
                 self.remove(key, "expired")
             elif self.total_size + incoming_size > self.max_size_bytes:
                 self.remove(key, "evicted")
             else:
                 break
+        return self.total_size + incoming_size <= self.max_size_bytes
 
 
 _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _VisionSSDDirectory] = (
@@ -149,6 +170,7 @@ def configure_vision_ssd_directory(
                 _clear_vision_ssd_files(cache_dir)
                 store.generation += 1
                 store.index.clear()
+                store.unreclaimed.clear()
                 store.total_size = 0
             store.max_size_bytes = max_size_bytes
             store.ttl_seconds = ttl_seconds
@@ -253,7 +275,7 @@ class VisionFeatureSSDCache:
             if features is not None:
                 # Promote to memory cache
                 with self._ssd.lock:
-                    entry = self._ssd.index.get(key)
+                    entry = self._ssd.lookup(key, time.time())
                     grid = entry.grid if entry is not None else None
                 with self._memory_lock:
                     resident = self._memory_put(key, features)
@@ -315,7 +337,7 @@ class VisionFeatureSSDCache:
             return grid
         if self._ssd is not None:
             with self._ssd.lock:
-                entry = self._ssd.index.get(key)
+                entry = self._ssd.lookup(key, time.time())
                 return entry.grid if entry is not None else None
         return None
 
@@ -458,25 +480,21 @@ class VisionFeatureSSDCache:
                 self._ssd.pending.discard(key)
 
     def _touch_ssd(self, key: str) -> bool:
-        entry = self._ssd.index.get(key)
+        now = time.time()
+        entry = self._ssd.lookup(key, now)
         if entry is None:
             return False
-        now = time.time()
-        if self._ssd.ttl_seconds and now - entry.last_access >= self._ssd.ttl_seconds:
-            self._ssd.remove(key, "expired")
+        try:
+            os.utime(entry.file_path, (now, now))
+        except FileNotFoundError:
+            self._ssd.remove(key, "missing")
             return False
-        if self._ssd.ttl_seconds:
-            try:
-                os.utime(entry.file_path, (now, now))
-            except FileNotFoundError:
-                self._ssd.remove(key, "missing")
-                return False
-            except OSError as exc:
-                logger.warning(
-                    "Failed to update vision cache access time for %s: %s",
-                    entry.file_path,
-                    exc,
-                )
+        except OSError as exc:
+            logger.warning(
+                "Failed to update vision cache access time for %s: %s",
+                entry.file_path,
+                exc,
+            )
         entry.last_access = now
         self._ssd.index.move_to_end(key)
         return True
@@ -491,14 +509,8 @@ class VisionFeatureSSDCache:
             mx.array (or list[mx.array]) if found, None otherwise.
         """
         with self._ssd.lock:
-            entry = self._ssd.index.get(key)
+            entry = self._ssd.lookup(key, time.time())
             if entry is None:
-                return None
-            if (
-                self._ssd.ttl_seconds
-                and time.time() - entry.last_access >= self._ssd.ttl_seconds
-            ):
-                self._ssd.remove(key, "expired")
                 return None
             file_path = entry.file_path
             num_tensors = entry.num_tensors
@@ -556,23 +568,38 @@ class VisionFeatureSSDCache:
 
         for subdir_char in _SUBDIR_CHARS:
             subdir_path = self._cache_dir / subdir_char
-            if not subdir_path.exists():
+            if subdir_path.is_symlink() or not subdir_path.is_dir():
                 continue
 
             for file_path in subdir_path.glob("*.safetensors"):
+                digest, temporary, _ = file_path.stem.partition("_tmp")
+                if (
+                    len(digest) != 64
+                    or digest[0] != subdir_char
+                    or any(char not in _SUBDIR_CHARS for char in digest)
+                ):
+                    continue
                 scanned += 1
+                size = 0
                 try:
+                    file_stat = file_path.stat()
+                    size = file_stat.st_size
+                    if temporary:
+                        self._ssd.discard_file(file_path, "clean up", size)
+                        continue
                     _, metadata = mx.load(str(file_path), return_metadata=True)
                     image_hash = metadata.get("image_hash", "")
                     model_name = metadata.get("model_name", "")
                     num_tensors = int(metadata.get("num_tensors", "1"))
-
-                    if not image_hash or not model_name:
-                        errors += 1
-                        continue
-
                     key = _composite_key(model_name, image_hash)
-                    file_stat = file_path.stat()
+                    if (
+                        not image_hash
+                        or not model_name
+                        or self._file_path_for_key(key) != file_path
+                    ):
+                        raise ValueError(
+                            "vision cache file name does not match its metadata"
+                        )
 
                     grid = None
                     grid_raw = metadata.get("grid_thw")
@@ -602,8 +629,11 @@ class VisionFeatureSSDCache:
                     self._ssd.total_size += file_stat.st_size
                     indexed += 1
 
-                except Exception as e:
-                    logger.debug("Failed to read vision cache file %s: %s", file_path, e)
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed to read vision cache file %s: %s", file_path, exc
+                    )
+                    self._ssd.discard_file(file_path, "remove unusable", size)
                     errors += 1
 
         self._ssd.index = OrderedDict(
@@ -640,10 +670,12 @@ class VisionFeatureSSDCache:
             temp_path = None
             with self._ssd.writer_lock:
                 try:
+                    _, file_size = _safetensors_header(tensors_raw, metadata)
                     with self._ssd.lock:
                         if (
                             generation != self._ssd.generation
-                            or not self._ssd.max_size_bytes
+                            or file_size > self._ssd.max_size_bytes
+                            or not self._ssd.evict(file_size)
                         ):
                             continue
                     file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -651,18 +683,17 @@ class VisionFeatureSSDCache:
                     actual_size = _write_safetensors_no_mx(
                         str(temp_path), tensors_raw, metadata
                     )
+
                     with self._ssd.lock:
-                        if actual_size > self._ssd.max_size_bytes:
-                            temp_path.unlink()
-                            continue
-                        self._ssd.evict(actual_size)
                         now = time.time()
                         os.utime(temp_path, (now, now))
                         os.replace(temp_path, file_path)
                         entry.file_size = actual_size
                         entry.last_access = now
                         self._ssd.index[key] = entry
-                        self._ssd.total_size += actual_size
+                        self._ssd.total_size += actual_size - self._ssd.unreclaimed.pop(
+                            file_path, 0
+                        )
                     _fsync_parent_dir(file_path)
                 except OSError as exc:
                     if exc.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -670,16 +701,13 @@ class VisionFeatureSSDCache:
                     else:
                         logger.warning("Vision cache background write failed: %s", exc)
                     self._stats["errors"] += 1
-                    for path in (temp_path, file_path):
-                        if path is not None:
-                            try:
-                                path.unlink(missing_ok=True)
-                            except OSError as unlink_error:
-                                logger.warning(
-                                    "Failed to clean up vision cache file %s: %s",
-                                    path,
-                                    unlink_error,
-                                )
+                    with self._ssd.lock:
+                        if key in self._ssd.index:
+                            self._ssd.remove(key, "unusable")
+                        else:
+                            self._ssd.discard_file(file_path, "clean up")
+                        if temp_path is not None:
+                            self._ssd.discard_file(temp_path, "clean up")
                 finally:
                     with self._ssd.lock:
                         self._ssd.pending.discard(key)

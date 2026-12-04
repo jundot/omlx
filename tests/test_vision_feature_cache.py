@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for VisionFeatureSSDCache (memory LRU + SSD persistence)."""
 
+import errno
 import logging
 import os
+import shutil
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -305,14 +307,23 @@ class TestSSDCache:
             features = mx.ones((32,))
             a.put("a" * 64, "model-a", features)
             assert _wait_until(lambda: _write_finished(a, "a" * 64, "model-a"))
-            b.put("b" * 64, "model-b", features)
-            assert _wait_until(lambda: _write_finished(b, "b" * 64, "model-b"))
+            old = a._file_path_for_key(_composite_key("model-a", "a" * 64))
+            write = vfc_mod._write_safetensors_no_mx
+
+            def write_with_space_limit(*args):
+                if old.exists():
+                    raise OSError(errno.ENOSPC, "one committed cache file fits")
+                return write(*args)
+
+            with patch.object(
+                vfc_mod, "_write_safetensors_no_mx", write_with_space_limit
+            ):
+                b.put("b" * 64, "model-b", features)
+                assert _wait_until(lambda: _write_finished(b, "b" * 64, "model-b"))
             files = list(tmp_cache_dir.rglob("*.safetensors"))
             assert len(files) == 1
             assert files[0].stat().st_size <= 500
-            assert not a._file_path_for_key(
-                _composite_key("model-a", "a" * 64)
-            ).exists()
+            assert not old.exists()
         finally:
             a.close()
             b.close()
@@ -326,6 +337,34 @@ class TestSSDCache:
             assert not list(tmp_cache_dir.rglob("*.safetensors"))
         finally:
             reopened.close()
+
+    def test_restart_keeps_recent_hit_and_discards_duplicate_temp(self, tmp_cache_dir):
+        initial = VisionFeatureSSDCache(cache_dir=tmp_cache_dir)
+        features = mx.ones((4, 8))
+        initial.put("first", "model", features)
+        initial.put("other", "model", features)
+        initial.close()
+        first = initial._file_path_for_key(_composite_key("model", "first"))
+        other = initial._file_path_for_key(_composite_key("model", "other"))
+        os.utime(first, (100, 100))
+        os.utime(other, (110, 110))
+        with patch.object(vfc_mod, "time", SimpleNamespace(time=lambda: 120)):
+            cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir)
+            try:
+                assert cache.get("first", "model") is not None
+            finally:
+                cache.close()
+
+        shutil.copyfile(
+            first, first.with_name(f"{first.stem}_tmp_deadbeef.safetensors")
+        )
+        cache = VisionFeatureSSDCache(
+            cache_dir=tmp_cache_dir, max_size_bytes=first.stat().st_size
+        )
+        try:
+            assert list(tmp_cache_dir.rglob("*.safetensors")) == [first]
+        finally:
+            cache.close()
 
     def test_idle_ttl_persists_ram_hit_and_expires_after_restart(self, tmp_cache_dir):
         features = mx.ones((4, 8))
@@ -396,7 +435,7 @@ class TestSSDCache:
         assert not file_path.exists()
 
     @pytest.mark.parametrize("operation", ["evict", "load"])
-    def test_cleanup_unlink_failure(self, ssd_cache, caplog, operation):
+    def test_cleanup_unlink_failure(self, ssd_cache, tmp_cache_dir, caplog, operation):
         key = _composite_key("model", "image")
         ssd_cache.put("image", "model", mx.ones((2, 2)))
         assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
@@ -416,8 +455,15 @@ class TestSSDCache:
                 assert ssd_cache.get("image", "model") is None
                 message = "Failed to remove unusable vision cache file"
 
+            if operation == "evict":
+                with ssd_cache._ssd.lock:
+                    ssd_cache._ssd.max_size_bytes = file_path.stat().st_size + 64
+                ssd_cache.put("other", "model", mx.ones((2, 2)))
+                assert _wait_until(lambda: _write_finished(ssd_cache, "other", "model"))
+                assert list(tmp_cache_dir.rglob("*.safetensors")) == [file_path]
+
         assert key not in ssd_cache._ssd.index
-        assert ssd_cache._ssd.total_size == 0
+        assert ssd_cache._ssd.total_size == file_path.stat().st_size
         assert file_path.exists()
         assert any(
             r.levelno == logging.WARNING
@@ -444,12 +490,14 @@ class TestSSDCache:
             assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
 
         assert key not in ssd_cache._ssd.index
-        assert ssd_cache._ssd.total_size == 0
         # Temp names carry a per-writer suffix.
         leftover_tmps = list(
             file_path.parent.glob(f"{file_path.stem}_tmp*.safetensors")
         )
         assert leftover_tmps, "failed write should leave its temp file behind"
+        assert ssd_cache._ssd.total_size == sum(
+            path.stat().st_size for path in (file_path, *leftover_tmps)
+        )
         for path in (file_path, *leftover_tmps):
             assert path.exists()
             assert any(

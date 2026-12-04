@@ -1369,6 +1369,53 @@ def test_vision_ssd_settings_update_runtime(tmp_path):
     assert (kv_dir / "cache.safetensors").read_bytes() == b"cached"
 
 
+@pytest.mark.asyncio
+async def test_concurrent_vision_ssd_settings_preserve_both_updates(tmp_path):
+    gs = GlobalSettings(base_path=tmp_path)
+    pool = MagicMock()
+    pool._scheduler_config = gs.to_scheduler_config()
+    zero_started, release_zero = threading.Event(), threading.Event()
+    ttl_started = asyncio.Event()
+    applied = []
+
+    def configure(path, size, ttl):
+        applied.append((size, ttl))
+        if (size, ttl) == (0, 0):
+            zero_started.set()
+            assert release_zero.wait(5)
+
+    async def save_ttl():
+        ttl_started.set()
+        return await admin_routes.update_global_settings(
+            GlobalSettingsRequest(vision_ssd_cache_ttl_seconds=120), is_admin=True
+        )
+
+    with (
+        _patched_global_settings(gs),
+        patch.object(_server_state, "engine_pool", pool),
+        patch.object(admin_routes, "_vision_cache_settings_lock", asyncio.Lock()),
+        patch.object(admin_routes, "configure_vision_ssd_directory", configure),
+    ):
+        zero = asyncio.create_task(
+            admin_routes.update_global_settings(
+                GlobalSettingsRequest(vision_ssd_cache_max_size="0"), is_admin=True
+            )
+        )
+        try:
+            assert await asyncio.to_thread(zero_started.wait, 5)
+            ttl = asyncio.create_task(save_ttl())
+            await asyncio.wait_for(ttl_started.wait(), 5)
+        finally:
+            release_zero.set()
+        results = await asyncio.gather(zero, ttl)
+
+    assert all(result["success"] for result in results)
+    assert applied == [(0, 0), (0, 120)]
+    assert gs.cache.vision_ssd_cache_max_size == "0"
+    assert gs.cache.vision_ssd_cache_ttl_seconds == 120
+    assert pool._scheduler_config.vision_ssd_cache_max_size == 0
+
+
 @pytest.mark.parametrize("alias, split", [("ssd", True), ("hot", False)])
 def test_gdn_storage_alias_only_rebuilds_on_policy_change(alias, split):
     gs = GlobalSettings()

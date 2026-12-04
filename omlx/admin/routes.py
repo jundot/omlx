@@ -1801,6 +1801,7 @@ _hf_uploader = None
 
 # One save at a time: _save_data writes through a pid-named temp file.
 _settings_save_lock = asyncio.Lock()
+_vision_cache_settings_lock = asyncio.Lock()
 
 
 async def _save_global_settings_async(global_settings) -> None:
@@ -6001,47 +6002,54 @@ async def update_global_settings(
         else:
             os.environ.pop("OMLX_QWEN35_ANE_COMPILE_CACHE", None)
 
-    cache = global_settings.cache
-    vision_size = (
-        cache.vision_ssd_cache_max_size
-        if request.vision_ssd_cache_max_size is None
-        else request.vision_ssd_cache_max_size
-    )
-    vision_ttl = (
-        cache.vision_ssd_cache_ttl_seconds
-        if request.vision_ssd_cache_ttl_seconds is None
-        else request.vision_ssd_cache_ttl_seconds
-    )
     if (
-        vision_size != cache.vision_ssd_cache_max_size
-        or vision_ttl != cache.vision_ssd_cache_ttl_seconds
+        request.vision_ssd_cache_max_size is not None
+        or request.vision_ssd_cache_ttl_seconds is not None
     ):
-        vision_limit = parse_size(vision_size)
-        pool = _get_engine_pool()
-        if pool is not None:
-            pool._scheduler_config.vision_ssd_cache_max_size = vision_limit
-            pool._scheduler_config.vision_ssd_cache_ttl_seconds = vision_ttl
-        try:
-            await asyncio.to_thread(
-                configure_vision_ssd_directory,
-                cache.get_ssd_cache_dir(global_settings.base_path) / "vision_features",
-                vision_limit,
-                vision_ttl,
+        async with _vision_cache_settings_lock:
+            cache = global_settings.cache
+            vision_size = (
+                cache.vision_ssd_cache_max_size
+                if request.vision_ssd_cache_max_size is None
+                else request.vision_ssd_cache_max_size
             )
-        except OSError as exc:
-            if pool is not None:
-                pool._scheduler_config.vision_ssd_cache_max_size = parse_size(
-                    cache.vision_ssd_cache_max_size
-                )
-                pool._scheduler_config.vision_ssd_cache_ttl_seconds = (
-                    cache.vision_ssd_cache_ttl_seconds
-                )
-            raise HTTPException(
-                status_code=503, detail=f"Unable to update vision SSD cache: {exc}"
-            ) from exc
-        cache.vision_ssd_cache_max_size = vision_size
-        cache.vision_ssd_cache_ttl_seconds = vision_ttl
-        runtime_applied.append("cache")
+            vision_ttl = (
+                cache.vision_ssd_cache_ttl_seconds
+                if request.vision_ssd_cache_ttl_seconds is None
+                else request.vision_ssd_cache_ttl_seconds
+            )
+            if (
+                vision_size != cache.vision_ssd_cache_max_size
+                or vision_ttl != cache.vision_ssd_cache_ttl_seconds
+            ):
+                vision_limit = parse_size(vision_size)
+                pool = _get_engine_pool()
+                if pool is not None:
+                    pool._scheduler_config.vision_ssd_cache_max_size = vision_limit
+                    pool._scheduler_config.vision_ssd_cache_ttl_seconds = vision_ttl
+                try:
+                    await asyncio.to_thread(
+                        configure_vision_ssd_directory,
+                        cache.get_ssd_cache_dir(global_settings.base_path)
+                        / "vision_features",
+                        vision_limit,
+                        vision_ttl,
+                    )
+                except OSError as exc:
+                    if pool is not None:
+                        pool._scheduler_config.vision_ssd_cache_max_size = parse_size(
+                            cache.vision_ssd_cache_max_size
+                        )
+                        pool._scheduler_config.vision_ssd_cache_ttl_seconds = (
+                            cache.vision_ssd_cache_ttl_seconds
+                        )
+                    raise HTTPException(
+                        status_code=503,
+                        detail=f"Unable to update vision SSD cache: {exc}",
+                    ) from exc
+                cache.vision_ssd_cache_max_size = vision_size
+                cache.vision_ssd_cache_ttl_seconds = vision_ttl
+                runtime_applied.append("cache")
 
     if cache_changed:
         success, msg = await _apply_cache_settings_runtime(

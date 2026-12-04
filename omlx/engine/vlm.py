@@ -2536,10 +2536,7 @@ class VLMBatchedEngine(BaseEngine):
         vision_ssd_dir = None
         if not self.is_diffusion_model:
             config = self._scheduler_config or SchedulerConfig()
-            if (
-                config.paged_ssd_cache_dir
-                and not config.hot_cache_only
-            ):
+            if config.paged_ssd_cache_dir and not config.hot_cache_only:
                 vision_ssd_dir = Path(config.paged_ssd_cache_dir) / "vision_features"
             self._vision_cache = VisionFeatureSSDCache(
                 cache_dir=vision_ssd_dir,
@@ -2552,7 +2549,11 @@ class VLMBatchedEngine(BaseEngine):
             )
             logger.info(
                 "Vision feature cache enabled (SSD: %s)",
-                vision_ssd_dir or "disabled",
+                (
+                    vision_ssd_dir
+                    if vision_ssd_dir is not None and config.vision_ssd_cache_max_size
+                    else "disabled"
+                ),
             )
         else:
             self._vision_cache = None
