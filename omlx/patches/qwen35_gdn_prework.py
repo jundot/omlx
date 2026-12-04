@@ -1651,11 +1651,15 @@ _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3),
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
 
 
-def _qwen4_verify_in_tile(rows):
+def _qwen4_verify_in_tile(rows, wide_m5_pro=False):
+    if rows == 16 and wide_m5_pro:
+        return 4, 4
     return _QWEN4_VERIFY_IN_TILES.get(rows) or _qwen4_verify_in_geometry(rows)
 
 
-def _qwen4_verify_out_tile(rows):
+def _qwen4_verify_out_tile(rows, wide_m5_pro=False):
+    if rows == 16 and wide_m5_pro:
+        return 4, 4
     return _QWEN4_VERIFY_OUT_TILES.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
@@ -1687,6 +1691,14 @@ def _build_qwen4_verify_plan(module):
         if not isinstance(out, nn.QuantizedLinear):
             return None
         weights, scales, biases, _, group_size, bits, mode = fused
+        wide_m5_pro = (
+            module.hidden_size == 2048
+            and module.value_dim == 4096
+            and dtype == mx.bfloat16
+            and bits == out.bits == 8
+            and group_size == out.group_size == 64
+            and mx.device_info().get("device_name") == "Apple M5 Pro"
+        )
         in_rows = rows_qmv(
             weights,
             scales,
@@ -1695,7 +1707,7 @@ def _build_qwen4_verify_plan(module):
             group_size,
             mode,
             dtype,
-            _qwen4_verify_in_tile,
+            functools.partial(_qwen4_verify_in_tile, wide_m5_pro=wide_m5_pro),
             unrolled=True,
         )
         out_rows = rows_qmv(
@@ -1706,7 +1718,7 @@ def _build_qwen4_verify_plan(module):
             out.group_size,
             out.mode,
             dtype,
-            _qwen4_verify_out_tile,
+            functools.partial(_qwen4_verify_out_tile, wide_m5_pro=wide_m5_pro),
             unrolled=True,
         )
         if in_rows is None or out_rows is None:

@@ -1597,6 +1597,26 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_m5_pro_wide_verify_matches_serial(qwen4_verify, monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache
+
+    dtype = mx.bfloat16
+    monkeypatch.setattr(mx, "device_info", lambda: {"device_name": "Apple M5 Pro"})
+    module = _real_qwen4_decode_module(((8, 64),) * 4, 5, dtype, 2048, 32)
+    module.out_proj = _random_projection(4096, 2048, 8, 64, dtype)
+    inputs, conv, state = _verify_inputs(16, 5, dtype, 2048, 32)
+
+    serial = ArraysCache(size=2)
+    serial[0], serial[1] = conv, state
+    expected = [module(inputs[:, i : i + 1], cache=serial) for i in range(16)]
+    output, cache, transaction = _verify_block(module, inputs, conv, state)
+    assert qwen4_verify == [16]
+    assert _same(output, mx.concatenate(expected, axis=1))
+    assert _same(cache[0], serial[0]) and _same(cache[1], serial[1])
+    transaction.abort()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
     "dtype,signatures,rows",
     [
