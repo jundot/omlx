@@ -29,11 +29,15 @@ struct ModelCardTarget: Identifiable, Equatable, Sendable {
     let source: ModelCardSource
     /// Tab the sheet opens on; a download opens on Files to pick them.
     var startTab: ModelCardTab = .card
+    var checkpoint: String?
 
     /// `.sheet(item:)` uses this to decide when to re-present. Composing
     /// source into the id means switching HF↔MS for the same string
     /// re-fires the sheet's `.task(id:)` and refetches.
-    var id: String { "\(source.rawValue):\(repoId)" }
+    var id: String {
+        let repo = "\(source.rawValue):\(repoId)"
+        return checkpoint.map { "\(repo):\($0)" } ?? repo
+    }
 }
 
 enum ModelCardSource: String, Sendable, Equatable {
@@ -399,6 +403,15 @@ struct ModelCardSheet: View {
                         .toggleStyle(.checkbox)
                         .disabled(checkpoint.files.isEmpty)
                     }
+                    let ggufFiles = files.filter { ["gguf", "mmproj", "imatrix"].contains($0.kind ?? "") }
+                    if !ggufFiles.isEmpty {
+                        Text(ggufFilesHint)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                    ForEach(ggufFiles) { file in
+                        fileRow(file, files: ggufFiles)
+                    }
                 }
                 .padding(20)
             }
@@ -635,7 +648,10 @@ struct ModelCardSheet: View {
     private func hfDownloadButtons(dto: ModelCardDTO) -> some View {
         let picked = selectedFiles(dto)
         let pickedSize = picked.reduce(Int64(0)) { $0 + $1.size }
-        let update = Set(dto.updateFiles ?? [])
+        let updateFiles = dto.updateFiles ?? []
+        let update = Set(target.checkpoint.map { checkpoint in
+            updateFiles.filter { $0.hasPrefix(checkpoint + "/") }
+        } ?? updateFiles)
         let updateSize = (dto.files ?? [])
             .filter { update.contains($0.name) }
             .reduce(Int64(0)) { $0 + $1.size }

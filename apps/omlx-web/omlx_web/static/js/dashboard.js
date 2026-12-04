@@ -8386,7 +8386,8 @@
 
             hfUpdateFor(model) {
                 if (!model.repo_id || (!model.checkpoint && !this.isModelDownloaded(model.repo_id))) return null;
-                return this.hfUpdates[model.repo_id.toLowerCase()];
+                const update = this.hfUpdates[model.repo_id.toLowerCase()];
+                return model.checkpoint ? update?.checkpoints?.[model.checkpoint] : update;
             },
 
             async checkHFUpdates() {
@@ -9528,7 +9529,7 @@
             },
 
             // Model detail modal
-            async openModelDetail(repoId, tab = 'card') {
+            async openModelDetail(repoId, tab = 'card', checkpoint = null) {
                 this.hfModelDetailLoading = true;
                 this.hfModelDetail = null;
                 this.hfDetailTab = tab;
@@ -9551,7 +9552,12 @@
                     const headers = this.hfToken ? { 'X-HF-Token': this.hfToken } : {};
                     const response = await fetch(`/admin/api/hf/model-info?${params}`, { headers, signal: controller.signal });
                     if (response.ok) {
-                        this.hfModelDetail = await response.json();
+                        const detail = await response.json();
+                        if (checkpoint) {
+                            detail.update_files = (detail.update_files || [])
+                                .filter(name => name.startsWith(checkpoint + '/'));
+                        }
+                        this.hfModelDetail = detail;
                         this.resetHfSelection();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
@@ -9583,6 +9589,13 @@
                     if ((file.preselected || file.outdated) && !file.local) picked[file.name] = true;
                 }
                 this.hfSelectedFiles = picked;
+            },
+
+            hfFilePickerRows() {
+                const detail = this.hfModelDetail;
+                const files = detail?.files || [];
+                if (!detail?.checkpoints?.length) return files;
+                return files.filter(file => ['gguf', 'mmproj', 'imatrix'].includes(file.kind));
             },
 
             isHfFileLocked(file) {

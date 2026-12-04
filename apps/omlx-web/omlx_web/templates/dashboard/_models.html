@@ -151,7 +151,7 @@
                                                       :class="{loading: 'bg-amber-50 text-amber-700 border-amber-200', loaded: 'bg-green-50 text-green-700 border-green-200', unloaded: 'bg-neutral-100 text-neutral-500 border-neutral-200'}[managerModelStatus(model.name)]"
                                                       x-text="window.t('models.status.' + managerModelStatus(model.name))"></span>
                                                 <button x-show="hfUpdateFor(model)" x-cloak
-                                                        @click.stop="openModelDetail(model.repo_id, 'files')"
+                                                        @click.stop="openModelDetail(model.repo_id, 'files', model.checkpoint)"
                                                         class="flex-shrink-0"
                                                         :title="hfUpdateFor(model) ? window.t('models.manager.update_tooltip').replace('{files}', hfUpdateFor(model).files).replace('{size}', formatFileSize(hfUpdateFor(model).size)) : ''">
                                                     <span class="badge bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100 transition-colors"
@@ -2208,12 +2208,12 @@
                                                     </template>
                                                 </div>
                                             </div>
-                                            <div x-show="!hfModelDetail.checkpoints?.length && hfModelDetail.files?.length" x-cloak>
+                                            <div x-show="hfFilePickerRows().length" :class="{'mt-4': hfModelDetail.checkpoints?.length}" x-cloak>
                                                 <p x-show="!hfModelDetail.is_adapter && !hfModelDetail.unsupported_reason && hfModelDetail.layout !== 'other'"
                                                    class="text-xs text-neutral-500 mb-2"
-                                                   x-text="hfModelDetail.layout === 'safetensors' ? window.t('models.detail.pick_files_checkpoint') : window.t('models.detail.pick_files_gguf')"></p>
+                                                   x-text="hfModelDetail.layout === 'safetensors' && !hfModelDetail.checkpoints?.length ? window.t('models.detail.pick_files_checkpoint') : window.t('models.detail.pick_files_gguf')"></p>
                                                 <div class="bg-neutral-50 rounded-xl border border-neutral-200 divide-y divide-neutral-200">
-                                                    <template x-for="file in hfModelDetail.files" :key="file.name">
+                                                    <template x-for="file in hfFilePickerRows()" :key="file.name">
                                                         <label class="px-3 py-1.5 flex items-center gap-2 text-xs"
                                                                :class="isHfFileLocked(file) ? 'cursor-default' : 'cursor-pointer hover:bg-neutral-100'">
                                                             <input type="checkbox"

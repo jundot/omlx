@@ -1526,6 +1526,27 @@ class TestHFDownloaderRoutes:
             await downloader.shutdown()
 
     @pytest.mark.asyncio
+    async def test_delete_uses_the_same_checkpoint_path_as_the_manager(self, tmp_path):
+        checkpoint = tmp_path / "owner/bundle/12GB"
+        flat = tmp_path / "owner--bundle--12GB"
+        for folder in (checkpoint, flat):
+            _write(folder / "model.safetensors", 128)
+            (folder / "config.json").write_text('{"model_type": "llama"}')
+        settings = SimpleNamespace(get_effective_model_dirs=lambda: [tmp_path])
+        with patch.multiple(
+            admin_routes,
+            _get_global_settings=lambda: settings,
+            _get_engine_pool=lambda: None,
+            _hf_downloader=None,
+        ):
+            (row,) = (await admin_routes.list_hf_models(is_admin=True))["models"]
+            assert row["path"] == str(checkpoint)
+            await admin_routes.delete_hf_model(row["name"], is_admin=True)
+
+        assert not checkpoint.exists()
+        assert (flat / "model.safetensors").stat().st_size == 128
+
+    @pytest.mark.asyncio
     async def test_delete_one_checkpoint_from_a_repository_bundle(
         self, tmp_path, write_gguf
     ):
@@ -1586,7 +1607,7 @@ class TestHFDownloaderRoutes:
             }
             with pytest.raises(HTTPException) as error:
                 await admin_routes.delete_hf_model("bundle", is_admin=True)
-            assert error.value.status_code == 400
+            assert error.value.status_code == 404
             await admin_routes.delete_hf_model(names[0], is_admin=True)
             assert list(discover_models(tmp_path)) == [names[1]]
             assert not (repo / "12GB").exists()
@@ -5030,7 +5051,49 @@ class TestModelUpdates:
             {"name": "16GB", "files": names[4:], "download_size": 400},
         ]
         assert partial["update_files"] == [names[1]]
-        assert updates["updates"] == {"owner/bundle": {"files": 1, "size": 100}}
+        assert updates["updates"] == {
+            "owner/bundle": {
+                "files": 1,
+                "size": 100,
+                "checkpoints": {"12GB": {"files": 1, "size": 100}},
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_resharded_checkpoint_still_has_an_update(self, tmp_path):
+        repo = tmp_path / "owner/bundle"
+        old_shard = "12GB/model.safetensors"
+        new_shards = [
+            "12GB/model-00001-of-00002.safetensors",
+            "12GB/model-00002-of-00002.safetensors",
+        ]
+        configs = ["12GB/config.json", "16GB/config.json"]
+        remote = [*configs, *new_shards, "16GB/model.safetensors"]
+        for name in [*configs, old_shard, remote[-1]]:
+            _write(repo / name, 100)
+            write_download_metadata(repo, name, _OLD_COMMIT, name)
+
+        info = MagicMock(siblings=[_remote(name, 100, name) for name in remote])
+        with (
+            patch("omlx.admin.hf_downloader.HfApi") as api_cls,
+            patch("omlx.admin.hf_downloader.hf_hub_download", side_effect=OSError),
+        ):
+            api_cls.return_value.model_info.return_value = info
+            result = await HFDownloader.get_model_info("owner/bundle", local_dir=repo)
+            updates = await HFDownloader(str(tmp_path)).check_updates(["owner/bundle"])
+
+        assert result["update_files"] == new_shards
+        assert updates["updates"]["owner/bundle"]["checkpoints"] == {
+            "12GB": {"files": 2, "size": 200}
+        }
+        assert hf_downloader_mod._remove_deleted_files(repo, remote, [remote[-1]]) == []
+        assert hf_downloader_mod._remove_deleted_files(repo, remote, [configs[0]]) == []
+        for name in new_shards:
+            _write(repo / name, 100)
+        assert hf_downloader_mod._remove_deleted_files(repo, remote, new_shards) == [
+            old_shard
+        ]
+        assert (repo / remote[-1]).is_file()
 
     def test_card_edit_fresh_or_unrecorded_folder_is_not_an_update(self, model_dir):
         siblings = [

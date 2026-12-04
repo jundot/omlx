@@ -44,7 +44,7 @@ from huggingface_hub.utils import tqdm as _hf_tqdm
 from huggingface_hub.utils._xet import abort_xet_session
 
 from .. import gguf
-from ..model_discovery import CHECKPOINT_AUXILIARY_DIRS
+from ..model_discovery import CHECKPOINT_AUXILIARY_DIRS, iter_repo_checkpoints
 
 logger = logging.getLogger(__name__)
 
@@ -826,7 +826,7 @@ def _safetensors_checkpoints(files: list[dict]) -> dict[str, list[dict]]:
             {
                 _checkpoint_folder(row["name"])
                 for row in files
-                if row["kind"] == "weights" and row["name"].count("/") == 1
+                if row["name"].endswith(".safetensors") and row["name"].count("/") == 1
             }
         )
         if not folder.startswith(".")
@@ -856,13 +856,11 @@ def _update_files(
     if local_dir is None or not _has_download_records(local_dir):
         return []
     if checkpoints:
+        installed = {folder.name for _, folder in iter_repo_checkpoints(local_dir)}
         return [
             row["name"]
-            for rows in checkpoints.values()
-            if any(
-                row["kind"] == "weights" and (row["local"] or row["outdated"])
-                for row in rows
-            )
+            for name, rows in checkpoints.items()
+            if name in installed
             for row in rows
             if not row["local"]
         ]
@@ -877,20 +875,42 @@ def _update_files(
     ]
 
 
-def _remove_deleted_files(local_dir: Path, remote_names: list[str]) -> list[str]:
+def _remove_deleted_files(
+    local_dir: Path, remote_names: list[str], selected_files: list[str] | None = None
+) -> list[str]:
     """Delete files hub fetched into ``local_dir`` that the repo no longer has.
 
     Loaders glob every *.safetensors in a folder, so a shard of an older
     layout would load beside its replacement. Files changed after hub
     recorded them stay.
     """
+    selected_checkpoints = None
+    if selected_files is not None:
+        checkpoints = _safetensors_checkpoints(
+            [{"name": name} for name in remote_names]
+        )
+        if checkpoints:
+            targets = {_checkpoint_folder(name) for name in selected_files}
+            selected_checkpoints = {
+                name
+                for name, rows in checkpoints.items()
+                if name in targets
+                and all(
+                    (local_dir / row["name"]).is_file()
+                    for row in rows
+                    if row["name"].endswith(".safetensors")
+                )
+            }
     records = _records_dir(local_dir)
     keep = set(remote_names)
     folded = {name.casefold(): name for name in remote_names}
     removed = []
     for record in sorted(records.rglob("*.metadata")):
         name = record.relative_to(records).as_posix().removesuffix(".metadata")
-        if name in keep:
+        if name in keep or (
+            selected_checkpoints is not None
+            and _checkpoint_folder(name) not in selected_checkpoints
+        ):
             continue
         path = local_dir / name
         twin = folded.get(name.casefold())
@@ -1811,13 +1831,25 @@ class HFDownloader(_QueuePersistenceMixin):
             local_dir = self._model_dir / repo_id
             files = _file_rows(info.siblings)
             _describe_repo_files(files, local_dir, _remote_etags(info.siblings))
-            names = set(
-                _update_files(files, local_dir, _safetensors_checkpoints(files))
-            )
+            checkpoints = _safetensors_checkpoints(files)
+            names = set(_update_files(files, local_dir, checkpoints))
             if not names:
                 return None
             size = sum(row["size"] for row in files if row["name"] in names)
-            return {"files": len(names), "size": size}
+            result = {"files": len(names), "size": size}
+            if not checkpoints:
+                return result
+            return {
+                **result,
+                "checkpoints": {
+                    name: {
+                        "files": len(changed),
+                        "size": sum(row["size"] for row in changed),
+                    }
+                    for name, rows in checkpoints.items()
+                    if (changed := [row for row in rows if row["name"] in names])
+                },
+            }
 
         async def _one(repo_id: str):
             async with semaphore:
@@ -2273,7 +2305,7 @@ class HFDownloader(_QueuePersistenceMixin):
                 if remote_names is not None:
                     try:
                         removed = await asyncio.to_thread(
-                            _remove_deleted_files, target_dir, remote_names
+                            _remove_deleted_files, target_dir, remote_names, task.files
                         )
                         if removed:
                             logger.info(

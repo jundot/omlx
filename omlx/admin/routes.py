@@ -76,6 +76,7 @@ from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
+    _is_readable_dir,
     _iter_readable_entries,
     _resolve_hf_cache_entry,
     iter_repo_checkpoints,
@@ -8798,8 +8799,20 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    model_dirs = global_settings.get_effective_model_dirs()
+    try:
+        engine_pool = _get_engine_pool() if _get_engine_pool else None
+    except HTTPException:  # the server has not created the pool yet
+        engine_pool = None
+    return {
+        "models": _installed_hf_models(
+            global_settings.get_effective_model_dirs(), engine_pool
+        )
+    }
 
+
+def _installed_hf_models(
+    model_dirs: list[Path], engine_pool, only_name: str | None = None
+) -> list[dict]:
     def _add_model(
         model_path: Path,
         model_name: str,
@@ -8809,10 +8822,16 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
         source_type: str = "local",
         checkpoint: str | None = None,
     ) -> None:
-        if model_name in seen_names:
+        if model_name in seen_names or (
+            only_name is not None and model_name != only_name
+        ):
             return
         seen_names.add(model_name)
-        total_size = sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
+        total_size = (
+            sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
+            if only_name is None
+            else 0
+        )
         models.append(
             {
                 "name": model_name,
@@ -8846,8 +8865,10 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     for model_dir in model_dirs:
         if not model_dir.exists():
             continue
-        for subdir in sorted(model_dir.iterdir()):
-            if not subdir.is_dir() or subdir.name.startswith("."):
+        for subdir in _iter_readable_entries(model_dir, "model directory"):
+            if subdir.name.startswith(".") or not _is_readable_dir(
+                subdir, "model entry"
+            ):
                 continue
 
             if gguf.is_gguf_folder(subdir):
@@ -8883,8 +8904,10 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                     continue
 
                 # Level 2: organization folder — scan children
-                for child in sorted(subdir.iterdir()):
-                    if not child.is_dir() or child.name.startswith("."):
+                for child in _iter_readable_entries(subdir, "model group"):
+                    if child.name.startswith(".") or not _is_readable_dir(
+                        child, "model group entry"
+                    ):
                         continue
                     has_gguf = gguf.is_gguf_folder(child)
                     repo_id = f"{subdir.name}/{child.name}"
@@ -8909,10 +8932,6 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
 
     # One row per GGUF model, as discovery found them. No repo_id: a repo
     # holds several GGUFs, so one of them does not make the repo downloaded.
-    try:
-        engine_pool = _get_engine_pool() if _get_engine_pool else None
-    except HTTPException:  # the server has not created the pool yet
-        engine_pool = None
     registered: set[Path] = set()
     for info in engine_pool.get_status()["models"] if engine_pool else []:
         if info.get("model_format") != "gguf" or info["id"] in seen_names:
@@ -8923,6 +8942,8 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
         folder = Path(gguf_info.get("directory") or source.parent)
         parts = gguf_info.get("source_parts") or []
         registered.update((folder / name).resolve() for name in parts)
+        if only_name is not None and info["id"] != only_name:
+            continue
         models.append(
             {
                 "name": info["id"],
@@ -8951,22 +8972,17 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
             if path.resolve() not in registered
             and not (path.parent == folder and gguf.file_kind(path.name) != "gguf")
         ]
-        if stranded and name not in seen_names:
+        if (
+            stranded
+            and name not in seen_names
+            and (only_name is None or name == only_name)
+        ):
             _add_model(folder, name, source_type=source_type)
             models[-1]["model_format"] = "gguf"
 
     # Sort by the UI display name so organization prefixes group together.
     models.sort(key=lambda m: m["display_name"].lower())
-    return {"models": models}
-
-
-def _is_listed_model_folder(path: Path) -> bool:
-    """A folder /api/hf/models lists whole: a checkpoint, GGUF or LoRA adapter."""
-    return (
-        (path / "config.json").exists()
-        or gguf.is_gguf_folder(path)
-        or is_adapter_dir(path)
-    )
+    return models
 
 
 @router.delete("/api/hf/models/{model_name}")
@@ -8983,74 +8999,36 @@ async def delete_hf_model(
 
     model_dirs = global_settings.get_effective_model_dirs()
 
+    if Path(model_name).name != model_name or model_name in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid model name")
+
+    rows = _installed_hf_models(model_dirs, engine_pool, only_name=model_name)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Model not found")
+
+    row = rows[0]
+    model_path = Path(row["path"])
     entry = engine_pool.get_entry(model_name) if engine_pool is not None else None
-    if entry is not None and entry.model_format == "gguf":
+    if (
+        row.get("model_format") == "gguf"
+        and entry is not None
+        and entry.model_format == "gguf"
+        and str(entry.source_path) == str(model_path)
+    ):
         await _delete_gguf_model(entry, model_dirs, engine_pool)
         _refresh_pool_after_delete(model_name, engine_pool, global_settings)
         return {"success": True, "message": f"Model '{model_name}' deleted"}
 
-    # Search the discovery directories in flat, HF cache and org-folder layouts
-    model_path = None
-    parent_model_dir = None
-    download_dir = None
-    for model_dir in model_dirs:
-        if not model_dir.exists():
-            continue
-        candidate = model_dir / model_name
-        if candidate.is_dir() and _is_listed_model_folder(candidate):
-            model_path = candidate
-            parent_model_dir = model_dir
-            break
-        for subdir in model_dir.iterdir():
-            if not subdir.is_dir() or subdir.name.startswith("."):
-                continue
-            hf_resolved = _resolve_hf_cache_entry(subdir)
-            if hf_resolved is not None:
-                # The repo dir owns the snapshot symlinks and their blobs, so
-                # it is removed as one unit.
-                if hf_resolved.model_id == model_name and (
-                    _is_hf_cache_mlx_compatible(
-                        hf_resolved.snapshot_path, hf_resolved.source_repo_id
-                    )
-                    or gguf.is_gguf_folder(hf_resolved.snapshot_path)
-                    or is_adapter_dir(hf_resolved.snapshot_path)
-                ):
-                    model_path = subdir
-                    parent_model_dir = model_dir
-                    break
-                continue
-            candidate = subdir / model_name
-            if candidate.is_dir() and _is_listed_model_folder(candidate):
-                model_path = candidate
-                parent_model_dir = model_dir
-                break
-            if not model_name.startswith(f"{subdir.name}--"):
-                continue
-            for repo in _iter_readable_entries(subdir, "model group"):
-                prefix = f"{subdir.name}--{repo.name}--"
-                if (
-                    not model_name.startswith(prefix)
-                    or repo.name.startswith(".")
-                    or not repo.is_dir()
-                    or (repo / "config.json").exists()
-                    or is_adapter_dir(repo)
-                ):
-                    continue
-                for variant_id, variant in iter_repo_checkpoints(repo):
-                    if variant_id == model_name:
-                        model_path = variant
-                        parent_model_dir = model_dir
-                        download_dir = repo
-                        break
-                if model_path is not None:
-                    break
-            if model_path is not None:
-                break
-        if model_path is not None:
-            break
-
-    if model_path is None:
-        raise HTTPException(status_code=404, detail="Model not found")
+    if row["source_type"] == "hf_cache":
+        # The repo owns the snapshot links and their blobs.
+        model_path = model_path.parent.parent
+    checkpoint = row.get("checkpoint")
+    parent_model_dir = next(
+        (model_dir for model_dir in model_dirs if model_path.is_relative_to(model_dir)),
+        None,
+    )
+    if parent_model_dir is None:
+        raise HTTPException(status_code=400, detail="Invalid model name")
 
     # Validate path traversal against parent model directory
     try:
@@ -9063,24 +9041,13 @@ async def delete_hf_model(
     if model_path.is_symlink() or not model_path.is_dir():
         raise HTTPException(status_code=400, detail="Not a model directory")
 
-    if (
-        download_dir is None
-        and not (model_path / "config.json").exists()
-        and not is_adapter_dir(model_path)
-        and gguf.is_gguf_folder(model_path)
-        and any(iter_repo_checkpoints(model_path))
-    ):
-        raise HTTPException(
-            status_code=400, detail="Select a model within this repository"
-        )
-
     # A download still writing here would recreate the tree.
     if _hf_downloader is not None:
-        if download_dir is None:
+        if checkpoint is None:
             await _hf_downloader.cancel_download_for_dir(model_path)
         else:
             await _hf_downloader.cancel_download_for_dir(
-                download_dir, subfolder=model_path.name
+                model_path.parent, subfolder=checkpoint
             )
 
     # Unload model if loaded
