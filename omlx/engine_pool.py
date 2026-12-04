@@ -1504,6 +1504,7 @@ class EnginePool:
                     "dflash_draft_quant_group_size",
                     data.get("dflash_draft_quant_group_size", 64),
                 )
+            add("dflash_draft_vocab_limit", data.get("dflash_draft_vocab_limit"))
             add("dflash_draft_window_size", data.get("dflash_draft_window_size"))
             add("dflash_block_size", data.get("dflash_block_size"))
             add("dflash_verify_mode", data.get("dflash_verify_mode"))
@@ -4704,6 +4705,9 @@ class EnginePool:
                             or 64
                         ),
                         verify_mode=getattr(model_settings, "dflash_verify_mode", None),
+                        draft_vocab_limit=getattr(
+                            model_settings, "dflash_draft_vocab_limit", None
+                        ),
                         window_size=getattr(
                             model_settings, "dflash_draft_window_size", None
                         ),

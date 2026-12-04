@@ -53,6 +53,9 @@ class _RowContext:
     history: list[mx.array] = field(default_factory=list)
     history_len: int = 0
     history_end: int | None = None
+    # -1 selects the full proposal head for the remainder of this request.
+    checked_vocab_tokens: int = 0
+    use_vocab_prefix: bool = False
 
 
 @dataclass
@@ -120,6 +123,9 @@ class DFlashDrafter:
         self.value_scale = value_scale
         self.mask_embedding = mask_embedding
         self.post_softcap = float(post_softcap) if post_softcap else None
+        self.draft_vocab_limit = None
+        self.draft_special_ids = frozenset()
+        self._draft_head_rows = None
         self.valid_vocab_size = int(valid_vocab_size) if valid_vocab_size else None
         self.target_layer_ids: list[int] = [
             int(i) for i in model.config.target_layer_ids
@@ -459,6 +465,23 @@ class DFlashDrafter:
         row = self._rows.get(uid)
         return 0 if row is None else row.fed
 
+    def _check_draft_vocab(self, row, gen_batch):
+        histories = getattr(gen_batch, "tokens", None)
+        row.use_vocab_prefix = False
+        if row.checked_vocab_tokens < 0 or histories is None or len(histories) != 1:
+            return
+        tokens = histories[0]
+        if row.checked_vocab_tokens > len(tokens):
+            row.checked_vocab_tokens = 0
+        # Read committed host tokens only. Predrafting never waits on a device ID.
+        for i in range(row.checked_vocab_tokens, len(tokens)):
+            token = tokens[i]
+            if token >= self.draft_vocab_limit and token not in self.draft_special_ids:
+                row.checked_vocab_tokens = -1
+                return
+        row.checked_vocab_tokens = len(tokens)
+        row.use_vocab_prefix = True
+
     def draft(self, jobs: Sequence[tuple]) -> None:
         """Draft the next block for every job after its cycle committed.
 
@@ -487,6 +510,9 @@ class DFlashDrafter:
             sampler = None
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
+                row.use_vocab_prefix = False
+            elif self.draft_vocab_limit is not None:
+                self._check_draft_vocab(row, gen_batch)
             rows.append((state, row, context, anchor, sampler))
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
@@ -549,6 +575,9 @@ class DFlashDrafter:
             sampler = None
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
+                row.use_vocab_prefix = False
+            elif self.draft_vocab_limit is not None:
+                self._check_draft_vocab(row, gen_batch)
             draft_rows.append(
                 (state, row, context, anchor.reshape(1).astype(mx.int32), sampler)
             )
@@ -912,7 +941,26 @@ class DFlashDrafter:
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
-        if self.post_softcap:
+        if (
+            self.draft_vocab_limit is not None
+            and len(rows) == 1
+            and rows[0][1].use_vocab_prefix
+            and rows[0][-1] is None
+        ):
+            head = model.lm_head
+            if self._draft_head_rows is None:
+                stop = self.draft_vocab_limit
+                self._draft_head_rows = (
+                    head.weight[:stop], head.scales[:stop], head.biases[:stop]
+                )
+            logits = mx.quantized_matmul(
+                draft_hidden, *self._draft_head_rows, transpose=True,
+                group_size=head.group_size, bits=head.bits,
+            ) * model.config.output_multiplier
+            cap = model.config.final_logit_softcapping
+            if cap and not self.post_softcap:
+                logits = mx.tanh(logits / cap) * cap
+        elif self.post_softcap:
             logits = model.lm_head(draft_hidden) * float(
                 getattr(model.config, "output_multiplier", 1.0)
             )
