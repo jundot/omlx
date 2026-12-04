@@ -8914,7 +8914,7 @@ def _installed_hf_models(
                         else list(iter_repo_checkpoints(child))
                     )
                     has_gguf = gguf.is_gguf_folder(
-                        child, allow_checkpoints=bool(variants)
+                        child, allow_checkpoints=not (is_adapter or is_checkpoint)
                     )
                     repo_id = f"{subdir.name}/{child.name}"
                     if is_adapter:
@@ -8933,7 +8933,7 @@ def _installed_hf_models(
                                 repo_id=repo_id,
                                 checkpoint=variant.name,
                             )
-                    if has_gguf and not variants:
+                    if has_gguf and not gguf.holds_checkpoint(child):
                         gguf_folders.append((child, child.name, "local"))
 
     # One row per GGUF model, as discovery found them. No repo_id: a repo

@@ -1566,6 +1566,42 @@ class TestHFDownloaderRoutes:
         assert preserved.is_dir()
 
     @pytest.mark.asyncio
+    async def test_split_gguf_stays_discoverable_during_partial_checkpoint_download(
+        self, tmp_path, write_gguf
+    ):
+        repo = tmp_path / "owner/bundle"
+        variant = repo / "12GB"
+        variant.mkdir(parents=True)
+        (variant / "config.json").write_text('{"model_type": "llama"}')
+        for shard in ("00001", "00002"):
+            write_gguf(
+                repo / "Q4_K_M" / f"model-Q4_K_M-{shard}-of-00002.gguf",
+                {"general.architecture": "qwen35"},
+            )
+        write_gguf(repo / "Q6_K" / "model-Q6_K-00001-of-00002.gguf", {})
+        settings = SimpleNamespace(
+            base_path=tmp_path / ".base", get_effective_model_dirs=lambda: [tmp_path]
+        )
+        pool = EnginePool()
+        with (
+            patch("omlx.engine_pool.get_global_settings", return_value=settings),
+            patch.multiple(
+                admin_routes,
+                _get_global_settings=lambda: settings,
+                _get_engine_pool=lambda: pool,
+                _get_settings_manager=lambda: None,
+                _hf_downloader=None,
+            ),
+        ):
+            pool.discover_models([str(tmp_path)])
+            assert set(pool._entries) == {"model-Q4_K_M"}
+            rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
+            assert [row["name"] for row in rows] == ["model-Q4_K_M"]
+            await admin_routes.delete_hf_model("model-Q4_K_M", is_admin=True)
+
+        assert (variant / "config.json").is_file()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("gguf_subfolder", ["", "Q4_K_M"])
     async def test_delete_one_checkpoint_from_a_repository_bundle(
         self, tmp_path, write_gguf, gguf_subfolder

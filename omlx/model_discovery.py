@@ -2190,7 +2190,7 @@ def discover_models(
                         [] if is_checkpoint else list(iter_repo_checkpoints(child))
                     )
                     has_gguf = _register_gguf_folder(
-                        models, child, gguf_root, allow_checkpoints=bool(variants)
+                        models, child, gguf_root, allow_checkpoints=not is_checkpoint
                     )
                     if _skip_splash_package(child):
                         has_children = True
