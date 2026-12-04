@@ -67,20 +67,16 @@ def _is_qsa_cache(cache) -> bool:
 def _batch_uses_qsa(batch) -> bool:
     """Whether this batch decodes over a QSA cache.
 
-    Cached on the batch and keyed by the cache list, because ``extend``
-    mutates the same ``GenerationBatch`` and swaps in a new list: joining a
-    second request turns ``QSAKVCache`` layers into ``BatchQSAKVCache``, so a
-    bare boolean could go stale. The key check is two attribute reads, so the
-    per-step cost stays O(1) and the scan only runs when the list changes.
+    Computed once and cached on the batch. The single-stream path keeps the
+    same cache list for the life of the batch, so the per-step cost is one
+    attribute read and the scan runs once.
     """
-    caches = getattr(batch, "prompt_cache", None)
-    key = (id(caches), len(caches) if caches is not None else -1)
-    if getattr(batch, "_omlx_qsa_key", None) == key:
-        return batch._omlx_qsa_batch
-    flag = bool(caches) and any(_is_qsa_cache(cache) for cache in caches)
-    batch._omlx_qsa_key = key
-    batch._omlx_qsa_batch = flag
-    return flag
+    cached = getattr(batch, "_omlx_qsa_batch", None)
+    if cached is None:
+        caches = getattr(batch, "prompt_cache", None) or ()
+        cached = any(_is_qsa_cache(cache) for cache in caches)
+        batch._omlx_qsa_batch = cached
+    return cached
 
 
 def _step(self):
