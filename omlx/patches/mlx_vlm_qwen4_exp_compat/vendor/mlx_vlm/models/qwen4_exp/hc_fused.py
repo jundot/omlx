@@ -1526,12 +1526,11 @@ inline bfloat omlx_hc_sigmoid(bfloat x) {
 # Dense BF16/FP16 down/inject + activation (MLX gemv_t BN=8, K >= 16*R,
 # K % 1024 == 0) and up + stream mix (MLX gemv_t BN=1 + _tail), bit-identical
 # to canonical dense_forward across 1..16 decode/verify rows.
-# Threadgroup y = g * M + row keeps consecutive verify rows on the same weight
-# rows back to back for L1/L2 reuse.
+# Threadgroup (y=row, z=g) keeps consecutive verify rows on the same weight
+# rows back to back for L1/L2 reuse without templating M or dividing gy.
 _DENSE_DOWN_SOURCE = r"""
-    const uint gy = threadgroup_position_in_grid.y;
-    const int row = int(gy % M);
-    const int g = int(gy / M);
+    const int row = int(threadgroup_position_in_grid.y);
+    const int g = int(threadgroup_position_in_grid.z);
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     constexpr int NDG = R / RPS;
@@ -1582,9 +1581,8 @@ _DENSE_DOWN_SOURCE = r"""
 
 _DENSE_U2_SOURCE = r"""
     constexpr int NSG = 4;
-    const uint gy = threadgroup_position_in_grid.y;
-    const int row = int(gy % M);
-    const int hb = int(gy / M);
+    const int row = int(threadgroup_position_in_grid.y);
+    const int hb = int(threadgroup_position_in_grid.z);
     const uint t = thread_index_in_threadgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
@@ -1690,9 +1688,8 @@ def _kernel_dense_down(normed, rows, hc, hidden, lowrank, dtype, down, inject):
             ("HC", hc),
             ("INJ", 1 if inject is not None else 0),
             ("RPS", _DENSE_DOWN_RPS),
-            ("M", rows),
         ],
-        grid=(256, (ndg + int(inject is not None)) * rows, 1),
+        grid=(256, rows, ndg + int(inject is not None)),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, lowrank), (rows, hc)],
         output_dtypes=[dtype, dtype],
@@ -1715,9 +1712,8 @@ def _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up):
             ("R", lowrank),
             ("HC", hc),
             ("HPS", _DENSE_UP_HPS),
-            ("M", rows),
         ],
-        grid=(128, (hidden // (4 * _DENSE_UP_HPS)) * rows, 1),
+        grid=(128, rows, hidden // (4 * _DENSE_UP_HPS)),
         threadgroup=(128, 1, 1),
         output_shapes=[(rows, hidden)],
         output_dtypes=[dtype],
@@ -1806,7 +1802,6 @@ def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True
                 hc,
                 hidden,
                 lowrank,
-                rows,
                 inject is not None,
             )
             if signature not in _VALIDATED:

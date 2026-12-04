@@ -310,6 +310,83 @@ def test_dense_two_launch_qwen4_35b_matches_canonical_bits(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_dense_v2_reuses_one_validation_across_rows(monkeypatch):
+    from mlx_vlm.models.qwen4_exp import language
+
+    hidden, lowrank = 2048, 256
+    width = HC * hidden
+    mx.random.seed(20261207)
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        hc_count=HC,
+        hc_lowrank=lowrank,
+        rms_norm_eps=1e-6,
+    )
+    module = language.Qwen4ExpGatedResidual(cfg, use_combine=True)
+    module.set_dtype(mx.bfloat16)
+    x1 = (mx.random.normal((1, 1, width)) * 0.5).astype(mx.bfloat16)
+    x4 = (mx.random.normal((1, 4, width)) * 0.5).astype(mx.bfloat16)
+    mx.eval(module.parameters(), x1, x4)
+
+    monkeypatch.setattr(hc_fused, "_VALIDATED", set())
+    out1 = hc_fused.dense_forward(module, x1)
+    out4 = hc_fused.dense_forward(module, x4)
+    mx.eval(out1, out4)
+    assert len(hc_fused._VALIDATED) == 1
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("lowrank", [132, 320])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_dense_two_launch_handles_unaligned_lowrank_tail_bits(
+    monkeypatch, lowrank, dtype
+):
+    from mlx_vlm.models.qwen4_exp import language
+
+    hidden = 2048
+    width = HC * hidden
+    mx.random.seed(20261208 + lowrank + int(dtype == mx.float16))
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        hc_count=HC,
+        hc_lowrank=lowrank,
+        rms_norm_eps=1e-6,
+    )
+    module = language.Qwen4ExpGatedResidual(cfg, use_combine=True)
+    module.set_dtype(dtype)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        w = module[name].weight
+        module[name].weight = (mx.random.normal(w.shape) * (w.shape[1] ** -0.5)).astype(
+            dtype
+        )
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.1).astype(dtype)
+    rows = 4
+    x = (mx.random.normal((1, rows, width)) * 0.5).astype(dtype)
+    mx.eval(module.parameters(), x)
+
+    assert hc_fused._dense_decode_v2(1, HC, hidden, lowrank)
+    assert hc_fused._dense_decode_v2(rows, HC, hidden, lowrank)
+
+    verify = module(x, target_verify=True)
+    decode = [module(x[:, r : r + 1]) for r in range(rows)]
+    monkeypatch.setattr(hc_fused, "_DECODE_V2", False)
+    v1_decode = [module(x[:, r : r + 1]) for r in range(rows)]
+    monkeypatch.setattr(hc_fused, "_DISABLED", True)
+    canonical = [module(x[:, r : r + 1]) for r in range(rows)]
+    mx.eval(verify, decode, v1_decode, canonical)
+    for r in range(rows):
+        for got, dec, v1, ref in zip(
+            verify, decode[r], v1_decode[r], canonical[r], strict=True
+        ):
+            assert mx.array_equal(
+                got[:, r : r + 1].view(mx.uint16), dec.view(mx.uint16)
+            ).item()
+            assert mx.array_equal(dec.view(mx.uint16), v1.view(mx.uint16)).item()
+            if dtype == mx.bfloat16:
+                assert mx.array_equal(dec.view(mx.uint16), ref.view(mx.uint16)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 def test_gated_residual_call_routes_through_fused_path(monkeypatch):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
