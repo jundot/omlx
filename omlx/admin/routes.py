@@ -8813,6 +8813,10 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
 def _installed_hf_models(
     model_dirs: list[Path], engine_pool, only_name: str | None = None
 ) -> list[dict]:
+    running_models = engine_pool.get_status()["models"] if engine_pool else []
+    running_paths = {info["id"]: info.get("model_path") for info in running_models}
+    models: dict[str, dict] = {}
+
     def _add_model(
         model_path: Path,
         model_name: str,
@@ -8821,45 +8825,37 @@ def _installed_hf_models(
         repo_id: str | None = None,
         source_type: str = "local",
         checkpoint: str | None = None,
+        model_format: str | None = None,
     ) -> None:
-        if model_name in seen_names or (
-            only_name is not None and model_name != only_name
-        ):
+        if only_name is not None and model_name != only_name:
             return
-        seen_names.add(model_name)
+        if model_name in models and running_paths.get(model_name) != str(model_path):
+            return
         total_size = (
             sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
             if only_name is None
             else 0
         )
-        models.append(
-            {
-                "name": model_name,
-                "path": str(model_path),
-                "display_name": _model_display_name(
-                    model_name,
-                    model_path,
-                    model_dirs,
-                    source_repo_id=source_repo_id,
-                ),
-                "size": total_size,
-                "size_formatted": format_size(total_size),
-                # Hub repo the folder came from, when its location reveals it.
-                "repo_id": repo_id or source_repo_id,
-                "source_type": source_type,
-                "checkpoint": checkpoint,
-            }
-        )
+        row = {
+            "name": model_name,
+            "path": str(model_path),
+            "display_name": _model_display_name(
+                model_name,
+                model_path,
+                model_dirs,
+                source_repo_id=source_repo_id,
+            ),
+            "size": total_size,
+            "size_formatted": format_size(total_size),
+            # Hub repo the folder came from, when its location reveals it.
+            "repo_id": repo_id or source_repo_id,
+            "source_type": source_type,
+            "checkpoint": checkpoint,
+        }
+        if model_format is not None:
+            row["model_format"] = model_format
+        models[model_name] = row
 
-    def _add_adapter(model_path: Path, model_name: str, **kwargs) -> None:
-        # Listed so it can be deleted; it is applied from a model's settings.
-        count = len(models)
-        _add_model(model_path, model_name, **kwargs)
-        if len(models) > count:
-            models[-1]["model_format"] = "lora"
-
-    models = []
-    seen_names: set[str] = set()
     # (folder, row name, source type) of folders of GGUF models.
     gguf_folders: list[tuple[Path, str, str]] = []
     for model_dir in model_dirs:
@@ -8874,7 +8870,7 @@ def _installed_hf_models(
             if gguf.is_gguf_folder(subdir):
                 gguf_folders.append((subdir, subdir.name, "local"))
             elif is_adapter_dir(subdir):
-                _add_adapter(subdir, subdir.name)
+                _add_model(subdir, subdir.name, model_format="lora")
             elif (subdir / "config.json").exists():
                 # Level 1: direct model folder
                 _add_model(subdir, subdir.name)
@@ -8886,11 +8882,12 @@ def _installed_hf_models(
                         folder, name = hf_resolved.snapshot_path, hf_resolved.model_id
                         gguf_folders.append((folder, name, "hf_cache"))
                     elif is_adapter_dir(hf_resolved.snapshot_path):
-                        _add_adapter(
+                        _add_model(
                             hf_resolved.snapshot_path,
                             hf_resolved.model_id,
                             source_repo_id=hf_resolved.source_repo_id,
                             source_type="hf_cache",
+                            model_format="lora",
                         )
                     elif _is_hf_cache_mlx_compatible(
                         hf_resolved.snapshot_path, hf_resolved.source_repo_id
@@ -8909,17 +8906,26 @@ def _installed_hf_models(
                         child, "model group entry"
                     ):
                         continue
-                    has_gguf = gguf.is_gguf_folder(child)
+                    is_adapter = is_adapter_dir(child)
+                    is_checkpoint = (child / "config.json").exists()
+                    variants = (
+                        []
+                        if is_adapter or is_checkpoint
+                        else list(iter_repo_checkpoints(child))
+                    )
+                    has_gguf = gguf.is_gguf_folder(
+                        child, allow_checkpoints=bool(variants)
+                    )
                     repo_id = f"{subdir.name}/{child.name}"
-                    variants = []
-                    if is_adapter_dir(child):
+                    if is_adapter:
                         if not has_gguf:
-                            _add_adapter(child, child.name, repo_id=repo_id)
-                    elif (child / "config.json").exists():
+                            _add_model(
+                                child, child.name, repo_id=repo_id, model_format="lora"
+                            )
+                    elif is_checkpoint:
                         if not has_gguf:
                             _add_model(child, child.name, repo_id=repo_id)
                     else:
-                        variants = list(iter_repo_checkpoints(child))
                         for model_id, variant in variants:
                             _add_model(
                                 variant,
@@ -8933,10 +8939,9 @@ def _installed_hf_models(
     # One row per GGUF model, as discovery found them. No repo_id: a repo
     # holds several GGUFs, so one of them does not make the repo downloaded.
     registered: set[Path] = set()
-    for info in engine_pool.get_status()["models"] if engine_pool else []:
-        if info.get("model_format") != "gguf" or info["id"] in seen_names:
+    for info in running_models:
+        if info.get("model_format") != "gguf":
             continue
-        seen_names.add(info["id"])
         source = Path(info.get("source_path") or "")
         gguf_info = gguf.source_info(info["model_path"]) or {}
         folder = Path(gguf_info.get("directory") or source.parent)
@@ -8944,24 +8949,22 @@ def _installed_hf_models(
         registered.update((folder / name).resolve() for name in parts)
         if only_name is not None and info["id"] != only_name:
             continue
-        models.append(
-            {
-                "name": info["id"],
-                "path": info.get("source_path"),
-                "display_name": _model_display_name(
-                    info["id"],
-                    None,
-                    model_dirs,
-                    source_repo_id=info.get("source_repo_id"),
-                    source_path=info.get("source_path"),
-                ),
-                "size": info.get("estimated_size", 0),
-                "size_formatted": format_size(info.get("estimated_size", 0)),
-                "repo_id": None,
-                "source_type": info.get("source_type", "local"),
-                "model_format": "gguf",
-            }
-        )
+        models[info["id"]] = {
+            "name": info["id"],
+            "path": info.get("source_path"),
+            "display_name": _model_display_name(
+                info["id"],
+                None,
+                model_dirs,
+                source_repo_id=info.get("source_repo_id"),
+                source_path=info.get("source_path"),
+            ),
+            "size": info.get("estimated_size", 0),
+            "size_formatted": format_size(info.get("estimated_size", 0)),
+            "repo_id": None,
+            "source_type": info.get("source_type", "local"),
+            "model_format": "gguf",
+        }
 
     # A folder with GGUFs no model stands for (an unfinished split, an
     # unreadable file, subfolder copies) is listed whole so it can be deleted.
@@ -8972,17 +8975,11 @@ def _installed_hf_models(
             if path.resolve() not in registered
             and not (path.parent == folder and gguf.file_kind(path.name) != "gguf")
         ]
-        if (
-            stranded
-            and name not in seen_names
-            and (only_name is None or name == only_name)
-        ):
-            _add_model(folder, name, source_type=source_type)
-            models[-1]["model_format"] = "gguf"
+        if stranded and name not in models and (only_name is None or name == only_name):
+            _add_model(folder, name, source_type=source_type, model_format="gguf")
 
     # Sort by the UI display name so organization prefixes group together.
-    models.sort(key=lambda m: m["display_name"].lower())
-    return models
+    return sorted(models.values(), key=lambda m: m["display_name"].lower())
 
 
 @router.delete("/api/hf/models/{model_name}")

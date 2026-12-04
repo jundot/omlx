@@ -1526,29 +1526,49 @@ class TestHFDownloaderRoutes:
             await downloader.shutdown()
 
     @pytest.mark.asyncio
-    async def test_delete_uses_the_same_checkpoint_path_as_the_manager(self, tmp_path):
+    @pytest.mark.parametrize("incomplete", [False, True])
+    async def test_delete_uses_the_same_checkpoint_path_as_the_manager(
+        self, tmp_path, incomplete
+    ):
         checkpoint = tmp_path / "owner/bundle/12GB"
         flat = tmp_path / "owner--bundle--12GB"
-        for folder in (checkpoint, flat):
-            _write(folder / "model.safetensors", 128)
-            (folder / "config.json").write_text('{"model_type": "llama"}')
-        settings = SimpleNamespace(get_effective_model_dirs=lambda: [tmp_path])
-        with patch.multiple(
-            admin_routes,
-            _get_global_settings=lambda: settings,
-            _get_engine_pool=lambda: None,
-            _hf_downloader=None,
+        nested_weights = (
+            "model-00001-of-00002.safetensors" if incomplete else "model.safetensors"
+        )
+        for folder, weights in (
+            (checkpoint, nested_weights),
+            (flat, "model.safetensors"),
         ):
+            _write(folder / weights, 128)
+            (folder / "config.json").write_text('{"model_type": "llama"}')
+        settings = SimpleNamespace(
+            base_path=tmp_path / ".base", get_effective_model_dirs=lambda: [tmp_path]
+        )
+        pool = EnginePool()
+        picked, preserved = (flat, checkpoint) if incomplete else (checkpoint, flat)
+        with (
+            patch("omlx.engine_pool.get_global_settings", return_value=settings),
+            patch.multiple(
+                admin_routes,
+                _get_global_settings=lambda: settings,
+                _get_engine_pool=lambda: pool,
+                _get_settings_manager=lambda: None,
+                _hf_downloader=None,
+            ),
+        ):
+            pool.discover_models([str(tmp_path)])
+            assert pool.get_entry(flat.name).model_path == str(picked)
             (row,) = (await admin_routes.list_hf_models(is_admin=True))["models"]
-            assert row["path"] == str(checkpoint)
+            assert row["path"] == str(picked)
             await admin_routes.delete_hf_model(row["name"], is_admin=True)
 
-        assert not checkpoint.exists()
-        assert (flat / "model.safetensors").stat().st_size == 128
+        assert not picked.exists()
+        assert preserved.is_dir()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("gguf_subfolder", ["", "Q4_K_M"])
     async def test_delete_one_checkpoint_from_a_repository_bundle(
-        self, tmp_path, write_gguf
+        self, tmp_path, write_gguf, gguf_subfolder
     ):
         repo = tmp_path / "owner" / "bundle"
         names = ["owner--bundle--12GB", "owner--bundle--16GB"]
@@ -1557,12 +1577,12 @@ class TestHFDownloaderRoutes:
             (repo / variant / "config.json").write_text('{"model_type": "llama"}')
         _write(repo / "broken" / "model.safetensors", 128)
         _write(repo / "README.md", 64)
+        gguf_id = "release-bundle-Q4_K_M" if gguf_subfolder else "release-bundle"
         for shard in ("00001", "00002"):
             write_gguf(
-                repo / f"release-bundle-{shard}-of-00002.gguf",
+                repo / gguf_subfolder / f"{gguf_id}-{shard}-of-00002.gguf",
                 {"general.architecture": "qwen35"},
             )
-        write_gguf(repo / "bundle-00001-of-00002.gguf", {})
         pool = EnginePool()
         downloader = HFDownloader(model_dir=str(tmp_path))
         download = DownloadTask(
@@ -1603,7 +1623,7 @@ class TestHFDownloaderRoutes:
             assert {row["name"]: row["display_name"] for row in rows} == {
                 names[0]: "owner/bundle/12GB",
                 names[1]: "owner/bundle/16GB",
-                "release-bundle": "owner/release-bundle",
+                gguf_id: f"owner/{gguf_id}",
             }
             with pytest.raises(HTTPException) as error:
                 await admin_routes.delete_hf_model("bundle", is_admin=True)
@@ -1613,7 +1633,7 @@ class TestHFDownloaderRoutes:
             assert not (repo / "12GB").exists()
             assert (repo / "16GB" / "model.safetensors").stat().st_size == 128
             assert (repo / "README.md").is_file()
-            await admin_routes.delete_hf_model("release-bundle", is_admin=True)
+            await admin_routes.delete_hf_model(gguf_id, is_admin=True)
             assert set(pool._entries) == {names[1]}
             assert (repo / "16GB" / "model.safetensors").stat().st_size == 128
             assert download.status == DownloadStatus.PENDING

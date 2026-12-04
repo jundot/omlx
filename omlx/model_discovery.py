@@ -1988,13 +1988,14 @@ def _register_gguf_folder(
     *,
     source_type: str = "local",
     source_repo_id: str | None = None,
+    allow_checkpoints: bool = False,
 ) -> bool:
     """Register each GGUF model in ``folder``; False if it is no GGUF folder.
 
     Without ``gguf_root`` the folder is claimed but nothing is registered, so
     the config.json a GGUF repo ships never registers it as a checkpoint.
     """
-    if not gguf.is_gguf_folder(folder):
+    if not gguf.is_gguf_folder(folder, allow_checkpoints=allow_checkpoints):
         return False
     if gguf_root is not None:
         for model in gguf.find_models(folder):
@@ -2184,17 +2185,23 @@ def discover_models(
                     has_children = True
                     _register_adapter(adapters, child, child.name)
                 else:
-                    has_gguf = _register_gguf_folder(models, child, gguf_root)
+                    is_checkpoint = _is_model_dir(child)
+                    variants = (
+                        [] if is_checkpoint else list(iter_repo_checkpoints(child))
+                    )
+                    has_gguf = _register_gguf_folder(
+                        models, child, gguf_root, allow_checkpoints=bool(variants)
+                    )
                     if _skip_splash_package(child):
                         has_children = True
                         continue
                     has_children |= has_gguf
-                    if _is_model_dir(child):
+                    if is_checkpoint:
                         if not has_gguf:
                             has_children = True
                             _register_model(models, child, child.name)
                     else:
-                        for model_id, variant in iter_repo_checkpoints(child):
+                        for model_id, variant in variants:
                             has_children = True
                             _register_model(models, variant, model_id)
 

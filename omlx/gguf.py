@@ -328,7 +328,7 @@ def find_models(folder: Path) -> list[GgufModel]:
     return sorted(models, key=lambda model: model.model_id)
 
 
-def is_gguf_folder(folder: Path) -> bool:
+def is_gguf_folder(folder: Path, *, allow_checkpoints: bool = False) -> bool:
     """True for a folder of GGUF models rather than a safetensors checkpoint."""
     try:
         if any(folder.glob("*.safetensors")):
@@ -338,7 +338,9 @@ def is_gguf_folder(folder: Path) -> bool:
     if any(file_kind(path.name) == "gguf" for path in _root_ggufs(folder)):
         return True
     # Split variants do not make an organization folder of checkpoints a repo.
-    return bool(_variant_ggufs(folder)) and not holds_checkpoint(folder)
+    return bool(_variant_ggufs(folder)) and (
+        allow_checkpoints or not holds_checkpoint(folder)
+    )
 
 
 # -- header -------------------------------------------------------------------
