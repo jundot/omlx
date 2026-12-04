@@ -5658,6 +5658,24 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
     assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
 
 
+@pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])
+def test_block_drafter_widens_after_one_matched_window(short_match, width):
+    source = list(range(100, 180))
+    history = source + source[:16]
+    model = _model("qwen4")
+    model._omlx_drafter = SimpleNamespace(wide_after_one_window=short_match)
+    batch = SimpleNamespace(
+        model=model, tokens=[history], max_tokens=[128], _num_tokens=[0]
+    )
+    state = SimpleNamespace(context_copy=None)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[16:18]
+    state.context_copy.observe(2, 2)
+    batch.tokens = [history + source[16:18]]
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18 : 18 + width]
+    state.context_copy.observe(1, width)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:20]
+
+
 def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
     """On a target with 16-row windows a 15-token copy is verified whole past a
     block drafter's block of 5, and wrong copied tokens never change greedy

@@ -17,7 +17,7 @@ long-context replies accepted fewer tokens than the MTP chain they replace);
 only the 32 most recent occurrences are compared, which bounds the host time
 a cycle spends on repetitive text; and a copy proposes 7 tokens, or, on a
 target that verifies 16-row windows, 15 when the tail repeats the source
-verbatim for the whole 64-token match and the previous copy was accepted whole
+verbatim for the configured match length and the previous copy was accepted whole
 (text being copied out, like an edited file, rather than a repeated pattern
 whose details change every few lines).
 """
@@ -61,9 +61,12 @@ class ContextCopy:
     contiguous ascending run. Tokens appended later go into a dict.
     """
 
-    def __init__(self, wide_window: bool = False) -> None:
+    def __init__(
+        self, wide_window: bool = False, *, wide_after_one_window: bool = False
+    ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
         self._wide_window = wide_window
+        self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -152,7 +155,7 @@ class ContextCopy:
                     break
         if best_len < _ENTER_MATCH:
             return []
-        verbatim = self._wide_window and self._wide and best_len == _MAX_MATCH
+        verbatim = self._wide_window and self._wide and best_len >= self._wide_match
         if verbatim:
             take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
         else:

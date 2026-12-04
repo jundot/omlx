@@ -361,6 +361,7 @@ def load_dflash_drafter(
     )
     if getattr(language_model, "model_type", None) == "qwen4_moe_text":
         drafter.context_copy = True
+        drafter.wide_after_one_window = True
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
         path,
