@@ -58,6 +58,7 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
         _patch_prompt_utils()
         _patch_prompt_loop()
         _patch_model_file_bypass()
+        _patch_vlm_adapter_rollback()
     except Exception as exc:  # noqa: BLE001
         logger.debug("Qwen4-Exp mlx-vlm registration failed: %s", exc)
         return False
@@ -65,6 +66,26 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
     _APPLIED = True
     logger.info("Qwen4-Exp mlx-vlm compatibility patch applied")
     return True
+
+
+def _patch_vlm_adapter_rollback() -> None:
+    """Forward ``rollback_speculative_cache`` from the VLM adapter to the LM.
+
+    The batch generator resolves rollback on ``gen_batch.model`` (the
+    adapter), while the vendored LanguageModel owns the implementation.
+    """
+    from omlx.models.vlm import VLMModelAdapter
+
+    if getattr(VLMModelAdapter, "_omlx_qwen4_exp_rollback_patched", False):
+        return
+
+    def rollback_speculative_cache(self, caches, gdn_states, accepted, block_size):
+        return self._language_model.rollback_speculative_cache(
+            caches, gdn_states, accepted, block_size
+        )
+
+    VLMModelAdapter.rollback_speculative_cache = rollback_speculative_cache
+    VLMModelAdapter._omlx_qwen4_exp_rollback_patched = True
 
 
 def _patch_model_file_bypass() -> None:

@@ -5341,9 +5341,18 @@ class LanguageModel(Qwen3_5LanguageModel):
             and cache is not None
             and not any(getattr(c, "_speculation", None) is not None for c in cache)
         )
+        # Block-drafter verify windows arrive with explicit capture_layer_ids
+        # and n_confirmed set; they need the same transaction for rollback.
+        drafter_verify = (
+            return_hidden
+            and kwargs.get("capture_layer_ids")
+            and kwargs.get("n_confirmed")
+            and inputs_embeds is None
+            and cache is not None
+        )
         transaction = (
             start_speculative_cache(cache or [], inputs.shape[1])
-            if mtp_capture and not one_row_step
+            if (mtp_capture and not one_row_step) or drafter_verify
             else None
         )
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
