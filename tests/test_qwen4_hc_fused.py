@@ -310,7 +310,9 @@ def test_dense_two_launch_qwen4_35b_matches_canonical_bits(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_dense_v2_reuses_one_validation_across_rows(monkeypatch):
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("shape", [(1, 16), (8, 1)])
+def test_dense_multi_row_calls_keep_matmul_bits(monkeypatch, dtype, shape):
     from mlx_vlm.models.qwen4_exp import language
 
     hidden, lowrank = 2048, 256
@@ -323,16 +325,21 @@ def test_dense_v2_reuses_one_validation_across_rows(monkeypatch):
         rms_norm_eps=1e-6,
     )
     module = language.Qwen4ExpGatedResidual(cfg, use_combine=True)
-    module.set_dtype(mx.bfloat16)
-    x1 = (mx.random.normal((1, 1, width)) * 0.5).astype(mx.bfloat16)
-    x4 = (mx.random.normal((1, 4, width)) * 0.5).astype(mx.bfloat16)
-    mx.eval(module.parameters(), x1, x4)
+    module.set_dtype(dtype)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        w = module[name].weight
+        module[name].weight = (mx.random.normal(w.shape) * (w.shape[1] ** -0.5)).astype(
+            dtype
+        )
+    x = (mx.random.normal((*shape, width)) * 0.5).astype(dtype)
+    mx.eval(module.parameters(), x)
 
-    monkeypatch.setattr(hc_fused, "_VALIDATED", set())
-    out1 = hc_fused.dense_forward(module, x1)
-    out4 = hc_fused.dense_forward(module, x4)
-    mx.eval(out1, out4)
-    assert len(hc_fused._VALIDATED) == 1
+    out = hc_fused.dense_forward(module, x)
+    monkeypatch.setattr(hc_fused, "_DECODE_V2", False)
+    ref = hc_fused.dense_forward(module, x)
+    mx.eval(out, ref)
+    for got, expected in zip(out, ref, strict=True):
+        assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")

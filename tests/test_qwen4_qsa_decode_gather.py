@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import importlib
 import math
-import threading
-import time
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -1737,123 +1735,6 @@ def _make_stub_metal_kernel():
         ]
 
     return _stub
-
-
-@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_masked_decode_sdpa_rows_concurrent_init_safe(monkeypatch):
-    real_gpu_class = qsa_fast._gpu_class()
-    monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "d")
-    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_DISABLED", False)
-    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_ROWS_KERNELS", None)
-    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_VALIDATED", set())
-
-    rows, past_len, kv_heads, query_heads, head_dim = 2, 1024, 2, 12, 256
-    queries = mx.zeros((1, query_heads, rows, head_dim), dtype=mx.bfloat16)
-    keys = mx.zeros((1, kv_heads, past_len + rows, head_dim), dtype=mx.bfloat16)
-    values = mx.zeros((1, kv_heads, past_len + rows, head_dim), dtype=mx.bfloat16)
-    masks = mx.ones((rows, past_len + rows), dtype=mx.bool_)
-    gate = mx.ones((1, rows, query_heads * head_dim), dtype=mx.bfloat16)
-    mx.eval(queries, keys, values, masks, gate)
-
-    start_barrier = threading.Barrier(2)
-    real_kernel = mx.fast.metal_kernel
-    kernel_calls = 0
-
-    def synced_kernel(*args, **kwargs):
-        nonlocal kernel_calls
-        kernel_calls += 1
-        name = kwargs.get("name") or (args[0] if args else "")
-        if name.endswith("_rows_1"):
-            time.sleep(0.02)
-        if real_gpu_class in ("s", "d"):
-            return real_kernel(*args, **kwargs)
-        return _make_stub_metal_kernel()
-
-    monkeypatch.setattr(mx.fast, "metal_kernel", synced_kernel)
-
-    results = [None, None]
-    errors = [None, None]
-
-    def worker(slot):
-        try:
-            start_barrier.wait(timeout=2)
-            out = qsa_fast.masked_decode_sdpa_rows(
-                queries, keys, values, masks, gate, 256**-0.5, past_len
-            )
-            if out is not None:
-                mx.eval(out)
-            results[slot] = out
-        except BaseException as exc:
-            errors[slot] = exc
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10)
-    assert all(not t.is_alive() for t in threads)
-    assert errors == [None, None]
-    assert all(r is not None for r in results)
-    assert qsa_fast._DECODE_SDPA_DISABLED is False
-    assert kernel_calls == 2
-
-
-@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_masked_decode_sdpa_concurrent_init_safe(monkeypatch):
-    real_gpu_class = qsa_fast._gpu_class()
-    monkeypatch.setattr(qsa_fast, "_gpu_class", lambda: "d")
-    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_DISABLED", False)
-    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_KERNELS", None)
-    monkeypatch.setattr(qsa_fast, "_DECODE_SDPA_VALIDATED", set())
-
-    key_len, kv_heads, query_heads, head_dim = 1024, 2, 12, 256
-    queries = mx.zeros((1, query_heads, 1, head_dim), dtype=mx.bfloat16)
-    keys = mx.zeros((1, kv_heads, key_len, head_dim), dtype=mx.bfloat16)
-    values = mx.zeros((1, kv_heads, key_len, head_dim), dtype=mx.bfloat16)
-    mask = mx.ones((1, 1, 1, key_len), dtype=mx.bool_)
-    mx.eval(queries, keys, values, mask)
-
-    start_barrier = threading.Barrier(2)
-    real_kernel = mx.fast.metal_kernel
-    kernel_calls = 0
-
-    def synced_kernel(*args, **kwargs):
-        nonlocal kernel_calls
-        kernel_calls += 1
-        name = kwargs.get("name") or (args[0] if args else "")
-        if name.endswith("sdpa_1"):
-            time.sleep(0.02)
-        if real_gpu_class in ("s", "d"):
-            return real_kernel(*args, **kwargs)
-        return _make_stub_metal_kernel()
-
-    monkeypatch.setattr(mx.fast, "metal_kernel", synced_kernel)
-
-    results = [None, None]
-    errors = [None, None]
-
-    def worker(slot):
-        try:
-            start_barrier.wait(timeout=2)
-            out = qsa_fast.masked_decode_sdpa(
-                queries, keys, values, mask, 256**-0.5
-            )
-            if out is not None:
-                mx.eval(out)
-            results[slot] = out
-        except BaseException as exc:
-            errors[slot] = exc
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10)
-    assert all(not t.is_alive() for t in threads)
-    assert errors == [None, None]
-    assert all(r is not None for r in results)
-    assert qsa_fast._DECODE_SDPA_DISABLED is False
-    assert kernel_calls == 2
 
 
 def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):

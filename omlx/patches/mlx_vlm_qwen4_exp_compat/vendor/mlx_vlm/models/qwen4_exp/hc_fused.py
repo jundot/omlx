@@ -1791,7 +1791,9 @@ def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True
             )
             hyper_input = written.reshape(hyper_input.shape)
         down, up = module.input_mix_weight_down, module.input_mix_weight_up
-        if _dense_decode_v2(rows, hc, hidden, lowrank):
+        if (rows == 1 or target_verify) and _dense_decode_v2(
+            rows, hc, hidden, lowrank
+        ):
             act, inj = _kernel_dense_down(
                 normed, rows, hc, hidden, lowrank, dtype, down, inject
             )
