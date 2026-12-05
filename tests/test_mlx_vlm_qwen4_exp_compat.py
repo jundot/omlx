@@ -3177,3 +3177,56 @@ def test_looped_qwen4_exp_rejects_verify_and_layer_capture(tmp_path):
         trunk(ids, cache=caches, gdn_sink=[])
     with pytest.raises(ValueError, match="layer capture"):
         trunk(ids, cache=caches, capture_layer_ids=[3])
+
+
+def _lora_meta(num_passes=3, core=(1, 3), hc=4, d=8):
+    return {
+        "format": "mlx_serve_looped_qwen4_exp_v1",
+        "num_passes": num_passes,
+        "core_start": core[0],
+        "core_end": core[1],
+        "hc_count": hc,
+        "hidden_size": d,
+        "mixer_layers": [core[0]],
+        "mixer_source": "core_exit",
+        "s_hat_mode": "mul_ref_rms",
+        "delta_rms_match": False,
+        "loop_cd_omega": 0.0,
+        "loop_cd_ref": "first",
+    }
+
+
+def test_loop_adapter_applies_lora_pairs_bit_exact():
+    """LoRA pairs add ``(x @ a_t) @ b_eff_t`` and are scoped to extra passes."""
+    from mlx_vlm.models.qwen4_exp.loop import LoopAdapter
+
+    d, rank = 8, 2
+    a = mx.random.normal((d, rank)).astype(mx.bfloat16)
+    b = mx.random.normal((rank, 2 * d)).astype(mx.bfloat16)
+    weights = {
+        "pass.1.layers.0.linear_attn.in_proj_qkv.a_t": a,
+        "pass.1.layers.0.linear_attn.in_proj_qkv.b_eff_t": b,
+        "coda.layers.2.mlp.shared_expert.down_proj.a_t": a,
+        "coda.layers.2.mlp.shared_expert.down_proj.b_eff_t": b,
+    }
+    adapter = LoopAdapter(weights, _lora_meta())
+
+    x = mx.random.normal((1, 3, d)).astype(mx.bfloat16)
+    got = adapter.core_lora(1, 0, "linear_attn.in_proj_qkv", x)
+    want = (x.astype(a.dtype) @ a) @ b
+    assert mx.array_equal(got.astype(want.dtype), want).item()
+
+    assert adapter.lora_sites("core") == {0: {"linear_attn.in_proj_qkv"}}
+    assert adapter.lora_sites("coda") == {2: {"mlp.shared_expert.down_proj"}}
+    # Trunk pass 0 and unlisted projections never carry a LoRA.
+    assert adapter.core_lora(0, 0, "linear_attn.in_proj_qkv", x) is None
+    assert adapter.core_lora(1, 0, "linear_attn.out_proj", x) is None
+
+
+def test_loop_adapter_without_lora_keeps_empty_sites():
+    """The 35B sidecar ships no LoRA pairs; both scopes stay empty."""
+    from mlx_vlm.models.qwen4_exp.loop import LoopAdapter
+
+    adapter = LoopAdapter({}, _lora_meta())
+    assert adapter.lora_sites("core") == {}
+    assert adapter.lora_sites("coda") == {}

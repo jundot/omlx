@@ -63,12 +63,14 @@ class LoopAdapter:
             raise ValueError(f"unsupported s_hat_mode {self.s_hat_mode!r}")
         if self.num_passes < 2:
             raise ValueError("loop sidecar requires num_passes >= 2")
-        lora = [k for k in weights if k.endswith((".a_t", ".b_eff_t"))]
-        if lora:
-            raise ValueError(
-                f"loop sidecar carries {len(lora)} LoRA tensors; LoRA pairs "
-                "are not supported yet"
-            )
+        # LoRA pairs (``.a_t`` / ``.b_eff_t``) are applied by the runtime at the
+        # projection sites named by their prefix; nothing to do at load time.
+        self.lora_prefixes = {
+            key.rsplit(".", 1)[0]
+            for key in weights
+            if key.endswith((".a_t", ".b_eff_t"))
+        }
+        self.dflash_bridges = bool(meta.get("has_dflash_bridges", False))
 
     @classmethod
     def from_dir(cls, path: str | Path) -> "LoopAdapter":
@@ -154,6 +156,60 @@ class LoopAdapter:
             delta = _rms_match(delta, x4)
         out = one_plus_dk * x4 + gamma * delta
         return out.reshape(*prefix, hc * d).astype(h.dtype)
+
+    def lora_delta(self, prefix: str, x: mx.array) -> mx.array | None:
+        """``(x @ a_t) @ b_eff_t`` for ``prefix``, or None when absent."""
+        a = self.weights.get(f"{prefix}.a_t")
+        b = self.weights.get(f"{prefix}.b_eff_t")
+        if a is None or b is None:
+            return None
+        delta = (x.astype(a.dtype) @ a) @ b
+        return delta.astype(x.dtype)
+
+    def core_lora(
+        self, pass_idx: int, layer_idx: int, sub: str, x: mx.array
+    ) -> mx.array | None:
+        """Extra-pass Core LoRA for ``sub`` on layer ``layer_idx`` (pass >= 1)."""
+        return self.lora_delta(f"pass.{pass_idx}.layers.{layer_idx}.{sub}", x)
+
+    def coda_lora(self, layer_idx: int, sub: str, x: mx.array) -> mx.array | None:
+        """Coda LoRA for ``sub`` on layer ``layer_idx``."""
+        return self.lora_delta(f"coda.layers.{layer_idx}.{sub}", x)
+
+    def lora_sites(self, scope: str) -> dict[int, set[str]]:
+        """``layer_idx -> {projection subkey, ...}`` carrying LoRAs in ``scope``.
+
+        ``scope='core'`` unions the extra passes ``1 .. num_passes-1``; the
+        trunk pass 0 never carries LoRAs.  ``scope='coda'`` is the coda span.
+        """
+        sites: dict[int, set[str]] = {}
+        core_prefixes = tuple(
+            f"pass.{p}.layers." for p in range(1, self.num_passes)
+        )
+        coda_prefix = "coda.layers."
+        for prefix in self.lora_prefixes:
+            if scope == "core":
+                split = next(
+                    (
+                        prefix[len(cp) :]
+                        for cp in core_prefixes
+                        if prefix.startswith(cp)
+                    ),
+                    None,
+                )
+            else:
+                split = (
+                    prefix[len(coda_prefix) :]
+                    if prefix.startswith(coda_prefix)
+                    else None
+                )
+            if not split:
+                continue
+            lid_s, _, sub = split.partition(".")
+            if not sub:
+                continue
+            sites.setdefault(int(lid_s), set()).add(sub)
+        return sites
 
     def apply_loop_cd(
         self, s_final: mx.array, s_ref: mx.array, omega: float | None = None
