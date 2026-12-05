@@ -410,3 +410,60 @@ def test_unlimited_ocr_caches_are_not_packed(scheduler, scheme):
     scheduler._turboquant_kv_scheme = scheme
     assert not scheduler._turboquant_eligible([DashKVCache(None)])
     assert not scheduler._turboquant_eligible([RingSlidingKVCache(128)])
+
+
+def _populated_qsa_cache():
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+
+    cache = QSAKVCache()
+    cache.update_and_fetch(mx.ones((1, 2, 7, 64)), mx.ones((1, 2, 7, 64)))
+    cache.update_indexer(mx.ones((1, 7, 8)), mx.ones((1, 7)))
+    return cache
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_qsa_cache_converts_to_qsa_quantized_kv(scheduler, populated):
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache, QSAQuantizedKVCache
+
+    caches = [_populated_qsa_cache() if populated else QSAKVCache()]
+    caches += [ArraysCache(size=2)]
+    caches += [_populated_qsa_cache() if populated else QSAKVCache() for _ in range(2)]
+    assert scheduler._turboquant_eligible(caches)
+    convert = (
+        scheduler._apply_turboquant_kv_convert
+        if populated
+        else scheduler._apply_turboquant_kv_empty
+    )
+    convert(caches)
+    assert type(caches[0]) is QSAQuantizedKVCache
+    assert type(caches[1]) is ArraysCache
+    assert type(caches[2]) is QSAQuantizedKVCache
+    # turboquant_skip_last keeps the last full-attention layer dense
+    assert type(caches[3]) is QSAKVCache
+    if populated:
+        converted = caches[0]
+        assert converted.offset == 7
+        assert converted.bits == 4
+        assert converted.index_keys.shape[1] == 7
+        assert converted.index_position_ids.shape[-1] == 7
+
+
+def test_qsa_cache_stays_refused_for_packed_schemes(scheduler):
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+
+    scheduler._turboquant_kv_scheme = "turboquant"
+    assert not scheduler._turboquant_eligible([QSAKVCache(), ArraysCache(size=2)])
+    scheduler._turboquant_kv_scheme = "affine8"
+    scheduler._turboquant_kv_bits = 8.0
+    caches = [QSAKVCache()]
+    scheduler._apply_turboquant_kv_empty(caches)
+    assert caches[0].bits == 8
+
+
+def test_qsa_affine_signature_reports_qsa_quantized(scheduler):
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache
+
+    scheduler.model = SimpleNamespace(make_cache=lambda: [QSAKVCache(), QSAKVCache()])
+    types, bits, _ = scheduler._infer_live_layer_cache_types()
+    assert types == ["QSAQuantizedKVCache", "QSAKVCache"]
+    assert bits == 4

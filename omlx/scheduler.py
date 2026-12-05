@@ -1460,11 +1460,31 @@ def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
     return type(cache_obj).__name__ in _TURBOQUANT_KV_CACHE_TYPES
 
 
+# Auxiliary-state caches whose to_quantized() carries the extra state into a
+# uniform-quantized twin (QSA's float indexer -> QSAQuantizedKVCache). DASH's
+# DashQuantizedKVCache is intentionally absent: the router summary path has
+# no quantized serving flow yet.
+_AUX_KV_AFFINE_SOURCES = frozenset({"QSAKVCache"})
+_AUX_KV_QUANTIZED_TYPES = frozenset({"QSAQuantizedKVCache"})
+
+
+_AUX_KV_UNIFORM_TYPES = _AUX_KV_AFFINE_SOURCES | _AUX_KV_QUANTIZED_TYPES
+
+
+def _aux_kv_uniform_quantizable(cache_obj: Any) -> bool:
+    """Auxiliary-state cache with a uniform-quantized target form."""
+    return getattr(cache_obj, "preserve_auxiliary_kv_state", False) and (
+        type(cache_obj).__name__ in _AUX_KV_UNIFORM_TYPES
+    )
+
+
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
     """Cache layer counted by TurboQuant's skip-last full-attention rule."""
-    return isinstance(
-        cache_obj, (_MLXKVCache, _vlm_cache.KVCache)
-    ) or _is_turboquant_kv_cache(cache_obj)
+    return (
+        isinstance(cache_obj, (_MLXKVCache, _vlm_cache.KVCache))
+        or _is_turboquant_kv_cache(cache_obj)
+        or type(cache_obj).__name__ in ("QSAKVCache", "QSAQuantizedKVCache")
+    )
 
 
 class _BoundaryStoreUnavailable(Exception):
@@ -4299,10 +4319,17 @@ class Scheduler:
         def _ok(c: Any) -> bool:
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
+            # Uniform affine schemes convert fine when the cache carries its
+            # own to_quantized (QSA's indexer state survives in
+            # QSAQuantizedKVCache).
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
                 type(c).__name__ == "RingSlidingKVCache"
             ):
-                return False
+                return (
+                    getattr(self, "_turboquant_kv_scheme", "turboquant")
+                    in ("affine4", "affine8")
+                    and _aux_kv_uniform_quantizable(c)
+                )
             if isinstance(c, (KVCache, _vlm_cache.KVCache)):
                 return True
             if isinstance(c, (ArraysCache, _vlm_cache.ArraysCache)):
@@ -4375,6 +4402,14 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
+            if getattr(cache_obj, "preserve_auxiliary_kv_state", False):
+                if (
+                    type(cache_obj).__name__ in _AUX_KV_AFFINE_SOURCES
+                    and i != last_kv_idx
+                ):
+                    prompt_cache[i] = cache_obj.to_quantized(bits=int(bits))
+                    converted += 1
+                continue
             if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
@@ -4419,6 +4454,14 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
+            if getattr(cache_obj, "preserve_auxiliary_kv_state", False):
+                if (
+                    type(cache_obj).__name__ in _AUX_KV_AFFINE_SOURCES
+                    and i != last_kv_idx
+                ):
+                    prompt_cache[i] = cache_obj.to_quantized(bits=int(bits))
+                    converted += 1
+                continue
             if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
                 if restored_prefix is not None:
@@ -17381,7 +17424,11 @@ class Scheduler:
         }.get(scheme, "TurboQuantKVCache")
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):
-                layer_cache_types[idx] = packed_type
+                layer_cache_types[idx] = (
+                    "QSAQuantizedKVCache"
+                    if _aux_kv_uniform_quantizable(cache_list[idx])
+                    else packed_type
+                )
 
         # The depth is keyed off the same eligibility gate the request path
         # uses, not the rewritten names: models whose convertible caches sit
