@@ -183,3 +183,31 @@ def test_sorted_call_past_32768_rows_matches_reference(monkeypatch, nax_route):
     assert out.shape == ref.shape
     err = mx.abs(out.astype(mx.float32) - ref).max().item()
     assert err < 0.2, f"sorted call past 32768 rows is corrupt: max err {err}"
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available()
+    or mx.device_info().get("device_name") != "Apple M5 Pro",
+    reason="needs the M5 Pro sorted QMV",
+)
+def test_short_sorted_qwen4_projection_matches_stock_with_partial_group(monkeypatch):
+    rows, experts, n, k = 157, 256, 2048, 512
+    keys = mx.random.split(mx.random.key(5935), 3)
+    x = mx.random.normal((rows, 1, k), key=keys[0]).astype(mx.bfloat16)
+    weights = mx.random.normal((4, n, k), key=keys[1]).astype(mx.bfloat16)
+    w, s, b = mx.quantize(weights, group_size=64, bits=4)
+    banks = mx.arange(experts) % 4
+    w, s, b = w[banks], s[banks], b[banks]
+    ids = mx.sort(mx.random.randint(0, experts, (rows,), key=keys[2]).astype(mx.uint32))
+    params = dict(
+        rhs_indices=ids, transpose=True, group_size=64, bits=4, sorted_indices=True
+    )
+    expected = mx.gather_qmm(x, w, s, b, **params)
+    assert apply_m5_gather_qmm_workaround()
+
+    def stock_fallback(*args, **kwargs):
+        pytest.fail("supported sparse expert rows fell back to the stock projection")
+
+    monkeypatch.setattr(patch_mod, "_original_gather_qmm", stock_fallback)
+    actual = mx.gather_qmm(x, w, s, b, **params)
+    assert mx.array_equal(actual, expected).item()
