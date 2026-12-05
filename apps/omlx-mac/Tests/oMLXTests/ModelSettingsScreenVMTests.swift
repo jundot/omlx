@@ -838,6 +838,21 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertFalse(vm.externalEnginePleStreaming)
     }
 
+    func testMemoryPageSummaryHonorsTheStreamingRow() {
+        let vm = ModelSettingsScreenVM()
+        vm.qwen4PleSsdOffloadSupported = true
+        vm.externalEngine = "splash"
+        vm.ssdNgramOffload = true
+        XCTAssertEqual(vm.summary(for: .memory), "SSD N-gram Offload")
+        vm.ssdNgramOffload = false
+        XCTAssertEqual(vm.summary(for: .memory), "Off")
+
+        // Engines that ignore the table keep the whole page marked unused.
+        vm.externalEngine = "transformers"
+        vm.ssdNgramOffload = true
+        XCTAssertEqual(vm.summary(for: .memory), "Not used with external engine")
+    }
+
     func testUndoingAnEditClearsTheUnsavedState() {
         let vm = ModelSettingsScreenVM()
         vm.resetWorkingBaseline()

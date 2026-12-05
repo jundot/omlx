@@ -1640,8 +1640,15 @@ final class ModelSettingsScreenVM {
                               comment: "Profile banner title when the model uses server defaults")
             }
             return profileDisplayName(scope: activeProfileScope, name: name)
-        case .acceleration, .memory, .experimental:
+        case .acceleration, .experimental:
             if !effectiveExternalEngine.isEmpty { return Self.summaryExternalEngine }
+            return Self.summary(enabledFeatures(on: page), empty: Self.summaryOff)
+        case .memory:
+            // The SSD N-gram row stays live on a Splash that streams the
+            // table itself, so that page is not fully external-engine.
+            if !effectiveExternalEngine.isEmpty && !externalEnginePleStreaming {
+                return Self.summaryExternalEngine
+            }
             return Self.summary(enabledFeatures(on: page), empty: Self.summaryOff)
         case .advanced:
             return Self.summary(enabledFeatures(on: .advanced), empty: Self.summaryOff)

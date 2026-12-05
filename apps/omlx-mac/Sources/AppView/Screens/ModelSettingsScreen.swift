@@ -980,7 +980,8 @@ private struct TopPage: View {
     private func pageRow(
         _ page: ModelSettingsPage, symbol: String, gradient: [Color], isLast: Bool = false
     ) -> some View {
-        let enginePage = page == .acceleration || page == .memory || page == .experimental
+        let enginePage = page == .acceleration || page == .experimental
+            || (page == .memory && !vm.externalEnginePleStreaming)
         return NavRow(label: page.title,
                       value: vm.summary(for: page),
                       isLast: isLast,
