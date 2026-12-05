@@ -1635,6 +1635,7 @@
   "modal.model_settings.dflash_long_context_tuning": "Optimierung für lange Kontexte",
   "modal.model_settings.dflash_quantization": "Quantisierung",
   "modal.model_settings.dflash_verify_adaptive": "adaptiv (Standard)",
+  "modal.model_settings.dflash_verify_bulk_copy": "Bulk prompt copy (Qwen4 MoE, may change greedy output)",
   "modal.model_settings.dflash_verify_hint": "Prüfalgorithmus. „adaptive“ verkleinert den geprüften Block bei sinkender Akzeptanz; „dflash“ und „off“ prüfen stets den gesamten Block.",
   "modal.model_settings.dflash_verify_mode": "Prüfmodus",
   "modal.model_settings.dflash_verify_off": "aus",

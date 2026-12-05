@@ -11,6 +11,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 | Family | Engine | Speculation |
 |---|---|---|
 | Qwen3.5 / Qwen3.6 / Qwen3.8 (`qwen3_5`, `qwen3_5_moe`) | VLM or text | concurrent rows |
+| Qwen4-35B-A3B (`qwen4_moe`) | VLM | concurrent rows with RadixArk/Qwen4-35B-A3B-Dflash2 |
 | Qwen3, Qwen3-MoE (`qwen3`, `qwen3_moe`) | text | single row |
 | Laguna (`laguna`) | text | single row |
 | MiMo V2 (`mimo_v2`, `mimo_v2_flash`) | text | single row |
@@ -28,7 +29,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 | `dflash_enabled`, `dflash_draft_model` | Turn DFlash on with a draft checkpoint (local path or discovered model id). Without a draft model, a draft bundled in the target's `dflash/` directory (MiMo V2) is used. |
 | `dflash_draft_quant_enabled`, `dflash_draft_quant_weight_bits`, `dflash_draft_quant_group_size` | Affine-quantize a bf16 draft at load. |
 | `dflash_block_size` | Block size (anchor plus proposals); clamped to the trained block and to the Lightning MTP verify limit (9). |
-| `dflash_verify_mode` | `adaptive` (default) lets the Lightning MTP depth controllers choose how many drafts of each block to verify from measured cost and acceptance; `dflash` and `off` verify the whole block. A stored `ddtree` loads as `adaptive`. |
+| `dflash_verify_mode` | `adaptive` (default) lets the Lightning MTP depth controllers choose how many drafts of each block to verify from measured cost and acceptance; `dflash` and `off` verify the whole block. On Qwen4 MoE, `bulk_copy` also verifies long prompt matches in a single causal prefill when a greedy request decodes alone. Recent substitutions in the output can be proposed again when they recur in the prompt. Every proposed token is checked against the target. Prefill rounding can change greedy output. A stored `ddtree` loads as `adaptive`. |
 | `dflash_draft_window_size` | Context tokens the drafter attends to (default: the draft's `sliding_window`, else 2048). |
 
 DFlash is mutually exclusive with Lightning MTP, VLM MTP and MoE expert offload. Changing any DFlash setting on a loaded model reloads it.

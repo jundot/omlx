@@ -1635,6 +1635,7 @@
   "modal.model_settings.dflash_long_context_tuning": "Long-context tuning",
   "modal.model_settings.dflash_quantization": "Quantization",
   "modal.model_settings.dflash_verify_adaptive": "adaptive (default)",
+  "modal.model_settings.dflash_verify_bulk_copy": "Bulk prompt copy (Qwen4 MoE, may change greedy output)",
   "modal.model_settings.dflash_verify_hint": "Verifier algorithm. \"adaptive\" shrinks the verified block when acceptance drops; \"dflash\" and \"off\" always verify the full block.",
   "modal.model_settings.dflash_verify_mode": "Verify mode",
   "modal.model_settings.dflash_verify_off": "off",

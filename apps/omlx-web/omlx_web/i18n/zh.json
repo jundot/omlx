@@ -1635,6 +1635,7 @@
   "modal.model_settings.dflash_long_context_tuning": "长上下文调优",
   "modal.model_settings.dflash_quantization": "量化",
   "modal.model_settings.dflash_verify_adaptive": "自适应（默认）",
+  "modal.model_settings.dflash_verify_bulk_copy": "Bulk prompt copy (Qwen4 MoE, may change greedy output)",
   "modal.model_settings.dflash_verify_hint": "验证器算法。“自适应”在接受率下降时缩小验证的块；“dflash”和“关闭”始终验证整个块。",
   "modal.model_settings.dflash_verify_mode": "验证模式",
   "modal.model_settings.dflash_verify_off": "关闭",

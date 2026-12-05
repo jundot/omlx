@@ -133,7 +133,10 @@ class DFlashDrafter:
         attn = model.layers[0].self_attn
         # Laguna drafts with causal block attention; DFlash v1/v2 blocks
         # attend both ways unless the checkpoint says otherwise.
-        self.causal = bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
+        causal_dflash2 = self.kind == "dflash2" and getattr(
+            model.config, "is_causal", False
+        )
+        self.causal = causal_dflash2 or bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
         self._rows: dict[Any, _RowContext] = {}
         self._cohort: _Cohort | None = None
         # Prefill captures wait under the request id until the scheduler
@@ -153,7 +156,7 @@ class DFlashDrafter:
         self._predraft: _Predraft | None = None
         # Sliding-window draft layers: block query j attends the context
         # window ending at its own position instead of the block's start.
-        self.query_windows = False
+        self.query_windows = causal_dflash2
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
@@ -789,27 +792,19 @@ class DFlashDrafter:
         ring_valid = (
             (pos >= 0) & (pos >= (totals - slots)[:, None]) & (pos < totals[:, None])
         )
-        if self.causal:
-            # Each block query sees the context and the block rows up to it.
+        if self.causal or self.query_windows:
+            history = mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity))
+            positions = mx.arange(block)
+            block_mask = mx.ones((block, block), dtype=mx.bool_)
+            if self.query_windows:
+                lower = totals[:, None] + positions - slots
+                history = history & (pos[:, None, :] >= lower[:, :, None])
+            if self.causal:
+                block_mask = positions[None, :] <= positions[:, None]
+                if self.query_windows:
+                    block_mask = block_mask & (positions[None, :] >= positions[:, None] - slots)
             mask = mx.concatenate(
-                [
-                    mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity)),
-                    mx.broadcast_to(
-                        mx.tril(mx.ones((block, block), dtype=mx.bool_)),
-                        (batch, block, block),
-                    ),
-                ],
-                axis=2,
-            )[:, None]
-        elif self.query_windows:
-            lower = totals[:, None] + mx.arange(block, dtype=mx.int32) - slots
-            windowed = (
-                (pos[:, None, :] >= 0)
-                & (pos[:, None, :] >= lower[:, :, None])
-                & (pos[:, None, :] < totals[:, None, None])
-            )
-            mask = mx.concatenate(
-                [windowed, mx.ones((batch, block, block), dtype=mx.bool_)], axis=2
+                [history, mx.broadcast_to(block_mask, (batch, block, block))], axis=2
             )[:, None]
         else:
             mask = mx.concatenate(

@@ -19,6 +19,7 @@ import math
 import time
 import weakref
 from collections import deque
+from copy import copy
 from dataclasses import dataclass, field
 from statistics import median
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from omlx.utils.sampling import fused_topk_logprobs
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
+from .edit_copy import EditContextCopy
 
 logger = logging.getLogger(__name__)
 
@@ -4540,6 +4542,11 @@ def _max_verify_rows(model: Any) -> Optional[int]:
     return None
 
 
+def _tokens_to_commit_boundary(gen_batch):
+    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+    return align - len(gen_batch.tokens[0]) % align if align > 0 else 0
+
+
 def _context_copy_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -4562,12 +4569,21 @@ def _context_copy_drafts(
         # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
         # 16); without one only row-exact targets cover 16-row windows.
         cap = _max_verify_rows(gen_batch.model)
-        state.context_copy = _context_copy.ContextCopy(
+        drafter = _drafter_for(gen_batch.model)
+        bulk_copy = (
+            getattr(drafter, "bulk_copy", False)
+            and _cluster_mtp(gen_batch.model) is None
+            and _is_greedy(gen_batch)
+        )
+        copier_type = EditContextCopy if bulk_copy else _context_copy.ContextCopy
+        state.context_copy = copier_type(
+            max_copy=255 if bulk_copy else _context_copy.MAX_COPY,
             wide_window=(
                 cap > _context_copy.MAX_COPY
                 if cap is not None
                 else _row_exact_verify(gen_batch.model)
-            )
+            ),
+            wide_after_one_window=getattr(drafter, "wide_after_one_window", False),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -4583,6 +4599,14 @@ def _context_copy_drafts(
         return copier.propose(room)
     if copier.wide_window:
         copied = copier.propose(min(room, block), wide_limit=room)
+        if len(copied) > _context_copy.MAX_COPY:
+            matcher = copy(gen_batch._matchers[0])
+            for token in committed_ids:
+                matcher.advance(token)
+            for index, token in enumerate(copied):
+                if matcher.advance(token):
+                    # The target's bonus row predicts the stop or its correction.
+                    return copied[: max(1, index)]
         if len(copied) > block:
             return copied
     else:
@@ -4669,6 +4693,16 @@ def _run_verify_cycle_chain(
             state,
             state.controller.cur if state.controller is not None else state.depth,
         )
+    bulk_verify = False
+    if (
+        state.copy_drafts
+        and verify_result is None
+        and state.drafts.size > _context_copy.MAX_COPY
+    ):
+        bulk_verify = True
+        boundary = _tokens_to_commit_boundary(gen_batch)
+        if boundary:
+            _clip_block_drafts(state, boundary)
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
@@ -4693,7 +4727,14 @@ def _run_verify_cycle_chain(
 
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
-    if verify_result is None:
+    if bulk_verify and k > _context_copy.MAX_COPY:
+        verify_result, commit_cache = gen_batch.model(
+            inputs[None, :],
+            cache=gen_batch.prompt_cache,
+            capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+            bulk_prompt_copy=True,
+        )
+    elif verify_result is None:
         verify_result = _call_backbone_captured(
             gen_batch.model,
             inputs[None, :],
@@ -4727,6 +4768,7 @@ def _run_verify_cycle_chain(
     # settles this cycle; plain single-row cycles only.
     can_predraft = (
         drafter is not None
+        and not copy_cycle
         and procs is None
         and draft_jobs is None
         and commit_cache is None
@@ -4892,9 +4934,7 @@ def _run_verify_cycle_chain(
     # Apply boundary alignment after the rollback clamp so its final accepted
     # count remains authoritative. If alignment itself requires more rollback,
     # re-run the model clamp against the shorter accepted prefix.
-    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
-    emitted = len(gen_batch.tokens[0])
-    to_boundary = ((emitted // align) + 1) * align - emitted if align > 0 else 0
+    to_boundary = _tokens_to_commit_boundary(gen_batch)
     if 0 < to_boundary < m:
         m = to_boundary
         if callable(clamp):
@@ -4906,8 +4946,6 @@ def _run_verify_cycle_chain(
 
     remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
     limit = max(0, remaining - 1)
-    from copy import copy
-
     matcher = copy(gen_batch._matchers[0])
     for j, token in enumerate(draft_ids[:m] + [emit_last_id]):
         if matcher.advance(token):
@@ -4941,7 +4979,7 @@ def _run_verify_cycle_chain(
     # A clamp can put the final verify token on the boundary, while a full
     # accept can put its bonus token there. Neither token is present in the
     # backbone cache yet, so materialize it before the queue reaches it.
-    materialize_boundary_emit = align > 0 and to_boundary > 0 and to_boundary == m + 1
+    materialize_boundary_emit = to_boundary == m + 1
     state.boundary_emit_pending = materialize_boundary_emit
     if materialize_boundary_emit:
         draft_jobs = None

@@ -8,6 +8,7 @@ import copy
 import gc
 import importlib.util
 import json
+import random
 import sys
 from types import SimpleNamespace
 
@@ -17,7 +18,7 @@ import pytest
 from mlx.utils import tree_flatten
 from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
-from mlx_lm.generate import BatchGenerator
+from mlx_lm.generate import BatchGenerator, StopSequences
 from mlx_lm.models import qwen3, qwen3_5
 from mlx_lm.models.cache import KVCache, make_prompt_cache
 from mlx_vlm.models.cache import BatchPoolingCache
@@ -36,6 +37,7 @@ from omlx.patches.mlx_lm_mtp import (
     qwen35_model,
 )
 from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
+from omlx.patches.mlx_lm_mtp.edit_copy import EditContextCopy
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
@@ -3982,6 +3984,12 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     drafter.context_copy = True
     copies = []
 
+    def predraft(batch, state, captured, count, anchor):
+        assert not state.copy_drafts
+        return False
+
+    monkeypatch.setattr(drafter, "predraft", predraft, raising=False)
+
     def propose(self, limit):
         done = len(self._ids) - len(prompt)
         copied = list(expected[0][done : done + limit])
@@ -4001,6 +4009,31 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     # Copy cycles feed their committed rows without drafting a block.
     for uid in terminal:
         assert drafter.fed[uid] == len(output[uid])
+
+
+@pytest.mark.parametrize("align", [0, 8])
+def test_shared_block_drafts_with_context_copy(monkeypatch, align):
+    prompts, limits = [[1, 2], [10, 11]], [30, 30]
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, prompts, limits)
+    model = _drafted_counting_model(2)
+    model._omlx_mtp_commit_align = align
+    drafter = model._omlx_drafter
+    drafter.context_copy = True
+    cohorts = []
+
+    def predraft_batch(items):
+        cohorts.append([len(row.tokens[0]) for row, _, _, _, _ in items])
+        return False
+
+    monkeypatch.setattr(drafter, "predraft_batch", predraft_batch, raising=False)
+    output, _ = generate(model, prompts, limits)
+    assert output == expected
+    assert cohorts
+    assert all(len(group) == 2 for group in cohorts)
+    if align:
+        assert all(n // align == (n + 3) // align for group in cohorts for n in group)
 
 
 class IllegalThenLegalDrafter(TableDrafter):
@@ -5625,6 +5658,67 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
     # Four tokens of room left: a copy that cannot fill the block is dropped.
     gen_batch.max_tokens = [5]
     assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
+
+
+def test_bulk_copy_ends_before_target_predicts_stop():
+    source = list(range(100, 180))
+    history = source + source[:16]
+    matcher = StopSequences([source[26:28]]).matcher()
+    batch = SimpleNamespace(
+        model=_model("qwen4"),
+        tokens=[history],
+        max_tokens=[128],
+        _num_tokens=[0],
+        _matchers=[matcher],
+    )
+    state = SimpleNamespace(
+        context_copy=EditContextCopy(True, wide_after_one_window=True, max_copy=255)
+    )
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[16:18]
+    state.context_copy.observe(2, 2)
+    batch.tokens = [history + source[16:18]]
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:27]
+    assert not matcher.advance(source[27])
+
+
+@pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])
+def test_block_drafter_widens_after_one_matched_window(short_match, width):
+    source = list(range(100, 180))
+    history = source + source[:16]
+    model = _model("qwen4")
+    model._omlx_drafter = SimpleNamespace(wide_after_one_window=short_match)
+    batch = SimpleNamespace(
+        model=model, tokens=[history], max_tokens=[128], _num_tokens=[0]
+    )
+    state = SimpleNamespace(context_copy=None)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[16:18]
+    state.context_copy.observe(2, 2)
+    batch.tokens = [history + source[16:18]]
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18 : 18 + width]
+    state.context_copy.observe(1, width)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:20]
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_bulk_copy_predicts_edits_from_committed_tokens(periodic):
+    rng = random.Random(817)
+    prompt = [rng.randrange(100, 999) for _ in range(300)]
+    if periodic:
+        edited = [77 if i % 11 == 0 else token for i, token in enumerate(prompt)]
+        observed = 28
+    else:
+        for i in range(17, len(prompt), 11):
+            prompt[i] = 35
+        edited = [77 if token == 35 else token for token in prompt]
+        observed = 34
+    copier = EditContextCopy(True, wide_after_one_window=True, max_copy=255)
+    history = prompt.copy()
+    for i in range(0, observed, 2):
+        committed = edited[i : i + 2]
+        copier.extend(history, committed)
+        history.extend(committed)
+        proposal = copier.propose(2, wide_limit=65)
+    assert proposal == edited[observed : observed + 65]
 
 
 def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
