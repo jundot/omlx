@@ -76,6 +76,9 @@ install_capacity_methods(BatchKVCache)
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
+# SSD-backed PLE rows are hashed on the host, so their gather waits only for
+# the token ids, not for the layers queued before the PLE layer.
+_PLE_HOST_INDICES = True
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 
 
@@ -3521,6 +3524,9 @@ _PLE_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 # Gathers of more rows read their missing pages on the I/O pool first; smaller
 # ones (a decode token's rows in each shard) are advised to the kernel instead.
 _PLE_POOL_PREFETCH_ROWS = 8
+# Gathers of at most this many rows (decode and verify steps) copy each
+# tensor family's rows in one vectorized read.
+_PLE_SMALL_GATHER_ROWS = 256
 # Slow gathers may indicate page eviction. Allow normal gather overhead and
 # rate-limit retries; elapsed time is a heuristic, not a residency check.
 _PLE_REARM_FLOOR_SECONDS = 0.0005
@@ -3918,6 +3924,78 @@ class DiskBackedShardedEmbedding(nn.Module):
             return None
         return shard, local, touched, specs, families, dtypes, bits, group_size
 
+    def _row_table(self, family: int):
+        """Per shard: reader, absolute byte offset of row 0, and row width, for one tensor family."""
+        tables = self.__dict__.setdefault("_row_tables", {})
+        table = tables.get(family)
+        if table is None:
+            readers, reader_ids, bases, widths = [], [], [], []
+            for shard_index in range(len(self.shard_sizes)):
+                key = self._shard_specs[shard_index][family]
+                reader = self._tensor_readers[key]
+                if reader not in readers:
+                    readers.append(reader)
+                entry = reader._header[key]
+                start, end = entry["data_offsets"]
+                reader_ids.append(readers.index(reader))
+                bases.append(reader._data_start + start)
+                widths.append((end - start) // entry["shape"][0])
+            table = (
+                readers,
+                np.asarray(reader_ids, dtype=np.int64),
+                np.asarray(bases, dtype=np.int64),
+                np.asarray(widths, dtype=np.int64),
+            )
+            tables[family] = table
+        return table
+
+    def _assemble_small(self, host: np.ndarray, plan) -> dict[int, np.ndarray] | None:
+        """``_assemble`` for a few rows: one byte gather per tensor family and
+        file instead of one call per row. Every page the rows touch is advised
+        before the copy, as ``_assemble`` advises a decode token's rows, so
+        evicted pages are read together rather than faulted one by one."""
+        shard, local, _, _, families, dtypes, _, _ = plan
+        np_types = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "U32": "<u4", "F8_E4M3": "u1"}
+        buffers: dict[int, np.ndarray] = {}
+        for family in families:
+            readers, reader_ids, bases, widths = self._row_table(family)
+            row_widths = widths[shard]
+            width = int(row_widths[0])
+            np_type = np_types.get(dtypes[family])
+            if np_type is None or (row_widths != width).any() or width % np.dtype(np_type).itemsize:
+                return None
+            offsets = bases[shard] + local * width
+            out = np.empty((host.size, width), dtype=np.uint8)
+            row_readers = reader_ids[shard]
+            for reader_id in np.unique(row_readers):
+                reader = readers[int(reader_id)]
+                mask = row_readers == reader_id
+                row_offsets = offsets[mask]
+                with reader._resource_lock:
+                    if reader._mapping is None:
+                        raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
+                    pages = np.unique(
+                        np.concatenate(
+                            (
+                                row_offsets // _PLE_PAGE_SIZE,
+                                (row_offsets + width - 1) // _PLE_PAGE_SIZE,
+                            )
+                        )
+                    )
+                    for page in pages.tolist():
+                        reader._mapping.madvise(
+                            mmap.MADV_WILLNEED, page * _PLE_PAGE_SIZE, _PLE_PAGE_SIZE
+                        )
+                    mapped = np.frombuffer(reader._mapping, dtype=np.uint8)
+                    try:
+                        out[mask] = mapped[
+                            row_offsets[:, None] + np.arange(width, dtype=np.int64)
+                        ]
+                    finally:
+                        del mapped
+            buffers[family] = out.view(np_type)
+        return buffers
+
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
         shard, local, touched, specs, families, _, _, _ = plan
@@ -3987,9 +4065,24 @@ class DiskBackedShardedEmbedding(nn.Module):
                 raise RuntimeError("SSD-backed Qwen4 PLE embedding is closed")
             return self._call_owned(indices)
 
+    def gather_host(self, host: np.ndarray, shape: tuple[int, ...]) -> mx.array:
+        """Rows for indices already on the host, in ``shape`` order.
+
+        Unlike ``__call__`` this does not evaluate an index array on the
+        device, so the forward does not wait here for the layers queued
+        before the gather."""
+        self._require_owner()
+        if host.size and (host.min() < 0 or host.max() >= self.shard_offsets[-1]):
+            raise IndexError("embedding index is outside the sharded vocabulary")
+        with self._prefetch_lock:
+            if self._prefetch_closed:
+                raise RuntimeError("SSD-backed Qwen4 PLE embedding is closed")
+            return self._gather_owned(host, tuple(shape), small=True)
+
     def _call_owned(self, indices):
-        shape = indices.shape
-        host = self._host_indices(indices)
+        return self._gather_owned(self._host_indices(indices), indices.shape)
+
+    def _gather_owned(self, host, shape, small=False):
         if host.size == 0:
             return mx.zeros((*shape, self.dims), dtype=self.weight_scale.dtype)
         pending = self._pending.pop(host.tobytes(), None)
@@ -4001,7 +4094,11 @@ class DiskBackedShardedEmbedding(nn.Module):
             plan = self._plan(host)
             if plan is None:
                 return self._gather_per_shard([int(index) for index in host], shape)
-            buffers = self._assemble(host, plan)
+            buffers = None
+            if small and host.size <= _PLE_SMALL_GATHER_ROWS:
+                buffers = self._assemble_small(host, plan)
+            if buffers is None:
+                buffers = self._assemble(host, plan)
         _, _, touched, _, families, dtypes, bits, group_size = plan
         self.last_touched_shards = tuple(touched)
         self.rows_read = int(host.size)
@@ -4626,6 +4723,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         self.ngram_heads_vocab_sizes = mx.array(head_vocab_sizes, dtype=mx.int64)
         self.ngram_heads_offsets = mx.array(head_offsets, dtype=mx.int64)
+        # The same hash constants for host-side hashing (SSD-backed tables).
+        self._host_hash = (
+            np.asarray(self.layer_multipliers.tolist(), dtype=np.int64),
+            np.asarray(head_vocab_sizes, dtype=np.int64),
+            np.asarray(head_offsets, dtype=np.int64),
+        )
         # Rows each head's indices fall in (the sharded lookup picks shards
         # per head on the device).
         self._head_row_ranges = tuple(
@@ -4708,6 +4811,90 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 
         return mx.concatenate(blocks, axis=-1)[:, -length:]
 
+    def _host_shift_right_ignore_eos(self, tokens: np.ndarray, shift: int) -> np.ndarray:
+        """``_shift_right_ignore_eos`` on host int64 tokens ``[batch, seq_len]``."""
+        if shift == 0:
+            return tokens
+        batch, seq_len = tokens.shape
+        positions = np.arange(seq_len, dtype=np.int64)
+        eos_positions = np.where(tokens == self.eos_token_id, positions, -1)
+        previous_eos_inclusive = np.maximum.accumulate(eos_positions, axis=1)
+        previous_eos = np.concatenate(
+            [np.full((batch, 1), -1, dtype=np.int64), previous_eos_inclusive[:, :-1]],
+            axis=1,
+        )
+        position_in_segment = positions[None] - (previous_eos + 1)
+        source_positions = positions - shift
+        shifted = tokens[:, np.maximum(source_positions, 0)]
+        valid = (position_in_segment >= shift) & (source_positions[None] >= 0)
+        return np.where(valid, shifted, self.eos_token_id)
+
+    def _host_ngram_indices(self, token_history: np.ndarray, length: int) -> np.ndarray:
+        """``_ngram_indices`` on the host. The multipliers keep every product
+        below 2**63 for in-vocabulary tokens, so int64 arithmetic matches."""
+        multipliers, sizes, offsets = self._host_hash
+        shifted_tokens = [
+            self._host_shift_right_ignore_eos(token_history, shift)
+            for shift in range(self.ngram_size)
+        ]
+        blocks = []
+        for ngram in range(2, self.ngram_size + 1):
+            start = (ngram - 2) * self.heads_per_ngram
+            end = start + self.heads_per_ngram
+            mixed_ids = shifted_tokens[0] * multipliers[0]
+            for position in range(1, ngram):
+                mixed_ids = np.bitwise_xor(
+                    mixed_ids, shifted_tokens[position] * multipliers[position]
+                )
+            blocks.append(
+                mixed_ids[..., None] % sizes[None, None, start:end]
+                + offsets[None, None, start:end]
+            )
+        return np.concatenate(blocks, axis=-1)[:, -length:]
+
+    def schedule_host_inputs(self, input_ids: mx.array, cache) -> None:
+        """Queue what ``_call_host`` reads back ahead of the forward's layers.
+
+        Evaluated here, before the first layer is queued, the token ids and
+        the previous token window are ready when this layer reads them,
+        instead of waiting for the layers queued in between."""
+        if not hasattr(self.ngram_embedding, "gather_host"):
+            return
+        if cache is not None and cache[3] is not None:
+            mx.async_eval(input_ids, cache[3])
+        else:
+            mx.async_eval(input_ids)
+
+    def _host_previous_context(self, tokens: np.ndarray, cache) -> np.ndarray:
+        """The previous ``context_len`` tokens on the host."""
+        if cache is None or cache[3] is None:
+            return np.full(
+                (tokens.shape[0], self.context_len), self.eos_token_id, dtype=np.int64
+            )
+        return np.asarray(cache[3]).astype(np.int64)
+
+    def _call_host(self, input_ids: mx.array, cache: Optional[ArraysCache]):
+        """``__call__`` for an SSD-backed table, hashing the rows on the host.
+
+        The rows must be read on the host, so the token ids are needed there.
+        ``schedule_host_inputs`` queued the ids and the previous window before
+        the first layer, so reading them waits only for the step that produced
+        them; hashing on the device would also wait for the layers queued
+        before this one (and one more device round trip)."""
+        tokens = np.asarray(input_ids).astype(np.int64)
+        history = np.concatenate(
+            [self._host_previous_context(tokens, cache), tokens], axis=-1
+        )
+        if cache is not None:
+            token_history = mx.concatenate(
+                [self._previous_context(input_ids, cache), input_ids.astype(mx.int64)],
+                axis=-1,
+            )
+            cache.update_window(3, token_history, self.context_len)
+        indices = self._host_ngram_indices(history, tokens.shape[1])
+        embeddings = self.ngram_embedding.gather_host(indices.reshape(-1), indices.shape)
+        return embeddings.reshape(*embeddings.shape[:-2], -1)
+
     def prefetch(self, next_ids: mx.array, previous_context: mx.array) -> None:
         """Gather the rows of an upcoming chunk ahead of time (SSD-backed tables only)."""
         prefetch = getattr(self.ngram_embedding, "prefetch", None)
@@ -4718,6 +4905,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         prefetch(self._ngram_indices(history, next_ids.shape[1]))
 
     def __call__(self, input_ids: mx.array, cache: Optional[ArraysCache]):
+        if _PLE_HOST_INDICES and hasattr(self.ngram_embedding, "gather_host"):
+            return self._call_host(input_ids, cache)
         input_ids = input_ids.astype(mx.int64)
         previous_context = self._previous_context(input_ids, cache)
 
@@ -5030,6 +5219,9 @@ class Qwen4ExpModel(nn.Module):
         self.fa_idx = next(
             (i for i, layer in enumerate(self.layers) if not layer.is_linear), 0
         )
+        self._ple_layer_ids = tuple(
+            i for i, layer in enumerate(self.layers) if "ple" in layer
+        )
 
     def __call__(
         self,
@@ -5074,6 +5266,11 @@ class Qwen4ExpModel(nn.Module):
             and hidden_states.shape[0] * hidden_states.shape[1]
             <= _EAGER_DISPATCH_MAX_ROWS
         )
+        if _PLE_HOST_INDICES and inputs is not None:
+            for index in self._ple_layer_ids:
+                self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
+                    inputs, cache[index]
+                )
         write = None
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask

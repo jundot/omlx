@@ -2516,6 +2516,248 @@ def test_ngram_prefetch_computes_the_next_chunks_indices():
 
 
 
+@pytest.mark.parametrize("previous", [None, [[7, 0], [0, 0], [3, 9]]])
+def test_host_ngram_indices_match_the_device_hash(previous):
+    """The host hash (EOS segment resets included) equals ``_ngram_indices``."""
+    import numpy as np
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+
+    config = _tiny_config()
+    config = getattr(config, "text_config", config)
+    embedding = Qwen4ExpNGramEmbedding(config, config.ple_embed_dim, 1, 0)
+    eos = embedding.eos_token_id
+    rng = np.random.default_rng(0)
+    tokens = rng.integers(0, config.vocab_size, size=(3, 9))
+    tokens[0, 2] = tokens[1, 0] = tokens[2, 7] = tokens[2, 8] = eos
+    tokens[0, -1] = config.vocab_size - 1
+    context = (
+        np.full((3, embedding.context_len), eos)
+        if previous is None
+        else np.asarray(previous)
+    )
+    history = np.concatenate([context, tokens], axis=1).astype(np.int64)
+    for length in (1, 3, tokens.shape[1]):
+        device = embedding._ngram_indices(mx.array(history), length)
+        host = embedding._host_ngram_indices(history, length)
+        assert host.dtype == np.int64 and host.shape == tuple(device.shape)
+        assert np.array_equal(host, np.array(device))
+
+
+def _host_ple_pair():
+    """Two n-gram embeddings sharing one table: one through the host path, one through the device hash."""
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+
+    config = _tiny_config()
+    config = getattr(config, "text_config", config)
+    host_side = Qwen4ExpNGramEmbedding(config, config.ple_embed_dim, 1, 0)
+    device_side = Qwen4ExpNGramEmbedding(config, config.ple_embed_dim, 1, 0)
+    inner = host_side.ngram_embedding
+    device_side.ngram_embedding = inner
+    calls = []
+
+    class HostTable:
+        def __call__(self, indices):
+            calls.append("device")
+            return inner(indices, host_side._head_row_ranges)
+
+        def gather_host(self, host, shape):
+            calls.append("host")
+            return inner(mx.array(host).reshape(shape), host_side._head_row_ranges)
+
+    host_side.ngram_embedding = HostTable()
+    return host_side, device_side, calls
+
+
+def test_host_ple_path_matches_the_device_hash_across_steps(monkeypatch):
+    """Host hashing reads the same rows and writes the same token window, step after step."""
+    import numpy as np
+    from mlx_vlm.models.cache import ArraysCache
+
+    host_side, device_side, calls = _host_ple_pair()
+    eos = host_side.eos_token_id
+    host_cache, device_cache = ArraysCache(4), ArraysCache(4)
+    evaluations = []
+    real_asarray = np.asarray
+
+    def counting_asarray(value, *args, **kwargs):
+        if isinstance(value, mx.array):
+            evaluations.append(tuple(value.shape))
+        return real_asarray(value, *args, **kwargs)
+
+    for step in ([[5, 9, 2, 7]], [[1]], [[eos]], [[4]], [[8, 3]], [[6]]):
+        ids = mx.array(step, dtype=mx.int32)
+        evaluations.clear()
+        monkeypatch.setattr(np, "asarray", counting_asarray)
+        got = host_side(ids, host_cache)
+        monkeypatch.setattr(np, "asarray", real_asarray)
+        want = device_side(ids, device_cache)
+        mx.eval(got, want)
+        assert mx.array_equal(got, want).item()
+        assert mx.array_equal(host_cache[3], device_cache[3]).item()
+        # The token ids and, after the first step, the previous window are read back.
+        assert evaluations == [tuple(ids.shape)] + ([(1, 2)] if step != [[5, 9, 2, 7]] else [])
+    assert set(calls) == {"host"}
+
+
+def test_host_ple_path_follows_a_restored_window():
+    """A cache whose window was replaced (a rejected speculative step) still hashes the right history."""
+    from mlx_vlm.models.cache import ArraysCache
+
+    host_side, device_side, _ = _host_ple_pair()
+    host_cache, device_cache = ArraysCache(4), ArraysCache(4)
+    for step in ([[5, 9, 2]], [[7]]):
+        ids = mx.array(step, dtype=mx.int32)
+        mx.eval(host_side(ids, host_cache), device_side(ids, device_cache))
+    earlier = host_cache[3]
+    for step in ([[1, 4]], [[3]]):
+        ids = mx.array(step, dtype=mx.int32)
+        mx.eval(host_side(ids, host_cache), device_side(ids, device_cache))
+    for restored in (earlier, mx.array([[11, 12]], dtype=mx.int64)):
+        host_cache[3] = restored
+        device_cache[3] = restored
+        ids = mx.array([[6]], dtype=mx.int32)
+        got, want = host_side(ids, host_cache), device_side(ids, device_cache)
+        mx.eval(got, want)
+        assert mx.array_equal(got, want).item()
+
+
+def test_host_ple_path_is_off_for_resident_tables(monkeypatch):
+    import mlx_vlm.models.qwen4_exp.language as language
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+
+    config = _tiny_config()
+    config = getattr(config, "text_config", config)
+    embedding = Qwen4ExpNGramEmbedding(config, config.ple_embed_dim, 1, 0)
+    called = []
+    monkeypatch.setattr(embedding, "_call_host", lambda *a: called.append(a))
+    mx.eval(embedding(mx.array([[5, 9]], dtype=mx.int32), ArraysCache(4)))
+    assert called == []
+
+
+@pytest.mark.parametrize(("bits", "dtype"), [(5, mx.bfloat16), (None, mx.bfloat16), (None, mx.float16)])
+def test_disk_backed_ple_small_gathers_copy_the_same_rows(tmp_path, bits, dtype):
+    """The vectorized copy of a decode step's rows equals the per-row copy."""
+    import numpy as np
+
+    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
+    host = np.array([3, 17, 5, 22, 3, 9, 0, 23], dtype=np.int64)
+    plan = embedding._plan(host)
+    small = embedding._assemble_small(host, plan)
+    reference = embedding._assemble(host, plan)
+    assert small is not None and small.keys() == reference.keys()
+    for family in small:
+        assert small[family].dtype == reference[family].dtype
+        assert np.array_equal(small[family], reference[family])
+    values = embedding.gather_host(host, (2, 4))
+    assert mx.array_equal(values, mx.take(table, mx.array(host), axis=0).reshape(2, 4, 64)).item()
+    embedding.close()
+
+
+def test_disk_backed_ple_host_gather_advises_every_page_before_copying(tmp_path):
+    """A decode step's host gather advises the pages of all its rows, then copies them in one read."""
+    import numpy as np
+    from mlx_vlm.models.qwen4_exp import language as ple
+
+    embedding, table = _disk_ple(tmp_path, shards=4, rows=2048, dims=160, bits=4)
+    events = []
+
+    class RecordingMap(mmap.mmap):
+        def madvise(self, option, start, length):
+            events.append(("advise", start, start + length))
+            return super().madvise(option, start, length)
+
+    reader = next(iter(embedding._readers.values()))
+    reader._mapping.close()
+    reader._mapping = RecordingMap(reader._file.fileno(), 0, access=mmap.ACCESS_READ)
+    real_frombuffer = np.frombuffer
+
+    def frombuffer(buffer, *args, **kwargs):
+        if buffer is reader._mapping:
+            events.append(("copy",))
+        return real_frombuffer(buffer, *args, **kwargs)
+
+    host = np.array([5, 2048 + 900, 2 * 2048 + 2047, 3 * 2048 + 1500], dtype=np.int64)
+    np.frombuffer = frombuffer
+    try:
+        values = embedding.gather_host(host, (1, 4))
+    finally:
+        np.frombuffer = real_frombuffer
+    assert mx.array_equal(values, mx.take(table, mx.array(host), axis=0)[None]).item()
+    # One copy per tensor family, each after the advice for its rows.
+    kinds = [event[0] for event in events]
+    assert kinds.count("copy") == 3
+    advised = [event for event in events if event[0] == "advise"]
+    for family in range(3):
+        _, _, bases, widths = embedding._row_table(family)
+        shard = host // 2048
+        for offset, width in zip(bases[shard] + (host % 2048) * widths[shard], widths[shard]):
+            assert any(begin <= offset and offset + width <= stop for _, begin, stop in advised)
+    # Every family's advice precedes that family's copy.
+    position = 0
+    for _ in range(3):
+        copy_at = kinds.index("copy", position)
+        assert copy_at > position and all(kind == "advise" for kind in kinds[position:copy_at])
+        position = copy_at + 1
+    embedding.close()
+
+
+def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
+    import numpy as np
+
+    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=5)
+    indices = np.array([[3, 17, 5], [22, 3, 9]], dtype=np.int64)
+    embedding.prefetch(mx.array(indices))
+    values = embedding.gather_host(indices.reshape(-1), indices.shape)
+    mx.eval(values)
+    assert embedding.last_prefetch_hit is True
+    assert values.shape == (2, 3, 64)
+    assert mx.array_equal(values, embedding(mx.array(indices))).item()
+    assert embedding.last_prefetch_hit is False
+    with pytest.raises(IndexError):
+        embedding.gather_host(np.array([24], dtype=np.int64), (1,))
+    with pytest.raises(IndexError):
+        embedding.gather_host(np.array([-1], dtype=np.int64), (1,))
+    embedding.close()
+
+
+def test_tiny_model_forward_is_unchanged_with_host_hashed_ple(monkeypatch):
+    """Logits are identical with the PLE rows hashed on the host."""
+    import mlx_vlm.models.qwen4_exp.language as language
+    from mlx_vlm.models.qwen4_exp.language import LanguageModel
+
+    config = _tiny_config()
+    model = LanguageModel(config.text_config, config)
+    mx.eval(model.parameters())
+    ple = next(layer.ple for layer in model.model.layers if getattr(layer, "ple", None) is not None)
+    embedding = ple.ple_embedding
+    inner = embedding.ngram_embedding
+    used = []
+
+    class HostTable:
+        def __call__(self, indices):
+            used.append("device")
+            return inner(indices, embedding._head_row_ranges)
+
+        def gather_host(self, host, shape):
+            used.append("host")
+            return inner(mx.array(host).reshape(shape), embedding._head_row_ranges)
+
+    embedding.ngram_embedding = HostTable()
+    outputs = {}
+    for enabled in (False, True):
+        monkeypatch.setattr(language, "_PLE_HOST_INDICES", enabled)
+        cache = model.make_cache()
+        steps = [model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=cache).logits]
+        for token in (5, 6, 7):
+            steps.append(model(mx.array([[token]], dtype=mx.int32), cache=cache).logits)
+        mx.eval(steps)
+        outputs[enabled] = steps
+    assert used == ["device"] * 4 + ["host"] * 4
+    for a, b in zip(outputs[False], outputs[True]):
+        assert mx.array_equal(a, b).item()
+
+
 def test_ple_gathers_ahead_only_with_a_prefetching_table():
     from mlx_vlm.models.qwen4_exp.language import LanguageModel
 
