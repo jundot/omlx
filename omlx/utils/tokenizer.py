@@ -199,6 +199,20 @@ def is_qwen3_model(model_name: str) -> bool:
     return "qwen3" in model_lower or "Qwen3" in model_name
 
 
+def is_qwen4_model(model_name: str) -> bool:
+    """
+    Check if the model is a Qwen4 model.
+
+    Args:
+        model_name: The model name or path.
+
+    Returns:
+        True if the model is a Qwen4 model.
+    """
+    model_lower = model_name.lower()
+    return "qwen4" in model_lower or "Qwen4" in model_name
+
+
 def _read_json_file(path: Path) -> dict[str, Any] | None:
     try:
         with open(path, encoding="utf-8") as f:

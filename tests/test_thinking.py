@@ -541,6 +541,24 @@ def test_prompt_opened_complete_text_matches_stream(text, truncated):
     )
 
 
+def test_qwen4_keeps_quoted_think_tags_in_the_answer():
+    qwen4 = SimpleNamespace(
+        think_start="<think>", name_or_path="mlx-community/Qwen4-35B-A3B-oQ6e-mtp"
+    )
+    other = SimpleNamespace(
+        think_start="<think>", name_or_path="mlx-community/DeepSeek-V4.1-Flash"
+    )
+    assert leading_thinking_only(qwen4)
+    assert not leading_thinking_only(other)
+
+    answer = "BEFORE\npattern = re.compile(r'<think>.*?</think>', re.S)\nAFTER"
+    text = "<think>\nplan\n</think>\n\n" + answer
+    assert extract_thinking(text, leading_only=leading_thinking_only(qwen4)) == (
+        "plan",
+        answer,
+    )
+
+
 def test_qwen3_keeps_quoted_think_tags_in_the_answer():
     qwen = SimpleNamespace(
         think_start="<think>", name_or_path="Jundot/Qwen3.8-Flash-Next-oQ4e-mtp"
