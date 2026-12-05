@@ -874,6 +874,7 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
+    draft_keep: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
     # from verify-forward hidden rows so the head sees a dense, committed-only
@@ -3116,7 +3117,10 @@ def _dspark_host(model: Any) -> Optional[Any]:
 
 def _dspark_draft_depth(host, state, depth=None):
     if depth is None:
-        depth = state.controller.cur if state.controller is not None else state.depth
+        controller = state.controller
+        depth = controller.cur if controller is not None else state.depth
+        if depth > 0 and getattr(host, "dspark_draft_keep", None) is not None:
+            depth = controller.max_depth if controller is not None else state.depth
     return min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
 
 
@@ -3170,8 +3174,10 @@ def _dspark_next_drafts(
     if host is None:
         raise _MtpStepFallback("embedded DSpark host is unavailable")
 
+    keep_rule = getattr(host, "dspark_draft_keep", None) if depth is None else None
     depth = _dspark_draft_depth(host, state, depth)
     n = int(committed.shape[0])
+    state.draft_keep = None
     if depth <= 0:
         host.dspark_append_context(hidden_rows, state.mtp_cache)
         state.hist_offset += n
@@ -3235,6 +3241,10 @@ def _dspark_next_drafts(
     state.drafts = mx.concatenate(draft_toks)
     state.draft_lps = draft_lps
     state.draft_accept_lps = draft_accept_lps
+    if keep_rule is not None:
+        state.draft_keep = keep_rule(mx.stack([mx.max(lp) for lp in draft_lps]))
+        mx.async_eval(state.drafts, state.draft_keep)
+        return
     mx.async_eval(state.drafts)
 
 
@@ -3741,6 +3751,8 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
     from .fused_batch import advance
 
     states = [batch_state.states[uid] for uid in gen_batch.uids]
+    for state in states:
+        state.draft_keep = None
     policy = getattr(gen_batch, "_omlx_mtp_batch_policy", None)
     if policy is not None and policy.uids != tuple(gen_batch.uids):
         policy = None
@@ -4648,6 +4660,11 @@ def _run_verify_cycle_chain(
     sync = _cluster_mtp(gen_batch.model)
     follower = sync is not None and not sync.is_leader
     seed = None
+    keep = state.draft_keep
+    state.draft_keep = None
+    if keep is not None and verify_result is None:
+        # Invariant: clip before _share_cycle_inputs so every cluster rank verifies the same width.
+        _clip_block_drafts(state, int(keep.item()))
     if sync is not None and not state.cluster_inputs_shared:
         _share_cycle_inputs(sync, state)
     state.cluster_inputs_shared = False
