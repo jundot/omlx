@@ -29,8 +29,13 @@ from ..model_settings import (
     ced_prefill_on,
     oq_a8_model_supported,
 )
+from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..prefill_helper.manager import PrefillHelperManager
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
+from ..utils.model_loading import (
+    dflash_batched_supported,
+    dflash_draft_for,
+)
 from ..utils.system_sampler import SystemSampler
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
 
@@ -76,6 +81,15 @@ class BenchmarkWarmupMode(StrEnum):
 
     QUICK = "quick"
     ANE_2048 = "ane_2048"
+
+
+class BenchmarkSpeculativeMode(StrEnum):
+    """Speculative decoding path selected for one benchmark run."""
+
+    CURRENT = "current"
+    NONE = "none"
+    DSPARK = "dspark"
+    DFLASH2 = "dflash2"
 
 
 def _warmup_prompt_tokens(mode: BenchmarkWarmupMode | str) -> int:
@@ -130,6 +144,7 @@ class BenchmarkRequest(BaseModel):
     warmup_mode: BenchmarkWarmupMode = BenchmarkWarmupMode.QUICK
     align_prompt_to_ane: bool = False
     force_lm_engine: bool = False
+    speculative_mode: BenchmarkSpeculativeMode = BenchmarkSpeculativeMode.CURRENT
     # When set, the benchmark runs against a remote OpenAI-compatible
     # endpoint instead of a local engine and model_id is the remote
     # model name (not validated against the local catalog).
@@ -165,6 +180,73 @@ class BenchmarkRequest(BaseModel):
                     f"Invalid batch size {bs}. Must be one of {VALID_BATCH_SIZES}"
                 )
         return sorted(v)
+
+
+def _validate_speculative_mode(
+    mode: BenchmarkSpeculativeMode,
+    entry: Any,
+    model_settings: Any | None,
+    *,
+    force_lm_engine: bool = False,
+) -> None:
+    if mode is BenchmarkSpeculativeMode.CURRENT:
+        return
+    if model_settings is None:
+        raise ValueError("Model settings are unavailable for this benchmark mode.")
+    if mode is BenchmarkSpeculativeMode.NONE:
+        return
+    if force_lm_engine:
+        raise ValueError(
+            "Bundled DSpark and External DFlash2 require automatic engine selection."
+        )
+
+    model_type = (
+        str(getattr(entry, "config_model_type", "") or "")
+        .replace("-", "_")
+        .lower()
+    )
+    if mode is BenchmarkSpeculativeMode.DSPARK:
+        from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
+
+        if (
+            model_type not in INKLING2_MODEL_TYPES
+            or bundled_inkling2_dspark_path(entry.model_path) is None
+        ):
+            raise ValueError("Bundled DSpark is unavailable for this model.")
+        return
+    if mode is BenchmarkSpeculativeMode.DFLASH2:
+        if not dflash_batched_supported(model_type, entry.engine_type):
+            raise ValueError("External DFlash2 is unavailable for this model.")
+        draft_model = getattr(model_settings, "dflash_draft_model", None)
+        if not isinstance(draft_model, str) or not draft_model.strip():
+            raise ValueError("Configure an external DFlash2 draft model first.")
+
+
+def _settings_for_speculative_mode(
+    model_settings: Any | None, mode: BenchmarkSpeculativeMode
+) -> Any | None:
+    if mode is BenchmarkSpeculativeMode.CURRENT:
+        return model_settings
+    if model_settings is None:
+        raise ValueError("Model settings are unavailable for this benchmark mode.")
+
+    overrides = {
+        "dflash_enabled": False,
+        "dflash_draft_model": None,
+        "specprefill_enabled": False,
+        "specprefill_draft_model": None,
+        "mtp_enabled": False,
+        "vlm_mtp_enabled": False,
+        "vlm_mtp_draft_model": None,
+    }
+    if mode is BenchmarkSpeculativeMode.DSPARK:
+        overrides["mtp_enabled"] = True
+    elif mode is BenchmarkSpeculativeMode.DFLASH2:
+        overrides["dflash_enabled"] = True
+        overrides["dflash_draft_model"] = getattr(
+            model_settings, "dflash_draft_model", None
+        )
+    return replace(model_settings, **overrides)
 
 
 def _single_prompt_lengths(request: BenchmarkRequest) -> list[int]:
@@ -207,6 +289,7 @@ class BenchmarkRun:
     experimental_features: list[str] = field(default_factory=list)
     # Same snapshot in the upload payload's shape: [{key, label, detail?}].
     feature_flags: list[dict] = field(default_factory=list)
+    speculative_mode_result: Optional[dict] = None
     # Performance-relevant subset of the model's settings at run start.
     model_settings_snapshot: Optional[dict] = None
     # Host telemetry sampler, running for the duration of the tests.
@@ -349,6 +432,59 @@ def _derive_feature_flags(model_settings: Any) -> list[dict]:
                 label += spec.detail_label_fmt.format(bits)
         flags.append({"key": key, "label": label})
     return flags
+
+
+def _speculative_mode_result(
+    mode: BenchmarkSpeculativeMode,
+    engine: Any,
+    model_type: str,
+    model_path: str,
+    *,
+    dflash_requested: bool,
+) -> dict:
+    dflash_drafter = getattr(engine, "dflash_drafter", None)
+    dflash_attached = dflash_drafter is not None
+    vlm_mtp_attached = getattr(engine, "vlm_mtp_drafter", None) is not None
+    dflash_kind = getattr(dflash_drafter, "kind", None)
+    dflash_source = getattr(dflash_drafter, "source_path", None)
+    dspark_attached = (
+        dflash_kind == "dflash"
+        and isinstance(dflash_source, str)
+        and Path(dflash_source).resolve() == Path(model_path).resolve()
+    )
+
+    if mode is BenchmarkSpeculativeMode.CURRENT:
+        if not dflash_requested:
+            return {
+                "mode": mode.value,
+                "effective_features": [],
+                "attachment_status": "configured",
+            }
+        return {
+            "mode": mode.value,
+            "effective_features": ["dflash"] if dflash_attached else [],
+            "attachment_status": "attached" if dflash_attached else "not_attached",
+        }
+
+    if mode is BenchmarkSpeculativeMode.DFLASH2:
+        features = ["dflash"] if dflash_kind == "dflash2" else []
+    elif mode is BenchmarkSpeculativeMode.DSPARK:
+        features = ["lightning_mtp"] if dspark_attached else []
+    else:
+        features = []
+        if dflash_attached:
+            features.append(
+                "lightning_mtp"
+                if dspark_attached or model_type in INKLING2_MODEL_TYPES
+                else "dflash"
+            )
+        if vlm_mtp_attached:
+            features.append("vlm_mtp")
+    return {
+        "mode": mode.value,
+        "effective_features": features,
+        "attachment_status": "attached" if features else "not_attached",
+    }
 
 
 # Performance-relevant settings only, as an allowlist rather than a denylist:
@@ -678,6 +814,7 @@ def get_queue() -> list[dict]:
         {
             "queue_id": queue_id,
             "model_id": r.model_id,
+            "speculative_mode": r.speculative_mode.value,
             "external": r.external is not None,
         }
         for queue_id, r in _queue
@@ -2164,19 +2301,32 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         if sm is not None:
             try:
                 model_settings = sm.get_settings(request.model_id)
-                run.experimental_features.extend(
-                    _detect_experimental_features(model_settings)
-                )
-                run.feature_flags = _derive_feature_flags(model_settings)
-                run.model_settings_snapshot = _with_benchmark_context(
-                    request.context_profile,
-                    _filter_uploaded_settings(model_settings, model_type),
-                )
             except Exception as e:
                 logger.warning(
                     f"Benchmark: failed to read experimental flags for "
                     f"{request.model_id}: {e}"
                 )
+        if request.external is not None and (
+            request.speculative_mode is not BenchmarkSpeculativeMode.CURRENT
+        ):
+            raise ValueError("Speculative modes are only available for local models.")
+        if request.speculative_mode is not BenchmarkSpeculativeMode.CURRENT:
+            _validate_speculative_mode(
+                request.speculative_mode,
+                entry,
+                model_settings,
+                force_lm_engine=request.force_lm_engine,
+            )
+        model_settings = _settings_for_speculative_mode(
+            model_settings, request.speculative_mode
+        )
+        if model_settings is not None:
+            run.experimental_features = _detect_experimental_features(model_settings)
+            run.feature_flags = _derive_feature_flags(model_settings)
+            run.model_settings_snapshot = _with_benchmark_context(
+                request.context_profile,
+                _filter_uploaded_settings(model_settings, model_type),
+            )
         lora_adapter = getattr(model_settings, "lora_adapter", None)
 
         # Phase 1: Unload all loaded models
@@ -2221,12 +2371,24 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         lightning_mtp_active = model_settings is not None and getattr(
             model_settings, "mtp_enabled", False
         )
-        force_lm = request.force_lm_engine or not (
-            external_vlm_mtp_active or lightning_mtp_active
+        dflash_active = (
+            model_settings is not None
+            and dflash_draft_for(model_settings, entry.model_path) is not None
+            and dflash_batched_supported(model_type, entry.engine_type)
         )
+        if request.speculative_mode is BenchmarkSpeculativeMode.CURRENT:
+            force_lm = request.force_lm_engine or not (
+                external_vlm_mtp_active or lightning_mtp_active or dflash_active
+            )
+        else:
+            force_lm = request.force_lm_engine
         # Splash fixes its context window at launch and rejects longer
         # requests, so grow a saved window that this run outgrows.
-        runtime_settings = None
+        runtime_settings = (
+            model_settings
+            if request.speculative_mode is not BenchmarkSpeculativeMode.CURRENT
+            else None
+        )
         saved_window = getattr(model_settings, "max_context_window", None)
         if saved_window and engine_pool.external_engine_id(
             request.model_id, model_settings
@@ -2249,6 +2411,55 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             runtime_settings=runtime_settings,
         )
         logger.info(f"Benchmark: loaded {request.model_id}")
+        run.speculative_mode_result = _speculative_mode_result(
+            request.speculative_mode,
+            engine,
+            model_type,
+            str(getattr(entry, "model_path", "") or ""),
+            dflash_requested=dflash_active,
+        )
+        actual_drafter_attached = (
+            run.speculative_mode_result["attachment_status"] == "attached"
+        )
+        if (
+            request.speculative_mode
+            in (BenchmarkSpeculativeMode.DSPARK, BenchmarkSpeculativeMode.DFLASH2)
+            and not actual_drafter_attached
+        ):
+            raise RuntimeError(
+                f"Requested {request.speculative_mode.value} drafter did not attach; "
+                "the benchmark was stopped."
+            )
+        if (
+            request.speculative_mode is BenchmarkSpeculativeMode.NONE
+            and actual_drafter_attached
+        ):
+            raise RuntimeError(
+                "A drafter remained attached in no-drafter mode; "
+                "the benchmark was stopped."
+            )
+        if (
+            request.speculative_mode is BenchmarkSpeculativeMode.CURRENT
+            and dflash_active
+            and not actual_drafter_attached
+        ):
+            model_settings = replace(
+                model_settings, dflash_enabled=False, dflash_draft_model=None
+            )
+        if (
+            request.speculative_mode is not BenchmarkSpeculativeMode.CURRENT
+            or dflash_active
+        ):
+            run.experimental_features = _detect_experimental_features(model_settings)
+            run.feature_flags = _derive_feature_flags(model_settings)
+            run.model_settings_snapshot = _with_benchmark_context(
+                request.context_profile,
+                _filter_uploaded_settings(model_settings, model_type),
+            )
+        await _send_event(
+            run,
+            {"type": "speculative_mode", **run.speculative_mode_result},
+        )
         if model_settings is not None:
             helper = None
             if isinstance(getattr(model_settings, "prefill_helper_node_id", None), str):
