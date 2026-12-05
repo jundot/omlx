@@ -13,10 +13,12 @@ from omlx.model_settings import (
     ModelSettings,
     ModelSettingsManager,
     a8_prefill_on,
+    ane_prefill_backend,
     ced_prefill_on,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
+    validate_ane_prefill,
 )
 
 
@@ -954,6 +956,26 @@ def test_prefill_conflict_resolution_leaves_clean_dicts_alone():
         assert conflicts == []
         # Unchanged dicts are returned as-is, not copied.
         assert resolved is data
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    ["qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text", "Qwen4-Moe"],
+)
+def test_qwen4_exp_family_uses_the_qwen_ane_prefill_backend(model_type):
+    """qwen4_exp reuses Qwen3_5MLP and Qwen3_5GatedDeltaNet, so the hybrid
+    prefill scan finds its shared experts and GDN projections without any
+    per-model wiring."""
+    assert ane_prefill_backend(model_type) == "qwen"
+    assert (
+        validate_ane_prefill({"qwen35_ane_prefill_enabled": True}, model_type) is None
+    )
+
+
+def test_dense_qwen4_has_no_ane_prefill_backend():
+    assert ane_prefill_backend("qwen4") is None
+    with pytest.raises(ValueError, match="unavailable"):
+        validate_ane_prefill({"qwen35_ane_prefill_enabled": True}, "qwen4")
 
 
 def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
