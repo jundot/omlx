@@ -75,6 +75,7 @@ from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
+from ..patches.qwen35_gdn_tail_capture import apply_qwen35_gdn_tail_capture_patch
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
 from ..reasoning_effort import (
@@ -2744,6 +2745,7 @@ class VLMBatchedEngine(BaseEngine):
                 apply_qwen35_gdn_prefill_patch()
             except Exception:
                 logger.debug("GDN prefill patch not applied", exc_info=True)
+            apply_qwen35_gdn_tail_capture_patch()
 
         # Qwen3.5/3.6 q4 MLP prefill -> native qmm tile tuned for long batches.
         # Decode and target-verify paths keep the original QuantizedLinear.

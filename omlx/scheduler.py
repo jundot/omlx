@@ -4850,8 +4850,18 @@ class Scheduler:
                     cache_tokens=base_size + processed_tokens,
                     block_size=block_size,
                 )
-            # Stop once more at each tail position so its state is captured.
+            # Stop once more at each tail position so its state is captured,
+            # unless the model keeps the state at the tail in the chunk.
+            capture_at = self._plan_tail_capture(
+                request,
+                prompt_cache,
+                (system_at, tail_at),
+                cache_tokens=base_size + processed_tokens,
+                n_tokens=n_to_process,
+            )
             for stop_at in (system_at, tail_at):
+                if stop_at in capture_at:
+                    continue
                 if stop_at is not None and base_size + processed_tokens < stop_at:
                     n_to_process = min(
                         n_to_process, stop_at - base_size - processed_tokens
@@ -4914,6 +4924,12 @@ class Scheduler:
 
             # Keep token and embedding slices aligned at the final prefill chunk.
             n_to_process = min(n_to_process, remaining)
+            # Armed only once the memory guard has fixed the chunk size.
+            capture_at = [at for at in capture_at if at < cache_tokens + n_to_process]
+            if capture_at:
+                self.model.arm_tail_capture(
+                    prompt_cache, [at - cache_tokens for at in capture_at]
+                )
             if getattr(request, "benchmark_trace", False):
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
@@ -5072,6 +5088,11 @@ class Scheduler:
                 self._on_prompt_progress([(uid, processed_tokens, total_length)])
 
             # Boundary snapshot emission
+            if capture_at:
+                for at, snapshot in zip(
+                    capture_at, self.model.take_tail_capture(prompt_cache)
+                ):
+                    self._emit_prefill_tail_snapshot(request, snapshot, at)
             if boundary_enabled:
                 total_tokens = base_size + processed_tokens
                 if should_emit_prefill_boundary(
@@ -8832,6 +8853,77 @@ class Scheduler:
     # Fewest re-prefill tokens a branch point must save to get a shared tail:
     # below it the re-prefill costs less than the snapshot and its two SSD files.
     _JUNCTION_MIN_TOKENS = 512
+    # A paragraph tail is only planned in the last this many tokens before the
+    # generation prompt: a question appended to a long document.
+    _PARAGRAPH_TAIL_WINDOW = 4096
+
+    def _paragraph_break_token_ids(self) -> frozenset[int]:
+        """Token ids that are a run of two or more newlines (paragraph breaks)."""
+        cached = getattr(self, "_paragraph_breaks", None)
+        if cached is not None:
+            return cached
+        breaks: set[int] = set()
+        try:
+            for n in range(2, 7):
+                ids = self.tokenizer.encode("\n" * n, add_special_tokens=False)
+                if len(ids) == 1:
+                    breaks.add(ids[0])
+                ids = self.tokenizer.encode("x:" + "\n" * n, add_special_tokens=False)
+                if not ids:
+                    continue
+                # A run split as ["\n" * 4, "\n"] ends in a single newline: skip it.
+                decoded = self.tokenizer.decode([ids[-1]])
+                if len(decoded) >= 2 and decoded.strip("\n") == "":
+                    breaks.add(ids[-1])
+        except Exception:  # noqa: BLE001
+            breaks = set()
+        self._paragraph_breaks = frozenset(breaks)
+        return self._paragraph_breaks
+
+    def _resolve_paragraph_end(self, request: "Request") -> None:
+        """Plan a shared tail at the last paragraph break before the question.
+
+        A hybrid model resumes only at a block boundary or at a stored tail, so
+        the first new question on a cached document re-prefills from the last
+        block boundary (up to a block of document plus the question) until a
+        second question records the branch point. A prompt with neither a
+        branch point nor a system prefix stop keeps a tail at its last run of
+        newlines in the last ``_PARAGRAPH_TAIL_WINDOW`` tokens before the
+        generation prompt, where a different question on the same document
+        usually starts.
+        """
+        if getattr(request, "junction_end", 0) or getattr(
+            request, "system_prefix_end", 0
+        ):
+            return
+        block_size = self.config.paged_cache_block_size
+        token_ids = getattr(request, "prompt_token_ids", None)
+        if (
+            block_size <= 0
+            or not token_ids
+            or not self._detect_boundary_snapshot_need()
+        ):
+            return
+        breaks = self._paragraph_break_token_ids()
+        if not breaks:
+            return
+        limit = getattr(request, "generation_prompt_start", 0) or len(token_ids) - 1
+        cached = request.cached_tokens or 0
+        lowest = max(
+            cached + self._JUNCTION_MIN_TOKENS, limit - self._PARAGRAPH_TAIL_WINDOW
+        )
+        for i in range(limit - 2, lowest - 1, -1):
+            if token_ids[i] in breaks:
+                end = i + 1
+                if end % block_size:
+                    request.junction_end = end
+                    logger.info(
+                        "prefix cache: request %s keeps a shared tail at its last "
+                        "paragraph break, token %d",
+                        request.request_id,
+                        end,
+                    )
+                return
 
     def _resolve_junction_end(self, request: "Request") -> None:
         """Plan a shared tail where this prompt leaves a recently stored sequence.
@@ -8916,6 +9008,40 @@ class Scheduler:
             ):
                 return end
         return None
+
+    def _plan_tail_capture(
+        self,
+        request: "Request",
+        prompt_cache: list[Any],
+        stops: tuple[int | None, ...],
+        *,
+        cache_tokens: int,
+        n_tokens: int,
+    ) -> list[int]:
+        """The tail stops this chunk passes and the model keeps the state at.
+
+        Only when every stateful cache is an ``ArraysCache`` the model can cut
+        at a tail (sliceable caches are cut when the prompt is stored), and
+        not while MTP prompt priming tracks the request: it keeps hidden
+        states at the exact chunk end.
+        """
+        end = cache_tokens + n_tokens
+        inside = sorted({at for at in stops if at is not None and cache_tokens < at < end})
+        if not inside:
+            return []
+        can_capture = getattr(self.model, "can_capture_tail", None)
+        if can_capture is None or not can_capture(prompt_cache):
+            return []
+        ctx = _mtp_priming._find_ctx(self.model)
+        if getattr(ctx, "valid", False) and ctx.request_id == request.request_id:
+            return []
+        if any(
+            type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES
+            and type(c).__name__ != "ArraysCache"
+            for c in prompt_cache
+        ):
+            return []
+        return inside
 
     def _emit_prefill_tail_snapshot(
         self,
@@ -11802,6 +11928,7 @@ class Scheduler:
         # triage), decoded token context at DEBUG (issue #1003).
         self._log_prefix_divergence(request)
         self._resolve_junction_end(request)
+        self._resolve_paragraph_end(request)
 
         # SpecPrefill: score remaining tokens with draft model if applicable.
         # Must run AFTER prefix cache check (scoring applies only to uncached suffix).
