@@ -84,6 +84,9 @@ class CacheTypeRegistry:
         "MiniMaxM3BatchKVCache": CacheType.MINIMAX_M3_BATCH_KVCACHE,
         "QSAKVCache": CacheType.QWEN4_QSA_KVCACHE,
         "QSAQuantizedKVCache": CacheType.QWEN4_QSA_QUANTIZED_KVCACHE,
+        # Stored as dense float blocks through the quantized QSA handler
+        # (``dequantize_for_apc``), restored as QSAKVCache.
+        "QSATurboQuantKVCache": CacheType.QWEN4_QSA_QUANTIZED_KVCACHE,
         "BatchQSAKVCache": CacheType.QWEN4_BATCH_QSA_KVCACHE,
     }
 

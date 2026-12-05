@@ -2050,7 +2050,7 @@ _ROTATING_CACHE_CLASS_NAMES = frozenset(
 # Scheduler._cache_tree_has_arrays_cache plus mlx-lm's MambaCache.
 _ARRAYS_CACHE_CLASS_NAMES = frozenset({"ArraysCache", "SizedArraysCache", "MambaCache"})
 _FULL_KV_CACHE_CLASS_NAMES = frozenset(
-    {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+    {"QSAKVCache", "QSAQuantizedKVCache", "QSATurboQuantKVCache", "BatchQSAKVCache"}
 )
 
 
@@ -2142,8 +2142,7 @@ def estimate_qwen4_exp_kv_bytes_per_token(
         qsa_layers = sum(
             1
             for cache in cache_list
-            if type(cache).__name__
-            in {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+            if type(cache).__name__ in _FULL_KV_CACHE_CLASS_NAMES
         )
     except Exception:
         return None

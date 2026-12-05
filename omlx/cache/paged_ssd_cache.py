@@ -285,6 +285,9 @@ def _canonicalize_layer_cache_types(
         "BatchTurboQuantKVCache": "TurboQuantKVCache",
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
+        # TurboQuant QSA layers persist dense float K/V (their handler
+        # dequantizes), the same tensors a float QSAKVCache stores.
+        "QSATurboQuantKVCache": "QSAKVCache",
     }
     return [
         wrapper_to_canonical.get(cache_type, cache_type)
