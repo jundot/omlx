@@ -1552,6 +1552,7 @@
   "modal.model_settings.lora_adapter_none": "無",
   "modal.model_settings.lora_adapter_info": "以 {base} 訓練 · {targets}",
   "modal.model_settings.lora_adapter_empty": "找不到 LoRA 轉接器。請將轉接器資料夾（含 adapter_config.json）放入模型資料夾。",
+  "modal.model_settings.lora_adapter_unsupported": "Unsupported",
   "modal.model_settings.loopcd": "LoopCD",
   "modal.model_settings.loopcd_hint": "選擇每個 token 時，將最後一次迴圈的預測與第一次迴圈對比。可能改善回答，但末端各層會計算兩次，因此較慢且使用更多記憶體。",
   "modal.model_settings.loopcd_skip_thinking": "排除思考區塊",

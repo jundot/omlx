@@ -1552,6 +1552,7 @@
   "modal.model_settings.lora_adapter_none": "Aucun",
   "modal.model_settings.lora_adapter_info": "Entraîné sur {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "Aucun adaptateur LoRA trouvé. Placez un dossier d'adaptateur (avec adapter_config.json) dans un dossier de modèles.",
+  "modal.model_settings.lora_adapter_unsupported": "Unsupported",
   "modal.model_settings.loopcd": "LoopCD",
   "modal.model_settings.loopcd_hint": "Compare la dernière passe de boucle à la première pour choisir chaque token. Peut améliorer les réponses, mais calcule deux fois les dernières couches : plus lent et plus gourmand en mémoire.",
   "modal.model_settings.loopcd_skip_thinking": "Exclure les blocs de réflexion",

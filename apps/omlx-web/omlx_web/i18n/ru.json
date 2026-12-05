@@ -1552,6 +1552,7 @@
   "modal.model_settings.lora_adapter_none": "Нет",
   "modal.model_settings.lora_adapter_info": "Обучен на {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "LoRA-адаптеры не найдены. Поместите папку адаптера (с adapter_config.json) в папку моделей.",
+  "modal.model_settings.lora_adapter_unsupported": "Unsupported",
   "modal.model_settings.loopcd": "LoopCD",
   "modal.model_settings.loopcd_hint": "При выборе каждого токена сопоставляет последний проход цикла с первым. Может улучшить ответы, но последние слои вычисляются дважды, поэтому медленнее и требуется больше памяти.",
   "modal.model_settings.loopcd_skip_thinking": "Исключить блоки мышления",

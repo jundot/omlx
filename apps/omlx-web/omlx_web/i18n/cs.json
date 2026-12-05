@@ -1552,6 +1552,7 @@
   "modal.model_settings.lora_adapter_none": "Žádný",
   "modal.model_settings.lora_adapter_info": "Trénováno na {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "Nebyly nalezeny žádné LoRA adaptéry. Vložte složku adaptéru (s adapter_config.json) do složky modelů.",
+  "modal.model_settings.lora_adapter_unsupported": "Unsupported",
   "modal.model_settings.loopcd": "LoopCD",
   "modal.model_settings.loopcd_hint": "Při výběru každého tokenu porovnává poslední průchod smyčkou s prvním. Může zlepšit odpovědi, ale poslední vrstvy počítá dvakrát, takže je pomalejší a potřebuje více paměti.",
   "modal.model_settings.loopcd_skip_thinking": "Vynechat bloky přemýšlení",

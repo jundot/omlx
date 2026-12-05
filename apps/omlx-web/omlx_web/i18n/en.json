@@ -1552,6 +1552,7 @@
   "modal.model_settings.lora_adapter_none": "None",
   "modal.model_settings.lora_adapter_info": "Trained on {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "No LoRA adapters found. Put an adapter folder (with adapter_config.json) in a model folder.",
+  "modal.model_settings.lora_adapter_unsupported": "Unsupported",
   "modal.model_settings.loopcd": "LoopCD",
   "modal.model_settings.loopcd_hint": "Contrasts the last loop pass with the first when choosing each token. Can improve answers, but runs the final layers twice, so it is slower and uses more memory.",
   "modal.model_settings.loopcd_skip_thinking": "Exclude thinking blocks",
