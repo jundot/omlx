@@ -157,21 +157,52 @@ inline float glm_qdot(
            x_thread[4 * i + 3] * (ws[i] & 0xf000));
     }
   } else if (bits == 5) {
-    for (int i = 0; i < (values_per_thread / 8); i++) {
-      x_thread += 8 * i;
-      w += 5 * i;
-      accum += (w[0] & 0x1f) * x_thread[0];
-      accum += (w[0] & 0xe0) * x_thread[1];
-      accum += (w[1] & 0x3) * (x_thread[1] * 256.0f);
-      accum += (w[1] & 0x7c) * x_thread[2];
-      accum += (w[1] & 0x80) * x_thread[3];
-      accum += (w[2] & 0xf) * (x_thread[3] * 256.0f);
-      accum += (w[2] & 0xf0) * x_thread[4];
-      accum += (w[3] & 0x1) * (x_thread[4] * 256.0f);
-      accum += (w[3] & 0x3e) * x_thread[5];
-      accum += (w[3] & 0xc0) * x_thread[6];
-      accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
-      accum += (w[4] & 0xf8) * x_thread[7];
+    if constexpr (values_per_thread == 16) {
+      // 10 bytes per lane, 2B-aligned (simd_lid * 10): 5 x uint16_t loads
+      // halves device loads vs 10 x uint8_t with zero extra register pressure.
+      const device uint16_t* w16 = (const device uint16_t*)w;
+      const uint h0 = w16[0], h1 = w16[1], h2 = w16[2], h3 = w16[3], h4 = w16[4];
+      accum += (h0 & 0x1fu) * x_thread[0];
+      accum += (h0 & 0xe0u) * x_thread[1];
+      accum += ((h0 >> 8) & 0x03u) * (x_thread[1] * 256.0f);
+      accum += ((h0 >> 8) & 0x7cu) * x_thread[2];
+      accum += ((h0 >> 8) & 0x80u) * x_thread[3];
+      accum += (h1 & 0x0fu) * (x_thread[3] * 256.0f);
+      accum += (h1 & 0xf0u) * x_thread[4];
+      accum += ((h1 >> 8) & 0x01u) * (x_thread[4] * 256.0f);
+      accum += ((h1 >> 8) & 0x3eu) * x_thread[5];
+      accum += ((h1 >> 8) & 0xc0u) * x_thread[6];
+      accum += (h2 & 0x07u) * (x_thread[6] * 256.0f);
+      accum += (h2 & 0xf8u) * x_thread[7];
+      accum += ((h2 >> 8) & 0x1fu) * x_thread[8];
+      accum += ((h2 >> 8) & 0xe0u) * x_thread[9];
+      accum += (h3 & 0x03u) * (x_thread[9] * 256.0f);
+      accum += (h3 & 0x7cu) * x_thread[10];
+      accum += (h3 & 0x80u) * x_thread[11];
+      accum += ((h3 >> 8) & 0x0fu) * (x_thread[11] * 256.0f);
+      accum += ((h3 >> 8) & 0xf0u) * x_thread[12];
+      accum += (h4 & 0x01u) * (x_thread[12] * 256.0f);
+      accum += (h4 & 0x3eu) * x_thread[13];
+      accum += (h4 & 0xc0u) * x_thread[14];
+      accum += ((h4 >> 8) & 0x07u) * (x_thread[14] * 256.0f);
+      accum += ((h4 >> 8) & 0xf8u) * x_thread[15];
+    } else {
+      for (int i = 0; i < (values_per_thread / 8); i++) {
+        x_thread += 8 * i;
+        w += 5 * i;
+        accum += (w[0] & 0x1f) * x_thread[0];
+        accum += (w[0] & 0xe0) * x_thread[1];
+        accum += (w[1] & 0x3) * (x_thread[1] * 256.0f);
+        accum += (w[1] & 0x7c) * x_thread[2];
+        accum += (w[1] & 0x80) * x_thread[3];
+        accum += (w[2] & 0xf) * (x_thread[3] * 256.0f);
+        accum += (w[2] & 0xf0) * x_thread[4];
+        accum += (w[3] & 0x1) * (x_thread[4] * 256.0f);
+        accum += (w[3] & 0x3e) * x_thread[5];
+        accum += (w[3] & 0xc0) * x_thread[6];
+        accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
+        accum += (w[4] & 0xf8) * x_thread[7];
+      }
     }
   } else if (bits == 6) {
     for (int i = 0; i < (values_per_thread / 4); i++) {
@@ -311,6 +342,36 @@ inline void glm_dequantize(const device uint8_t* w, float scale, float bias, thr
   }
 }
 
+// Extract 8 x 5-bit codes from 40 bits (lo: bits 0..31, hi: bits 32..39).
+inline void glm_dequantize_5bit_u40(
+    uint32_t lo, uint32_t hi, float s, float b, thread float* w_local) {
+  w_local[0] = static_cast<float>(metal::extract_bits(lo,  0u, 5u) * s + b);
+  w_local[1] = static_cast<float>(metal::extract_bits(lo,  5u, 5u) * s + b);
+  w_local[2] = static_cast<float>(metal::extract_bits(lo, 10u, 5u) * s + b);
+  w_local[3] = static_cast<float>(metal::extract_bits(lo, 15u, 5u) * s + b);
+  w_local[4] = static_cast<float>(metal::extract_bits(lo, 20u, 5u) * s + b);
+  w_local[5] = static_cast<float>(metal::extract_bits(lo, 25u, 5u) * s + b);
+  w_local[6] = static_cast<float>(((lo >> 30) | ((hi & 7u) << 2)) * s + b);
+  w_local[7] = static_cast<float>((hi >> 3) * s + b);
+}
+
+inline void glm_load_group5_64(
+    const device uint8_t* wg, thread uint32_t* lo, thread uint32_t* hi) {
+  // 64 x 5-bit weights = 40 bytes (8B-aligned): 5 x uint2 loads (8x fewer loads).
+  const device uint2* p2 = (const device uint2*)wg;
+  const uint2 v0 = p2[0], v1 = p2[1], v2 = p2[2], v3 = p2[3], v4 = p2[4];
+  const uint32_t u0 = v0.x, u1 = v0.y, u2 = v1.x, u3 = v1.y, u4 = v2.x;
+  const uint32_t u5 = v2.y, u6 = v3.x, u7 = v3.y, u8 = v4.x, u9 = v4.y;
+  lo[0] = u0;                           hi[0] = u1 & 0xffu;
+  lo[1] = (u1 >> 8)  | (u2 << 24);      hi[1] = (u2 >> 8)  & 0xffu;
+  lo[2] = (u2 >> 16) | (u3 << 16);      hi[2] = (u3 >> 16) & 0xffu;
+  lo[3] = (u3 >> 24) | (u4 << 8);       hi[3] = (u4 >> 24) & 0xffu;
+  lo[4] = u5;                           hi[4] = u6 & 0xffu;
+  lo[5] = (u6 >> 8)  | (u7 << 24);      hi[5] = (u7 >> 8)  & 0xffu;
+  lo[6] = (u7 >> 16) | (u8 << 16);      hi[6] = (u8 >> 16) & 0xffu;
+  lo[7] = (u8 >> 24) | (u9 << 8);       hi[7] = (u9 >> 24) & 0xffu;
+}
+
 // MLX qmv_wide_impl (affine, k_lanes = 8) for one weight row and NV input
 // vectors: each lane reduces groups k_lane, k_lane + 8, ... in 8-value
 // sub-chunks; the caller applies the 4/2/1 shuffle-down ladder.
@@ -328,19 +389,105 @@ inline void glm_qmv_wide_row(
   for (int g = k_lane; g < G; g += 8) {
     float scale = srow[g];
     float bias = brow[g];
-    for (int sc = 0; sc < GS / sub; sc++) {
-      const int k0 = g * GS + sc * sub;
-      const device uint8_t* wc = wrow + k0 * BITS / 8;
-      float w_dq[sub];
-      glm_dequantize<sub, BITS>(wc, scale, bias, w_dq);
-      for (int v = 0; v < NV; v++) {
-        if (v < nv) {
-          const device T* xc = x + v * K + k0;
-          float acc = 0;
-          for (int i = 0; i < sub; i++) {
-            acc += static_cast<float>(xc[i]) * w_dq[i];
+    if constexpr (BITS == 5 && GS == 64) {
+      uint32_t lo[8], hi[8];
+      glm_load_group5_64(wrow + size_t(g) * 40, lo, hi);
+      for (int sc = 0; sc < 8; sc++) {
+        const int k0 = g * 64 + sc * 8;
+        float w_dq[8];
+        glm_dequantize_5bit_u40(lo[sc], hi[sc], scale, bias, w_dq);
+        for (int v = 0; v < NV; v++) {
+          if (v < nv) {
+            const vec<T, 8> xv = *(const device vec<T, 8>*)(x + v * K + k0);
+            float acc = 0;
+            for (int i = 0; i < 8; i++) {
+              acc += static_cast<float>(xv[i]) * w_dq[i];
+            }
+            result[v] += acc;
           }
-          result[v] += acc;
+        }
+      }
+    } else {
+      for (int sc = 0; sc < GS / sub; sc++) {
+        const int k0 = g * GS + sc * sub;
+        const device uint8_t* wc = wrow + k0 * BITS / 8;
+        float w_dq[sub];
+        glm_dequantize<sub, BITS>(wc, scale, bias, w_dq);
+        for (int v = 0; v < NV; v++) {
+          if (v < nv) {
+            const vec<T, 8> xv = *(const device vec<T, 8>*)(x + v * K + k0);
+            float acc = 0;
+            for (int i = 0; i < sub; i++) {
+              acc += static_cast<float>(xv[i]) * w_dq[i];
+            }
+            result[v] += acc;
+          }
+        }
+      }
+    }
+  }
+}
+
+// Fused gate + up qmv_wide_impl: loads x ONCE per 8-element sub-chunk.
+template <typename T, int K, int GS, int BITS, int NV>
+inline void glm_qmv_wide_gate_up_row(
+    const device uint8_t* gwrow,
+    const device T* gsrow,
+    const device T* gbrow,
+    const device uint8_t* uwrow,
+    const device T* usrow,
+    const device T* ubrow,
+    const device T* x,
+    int nv,
+    int k_lane,
+    thread float* g_result,
+    thread float* u_result) {
+  constexpr int sub = 8;
+  constexpr int G = K / GS;
+  for (int g = k_lane; g < G; g += 8) {
+    float gscale = gsrow[g], gbias = gbrow[g];
+    float uscale = usrow[g], ubias = ubrow[g];
+    if constexpr (BITS == 5 && GS == 64) {
+      uint32_t glo[8], ghi[8], ulo[8], uhi[8];
+      glm_load_group5_64(gwrow + size_t(g) * 40, glo, ghi);
+      glm_load_group5_64(uwrow + size_t(g) * 40, ulo, uhi);
+      for (int sc = 0; sc < 8; sc++) {
+        const int k0 = g * 64 + sc * 8;
+        float gw_dq[8], uw_dq[8];
+        glm_dequantize_5bit_u40(glo[sc], ghi[sc], gscale, gbias, gw_dq);
+        glm_dequantize_5bit_u40(ulo[sc], uhi[sc], uscale, ubias, uw_dq);
+        for (int v = 0; v < NV; v++) {
+          if (v < nv) {
+            const vec<T, 8> xv = *(const device vec<T, 8>*)(x + v * K + k0);
+            float gacc = 0, uacc = 0;
+            for (int i = 0; i < 8; i++) {
+              const float xf = static_cast<float>(xv[i]);
+              gacc += xf * gw_dq[i];
+              uacc += xf * uw_dq[i];
+            }
+            g_result[v] += gacc;
+            u_result[v] += uacc;
+          }
+        }
+      }
+    } else {
+      for (int sc = 0; sc < GS / sub; sc++) {
+        const int k0 = g * GS + sc * sub;
+        float gw_dq[sub], uw_dq[sub];
+        glm_dequantize<sub, BITS>(gwrow + k0 * BITS / 8, gscale, gbias, gw_dq);
+        glm_dequantize<sub, BITS>(uwrow + k0 * BITS / 8, uscale, ubias, uw_dq);
+        for (int v = 0; v < NV; v++) {
+          if (v < nv) {
+            const vec<T, 8> xv = *(const device vec<T, 8>*)(x + v * K + k0);
+            float gacc = 0, uacc = 0;
+            for (int i = 0; i < sub; i++) {
+              const float xf = static_cast<float>(xv[i]);
+              gacc += xf * gw_dq[i];
+              uacc += xf * uw_dq[i];
+            }
+            g_result[v] += gacc;
+            u_result[v] += uacc;
+          }
         }
       }
     }
@@ -464,12 +611,11 @@ _GATE_UP_SOURCE = r"""
       g_res[v] = 0.0f;
       u_res[v] = 0.0f;
     }
-    glm_qmv_wide_row<T, K, SGS, SBITS, NTOK>(
+    glm_qmv_wide_gate_up_row<T, K, SGS, SBITS, NTOK>(
         (const device uint8_t*)sh_gate_w + size_t(row) * WB, sh_gate_s + row * G,
-        sh_gate_b + row * G, x, NTOK, k_lane, g_res);
-    glm_qmv_wide_row<T, K, SGS, SBITS, NTOK>(
+        sh_gate_b + row * G,
         (const device uint8_t*)sh_up_w + size_t(row) * WB, sh_up_s + row * G,
-        sh_up_b + row * G, x, NTOK, k_lane, u_res);
+        sh_up_b + row * G, x, NTOK, k_lane, g_res, u_res);
     for (int v = 0; v < NTOK; v++) {
       g_res[v] += simd_shuffle_down(g_res[v], 4);
       g_res[v] += simd_shuffle_down(g_res[v], 2);
@@ -961,7 +1107,7 @@ def moe_gate_up_swiglu(
     shared_gate=None,
     shared_up=None,
     *,
-    rps: int = 4,
+    rps: Optional[int] = None,
     nsg: int = 2,
     shared_wide: bool = False,
     select=None,
@@ -1027,6 +1173,8 @@ def moe_gate_up_swiglu(
     topk = indices.shape[1]
     if x.dtype not in (mx.bfloat16, mx.float16) or gs.dtype != x.dtype or us.dtype != x.dtype:
         return None
+    if rps is None:
+        rps = 2 if (T == 1 and not shared_wide and is_nax_available()) else 4
     if not _qmv_fast_ok(rbits, rgs, N, K) or N % (rps * nsg):
         return None
     has_shared = shared_gate is not None
