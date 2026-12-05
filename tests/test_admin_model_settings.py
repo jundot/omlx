@@ -1211,3 +1211,15 @@ async def test_deleting_a_model_releases_its_helper():
         await asyncio.get_running_loop().shutdown_default_executor()
     manager.delete_settings.assert_called_once_with("ling")
     assert released == ["m5"]
+
+
+@pytest.mark.parametrize("bits", [None, 0, 2, 3, 4, 5, 6, 8])
+def test_dflash_draft_head_bits_accepts_mlx_quant_bits(bits):
+    request = admin_routes.ModelSettingsRequest(dflash_draft_head_bits=bits)
+    assert request.dflash_draft_head_bits == bits
+
+
+@pytest.mark.parametrize("bits", [-1, 1, 7, 16])
+def test_dflash_draft_head_bits_rejects_other_values(bits):
+    with pytest.raises(pydantic.ValidationError):
+        admin_routes.ModelSettingsRequest(dflash_draft_head_bits=bits)

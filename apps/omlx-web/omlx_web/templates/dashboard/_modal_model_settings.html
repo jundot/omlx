@@ -658,6 +658,21 @@
                                         </select>
                                     </div>
                                 </div>
+                                <div>
+                                    <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.dflash_draft_head_bits') }}</label>
+                                    <select x-model="modelSettings.dflash_draft_head_bits"
+                                            class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        <option value="">{{ t('modal.model_settings.dflash_draft_head_bits_follow') }}</option>
+                                        <option value="0">{{ t('modal.model_settings.dflash_draft_head_bits_target') }}</option>
+                                        <option value="2">{{ t('modal.model_settings.bits_2') }}</option>
+                                        <option value="3">{{ t('modal.model_settings.bits_3') }}</option>
+                                        <option value="4">{{ t('modal.model_settings.bits_4') }}</option>
+                                        <option value="5">{{ t('modal.model_settings.bits_5') }}</option>
+                                        <option value="6">{{ t('modal.model_settings.bits_6') }}</option>
+                                        <option value="8">{{ t('modal.model_settings.bits_8') }}</option>
+                                    </select>
+                                    <p class="text-xs text-neutral-400 mt-1">{{ t('modal.model_settings.dflash_draft_head_bits_hint') }}</p>
+                                </div>
                                 <div class="pt-2 border-t border-neutral-200 space-y-3">
                                     <p class="text-xs font-bold uppercase tracking-wider text-neutral-500">{{ t('modal.model_settings.dflash_long_context_tuning') }}</p>
                                     <div>

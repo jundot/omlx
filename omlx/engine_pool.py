@@ -1504,6 +1504,14 @@ class EnginePool:
                     "dflash_draft_quant_group_size",
                     data.get("dflash_draft_quant_group_size", 64),
                 )
+            head_bits = data.get("dflash_draft_head_bits")
+            add("dflash_draft_head_bits", head_bits)
+            if head_bits and not data.get("dflash_draft_quant_enabled", False):
+                # The head copy is quantized at the body's group size.
+                add(
+                    "dflash_draft_quant_group_size",
+                    data.get("dflash_draft_quant_group_size", 64),
+                )
             add("dflash_draft_window_size", data.get("dflash_draft_window_size"))
             add("dflash_block_size", data.get("dflash_block_size"))
             add("dflash_verify_mode", data.get("dflash_verify_mode"))
@@ -4703,6 +4711,7 @@ class EnginePool:
                             getattr(model_settings, "dflash_draft_quant_group_size", 0)
                             or 64
                         ),
+                        head_bits=model_settings.dflash_draft_head_bits,
                         verify_mode=getattr(model_settings, "dflash_verify_mode", None),
                         window_size=getattr(
                             model_settings, "dflash_draft_window_size", None

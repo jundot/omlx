@@ -1314,7 +1314,7 @@ def test_dflash2_post_softcap_and_valid_vocab_clamp():
     assert fused[0][1].vocab == VOCAB
 
 
-def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
+def _save_tiny_inkling2_dflash2(tmp_path, monkeypatch):
     ckpt = {
         "model_type": "qwen3",
         "hidden_size": HIDDEN,
@@ -1349,10 +1349,10 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(json.dumps(ckpt))
     monkeypatch.setattr(dd, "get_model_path", lambda path: tmp_path)
 
+
+def _tiny_inkling2_target(head):
     embed = nn.Embedding(VOCAB, HIDDEN)
     embed.weight = embed.weight.astype(mx.float16)
-    head = nn.Linear(HIDDEN, VOCAB, bias=False)
-    head.weight = head.weight.astype(mx.bfloat16)
     text = SimpleNamespace(
         num_visits=TARGET_LAYERS,
         embed=embed,
@@ -1362,10 +1362,75 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
         ),
     )
     language = SimpleNamespace(model=text, lm_head=head)
-    target = SimpleNamespace(language_model=language)
+    return SimpleNamespace(language_model=language)
+
+
+def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
+    _save_tiny_inkling2_dflash2(tmp_path, monkeypatch)
+    head = nn.Linear(HIDDEN, VOCAB, bias=False)
+    head.weight = head.weight.astype(mx.bfloat16)
+    target = _tiny_inkling2_target(head)
 
     drafter = dd.load_dflash_drafter("tiny-inkling2-dflash2", target)
     assert drafter.valid_vocab_size == VOCAB - 8
     assert drafter.post_softcap == 30.0
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
+
+
+def test_load_inkling2_quantized_drafts_with_its_own_head(tmp_path, monkeypatch):
+    _save_tiny_inkling2_dflash2(tmp_path, monkeypatch)
+    head = nn.QuantizedLinear(HIDDEN, VOCAB, bias=False, group_size=32, bits=8)
+    target = _tiny_inkling2_target(head)
+
+    drafter = dd.load_dflash_drafter(
+        "tiny-inkling2-dflash2",
+        target,
+        quant_enabled=True,
+        quant_bits=4,
+        quant_group_size=32,
+    )
+    draft_head = drafter.model.lm_head
+    assert (draft_head.bits, draft_head.group_size) == (4, 32)
+    assert target.language_model.lm_head is head
+    assert head.bits == 8
+
+
+@pytest.mark.parametrize(
+    ("quant_enabled", "quant_bits", "head_bits", "body_bits", "drafted_bits"),
+    [
+        (True, 8, 4, {8}, 4),  # 8-bit body, 4-bit head
+        (False, 4, 4, set(), 4),  # unquantized body, 4-bit head
+        (True, 4, None, {4}, 4),  # the head follows the body by default
+        (True, 4, 0, {4}, None),  # 0 keeps the target's head
+        (False, 4, None, set(), None),  # no quantization keeps the target's head
+        (True, 4, 8, {4}, None),  # never more bits than the target's head
+    ],
+)
+def test_load_inkling2_draft_head_bits_are_independent_of_the_body(
+    tmp_path, monkeypatch, quant_enabled, quant_bits, head_bits, body_bits, drafted_bits
+):
+    _save_tiny_inkling2_dflash2(tmp_path, monkeypatch)
+    head = nn.QuantizedLinear(HIDDEN, VOCAB, bias=False, group_size=32, bits=8)
+    target = _tiny_inkling2_target(head)
+
+    drafter = dd.load_dflash_drafter(
+        "tiny-inkling2-dflash2",
+        target,
+        quant_enabled=quant_enabled,
+        quant_bits=quant_bits,
+        quant_group_size=32,
+        head_bits=head_bits,
+    )
+    model = drafter.model
+    assert {
+        module.bits
+        for name, module in model.named_modules()
+        if isinstance(module, nn.QuantizedLinear) and name != "lm_head"
+    } == body_bits
+    if drafted_bits is None:
+        assert model.lm_head is head
+    else:
+        assert (model.lm_head.bits, model.lm_head.group_size) == (drafted_bits, 32)
+    assert target.language_model.lm_head is head
+    assert head.bits == 8
