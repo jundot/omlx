@@ -498,15 +498,15 @@ class _Plan:
         "padding",
     )
 
-    def __init__(self, linear: nn.QuantizedLinear, x: mx.array, rows: int):
+    def __init__(self, linear: nn.QuantizedLinear, x: mx.array, rows: int, tile=None):
         k = int(x.shape[-1])
         n = int(linear.weight.shape[0])
         bits = int(linear.bits)
         fast = qmv_fast_layout(k, n, bits)
-        rows_per_group, rps = _launch_geometry(bits, fast, n, rows, k)
+        rows_per_group, rps = tile or _launch_geometry(bits, fast, n, rows, k)
         self.padding = -rows % rows_per_group
         padded_rows = rows + self.padding
-        self.kernel = _kernel(bits, int(linear.group_size), fast)
+        self.kernel = _kernel(bits, int(linear.group_size), fast, tile is not None)
         self.template = [
             ("T", x.dtype),
             ("K_SIZE", k),
@@ -523,6 +523,46 @@ class _Plan:
         self.output_dtypes = [x.dtype]
         self.bias = "bias" in linear
 
+    def launch(self, linear, flat):
+        return self.kernel(
+            inputs=[flat, linear.weight, linear.scales, linear.biases],
+            template=self.template,
+            grid=self.grid,
+            threadgroup=(32, 2, 1),
+            output_shapes=self.output_shapes,
+            output_dtypes=self.output_dtypes,
+        )
+
+
+_M5_PRO_VOCAB_SHAPE = (248320, 2048)
+_M5_PRO_VOCAB_TILES = {
+    3: (3, 4), 4: (2, 8), 5: (5, 2), 6: (3, 4),
+    7: (7, 2), 8: (2, 8), 16: (2, 8),
+}
+
+
+def _verified_vocab_plan(linear, x, rows):
+    n, k = linear.weight.shape[0], x.shape[-1]
+    if (
+        linear.bits != 6
+        or linear.group_size != 64
+        or x.dtype != mx.bfloat16
+        or (n, k) != _M5_PRO_VOCAB_SHAPE
+        or rows not in _M5_PRO_VOCAB_TILES
+        or mx.device_info().get("device_name") != "Apple M5 Pro"
+    ):
+        return None
+    tile = _M5_PRO_VOCAB_TILES[rows]
+    plan = _Plan(linear, x, rows, tile)
+    shape = ("linear", linear.bits, linear.group_size, k, n, rows, tile, x.dtype)
+    weights = [(linear.weight, linear.scales, linear.biases)]
+    if unrolled_tile_verified(
+        shape, lambda probe: plan.launch(linear, probe), weights,
+        linear.bits, linear.group_size, rows, k, x.dtype,
+    ):
+        return plan
+    return None
+
 
 def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
     # Plans live on the module, so they die with it; weights are read per call.
@@ -533,7 +573,10 @@ def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:
     key = (rows, x.dtype, x.shape[-1])
     if key not in plans:
         supported = rows <= MAX_ROWS and _kernel_supported(linear, x)
-        plans[key] = _Plan(linear, x, rows) if supported else None
+        plans[key] = (
+            _verified_vocab_plan(linear, x, rows) or _Plan(linear, x, rows)
+            if supported else None
+        )
     return plans[key]
 
 
@@ -559,14 +602,7 @@ def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
         return y.reshape(*lead, -1)
     if plan.padding:
         flat = mx.pad(flat, [(0, plan.padding), (0, 0)])
-    y = plan.kernel(
-        inputs=[flat, linear.weight, linear.scales, linear.biases],
-        template=plan.template,
-        grid=plan.grid,
-        threadgroup=(32, 2, 1),
-        output_shapes=plan.output_shapes,
-        output_dtypes=plan.output_dtypes,
-    )[0]
+    y = plan.launch(linear, flat)[0]
     if plan.padding:
         y = y[:rows]
     if plan.bias:
