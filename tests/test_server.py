@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
+from omlx.api.thinking import extract_thinking
+from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
@@ -461,6 +463,37 @@ class TestGetSamplingParams:
         assert isinstance(result, tuple)
         assert len(result) == 10
 
+    def test_models_status_reports_ocr_default_and_profile_override(self, tmp_path):
+        pool = srv.EnginePool()
+        pool._entries["glm-ocr"] = EngineEntry(
+            model_id="glm-ocr",
+            model_path=str(tmp_path / "glm-ocr"),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=0,
+            config_model_type="glm_ocr",
+        )
+        manager = ModelSettingsManager(tmp_path)
+        pool.apply_settings_overrides(manager)
+        manager.save_profile(
+            model_id="glm-ocr",
+            name="short",
+            display_name="Short",
+            description=None,
+            settings={"max_tokens": 1024},
+            expose_as_model=True,
+        )
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+
+        response = TestClient(app).get("/v1/models/status")
+
+        assert response.status_code == 200
+        limits = {
+            model["id"]: model["max_tokens"] for model in response.json()["models"]
+        }
+        assert limits == {"glm-ocr": 4096, "glm-ocr:short": 1024}
+
     def test_defaults(self):
         """Test default values with no request or model params."""
         (
@@ -750,6 +783,20 @@ class TestExceptionHandlers:
         response = client.get("/v1/nonexistent-endpoint")
         assert response.status_code == 404
         assert response.json()["error"]["type"] == "not_found_error"
+
+    def test_metal_compiler_daemon_failure_returns_503(self):
+        test_app = FastAPI()
+        test_app.add_exception_handler(Exception, srv.unhandled_exception_handler)
+
+        @test_app.get("/v1/chat/completions")
+        def raise_dead_compiler():
+            raise RuntimeError("Unable to reach MTLCompilerService: Broken pipe")
+
+        response = TestClient(test_app, raise_server_exceptions=False).get(
+            "/v1/chat/completions"
+        )
+        assert response.status_code == 503
+        assert "restart" in response.json()["error"]["message"]
 
     def test_api_validation_error_openai_format(self, client):
         """Test that /v1/* validation errors use OpenAI-compatible format."""
@@ -1633,6 +1680,28 @@ def test_anthropic_auto_mode_classifier_gets_thinking_budget(monkeypatch):
     assert "thinking_budget" not in kwargs
 
 
+@pytest.mark.parametrize(
+    "output_config, thinking, expected",
+    [
+        ({"effort": "xhigh"}, None, {"reasoning_effort": "xhigh"}),
+        ({"effort": "high"}, {"type": "disabled"}, {"enable_thinking": False}),
+    ],
+)
+def test_anthropic_output_config_effort_reaches_template(
+    monkeypatch, output_config, thinking, expected
+):
+    body = {
+        "messages": [{"role": "user", "content": "Hello"}],
+        "output_config": output_config,
+    }
+    if thinking is not None:
+        body["thinking"] = thinking
+
+    kwargs = _anthropic_preflight_kwargs(monkeypatch, body)
+
+    assert kwargs["chat_template_kwargs"] == expected
+
+
 def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
     """Return the kwargs /v1/messages hands to engine.preflight_chat."""
     engine = MagicMock()
@@ -2161,3 +2230,28 @@ def test_ignore_eos_reaches_the_engine(
     else:
         generated = (engine.chat if chat else engine.generate).call_args.kwargs
     assert generated.get("ignore_eos", False) is bool(ignore_eos)
+
+
+def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
+    tok = MagicMock(spec=[])
+    tok.tool_call_start = "<tool_call>"
+    tok.tool_call_end = "</tool_call>"
+    tok.think_start = "<think>"
+    tok.name_or_path = "Qwen/Qwen3.6-35B-A3B"
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+    text = (
+        'I could call <tool_call>\n{"name": "get_weather", "arguments": '
+        '{"city": "Par</think>\n\nIt is sunny in Paris.'
+    )
+    thinking, content = extract_thinking(
+        text, start_in_thinking=True, leading_only=True
+    )
+    extraction = extract_tool_calls_with_thinking(
+        thinking, content, tokenizer=tok, tools=tools, finish_reason="stop"
+    )
+    output = GenerationOutput(text=text, finish_reason="stop")
+
+    assert content == "It is sunny in Paris."
+    assert srv._nonstream_recovery_text(
+        extraction, content, output, tok, tools, start_in_thinking=True
+    ) == (None, False)

@@ -59,6 +59,10 @@ class ArraysCache(_ArraysCache):
             state.window = window
         return state
 
+    def snapshot_state(self) -> tuple:
+        """The state slots as arrays that own their memory."""
+        return tuple(None if c is None else mx.contiguous(c) for c in self.cache)
+
     def extract(self, idx):
         realign(self)
         row = ArraysCache(len(self.cache), window=self.window)
@@ -69,6 +73,7 @@ class ArraysCache(_ArraysCache):
             row.cache[VALUES] = row.cache[VALUES][:, :, pad:]
         if row.cache[KEYS] is not None:
             row.cache[PADDING] = mx.zeros((1,), dtype=mx.int32)
+        row.cache = list(row.snapshot_state())
         return row
 
     def filter(self, batch_indices):

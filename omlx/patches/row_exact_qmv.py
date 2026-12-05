@@ -502,11 +502,12 @@ class _Plan:
         k = int(x.shape[-1])
         n = int(linear.weight.shape[0])
         bits = int(linear.bits)
+        group_size = int(linear.group_size)
         fast = qmv_fast_layout(k, n, bits)
         rows_per_group, rps = _launch_geometry(bits, fast, n, rows, k)
         self.padding = -rows % rows_per_group
         padded_rows = rows + self.padding
-        self.kernel = _kernel(bits, int(linear.group_size), fast)
+        self.kernel = _kernel(bits, group_size, fast)
         self.template = [
             ("T", x.dtype),
             ("K_SIZE", k),
@@ -522,6 +523,42 @@ class _Plan:
         self.output_shapes = [(padded_rows, n)]
         self.output_dtypes = [x.dtype]
         self.bias = "bias" in linear
+        if fast and rows_per_group > 1 and unrolled_tile_ok(bits, rps, rows_per_group):
+            unrolled = _kernel(bits, group_size, True, True)
+            shape = (
+                "single",
+                bits,
+                group_size,
+                k,
+                n,
+                rows_per_group,
+                rps,
+                x.dtype,
+            )
+            probe_grid = (32, 2, self.grid[2])
+            probe_shapes = [(rows_per_group, n)]
+
+            def run(probe):
+                return unrolled(
+                    inputs=[probe, linear.weight, linear.scales, linear.biases],
+                    template=self.template,
+                    grid=probe_grid,
+                    threadgroup=(32, 2, 1),
+                    output_shapes=probe_shapes,
+                    output_dtypes=self.output_dtypes,
+                )
+
+            if unrolled_tile_verified(
+                shape,
+                run,
+                [(linear.weight, linear.scales, linear.biases)],
+                bits,
+                group_size,
+                rows_per_group,
+                k,
+                x.dtype,
+            ):
+                self.kernel = unrolled
 
 
 def _plan(linear: nn.QuantizedLinear, x: mx.array, rows: int) -> _Plan | None:

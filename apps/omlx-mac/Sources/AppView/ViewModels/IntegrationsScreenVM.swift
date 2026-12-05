@@ -11,6 +11,7 @@ final class IntegrationsScreenVM {
         case mcpConfig
         case splashPath, splashLimits, splashKvFormat, splashActivations
         case splashAnePrefill, splashMaxConcurrentRequests
+        case transformersEngineEnabled, latestTransformersEnabled
         case markitdownEnabled, markitdownExposeModel, markitdownMaxFileSize
         case markitdownMaxFiles, markitdownPdfProcessingEngine
     }
@@ -47,6 +48,11 @@ final class IntegrationsScreenVM {
     var splashSsdCacheGb: String = ""
     private var splashLimitsLoaded = ("", "")
     var splashMaxConcurrentRequests: String = ""
+
+    private(set) var transformers: GlobalSettingsDTO.TransformersStatus?
+    var transformersEngineEnabled = false
+    var latestTransformersEnabled = false
+    private(set) var latestTransformersOnPyPI: GlobalSettingsDTO.LatestTransformersOnPyPI?
 
     // MarkItDown
     var markitdownEnabled = true
@@ -308,6 +314,8 @@ final class IntegrationsScreenVM {
                 self.splashSsdCacheGb     = Self.gigabytesText(it.splashSsdCacheGb)
                 self.splashLimitsLoaded   = (self.splashMaxMemoryGb, self.splashSsdCacheGb)
                 self.splashMaxConcurrentRequests = it.splashMaxConcurrentRequests.map(String.init) ?? ""
+                self.transformersEngineEnabled = it.transformersEngineEnabled ?? false
+                self.latestTransformersEnabled = it.latestTransformersEnabled ?? false
             }
             self.markitdownEnabled = settings.integrations?.markitdownEnabled ?? true
             self.markitdownExposeModel = settings.integrations?.markitdownExposeModel ?? false
@@ -330,6 +338,7 @@ final class IntegrationsScreenVM {
             )
             self.webSearchLoaded = webSearch
             self.splash = settings.externalEngines?.splash
+            self.transformers = settings.externalEngines?.transformers
             if let mcp = settings.mcp {
                 let path = mcp.configPath ?? ""
                 self.mcpConfigPath = path
@@ -382,6 +391,10 @@ final class IntegrationsScreenVM {
         case .splashAnePrefill:     patch.splashAnePrefill = splashAnePrefill
         case .splashMaxConcurrentRequests:
             patch.splashMaxConcurrentRequests = Int(splashMaxConcurrentRequests).map(PatchOptionalInt.value) ?? PatchOptionalInt.null
+        case .transformersEngineEnabled:
+            patch.transformersEngineEnabled = transformersEngineEnabled
+        case .latestTransformersEnabled:
+            patch.latestTransformersEnabled = latestTransformersEnabled
         case .splashLimits:
             guard let memory = Self.gigabytesPatch(splashMaxMemoryGb, minimum: 1),
                   let ssd = Self.gigabytesPatch(splashSsdCacheGb, minimum: 0) else {
@@ -444,6 +457,8 @@ final class IntegrationsScreenVM {
                 await load(client: client)
             case .splashLimits:
                 self.splashLimitsLoaded = (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb))
+            case .transformersEngineEnabled, .latestTransformersEnabled:
+                self.transformers = try await client.getTransformersRuntime()
             case .markitdownEnabled:
                 if let value = patch.markitdownEnabled { markitdownLoaded.enabled = value }
                 try await refreshModels(client: client)
@@ -470,9 +485,90 @@ final class IntegrationsScreenVM {
             case .markitdownEnabled: markitdownEnabled = markitdownLoaded.enabled
             case .markitdownExposeModel: markitdownExposeModel = markitdownLoaded.exposeModel
             case .markitdownPdfProcessingEngine: markitdownPdfProcessingEngine = markitdownLoaded.pdfProcessingEngine
+            case .transformersEngineEnabled: transformersEngineEnabled.toggle()
+            case .latestTransformersEnabled: latestTransformersEnabled.toggle()
             default: break
             }
             self.lastError = error.omlxDescription
+        }
+    }
+
+    var canEnableTransformersEngine: Bool {
+        transformersEngineEnabled || transformers?.runtime.state == "installed"
+            || transformers?.torchVersion != nil
+    }
+
+    var canEnableLatestTransformers: Bool {
+        latestTransformersEnabled || transformers?.latest.state == "installed"
+    }
+
+    func loadLatestTransformersOnPyPI(client: OMLXClient) async {
+        do {
+            latestTransformersOnPyPI = try await client.getLatestTransformersOnPyPI()
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    func downloadTorchRuntime(client: OMLXClient) async {
+        await followDownload(client: client) { try await client.downloadTransformersRuntime() }
+    }
+
+    func downloadLatestTransformers(client: OMLXClient) async {
+        await followDownload(client: client) { try await client.downloadLatestTransformers() }
+    }
+
+    private func followDownload(
+        client: OMLXClient,
+        start: () async throws -> GlobalSettingsDTO.TransformersStatus
+    ) async {
+        do {
+            transformers = try await start()
+            while transformers?.runtime.state == "installing"
+                || transformers?.latest.state == "installing" {
+                try await Task.sleep(for: .seconds(1))
+                transformers = try await client.getTransformersRuntime()
+            }
+            lastError = nil
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    func restartServer(services: AppServices, client: OMLXClient) async {
+        do {
+            try await services.restartServer()
+        } catch {
+            lastError = error.omlxDescription
+            return
+        }
+        for _ in 0..<60 {
+            try? await Task.sleep(for: .seconds(1))
+            if let status = try? await client.getTransformersRuntime() {
+                transformers = status
+                lastError = nil
+                return
+            }
+        }
+    }
+
+    func removeTorchRuntime(client: OMLXClient) async {
+        await remove(client: client) { try await client.removeTransformersRuntime() }
+    }
+
+    func removeLatestTransformers(client: OMLXClient) async {
+        await remove(client: client) { try await client.removeLatestTransformers() }
+    }
+
+    private func remove(
+        client: OMLXClient,
+        call: () async throws -> GlobalSettingsDTO.TransformersStatus
+    ) async {
+        do {
+            transformers = try await call()
+            await load(client: client)
+        } catch {
+            lastError = error.omlxDescription
         }
     }
 

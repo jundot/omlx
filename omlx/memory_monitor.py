@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from omlx.cache.paged_cache import PagedCacheManager
 
 from omlx.exceptions import PrefillMemoryExceededError, describe_ceiling_binding
+from omlx.model_settings import is_qwen4_exp_model_type
 from omlx.patches.deepseek_v4.indexer_dispatch import (
     native_indexer_available,
     native_indexer_eligible,
@@ -299,6 +300,8 @@ class MemoryMonitor:
         # ANE program weights the driver wires during prefill (issue #2841);
         # set via set_model_info, 0 unless the Qwen ANE backend is attached.
         self._ane_prefill_transient_bytes: int = 0
+        self._prefill_scratch_bytes: int = 0
+        self._prefill_scratch_min_tokens: int = 1
         # Fixed per-sequence recurrent state (GDN/Mamba ArraysCache),
         # measured once from a live cache after the first prefill chunk.
         self._fixed_state_bytes: int = 0
@@ -504,6 +507,8 @@ class MemoryMonitor:
         ane_prefill_transient_bytes: int = 0,
         prefill_dtype_size: Optional[float] = None,
         affine_prefill: bool = False,
+        prefill_scratch_bytes: int = 0,
+        prefill_scratch_min_tokens: int = 1,
     ) -> None:
         """
         Set model information for memory estimation.
@@ -541,6 +546,11 @@ class MemoryMonitor:
                 before it shrinks to ``dtype_size``.
             affine_prefill: Reserve one unpacked FP32 layer and bounded
                 attention scores for incremental signed-affine prefill.
+            prefill_scratch_bytes: Additional fixed transient for an installed
+                model-instance prefill route, added to the per-chunk estimate.
+            prefill_scratch_min_tokens: First query length that incurs this
+                reserve. Retain it at larger lengths to keep a monotone bound
+                for adaptive chunk sizing, including routes with an upper cap.
         """
         self._num_layers = num_layers
         self._num_kv_heads = num_kv_heads
@@ -578,6 +588,8 @@ class MemoryMonitor:
         # The ANE driver wires the program weights outside phys_footprint
         # during prefill, on top of the KV+SDPA peak (issue #2841).
         self._ane_prefill_transient_bytes = max(int(ane_prefill_transient_bytes), 0)
+        self._prefill_scratch_bytes = max(int(prefill_scratch_bytes), 0)
+        self._prefill_scratch_min_tokens = max(int(prefill_scratch_min_tokens), 1)
         # A new model's fixed state must be re-measured; a stale value from
         # the previous model would silently mis-charge admission.
         self._fixed_state_bytes = 0
@@ -968,15 +980,20 @@ class MemoryMonitor:
         ``gathered_core`` prices Qwen4 QSA as a gathered core instead of
         dense Q×kv_len.
         """
+        scratch = (
+            self._prefill_scratch_bytes
+            if n_tokens >= self._prefill_scratch_min_tokens
+            else 0
+        )
         if self._prefill_memory_profile is not None:
             profile = self._prefill_memory_profile
             if isinstance(profile, _Qwen4ExpPrefillMemoryProfile):
-                return profile.estimate_prefill_transient_bytes(
+                return scratch + profile.estimate_prefill_transient_bytes(
                     n_tokens,
                     kv_len,
                     gathered_core=gathered_core,
                 )
-            return profile.estimate_prefill_transient_bytes(n_tokens, kv_len)
+            return scratch + profile.estimate_prefill_transient_bytes(n_tokens, kv_len)
         transient = self._estimate_sdpa_activation_bytes(n_tokens, kv_len)
         if self._affine_prefill and n_tokens > 0 and kv_len > 0:
             from .affine4 import _MAX_SCORE_ELEMENTS
@@ -989,7 +1006,7 @@ class MemoryMonitor:
             unpacked_kv = 2 * kv_heads * kv_len * dim * 4
             query_and_output = 2 * heads * n_tokens * dim * 4
             transient = max(transient, unpacked_kv + scores + query_and_output)
-        return transient
+        return transient + scratch
 
     def estimate_blocks_to_free(self, bytes_to_free: int, block_size: int) -> int:
         """
@@ -1955,7 +1972,7 @@ def make_prefill_memory_profile(
     model_type = str(_cfg_get(config, "model_type", "") or "")
     if model_type == "ernie5_5_moe":
         return _Ernie55PrefillMemoryProfile(config, float(compute_dtype_size))
-    if model_type.startswith("qwen4_exp"):
+    if is_qwen4_exp_model_type(model_type):
         return _make_qwen4_exp_prefill_memory_profile(
             config, compute_dtype_size=compute_dtype_size
         )
@@ -2116,7 +2133,7 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     dtype_size: float,
 ) -> float | None:
     """Price Qwen4 QSA K/V plus its raw index keys and MRoPE positions."""
-    if not str(_cfg_get(config, "model_type", "")).startswith("qwen4_exp"):
+    if not is_qwen4_exp_model_type(_cfg_get(config, "model_type", "")):
         return None
     if cache_list is None:
         return None
@@ -2235,6 +2252,14 @@ def _ane_prefill_transient_bytes(model: Any) -> int:
         return int(ane_prefill_transient_bytes(model))
     except Exception:  # noqa: BLE001 - patch optional; never break estimation
         return 0
+
+
+def _prefill_scratch_requirements(model: object) -> tuple[int, int]:
+    language_model = getattr(model, "_language_model", None)
+    return (
+        getattr(language_model, "_omlx_prefill_scratch_bytes", 0),
+        getattr(language_model, "_omlx_prefill_scratch_min_tokens", 1),
+    )
 
 
 def set_model_info_from_model(monitor: "MemoryMonitor", model: Any) -> None:

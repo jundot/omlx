@@ -1318,8 +1318,8 @@ def _guard_effective_stage(
     # The worker writes to stdout, which the launcher captures per rank.
     print(
         f"rank {rank} was planned {planned_layers} layers but the loader will "
-        f"take {effective_layers} ({effective_bytes / 1024**3:.1f} GiB, not "
-        f"{assignment.planned_weight_bytes / 1024**3:.1f} GiB) — guarding "
+        f"take {effective_layers} ({effective_bytes / 1024**3:.1f} GB, not "
+        f"{assignment.planned_weight_bytes / 1024**3:.1f} GB) — guarding "
         f"against what will load",
         flush=True,
     )
@@ -1855,7 +1855,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Which admission ceiling this rank measures against, matching the "
             "single-node memory guard tier. Overrides the tier carried in the "
-            "plan. A user who capped this Mac and got a rank admitting 67 GiB "
+            "plan. A user who capped this Mac and got a rank admitting 67 GB "
             "above the cap is the reason this is plumbed at all."
         ),
     )

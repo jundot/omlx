@@ -23,7 +23,12 @@ from pydantic import BaseModel, field_validator
 
 from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_discovery import model_display_name
-from ..model_settings import a8_prefill_on, ced_prefill_on, oq_a8_model_supported
+from ..model_settings import (
+    QWEN4_EXP_MODEL_TYPES,
+    a8_prefill_on,
+    ced_prefill_on,
+    oq_a8_model_supported,
+)
 from ..prefill_helper.manager import PrefillHelperManager
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
@@ -386,7 +391,6 @@ _UPLOADED_SETTING_FIELDS = (
     "deepseek_v41_ced_prefill_enabled",
     "deepseek_v41_engram_ssd_offload",
     "qwen4_ple_ssd_offload",
-    "qwen4_gdn_decode_wide_proj",
     "moe_expert_offload_enabled",
     "moe_expert_offload_resident_fraction",
     "specprefill_enabled",
@@ -442,7 +446,10 @@ _MAX_UPLOADED_SETTINGS_BYTES = 6144
 
 
 # Settings that only one model family reads.
-_FAMILY_SETTING_PREFIXES = {"deepseek_v41_": "deepseek_v41", "qwen4_": "qwen4_exp"}
+_FAMILY_SETTING_PREFIXES = {
+    "deepseek_v41_": frozenset({"deepseek_v41"}),
+    "qwen4_": QWEN4_EXP_MODEL_TYPES,
+}
 _PREFILL_HELPER_WAIT_S = 600.0
 
 
@@ -474,7 +481,7 @@ def _filter_uploaded_settings(
     if model_type is not None:
         for key in list(filtered):
             for prefix, family in _FAMILY_SETTING_PREFIXES.items():
-                if key.startswith(prefix) and model_type != family:
+                if key.startswith(prefix) and model_type not in family:
                     del filtered[key]
         if oq_a8_model_supported(model_type):
             filtered["a8_prefill_enabled"] = a8_prefill_on(model_settings)
@@ -518,12 +525,6 @@ def _setting_feature_flags(
         flags.append({"key": "a8_prefill", "label": "INT8 Activation Prefill"})
     if model_type == "deepseek_v41" and ced_prefill_on(model_settings):
         flags.append({"key": "ced_prefill", "label": "CED Prefill"})
-    if model_type == "qwen4_exp" and getattr(
-        model_settings, "qwen4_gdn_decode_wide_proj", False
-    ):
-        flags.append(
-            {"key": "qwen4_wide_decode", "label": "Qwen4 Extended Fused Decode"}
-        )
     if getattr(model_settings, "loopcd_enabled", False):
         flags.append({"key": "loopcd", "label": "LoopCD"})
     if getattr(model_settings, "activation_fp16_enabled", False):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -45,7 +46,7 @@ WINDOW = 12
 BLOCK = 4
 
 
-def _tiny_config(**overrides):
+def _tiny_params(**overrides):
     params = {
         "model_type": "qwen3",
         "hidden_size": HIDDEN,
@@ -73,7 +74,18 @@ def _tiny_config(**overrides):
         },
     }
     params.update(overrides)
-    return DFlash2Config.from_dict(params)
+    return params
+
+
+def _tiny_config(**overrides):
+    return DFlash2Config.from_dict(_tiny_params(**overrides))
+
+
+def test_dflash2_num_target_layers_derives_from_target_ids():
+    params = _tiny_params()
+    del params["num_target_layers"]
+    params["dflash_config"]["target_layer_ids"] = [30, 33, 40]
+    assert DFlash2Config.from_dict(params).num_target_layers == 41
 
 
 def _tiny_target():
@@ -480,6 +492,23 @@ def test_prefix_hit_restores_context_kept_from_finished_request():
     assert restored_drafts == _draft_one(reference, 9, rows(11, 12), 7)
 
 
+def test_prefix_hit_restores_context_kept_quantized():
+    context = mx.random.normal((1, 10, 64))
+    tokens = list(range(50, 70))
+    drafter = _tiny_drafter()
+    drafter.bind_uid("a", 1)
+    row = drafter._row(1)
+    row.history, row.history_end = [context], 10
+    drafter.release_request("a", tokens)
+
+    assert drafter.prepare_request("b", tokens, 9) == 9
+    restored, _ = drafter._request_restored["b"]
+    expected = mx.dequantize(
+        *mx.quantize(context, group_size=64, bits=4), group_size=64, bits=4
+    )
+    assert mx.array_equal(restored, expected[:, :9]).item()
+
+
 def test_finished_request_keeps_context_at_its_fed_end():
     """Rows queued while the batch decodes without drafting are not part of
     the kept context, so its end is the last fed position."""
@@ -774,6 +803,15 @@ def test_mimo_mask_embedding_loads_for_another_thread(tmp_path):
         mask = executor.submit(variants.load_mask_embedding, path, HIDDEN).result()
     assert mask.dtype == mx.bfloat16
     assert (mask.astype(mx.float32) + 1).tolist() == (values + 1).tolist()
+
+
+def test_mask_embedding_loads_from_safetensors(tmp_path):
+    values = mx.arange(HIDDEN, dtype=mx.float32).reshape(1, HIDDEN)
+    path = tmp_path / "mask_embedding.safetensors"
+    mx.save_safetensors(str(path), {"mask_embedding": values})
+    mask = variants.load_mask_embedding(path, HIDDEN)
+    assert mask.dtype == mx.bfloat16
+    assert mask.tolist() == values.reshape(HIDDEN).tolist()
 
 
 def test_prefill_capture_accepts_bound_prefill_of_the_model():
@@ -1239,3 +1277,95 @@ def test_inkling2_predraft_reads_the_newest_committed_row():
         return blocks
 
     assert run(predraft=True) == run(predraft=False)
+
+
+def test_dflash2_post_softcap_and_valid_vocab_clamp():
+    mx.random.seed(3)
+    selector = _Selector(VOCAB, 32, HIDDEN)
+    logits = mx.zeros((1, BLOCK - 1, VOCAB), dtype=mx.float32)
+    padded = mx.full((1, BLOCK - 1, 8), 1e4, dtype=mx.float32)
+    logits = mx.concatenate([logits[..., : VOCAB - 8], padded], axis=-1)
+    hidden = mx.zeros((1, BLOCK - 1, HIDDEN), dtype=mx.float32)
+    anchors = mx.array([1], dtype=mx.int32)
+    sampler = SimpleNamespace(temp=1.0, top_p=1.0, top_k=0, min_p=0.0)
+    assert selection.fused_select_eligible(selector, hidden)
+    fused = selection.select_fused(
+        selector,
+        hidden,
+        logits,
+        anchors,
+        [sampler],
+        post_softcap=30.0,
+        valid_vocab_size=VOCAB - 8,
+    )
+    sampled = selection.select_sampled(
+        selector,
+        hidden,
+        logits,
+        anchors,
+        [sampler],
+        post_softcap=30.0,
+        valid_vocab_size=VOCAB - 8,
+    )
+    toks_fused = fused[0][0].tolist()[0]
+    toks_sampled = sampled[0][0].tolist()[0]
+    assert all(0 <= t < VOCAB - 8 for t in toks_fused)
+    assert all(0 <= t < VOCAB - 8 for t in toks_sampled)
+    assert fused[0][1].vocab == VOCAB
+
+
+def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
+    ckpt = {
+        "model_type": "qwen3",
+        "hidden_size": HIDDEN,
+        "intermediate_size": 48,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "vocab_size": VOCAB,
+        "max_position_embeddings": 4096,
+        "num_target_layers": TARGET_LAYERS,
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "architectures": ["DFlash2DraftModel"],
+        "dflash_config": {
+            "block_size": BLOCK,
+            "conv_group_size": 8,
+            "conv_kernel_size": 2,
+            "mask_token_id": VOCAB - 1,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "target_layer_ids": TARGET_LAYER_IDS,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+        },
+    }
+    model = DFlash2DraftModel(DFlash2Config.from_dict(ckpt))
+    weights = {
+        key: value.astype(mx.bfloat16)
+        for key, value in nn.utils.tree_flatten(model.parameters())
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(ckpt))
+    monkeypatch.setattr(dd, "get_model_path", lambda path: tmp_path)
+
+    embed = nn.Embedding(VOCAB, HIDDEN)
+    embed.weight = embed.weight.astype(mx.float16)
+    head = nn.Linear(HIDDEN, VOCAB, bias=False)
+    head.weight = head.weight.astype(mx.bfloat16)
+    text = SimpleNamespace(
+        num_visits=TARGET_LAYERS,
+        embed=embed,
+        embed_norm=nn.RMSNorm(HIDDEN),
+        args=SimpleNamespace(
+            hidden_size=HIDDEN, vocab_size=VOCAB, unpadded_vocab_size=VOCAB - 8
+        ),
+    )
+    language = SimpleNamespace(model=text, lm_head=head)
+    target = SimpleNamespace(language_model=language)
+
+    drafter = dd.load_dflash_drafter("tiny-inkling2-dflash2", target)
+    assert drafter.valid_vocab_size == VOCAB - 8
+    assert drafter.post_softcap == 30.0
+    assert drafter.model.lm_head is head
+    assert head.weight.dtype == mx.bfloat16
