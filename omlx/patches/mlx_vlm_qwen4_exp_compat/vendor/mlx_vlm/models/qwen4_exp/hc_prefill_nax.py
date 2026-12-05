@@ -28,6 +28,11 @@ They are only used where MLX's ``QuantizedMatmul`` itself takes the unsplit
 NAX kernel (see ``plain_qmm_nax``), and ``hc_fused`` checks the first call of
 each specialization against the MLX path bit for bit.
 
+When both projections take the tile loops, the norm writes only its fp32
+inverse RMS per row and stream instead of the normed [rows, width] stream: the
+down and up kernels rebuild each normed element from the (written) residual
+with the norm's own expression, T(y * inv * (1 + w)).
+
 The NAX fragment/mma helpers and the weight dequantization below are
 transcribed from MLX v0.32.2 (``mlx/backend/metal/kernels/steel/gemm/nax.h``
 and ``quantized_nax.h``). MLX is Copyright © 2023-2025 Apple Inc. and licensed
@@ -247,6 +252,38 @@ inline vec<T, 8> hcn_load_a(const device T* src, int ld, short2 fc, int rows) {
   return v;
 }
 
+// hcn_load_a of the normed stream, rebuilt from the residual `src`, the
+// norm's per-(row, stream) inverse RMS `invp` and its weight row `nw`.
+template <typename T, bool FULL, int HC>
+inline vec<T, 8> hcn_load_a_normed(
+    const device T* src, int ld, short2 fc, int rows,
+    const device float* invp, int s, const device T* nw) {
+  vec<T, 8> v;
+  float wv[4];
+  _Pragma("clang loop unroll(full)")
+  for (short c = 0; c < 4; c++) {
+    wv[c] = 1.0f + float(nw[fc.x + c]);
+  }
+  _Pragma("clang loop unroll(full)")
+  for (short r = 0; r < 2; r++) {
+    const int row = fc.y + r * 8;
+    vec<T, 4> q = vec<T, 4>(0);
+    if (FULL || row < rows) {
+      const vec<T, 4> y = *(const device vec<T, 4>*)(src + row * ld + fc.x);
+      const float iv = invp[row * HC + s];
+      _Pragma("clang loop unroll(full)")
+      for (short c = 0; c < 4; c++) {
+        q[c] = T(float(y[c]) * iv * wv[c]);
+      }
+    }
+    v[4 * r] = q[0];
+    v[4 * r + 1] = q[1];
+    v[4 * r + 2] = q[2];
+    v[4 * r + 3] = q[3];
+  }
+  return v;
+}
+
 template <typename T, int LD>
 inline vec<T, 8> hcn_load_b(const threadgroup T* src, short2 fc) {
   vec<T, 8> v;
@@ -265,7 +302,9 @@ inline vec<T, 8> hcn_load_b(const threadgroup T* src, short2 fc) {
 // qmm_t_nax_tgp_impl's K loop for one 32x32 simdgroup tile: per 64-deep K
 // step the weight tile is dequantized between two barriers, then kk1 = 0,
 // 32 each run tile_matmad_nax's (mm, kk) sequence of 16x32x16 matmuls.
-template <typename T, int bits, int BKP, bool FULL>
+// With HC > 0, A is the residual and is normed on load (hcn_load_a_normed;
+// a K step never straddles two streams of width K / HC).
+template <typename T, int bits, int BKP, bool FULL, int HC = 0>
 inline void hcn_gemm(
     thread hcn_acc (&C)[2][2],
     const device T* xa,
@@ -276,8 +315,11 @@ inline void hcn_gemm(
     const device T* bsrc,
     threadgroup T* wdst,
     short2 fc,
-    int rows) {
+    int rows,
+    const device float* invp = nullptr,
+    const device T* nw = nullptr) {
   using L = HcnLoader<bits>;
+  constexpr int HCN = HC > 0 ? HC : 1;
   for (int k = 0; k < K; k += 64) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     hcn_load_w<T, bits>(wsrc + k * L::BPP / L::PF, ssrc[k / 64], bsrc[k / 64], wdst);
@@ -291,8 +333,14 @@ inline void hcn_gemm(
       for (short i = 0; i < 2; i++) {
         _Pragma("clang loop unroll(full)")
         for (short j = 0; j < 2; j++) {
-          A[i][j] = hcn_load_a<T, FULL>(
-              xa + (i * 16) * K + k + kk1 + j * 16, K, fc, rows - i * 16);
+          if (HC > 0) {
+            A[i][j] = hcn_load_a_normed<T, FULL, HCN>(
+                xa + (i * 16) * K + k + kk1 + j * 16, K, fc, rows - i * 16,
+                invp + (i * 16) * HCN, k / (K / HCN), nw + k + kk1 + j * 16);
+          } else {
+            A[i][j] = hcn_load_a<T, FULL>(
+                xa + (i * 16) * K + k + kk1 + j * 16, K, fc, rows - i * 16);
+          }
         }
       }
       _Pragma("clang loop unroll(full)")
@@ -517,6 +565,19 @@ _NORM_SOURCES = {
     True: _NORM_TEMPLATE.replace("@LOAD@", _WRITE_LOAD),
     False: _NORM_TEMPLATE.replace("@LOAD@", _PLAIN_LOAD),
 }
+
+
+def _inv_norm_source(source: str) -> str:
+    """The norm kernel writing inv [rows, HC] (fp32) instead of xn."""
+    store = "            xn[base + k] = o;\n"
+    inv = "    const float inv = metal::precise::rsqrt(tot / float(H) + eps[0]);\n"
+    assert source.count(store) == 1 and source.count(inv) == 1
+    return source.replace(store, "").replace(
+        inv, inv + "    if (t == 0) inv_out[(size_t)row * HC + s] = inv;\n"
+    )
+
+
+_INV_NORM_SOURCES = {write: _inv_norm_source(src) for write, src in _NORM_SOURCES.items()}
 
 
 # Down projection (x [M, K] @ dequant(w)[N, K]^T) with the eager divide by HC
@@ -775,6 +836,44 @@ _UP_DENSE_SOURCE = r"""
 """
 
 
+def _normed_input_sources() -> tuple[str, str]:
+    """Down/up kernels that read the residual and norm it on the fly."""
+    down = _DOWN_SOURCE
+    for a, b in (
+        (
+            "    const device T* xa = x + (size_t)(y_row + tm) * K;\n",
+            "    const device T* xa = x + (size_t)(y_row + tm) * K;\n"
+            "    const device float* invp = inv + (size_t)(y_row + tm) * HC;\n",
+        ),
+        (
+            "hcn_gemm<T, BITS, BKP, true>(\n            C, xa, K, Ws + tn * BKP, wsrc, ssrc, bsrc, wdst, fc, rows);",
+            "hcn_gemm<T, BITS, BKP, true, HC>(\n            C, xa, K, Ws + tn * BKP, wsrc, ssrc, bsrc, wdst, fc, rows, invp, nw);",
+        ),
+        (
+            "hcn_gemm<T, BITS, BKP, false>(\n            C, xa, K, Ws + tn * BKP, wsrc, ssrc, bsrc, wdst, fc, rows);",
+            "hcn_gemm<T, BITS, BKP, false, HC>(\n            C, xa, K, Ws + tn * BKP, wsrc, ssrc, bsrc, wdst, fc, rows, invp, nw);",
+        ),
+    ):
+        assert down.count(a) == 1
+        down = down.replace(a, b)
+    load = "                xq[mm][r][nn] = *(const device vec<T, 4>*)(xr + (s0 + nn) * H);\n"
+    normed = (
+        "                {\n"
+        "                    const vec<T, 4> y = *(const device vec<T, 4>*)(xr + (s0 + nn) * H);\n"
+        "                    const float iv = inv[(size_t)row * HC + s0 + nn];\n"
+        "                    const device T* wq = nw + (s0 + nn) * H + h0 + fc.x;\n"
+        "                    for (short c = 0; c < 4; c++) {\n"
+        "                        xq[mm][r][nn][c] = T(float(y[c]) * iv * (1.0f + float(wq[c])));\n"
+        "                    }\n"
+        "                }\n"
+    )
+    assert _UP_SOURCE.count(load) == 1
+    return down, _UP_SOURCE.replace(load, normed)
+
+
+_DOWN_NORMED_SOURCE, _UP_NORMED_SOURCE = _normed_input_sources()
+
+
 def _kernel(name, input_names, output_names, source, header):
     kernel = _KERNELS.get(name)
     if kernel is None:
@@ -802,10 +901,11 @@ def plain_qmm_nax(rows: int, n_out: int) -> bool:
     return rows > 64 and t64 >= 256 and 512 // t32 <= 1
 
 
-def norm_inject(module, flat, write, rows, hc, hidden, dtype, eps, inject):
+def norm_inject(module, flat, write, rows, hc, hidden, dtype, eps, inject, inv=False):
     """Stream norm (+ pending write) and the inject projection's partial sums.
 
-    Returns ``(written or None, normed [rows, width], inj_part [rows, hc, 8])``.
+    Returns ``(written or None, normed [rows, width], inj_part [rows, hc, 8])``;
+    with ``inv`` the middle output is the fp32 inverse RMS [rows, hc] instead.
     """
     width = hc * hidden
     inputs = [flat]
@@ -815,16 +915,25 @@ def norm_inject(module, flat, write, rows, hc, hidden, dtype, eps, inject):
         names += ["branch", "gate"]
     inputs += [module.hc_norm.weight, eps, inject.weight, inject.scales, inject.biases]
     names += ["w", "eps", "inject_w", "inject_s", "inject_b"]
-    out_names = (["y_out"] if write is not None else []) + ["xn", "inj_part"]
+    out_names = (["y_out"] if write is not None else []) + [
+        "inv_out" if inv else "xn",
+        "inj_part",
+    ]
     shapes = ([(rows, width)] if write is not None else []) + [
-        (rows, width),
+        (rows, hc) if inv else (rows, width),
         (rows, hc, 8),
     ]
-    dtypes = ([dtype] if write is not None else []) + [dtype, mx.float32]
-    name = "omlx_qwen4_hc_prefill_norm_inject" + ("_write" if write is not None else "")
-    outs = _kernel(
-        name, names, out_names, _NORM_SOURCES[write is not None], _QDOT_HEADER + _TG_LOAD
-    )(
+    dtypes = ([dtype] if write is not None else []) + [
+        mx.float32 if inv else dtype,
+        mx.float32,
+    ]
+    name = (
+        "omlx_qwen4_hc_prefill_norm_inject"
+        + ("_inv" if inv else "")
+        + ("_write" if write is not None else "")
+    )
+    source = (_INV_NORM_SOURCES if inv else _NORM_SOURCES)[write is not None]
+    outs = _kernel(name, names, out_names, source, _QDOT_HEADER + _TG_LOAD)(
         inputs=inputs,
         template=[
             ("T", dtype),
@@ -843,18 +952,27 @@ def norm_inject(module, flat, write, rows, hc, hidden, dtype, eps, inject):
     return None, outs[0], outs[1]
 
 
-def down_silu(normed, down, rows, hc):
-    """silu(down(normed) / hc) with MLX's rounding, [rows, lowrank]."""
+def down_silu(normed, down, rows, hc, inv=None, norm_w=None):
+    """silu(down(normed) / hc) with MLX's rounding, [rows, lowrank].
+
+    With ``inv`` (from ``norm_inject(inv=True)``) and the norm weight,
+    ``normed`` is the residual and is normed on load.
+    """
     width = normed.shape[-1]
     lowrank = down.weight.shape[0]
+    inputs = [normed, down.weight, down.scales, down.biases]
+    names = ["x", "w", "scales", "biases"]
+    if inv is not None:
+        inputs += [inv, norm_w]
+        names += ["inv", "nw"]
     return _kernel(
-        "omlx_qwen4_hc_prefill_down_silu",
-        ["x", "w", "scales", "biases"],
+        "omlx_qwen4_hc_prefill_down_silu" + ("_normed" if inv is not None else ""),
+        names,
         ["act"],
-        _DOWN_SOURCE,
+        _DOWN_SOURCE if inv is None else _DOWN_NORMED_SOURCE,
         _NAX_HEADER,
     )(
-        inputs=[normed, down.weight, down.scales, down.biases],
+        inputs=inputs,
         template=[
             ("T", normed.dtype),
             ("BITS", down.bits),
@@ -869,18 +987,26 @@ def down_silu(normed, down, rows, hc):
     )[0]
 
 
-def up_tail(act, up, normed, inj_part, rows, hc, hidden):
-    """Mixed input [rows, hidden] and inject weights [rows, hc] (from ``inj_part``)."""
+def up_tail(act, up, normed, inj_part, rows, hc, hidden, inv=None, norm_w=None):
+    """Mixed input [rows, hidden] and inject weights [rows, hc] (from ``inj_part``).
+
+    ``inv`` and ``norm_w`` as for ``down_silu``.
+    """
     lowrank = act.shape[-1]
     dtype = act.dtype
+    inputs = [act, up.weight, up.scales, up.biases, normed, inj_part]
+    names = ["act", "w", "scales", "biases", "xn", "inj_part"]
+    if inv is not None:
+        inputs += [inv, norm_w]
+        names += ["inv", "nw"]
     return _kernel(
-        "omlx_qwen4_hc_prefill_up_tail",
-        ["act", "w", "scales", "biases", "xn", "inj_part"],
+        "omlx_qwen4_hc_prefill_up_tail" + ("_normed" if inv is not None else ""),
+        names,
         ["mixed", "inj"],
-        _UP_SOURCE,
+        _UP_SOURCE if inv is None else _UP_NORMED_SOURCE,
         _NAX_HEADER,
     )(
-        inputs=[act, up.weight, up.scales, up.biases, normed, inj_part],
+        inputs=inputs,
         template=[
             ("T", dtype),
             ("BITS", up.bits),
