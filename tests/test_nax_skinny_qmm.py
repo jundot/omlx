@@ -14,9 +14,9 @@ from omlx.patches import qwen35_verify_qmm as vq
 needs_nax = pytest.mark.skipif(not is_nax_available(), reason="needs an M5 (NAX) GPU")
 
 
-def _weights(K: int, N: int, bits: int, dtype, seed: int):
+def _weights(K: int, N: int, bits: int, dtype, seed: int, group_size: int = 64):
     w = (mx.random.normal((N, K), key=mx.random.key(seed)) * 0.02).astype(dtype)
-    wq, scales, biases = mx.quantize(w, group_size=64, bits=bits)
+    wq, scales, biases = mx.quantize(w, group_size=group_size, bits=bits)
     return wq, scales.astype(dtype), biases.astype(dtype)
 
 
@@ -48,14 +48,47 @@ def test_matches_reference_at_every_row_count(bits, dtype):
         assert mx.array_equal(part, full[:M]).item(), M
 
 
+@needs_nax
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_q8_group_128_matches_reference_at_verify_rows(dtype):
+    K, N = 1024, 384
+    wq, s, b = _weights(K, N, 8, dtype, seed=128, group_size=128)
+    x = _rows(nsq.MAX_ROWS, K, dtype, seed=5)
+    truth = x.astype(mx.float32) @ (
+        mx.dequantize(wq, s, b, group_size=128, bits=8).astype(mx.float32).T
+    )
+    stock = mx.quantized_matmul(x, wq, s, b, transpose=True, group_size=128, bits=8)
+    full = nsq.skinny_qmm(x, wq, s, b, K, N, bits=8, group_size=128)
+    assert full.shape == (nsq.MAX_ROWS, N) and full.dtype == dtype
+    assert _max_rel(full, truth) <= 1.25 * _max_rel(stock, truth) + 1e-4
+    for M in (4, 6, 8, 16, 33):
+        part = nsq.skinny_qmm(x[:M], wq, s, b, K, N, bits=8, group_size=128)
+        assert mx.array_equal(part, full[:M]).item(), M
+
+
 def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     monkeypatch.setattr(vq, "is_nax_available", lambda: True)
     bf16 = mx.bfloat16
     for bits in nsq.BITS:
         for M in (9, 48):
             assert vq._verify_route(M, 6144, 5120, bits, 64, bf16) == "skinny"
-    for M in (8, 49):
-        assert vq._verify_route(M, 6144, 5120, 8, 64, bf16) != "skinny"
+    for bits in (4, 5, 6):
+        for M in (8, 49):
+            assert vq._verify_route(M, 6144, 5120, bits, 64, bf16) != "skinny"
+    # 8-bit routes M=7..48 on gs=64 and M=9..16 (M=6..16 on wide lm_head) on gs=128.
+    for M in (7, 8, 16):
+        assert vq._verify_route(M, 2048, 8192, 8, 64, bf16) == "skinny"
+    assert vq._verify_route(6, 2048, 8192, 8, 64, bf16) != "skinny"
+    assert vq._verify_route(49, 6144, 5120, 8, 64, bf16) != "skinny"
+    assert vq._verify_route(4, 2048, 248320, 8, 128, bf16) == "vk"
+    for M in (6, 7, 8, 16):
+        assert vq._verify_route(M, 2048, 248320, 8, 128, bf16) == "skinny"
+    assert vq._verify_route(17, 2048, 248320, 8, 128, bf16) is None
+    assert vq._verify_route(8, 2048, 6144, 8, 128, bf16) != "skinny"
+    for M in (9, 16):
+        assert vq._verify_route(M, 2048, 6144, 8, 128, bf16) == "skinny"
+    assert nsq.split(248320, 8, True) == 8
+    assert nsq.split(248320, 8, False) == 4
     # 9..16 rows replace mma only; narrower outputs keep stock's exact-code path.
     assert not vq.skinny_eligible(16, 4096, 1024, 4, 64, bf16)
     assert vq.skinny_eligible(17, 4096, 1024, 4, 64, bf16)
@@ -64,6 +97,7 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
         (17, 6144, 5120, 3, 64, bf16),
         (17, 6144, 5120, 5, 128, bf16),
         (17, 6144, 5120, 5, 64, mx.float32),
+        (8, 2112, 8192, 8, 128, bf16),
     ):
         assert not vq.skinny_eligible(*args), args
     monkeypatch.setattr(vq, "is_nax_available", lambda: False)
