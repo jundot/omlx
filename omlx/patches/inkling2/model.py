@@ -34,6 +34,7 @@ from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from .. import row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
+from ..module_cache import quantized_row_slice
 from ..moe_routes import sort_routes
 from ..moe_verify_gather import pair_order
 from ..qwen35_verify_qmm import is_row_exact_armed
@@ -723,32 +724,8 @@ def _project_slice(
 ) -> mx.array:
     """Output rows ``[start:end]`` of a bias-free Linear or QuantizedLinear."""
     if type(proj) is nn.QuantizedLinear:
-        return _row_slice(proj, start, end)(x)
+        return quantized_row_slice(proj, start, end)(x)
     return _dense(proj.weight[start:end], x)
-
-
-def _row_slice(proj: nn.QuantizedLinear, start: int, end: int | None):
-    """A QuantizedLinear over output rows ``[start:end]`` of ``proj``.
-
-    Calling it rather than ``quantized_matmul`` lets the row-exact verify
-    patch of ``QuantizedLinear`` serve the slice. Cached per weight arrays.
-    """
-    source = (proj["weight"], proj["scales"])
-    cache = proj.__dict__.get("_omlx_row_slices")
-    if cache is None or any(a is not b for a, b in zip(cache[0], source)):
-        cache = (source, {})
-        object.__setattr__(proj, "_omlx_row_slices", cache)
-    sub = cache[1].get((start, end))
-    if sub is None:
-        sub = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
-        nn.Module.__init__(sub)
-        sub.group_size, sub.bits, sub.mode = proj.group_size, proj.bits, proj.mode
-        sub.weight = proj.weight[start:end]
-        sub.scales = proj.scales[start:end]
-        if proj.get("biases") is not None:
-            sub.biases = proj.biases[start:end]
-        cache[1][(start, end)] = sub
-    return sub
 
 
 def _kv_tails(kv):

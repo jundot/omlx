@@ -32,7 +32,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_pl
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
-from omlx.patches.module_cache import stacked_weights
+from omlx.patches.module_cache import quantized_row_slice, stacked_weights
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -1541,6 +1541,20 @@ class _Qwen4Verifier(Qwen3_5BatchInvariantForward):
         return layer._normalize_qk(q, k)
 
 
+class _ProjectedAttentionVerifier(_Qwen4Verifier):
+    def __init__(self, projections, inputs, outputs):
+        self.projections = projections
+        self.inputs = inputs
+        self.outputs = outputs
+
+    def _linears(self, linears, x):
+        if x is self.inputs and len(linears) == 3 and all(
+            current is expected for current, expected in zip(linears, self.projections)
+        ):
+            return self.outputs
+        return super()._linears(linears, x)
+
+
 _VERIFIER = _Qwen4Verifier()
 
 
@@ -1614,6 +1628,26 @@ class Qwen4ExpQSAIndexer(nn.Module):
             else self.index_qk_proj(hidden_states)
         )
         return self.from_projected(projected, cache, position_ids)
+
+    def short_verify_keys(self, x, cache):
+        batch, rows, width = x.shape
+        proj = self.index_qk_proj
+        if (
+            batch != 1
+            or not 2 <= rows <= row_exact_qmv.MAX_ROWS
+            or self.kv_heads != 1
+            or not isinstance(cache, (_QSAIndexerCache, BatchQSAKVCache))
+            or type(proj) is not nn.QuantizedLinear
+            or proj.mode != "affine"
+            or "bias" in proj
+            or not row_exact_qmv.qmv_fast_layout(width, self.head_dim, proj.bits)
+        ):
+            return None
+        offset = cache.index_offset if isinstance(cache, BatchQSAKVCache) else cache._index_offset
+        if (offset + rows) // self.compress_ratio > self.block_topk:
+            return None
+        # Every block fits. Only the raw key is needed for later sparse steps.
+        return quantized_row_slice(proj, self.n_heads * self.head_dim, None)
 
     def from_projected(
         self,
@@ -2697,6 +2731,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
         if cache is not None and x.ndim == 3 and x.shape[1] > 1:
             cache._omlx_last_prefill_gathered = False
+        if target_verify and _row_exact_verify_armed():
+            key_proj = self.indexer.short_verify_keys(x, cache)
+            qkv = (self.q_proj, self.k_proj, self.v_proj)
+            if key_proj is not None and all(type(p) is nn.QuantizedLinear for p in qkv):
+                outputs = row_exact_qmv.quantized_linears_tiled(
+                    (*qkv, key_proj), x, *_fused_tile(x.shape[1])
+                )
+                if outputs is not None:
+                    positions = position_ids
+                    if positions is None:
+                        positions = self.indexer._default_position_ids(1, cache.offset, x.shape[1])
+                    cache.update_indexer(outputs[3], positions)
+                    verifier = _ProjectedAttentionVerifier(qkv, x, outputs[:3])
+                    return verifier._attention(self, x, mask, cache, position_ids, position_embeddings)
         qsa_mask = self.indexer(
             x,
             cache,
