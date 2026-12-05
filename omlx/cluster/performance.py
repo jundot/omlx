@@ -183,6 +183,10 @@ class ExecutionSettings:
     ced_prefill: bool = False
     a8_prefill: bool = False
     a8_prefill_min_tokens: int = 128
+    # Two-group ping-pong pipeline decode (opt-in): splits batches of 2+
+    # requests into two half-batches so rank 1's second half overlaps with
+    # rank 0's first half inside each decode step.
+    pipeline_decode_pingpong: bool = False
 
     def __post_init__(self) -> None:
         if self.profile not in {"interactive", "balanced", "throughput"}:
@@ -252,6 +256,7 @@ class ExecutionSettings:
             "ced_prefill": self.ced_prefill,
             "a8_prefill": self.a8_prefill,
             "a8_prefill_min_tokens": self.a8_prefill_min_tokens,
+            "pipeline_decode_pingpong": self.pipeline_decode_pingpong,
         }
 
     @classmethod
