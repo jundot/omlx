@@ -1280,11 +1280,21 @@ def _replace_cache_rows(
 ) -> None:
     if not replacements:
         return
+    import mlx.core as mx
+
     row_caches = [
-        replacements.get(idx) or gen_batch.extract_cache(idx)
+        list(replacements.get(idx) or gen_batch.extract_cache(idx))
         for idx in range(len(gen_batch.uids))
     ]
-    gen_batch.prompt_cache = _merge_row_caches(row_caches)
+    # One layer at a time, dropping the old layer before the next is merged,
+    # so the batch never holds two copies of its whole cache.
+    cache = gen_batch.prompt_cache
+    for layer_idx in range(len(row_caches[0])):
+        (merged,) = _merge_row_caches([[row[layer_idx]] for row in row_caches])
+        mx.eval(merged.state)
+        cache[layer_idx] = merged
+        for row in row_caches:
+            row[layer_idx] = None
 
 
 def _initial_batch_forward(gen_batch):
