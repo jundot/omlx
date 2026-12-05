@@ -754,6 +754,7 @@ class TestPagedCacheManager:
             block = manager.allocated_blocks[block_id]
             assert block.ref_count == 2
 
+
     def test_evict_block_permanently(self):
         """Test permanent block eviction."""
         manager = PagedCacheManager(block_size=64, max_blocks=100, initial_blocks=100)
@@ -1109,3 +1110,139 @@ class TestPagedCacheManager:
 
         assert num_tokens == 0
         assert len(cached_blocks) == 0
+
+
+class TestReclaimReleasedBlocksAtMaxBlocks:
+    """Released-for-eviction blocks must be reusable once the pool hits max_blocks.
+
+    ``release_for_eviction`` is the scheduler's main path for finished sequences:
+    it drops ``ref_count`` to 0 but keeps the block in ``allocated_blocks`` so
+    prefix lookups can still hit it. Before the fix, ``allocate_block`` only
+    looked at the free queue and at pool growth, so at ``max_blocks`` it
+    returned ``None`` while such blocks sat unused and no new prefix could be
+    cached until a memory-pressure eviction happened to run.
+    """
+
+    @staticmethod
+    def _manager(usable_blocks: int) -> PagedCacheManager:
+        # +1: the manager reserves one block as the null block.
+        return PagedCacheManager(
+            block_size=16,
+            max_blocks=usable_blocks + 1,
+            model_name="test-model",
+            initial_blocks=usable_blocks + 1,
+        )
+
+    def _exhaust_free_queue(self, manager: PagedCacheManager) -> List[CacheBlock]:
+        blocks = []
+        while manager.free_block_queue.num_free_blocks > 0:
+            blocks.append(manager.allocate_block())
+        return blocks
+
+    def test_allocate_block_reclaims_released_block_at_max_blocks(self):
+        manager = self._manager(5)
+        live = [manager.allocate_block() for _ in range(3)]
+        finished = manager.allocate_block()
+        self._exhaust_free_queue(manager)
+        assert manager.free_block_queue.num_free_blocks == 0
+
+        manager.release_for_eviction([finished.block_id])
+
+        block = manager.allocate_block()
+
+        assert block is not None
+        assert block.block_id == finished.block_id
+        # Blocks that still hold a live sequence are never touched.
+        for b in live:
+            assert b.ref_count == 1
+            assert b.block_id in manager.allocated_blocks
+
+    def test_reclaim_is_lru_by_last_access(self):
+        manager = self._manager(6)
+        released = [manager.allocate_block() for _ in range(4)]
+        self._exhaust_free_queue(manager)
+        for b in released:
+            manager.release_for_eviction([b.block_id])
+
+        # Re-use two of them (cache hit), then let them go again.
+        manager.touch([released[3], released[0]])
+        for b in (released[3], released[0]):
+            manager.release_for_eviction([b.block_id])
+
+        first = manager.allocate_block()
+        second = manager.allocate_block()
+
+        assert {first.block_id, second.block_id} == {
+            released[1].block_id,
+            released[2].block_id,
+        }
+        for b in (released[0], released[3]):
+            assert b.ref_count == 0
+            assert b.block_id in manager.allocated_blocks
+
+    def test_get_new_blocks_reclaims_released_blocks(self):
+        manager = self._manager(5)
+        blocks = [manager.allocate_block() for _ in range(4)]
+        self._exhaust_free_queue(manager)
+        released_ids = [b.block_id for b in blocks[:3]]
+        manager.release_for_eviction(released_ids)
+
+        got = manager.get_new_blocks(3)
+
+        assert [b.block_id for b in got] == released_ids
+        assert blocks[3].ref_count == 1
+
+    def test_nothing_reclaimable_keeps_out_of_memory_behaviour(self):
+        manager = self._manager(3)
+        for _ in range(3):
+            manager.allocate_block()
+
+        assert manager.allocate_block() is None
+        with pytest.raises(ValueError):
+            manager.get_new_blocks(1)
+
+    def test_retouched_block_is_not_reclaimed(self):
+        manager = self._manager(4)
+        a = manager.allocate_block()
+        b = manager.allocate_block()
+        self._exhaust_free_queue(manager)
+        manager.release_for_eviction([a.block_id, b.block_id])
+
+        # A prefix lookup re-validates ``b`` between release and allocation.
+        manager.touch([b])
+
+        block = manager.allocate_block()
+
+        assert block is not None
+        assert block.block_id == a.block_id
+        assert b.ref_count == 1
+        assert b.block_id in manager.allocated_blocks
+
+    def test_reclaim_clears_hash_and_returns_block_to_free_queue(self):
+        manager = self._manager(2)
+        a = manager.allocate_block()
+        b = manager.allocate_block()
+        # Give ``a`` a prefix identity, as a cached block would have.
+        h = compute_block_hash(None, [1, 2, 3], None, manager.model_name)
+        a.block_hash = h
+        a.token_count = 3
+        manager.cached_block_hash_to_block.insert(h, a)
+        manager.release_for_eviction([a.block_id])
+        assert manager.cached_block_hash_to_block.get_block(h) is a
+
+        assert manager._reclaim_released_blocks(1) == 1
+
+        # The block is free again and no longer a cache hit.
+        assert manager.free_block_queue.num_free_blocks == 1
+        assert a.block_hash is None
+        assert a.block_id not in manager.allocated_blocks
+        assert manager.cached_block_hash_to_block.get_block(h) is None
+        assert manager.stats.evictions == 1
+        # The prefix-store path does not maintain this legacy counter, so
+        # reclaim must not subtract token_count and drive it negative.
+        assert manager.stats.total_tokens_cached == 0
+        # Live block untouched.
+        assert b.ref_count == 1 and b.block_id in manager.allocated_blocks
+
+        block = manager.allocate_block()
+        assert block.block_id == a.block_id and block.ref_count == 1
