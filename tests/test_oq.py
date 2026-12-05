@@ -10746,3 +10746,30 @@ class TestLfm3OmniSanitize:
         actual = model.embedding_norm(hidden)
         expected = model(tokens)
         assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+
+
+@pytest.mark.parametrize("trust", [False, True])
+def test_refine_oqe_streamed_forwards_trust_remote_code(
+    tmp_path, monkeypatch, trust
+):
+    from omlx import oq as oq_mod
+
+    seen = []
+
+    def fake_load_tokenizer(path, tokenizer_config_extra=None):
+        seen.append((path, tokenizer_config_extra))
+        return object()
+
+    monkeypatch.setattr(oq_mod, "load_mlx_lm_tokenizer", fake_load_tokenizer)
+    monkeypatch.setattr(oq_mod, "_load_calibration_data", lambda *a, **kw: None)
+
+    oq_mod._refine_oqe_streamed(
+        str(tmp_path),
+        {},
+        None,
+        {},
+        trust_remote_code=trust,
+        progress=None,
+    )
+
+    assert seen == [(tmp_path, {"trust_remote_code": trust})]
