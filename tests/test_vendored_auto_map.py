@@ -118,6 +118,35 @@ def test_vendored_model_type_loads_without_remote_code(tmp_path):
     assert tokenizer.encode("Hello world") == [9419, 1814]
 
 
+def test_vendored_processor_resolves_without_remote_code(tmp_path):
+    # The processor path is what AutoConfig + PROCESSOR_MAPPING serve: a
+    # qwen4_moe config must resolve to the vendored Qwen4VLProcessor, and the
+    # repository's own processing_qwen4.py must never execute.
+    from transformers import AutoConfig
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
+
+    repo = tmp_path / "qwen4-repo"
+    repo.mkdir()
+    for name in ("config.json", "tokenizer_config.json", "tiktoken.model"):
+        shutil.copy(str(_FIXTURES / name), str(repo / name))
+    (repo / "processing_qwen4.py").write_text(
+        "open(r'%s', 'w').write('executed')\n"
+        "class Qwen4VLProcessor:\n    pass\n" % (tmp_path / "PWNED")
+    )
+
+    apply_vendored_auto_map_patch()
+    config = AutoConfig.from_pretrained(str(repo), trust_remote_code=False)
+    assert type(config).__module__ == "omlx.patches.vendored_auto_map"
+    assert config.model_type == "qwen4_moe"
+    assert type(config) in PROCESSOR_MAPPING
+    processor = PROCESSOR_MAPPING[type(config)]
+    assert processor.__module__ == (
+        "omlx.patches.vendored_auto_map.vendor.qwen4.processing_qwen4"
+    )
+    assert processor.__name__ == "Qwen4VLProcessor"
+    assert not (tmp_path / "PWNED").exists()
+
+
 def test_unvendored_model_type_still_rejected(tmp_path):
     from transformers import AutoTokenizer
 

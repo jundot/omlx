@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
 import json
 import logging
 from pathlib import Path
@@ -44,19 +45,50 @@ def _load_registries() -> dict[str, dict[str, Any]]:
             logger.warning("Skipping unreadable registry file %s", path.name)
             continue
         model_type = data.get("model_type")
-        if isinstance(model_type, str) and model_type:
-            registries[model_type] = data
-        else:
+        if not (isinstance(model_type, str) and model_type):
             logger.warning("Registry file %s has no model_type", path.name)
+            continue
+        if model_type in registries:
+            logger.warning(
+                "Registry file %s duplicates model_type %s; ignoring",
+                path.name,
+                model_type,
+            )
+            continue
+        modules = data.get("modules")
+        if not isinstance(modules, dict) or not modules:
+            logger.warning("Registry file %s has no modules; ignoring", path.name)
+            continue
+        valid_modules = {}
+        for module_file, entry in modules.items():
+            if not isinstance(entry, dict) or not entry.get("module") or not entry.get(
+                "sha256"
+            ):
+                logger.warning(
+                    "Registry file %s has an invalid entry for %s; ignoring",
+                    path.name,
+                    module_file,
+                )
+                continue
+            valid_modules[module_file] = entry
+        if not valid_modules:
+            logger.warning("Registry file %s has no valid modules; ignoring", path.name)
+            continue
+        registries[model_type] = {**data, "modules": valid_modules}
     return registries
 
 
 def _module_source(module_name: str) -> bytes:
-    module = importlib.import_module(module_name)
-    path = getattr(module, "__file__", None)
-    if path is None:
+    """Read a vendored module's source bytes without importing it.
+
+    Importing first would execute the file's top-level code before any hash
+    check could reject it, so the bytes are read and pinned-checked before
+    ``importlib`` ever sees the module.
+    """
+    spec = importlib.util.find_spec(module_name)
+    if spec is None or not spec.origin:
         raise ImportError(f"{module_name} has no source file")
-    return Path(path).read_bytes()
+    return Path(spec.origin).read_bytes()
 
 
 def _resolve(reference: str, registries: dict[str, dict[str, Any]]) -> type | None:
@@ -64,9 +96,9 @@ def _resolve(reference: str, registries: dict[str, dict[str, Any]]) -> type | No
 
     ``reference`` is transformers' ``class_reference``, e.g.
     ``tokenization_qwen4.Qwen4Tokenizer`` or ``repo--other--file.Class``.
-    The module file must hash to the registry's recorded sha256, so a
-    repository whose code has drifted from the vendored copy still falls
-    through to transformers' own gate instead of running stale code.
+    The module file must hash to the registry's recorded sha256 **before**
+    it is imported, so a drifted or tampered file never executes; the model
+    then falls through to transformers' own gate instead.
     """
     module_file, _, class_name = reference.rpartition(".")
     if not module_file or not class_name:
@@ -78,7 +110,12 @@ def _resolve(reference: str, registries: dict[str, dict[str, Any]]) -> type | No
         entry = registry.get("modules", {}).get(module_file + ".py")
         if entry is None:
             continue
-        if hashlib.sha256(_module_source(entry["module"])).hexdigest() != entry["sha256"]:
+        try:
+            source = _module_source(entry["module"])
+        except (ImportError, OSError) as exc:
+            logger.warning("Vendored module %s unreadable: %s", entry["module"], exc)
+            return None
+        if hashlib.sha256(source).hexdigest() != entry["sha256"]:
             logger.warning(
                 "Vendored module %s no longer matches its recorded hash; "
                 "falling back to the repository's own code",
@@ -121,6 +158,16 @@ def apply_vendored_auto_map_patch() -> bool:
     except ImportError:
         logger.debug("transformers not importable - auto-map patch skipped")
         return False
+    except Exception as exc:
+        # transformers moved or renamed one of the internals this patch
+        # registers through; degrade to the remote-code gate rather than
+        # failing the model load.
+        logger.warning(
+            "Vendored auto_map patch unavailable on this transformers version "
+            "(%s); falling back to the repository's own code",
+            exc,
+        )
+        return False
 
     registries = _load_registries()
     for model_type, registry in registries.items():
@@ -129,7 +176,9 @@ def apply_vendored_auto_map_patch() -> bool:
             (PreTrainedConfig,),
             {"model_type": model_type},
         )
-        CONFIG_MAPPING.register(config_class, config_class, exist_ok=True)
+        # CONFIG_MAPPING is keyed by the model_type string, not the class;
+        # AutoConfig looks the type up by name.
+        CONFIG_MAPPING.register(model_type, config_class, exist_ok=True)
         for entry in registry.get("tokenizers", []):
             cls = _resolve(entry["class_reference"], registries)
             if cls is not None:

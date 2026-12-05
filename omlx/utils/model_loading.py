@@ -606,11 +606,9 @@ def _checkpoint_has_t5_weights(model_path: str | Path) -> bool:
 def _config_model_type(model_path: str | Path) -> str | None:
     """The checkpoint's declared ``model_type``, or None when unreadable.
 
-    Matches the registry files' ``model_type`` values verbatim. Note that
-    some multimodal exports declare a suffixed type (e.g.
-    ``qwen4_moe_text``); ``is_qwen4_exp_model_type`` strips the suffix
-    elsewhere, so if a vendored model ever ships one, normalize here with
-    ``value.removesuffix("_text")`` before returning.
+    Returns the value verbatim; callers that need the unsuffixed form
+    (e.g. the vendored auto_map gate, where multimodal exports declare
+    ``qwen4_moe_text``) normalise it themselves.
     """
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
@@ -888,7 +886,12 @@ def maybe_apply_pre_load_patches(
         if apply_raon1_mini_patch():
             logger.info("Raon-1 mini pre-load patch applied for %s", model_name)
 
-    if model_type in _vendored_auto_map_model_types():
+    # Multimodal exports may declare a suffixed type (e.g. qwen4_moe_text);
+    # match the registry's unsuffixed model_type, as
+    # is_qwen4_exp_model_type does elsewhere.
+    if model_type and model_type.removesuffix("_text") in (
+        _vendored_auto_map_model_types()
+    ):
         from ..patches.vendored_auto_map import apply_vendored_auto_map_patch
 
         if apply_vendored_auto_map_patch():

@@ -18,15 +18,18 @@ anything from the model repository.
   `model_type`, so `AutoTokenizer`/`AutoProcessor` resolve it as local code.
   The dispatch in `omlx/utils/model_loading.py` applies the patch only for
   model types a registry file declares.
-- Each vendored file is hash-checked against its registry entry before it is
-  served; a drifted file falls through to transformers' own gate instead of
-  running stale code. `trust_remote_code=False` still rejects every model
-  without a vendored match.
+- Each vendored file is hash-checked against its registry entry **before it
+  is imported**, so a drifted or tampered file never executes; it falls
+  through to transformers' own gate instead. `trust_remote_code=False` still
+  rejects every model without a vendored match.
 
 ## Scope
 
-This registry covers `auto_map` tokenizer/processor code only. Model
-architecture modules vendored under `config.json`'s `model_file` (e.g.
+This registry covers `auto_map` tokenizer/processor code only. A `config.json`
+that declares `auto_map` is still gated by oMLX's existing remote-code check:
+with `trust_remote_code=False` the load is rejected before any repository code
+runs, and there is no vendored config path in this package. Model architecture
+modules vendored under `config.json`'s `model_file` (e.g.
 `patches/raon1_mini`) and mlx-vlm compat trees (e.g.
 `patches/mlx_vlm_qwen4_exp_compat`) solve different problems and stay in
 their dedicated patches.
