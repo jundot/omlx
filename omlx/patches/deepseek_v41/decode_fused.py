@@ -20,6 +20,7 @@ from . import decode_layer as DL
 from . import decode_moe as DM
 from . import decode_nax as DN
 from . import growth
+from . import loop as _loop
 from .kernels import (
     index_select,
     index_select_rows,
@@ -178,14 +179,37 @@ def wqb_rope(att, qrq, cos, sin, c, tiles=False):
         output_shapes=[(nq,)], output_dtypes=[mx.bfloat16])[0]
 
 
-def woa(att, oq, c, tiles=False):
+def woa(att, oq, c, tiles=False, *, quantize_out=True, return_y=False):
     if tiles:
-        return woa_nb(att, oq.reshape(1, -1), c, True).reshape(-1)
+        res = woa_nb(
+            att,
+            oq.reshape(1, -1),
+            c,
+            True,
+            quantize_out=quantize_out,
+            return_y=return_y,
+        )
+        if return_y and quantize_out:
+            return res[0].reshape(-1), res[1].reshape(-1)
+        return res.reshape(-1)
     wq, ws = _woa_mxfp8(att)
     rows = c.o_groups * c.o_lora_rank
+    tmpl = [("R", c.o_lora_rank), ("K", c.n_heads * c.head_dim // c.o_groups)]
+    if not quantize_out:
+        return DL.kernel("woa_bf16")(
+            inputs=[oq, wq, ws],
+            template=tmpl,
+            grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(rows,)], output_dtypes=[mx.bfloat16])[0]
+    if return_y:
+        return DL.kernel("woa_raw")(
+            inputs=[oq, wq, ws],
+            template=tmpl,
+            grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(rows,), (rows,)], output_dtypes=[_aq_dtype(), mx.bfloat16])
     return DL.kernel("woa")(
         inputs=[oq, wq, ws],
-        template=[("R", c.o_lora_rank), ("K", c.n_heads * c.head_dim // c.o_groups)],
+        template=tmpl,
         grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
         output_shapes=[(rows,)], output_dtypes=[mx.float32])[0]
 
@@ -198,7 +222,7 @@ def hc_post(f, h, post, comb, c):
         output_shapes=[(hc * dim,)], output_dtypes=[mx.bfloat16])[0]
 
 
-def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
+def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c, *, return_o=False):
     """Single-query sparse attention + o epilogue (see decode_layer._ATTN_SCORES / _ATTN_PV /
     _O_MERGE). q: [H*D] bf16; window / pooled: packed rows; wi / ci: [1, 1, W] / [1, 1, C]."""
     h, d = c.n_heads, c.head_dim
@@ -212,10 +236,13 @@ def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
         nb = max(1, (w + cc + bk - 1) // bk)
         cmax = max(cc, 1)
         meta = mx.array([[w, cc, nw, nc, nb, 0, cmax, nb, 0]], mx.int32)
-        return DN.sparse_attention_nax(
+        res = DN.sparse_attention_nax(
             q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, c.rope_head_dim,
-            nb, _const((d**-0.5,)),
-        ).reshape(h * d)
+            nb, _const((d**-0.5,)), return_o=return_o,
+        )
+        if return_o:
+            return res[0].reshape(h * d), res[1].reshape(h * d)
+        return res.reshape(h * d)
     nb = max(1, (w + cc + 63) // 64)
     meta = mx.array([w, cc, nw, nc, nb], mx.int32)
     grid = (h // 8 * 1024, nb, 1)
@@ -227,6 +254,12 @@ def split_attention(q, window, pooled, wi, ci, sink, cos, sin, c):
         inputs=[window, pooled, wi, ci, meta, s, bmax],
         template=[("D", d)], grid=grid, threadgroup=(1024, 1, 1),
         output_shapes=[(h * nb * d,), (h * nb,)], output_dtypes=[mx.float32, mx.float32])
+    if return_o:
+        return DL.kernel("o_merge_raw")(
+            inputs=[pv, den, bmax, sink, meta, cos, sin],
+            template=[("NH", h), ("HD", d), ("RD", c.rope_head_dim), ("TPG", 1024)],
+            grid=((h * d // 32 + 31) // 32 * 1024, 1, 1), threadgroup=(1024, 1, 1),
+            output_shapes=[(h * d,), (h * d,)], output_dtypes=[_aq_dtype(), mx.bfloat16])
     return DL.kernel("o_merge")(
         inputs=[pv, den, bmax, sink, meta, cos, sin],
         template=[("NH", h), ("HD", d), ("RD", c.rope_head_dim), ("TPG", 1024)],
@@ -609,11 +642,11 @@ def compress_index_block(att, x, qr, cache, shared, start, c):
     return shared["block_parts"]
 
 
-def attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c):
+def attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c, *, return_o=False):
     """One request's attention after its projections: window KV update, compressor, indexer,
     sparse attention and o epilogue. x: [dim] bf16, qr: [q_lora] bf16, q: [H*D] bf16 (RoPE'd),
     packed: the new window row. Returns act_quant(o) [H*D] (bf16 on NAX, fp32 otherwise;
-    the wo_a input)."""
+    the wo_a input), or ``(oq, o_raw_bf16)`` when ``return_o=True``."""
     new = packed.reshape(1, 1, -1)
     old = cache[1]
     old_len = min(start, c.window_size, 0 if old is None else int(old.shape[1]))
@@ -621,16 +654,40 @@ def attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c):
     cache[1] = kv[:, -c.window_size:]
     idx = _window_idx(c.window_size, old_len)
     pooled, ci = compress_index(att, x, qr, cache, shared, start, c)
-    return split_attention(q.reshape(-1), kv, pooled, idx, ci, att.attn_sink, cos, sin, c)
+    return split_attention(
+        q.reshape(-1), kv, pooled, idx, ci, att.attn_sink, cos, sin, c, return_o=return_o
+    )
 
 
-def decode_attention(att, x, xq, cache, shared, start, c, tiles=False):
+def decode_attention(att, x, xq, cache, shared, start, c, tiles=False, adapter=None):
     """Attention.__call__ for one token. x: [dim] bf16 (attn_norm output), xq: act_quant(x)."""
     ratio = c.compress_ratios[att._layer]
     qa, kv_in = gemv_fp8(xq, att.wq_a, att.wkv, tiles)
+    if adapter is not None and adapter.has_attn_in:
+        qa, kv_in = _loop.lora_decode_pair(x, qa, adapter.q, kv_in, adapter.kv)
     cos, sin = _cos_sin(c, bool(ratio), start)
     qr, qrq, packed = attn_mid(att, qa, kv_in, cos, sin, c)
-    q = wqb_rope(att, qrq, cos, sin, c, tiles)
+    if adapter is not None and adapter.qb is not None:
+        qb_base = gemv_fp8(qrq, att.wq_b, tiles=tiles)[0]
+        q = _loop.lora_decode_rope(
+            qr, qb_base, adapter.qb, cos, sin, c.head_dim, c.rope_head_dim
+        )
+    else:
+        q = wqb_rope(att, qrq, cos, sin, c, tiles)
+    if adapter is not None and adapter.has_out:
+        if adapter.oa is not None:
+            oq, o_raw = attention_core(
+                att, x, qr, q, packed, cache, shared, start, cos, sin, c, return_o=True
+            )
+            y_base = woa(att, oq, c, tiles, quantize_out=False)
+            y_raw, yq = _loop.lora_decode_grouped_aq(o_raw, y_base, adapter.oa, _aq_dtype())
+        else:
+            oq = attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c)
+            yq, y_raw = woa(att, oq, c, tiles, return_y=True)
+        out = gemv_fp8(yq, att.wo_b, tiles=tiles)[0]
+        if adapter.o is not None:
+            out = _loop.lora_decode_single(y_raw, out, adapter.o)
+        return out
     oq = attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c)
     yq = woa(att, oq, c, tiles)
     return gemv_fp8(yq, att.wo_b, tiles=tiles)[0]
@@ -762,15 +819,31 @@ def wqb_rope_nb(att, qrq, cos, sin, c, mma):
         output_shapes=[(b_n * nq,)], output_dtypes=[mx.bfloat16])[0].reshape(b_n, nq)
 
 
-def woa_nb(att, oq, c, mma):
-    """woa (with act_quant) for B rows: bit for bit per row without matrix tiles (mma=False)."""
+def woa_nb(att, oq, c, mma, *, quantize_out=True, return_y=False):
+    """woa (+ optional act_quant) for B rows: bit for bit per row without matrix tiles (mma=False)."""
     b_n = oq.shape[0]
     wq, ws = _woa_mxfp8(att)
     rows = c.o_groups * c.o_lora_rank
     k = c.n_heads * c.head_dim // c.o_groups
     if mma and DN.nax_enabled():
-        return DN.woa_nax(oq, wq, ws, c)
+        return DN.woa_nax(oq, wq, ws, c, quantize_out=quantize_out, return_y=return_y)
     tmpl = [("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", b_n)]
+    if not quantize_out:
+        if not mma:
+            raise ValueError("woa_nb(quantize_out=False) requires matrix tiles (mma=True)")
+        return DL.kernel("woa_mma_bf16")(
+            inputs=[oq, wq, ws], template=tmpl + [("KS", 2)],
+            grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(b_n * rows,)], output_dtypes=[mx.bfloat16])[0].reshape(b_n, rows)
+    if return_y:
+        if not mma:
+            raise ValueError("woa_nb(return_y=True) requires matrix tiles (mma=True)")
+        yq, y_raw = DL.kernel("woa_mma_raw")(
+            inputs=[oq, wq, ws], template=tmpl + [("KS", 2)],
+            grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(b_n * rows,), (b_n * rows,)],
+            output_dtypes=[_aq_dtype(), mx.bfloat16])
+        return yq.reshape(b_n, rows), y_raw.reshape(b_n, rows)
     name, tmpl = ("woa_mma", tmpl + [("KS", 2)]) if mma else ("woa_nb", tmpl)
     return DL.kernel(name)(
         inputs=[oq, wq, ws], template=tmpl, grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
@@ -1109,17 +1182,38 @@ def supported(blk, c):
     return ok
 
 
-def decode_block(blk, h, pre, cache, shared, start, c):
+def _decode_shared_lora(sh, x2, x2q, routed_fp32, c, tiles, adapter):
+    """Fused shared-expert GEMVs with unquantized-input LoRA side branches and FP32 routed combine."""
+    gate_base, up_base = gemv_fp8(x2q, sh.w1, sh.w3, tiles)
+    mid_raw, midq = _loop.lora_decode_swiglu_aq(
+        x2, gate_base, up_base, adapter.sh1, adapter.sh3, c.swiglu_limit, _aq_dtype()
+    )
+    sh_base = gemv_fp8(midq, sh.w2, tiles=tiles)[0]
+    if adapter.sh2 is not None:
+        return _loop.lora_decode_add_fp32(mid_raw, sh_base, adapter.sh2, routed_fp32)
+    return (routed_fp32 + sh_base.astype(mx.float32)).astype(x2.dtype)
+
+
+def decode_block(blk, h, pre, cache, shared, start, c, adapter=None):
     """Block.__call__ for one token. h: [1, 1, hc, dim] bf16, pre: [1, 1, hc] fp32."""
     hc, dim = c.hc_mult, c.dim
     hf = h.reshape(-1)
     coef_a, x, xq, _ = mix(blk, "attn", c, hf, pre.reshape(-1))
     ap, ao, ac = coef_a[:hc], coef_a[hc:2 * hc], coef_a[2 * hc:]
     tiles = getattr(blk, "_omlx_verify_exact", False)
-    a = blk.sum_ranks(decode_attention(blk.attn, x, xq, cache, shared, start, c, tiles))
-    coef_f, x2, _, h2 = mix(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+    a = blk.sum_ranks(
+        decode_attention(blk.attn, x, xq, cache, shared, start, c, tiles, adapter=adapter)
+    )
+    coef_f, x2, x2q, h2 = mix(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:hc], coef_f[hc:2 * hc], coef_f[2 * hc:]
-    if tiles:
+    if adapter is not None and adapter.has_shared:
+        routed_fp32 = DM.fused_decode_moe(
+            blk.ffn, x2.reshape(1, 1, -1), c, skip_shared=True
+        )[0].reshape(-1)
+        f = _decode_shared_lora(
+            blk.ffn.shared_experts, x2, x2q, routed_fp32, c, tiles, adapter
+        )
+    elif tiles:
         f = DM.fused_decode_moe_nb(blk.ffn, x2.reshape(1, -1), c, mma=True)[0].reshape(-1)
     else:
         f = DM.fused_decode_moe(blk.ffn, x2.reshape(1, 1, -1), c)[0].reshape(-1)

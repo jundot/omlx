@@ -240,6 +240,9 @@ class Request:
     # pollute the shared cache tiers or trigger the completion-time
     # host memcpy + disk write.
     skip_cache_store: bool = False
+    # Per-request thinking flag for DeepSeek-V4.1 LoopCD-Hidden (None = default/thinking;
+    # False = direct/non-thinking request, which skips LoopCD and bypasses prefix cache).
+    loop_thinking: bool | None = None
     # Emit per-chunk timing diagnostics for an internal throughput benchmark.
     # This is never set by ordinary API traffic.
     benchmark_trace: bool = False

@@ -1080,6 +1080,17 @@ def _routed_up_kernel(formats):
 
 
 @cache
+def _routed_down_kernel(formats):
+    header = format_macros(zip(_ROLES, formats)) + _HEADER
+    tag = format_tag(formats)
+    _, rot_h = _oqh_io(formats)
+    return mx.fast.metal_kernel(
+        name=f"v41_decode_moe_down_routed_nb_{tag}",
+        input_names=["hq", "idx", "w2", "s2p", "b2p"] + ["hr"] * rot_h,
+        output_names=["partial"], source=_DOWN_R_NB, header=header)
+
+
+@cache
 def _kernels_nb(mma, formats):
     header = format_macros(zip(_ROLES, formats)) + _HEADER
     tag = format_tag(formats)
@@ -1090,9 +1101,7 @@ def _kernels_nb(mma, formats):
     up = mx.fast.metal_kernel(
         name=f"v41_decode_moe_up_nb_{tag}", input_names=up_inputs,
         output_names=up_outputs, source=_UP_NB, header=header)
-    down_r = mx.fast.metal_kernel(name=f"v41_decode_moe_down_routed_nb_{tag}",
-                                  input_names=["hq", "idx", "w2", "s2p", "b2p"] + ["hr"] * rot_h,
-                                  output_names=["partial"], source=_DOWN_R_NB, header=header)
+    down_r = _routed_down_kernel(formats)
     down_s = mx.fast.metal_kernel(name=f"v41_decode_moe_down_shared_nb_{tag}",
                                   input_names=["hqs", "partial", "sw2", "ss2", "sb2"],
                                   output_names=["out"], source=_DOWN_S_NB, header=header)
@@ -1106,15 +1115,37 @@ def _kernels_nb(mma, formats):
     return up, down_r, down_s
 
 
-def fused_decode_moe_nb(moe, x, config, mma=None):
+def fused_decode_moe_nb(moe, x, config, mma=None, *, skip_shared=False):
     """NB tokens at once. x: [NB, dim] bf16 (ffn_norm outputs). Returns [NB, dim] bf16; each
     token's result equals fused_decode_moe on that token alone, bit for bit without matrix
     tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
-    Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB."""
+    Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB.
+    When ``skip_shared=True``, skips the shared expert and returns the routed experts'
+    unrounded FP32 sum ``[NB, dim]`` so an adapted shared expert can combine at exact precision."""
     nb = x.shape[0]
     formats = _formats(moe)
-    mma = (use_mma(nb) if mma is None else mma) and all(f[0] in ("mxfp8", "affine") for f in formats[3:])
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
+    e, s = moe.experts, moe.shared_experts
+    rot_x, rot_h = _oqh_io(formats)
+    if skip_shared:
+        scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16 if DN.nax_enabled() else mx.float32)
+        up_r = _routed_up_kernel(formats)
+        down_r = _routed_down_kernel(formats)
+        hq, idx, w, *hb = up_r(
+            inputs=[scores, moe.gate.bias, _const((config.route_scale,)), _const((config.swiglu_limit,)), xq,
+                    *_parts(e.w1), *_parts(e.w3)] + ([e.w1.rotate(x)] if rot_x else []),
+            template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
+            grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(nb * topk * inter,), (nb * topk,), (nb * topk,)]
+            + [(nb * topk * inter,)] * rot_h,
+            output_dtypes=[mx.float32, mx.int32, mx.float32] + [mx.bfloat16] * rot_h)
+        partial = down_r(
+            inputs=[hq, idx, *_parts(e.w2)] + [e.w2.rotate(h.reshape(nb * topk, inter)) for h in hb],
+            template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
+            grid=(nb * topk * 32, dim // 4, 1), threadgroup=(topk * 32, 1, 1),
+            output_shapes=[(nb * dim,)], output_dtypes=[mx.float32])[0]
+        return partial.reshape(nb, dim), idx.reshape(nb, topk), w.reshape(nb, topk)
+    mma = (use_mma(nb) if mma is None else mma) and all(f[0] in ("mxfp8", "affine") for f in formats[3:])
     use_nax = (
         mma
         and nb <= DN.MAX_ROWS
@@ -1123,11 +1154,9 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
         and DN.format_supported(formats[4], inter, dim)
         and DN.format_supported(formats[5], dim, inter)
     )
-    e, s = moe.experts, moe.shared_experts
-    rot_x, rot_h = _oqh_io(formats)
     if use_nax:
         scores, xq = _gate(moe, x, config, xq_dtype=mx.bfloat16)
-        _, down_r, _ = _kernels_nb(False, formats)
+        down_r = _routed_down_kernel(formats)
         up_r = _routed_up_kernel(formats)
         lim = _const((config.swiglu_limit,))
         hq, idx, w, *hb = up_r(
@@ -1213,8 +1242,17 @@ def supported(moe, x, config):
     )
 
 
-def fused_decode_moe(moe, x, config):
-    """x: [1, 1, dim] bf16 (ffn_norm output). Returns ([1, 1, dim] bf16, idx, weights)."""
+def fused_decode_moe(moe, x, config, *, skip_shared=False):
+    """x: [1, 1, dim] bf16 (ffn_norm output). Returns ([1, 1, dim] bf16, idx, weights).
+
+    When ``skip_shared=True``, omits the shared expert and returns the routed experts'
+    unrounded FP32 sum ``[1, 1, dim]`` for exact combination with an adapted shared expert.
+    """
+    if skip_shared:
+        partial, idx, w = fused_decode_moe_nb(
+            moe, x.reshape(1, -1), config, mma=False, skip_shared=True
+        )
+        return partial.reshape(x.shape), idx.reshape(-1), w.reshape(-1)
     formats = _formats(moe)
     up_k, down_k = _kernels(formats)
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts

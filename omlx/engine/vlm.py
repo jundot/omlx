@@ -2154,6 +2154,19 @@ class VLMBatchedEngine(BaseEngine):
                         a8_prefill_min_tokens=int(
                             getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                         ),
+                        loop_adapter=(
+                            None
+                            if isinstance(
+                                getattr(self._model_settings, "loop_adapter", None), str
+                            )
+                            and not getattr(
+                                self._model_settings, "loop_adapter", ""
+                            ).strip()
+                            else getattr(self._model_settings, "loop_adapter", None)
+                        ),
+                        loop_depth=getattr(self._model_settings, "loop_depth", None),
+                        loopcd_omega=getattr(self._model_settings, "loopcd_omega", 0.0),
+                        loopcd_ref=getattr(self._model_settings, "loopcd_ref", "prev"),
                     )
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(
@@ -4978,6 +4991,20 @@ class VLMBatchedEngine(BaseEngine):
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
             return prompt + "\nassistant:"
 
+    def _resolve_loop_thinking(self, ct_kwargs: dict[str, Any] | None) -> bool:
+        """Resolve whether a DeepSeek-V4.1 chat request runs in thinking mode."""
+        enable_thinking: Any = (
+            True if self._enable_thinking is None else self._enable_thinking
+        )
+        thinking_mode: Any = None
+        if ct_kwargs:
+            if "thinking_mode" in ct_kwargs:
+                thinking_mode = ct_kwargs["thinking_mode"]
+            if "enable_thinking" in ct_kwargs:
+                enable_thinking = ct_kwargs["enable_thinking"]
+        mode = thinking_mode or ("thinking" if enable_thinking else "chat")
+        return mode == "thinking"
+
     @staticmethod
     def _pop_specprefill_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         """Pop SpecPrefill per-request overrides out of ``kwargs``.
@@ -5144,6 +5171,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            loop_thinking=kwargs.get("loop_thinking"),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
@@ -5267,6 +5295,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            loop_thinking=kwargs.get("loop_thinking"),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(
@@ -5395,6 +5424,8 @@ class VLMBatchedEngine(BaseEngine):
         )
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
+        if self.model_type == "deepseek_v41" and kwargs.get("loop_thinking") is None:
+            kwargs["loop_thinking"] = self._resolve_loop_thinking(ct_kwargs)
 
         return await self.generate(
             prompt=prompt,
@@ -5653,6 +5684,8 @@ class VLMBatchedEngine(BaseEngine):
         )
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
+        if self.model_type == "deepseek_v41" and kwargs.get("loop_thinking") is None:
+            kwargs["loop_thinking"] = self._resolve_loop_thinking(ct_kwargs)
 
         async for output in self.stream_generate(
             prompt=prompt,

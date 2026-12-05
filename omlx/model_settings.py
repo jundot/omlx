@@ -9,7 +9,9 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
+import struct
 import tempfile
 import threading
 from dataclasses import dataclass, field, fields
@@ -68,12 +70,50 @@ _LORA_CONFLICTS = (
     ("moe_expert_offload_enabled", "MoE expert offload"),
     ("prefill_helper_node_id", "a Prefill Accelerator"),
     ("external_engine", "an external engine"),
+    ("loop_adapter", "a loop adapter"),
 )
+
+
+_LOOP_CONFLICTS = (
+    ("lora_adapter", "a LoRA adapter"),
+    ("dflash_enabled", "DFlash"),
+    ("vlm_mtp_enabled", "VLM MTP"),
+    ("qwen35_ane_prefill_enabled", "ANE prefill"),
+    ("moe_expert_offload_enabled", "MoE expert offload"),
+    ("prefill_helper_node_id", "a Prefill Accelerator"),
+    ("external_engine", "an external engine"),
+)
+
+# Settings that shape placement/speed rather than output content and may be
+# auto-cleared when merging persisted files or profiles onto a loop adapter.
+_LOOP_RESOLVABLE_CONFLICTS = tuple(
+    key for key, _ in _LOOP_CONFLICTS if key != "lora_adapter"
+)
+
+
+def _normalized_loop_adapter(value: Any) -> Any:
+    """Treat empty or whitespace-only loop_adapter strings as unset (None)."""
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
 
 
 def lora_adapter_conflict(settings: dict) -> str | None:
     """Name the first enabled setting that cannot run with a LoRA adapter."""
     for key, label in _LORA_CONFLICTS:
+        val = (
+            _normalized_loop_adapter(settings.get(key))
+            if key == "loop_adapter"
+            else settings.get(key)
+        )
+        if val:
+            return label
+    return None
+
+
+def loop_adapter_conflict(settings: dict) -> str | None:
+    """Name the first enabled setting that cannot run with a loop adapter."""
+    for key, label in _LOOP_CONFLICTS:
         if settings.get(key):
             return label
     return None
@@ -88,7 +128,22 @@ def resolve_lora_conflicts(data: dict) -> tuple:
     """
     if not data.get("lora_adapter"):
         return data, []
-    names = [key for key, _ in _LORA_CONFLICTS if data.get(key)]
+    names = [
+        key for key, _ in _LORA_CONFLICTS if key != "loop_adapter" and data.get(key)
+    ]
+    if not names:
+        return data, []
+    resolved = dict(data)
+    for key in names:
+        resolved[key] = False if key.endswith("_enabled") else None
+    return resolved, names
+
+
+def resolve_loop_conflicts(data: dict) -> tuple:
+    """Clear speed/placement settings that cannot run with a loop adapter."""
+    if not _normalized_loop_adapter(data.get("loop_adapter")):
+        return data, []
+    names = [key for key in _LOOP_RESOLVABLE_CONFLICTS if data.get(key)]
     if not names:
         return data, []
     resolved = dict(data)
@@ -641,6 +696,12 @@ class ModelSettings:
     # The adapter is never served on its own; profiles can expose a variant.
     lora_adapter: Optional[str] = None
 
+    # DeepSeek-V4.1 recurrent-depth loop adapter folder and execution controls.
+    loop_adapter: str | None = None
+    loop_depth: int | None = None  # 1..8 (None = export default)
+    loopcd_omega: float = 0.0  # 0..4 LoopCD-Hidden strength
+    loopcd_ref: str = "prev"  # "prev" or "first"
+
     loopcd_enabled: bool = False
     loopcd_skip_thinking: bool = False
 
@@ -739,6 +800,9 @@ class ModelSettings:
                     "vlm_mtp decode path does not apply"
                 )
         validate_moe_expert_offload(self.to_dict())
+        self.loop_adapter = _normalized_loop_adapter(self.loop_adapter)
+        if self.loop_adapter is not None and not isinstance(self.loop_adapter, str):
+            raise ValueError("loop_adapter must be a string path or None")
         if self.lora_adapter:
             conflict = lora_adapter_conflict(self.to_dict())
             if conflict:
@@ -746,6 +810,46 @@ class ModelSettings:
                     f"A LoRA adapter cannot be combined with {conflict}; "
                     "turn it off or remove the adapter"
                 )
+        if self.loop_depth is not None and (
+            isinstance(self.loop_depth, bool)
+            or not isinstance(self.loop_depth, int)
+            or not 1 <= self.loop_depth <= 8
+        ):
+            raise ValueError("loop_depth must be an integer in 1..8")
+        if isinstance(self.loopcd_omega, bool) or not isinstance(
+            self.loopcd_omega, (int, float)
+        ):
+            raise ValueError("loopcd_omega must be a finite number in [0, 4]")
+        try:
+            omega_f = float(self.loopcd_omega)
+        except OverflowError as exc:
+            raise ValueError("loopcd_omega must be a finite number in [0, 4]") from exc
+        if not math.isfinite(omega_f) or not 0.0 <= omega_f <= 4.0:
+            raise ValueError("loopcd_omega must be a finite number in [0, 4]")
+        if omega_f > 0.0 and struct.unpack("<f", struct.pack("<f", omega_f))[0] == 0.0:
+            raise ValueError(
+                "loopcd_omega underflows float32 to zero; use 0.0 to disable"
+            )
+        self.loopcd_omega = omega_f
+        if self.loopcd_ref not in ("prev", "first"):
+            raise ValueError("loopcd_ref must be 'prev' or 'first'")
+        if self.loopcd_omega > 0.0 and self.loop_depth == 1:
+            raise ValueError("loopcd_omega requires loop_depth >= 2")
+        if self.loop_adapter:
+            conflict = loop_adapter_conflict(self.to_dict())
+            if conflict:
+                raise ValueError(
+                    f"A loop adapter cannot be combined with {conflict}; "
+                    "turn it off or remove the adapter"
+                )
+        elif (
+            self.loop_depth is not None
+            or self.loopcd_omega > 0.0
+            or self.loopcd_ref != "prev"
+        ):
+            raise ValueError(
+                "loop_depth, loopcd_omega, and loopcd_ref require loop_adapter"
+            )
 
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.
@@ -992,6 +1096,14 @@ class ModelSettingsManager:
                         "combined with the LoRA adapter.",
                         model_id,
                         ", ".join(lora_conflicts),
+                    )
+                model_data, loop_conflicts = resolve_loop_conflicts(model_data)
+                if loop_conflicts:
+                    logger.warning(
+                        "Model '%s': %s turned off on load; it cannot be "
+                        "combined with the loop adapter.",
+                        model_id,
+                        ", ".join(loop_conflicts),
                     )
                 try:
                     self._settings[model_id] = ModelSettings.from_dict(model_data)
@@ -1419,6 +1531,7 @@ class ModelSettingsManager:
         merged, _ = resolve_vlm_mtp_conflicts(merged)
         merged, _ = resolve_qwen35_prefill_conflicts(merged)
         merged, _ = resolve_lora_conflicts(merged)
+        merged, _ = resolve_loop_conflicts(merged)
         return ModelSettings.from_dict(merged)
 
     def get_exposed_profile_source_model_id(self, model_id: str) -> Optional[str]:
