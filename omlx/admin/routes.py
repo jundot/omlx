@@ -1450,7 +1450,9 @@ def _apply_log_level_runtime(level: str) -> None:
     logging.getLogger("uvicorn.access").setLevel(log_level)
 
 
-async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
+async def _apply_model_dirs_runtime(
+    model_dirs: list[str], *, writable: bool = True
+) -> tuple[bool, str]:
     """
     Apply model directories change at runtime by re-scanning models.
 
@@ -1459,6 +1461,10 @@ async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
     2. Unload all currently loaded models
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
+
+    With ``writable=False`` (a rescan of unchanged directories) the primary
+    directory only needs read access; the write check stays for directory
+    changes, where the dir becomes the download target.
 
     Returns:
         Tuple of (success, message)
@@ -1478,9 +1484,13 @@ async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
         return False, "At least one model directory is required"
 
     primary_path = Path(model_dirs[0]).expanduser().resolve()
-    write_error = model_directory_write_error(primary_path, create=True)
-    if write_error is not None:
-        return False, write_error
+    dir_error = (
+        model_directory_write_error(primary_path, create=True)
+        if writable
+        else model_directory_access_error(primary_path)
+    )
+    if dir_error is not None:
+        return False, dir_error
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
@@ -1571,7 +1581,7 @@ async def _reload_models() -> tuple[bool, str]:
     model_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Unload all, re-discover, re-apply overrides
-    success, msg = await _apply_model_dirs_runtime(model_dirs)
+    success, msg = await _apply_model_dirs_runtime(model_dirs, writable=False)
     if not success:
         return False, msg
 
@@ -6046,7 +6056,9 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs()
             ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
+            success, msg = await _apply_model_dirs_runtime(
+                effective_dirs, writable=False
+            )
             if not success:
                 raise HTTPException(
                     status_code=400,

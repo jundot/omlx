@@ -72,7 +72,7 @@ class TestReloadModels:
                     assert success is True
                     assert "5 models" in msg
                     settings_manager._load.assert_called_once()
-                    mock_apply.assert_called_once_with(["/path/to/models"])
+                    mock_apply.assert_called_once_with(["/path/to/models"], writable=False)
                     pool.preload_pinned_models.assert_called_once()
         finally:
             _restore_mocks(originals)
@@ -178,7 +178,7 @@ class TestReloadModels:
                 ) as mock_apply:
                     success, msg = asyncio.run(admin_routes._reload_models())
                     assert success is True
-                    mock_apply.assert_called_once_with(["/fallback/path"])
+                    mock_apply.assert_called_once_with(["/fallback/path"], writable=False)
         finally:
             _restore_mocks(originals)
 
@@ -276,3 +276,45 @@ class TestApplyModelDirsRuntime:
         assert "from 1 directory" in msg
         assert primary.is_dir()
         pool.discover_models.assert_called_once_with([str(primary.resolve())], [])
+
+    def test_rescan_allows_read_only_primary(self, tmp_path, monkeypatch):
+        """A rescan of unchanged dirs needs read access, not write access (#6020)."""
+        primary = tmp_path / "primary"
+        primary.mkdir()
+
+        monkeypatch.setattr(admin_routes, "_hf_downloader", None)
+        monkeypatch.setattr(admin_routes, "_ms_downloader", None)
+        monkeypatch.setattr(admin_routes, "_oq_manager", None)
+        monkeypatch.setattr(admin_routes, "_hf_uploader", None)
+
+        def fail_write_check(*args, **kwargs):
+            return f"Model directory is not writable: {args[0]}"
+
+        monkeypatch.setattr(
+            "omlx.model_discovery.model_directory_write_error",
+            fail_write_check,
+        )
+
+        pool = MagicMock()
+        pool.get_loaded_model_ids.return_value = []
+        pool.model_count = 0
+        mock_server_state = MagicMock()
+        mock_server_state.engine_pool = pool
+        mock_server_state.settings_manager = None
+
+        with patch.object(omlx.server, "_server_state", mock_server_state):
+            success, msg = asyncio.run(
+                admin_routes._apply_model_dirs_runtime(
+                    [str(primary)], writable=False
+                )
+            )
+            assert success is True
+            pool.discover_models.assert_called_once_with(
+                [str(primary.resolve())], []
+            )
+
+            success, msg = asyncio.run(
+                admin_routes._apply_model_dirs_runtime([str(primary)])
+            )
+            assert success is False
+            assert "not writable" in msg
