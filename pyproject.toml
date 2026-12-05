@@ -255,6 +255,7 @@ include = ["omlx*"]
     "oqe_refine_calibration_data.json",
 ]
 "omlx.admin" = ["bench_corpora/*"]
+"omlx.patches.vendored_auto_map" = ["registry/*.json", "vendor/**/*.py", "vendor/**/LICENSE"]
 "omlx_web" = ["templates/**/*.html", "static/**/*", "i18n/*.json"]
 "omlx.eval" = ["data/*.jsonl"]
 "omlx.patches.deepseek_v41" = ["LICENSE"]

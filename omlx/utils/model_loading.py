@@ -604,13 +604,47 @@ def _checkpoint_has_t5_weights(model_path: str | Path) -> bool:
 
 
 def _config_model_type(model_path: str | Path) -> str | None:
-    """The checkpoint's declared ``model_type``, or None when unreadable."""
+    """The checkpoint's declared ``model_type``, or None when unreadable.
+
+    Returns the value verbatim; callers that need the unsuffixed form
+    (e.g. the vendored auto_map gate, where multimodal exports declare
+    ``qwen4_moe_text``) normalise it themselves.
+    """
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())
     except (OSError, ValueError):
         return None
     value = config.get("model_type") if isinstance(config, dict) else None
     return value if isinstance(value, str) else None
+
+
+_VENDORED_AUTO_MAP_MODEL_TYPES: frozenset[str] | None = None
+
+
+def _vendored_auto_map_model_types() -> frozenset[str]:
+    """Model types whose tokenizer/processor classes oMLX vendors.
+
+    Each ``registry/*.json`` file describes one model type; the files are
+    small and read once per process, and the check gates the patch dispatch
+    on every pre-load.
+    """
+    global _VENDORED_AUTO_MAP_MODEL_TYPES
+    if _VENDORED_AUTO_MAP_MODEL_TYPES is None:
+        types: set[str] = set()
+        registry_dir = (
+            Path(__file__).resolve().parent.parent
+            / "patches" / "vendored_auto_map" / "registry"
+        )
+        try:
+            for path in registry_dir.glob("*.json"):
+                data = json.loads(path.read_text())
+                model_type = data.get("model_type")
+                if isinstance(model_type, str) and model_type:
+                    types.add(model_type)
+        except (OSError, ValueError):
+            pass
+        _VENDORED_AUTO_MAP_MODEL_TYPES = frozenset(types)
+    return _VENDORED_AUTO_MAP_MODEL_TYPES
 
 
 def maybe_apply_pre_load_patches(
@@ -851,6 +885,17 @@ def maybe_apply_pre_load_patches(
 
         if apply_raon1_mini_patch():
             logger.info("Raon-1 mini pre-load patch applied for %s", model_name)
+
+    # Multimodal exports may declare a suffixed type (e.g. qwen4_moe_text);
+    # match the registry's unsuffixed model_type, as
+    # is_qwen4_exp_model_type does elsewhere.
+    if model_type and model_type.removesuffix("_text") in (
+        _vendored_auto_map_model_types()
+    ):
+        from ..patches.vendored_auto_map import apply_vendored_auto_map_patch
+
+        if apply_vendored_auto_map_patch():
+            logger.info("Vendored auto_map registry applied for %s", model_name)
 
     if model_type == "laguna":
         # MLX-LM dynamically imports the architecture and tokenizer-configured
