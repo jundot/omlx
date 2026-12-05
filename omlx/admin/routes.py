@@ -32,6 +32,7 @@ from typing import Any, Literal, Optional
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
+from packaging.version import InvalidVersion, Version
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -54,6 +55,13 @@ from ..engine.splash import (
 )
 from ..engine.splash import (
     scan_ssd_cache as scan_splash_ssd_cache,
+)
+from ..engine.transformers_engine import (
+    TRANSFORMERS_ENGINE,
+    TRANSFORMERS_ENGINE_TYPES,
+    pytorch_version,
+    transformers_engine_note,
+    transformers_engine_problem,
 )
 from ..exceptions import (
     InsufficientMemoryError,
@@ -79,6 +87,7 @@ from ..model_profiles import (
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
     ModelSettings,
+    ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
     lora_adapter_conflict,
@@ -89,6 +98,7 @@ from ..model_settings import (
     validate_ane_prefill,
     validate_moe_expert_offload,
     MOE_OFFLOAD_MTP_MODEL_TYPES,
+    is_qwen4_exp_model_type,
     merge_chat_template_kwargs,
     oq_a8_model_supported,
     validate_kv_compression_settings,
@@ -101,8 +111,10 @@ from ..patches.k2_horizon import REASONING_EFFORTS
 from ..patches.moe_offload_compat import moe_offload_compatibility
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.routes import helper_status as prefill_helper_status
+from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
+from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
     SPLASH_ACTIVATIONS,
@@ -455,7 +467,6 @@ class ModelSettingsRequest(BaseModel):
     preserve_thinking: bool | None = None
     cache_reasoning_output: bool | None = None
     qwen4_ple_ssd_offload: bool | None = None
-    qwen4_gdn_decode_wide_proj: bool | None = None
     deepseek_v41_engram_ssd_offload: bool | None = None
     hy4_engram_ssd_offload: bool | None = None
     deepseek_v41_ced_prefill_enabled: bool | None = None
@@ -916,6 +927,8 @@ class GlobalSettingsRequest(BaseModel):
     splash_ssd_cache_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
+    transformers_engine_enabled: bool | None = None
+    latest_transformers_enabled: bool | None = None
 
     # UI settings
     ui_language: str | None = None
@@ -1103,10 +1116,32 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
 
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
     """Each external engine and whether it can serve this model."""
-    if model_info.get("engine_type") not in ("batched", "vlm"):
+    engine_type = model_info.get("engine_type")
+    if engine_type not in TRANSFORMERS_ENGINE_TYPES or model_info.get("is_helper"):
         return []
-    if model_info.get("is_helper"):
-        return []
+    global_settings = _get_global_settings()
+    reason = transformers_engine_problem(
+        engine_type,
+        bool(
+            global_settings
+            and global_settings.integrations.transformers_engine_enabled
+        ),
+        model_info["model_path"],
+    )
+    engines = [
+        {
+            "id": TRANSFORMERS_ENGINE,
+            "label": "Transformers",
+            "compatible": not reason,
+            "reason": reason,
+            "note": (
+                "" if reason else transformers_engine_note(model_info["model_path"])
+            ),
+            "draft_repo": None,
+        }
+    ]
+    if engine_type not in ("batched", "vlm"):
+        return engines
     target, reason = engine_pool.splash_target(model_info["id"], settings)
     draft_repo = (
         engine_pool.splash_draft_to_download(model_info["id"], settings)
@@ -1123,7 +1158,7 @@ def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list
             "draft_repo": draft_repo,
         }
         for engine_id, label in EXTERNAL_ENGINES.items()
-    ]
+    ] + engines
 
 
 def _entry_is_diffusion_model(entry) -> bool:
@@ -1344,7 +1379,9 @@ def _mtp_compat_for_model(
     # text-model patch. Mirroring the runtime, the admin gate accepts
     # qwen4_exp and relies on the embedded ``mtp.*`` weight check below —
     # the same condition the runtime path uses.
-    if model_type != "qwen4_exp" and not _is_mtp_compatible(cfg, model_type):
+    if not is_qwen4_exp_model_type(model_type) and not _is_mtp_compatible(
+        cfg, model_type
+    ):
         return False, (
             f"model_type={model_type!r} is not on the MTP whitelist "
             "(supported: qwen3_5*, qwen3_6*, deepseek_v4*, glm_moe_dsa, "
@@ -1360,7 +1397,7 @@ def _mtp_compat_for_model(
                 "MTPLX side-car detected but not imported. Import it to "
                 "merge the MTP head into the checkpoint index."
             )
-        if model_type == "qwen4_exp":
+        if is_qwen4_exp_model_type(model_type):
             return False, (
                 "Qwen4-Exp Lightning MTP requires embedded mtp.* tensors; "
                 "native nextn layers are not supported by its dedicated runtime."
@@ -2597,9 +2634,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         qwen4_ple_ssd_offload_forced = False
         qwen4_resident_bytes = 0
         qwen4_mmap_bytes = 0
-        if (model_info.get("config_model_type") or "").replace(
-            "-", "_"
-        ).lower() == "qwen4_exp":
+        if is_qwen4_exp_model_type(model_info.get("config_model_type")):
             try:
                 from ..patches.mlx_vlm_qwen4_exp_compat.residency import (
                     qwen4_exp_residency_estimate,
@@ -3068,6 +3103,17 @@ async def reload_models(is_admin: bool = Depends(require_admin)):
     raise HTTPException(status_code=500, detail=message)
 
 
+def _release_unused_helper(
+    settings_manager: ModelSettingsManager, node_id: str | None
+) -> None:
+    if node_id is None or any(
+        s.prefill_helper_node_id == node_id
+        for s in settings_manager.get_all_settings().values()
+    ):
+        return
+    asyncio.get_running_loop().run_in_executor(None, release_prefill_helper, node_id)
+
+
 @router.put("/api/models/{model_id}/settings")
 async def update_model_settings(
     model_id: str,
@@ -3246,10 +3292,12 @@ async def update_model_settings(
         current_settings.deepseek_v41_ced_prefill_enabled = (
             request.deepseek_v41_ced_prefill_enabled if is_v41 else None
         )
+    dropped_helper = None
     if "prefill_helper_node_id" in sent:
         supported = stage_adapter_for(
             entry.config_model_type, entry.engine_type, entry.model_path
         )
+        dropped_helper = current_settings.prefill_helper_node_id
         current_settings.prefill_helper_node_id = (
             (request.prefill_helper_node_id or None) if supported else None
         )
@@ -3261,18 +3309,9 @@ async def update_model_settings(
             )
         current_settings.prefill_helper_layers = layers
     if "qwen4_ple_ssd_offload" in sent:
-        is_qwen4_exp = (entry.config_model_type or "").replace(
-            "-", "_"
-        ).lower() == "qwen4_exp"
         current_settings.qwen4_ple_ssd_offload = bool(
-            request.qwen4_ple_ssd_offload and is_qwen4_exp
-        )
-    if "qwen4_gdn_decode_wide_proj" in sent:
-        is_qwen4_exp = (entry.config_model_type or "").replace(
-            "-", "_"
-        ).lower() == "qwen4_exp"
-        current_settings.qwen4_gdn_decode_wide_proj = bool(
-            request.qwen4_gdn_decode_wide_proj and is_qwen4_exp
+            request.qwen4_ple_ssd_offload
+            and is_qwen4_exp_model_type(entry.config_model_type)
         )
     if "deepseek_v41_engram_ssd_offload" in sent:
         is_deepseek_v41 = (entry.config_model_type or "").replace(
@@ -3502,15 +3541,24 @@ async def update_model_settings(
         # Check only a change: a client may resend the stored value, and a
         # launcher or draft removed later must not block other fields.
         if engine_id is not None and engine_id != current_settings.external_engine:
-            if engine_id not in EXTERNAL_ENGINES:
+            if engine_id == TRANSFORMERS_ENGINE:
+                reason = transformers_engine_problem(
+                    entry.engine_type,
+                    _get_global_settings().integrations.transformers_engine_enabled,
+                    entry.model_path,
+                )
+                if reason:
+                    raise HTTPException(status_code=400, detail=reason)
+            elif engine_id not in EXTERNAL_ENGINES:
                 raise HTTPException(
                     status_code=400, detail=f"Unknown external engine: {engine_id}"
                 )
-            target, reason = await asyncio.to_thread(
-                engine_pool.splash_target, model_id, current_settings
-            )
-            if target is None:
-                raise HTTPException(status_code=400, detail=reason)
+            else:
+                target, reason = await asyncio.to_thread(
+                    engine_pool.splash_target, model_id, current_settings
+                )
+                if target is None:
+                    raise HTTPException(status_code=400, detail=reason)
         current_settings.external_engine = engine_id
     # DFlash settings
     if "dflash_enabled" in sent:
@@ -3750,6 +3798,7 @@ async def update_model_settings(
 
     # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+    _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
         # A8 here reaches only the helper's layers.
@@ -4969,6 +5018,133 @@ def _splash_status(global_settings) -> dict:
     }
 
 
+def _transformers_status(global_settings) -> dict:
+    runtime = torch_runtime(global_settings.base_path)
+    enabled = global_settings.integrations.transformers_engine_enabled
+    loaded = pytorch_version()
+    latest = latest_transformers(global_settings.base_path)
+    latest_status = latest.status()
+    wanted = (
+        latest_status["version"]
+        if global_settings.integrations.latest_transformers_enabled
+        else None
+    )
+    return {
+        "torch_version": loaded,
+        "restart_required": (enabled and loaded is None and runtime.installed())
+        or (not enabled and runtime.active),
+        "runtime": runtime.status(),
+        "latest": {
+            **latest_status,
+            "restart_required": wanted != latest.active_version,
+        },
+    }
+
+
+def _require_global_settings():
+    global_settings = _get_global_settings()
+    if global_settings is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+    return global_settings
+
+
+@router.get("/api/transformers-runtime")
+async def get_transformers_runtime(is_admin: bool = Depends(require_admin)):
+    """Status of the PyTorch runtime the Transformers engine runs on."""
+    return _transformers_status(_require_global_settings())
+
+
+@router.post("/api/transformers-runtime/download")
+async def download_transformers_runtime(is_admin: bool = Depends(require_admin)):
+    """Start downloading the PyTorch runtime; poll the status for progress."""
+    global_settings = _require_global_settings()
+    torch_runtime(global_settings.base_path).start_install()
+    return _transformers_status(global_settings)
+
+
+@router.delete("/api/transformers-runtime")
+async def remove_transformers_runtime(is_admin: bool = Depends(require_admin)):
+    """Delete the PyTorch runtime, and turn the engine off when no PyTorch is
+    left to run it."""
+    global_settings = _require_global_settings()
+    runtime = torch_runtime(global_settings.base_path)
+    if runtime.installing():
+        raise HTTPException(
+            status_code=409, detail="The PyTorch runtime is still downloading"
+        )
+    if runtime.active:
+        raise HTTPException(
+            status_code=409,
+            detail="The server is using the PyTorch runtime. Turn off the "
+            "Transformers engine and restart the server before removing it",
+        )
+    await asyncio.to_thread(runtime.remove)
+    if (
+        global_settings.integrations.transformers_engine_enabled
+        and pytorch_version() is None
+    ):
+        global_settings.integrations.transformers_engine_enabled = False
+        await _save_global_settings_async(global_settings)
+    return _transformers_status(global_settings)
+
+
+class LatestTransformersRequest(BaseModel):
+    version: str | None = None
+
+
+@router.get("/api/transformers-runtime/latest/pypi")
+async def get_latest_transformers_on_pypi(is_admin: bool = Depends(require_admin)):
+    """The latest stable transformers on PyPI."""
+    latest = latest_transformers(_require_global_settings().base_path)
+    try:
+        return await asyncio.to_thread(latest.latest_on_pypi)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=502, detail=f"PyPI: {exc}") from exc
+
+
+@router.post("/api/transformers-runtime/latest/download")
+async def download_latest_transformers(
+    request: LatestTransformersRequest | None = None,
+    is_admin: bool = Depends(require_admin),
+):
+    """Start downloading the latest transformers, or ``version``, with the
+    dependencies the bundle does not satisfy; poll the status for progress."""
+    global_settings = _require_global_settings()
+    version = request.version if request else None
+    if version is not None:
+        try:
+            version = str(Version(version))
+        except InvalidVersion as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    latest_transformers(global_settings.base_path).start_install(version)
+    return _transformers_status(global_settings)
+
+
+@router.delete("/api/transformers-runtime/latest")
+async def remove_latest_transformers(is_admin: bool = Depends(require_admin)):
+    """Delete the downloaded transformers the server is not using, and turn
+    the option off when none is left."""
+    global_settings = _require_global_settings()
+    latest = latest_transformers(global_settings.base_path)
+    if latest.installing():
+        raise HTTPException(status_code=409, detail="transformers is still downloading")
+    installed = latest.installed()
+    if installed and installed["version"] == latest.active_version:
+        raise HTTPException(
+            status_code=409,
+            detail="The server is using this transformers. Turn off latest "
+            "transformers and restart the server before removing it",
+        )
+    await asyncio.to_thread(latest.remove)
+    if (
+        global_settings.integrations.latest_transformers_enabled
+        and latest.installed() is None
+    ):
+        global_settings.integrations.latest_transformers_enabled = False
+        await _save_global_settings_async(global_settings)
+    return _transformers_status(global_settings)
+
+
 def _global_settings_response(global_settings):
     from ..settings import get_auto_ssd_cache_size
 
@@ -5145,8 +5321,13 @@ def _global_settings_response(global_settings):
             "splash_ssd_cache_gb": global_settings.integrations.splash_ssd_cache_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
+            "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
+            "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
         },
-        "external_engines": {"splash": _splash_status(global_settings)},
+        "external_engines": {
+            "splash": _splash_status(global_settings),
+            "transformers": _transformers_status(global_settings),
+        },
         "system": {
             "total_memory_bytes": memory_info["total_bytes"],
             "total_memory": memory_info["total_formatted"],
@@ -6115,6 +6296,34 @@ async def update_global_settings(
             )
         global_settings.integrations.splash_max_concurrent_requests = concurrent
         integrations_changed = True
+    if "transformers_engine_enabled" in request.model_fields_set:
+        enabled = bool(request.transformers_engine_enabled)
+        if (
+            enabled
+            and not global_settings.integrations.transformers_engine_enabled
+            and pytorch_version() is None
+            and not torch_runtime(global_settings.base_path).installed()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Download the PyTorch runtime before turning on the "
+                "Transformers engine",
+            )
+        global_settings.integrations.transformers_engine_enabled = enabled
+        integrations_changed = True
+    if "latest_transformers_enabled" in request.model_fields_set:
+        enabled = bool(request.latest_transformers_enabled)
+        if (
+            enabled
+            and latest_transformers(global_settings.base_path).installed() is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Download a transformers release that passes the import "
+                "check before turning on latest transformers",
+            )
+        global_settings.integrations.latest_transformers_enabled = enabled
+        integrations_changed = True
     if "markitdown_enabled" in request.model_fields_set:
         global_settings.integrations.markitdown_enabled = bool(
             request.markitdown_enabled
@@ -6982,8 +7191,7 @@ def _build_runtime_cache_observability(
         async_core = getattr(entry.engine, "_engine", None)
         core = getattr(async_core, "engine", None) if async_core is not None else None
         scheduler = getattr(core, "scheduler", None) if core is not None else None
-        if scheduler is None and async_core is None:
-            # Engines without an AsyncEngineCore may still expose a scheduler.
+        if scheduler is None:
             scheduler = getattr(entry.engine, "scheduler", None)
 
         runtime_stats = None
@@ -7770,6 +7978,8 @@ def _iter_loaded_engine_records():
             else None
         )
         scheduler = getattr(core, "scheduler", None) if core is not None else None
+        if scheduler is None:
+            scheduler = getattr(direct, "scheduler", None)
         if core is not None:
             yield model_id, scheduler, core
 
@@ -8883,7 +9093,9 @@ def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) ->
     # Release the deleted model's persisted settings (including its alias)
     # so they can be reused by another model.
     if settings_manager:
+        helper = settings_manager.get_settings(model_name).prefill_helper_node_id
         settings_manager.delete_settings(model_name)
+        _release_unused_helper(settings_manager, helper)
     engine_pool.discover_models(
         [str(d) for d in global_settings.get_effective_model_dirs()],
         pinned_models,
@@ -9873,6 +10085,14 @@ async def start_benchmark(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
             )
+        if engine_pool._distributed_deployment_for_entry(entry) is not None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model {bench_request.model_id} is a cluster deployment; the "
+                    "throughput benchmark runs only on models served by this Mac."
+                ),
+            )
 
     if queue_busy() or get_active_run() is not None:
         queue_id = add_to_queue(bench_request)
@@ -10243,6 +10463,13 @@ async def start_oq_quantization(
                 "oQ re-quantization is not supported"
             ),
         )
+    settings_manager = _get_settings_manager()
+    source = Path(request.model_path).resolve()
+    trust_remote_code = any(
+        settings_manager.get_settings(model_id).trust_remote_code
+        for model_id, entry in _get_engine_pool()._entries.items()
+        if Path(entry.model_path).resolve() == source
+    )
     try:
         task = await _oq_manager.start_quantization(
             model_path=request.model_path,
@@ -10262,6 +10489,7 @@ async def start_oq_quantization(
             mtp_assistant_model_path=request.mtp_assistant_model_path,
             preserve_ngram_table=request.preserve_ngram_table,
             hadamard=request.hadamard,
+            trust_remote_code=trust_remote_code,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:

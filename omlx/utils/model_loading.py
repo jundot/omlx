@@ -13,6 +13,8 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from ..model_discovery import is_inkling2_release_config
+from ..model_settings import is_qwen4_exp_model_type
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
 from ..patches.deepseek_v4 import apply_pooling_cache_support
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -495,12 +497,7 @@ def normalize_inkling2_modelopt_quant(cfg: dict) -> dict:
     The Inkling 2 loader builds the expert carriers itself, and mlx-lm's ModelOpt
     branch would otherwise infer a format for them and fail.
     """
-    if cfg.get("model_type") not in INKLING2_MODEL_TYPES or isinstance(
-        cfg.get("quantization"), dict
-    ):
-        return cfg
-    qc = cfg.get("quantization_config")
-    if isinstance(qc, dict) and qc.get("quant_method") == "modelopt":
+    if is_inkling2_release_config(cfg):
         del cfg["quantization_config"]
     return cfg
 
@@ -784,7 +781,9 @@ def maybe_apply_pre_load_patches(
                 )
 
     model_type = config.get("model_type")
-    if for_vlm and model_type in {"qwen3_5", "qwen3_5_moe", "qwen4_exp"}:
+    if for_vlm and (
+        model_type in {"qwen3_5", "qwen3_5_moe"} or is_qwen4_exp_model_type(model_type)
+    ):
         from ..patches.qwen35_ssm_mask import apply_qwen35_ssm_mask_patch
 
         apply_qwen35_ssm_mask_patch()
@@ -968,7 +967,7 @@ def maybe_apply_pre_load_patches(
                 model_name,
             )
 
-    if for_vlm and model_type == "qwen4_exp":
+    if for_vlm and is_qwen4_exp_model_type(model_type):
         from ..patches.mlx_vlm_qwen4_exp_compat import (
             apply_mlx_vlm_qwen4_exp_compat_patch,
             configure_qwen4_exp_runtime,
@@ -1234,7 +1233,7 @@ def maybe_apply_pre_load_patches(
                             model_name,
                         )
     elif (
-        model_type != "qwen4_exp"
+        not is_qwen4_exp_model_type(model_type)
         and model_settings is not None
         and getattr(model_settings, "mtp_enabled", False)
     ):
@@ -1384,7 +1383,7 @@ def _nextn_weight_prefixes(model_path: str | Path) -> tuple[str, ...]:
         config = json.loads((Path(model_path) / "config.json").read_text())
     except Exception:
         return ()
-    if config.get("model_type") == "qwen4_exp":
+    if is_qwen4_exp_model_type(config.get("model_type")):
         # The dedicated Qwen4 runtime constructs a root-level MTP module and
         # can bind only the embedded mtp.* layouts. Extra nextn decoder layers
         # must not make generic callers report this checkpoint as compatible.
@@ -1475,6 +1474,8 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "gemma4",
         "gemma4_unified",
         "muse_glimmer",
+        "inkling2",
+        "inkling2_loop",
     ),
     "batched": (
         "qwen3_5",
@@ -1501,7 +1502,7 @@ def dflash_compatibility(
         return True, ""
     return False, (
         "DFlash supports Qwen3, Qwen3.5/3.6, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
-        "Muse Glimmer and MiniCPM-V 4.7 models "
+        "Muse Glimmer, MiniCPM-V 4.7 and Inkling 2 models "
         f"(model_type='{model_type or ''}', "
         f"engine='{engine_type}')"
     )
@@ -1593,7 +1594,7 @@ def lightning_mtp_supported(model_path: str | Path) -> bool:
         from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
 
         return bundled_inkling2_dspark_path(model_path) is not None
-    if model_type == "qwen4_exp":
+    if is_qwen4_exp_model_type(model_type):
         if not _has_mtp_heads(config):
             return False
     elif not _is_mtp_compatible(config, model_type):

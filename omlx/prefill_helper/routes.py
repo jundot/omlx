@@ -344,3 +344,9 @@ async def stop_lending() -> dict:
     # The worker tells its host it was stopped here, so the host stays off.
     os.kill(int(marker["pid"]), signal.SIGTERM)
     return {"active": False, "stopped": True}
+
+
+@router.post("/lending/forget")
+async def forget_lending_host(node_id: str) -> dict:
+    forget_host(node_id)
+    return await lending()

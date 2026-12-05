@@ -4,10 +4,13 @@
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import omlx.admin.routes as admin_routes
 from omlx.admin.oq_manager import OQManager, QuantStatus, QuantTask
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
 @pytest.fixture
@@ -214,6 +217,48 @@ class TestOQManagerMtpDetection:
 
         [model_info] = source_models
         assert model_info["has_mtp_heads"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_sidecar", [True, False])
+    async def test_inkling2_bundled_dspark_is_distinct_from_mtp(
+        self, tmp_path, with_sidecar
+    ):
+        model = self._write_model(
+            tmp_path,
+            "Inkling-2-Mini",
+            index_weight_map={"model.embed_tokens.weight": "model.safetensors"},
+        )
+        (model / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "inkling2_loop",
+                    "text_config": {
+                        "num_hidden_layers": 24,
+                        "loop_config": {
+                            "core_start": 6,
+                            "core_end": 18,
+                            "num_passes": 3,
+                        },
+                    },
+                    "mtp_config": {
+                        "num_hidden_layers": 3,
+                        "markov_head_type": "rnn_hidden",
+                        "target_layer_ids": [5, 23, 41, 48],
+                    },
+                    "quantization_config": {"quant_method": "modelopt"},
+                }
+            )
+        )
+        if with_sidecar:
+            (model / "mtp.safetensors").write_bytes(b"\x00" * 4096)
+
+        source_models, _ = await OQManager(
+            model_dirs=[str(tmp_path)]
+        ).list_quantizable_models()
+
+        [source] = source_models
+        assert source["has_bundled_dspark"] is with_sidecar
+        assert source["has_mtp_heads"] is False
 
     @pytest.mark.asyncio
     async def test_start_quantization_disables_preserve_mtp_without_weights(
@@ -647,6 +692,36 @@ async def test_start_rejects_output_dir_of_active_task(fp_model_dir, monkeypatch
     await manager.start_quantization(str(fp_model_dir / "Llama-3B"), 4)
     with pytest.raises(ValueError, match="Another quantization is writing"):
         await manager.start_quantization(str(twin), 4)
+
+
+@pytest.mark.asyncio
+async def test_start_route_uses_model_trust_remote_code(
+    fp_model_dir, tmp_path, monkeypatch
+):
+    source = fp_model_dir / "Llama-3B"
+    calls = []
+
+    def _fake_quantize(model_path, output_path, *args, **kwargs):
+        calls.append(kwargs)
+        Path(output_path).mkdir(parents=True)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+    manager = OQManager(model_dirs=[str(fp_model_dir)])
+    settings_manager = ModelSettingsManager(tmp_path)
+    settings_manager.set_settings("Llama-3B", ModelSettings(trust_remote_code=True))
+    pool = SimpleNamespace(
+        _entries={"Llama-3B": SimpleNamespace(model_path=str(source))}
+    )
+    monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: settings_manager)
+
+    result = await admin_routes.start_oq_quantization(
+        admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+    )
+    await manager._active_tasks[result["task"]["task_id"]]
+
+    assert [call["trust_remote_code"] for call in calls] == [True]
 
 
 class TestOQManagerHfCacheDiscovery:

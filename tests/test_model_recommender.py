@@ -408,15 +408,18 @@ class TestCatalog:
         assert v41.builds[0].table_bytes == 122883656000
 
     @pytest.mark.asyncio
-    async def test_qwen4_exp_reads_the_table_of_every_build(self, monkeypatch):
+    @pytest.mark.parametrize("model_type", ("qwen4_exp", "qwen4_moe"))
+    async def test_qwen4_exp_reads_the_table_of_every_build(
+        self, monkeypatch, model_type
+    ):
         rows = [
-            row(f"Jundot/Qwen3.8-Flash-Next-oQ{level}e-mtp", model_type="qwen4_exp")
+            row(f"Jundot/Qwen3.8-Flash-Next-oQ{level}e-mtp", model_type=model_type)
             for level in (4, 6, 8)
         ]
         rows[0].downloads = 100
         sizes = {r.id: int(150e9) for r in rows}
         facts = {
-            rows[0].id: {"config": {"num_hidden_layers": 4}, "model_type": "qwen4_exp"}
+            rows[0].id: {"config": {"num_hidden_layers": 4}, "model_type": model_type}
         }
         self._patch_hub(monkeypatch, rows, sizes, facts)
 
@@ -433,6 +436,26 @@ class TestCatalog:
         tables = {b.level: b.table_bytes for b in families[0].builds}
         assert tables == {4.0: int(32.0e9), 8.0: int(57.6e9)}
         assert not complete
+
+        budget = rec.memory_scenarios(mac(monkeypatch, 128))["now"]
+        q4_moe = make_family(
+            "Qwen4-35B-A3B",
+            35.0,
+            {4: 35.0},
+            active_b=3.0,
+            kv=22 * 1024,
+            table=int(20.0e9),
+            model_type=model_type,
+            downloads=100,
+        )
+        small_budget = rec.memory_scenarios(mac(monkeypatch, 32))["now"]
+        fit_resident = rec.evaluate(q4_moe, q4_moe.builds[0], budget, 546)
+        fit_ssd = rec.evaluate(q4_moe, q4_moe.builds[0], small_budget, 546)
+        assert fit_resident is not None and not fit_resident.table_on_ssd
+        assert fit_ssd is not None and fit_ssd.table_on_ssd
+        assert fit_ssd.tokens_per_second == pytest.approx(
+            fit_resident.tokens_per_second * 0.4
+        )
 
     @pytest.mark.asyncio
     async def test_failed_refresh_serves_the_last_catalog(self, monkeypatch):

@@ -9,6 +9,7 @@ from PIL import Image
 
 from omlx.cache.vision_feature_cache import VisionFeatureSSDCache
 from omlx.engine.vlm import VLMBatchedEngine
+from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.utils.image import compute_per_image_hashes
 
 _MODEL = "fake-model"
@@ -151,6 +152,19 @@ def test_all_hit_skips_image_processor(cache, monkeypatch):
     # Prompt order preserved: img0 rows then img1 rows.
     assert float(combined[0, 0].item()) == 7.0
     assert float(combined[4, 0].item()) == 9.0
+
+
+def test_all_hit_expands_renderer_token_ids(cache):
+    imgs = _images()[:1]
+    cache.put(
+        compute_per_image_hashes(imgs)[0], _MODEL, mx.full((4, 8), 7.0), grid=[1, 4, 4]
+    )
+    eng = _make_engine(_FakeTower(), cache)
+    prompt = TokenizedPrompt(f"A{MARKER}B", [50, VS_ID, IT_ID, VE_ID, 51])
+
+    out = eng._try_build_cached_vision_inputs(prompt, imgs)
+
+    assert out["input_ids"][0].tolist() == [50, VS_ID, *[IT_ID] * 4, VE_ID, 51]
 
 
 # ── fast path: partial miss ────────────────────────────────────────────

@@ -2353,6 +2353,65 @@ class TestHfCacheDiscovery:
             discovered
         )
 
+    @pytest.mark.parametrize(
+        "org, name, config, discovered",
+        [
+            (
+                "thinkingmachines",
+                "Inkling-2-Mini",
+                {
+                    "model_type": "inkling2_loop",
+                    "quantization_config": {"quant_method": "modelopt"},
+                },
+                True,
+            ),
+            (
+                "baidu",
+                "ERNIE-5.5-Flash-Preview",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                True,
+            ),
+            (
+                "acme",
+                "ERNIE-5.5-Channel-FP8",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [1, 128],
+                    },
+                },
+                False,
+            ),
+            (
+                "deepseek-ai",
+                "DeepSeek-V4-Flash-DSpark",
+                {
+                    "model_type": "deepseek_v4",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                False,
+            ),
+        ],
+    )
+    def test_hf_cache_repackable_release_needs_no_mlx_metadata(
+        self, tmp_path, org, name, config, discovered
+    ):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, org, name)
+        (snapshot / "config.json").write_text(json.dumps(config))
+        (snapshot / "model.safetensors").write_bytes(b"0" * 64)
+
+        assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
+
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):
         """HF cache entries with safetensors format=mlx metadata are discovered."""
         np = pytest.importorskip("numpy")

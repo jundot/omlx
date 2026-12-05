@@ -245,6 +245,42 @@ final class ServerProcessIntegrationTests: XCTestCase {
         }
     }
 
+    func testAdoptExternalServerAndStopKillsIt() async throws {
+        let runtime = try PythonRuntime.resolve()
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let port = Self.findFreePort()
+
+        let external = ServerProcess(runtime: runtime, port: port, basePath: base)
+        addTeardownBlock { @MainActor in await external.stop(timeout: 2) }
+        try external.start()
+        try await waitForPort(port)
+        let externalPID = try XCTUnwrap(external.pid)
+
+        let controller = ServerProcess(runtime: runtime, port: port, basePath: base)
+        guard case .portConflict(let conflict) = try controller.start() else {
+            return XCTFail("Expected .portConflict when starting against an occupied port.")
+        }
+        XCTAssertTrue(conflict.isOMLX, "dev_server.py answers /health with the oMLX body and should be detected as oMLX.")
+        XCTAssertEqual(conflict.pid, externalPID)
+
+        XCTAssertTrue(controller.adoptExternal(conflict))
+        if case .running(let pid) = controller.state {
+            XCTAssertEqual(pid, externalPID)
+        } else {
+            XCTFail("adoptExternal should transition to .running; state=\(controller.state)")
+        }
+        XCTAssertEqual(controller.pid, externalPID, "pid should surface the adopted pid, not an owned Process.")
+
+        await controller.stop(timeout: 5)
+        if case .stopped = controller.state {} else {
+            XCTFail("controller didn't transition to .stopped after stop(); state=\(controller.state)")
+        }
+        XCTAssertFalse(Self.isPortInUse(port: port),
+                       "stop() on the adopting instance must kill the external pid via killExternal, not no-op.")
+    }
+
     func testOfflinePortApplyDoesNotNeedHTTPOrStartServer() async throws {
         try await checkOfflinePortApply(occupied: false)
     }
@@ -371,16 +407,31 @@ final class ServerProcessIntegrationTests: XCTestCase {
 
 @MainActor
 final class StartupNoticeTests: XCTestCase {
-    func testNoticeUpdatesEndpointAndIsConsumedOnce() throws {
+    func testNoticeTakesTheSavedEndpointAndIsConsumedOnce() throws {
         let runtime = PythonRuntime(
             executable: URL(fileURLWithPath: "/usr/bin/python3"),
             homebrewPaths: [], pythonPath: [], pythonHome: nil, isBundled: false
         )
-        let server = ServerProcess(runtime: runtime, bindAddress: "192.168.1.10", port: 18150)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-notice-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let settings = base.appendingPathComponent("settings.json")
+        let server = ServerProcess(
+            runtime: runtime, bindAddress: "192.168.1.10", port: 18150, basePath: base
+        )
         let services = AppServices(server: server)
-        let url = server.prepareStartupNotice()
-        defer { try? FileManager.default.removeItem(at: url) }
+
+        try #"{"server": {"host": "192.168.1.10"}}"#.write(to: settings, atomically: true, encoding: .utf8)
+        var url = server.prepareStartupNotice()
         XCTAssertNil(server.consumeStartupNotice())
+        try "oMLX could not start with transformers 9.0".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(server.consumeStartupNotice(), "oMLX could not start with transformers 9.0")
+        XCTAssertEqual(server.bindAddress, "192.168.1.10")
+
+        try #"{"server": {"host": "127.0.0.1"}}"#.write(to: settings, atomically: true, encoding: .utf8)
+        url = server.prepareStartupNotice()
+        defer { try? FileManager.default.removeItem(at: url) }
         try "Server access is now limited to this Mac".write(to: url, atomically: true, encoding: .utf8)
         XCTAssertEqual(server.consumeStartupNotice(), "Server access is now limited to this Mac")
         XCTAssertEqual(server.bindAddress, "127.0.0.1")
