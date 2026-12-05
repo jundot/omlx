@@ -134,6 +134,16 @@ def test_supports_gating():
     assert nax.supports(x, w4, s16u8, None, idx, 16, 4, "nvfp4")
     w5 = mx.zeros((E, N, K * 5 // 32), dtype=mx.uint32)
     assert nax.supports(x, w5, s64, s64, idx, 64, 5, "affine")
+    w6 = mx.zeros((E, N, K * 6 // 32), dtype=mx.uint32)
+    s32 = mx.zeros((E, N, K // 32), dtype=mx.bfloat16)
+    s128 = mx.zeros((E, N, K // 128), dtype=mx.bfloat16)
+    assert nax.supports(x, w6, s32, s32, idx, 32, 6, "affine")
+    assert nax.supports(x, w6, s64, s64, idx, 64, 6, "affine")
+    assert nax.supports(x, w6, s128, s128, idx, 128, 6, "affine")
+    assert nax.supports(
+        x.astype(mx.float16), w6, s64.astype(mx.float16), s64.astype(mx.float16),
+        idx, 64, 6, "affine",
+    )
     w8 = mx.zeros((E, N, K // 4), dtype=mx.uint32)
     assert nax.supports(x, w8, s64, s64, idx, 64, 8, "affine")
 
@@ -176,6 +186,10 @@ _ALIGNED = [
     ("affine", 4, 32, mx.bfloat16),
     ("affine", 4, 128, mx.bfloat16),
     ("affine", 5, 64, mx.bfloat16),
+    ("affine", 6, 32, mx.bfloat16),
+    ("affine", 6, 64, mx.bfloat16),
+    ("affine", 6, 128, mx.bfloat16),
+    ("affine", 6, 64, mx.float16),
     ("affine", 8, 64, mx.bfloat16),
     ("affine", 8, 32, mx.float16),
     ("affine", 4, 64, mx.float16),
@@ -273,6 +287,7 @@ def test_routed_rows_match_stock(mode, gs, skew):
     "mode,bits,dtype",
     [
         ("affine", 4, mx.bfloat16),
+        ("affine", 6, mx.bfloat16),
         ("affine", 8, mx.float16),
         ("mxfp4", 4, mx.bfloat16),
         ("mxfp8", 8, mx.bfloat16),
@@ -523,6 +538,8 @@ def test_self_test_passes_for_supported_instantiations(plan):
     for key in [
         (mx.bfloat16, "affine", 4, 64, True, True),
         (mx.bfloat16, "affine", 4, 32, True, False),
+        (mx.bfloat16, "affine", 6, 64, True, True),
+        (mx.bfloat16, "affine", 6, 32, True, False),
         (mx.float16, "affine", 8, 64, False, True),
         (mx.bfloat16, "mxfp4", 4, 32, True, True),
         (mx.bfloat16, "mxfp4", 4, 32, False, False),
@@ -544,6 +561,7 @@ _EPI_FORMATS = [
     ("mxfp4", 4, 32, mx.bfloat16),  # MiMo-V2.6
     ("mxfp8", 8, 32, mx.bfloat16),  # Qwen4-35B-A3B-FP8
     ("affine", 4, 32, mx.bfloat16),
+    ("affine", 6, 64, mx.bfloat16),
     ("affine", 8, 64, mx.float16),
     ("nvfp4", 4, 16, mx.bfloat16),
 ]

@@ -83,7 +83,7 @@ float32 with the per-expert gate and up scales.
 
 Supported: ``transpose=True``, rhs-indices only, ``x`` of shape
 ``[M, 1, K]`` with a flat sorted ``uint32`` index of length ``M``, bf16/fp16
-activations, N a multiple of 32, affine 4/8-bit with group 32/64/128
+activations, N a multiple of 32, affine 4/5/6/8-bit with group 32/64/128
 (scales and biases in the activation dtype), MXFP4 and MXFP8 (group 32) and
 NVFP4 (group 16, no global scale); the epilogue additionally needs
 ``2 * n % 64 == 0``, the row map a uint32 ``[M]`` map and fewer than 2**32
@@ -483,17 +483,18 @@ struct TileLoader {
   using P = typename Q::P;
   STEEL_CONST int kBits = Q::kBits;
   STEEL_CONST int kVPT = G::kVPT;
-  STEEL_CONST bool kShort5 = (kBits == 5 && (kVPT * kBits) % 32 != 0);
-  STEEL_CONST int kWords = kShort5 ? 1 : (kVPT * kBits / 32);
-  STEEL_CONST int kShorts = kShort5 ? (kVPT * kBits / 16) : 1;
+  STEEL_CONST bool kShortPack =
+      ((kBits == 5 || kBits == 6) && (kVPT * kBits) % 32 != 0);
+  STEEL_CONST int kWords = kShortPack ? 1 : (kVPT * kBits / 32);
+  STEEL_CONST int kShorts = kShortPack ? (kVPT * kBits / 16) : 1;
   STEEL_CONST int kPer = 32 / kBits;
   STEEL_CONST uint32_t kMask = (1u << kBits) - 1u;
   STEEL_CONST int kGV = kVPT < Q::kGroup ? kVPT : Q::kGroup;
   STEEL_CONST int kNG = kVPT / kGV;
-  STEEL_CONST int kWPG = kShort5 ? 1 : (kGV * kBits / 32);
+  STEEL_CONST int kWPG = kShortPack ? 1 : (kGV * kBits / 32);
   STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
-  static_assert(kShort5 ? (kShorts * 16 == kVPT * kBits) : (kWords * 32 == kVPT * kBits), "whole words per thread");
-  static_assert(kShort5 || (kWPG >= 1 && kNG * kWPG == kWords), "group split");
+  static_assert(kShortPack ? (kShorts * 16 == kVPT * kBits) : (kWords * 32 == kVPT * kBits), "whole words per thread");
+  static_assert(kShortPack || (kWPG >= 1 && kNG * kWPG == kWords), "group split");
 
   const device uint32_t* src;
   const device uint16_t* src16;
@@ -521,7 +522,7 @@ struct TileLoader {
   }
 
   METAL_FUNC void fetch(const int kb) thread {
-    if constexpr (kShort5) {
+    if constexpr (kShortPack) {
       const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kShorts; i++) {
@@ -541,7 +542,7 @@ struct TileLoader {
   }
 
   METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
-    if constexpr (kShort5) {
+    if constexpr (kShortPack) {
       const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kShorts; i++) {
@@ -553,7 +554,7 @@ struct TileLoader {
       const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kWords; i++) {
-        if constexpr (kBits == 3 || kBits == 5) {
+        if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
           if (col + (i * 32) / kBits < k_valid) {
             raw[i] = ptr[i];
           }
@@ -573,21 +574,21 @@ struct TileLoader {
   METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
       thread {
     threadgroup WT* dst = Ws + row * kBKP + col;
-    if constexpr (kShort5) {
+    if constexpr (kShortPack) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kVPT; ++i) {
         if (col + i < k_valid) {
-          const short bit = i * 5;
+          const short bit = i * kBits;
           const short word = bit / 16;
           const short shift = bit % 16;
           uint32_t code = uint32_t(raw16[word]) >> shift;
-          if (shift > 11 && word + 1 < kShorts) {
+          if (shift > 16 - kBits && word + 1 < kShorts) {
             code |= uint32_t(raw16[word + 1]) << (16 - shift);
           }
           dst[i] = Q::dq(p[i / kGV], code & kMask);
         }
       }
-    } else if constexpr (kBits == 3 || kBits == 5) {
+    } else if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kVPT; ++i) {
         if (col + i < k_valid) {
@@ -1583,7 +1584,7 @@ def supports(
     if E == 0 or E > _MAX_EXPERTS or N == 0 or N % 32 or K % 32:
         return False
     if mode == "affine":
-        if bits not in (4, 5, 8) and not (allow_low_bit_affine and bits in (2, 3)):
+        if bits not in (4, 5, 6, 8) and not (allow_low_bit_affine and bits in (2, 3)):
             return False
         if group_size not in (32, 64, 128):
             return False
