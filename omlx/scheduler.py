@@ -1436,6 +1436,7 @@ _KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
         # index state must not be copied into every boundary snapshot.
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSATurboQuantKVCache",
     }
 )
 
@@ -1458,6 +1459,39 @@ _TAIL_SNAPSHOT_SOURCE = "prefill_tail"
 
 def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
     return type(cache_obj).__name__ in _TURBOQUANT_KV_CACHE_TYPES
+
+
+def _is_qsa_turboquant_source(cache_obj: Any) -> bool:
+    return type(cache_obj).__name__ in ("QSAKVCache", "QSATurboQuantKVCache")
+
+
+def _qsa_turboquant_supported(scheduler: Any) -> bool:
+    if getattr(scheduler, "_turboquant_kv_scheme", "turboquant") != "turboquant":
+        return False
+    bits = float(scheduler._turboquant_kv_bits)
+    return bits.is_integer() and 1 <= bits <= 8
+
+
+def _convert_qsa_turboquant(scheduler: Any, prompt_cache: list[Any]) -> int:
+    if not _qsa_turboquant_supported(scheduler):
+        return 0
+    qsa_indices = [
+        i for i, c in enumerate(prompt_cache) if _is_qsa_turboquant_source(c)
+    ]
+    skip = (
+        qsa_indices[-1]
+        if scheduler._turboquant_skip_last and len(qsa_indices) > 1
+        else -1
+    )
+    bits = float(scheduler._turboquant_kv_bits)
+    converted = 0
+    for i in qsa_indices:
+        cache_obj = prompt_cache[i]
+        if i == skip or type(cache_obj).__name__ == "QSATurboQuantKVCache":
+            continue
+        prompt_cache[i] = cache_obj.to_turboquant(bits)
+        converted += 1
+    return converted
 
 
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
@@ -4297,6 +4331,9 @@ class Scheduler:
             return False
 
         def _ok(c: Any) -> bool:
+            # QSATurboQuantKVCache keeps the QSA indexer state beside K/V.
+            if _is_qsa_turboquant_source(c):
+                return _qsa_turboquant_supported(self)
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
@@ -4372,9 +4409,12 @@ class Scheduler:
         skip_last = self._turboquant_skip_last and len(kv_indices) > 1
         last_kv_idx = kv_indices[-1] if skip_last else -1
 
-        converted = 0
+        converted = _convert_qsa_turboquant(self, prompt_cache)
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
+            if _is_qsa_turboquant_source(cache_obj):
+                # QSAKVCache is a KVCache; the generic codec drops its indexer.
+                continue
             if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
@@ -4416,9 +4456,12 @@ class Scheduler:
         skip_last = self._turboquant_skip_last and len(kv_indices) > 1
         last_kv_idx = kv_indices[-1] if skip_last else -1
 
-        converted = 0
+        converted = _convert_qsa_turboquant(self, prompt_cache)
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
+            if _is_qsa_turboquant_source(cache_obj):
+                # QSAKVCache is a KVCache; the generic codec drops its indexer.
+                continue
             if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
                 if restored_prefix is not None:
