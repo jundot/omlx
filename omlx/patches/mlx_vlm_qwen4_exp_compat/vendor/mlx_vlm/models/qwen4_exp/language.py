@@ -59,6 +59,10 @@ from .qsa_fast import (
     masked_decode_sdpa,
     pool_completed_index_keys,
 )
+from omlx.patches.qwen35_verify_qmm import (
+    _is_armed as is_verify_armed,
+    is_row_exact_armed,
+)
 from . import attn_fused, hc_fused
 
 logger = logging.getLogger(__name__)
@@ -3073,6 +3077,14 @@ class Qwen4ExpGatedResidual(nn.Module):
                 fused = hc_fused.fused_forward(self, hyper_input, write)
             elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
                 fused = hc_fused.prefill_forward(self, hyper_input, write)
+            elif (
+                target_verify
+                and is_verify_armed()
+                and not is_row_exact_armed()
+                and hc_fused.write_enabled()
+                and hc_fused.prefill_compatible(self, hyper_input)
+            ):
+                fused = hc_fused.verify_forward(self, hyper_input, write)
             elif hc_fused.write_enabled() and hc_fused.dense_compatible(
                 self, hyper_input
             ):
@@ -3090,6 +3102,15 @@ class Qwen4ExpGatedResidual(nn.Module):
                 return fused
         if not target_verify and hc_fused.prefill_compatible(self, hyper_input):
             fused = hc_fused.prefill_forward(self, hyper_input)
+            if fused is not None:
+                return fused
+        if (
+            target_verify
+            and is_verify_armed()
+            and not is_row_exact_armed()
+            and hc_fused.prefill_compatible(self, hyper_input)
+        ):
+            fused = hc_fused.verify_forward(self, hyper_input)
             if fused is not None:
                 return fused
         if hc_fused.dense_compatible(self, hyper_input):
