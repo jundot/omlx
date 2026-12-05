@@ -93,6 +93,7 @@ class TestServerSettings:
             "max_image_side_length": 2048,
             "gpu_keep_warm_interval": 0.5,
             "gpu_keep_warm_idle_window": 300.0,
+            "batched_decode_small_rows_enabled": False,
         }
 
     def test_from_dict_distributed_inference_is_opt_in(self):
@@ -101,6 +102,17 @@ class TestServerSettings:
             ServerSettings.from_dict(
                 {"distributed_inference_enabled": True}
             ).distributed_inference_enabled
+            is True
+        )
+
+    def test_from_dict_batched_decode_small_rows_is_opt_in(self):
+        assert (
+            ServerSettings.from_dict({}).batched_decode_small_rows_enabled
+            is False
+        )
+        assert (
+            ServerSettings.from_dict({"batched_decode_small_rows_enabled": True})
+            .batched_decode_small_rows_enabled
             is True
         )
 
