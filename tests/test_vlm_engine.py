@@ -1110,6 +1110,39 @@ class TestApplyChatTemplate:
         call_kwargs = tokenizer.apply_chat_template.call_args[1]
         assert call_kwargs["reasoning_effort"] == "high"
 
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({"reasoning_effort": "medium"}, {"reasoning_effort": "high"}),
+            (
+                {"enable_thinking": False, "reasoning_effort": "medium"},
+                {"reasoning_effort": "off"},
+            ),
+            (
+                {"enable_thinking": True, "reasoning_effort": "off"},
+                {"enable_thinking": True},
+            ),
+        ],
+    )
+    def test_qwen4_moe_enable_thinking_wins_effort_conflict(self, kwargs, expected):
+        """An explicit enable_thinking resolves a conflicting reasoning_effort:
+        the encoder maps (False, "off") to off and rejects a differing pair, so
+        dropping enable_thinking inverted "no-think" requests into high."""
+        tokenizer = MagicMock()
+        tokenizer.apply_chat_template.return_value = "<prompt>"
+        engine = _make_loaded_engine(model_type="qwen4_moe", tokenizer=tokenizer)
+
+        engine._apply_chat_template(
+            [{"role": "user", "content": "Hello"}],
+            chat_template_kwargs=kwargs,
+        )
+
+        call_kwargs = tokenizer.apply_chat_template.call_args[1]
+        assert call_kwargs == expected | {
+            "tokenize": False,
+            "add_generation_prompt": True,
+        }
+
     def test_type_error_fallback_strips_custom_kwargs(self):
         """TypeError from template → retry without custom kwargs."""
         tokenizer = MagicMock()
