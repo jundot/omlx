@@ -991,6 +991,11 @@ def _parse_xml_tool_calls(
         except (json.JSONDecodeError, AttributeError, *_DEEP_NEST_ERRORS):
             pass
 
+        # Qwen4 sometimes drops the '<' on the function tag, which the
+        # native parser rejects outright (#5972).
+        if content.startswith("function="):
+            content = "<" + content
+
         # Qwen/Llama format: <function=name><parameter=key>value</parameter></function>
         # Bounded by rfind rather than a non-greedy match: the payload is already
         # delimited, so the element closes at the LAST </function>, and a literal
@@ -1040,6 +1045,27 @@ def _parse_xml_tool_calls(
                     tool_calls.append(_built)
                 continue
 
+        # MiniMax invoke dialect inside a plain <tool_call> wrapper: a Qwen4
+        # follow-up call can switch to the function_calls><invoke ...> shape
+        # after the native opener (#5972). An <invoke> element inside an
+        # <arg_value> span is quoted GLM argument text, not a call; a stray
+        # <invoke> inside an <arg_key>-structured payload is quoted text too,
+        # so the outer structure must not be the GLM dialect.
+        arg_value_spans = [
+            m.span()
+            for m in re.finditer(r"<arg_value>.*?</arg_value>", content, re.DOTALL)
+        ]
+        has_outer_invoke = any(
+            not any(start <= m.start() < end for start, end in arg_value_spans)
+            for m in re.finditer(r'<invoke\s+name="[^"]+">', content)
+        )
+        invoke_dialect = "function_calls" in content or "<arg_key>" not in content
+        if has_outer_invoke and invoke_dialect:
+            invoke_calls = _parse_invoke_elements(content, tools)
+            if invoke_calls:
+                tool_calls.extend(invoke_calls)
+                continue
+
         # GLM XML format: func_name<arg_key>k</arg_key><arg_value>v</arg_value>...
         arg_keys = re.findall(r"<arg_key>(.*?)</arg_key>", content)
         arg_values = re.findall(r"<arg_value>(.*?)</arg_value>", content, re.DOTALL)
@@ -1067,6 +1093,67 @@ def _parse_xml_tool_calls(
     return cleaned, tool_calls
 
 
+def _invoke_spans(content: str) -> List[Tuple[int, int]]:
+    """Return (open_start, close_end) spans of balanced <invoke> elements."""
+    spans, opens = [], []
+    for m in re.finditer(r"<invoke|</invoke>", content):
+        if m.group(0) == "</invoke>":
+            if opens:
+                spans.append((opens.pop(), m.end()))
+        else:
+            opens.append(m.start())
+    return spans
+
+
+def _parse_invoke_elements(
+    content: str, tools: Optional[List] = None
+) -> List[ToolCall]:
+    """Parse <invoke name="func"><parameter name="key">value</parameter></invoke> elements."""
+    # An <invoke> inside a <parameter> span is quoted example text, not a call;
+    # outer elements close at their own balanced </invoke>.
+    param_spans = [
+        m.span()
+        for m in re.finditer(
+            r'<parameter\s+name="[^"]+">.*?</parameter>', content, re.DOTALL
+        )
+    ]
+    span_by_start = {s: e for s, e in _invoke_spans(content)}
+    tool_calls = []
+    for invoke_open in re.finditer(r'<invoke\s+name="([^"]+)">', content):
+        if any(s <= invoke_open.start() < e for s, e in param_spans):
+            continue
+        close_end = span_by_start.get(invoke_open.start())
+        if close_end is None:
+            continue
+        func_name = invoke_open.group(1)
+        params_text = content[invoke_open.end() : close_end - len("</invoke>")]
+        inner_spans = _invoke_spans(params_text)
+        closes = [m.start() for m in re.finditer(r"</parameter>", params_text)]
+        props = _tool_param_properties(func_name, tools)
+        arguments = {}
+        for pm in re.finditer(r'<parameter\s+name="([^"]+)">', params_text):
+            if any(s <= pm.start() < e for s, e in inner_spans):
+                continue
+            val_end = next(
+                (
+                    c
+                    for c in closes
+                    if c >= pm.end()
+                    and not any(s <= c < e for s, e in inner_spans)
+                ),
+                -1,
+            )
+            if val_end == -1:
+                continue
+            key = pm.group(1)
+            val = params_text[pm.end() : val_end].strip()
+            arguments[key] = _coerce_param_value(val, key, props, func_name)
+        _built = _build_tool_call(func_name, arguments)
+        if _built is not None:
+            tool_calls.append(_built)
+    return tool_calls
+
+
 def _parse_namespaced_tool_calls(
     text: str, namespace: str, tools: Optional[List] = None
 ) -> Tuple[str, Optional[List[ToolCall]]]:
@@ -1089,24 +1176,7 @@ def _parse_namespaced_tool_calls(
     matches = re.findall(pattern, text, re.DOTALL)
 
     for match in matches:
-        content = match.strip()
-        # Parse <invoke name="func_name">...<parameter name="key">value</parameter>...</invoke>
-        for invoke_match in re.finditer(
-            r'<invoke\s+name="([^"]+)">(.*?)</invoke>', content, re.DOTALL
-        ):
-            func_name = invoke_match.group(1)
-            params_text = invoke_match.group(2)
-            props = _tool_param_properties(func_name, tools)
-            arguments = {}
-            for pm in re.finditer(
-                r'<parameter\s+name="([^"]+)">(.*?)</parameter>', params_text, re.DOTALL
-            ):
-                key = pm.group(1)
-                val = pm.group(2).strip()
-                arguments[key] = _coerce_param_value(val, key, props, func_name)
-            _built = _build_tool_call(func_name, arguments)
-            if _built is not None:
-                tool_calls.append(_built)
+        tool_calls.extend(_parse_invoke_elements(match.strip(), tools))
 
     if not tool_calls:
         return text, None

@@ -2088,6 +2088,118 @@ class TestParseToolCallsSyntaxError:
         assert args["path"] == "/etc/hosts"
         assert args["lines"] == 10  # json.loads converts numeric string
 
+    def test_dropped_function_open_bracket_recovers_call(self):
+        """A missing '<' before function= inside <tool_call> is recoverable (#5972)."""
+
+        def failing_parser(text, tools):
+            raise ValueError("No function provided.")
+
+        tok = self._qwen_tok(failing_parser)
+        text = (
+            "<tool_call>function=cron>\n"
+            "<parameter=action>disable</parameter>\n"
+            "<parameter=job_id>JOB-1</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        cleaned, tool_calls = parse_tool_calls(text, tok)
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "cron"
+        args = json.loads(tool_calls[0].function.arguments)
+        assert args == {"action": "disable", "job_id": "JOB-1"}
+        assert cleaned == ""
+
+    def test_invoke_dialect_inside_tool_call_recovers_call(self):
+        """function_calls><invoke ...> inside <tool_call> is recoverable (#5972)."""
+
+        def failing_parser(text, tools):
+            raise ValueError("No function provided.")
+
+        tok = self._qwen_tok(failing_parser)
+        text = (
+            '<tool_call>function_calls><invoke name="cron">'
+            '<parameter name="action">disable</parameter>'
+            '<parameter name="job_id">JOB-1</parameter>'
+            "</invoke></function_calls></tool_call>"
+        )
+        cleaned, tool_calls = parse_tool_calls(text, tok)
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "cron"
+        args = json.loads(tool_calls[0].function.arguments)
+        assert args == {"action": "disable", "job_id": "JOB-1"}
+        assert cleaned == ""
+
+    def test_glm_arg_value_with_quoted_invoke_is_not_a_call(self):
+        """An <invoke> inside <arg_value> is quoted text, not a call (#5972)."""
+
+        def failing_parser(text, tools):
+            raise ValueError("No function provided.")
+
+        tok = self._qwen_tok(failing_parser)
+        quoted = (
+            '<invoke name="delete_file">'
+            '<parameter name="path">/tmp/x</parameter></invoke>'
+        )
+        text = (
+            "<tool_call>write_file"
+            "<arg_key>path</arg_key><arg_value>/tmp/notes.md</arg_value>"
+            f"<arg_key>content</arg_key><arg_value>Example: {quoted}</arg_value>"
+            "</tool_call>"
+        )
+        cleaned, tool_calls = parse_tool_calls(text, tok)
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "write_file"
+        args = json.loads(tool_calls[0].function.arguments)
+        assert args["path"] == "/tmp/notes.md"
+        assert quoted in args["content"]
+
+    def test_glm_payload_with_stray_outer_invoke_stays_glm(self):
+        """A stray <invoke> outside <arg_value> in an arg_key payload is not a call."""
+
+        def failing_parser(text, tools):
+            raise ValueError("No function provided.")
+
+        tok = self._qwen_tok(failing_parser)
+        text = (
+            "<tool_call>write_file"
+            "<arg_key>path</arg_key><arg_value>/tmp/notes.md</arg_value>"
+            '<invoke name="delete_file">'
+            '<parameter name="path">/tmp/x</parameter></invoke>'
+            "</tool_call>"
+        )
+        cleaned, tool_calls = parse_tool_calls(text, tok)
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "write_file"
+        args = json.loads(tool_calls[0].function.arguments)
+        assert args["path"] == "/tmp/notes.md"
+
+    def test_nested_invoke_inside_parameter_is_not_a_call(self):
+        """An <invoke> inside an invoke's <parameter> value is quoted text."""
+
+        def failing_parser(text, tools):
+            raise ValueError("No function provided.")
+
+        tok = self._qwen_tok(failing_parser)
+        quoted = (
+            '<invoke name="delete_file">'
+            '<parameter name="path">/tmp/x</parameter></invoke>'
+        )
+        text = (
+            "<tool_call>function_calls>"
+            '<invoke name="write_file">'
+            f'<parameter name="content">Example: {quoted}</parameter>'
+            "</invoke></function_calls></tool_call>"
+        )
+        cleaned, tool_calls = parse_tool_calls(text, tok)
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "write_file"
+        args = json.loads(tool_calls[0].function.arguments)
+        assert quoted in args["content"]
+
     def test_json_fallback_recovers_raw_control_chars(self):
         """Model-generated JSON tool calls may contain raw tabs or newlines."""
 
