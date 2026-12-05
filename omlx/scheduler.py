@@ -86,8 +86,10 @@ from .patches.vlm_batch_kv_capacity import (
 from .prefill.packed import (
     PackedRow,
     install_packed_prefill,
+    packed_contended_finish_only,
     packed_min_row_tokens,
     packed_prefill_family,
+    packed_supports_block_drafter,
     run_packed_prefill,
 )
 from .prefill_boundaries import (
@@ -7779,6 +7781,13 @@ class Scheduler:
             stats["rows"] += len(plans)
             stats["tokens"] += total_tokens
             stats["max_rows"] = max(stats["max_rows"], len(plans))
+            logger.info(
+                "Packed prefill forward: rows=%d total=%d chunks=%s ms=%.1f",
+                len(plans),
+                total_tokens,
+                [plan.tokens for plan in plans],
+                _trace_model_ms,
+            )
         # Full-size single-row chunks only: boundary/tail slivers
         # under-measure, and packed forwards run faster per token than the
         # single chunks the contended cap must bound.
@@ -7883,11 +7892,43 @@ class Scheduler:
         mx.eval([c.state for c in state.cache])
 
     def _forward_packed_prefill(self, plans: list[_PrefillChunkPlan]) -> None:
+        drafter = _block_drafter_for(self.model)
+        prefill_model = getattr(self.model, "_omlx_prefill", self.model)
+        capture_layer_ids = None
+        row_captures = []
+        cursor = 0
         rows = []
         for plan in plans:
             state = plan.state
-            chunk = state.tokens_remaining[:, : plan.tokens]
-            state.tokens_remaining = state.tokens_remaining[:, plan.tokens :]
+            n = plan.tokens
+            chunk = state.tokens_remaining[:, :n]
+            state.tokens_remaining = state.tokens_remaining[:, n:]
+            remaining = state.tokens_remaining.shape[1]
+            next_n = (
+                Scheduler._next_prefill_chunk_len(self, state, n)
+                if remaining > 0
+                else 0
+            )
+            chunk_start = state.tokens_processed + (
+                state.base_size
+                if state.boundary_enabled
+                else max(int(getattr(state.request, "cached_tokens", 0) or 0), 0)
+            )
+            capture_from = None
+            if drafter is not None:
+                cap_kwargs: dict[str, Any] = {}
+                capture_from = self._dflash_prefill_capture(
+                    state.request,
+                    prefill_model,
+                    chunk_start,
+                    n,
+                    cap_kwargs,
+                    first_chunk=state.tokens_processed == 0,
+                )
+                if capture_from is not None:
+                    capture_layer_ids = cap_kwargs["capture_layer_ids"]
+            row_captures.append((plan, chunk_start, cursor, cursor + n, capture_from))
+            cursor += n
             state.request.text_positions_proven = True
             rows.append(
                 PackedRow(
@@ -7895,9 +7936,23 @@ class Scheduler:
                     tokens=chunk,
                     cache=state.cache,
                     rope_delta=getattr(state.request, "rope_deltas", 0.0) or 0.0,
+                    next_prefill_tokens=next_n,
                 )
             )
-        run_packed_prefill(self.model, rows)
+        packed_out = (
+            run_packed_prefill(self.model, rows, capture_layer_ids=capture_layer_ids)
+            if capture_layer_ids is not None
+            else run_packed_prefill(self.model, rows)
+        )
+        hidden = getattr(packed_out, "hidden_states", None)
+        if drafter is not None and hidden:
+            for plan, chunk_start, begin, end, capture_from in row_captures:
+                if capture_from is not None:
+                    drafter.seed_request(
+                        plan.state.request.request_id,
+                        [layer[:, begin + capture_from : end] for layer in hidden],
+                        chunk_start + capture_from,
+                    )
         mx.eval([c.state for plan in plans for c in plan.state.cache])
 
     def _finish_prefill_row(self, plan: _PrefillChunkPlan) -> None:
@@ -8111,11 +8166,8 @@ class Scheduler:
         if self._packed_prefill_disabled is not None:
             return False
         model = self.model
-        # Block drafters capture one request's hidden states per forward, and
-        # expert offload and ANE prefill size their work for one request.
-        if _block_drafter_for(model) is not None or getattr(
-            self.config, "moe_offload_active", False
-        ):
+        # Expert offload and ANE prefill size their work for one request.
+        if getattr(self.config, "moe_offload_active", False):
             return False
         parts = (
             model,
@@ -8136,12 +8188,17 @@ class Scheduler:
         if any(
             getattr(part, "pipeline_size", 1) != 1
             or getattr(part, "sharding_group", None) is not None
+            or bool(getattr(getattr(part, "model", part), "_reference_visits", ()))
             for part in parts
         ):
             return False
         if self._packed_prefill_family is None:
             self._packed_prefill_family = packed_prefill_family(model) or ""
         if not self._packed_prefill_family:
+            return False
+        if _block_drafter_for(model) is not None and not packed_supports_block_drafter(
+            self._packed_prefill_family
+        ):
             return False
         if self._packed_min_row_tokens is None:
             self._packed_min_row_tokens = packed_min_row_tokens(model)
@@ -8193,8 +8250,10 @@ class Scheduler:
         and later prefills (FCFS) join only while their whole chunk fits in the
         head's step, so chunk boundaries never move.
         While decode waits, the rows share one contended chunk budget, shortest
-        remainder first. The head keeps one packable grid step, and rows that
-        finish do not wait for a longer head chunk.
+        remainder first. The head keeps one packable grid step, families opting
+        into finish-only contended packing skip companions whose whole remainder
+        does not fit in the remaining budget, and rows that finish do not wait
+        for a longer head chunk.
         Chunks shorter than the packable minimum run alone.
         """
         _mtp_priming.activate_request(self.model, state.request.request_id)
@@ -8217,13 +8276,18 @@ class Scheduler:
                 companions.append(companion)
         cap = Scheduler._contended_prefill_cap(self) if companions else 0
         row_min = self._packed_min_row_tokens or 1
+        finish_only = packed_contended_finish_only(self._packed_prefill_family)
         limits: dict[int, int] = {}
         if cap:
             rows = [state, *companions]
             grid = _CONTENDED_CHUNK_GRID
-            # The head keeps the shortest packable grid chunk.
-            floor = min(
-                int(state.tokens_remaining.shape[1]), _ceil_to_contended_grid(row_min)
+            head_rem = int(state.tokens_remaining.shape[1])
+            # The head keeps the shortest packable grid chunk, or its whole
+            # remainder when finish-only packing can complete it in this step.
+            floor = (
+                head_rem
+                if finish_only and head_rem <= cap
+                else min(head_rem, _ceil_to_contended_grid(row_min))
             )
             budget = cap - floor
             for index in sorted(
@@ -8232,6 +8296,13 @@ class Scheduler:
                 want = int(rows[index].tokens_remaining.shape[1]) - (
                     floor if index == 0 else 0
                 )
+                if index and finish_only and want > max(budget, 0):
+                    # For families that opt in (e.g. CED models), skip companions
+                    # that cannot finish inside the cap: cutting a long companion
+                    # into a partial chunk saves no forwards, breaks chunk/CED
+                    # alignment, and inflates stall time past the fairness target.
+                    limits[index] = 0
+                    continue
                 share = min(want, max(budget, 0))
                 if share < want:
                     # A partial chunk ends on the grid; whole remainders finish.
