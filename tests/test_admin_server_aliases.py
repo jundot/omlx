@@ -3,6 +3,8 @@
 ``server_aliases`` save/validate path in /admin/api/global-settings."""
 
 import asyncio
+import json
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -820,6 +822,57 @@ class TestUpdateGlobalSettingsAudioUpload:
         assert exc_info.value.status_code == 400
         assert "max_audio_upload_size" in exc_info.value.detail
         gs.save.assert_not_called()
+
+
+class TestHuggingFaceTokenSetting:
+    """update_global_settings / get_global_settings: stored Hugging Face token."""
+
+    def test_token_sets_and_clears_env_without_leaking(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        gs = GlobalSettings(base_path=tmp_path)
+        memory_info = {
+            "total_bytes": 16 * 1024**3,
+            "total_formatted": "16GB",
+            "auto_limit_formatted": "10GB",
+            "available_bytes": 8 * 1024**3,
+            "omlx_phys_footprint_bytes": 2 * 1024**3,
+            "free_memory_bytes": 4 * 1024**3,
+            "inactive_memory_bytes": 2 * 1024**3,
+            "active_memory_bytes": 2 * 1024**3,
+            "iogpu_wired_limit_bytes": 0,
+            "omlx_wired_limit_request_bytes": 0,
+            "memory_guard_preview": {},
+        }
+        disk_info = {"total_bytes": 100 * 1024**3, "total_formatted": "100GB"}
+
+        def fetch():
+            with (
+                patch.object(
+                    admin_routes, "get_system_memory_info", return_value=memory_info
+                ),
+                patch.object(admin_routes, "get_ssd_disk_info", return_value=disk_info),
+            ):
+                return asyncio.run(admin_routes.get_global_settings(is_admin=True))
+
+        with _patched_global_settings(gs):
+            result = asyncio.run(
+                admin_routes.update_global_settings(
+                    request=GlobalSettingsRequest(hf_token="hf_secret_value"),
+                    is_admin=True,
+                )
+            )
+            assert "hf_token" in result["runtime_applied"]
+            assert os.environ["HF_TOKEN"] == "hf_secret_value"
+            assert fetch()["huggingface"]["token_set"] is True
+            assert "hf_secret_value" not in json.dumps(fetch())
+
+            asyncio.run(
+                admin_routes.update_global_settings(
+                    request=GlobalSettingsRequest(hf_token=""), is_admin=True
+                )
+            )
+            assert "HF_TOKEN" not in os.environ
+            assert fetch()["huggingface"]["token_set"] is False
 
 
 class TestApplyCacheSettingsRuntimeGdn:

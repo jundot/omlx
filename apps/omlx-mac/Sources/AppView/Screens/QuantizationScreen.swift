@@ -28,10 +28,8 @@
 //                            button that opens the upload sheet.
 //
 //   Upload sheet          — credentials + repo + README configuration, then
-//                            POST /admin/api/upload/start. The HF token
-//                            lives only in the macOS Keychain (service
-//                            "app.omlx.hf-upload"); never persisted to
-//                            UserDefaults or files.
+//                            POST /admin/api/upload/start. The HF token is
+//                            the server's stored token (Settings > Server).
 //
 //   Upload Tasks          — mirror of the Queue section for upload jobs.
 //                            Polled in the same iteration as quant tasks
@@ -985,39 +983,33 @@ private struct UploadModalView: View {
                     label: String(localized: "quant.upload_modal.token.label",
                                   defaultValue: "HF token",
                                   comment: "Row label for the HF token input"),
-                    sublabel: String(localized: "quant.upload_modal.token.sub",
-                                     defaultValue: "Stored in macOS Keychain. Needs write access to your account.",
-                                     comment: "Row sublabel explaining where the HF token is stored")
+                    sublabel: String(localized: "quant.upload_modal.token.set_in_settings",
+                                     defaultValue: "Set in Settings > Server. Needs write access to your account.",
+                                     comment: "Row sublabel explaining where the HF token is set")
                 ) {
-                    HStack(spacing: 6) {
-                        TextInput(
-                            text: $vm.uploadToken,
-                            placeholder: "hf_…",
-                            isSecure: true,
-                            mono: true,
-                            width: .controlMedium
-                        )
-                        Button {
-                            Task { await vm.validateUploadToken(client: client) }
-                        } label: {
-                            if vm.isValidatingToken {
-                                ProgressView().controlSize(.small)
-                                Text(String(localized: "quant.upload_modal.token.validating",
-                                            defaultValue: "Validating…",
-                                            comment: "Button label while the HF token validation request is in flight"))
-                            } else {
-                                Text(vm.uploadValidatedUsername == nil
-                                     ? String(localized: "quant.upload_modal.token.validate",
-                                              defaultValue: "Validate",
-                                              comment: "Button label that triggers HF token validation")
-                                     : String(localized: "quant.upload_modal.token.revalidate",
-                                              defaultValue: "Re-validate",
-                                              comment: "Button label that re-runs HF token validation after a successful one"))
-                            }
+                    Button {
+                        Task {
+                            await vm.validateUploadToken(client: client)
+                            localError = vm.lastUploadError
                         }
-                        .buttonStyle(.omlx(.normal, size: .small))
-                        .disabled(vm.isValidatingToken || vm.uploadToken.isEmpty)
+                    } label: {
+                        if vm.isValidatingToken {
+                            ProgressView().controlSize(.small)
+                            Text(String(localized: "quant.upload_modal.token.validating",
+                                        defaultValue: "Validating…",
+                                        comment: "Button label while the HF token validation request is in flight"))
+                        } else {
+                            Text(vm.uploadValidatedUsername == nil
+                                 ? String(localized: "quant.upload_modal.token.validate",
+                                          defaultValue: "Validate",
+                                          comment: "Button label that triggers HF token validation")
+                                 : String(localized: "quant.upload_modal.token.revalidate",
+                                          defaultValue: "Re-validate",
+                                          comment: "Button label that re-runs HF token validation after a successful one"))
+                        }
                     }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(vm.isValidatingToken)
                 }
 
                 if vm.uploadValidatedUsername != nil && !vm.uploadOrgs.isEmpty {
@@ -1081,6 +1073,10 @@ private struct UploadModalView: View {
                         Text(vm.uploadNamespace.isEmpty ? "<namespace>/" : "\(vm.uploadNamespace)/")
                             .font(.omlxMono(11.5))
                             .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                            .frame(maxWidth: 120, alignment: .trailing)
+                            .fixedSize()
                         TextInput(
                             text: $repoName,
                             placeholder: "model-id",
@@ -1236,7 +1232,6 @@ private struct UploadModalView: View {
         let body = HFUploadStartRequest(
             modelPath: task.outputPath,
             repoId: "\(vm.uploadNamespace)/\(trimmed)",
-            hfToken: vm.uploadToken,
             readmeSourcePath: readmeSourcePath,
             autoReadme: readmeSourcePath.isEmpty,
             redownloadNotice: readmeSourcePath.isEmpty && addRedownloadNotice,
@@ -1522,20 +1517,18 @@ private struct AboutSection: View {
 
 // MARK: - Keychain helper
 
-// Thin SecItem wrapper. Each secret is a service/account `Item`; the
-// functions default to the HuggingFace upload token. The SecItem APIs are
-// thread-safe so we don't need additional locking.
+// Thin SecItem wrapper. Each secret is a service/account `Item`. The SecItem
+// APIs are thread-safe so we don't need additional locking.
 enum Keychain {
     struct Item: Sendable {
         let service: String
         let account: String
 
-        static let huggingFaceToken = Item(service: "app.omlx.hf-upload", account: "huggingface-token")
         static let askAIRemoteKey = Item(service: "app.omlx.ask-ai-remote", account: "api-key")
     }
 
     /// Returns the stored token or `nil` if no item exists / the read fails.
-    static func read(_ item: Item = .huggingFaceToken) -> String? {
+    static func read(_ item: Item) -> String? {
         let service = item.service
         let account = item.account
         let query: [String: Any] = [
@@ -1558,7 +1551,7 @@ enum Keychain {
     /// Writes (or updates) the stored token. No-op on empty input so we
     /// don't accidentally clobber an existing entry with an empty string.
     @discardableResult
-    static func write(_ value: String, to item: Item = .huggingFaceToken) -> Bool {
+    static func write(_ value: String, to item: Item) -> Bool {
         guard let data = value.data(using: .utf8), !value.isEmpty else { return false }
         let service = item.service
         let account = item.account
@@ -1581,7 +1574,7 @@ enum Keychain {
     }
 
     @discardableResult
-    static func delete(_ item: Item = .huggingFaceToken) -> Bool {
+    static func delete(_ item: Item) -> Bool {
         let service = item.service
         let account = item.account
         let query: [String: Any] = [

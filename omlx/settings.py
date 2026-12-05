@@ -758,12 +758,14 @@ class HuggingFaceSettings:
 
     endpoint: str = ""  # Empty string = use HF default (https://huggingface.co)
     hf_cache_enabled: bool = True
+    token: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
         return {
             "endpoint": self.endpoint,
             "hf_cache_enabled": self.hf_cache_enabled,
+            "token": self.token,
         }
 
     @classmethod
@@ -772,6 +774,7 @@ class HuggingFaceSettings:
         return cls(
             endpoint=data.get("endpoint", ""),
             hf_cache_enabled=data.get("hf_cache_enabled", True),
+            token=data.get("token", ""),
         )
 
 
