@@ -866,8 +866,6 @@ def supports(
 
 
 def _stage_a(x, bits, act):
-    """Q4 reads Qa in the v8 slot order; Q2/Q3/Q6/Q8 read it in K order. Ra (and
-    group-wise Sa) are group-major [G, T] either way."""
     from omlx.custom_kernels.quant_matmul import fast
 
     stage = fast.oq_a8_stage_a_v8 if bits == 4 else fast.oq_a8_stage_a_natural
@@ -1403,9 +1401,6 @@ _CANARY_OAI = (1.702, 1.0)
 
 
 def _self_test_extended(key: tuple):
-    """The canary of :func:`_self_test` for the Q2/Q3/Q6/Q8, group-scaled, split,
-    clamped, weighted and SwiGLU-OAI instantiations, and for the MX formats
-    (``"a8mx"`` keys), against a float reference on the dequantized weights."""
     if key[0] == "a8mx":
         _, dtype, groups, fmt, swiglu, split, clamp, weighted, act, bm, oai = key
         bits = 4 if fmt == _FMT_MXFP4 else 8
@@ -1588,8 +1583,6 @@ def tag_routed_a8_modules(model, min_tokens: int) -> int:
 
 
 def _eligible(switch_mlp, activation) -> bool:
-    """Plain affine Q2/Q3/Q4/Q6/Q8 / GS64 fused Gate+Up with an unclamped
-    SwiGLU, on a module that is not an expert-offload wrapper."""
     if not _is_fused_routed_glu(switch_mlp) or isinstance(switch_mlp, OffloadSwitchGLU):
         return False
     gate_up, down = switch_mlp.get("gate_up_proj"), switch_mlp.get("down_proj")

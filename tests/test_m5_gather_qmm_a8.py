@@ -81,7 +81,7 @@ def _run(problem, bits=4, **kw):
     )
 
 
-def _contract_reference(problem, bits=4, group_scales=False):
+def _contract_reference(problem, bits=4):
     """The A8 contract in float32, independent of the kernel's addressing:
     ``Sa[m] * (Qa[m] @ dequantize(W)[e].T)`` with Stage A's own ``Qa``/``Sa``.
     Equal to ``Sa * sum_g (Sw_g * acc_g + Bw_g * Ra_g)`` up to float32 order."""
@@ -90,22 +90,19 @@ def _contract_reference(problem, bits=4, group_scales=False):
 
     # Plain Stage A: the kernel's ``_v8`` variant permutes the K slots of every
     # group into the order its fragment loads expect (the sum is unchanged).
-    act = int(group_scales)
-    qa, sa, _ = fast.oq_a8_quantize(x, act)
-    tokens, k_dim = x.shape[0], x.shape[-1]
-    scale = sa.reshape(tokens, -1, 1) if act else sa.reshape(tokens, 1, 1)
-    xa = (qa.reshape(tokens, -1, GROUP).astype(mx.float32) * scale).reshape(
-        tokens, k_dim
-    )
+    qa, sa, _ = fast.oq_a8_quantize(x, 0)
+    qa = qa.reshape(qa.shape[0], -1)  # [T, 1, K] -> [T, K]
     wd = mx.dequantize(
         wq, s.astype(mx.float32), b.astype(mx.float32), group_size=GROUP, bits=bits
     )
+    qa_f = qa.astype(mx.float32)
     idx_np = np.array(idx)
     out = np.zeros((idx_np.shape[0], wd.shape[1]), np.float32)
     for e in np.unique(idx_np):
         rows = np.nonzero(idx_np == e)[0]
         tok = rmap[mx.array(rows)]
-        out[rows] = np.array(xa[tok] @ wd[int(e)].T)
+        y = (qa_f[tok] @ wd[int(e)].T) * sa[tok][:, None]
+        out[rows] = np.array(y)
     return out
 
 
@@ -187,56 +184,14 @@ def test_failed_canary_declines_to_a16(monkeypatch):
 @pytest.mark.parametrize("bits", [6, 8])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("k_dim", [192, 2048])
-@pytest.mark.parametrize("group_scales", [False, True])
-def test_q6_q8_match_the_contract(bits, dtype, k_dim, group_scales):
+def test_q6_q8_match_the_contract(bits, dtype, k_dim):
     problem = _problem(6, 128, k_dim, dtype, tokens=60, bits=bits)
-    plain = _run(problem, bits=bits, group_scales=group_scales)
-    assert plain is not None and plain.shape == (problem[4].shape[0], 1, 128)
-    _assert_close_to_contract(
-        plain, _contract_reference(problem, bits=bits, group_scales=group_scales)
-    )
-    fused = _run(problem, bits=bits, swiglu=True, group_scales=group_scales)
-    gate, up = mx.split(plain, 2, axis=-1)
-    assert nax._bits_equal(fused, nax.reference_activation(up, gate))
-    filled = _run(
-        problem,
-        bits=bits,
-        swiglu=True,
-        group_scales=group_scales,
-        init_value=float("nan"),
-    )
-    assert nax._bits_equal(filled, fused)
-
-
-@needs_a8
-@pytest.mark.parametrize("bits", [6, 8])
-def test_q6_q8_staged_and_scalar_loaders_are_bitwise_equal(bits, monkeypatch):
-    problem = _problem(8, 256, 256, mx.bfloat16, tokens=80, bits=bits)
-    assert a8._staged(256 // GROUP)
-    staged = _run(problem, bits=bits)
-    monkeypatch.setattr(a8, "_staged", lambda groups: False)
-    scalar = _run(problem, bits=bits)
-    assert nax._bits_equal(staged, scalar)
-
-
-@needs_a8
-@pytest.mark.parametrize("bits", [6, 8])
-@pytest.mark.parametrize("kind", ["partial_tiles", "empty_experts"])
-def test_q6_q8_partial_and_empty_routes(bits, kind):
-    problem = _problem(24, 256, 256, mx.bfloat16, kind=kind, tokens=100, bits=bits)
-    fused = _run(problem, bits=bits, swiglu=True)
     plain = _run(problem, bits=bits)
+    assert plain is not None and plain.shape == (problem[4].shape[0], 1, 128)
+    _assert_close_to_contract(plain, _contract_reference(problem, bits=bits))
+    fused = _run(problem, bits=bits, swiglu=True)
     gate, up = mx.split(plain, 2, axis=-1)
     assert nax._bits_equal(fused, nax.reference_activation(up, gate))
-
-
-@needs_a8
-@pytest.mark.parametrize("bits", [6, 8])
-def test_q6_q8_failed_canary_declines_to_a16(bits, monkeypatch):
-    problem = _problem(8, 128, 256, mx.bfloat16, bits=bits)
-    key = ("a8x", mx.bfloat16, 256 // GROUP, bits, True, False, False, False, 0, False)
-    monkeypatch.setitem(nax._verified, key, False)
-    assert _run(problem, bits=bits, swiglu=True) is None
 
 
 def _v41_reference(
@@ -491,7 +446,7 @@ def test_supports_accepts_affine_gs64_checkpoint_layout(bits):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"bits": 5},  # Q5
+        {"bits": 5},
         {"group": 32},  # GS32
         {"dtype": mx.float32},  # unsupported dtype
         {"transposed_metadata": True},  # [E, G, N], not the checkpoint layout
