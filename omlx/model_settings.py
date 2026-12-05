@@ -446,6 +446,7 @@ class ModelSettings:
         dflash_draft_quant_enabled: Enable draft model quantization.
         dflash_draft_quant_weight_bits: Quantization weight bits (2, 4, 8).
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
+        dflash_draft_vocab_limit: Optional greedy DFlash2 proposal vocabulary prefix.
         dflash_draft_window_size: Context tokens the drafter attends to
             (None = the draft checkpoint's sliding_window, else 2048).
         dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default).
@@ -604,6 +605,7 @@ class ModelSettings:
     dflash_draft_quant_group_size: Optional[int] = None  # 32, 64, 128
     # None uses the draft checkpoint's sliding_window.
     dflash_draft_window_size: Optional[int] = None
+    dflash_draft_vocab_limit: Optional[int] = None
     dflash_block_size: Optional[int] = None
     dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "off"
 

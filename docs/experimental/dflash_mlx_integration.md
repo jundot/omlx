@@ -29,6 +29,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 | `dflash_draft_quant_enabled`, `dflash_draft_quant_weight_bits`, `dflash_draft_quant_group_size` | Affine-quantize a bf16 draft at load. |
 | `dflash_block_size` | Block size (anchor plus proposals); clamped to the trained block and to the Lightning MTP verify limit (9). |
 | `dflash_verify_mode` | `adaptive` (default) lets the Lightning MTP depth controllers choose how many drafts of each block to verify from measured cost and acceptance; `dflash` and `off` verify the whole block. A stored `ddtree` loads as `adaptive`. |
+| `dflash_draft_vocab_limit` | Optional DFlash2 proposal vocabulary prefix for one greedy request with an affine-quantized output head. For example, `131072` scores the first 131,072 token IDs until the committed history contains an ID outside that range other than a special token or a reasoning delimiter. The target always scores its full vocabulary. Omit the setting for full-vocabulary proposals. |
 | `dflash_draft_window_size` | Context tokens the drafter attends to (default: the draft's `sliding_window`, else 2048). |
 
 DFlash is mutually exclusive with Lightning MTP, VLM MTP and MoE expert offload. Changing any DFlash setting on a loaded model reloads it.
