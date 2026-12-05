@@ -134,6 +134,7 @@ def select_fused(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
+    subset_vocab: tuple[int, int, int] | None = None,
 ) -> list[tuple]:
     """``select_sampled`` in one launch with sparse q over the candidates."""
     batch, length, vocab = logits.shape
@@ -142,6 +143,9 @@ def select_fused(
     )
     candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    if subset_vocab is not None:
+        low, high, vocab = subset_vocab
+        candidates = mx.where(candidates < low, candidates, candidates + (high - low))
     projected = selector.hidden_projection(hidden)
     cap = float(post_softcap or 0.0)
     params = mx.array(
@@ -207,6 +211,7 @@ def select_sampled(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
+    subset_vocab: tuple[int, int, int] | None = None,
 ) -> list[tuple]:
     """DFlash2 selector path with per-row sampling over the candidate set.
 
@@ -221,6 +226,9 @@ def select_sampled(
     )
     candidates = top_k_indices(search_logits, selector.top_k)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    if subset_vocab is not None:
+        low, high, vocab = subset_vocab
+        candidates = mx.where(candidates < low, candidates, candidates + (high - low))
     projected = selector.hidden_projection(hidden)
     predecessor = anchors.reshape(-1)
     tokens = [[] for _ in range(batch)]

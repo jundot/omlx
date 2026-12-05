@@ -1425,7 +1425,9 @@ def qwen4_verify(monkeypatch):
     qwen35_verify_qmm.set_verify_qmm_armed(False)
 
 
-def _verify_block(module, inputs, conv_state, recurrent_state, *, row_exact=True):
+def _verify_block(
+    module, inputs, conv_state, recurrent_state, *, row_exact=True, armed=True
+):
     from mlx_vlm.models.cache import ArraysCache
     from mlx_vlm.models.qwen4_exp import language as q4
 
@@ -1434,10 +1436,8 @@ def _verify_block(module, inputs, conv_state, recurrent_state, *, row_exact=True
     cache = ArraysCache(size=2)
     cache[0], cache[1] = conv_state, recurrent_state
     transaction = start_speculative_cache([cache], inputs.shape[1])
-    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=row_exact)
+    qwen35_verify_qmm.set_verify_qmm_armed(armed, row_exact=row_exact)
     try:
-        # The compat vendor's verifier, or upstream mlx-vlm's when a test
-        # earlier in the session imported that first (as the patch resolves).
         verifier = (getattr(q4, "_Qwen4Verifier", None) or q4.Qwen4ExpBatchInvariantForward)()
         out = verifier._gated_delta(module, inputs, None, cache)
     finally:
@@ -1723,14 +1723,26 @@ def test_qwen4_verify_step_kernel_equals_chained_decode_step_kernels(dtype, rows
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_qwen4_fused_verify_multi_row_blocks_need_row_exact_arming(qwen4_verify):
-    """Unarmed multi-row verify projections run other kernels, so their rows
-    keep the per-op path; a one-row block takes one-row arithmetic either way."""
+def test_qwen4_fused_verify_multi_row_blocks_need_verify_arming(qwen4_verify):
     module = _real_qwen4_decode_module(((6, 64),) * 4, 13)
     for rows in (3, 1):
         inputs, conv_state, recurrent_state = _verify_inputs(rows, 13)
         _, _, transaction = _verify_block(
-            module, inputs, conv_state, recurrent_state, row_exact=False
+            module, inputs, conv_state, recurrent_state, row_exact=False, armed=False
         )
         transaction.abort()
     assert qwen4_verify == [1]
+
+    inputs, conv_state, recurrent_state = _verify_inputs(4, 13)
+    got, cache, transaction = _verify_block(
+        module, inputs, conv_state, recurrent_state, row_exact=False, armed=True
+    )
+    exact, exact_cache, exact_tx = _verify_block(
+        module, inputs, conv_state, recurrent_state, row_exact=True, armed=True
+    )
+    assert qwen4_verify == [1, 4, 4]
+    assert mx.allclose(got, exact, rtol=1e-2, atol=1e-2).item()
+    transaction.commit([2])
+    exact_tx.commit([2])
+    assert mx.allclose(cache[0], exact_cache[0], rtol=1e-2, atol=1e-2).item()
+    assert mx.allclose(cache[1], exact_cache[1], rtol=1e-2, atol=1e-2).item()

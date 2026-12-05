@@ -31,6 +31,7 @@ from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 from mlx_vlm.utils import get_model_path
 
+from ...custom_kernels.nax import is_nax_available
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear
 from .drafter import DFlashDrafter
@@ -47,12 +48,29 @@ _upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
     dflash = params.get("dflash_config") or {}
     ids = dflash.get("target_layer_ids") or params.get("target_layer_ids")
-    if "num_target_layers" not in params and ids:
-        params = {**params, "num_target_layers": max(ids) + 1}
-    return _upstream_dflash2_from_dict(cls, params)
+    has_layers = "num_target_layers" in dflash or "num_target_layers" in params
+    layers = (
+        dflash["num_target_layers"]
+        if "num_target_layers" in dflash
+        else params.get("num_target_layers")
+    )
+    causal = bool(dflash.get("is_causal", params.get("is_causal", False)))
+    patched_layers = max(ids) + 1 if layers is None and ids else layers
+    if patched_layers != params.get("num_target_layers") or causal:
+        params = dict(params)
+        if patched_layers is not None:
+            params["num_target_layers"] = patched_layers
+        if causal:
+            params["is_causal"] = False
+    cfg = _upstream_dflash2_from_dict(cls, params)
+    if has_layers and layers is None:
+        cfg.num_target_layers = None
+    if causal:
+        cfg.is_causal = True
+    return cfg
 
 
-# mlx-vlm: DFlash2Config.from_dict lacks DFlashConfig's num_target_layers fallback.
+# mlx-vlm: DFlash2Config.from_dict rejects null num_target_layers and causal blocks.
 DFlash2Config.from_dict = classmethod(_dflash2_from_dict)
 
 
@@ -311,9 +329,10 @@ def load_dflash_drafter(
         getattr(language_model, "_omlx_mtp_max_verify_rows", None),
     )
     mx.eval(model.parameters())
-    if qwen35_packed_linear.enabled(target_model):
+    if is_nax_available():
         packed = qwen35_packed_linear.pack_drafter(model)
-        logger.info("DFlash drafter packed 4-bit projections: %d layers", packed)
+        if packed:
+            logger.info("DFlash drafter packed 4-bit projections: %d layers", packed)
     softcap_mode = dflash_cfg.get("selector_softcap_mode", "before_correction")
     if softcap_mode not in ("before_correction", "after_correction"):
         raise ValueError(f"Unknown selector_softcap_mode {softcap_mode!r}")

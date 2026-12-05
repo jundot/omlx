@@ -1369,3 +1369,67 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     assert drafter.post_softcap == 30.0
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
+
+
+def test_dflash2_null_target_layers_and_causal_config():
+    params = _tiny_params(num_target_layers=None, is_causal=True)
+    params["dflash_config"]["num_target_layers"] = None
+    params["dflash_config"]["target_layer_ids"] = [1, 3, 5]
+    cfg = DFlash2Config.from_dict(params)
+    assert cfg.num_target_layers is None
+    assert cfg.is_causal is True
+    model = DFlash2DraftModel(cfg)
+    target = _tiny_target()
+    target.language_model.config["text_config"]["num_hidden_layers"] = 8
+    target.language_model.model.layers = [object()] * 8
+    model.bind(target)
+    drafter = dd.DFlashDrafter(model, block_size=BLOCK, source_path="tiny")
+    assert drafter.causal is True
+
+
+def test_dflash2_subset_vocab_matches_full_head_and_falls_back():
+    mx.random.seed(7)
+    cfg = _tiny_config()
+    cfg.selector_top_k = 16
+    cfg.selector_rank = 32
+    model = DFlash2DraftModel(cfg)
+    target = _tiny_target()
+    head_bias = mx.full((VOCAB,), -100.0, dtype=mx.float32)
+    head_bias[:16] = mx.arange(16, dtype=mx.float32)
+    head_bias[56:] = mx.arange(20, 28, dtype=mx.float32)
+    target.language_model.lm_head = nn.Linear(HIDDEN, VOCAB, bias=True)
+    target.language_model.lm_head.weight = mx.random.normal((VOCAB, HIDDEN)) * 0.01
+    target.language_model.lm_head.bias = head_bias
+    model.bind(target)
+    mx.eval(model.parameters())
+
+    full = dd.DFlashDrafter(model, block_size=BLOCK, source_path="tiny")
+    assert full.context_copy == full.window
+    assert full.capacity == full.ring_slots + 16
+    sub = dd.DFlashDrafter(
+        model, block_size=BLOCK, source_path="tiny", subset_vocab=(16, 56, VOCAB)
+    )
+    captured = [mx.ones((1, 3, HIDDEN), dtype=mx.float32) for _ in TARGET_LAYER_IDS]
+    anchor = mx.array([5], dtype=mx.int32)
+
+    batch_in = SimpleNamespace(tokens=[[1, 2, 58]], samplers=[None], fallback_sampler=None)
+    state_full = SimpleNamespace(uid=0, depth=BLOCK - 1, controller=None, queue=[])
+    state_sub = SimpleNamespace(uid=0, depth=BLOCK - 1, controller=None, queue=[])
+    full.draft([(batch_in, state_full, captured, anchor, None)])
+    sub.draft([(batch_in, state_sub, captured, anchor, None)])
+    mx.eval(state_full.drafts, state_sub.drafts)
+    assert mx.array_equal(state_full.drafts, state_sub.drafts).item()
+
+    target.language_model.lm_head.bias[30] = 200.0
+    mx.eval(target.language_model.lm_head.bias)
+    state_sub2 = SimpleNamespace(uid=2, depth=BLOCK - 1, controller=None, queue=[])
+    sub.draft([(batch_in, state_sub2, captured, anchor, None)])
+    mx.eval(state_sub2.drafts)
+    assert 30 not in state_sub2.drafts.tolist()
+
+    batch_out = SimpleNamespace(tokens=[[1, 30]], samplers=[None], fallback_sampler=None)
+    state_fb = SimpleNamespace(uid=1, depth=BLOCK - 1, controller=None, queue=[])
+    sub.draft([(batch_out, state_fb, captured, anchor, None)])
+    mx.eval(state_fb.drafts)
+    assert int(state_fb.drafts[0].item()) == 30
+

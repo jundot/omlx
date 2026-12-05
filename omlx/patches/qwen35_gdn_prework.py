@@ -44,6 +44,7 @@ from mlx_vlm.speculative.ops import linear as vlm_linear
 
 from . import qwen35_gdn_verify_fused, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
+from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
 
@@ -1683,6 +1684,10 @@ def _build_qwen4_verify_plan(module):
             return None
         in_rows = _dense_verify_proj(dense_fused[0])
         out_rows = _dense_verify_proj(out.weight)
+        dense_wt = dense_fused[0].swapaxes(-1, -2)
+
+        def in_multi(x, w=dense_wt):
+            return mx.matmul(x, w)
     else:
         if not isinstance(out, nn.QuantizedLinear):
             return None
@@ -1711,6 +1716,15 @@ def _build_qwen4_verify_plan(module):
         )
         if in_rows is None or out_rows is None:
             return None
+        in_multi = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+        nn.Module.__init__(in_multi)
+        in_multi.group_size = group_size
+        in_multi.bits = bits
+        in_multi.mode = mode
+        in_multi["weight"] = weights
+        in_multi["scales"] = scales
+        in_multi["biases"] = biases
+        in_multi.freeze()
     return (
         in_rows,
         out_rows,
@@ -1724,6 +1738,8 @@ def _build_qwen4_verify_plan(module):
         module.num_v_heads,
         module.head_k_dim,
         module.head_v_dim,
+        in_multi,
+        out,
     )
 
 
@@ -1747,10 +1763,6 @@ def _qwen4_verify_state_eligible(module, inputs, cache, dtype) -> bool:
 
 
 def _qwen4_verify(plan, inputs, cache):
-    """Fused verify rows on a cached plan: bit-identical outputs, next states
-    and committed rollback states (the conv window, and the per-step
-    recurrent states or their deferred recomputation) to the per-op verify
-    path below."""
     (
         in_rows,
         out_rows,
@@ -1764,8 +1776,11 @@ def _qwen4_verify(plan, inputs, cache):
         hv,
         dk,
         dv,
+        in_multi,
+        out_multi,
     ) = plan
-    proj = in_rows(inputs)
+    exact = inputs.shape[1] == 1 or is_row_exact_armed()
+    proj = (in_rows if exact else in_multi)(inputs)
     steps = proj.shape[1]
     conv_start, start = cache[0], cache[1]
     deferred = (
@@ -1790,7 +1805,7 @@ def _qwen4_verify(plan, inputs, cache):
     else:
         cache.record_speculative_states(1, states, state)
     cache[1] = state
-    return out_rows(gated)
+    return (out_rows if exact else out_multi)(gated)
 
 
 def _qwen4_state_after(
@@ -2204,7 +2219,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             and cache.is_speculating
             and cache.lengths is None
             and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
-            and (length == 1 or is_row_exact_armed())
+            and (length == 1 or is_row_exact_armed() or is_verify_armed())
         ):
             plan = _qwen4_verify_plan(layer)
             # plan[2] is conv_w, which holds the layer's compute dtype.
