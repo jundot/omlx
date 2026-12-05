@@ -86,8 +86,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..custom_kernels.oqh import fast as oqh_fast
+from ..oqh.modules import OqhAffineSwitchLinear
 from .module_cache import cached_per_module
-from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
+from .moe_verify_gather import _GROUP_SIZES, _gate_up_pair_kernel, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
 from .qwen35_moe_router import (
     TOPK_HEADER,
@@ -101,6 +103,7 @@ from .qwen35_moe_router import (
 from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import quantized_linear as row_exact_linear
+from .row_exact_qmv import quantized_linears as row_exact_linears
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +125,9 @@ _TOPK_FOLD_MAX_ROWS = 3
 WINDOW_MAX_ROWS = 16
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
+# The oQh window path disables and proves itself apart from the affine one.
+_OQH_WINDOW_DISABLED = False
+_OQH_WINDOW_PROVEN = False
 
 
 def _down_rows(rows: int) -> int:
@@ -398,6 +404,32 @@ _DOWN_WINDOW_HEAD = r"""
     const auto y = y_row;
 """
 
+# The non-folded down launch for an M-row window: gate+up output rows
+# [M * TOPK, K] and the composed shared expert and gate ([M, N], [M]).
+_DOWN_WINDOW_ROWS_HEAD = r"""
+    const uint3 tid = threadgroup_position_in_grid;
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const int window_row = int(tid.y) % M;
+    const int out_row = int(tid.y) / M * RPS;
+    const int slot = int(simd_gid);
+    threadgroup T part[NPART * RPS];
+    float result[RPS];
+    const auto x_row = x + window_row * TOPK * K;
+    const auto rhs_row = rhs + window_row * TOPK;
+    const auto scores_row = scores + window_row * TOPK;
+    const auto shared_row = shared + window_row * N;
+    const auto gate_row = gate + window_row;
+    const auto y_row = y + window_row * N;
+    {
+    const auto x = x_row;
+    const auto rhs = rhs_row;
+    const auto scores = scores_row;
+    const auto shared = shared_row;
+    const auto gate = gate_row;
+    const auto y = y_row;
+"""
+
 # Gate+up with the softmax + top-k folded in, for one-token decode (M = 1)
 # and verify windows alike: threadgroup y = block * M + window_row serves row
 # window_row with the blocks above, whose first block also selects that
@@ -507,6 +539,19 @@ def _down_kernel(routed: _Format, shared: _Format | None):
         output_names=["y"],
         header=header,
         source=source,
+    )
+
+
+@cache
+def _down_window_rows_kernel(routed: _Format):
+    """The non-folded down/combine launch for every row of a verify window."""
+    tail = _DOWN_TAIL.replace("SHARED_VALUE", "shared[h]").replace("GATE_VALUE", "gate[0]")
+    return mx.fast.metal_kernel(
+        name=f"omlx_qwen35_moe_down_combine_window_rows_{_name(routed)}",
+        input_names=["shared", "gate", "x", "w", "scales", "biases", "rhs", "scores"],
+        output_names=["y"],
+        header=_COMMON + _format_header("rd", routed),
+        source=_DOWN_WINDOW_ROWS_HEAD + tail + "    }\n",
     )
 
 
@@ -642,6 +687,7 @@ class _Plan(NamedTuple):
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
+    oqh: object = None  # grouped oQh routed experts (_OqhExperts); never folded
 
 
 def _shared_formats(block, hidden: int, dtype: mx.Dtype):
@@ -682,6 +728,113 @@ def _shared_formats(block, hidden: int, dtype: mx.Dtype):
     )
 
 
+class _OqhExperts(NamedTuple):
+    """Grouped oQh routed experts: rotate, paired gate/up, activation+rotate."""
+
+    gate: object  # the module whose rotation the input takes
+    kernel: object
+    operands: tuple  # gate, up: weight, oqh_scales, oqh_biases
+    signs: mx.array
+    block: int
+    orders: dict  # rows -> arange(rows * top_k): pair p is already in launch order
+    inter: int
+    window_down_kernel: object
+    shared_ok: bool  # shared expert and gate run row-exact in a window
+
+
+def _oqh_ok(layer) -> bool:
+    return (
+        type(layer) is OqhAffineSwitchLinear
+        and layer.bits in _BITS
+        and layer.group_size in _GROUP_SIZES
+        and layer["oqh_scales"].dtype in (mx.bfloat16, mx.float16)
+        and layer["oqh_biases"].dtype == layer["oqh_scales"].dtype
+    )
+
+
+def _oqh_formats(switch_mlp):
+    """``(down format, intermediate, hidden)`` of a grouped oQh switch_mlp
+    the paired kernel serves, or None."""
+    gate, up, down = (switch_mlp.get(n) for n in ("gate_proj", "up_proj", "down_proj"))
+    if not (
+        hasattr(switch_mlp, "oqh_experts")
+        and switch_mlp._oqh_limit is None
+        and all(_oqh_ok(m) for m in (gate, up, down))
+        and gate.bits in (3, 4)
+        and (gate.bits, gate.group_size) == (up.bits, up.group_size)
+        and gate["weight"].shape == up["weight"].shape
+        and gate["oqh_scales"].dtype == up["oqh_scales"].dtype
+        and gate["oqh_scales"].dtype == down["oqh_scales"].dtype
+    ):
+        return None
+    inter = down["weight"].shape[-1] * 32 // down.bits
+    hidden = down["weight"].shape[1]
+    # The rotations act on the hidden input of gate/up and the activation of down.
+    if gate.signs.size != hidden or up.signs.size != hidden or down.signs.size != inter:
+        return None
+    gu_fmt = _mlx_format(gate, hidden, inter)
+    d_fmt = _mlx_format(down, inter, hidden)
+    # The pair kernel is the qmv_fast one, 2x2 rows per threadgroup.
+    if gu_fmt is None or d_fmt is None or not gu_fmt.fast or inter % 4:
+        return None
+    return d_fmt, inter, hidden
+
+
+def _build_oqh_plan(block, switch_mlp) -> _Plan | None:
+    """Plan for grouped oQh experts. The shared expert stays composed (the
+    paired launch reads the rotated input, the shared expert the plain one)."""
+    found = _oqh_formats(switch_mlp)
+    if found is None:
+        return None
+    d_fmt, inter, hidden = found
+    gate, up, down = (switch_mlp[n] for n in ("gate_proj", "up_proj", "down_proj"))
+    dtype, top_k = gate["oqh_scales"].dtype, block.top_k
+
+    def operands(m):
+        return tuple(_expert_view(m[k]) for k in ("weight", "oqh_scales", "oqh_biases"))
+
+    return _Plan(
+        hidden=hidden,
+        dtype=dtype,
+        top_k=top_k,
+        router_logits=_router_logits(block, hidden, dtype),
+        fold=False,
+        gate_up_kernel=None,
+        gate_up_operands=(),
+        gate_up_template=[],
+        gate_up_grid=(),
+        gate_up_output=(),
+        down_kernel=_down_kernel(d_fmt, None),
+        down_operands=operands(down),
+        down_template=[("T", dtype), ("K", inter), ("N", hidden), ("TOPK", top_k)]
+        + [("NPART", top_k)],
+        down_threadgroup=(32, top_k, 1),
+        oqh=_OqhExperts(
+            gate=gate,
+            kernel=_gate_up_pair_kernel(gate.bits, gate.group_size),
+            operands=operands(gate) + operands(up),
+            signs=down.signs,
+            block=down.block,
+            orders={},
+            inter=inter,
+            window_down_kernel=_down_window_rows_kernel(d_fmt),
+            shared_ok=_shared_formats(block, hidden, dtype) is not None,
+        ),
+    )
+
+
+def _router_logits(block, hidden: int, dtype):
+    gate = block.get("gate")
+    if (
+        type(gate) is nn.Linear
+        and "bias" not in gate
+        and gate["weight"].shape[-1] == hidden
+        and gate["weight"].dtype == dtype
+    ):
+        return router_gemv(gate["weight"])
+    return None
+
+
 def _build_plan(block) -> _Plan | None:
     """Kernels and operands for one MoE block, or None outside the layout."""
     from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
@@ -692,6 +845,8 @@ def _build_plan(block) -> _Plan | None:
     if type(switch_mlp.get("activation")) is not SwiGLU:
         return None
     gate_up = switch_mlp.get("gate_up_proj")
+    if gate_up is None:
+        return _build_oqh_plan(block, switch_mlp)
     down = switch_mlp.get("down_proj")
     if not (
         _quantized_ok(gate_up, QuantizedSwitchLinear)
@@ -716,15 +871,7 @@ def _build_plan(block) -> _Plan | None:
     )
     down_operands = tuple(_expert_view(down[k]) for k in ("weight", "scales", "biases"))
     shared = _shared_formats(block, hidden, dtype)
-    gate = block.get("gate")
-    router_logits = None
-    if (
-        type(gate) is nn.Linear
-        and "bias" not in gate
-        and gate["weight"].shape[-1] == hidden
-        and gate["weight"].dtype == dtype
-    ):
-        router_logits = router_gemv(gate["weight"])
+    router_logits = _router_logits(block, hidden, dtype)
     rows = _GATE_UP_ROWS * _GATE_UP_SIMDGROUPS
     gate_up_template = [
         ("T", dtype),
@@ -827,11 +974,45 @@ def _down(plan: _Plan, h, indices, scores, shape, shared=None, gate=None):
     )[0]
 
 
+def _oqh_activation(oqh: _OqhExperts, x, indices, top_k: int):
+    """Rotated SwiGLU of the selected oQh experts of each row of ``x`` (one
+    token, or a verify window): the composed path's rotate, gate and up
+    gathers and activation in three launches (rotate, paired gate/up,
+    activation+rotate). Every (row, expert) pair runs the one-token
+    arithmetic on its own."""
+    x = oqh.gate.rotated_input(x)
+    n = oqh.inter
+    rows = indices.size // top_k
+    order = oqh.orders.get(rows)
+    if order is None:
+        order = oqh.orders[rows] = mx.arange(rows * top_k, dtype=mx.uint32)
+        mx.eval(order)
+    pair = oqh.kernel(
+        inputs=[x, *oqh.operands, indices.reshape(-1).astype(mx.uint32), order],
+        template=[
+            ("T", x.dtype),
+            ("K", x.shape[-1]),
+            ("N", n),
+            ("TOP", top_k),
+            ("COLS", 2),
+            ("GROUPS", 2),
+        ],
+        grid=(64, rows * top_k, n // 4),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(rows * top_k, 2 * n)],
+        output_dtypes=[x.dtype],
+    )[0]
+    return oqh_fast.act_split_had(pair, oqh.signs, oqh.block)
+
+
 def routed_decode(plan: _Plan, x, indices, scores, shared=None, gate=None):
     """``(switch_mlp(x, indices) * scores[..., None]).sum(axis=-2)
     + mx.sigmoid(shared_expert_gate(x)) * shared_expert(x)`` for one token
     in two launches. ``shared`` and ``gate`` are the composed shared expert
     and gate outputs, used only when the plan does not fold them."""
+    if plan.oqh is not None:
+        h = _oqh_activation(plan.oqh, x, indices, plan.top_k)
+        return _down(plan, h, indices, scores, x.shape, shared, gate)
     h = plan.gate_up_kernel(
         inputs=[x, *plan.gate_up_operands, indices, *plan.shared_gate_up_operands],
         template=plan.gate_up_template,
@@ -902,6 +1083,37 @@ def routed_window(plan: _Plan, x, indices, scores):
     return _window_down(plan, h, indices, scores)
 
 
+def _oqh_window(block, plan: _Plan, x, indices, scores):
+    """``routed_window`` for grouped oQh experts, each row of ``x``
+    ([M, hidden]) running the one-token launches of its own routing. The
+    shared expert and its gate run per row with one-row arithmetic, then the
+    down launch combines all rows."""
+    from mlx_vlm.models.qwen3_5.language import swiglu
+
+    rows = x.shape[0]
+    mlp = block["shared_expert"]
+    gate_out, up_out = row_exact_linears((mlp["gate_proj"], mlp["up_proj"]), x)
+    shared = row_exact_linear(mlp["down_proj"], swiglu(gate_out, up_out))
+    gate = row_exact_linear(block["shared_expert_gate"], x)
+    h = _oqh_activation(plan.oqh, x, indices, plan.top_k)
+    rps = _down_rows(rows)
+    return plan.oqh.window_down_kernel(
+        inputs=[
+            shared,
+            gate,
+            h,
+            *plan.down_operands,
+            indices.reshape(-1).astype(mx.uint32),
+            scores.reshape(-1),
+        ],
+        template=plan.down_template + [("RPS", rps), ("M", rows)],
+        grid=(32, plan.down_threadgroup[1] * plan.hidden // rps * rows, 1),
+        threadgroup=plan.down_threadgroup,
+        output_shapes=[(rows, plan.hidden)],
+        output_dtypes=[plan.dtype],
+    )[0]
+
+
 def routed_window_logits(plan: _Plan, x, logits):
     """``routed_window`` on the routing of the rows' router ``logits``,
     selected inside the gate+up launch."""
@@ -916,10 +1128,9 @@ def routed_verify_window(block, x):
 
     Router gemv, gate+up (with the softmax + top-k folded in) and
     down/combine each run once for the whole window."""
-    global _WINDOW_DISABLED, _WINDOW_PROVEN
+    global _WINDOW_DISABLED, _WINDOW_PROVEN, _OQH_WINDOW_DISABLED, _OQH_WINDOW_PROVEN
     if (
-        _WINDOW_DISABLED
-        or _DISABLED
+        _DISABLED
         or x.ndim != 3
         or x.dtype not in (mx.bfloat16, mx.float16)
         or block.top_k not in TOP_KS
@@ -932,7 +1143,13 @@ def routed_verify_window(block, x):
     ):
         return None
     plan = cached_per_module(block, "_omlx_routed_decode_plan", _build_plan, depth=2)
-    if plan is None or plan.hidden != hidden or plan.dtype != x.dtype or not plan.fold:
+    if plan is None or plan.hidden != hidden or plan.dtype != x.dtype:
+        return None
+    oqh = plan.oqh is not None
+    if oqh:
+        if _OQH_WINDOW_DISABLED or not plan.oqh.shared_ok:
+            return None
+    elif _WINDOW_DISABLED or not plan.fold:
         return None
     gate = block.get("gate")
     if plan.router_logits is None and not _quantized_ok(gate, nn.QuantizedLinear):
@@ -951,19 +1168,29 @@ def routed_verify_window(block, x):
         if routing is None:
             routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
         inds, scores = routing
+        if oqh and scores.dtype != x.dtype:
+            return None
     try:
-        if folded:
+        if oqh:
+            y = _oqh_window(block, plan, x, inds, scores)
+        elif folded:
             y = (routed_decode_logits if rows == 1 else routed_window_logits)(plan, x, logits)
         elif rows == 1:
             y = routed_decode(plan, x, inds, scores)
         else:
             y = routed_window(plan, x, inds, scores)
-        if not _WINDOW_PROVEN:
+        if not (_OQH_WINDOW_PROVEN if oqh else _WINDOW_PROVEN):
             mx.eval(y)
-            _WINDOW_PROVEN = True
+            if oqh:
+                _OQH_WINDOW_PROVEN = True
+            else:
+                _WINDOW_PROVEN = True
             logger.info("Qwen MoE fused verify-window experts engaged")
     except Exception:
-        _WINDOW_DISABLED = True
+        if oqh:
+            _OQH_WINDOW_DISABLED = True
+        else:
+            _WINDOW_DISABLED = True
         logger.warning("fused verify-window experts failed; verifier fallback", exc_info=True)
         return None
     return y
