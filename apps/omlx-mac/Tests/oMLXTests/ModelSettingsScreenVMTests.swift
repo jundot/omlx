@@ -816,6 +816,43 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(object?["deepseek_v41_ced_prefill_enabled"] as? Bool, true)
     }
 
+    func testSsdNgramOffloadRowStaysLiveOnlyForStreamingEngines() async throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let vm = ModelSettingsScreenVM()
+        vm.qwen4PleSsdOffloadSupported = true
+        vm.externalEngine = "splash"
+        XCTAssertTrue(vm.externalEnginePleStreaming)
+        vm.externalEngine = "transformers"
+        XCTAssertFalse(vm.externalEnginePleStreaming)
+
+        // A GGUF runs on an external engine even when its setting picks none.
+        vm.externalEngine = ""
+        vm.model = try decoder.decode(
+            ModelDTO.self,
+            from: Data(#"{"id":"flash-next","loaded":false,"is_loading":false,"estimated_size":0,"config_model_type":"qwen4_exp","model_format":"gguf","external_engines":[{"id":"splash","label":"Splash","compatible":true,"reason":""}]}"#.utf8))
+        XCTAssertTrue(vm.externalEnginePleStreaming)
+
+        // A launcher too old for --ple-memory keeps the row locked.
+        vm.qwen4PleSsdOffloadSupported = false
+        XCTAssertFalse(vm.externalEnginePleStreaming)
+    }
+
+    func testMemoryPageSummaryHonorsTheStreamingRow() {
+        let vm = ModelSettingsScreenVM()
+        vm.qwen4PleSsdOffloadSupported = true
+        vm.externalEngine = "splash"
+        vm.ssdNgramOffload = true
+        XCTAssertEqual(vm.summary(for: .memory), "SSD N-gram Offload")
+        vm.ssdNgramOffload = false
+        XCTAssertEqual(vm.summary(for: .memory), "Off")
+
+        // Engines that ignore the table keep the whole page marked unused.
+        vm.externalEngine = "transformers"
+        vm.ssdNgramOffload = true
+        XCTAssertEqual(vm.summary(for: .memory), "Not used with external engine")
+    }
+
     func testUndoingAnEditClearsTheUnsavedState() {
         let vm = ModelSettingsScreenVM()
         vm.resetWorkingBaseline()

@@ -2663,6 +2663,12 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                     model_id,
                     exc_info=True,
                 )
+            if not qwen4_ple_ssd_offload_supported:
+                # A GGUF has no safetensors residency to estimate; Splash can
+                # stream its PLE table from the SSD instead.
+                qwen4_ple_ssd_offload_supported = (
+                    engine_pool.splash_ple_stream_supported(model_id, settings)
+                )
 
         deepseek_v41_engram_ssd_offload_supported = False
         hy4_engram_ssd_offload_supported = False

@@ -3475,6 +3475,13 @@
                 return null;
             },
 
+            // The SSD N-gram row stays live when the external engine can
+            // stream the table itself; every other engine ignores it.
+            externalEnginePleStreaming() {
+                return this.effectiveExternalEngine() === 'splash'
+                    && this.modelSettings.qwen4_ple_ssd_offload_supported === true;
+            },
+
             isA8PrefillModel(model) {
                 const type = String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_');
                 // Exact matches: only these validated families have routed-expert A8.
