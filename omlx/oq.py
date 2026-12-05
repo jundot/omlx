@@ -4533,11 +4533,13 @@ def _is_inkling2_dir(path: str | Path) -> bool:
 
 def _source_weight_files(model_path: str | Path) -> list[Path]:
     source = Path(model_path)
-    files = sorted(
-        f
-        for f in source.glob("*.safetensors")
-        if f.name not in DECISION_SIDECAR_WEIGHTS
-    )
+    index_path = source / "model.safetensors.index.json"
+    if index_path.exists():
+        with open(index_path) as f:
+            shards = {source / name for name in json.load(f)["weight_map"].values()}
+    else:
+        shards = set(source.glob("*.safetensors"))
+    files = sorted(f for f in shards if f.name not in DECISION_SIDECAR_WEIGHTS)
     if inkling2_layout.has_bundled_draft(source) and _is_inkling2_dir(source):
         files = [f for f in files if not inkling2_layout.is_draft_file(f)]
     sidecar = source / "mtp" / "model_mtp.safetensors"
