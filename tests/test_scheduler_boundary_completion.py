@@ -287,13 +287,23 @@ def _tiny_rotating_model():
     )
 
 
-def _run_through_scheduler(scheduler, tokens, marker, request_id, system_end=0):
+def _run_through_scheduler(
+    scheduler,
+    tokens,
+    marker,
+    request_id,
+    system_end=0,
+    *,
+    max_tokens=1,
+    persists=False,
+):
     """Serve one request end to end: prefix lookup, prefill, decode, store."""
     request = Request(
         request_id=request_id,
         prompt=list(tokens),
-        sampling_params=SamplingParams(max_tokens=1, temperature=0),
+        sampling_params=SamplingParams(max_tokens=max_tokens, temperature=0),
     )
+    request.generation_prompt_persists = persists
     scheduler.add_request(request)
     request.generation_prompt_start = marker
     request.system_prefix_end = system_end
@@ -851,4 +861,151 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
         assert cached.num_output_tokens == 2
     finally:
         release.set()
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize(
+    "kind,split,chunked",
+    [
+        ("gdn", False, False),
+        ("gdn", True, True),
+        ("rotating", False, True),
+    ],
+)
+def test_repeated_prompt_keeps_displaced_tail_after_boundary_crossing(
+    mock_tokenizer, tmp_path, monkeypatch, kind, split, chunked
+):
+    """When decode crosses a block boundary, one-off and linear turns pay no
+    extra tail storage, while a repeated prompt promotes its displaced off-grid
+    prompt tail to a shared tail and reuses it on subsequent repeats (#5961)."""
+    mx.random.seed(7)
+    if kind == "gdn":
+        model = _tiny_hybrid_model()
+        layer_types = ["ArraysCache", "KVCache"]
+    else:
+        model = _tiny_rotating_model()
+        layer_types = ["RotatingKVCache", "KVCache"]
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(
+            paged_cache_block_size=4,
+            prefill_step_size=4,
+            gdn_ssd_split_enabled=split,
+            chunked_prefill=chunked,
+        ),
+    )
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=128, initial_blocks=128, model_name="tiny"
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "cache",
+        max_size_bytes=16 * 1024**2,
+        expected_model_name="tiny",
+        expected_num_layers=2,
+        expected_block_size=4,
+        expected_layer_cache_types=layer_types,
+        gdn_ssd_split_enabled=split,
+    )
+    boundary = BoundarySnapshotSSDStore(tmp_path / "cache")
+    prefix = BlockAwarePrefixCache(
+        model=model,
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=split,
+    )
+    prefix.set_gdn_checkpoint_loader(boundary.load_file)
+    scheduler.paged_cache_manager = paged
+    scheduler.paged_ssd_cache_manager = ssd
+    scheduler._boundary_snapshot_store = boundary
+    scheduler.block_aware_cache = prefix
+    monkeypatch.setattr(Scheduler, "_JUNCTION_MIN_TOKENS", 2)
+
+    try:
+        # 1. One-off prompt and linear multi-turn chat crossing block 12:
+        #    neither should write an extra shared tail.
+        linear_p1 = list(range(1, 12))
+        r_lin1 = _run_through_scheduler(
+            scheduler, linear_p1, 10, "lin-1", max_tokens=3, persists=True
+        )
+        assert r_lin1.cached_tokens == 0
+        assert not paged._shared_tails
+
+        linear_p2 = linear_p1 + list(r_lin1.output_token_ids) + [28, 29]
+        r_lin2 = _run_through_scheduler(
+            scheduler,
+            linear_p2,
+            len(linear_p2) - 1,
+            "lin-2",
+            max_tokens=3,
+            persists=True,
+        )
+        assert r_lin2.cached_tokens == 12
+        assert not paged._shared_tails
+
+        # 2. Identical prompt repeated across boundary crossings (#5961):
+        #    1st pass crosses block 12 and records the displaced tail at 10;
+        #    2nd pass proves repetition and promotes tail 10 to shared;
+        #    3rd and 4th passes hit tail 10 and match cold forward exactly.
+        prompt = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        r1 = _run_through_scheduler(
+            scheduler, prompt, 10, "rep-1", max_tokens=3, persists=True
+        )
+        assert r1.cached_tokens == 0
+        assert not paged._shared_tails
+
+        r2 = _run_through_scheduler(
+            scheduler, prompt, 10, "rep-2", max_tokens=3, persists=True
+        )
+        assert r2.cached_tokens == 8
+        assert len(paged._shared_tails) == 1
+
+        r3 = _run_through_scheduler(
+            scheduler, prompt, 10, "rep-3", max_tokens=3, persists=True
+        )
+        assert r3.cached_tokens == 10
+        assert r3.output_token_ids == r1.output_token_ids
+
+        r4 = _run_through_scheduler(
+            scheduler, prompt, 10, "rep-4", max_tokens=3, persists=True
+        )
+        assert r4.cached_tokens == 10
+        assert r4.output_token_ids == r1.output_token_ids
+        _assert_restored_matches_cold(model, scheduler, prefix, prompt, 10)
+
+        # 3. Interleaved workload (6 distinct one-off prompts exceed
+        #    _cache_probe_seqs maxlen=4): none of the one-offs add shared
+        #    tails, yet the interleaved repeated raw prompt (marker=0) still
+        #    promotes its displaced tail on its 2nd pass and hits on its 3rd.
+        shared_before = len(paged._shared_tails)
+        raw_prompt = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        _run_through_scheduler(
+            scheduler, raw_prompt, 0, "raw-1", max_tokens=3, persists=True
+        )
+        assert len(paged._shared_tails) == shared_before
+
+        for idx in range(6):
+            one_off = [20 + (idx % 10)] + list(range(idx + 1, idx + 11))
+            _run_through_scheduler(
+                scheduler,
+                one_off,
+                10,
+                f"oneoff-{idx}",
+                max_tokens=3,
+                persists=True,
+            )
+        assert len(paged._shared_tails) == shared_before
+
+        raw2 = _run_through_scheduler(
+            scheduler, raw_prompt, 0, "raw-2", max_tokens=3, persists=True
+        )
+        assert raw2.cached_tokens == 8
+        assert len(paged._shared_tails) == shared_before + 1
+
+        raw3 = _run_through_scheduler(
+            scheduler, raw_prompt, 0, "raw-3", max_tokens=3, persists=True
+        )
+        assert raw3.cached_tokens == 10
+        _assert_restored_matches_cold(model, scheduler, prefix, raw_prompt, 10)
+    finally:
         scheduler.shutdown()
