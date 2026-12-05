@@ -1046,6 +1046,7 @@ def contiguous_causal_gathered_qsa_decode(
     indexer_head_dim: int,
     compress_ratio: int,
     token_budget: int,
+    head_scores: mx.array | None = None,
 ) -> mx.array:
     """Run exact batch-one QSA decode over only the selected K/V rows.
 
@@ -1090,20 +1091,21 @@ def contiguous_causal_gathered_qsa_decode(
     if pooled_index_keys.shape != (1, max_blocks, indexer_head_dim):
         raise ValueError("QSA decode pooled index-key cache has the wrong shape")
 
-    block_scores = _native_indexer_scores(
-        index_queries,
-        pooled_index_keys,
-        head_dim=indexer_head_dim,
-        compress_ratio=compress_ratio,
-        mask_q_offset=key_tokens - 1,
-    )
-    selected_tokens = None
-    if block_scores is None:
-        head_scores = _portable_indexer_head_scores(
+    block_scores = None
+    if head_scores is None:
+        block_scores = _native_indexer_scores(
             index_queries,
             pooled_index_keys,
-            indexer_head_dim,
+            head_dim=indexer_head_dim,
+            compress_ratio=compress_ratio,
+            mask_q_offset=key_tokens - 1,
         )
+    selected_tokens = None
+    if block_scores is None:
+        if head_scores is None:
+            head_scores = _portable_indexer_head_scores(
+                index_queries, pooled_index_keys, indexer_head_dim
+            )
         if index_queries.shape[1] < _NATIVE_TOPK_MIN_ROWS:
             # The argpartition path below, in one launch (same sorted tokens).
             selected_tokens = decode_block_selection_tokens(
