@@ -219,6 +219,7 @@ def indexer_scores_nax(
     pool_len: int,
     ratio: int,
     rounded: bool = False,
+    out_dtype: mx.Dtype = mx.bfloat16,
 ) -> Optional[mx.array]:
     """Masked head-summed indexer scores on the tensor units.
 
@@ -226,9 +227,9 @@ def indexer_scores_nax(
     scaled, all bf16 (fp32 weights with ``rounded``). Query row ``s`` sits at
     absolute position ``before + s``; pooled key ``p`` is visible to it iff
     ``p < pool_len`` and ``(p + 1) * ratio - 1 <= before + s``. Returns
-    [S, P] bf16 with masked entries set to bf16(-1e30), or with ``rounded``
-    the fp32 value of the bf16-rounded score and -inf; None for unsupported
-    inputs.
+    [S, P] bf16 with masked entries set to bf16(-1e30) (``out_dtype=float32``:
+    the unrounded fp32 score and -1e30), or with ``rounded`` the fp32 value
+    of the bf16-rounded score and -inf; None for unsupported inputs.
     """
     if (
         q.ndim != 3
@@ -240,6 +241,7 @@ def indexer_scores_nax(
         or q.dtype != mx.bfloat16
         or pool_keys.dtype != mx.bfloat16
         or weights.dtype != (mx.float32 if rounded else mx.bfloat16)
+        or out_dtype not in (mx.bfloat16, mx.float32)
         or ratio < 1
     ):
         return None
@@ -250,11 +252,12 @@ def indexer_scores_nax(
     params = mx.array([S, P, int(before), int(pool_len), int(ratio), H], dtype=mx.int32)
     tg_x = (P + 32 * _WN - 1) // (32 * _WN)
     tg_y = (S + 32 * _WM - 1) // (32 * _WM)
+    out_dtype = mx.float32 if rounded else out_dtype
     return _kernel()(
         inputs=[q, pool_keys, weights, params],
         template=[
             ("T", mx.bfloat16),
-            ("O", mx.float32 if rounded else mx.bfloat16),
+            ("O", out_dtype),
             ("ROUNDED", rounded),
             ("WM", _WM),
             ("WN", _WN),
@@ -262,5 +265,5 @@ def indexer_scores_nax(
         grid=(tg_x * _WM * _WN * 32, tg_y, 1),
         threadgroup=(_WM * _WN * 32, 1, 1),
         output_shapes=[(S, P)],
-        output_dtypes=[mx.float32 if rounded else mx.bfloat16],
+        output_dtypes=[out_dtype],
     )[0]

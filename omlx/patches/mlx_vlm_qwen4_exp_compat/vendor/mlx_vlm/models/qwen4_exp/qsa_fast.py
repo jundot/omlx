@@ -16,6 +16,11 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
+from omlx.patches.glm_moe_dsa.indexer_nax import (
+    indexer_scores_nax,
+    nax_indexer_available,
+)
+
 from . import qsa_nax
 
 IndexKeyNorm = Callable[[mx.array], mx.array]
@@ -1562,6 +1567,46 @@ def _native_indexer_scores(
         return None
 
 
+def _nax_indexer_scores(
+    queries: mx.array,
+    pooled_keys: mx.array,
+    *,
+    compress_ratio: int,
+    mask_q_offset: int,
+) -> mx.array | None:
+    """Prefill block scores on the tensor units, or None off NAX.
+
+    Takes the rows the native kernel would (``_NATIVE_SCORE_MIN_ROWS`` and up).
+    Head-summed ReLU scores without the ``1/sqrt(128)`` scale (they only rank
+    blocks), fp32 ``[1, M, N]``, masked blocks -1e30. Only the fp32 summation
+    order of each 128-wide dot product differs from the native kernel.
+    """
+    if (
+        not nax_indexer_available()
+        or queries.ndim != 4
+        or queries.shape[1] < _NATIVE_SCORE_MIN_ROWS
+        or queries.shape[0] != 1
+        or queries.shape[-1] != 128
+        or pooled_keys.ndim != 3
+        or pooled_keys.shape[0] != 1
+        or queries.dtype != mx.bfloat16
+        or pooled_keys.dtype != mx.bfloat16
+    ):
+        return None
+    q = mx.contiguous(queries[0])
+    weights = mx.ones(q.shape[:2], dtype=mx.bfloat16)
+    scores = indexer_scores_nax(
+        q,
+        pooled_keys[0],
+        weights,
+        mask_q_offset,
+        pooled_keys.shape[1],
+        compress_ratio,
+        out_dtype=mx.float32,
+    )
+    return None if scores is None else scores[None]
+
+
 def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
     """Use Qwen's exact FP32 top-k ABI or fail closed to argpartition."""
 
@@ -2017,13 +2062,20 @@ def contiguous_causal_gathered_qsa(
 
         if max_blocks:
             chunk_index_queries = index_queries[:, start:stop]
-            block_scores = _native_indexer_scores(
+            block_scores = _nax_indexer_scores(
                 chunk_index_queries,
                 pooled,
-                head_dim=indexer_head_dim,
                 compress_ratio=ratio,
                 mask_q_offset=query_start + start,
             )
+            if block_scores is None:
+                block_scores = _native_indexer_scores(
+                    chunk_index_queries,
+                    pooled,
+                    head_dim=indexer_head_dim,
+                    compress_ratio=ratio,
+                    mask_q_offset=query_start + start,
+                )
             if block_scores is None:
                 block_scores = _portable_indexer_scores(
                     chunk_index_queries,
