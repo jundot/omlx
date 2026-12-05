@@ -41,6 +41,21 @@ logger = logging.getLogger(__name__)
 _FP16_MAX = 65504.0
 
 
+_upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
+
+
+def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
+    dflash = params.get("dflash_config") or {}
+    ids = dflash.get("target_layer_ids") or params.get("target_layer_ids")
+    if "num_target_layers" not in params and ids:
+        params = {**params, "num_target_layers": max(ids) + 1}
+    return _upstream_dflash2_from_dict(cls, params)
+
+
+# mlx-vlm: DFlash2Config.from_dict lacks DFlashConfig's num_target_layers fallback.
+DFlash2Config.from_dict = classmethod(_dflash2_from_dict)
+
+
 def resolve_block_size(
     model: nn.Module, requested: int | None, max_rows: int | None = None
 ) -> int:
@@ -271,7 +286,9 @@ def load_dflash_drafter(
             quant_group_size,
         )
     apply_partial_rope(model, config)
-    mask_path = local / "mask_embedding.pt"
+    mask_path = local / "mask_embedding.safetensors"
+    if not mask_path.is_file():
+        mask_path = local / "mask_embedding.pt"
     mask_embedding = (
         load_mask_embedding(mask_path, int(config["hidden_size"]))
         if mask_path.is_file()

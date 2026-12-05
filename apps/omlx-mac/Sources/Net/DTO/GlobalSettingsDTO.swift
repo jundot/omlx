@@ -212,12 +212,50 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let splashSsdCacheGb: Double?
         let splashAnePrefill: Bool?
         let splashMaxConcurrentRequests: Int?
+        let transformersEngineEnabled: Bool?
+        let latestTransformersEnabled: Bool?
     }
 
     /// Read-only `external_engines` block: the launcher each external engine
     /// would run on this Mac, and the models it serves now.
     struct ExternalEnginesStatus: Codable, Equatable, Sendable {
         let splash: SplashStatus?
+        let transformers: TransformersStatus?
+    }
+
+    struct TransformersStatus: Codable, Equatable, Sendable {
+        let torchVersion: String?
+        let restartRequired: Bool
+        let runtime: TorchRuntime
+        let latest: LatestTransformers
+
+        struct TorchRuntime: Codable, Equatable, Sendable {
+            let state: String
+            let version: String
+            let downloadBytes: Int
+            let downloadedBytes: Int
+            let sizeBytes: Int?
+            let error: String?
+            let active: Bool
+        }
+
+        struct LatestTransformers: Codable, Equatable, Sendable {
+            let state: String
+            let version: String?
+            let packages: [String]
+            let downloadBytes: Int
+            let downloadedBytes: Int
+            let error: String
+            let bundledVersion: String?
+            let activeVersion: String?
+            let failure: String
+            let restartRequired: Bool
+        }
+    }
+
+    struct LatestTransformersOnPyPI: Codable, Equatable, Sendable {
+        let version: String
+        let newer: Bool
     }
 
     struct SplashStatus: Codable, Equatable, Sendable {
@@ -338,6 +376,8 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var splashSsdCacheGb: PatchOptionalInt? = nil
     var splashAnePrefill: Bool? = nil
     var splashMaxConcurrentRequests: PatchOptionalInt? = nil
+    var transformersEngineEnabled: Bool? = nil
+    var latestTransformersEnabled: Bool? = nil
 
     /// Path to an MCP server config file. Empty string clears the field on
     /// the server (`global_settings.mcp.config_path = None`). Shared across

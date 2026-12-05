@@ -46,7 +46,7 @@ WINDOW = 12
 BLOCK = 4
 
 
-def _tiny_config(**overrides):
+def _tiny_params(**overrides):
     params = {
         "model_type": "qwen3",
         "hidden_size": HIDDEN,
@@ -74,7 +74,18 @@ def _tiny_config(**overrides):
         },
     }
     params.update(overrides)
-    return DFlash2Config.from_dict(params)
+    return params
+
+
+def _tiny_config(**overrides):
+    return DFlash2Config.from_dict(_tiny_params(**overrides))
+
+
+def test_dflash2_num_target_layers_derives_from_target_ids():
+    params = _tiny_params()
+    del params["num_target_layers"]
+    params["dflash_config"]["target_layer_ids"] = [30, 33, 40]
+    assert DFlash2Config.from_dict(params).num_target_layers == 41
 
 
 def _tiny_target():
@@ -481,6 +492,23 @@ def test_prefix_hit_restores_context_kept_from_finished_request():
     assert restored_drafts == _draft_one(reference, 9, rows(11, 12), 7)
 
 
+def test_prefix_hit_restores_context_kept_quantized():
+    context = mx.random.normal((1, 10, 64))
+    tokens = list(range(50, 70))
+    drafter = _tiny_drafter()
+    drafter.bind_uid("a", 1)
+    row = drafter._row(1)
+    row.history, row.history_end = [context], 10
+    drafter.release_request("a", tokens)
+
+    assert drafter.prepare_request("b", tokens, 9) == 9
+    restored, _ = drafter._request_restored["b"]
+    expected = mx.dequantize(
+        *mx.quantize(context, group_size=64, bits=4), group_size=64, bits=4
+    )
+    assert mx.array_equal(restored, expected[:, :9]).item()
+
+
 def test_finished_request_keeps_context_at_its_fed_end():
     """Rows queued while the batch decodes without drafting are not part of
     the kept context, so its end is the last fed position."""
@@ -775,6 +803,15 @@ def test_mimo_mask_embedding_loads_for_another_thread(tmp_path):
         mask = executor.submit(variants.load_mask_embedding, path, HIDDEN).result()
     assert mask.dtype == mx.bfloat16
     assert (mask.astype(mx.float32) + 1).tolist() == (values + 1).tolist()
+
+
+def test_mask_embedding_loads_from_safetensors(tmp_path):
+    values = mx.arange(HIDDEN, dtype=mx.float32).reshape(1, HIDDEN)
+    path = tmp_path / "mask_embedding.safetensors"
+    mx.save_safetensors(str(path), {"mask_embedding": values})
+    mask = variants.load_mask_embedding(path, HIDDEN)
+    assert mask.dtype == mx.bfloat16
+    assert mask.tolist() == values.reshape(HIDDEN).tolist()
 
 
 def test_prefill_capture_accepts_bound_prefill_of_the_model():

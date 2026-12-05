@@ -87,6 +87,19 @@ def test_fp8_blocks_repack_to_mxfp8_bit_exact():
     assert ok.item()
 
 
+def test_fp8_block_scales_map_every_power_of_two_to_its_e8m0_code():
+    exponents = np.arange(-127, 128)
+    block_scales = np.ldexp(np.float32(1), exponents).astype(np.float32)[None, :]
+    _, scales, ok = repack(
+        mx.zeros((128, 128 * exponents.size), dtype=mx.uint8), mx.array(block_scales)
+    )
+    assert ok.item()
+    np.testing.assert_array_equal(np.array(scales)[0, ::4], exponents + 127)
+    for bad in (0.0, -0.25, np.inf):
+        _, _, ok = repack(mx.zeros((128, 128), dtype=mx.uint8), mx.full((1, 1), bad))
+        assert not ok.item(), bad
+
+
 def test_convert_shard_layout_and_scale_rejection():
     experts = "model.layers.1.block_sparse_moe.experts"
     query = "model.layers.0.self_attn.linear_q_down_proj.weight"

@@ -28,6 +28,8 @@ from typing import Any
 
 import mlx.core as mx
 
+from ..model_settings import is_qwen4_exp_model_type
+
 PACKED_MASK = object()
 
 # Fewer rows take mlx's matrix-vector projection kernels (and model decode
@@ -296,6 +298,7 @@ _VLM_FAMILIES = {
     "qwen3_5": _qwen3_5_mixers,
     "qwen3_5_moe": _qwen3_5_mixers,
     "qwen4_exp": _qwen4_exp_mixers,
+    "qwen4_moe": _qwen4_exp_mixers,
     "glm5_next": _glm5_next_mixers,
     "deepseek_v41": _deepseek_v41_mixers,
     "inkling2": _inkling2_mixers,
@@ -420,8 +423,7 @@ def run_packed_prefill(
         position_ids = _position_ids(model, batch)
         if position_ids is not None:
             kwargs["position_ids"] = position_ids
-        if model.model_type in (
-            "qwen4_exp",
+        if is_qwen4_exp_model_type(model.model_type) or model.model_type in (
             "deepseek_v41",
             "inkling2",
             "inkling2_loop",

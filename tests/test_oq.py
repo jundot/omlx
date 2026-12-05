@@ -7228,7 +7228,9 @@ class TestMeasureSensitivityQuantizedVlm:
         assert vlm_load.call_args.kwargs["lazy"] is True
         assert vlm_load.call_args.kwargs["trust_remote_code"] is True
         assert vlm_load.call_args.kwargs["strict"] is False
-        tokenizer_load.assert_called_once_with(Path("/fake/minimax-proxy"))
+        tokenizer_load.assert_called_once_with(
+            Path("/fake/minimax-proxy"), {"trust_remote_code": True}
+        )
         lm_load.assert_not_called()
 
 
@@ -7941,7 +7943,10 @@ class TestTextOnlyMultimodalMetadata:
     def test_multimodal_keeps_processor_sidecars(self, tmp_path):
         from omlx.oq import _copy_model_sidecars
 
-        src = self._make_source(tmp_path)
+        src = self._make_source(
+            tmp_path,
+            **{"tiktoken.model": "", "video_preprocessor_config.json": "{}"},
+        )
         out = tmp_path / "out"
         out.mkdir()
 
@@ -7949,6 +7954,8 @@ class TestTextOnlyMultimodalMetadata:
 
         assert (out / "preprocessor_config.json").exists()
         assert (out / "processor_config.json").exists()
+        assert (out / "video_preprocessor_config.json").exists()
+        assert (out / "tiktoken.model").exists()
 
     @pytest.mark.skipif(
         not hasattr(os, "chflags"), reason="file flags are a BSD/macOS feature"

@@ -15,6 +15,7 @@ from .thinking import extract_thinking
 _NATIVE_REASONING_MODEL_TYPES = {
     "minimax_m3",
     "minimax_m3_vl",
+    "qwen4_moe",
     # Inkling's chat template renders history reasoning_content back into
     # <|content_thinking|> blocks.
     "inkling",

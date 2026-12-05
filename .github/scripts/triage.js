@@ -43,9 +43,15 @@ const TLDR_GRACE_MS = 5 * 60 * 1000;
 const TLDR_LABEL = 'needs-tldr';
 const TLDR_BOX = 'I wrote the TL;DR myself. No AI wrote or edited it.';
 const TLDR_CLOSE_TAIL =
-  `Fix the description with the [PR template](${TEMPLATE_URL}) and this PR reopens automatically. ` +
-  'Do not force-push the branch while the PR is closed, since GitHub then refuses to reopen it. ' +
-  'The TL;DR and the tick must come from the author, not from an AI. See #5646.';
+  `Fix the description with the [PR template](${TEMPLATE_URL}) and this PR reopens automatically ` +
+  "(GitHub can't reopen it if you force-push the branch while it's closed). " +
+  'The TL;DR and the tick must come from you, not from an AI. See #5646.';
+const GITHUB_OPEN_PR_LIMIT = 10;
+const ENTERS_REVIEW_ACTIONS = new Set(['opened', 'reopened', 'ready_for_review']);
+const prLimitMessage = (others) =>
+  `This PR has been moved to draft because you already have ${others} other PRs open for review here, ` +
+  `and the limit is ${GITHUB_OPEN_PR_LIMIT}. Drafts aren't reviewed.\n\n` +
+  `Mark it ready for review once you have fewer than ${GITHUB_OPEN_PR_LIMIT} open for review.`;
 const CHECKLIST_BOXES = [
   ['CONTRIBUTING.md', '"I read CONTRIBUTING.md"'],
   ['I understand every change', '"I understand every change in this PR and can explain it in review"'],
@@ -91,11 +97,14 @@ query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       id number state isDraft body createdAt authorAssociation
-      author { __typename }
+      author { __typename login }
       labels(first: 20) { nodes { name } }
     }
   }
 }`;
+
+const OPEN_PRS_BY_AUTHOR_QUERY =
+  'query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on PullRequest { number } } } }';
 
 const DRAFT_MUTATION =
   'mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } } }';
@@ -111,11 +120,11 @@ function tldrText(body) {
   return match ? match[1].trim() : '';
 }
 
-function tldrProblem(body) {
-  const box = ticked(body, TLDR_BOX) ? null : `the box "${TLDR_BOX}" is not ticked`;
-  if (tldrText(body)) return box;
-  if (!box) return 'the TL;DR section at the top of the description is missing or empty';
-  return `the TL;DR section is missing or empty and ${box}`;
+function tldrMissing(body) {
+  const missing = [];
+  if (!tldrText(body)) missing.push('a TL;DR at the top');
+  if (!ticked(body, TLDR_BOX)) missing.push(`a tick in the box "${TLDR_BOX}"`);
+  return missing;
 }
 
 module.exports = async ({ github, context, core }) => {
@@ -206,11 +215,12 @@ module.exports = async ({ github, context, core }) => {
     if (skipped(pr)) return;
     const body = pr.body.replace(/\r\n/g, '\n');
 
-    const problem = tldrProblem(body);
-    if (problem) {
+    const missing = tldrMissing(body);
+    if (missing.length) {
       if (pr.state !== 'OPEN') return;
-      await scheduledWrite('close PR (TL;DR)', `close PR #${pr.number}: ${problem}`, async () => {
-        await comment(pr.number, `Closing this PR because ${problem}. ${TLDR_CLOSE_TAIL}`);
+      await scheduledWrite('close PR (TL;DR)', `close PR #${pr.number}: missing ${missing.join(', ')}`, async () => {
+        const list = missing.map((item) => `- ${item}`).join('\n');
+        await comment(pr.number, `Closing this PR because its description is missing:\n\n${list}\n\n${TLDR_CLOSE_TAIL}`);
         await addLabel(pr.number, TLDR_LABEL);
         await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'closed' });
       });
@@ -226,15 +236,29 @@ module.exports = async ({ github, context, core }) => {
       return;
     }
 
+    if (pr.isDraft) return;
     const boxes = CHECKLIST_BOXES.filter(([phrase]) => !ticked(body, phrase)).map(([, name]) => name);
-    if (pr.isDraft || boxes.length === 0) return;
-    await scheduledWrite('draft PR (checklist)', `move PR #${pr.number} to draft (checklist)`, async () => {
+    if (boxes.length) {
+      await scheduledWrite('draft PR (checklist)', `move PR #${pr.number} to draft (checklist)`, async () => {
+        await github.graphql(DRAFT_MUTATION, { id: pr.id });
+        await comment(
+          pr.number,
+          `This PR has been moved to draft because ${boxes.join(' and ')} ${boxes.length > 1 ? 'are' : 'is'} ` +
+            'not ticked in the checklist. Tick the missing boxes yourself, then mark the PR ready for review.',
+        );
+      });
+      return;
+    }
+
+    const reopenedForTldr = pr.state === 'CLOSED';
+    if (!reopenedForTldr && !ENTERS_REVIEW_ACTIONS.has(context.payload.action)) return;
+    const q = `repo:${owner}/${repo} is:pr is:open draft:false author:${pr.author.login}`;
+    const { nodes } = (await github.graphql(OPEN_PRS_BY_AUTHOR_QUERY, { q })).search;
+    const others = nodes.filter((n) => n.number !== pr.number).length;
+    if (others < GITHUB_OPEN_PR_LIMIT) return;
+    await scheduledWrite('draft PR (limit)', `move PR #${pr.number} to draft (${others} others open for review)`, async () => {
       await github.graphql(DRAFT_MUTATION, { id: pr.id });
-      await comment(
-        pr.number,
-        `This PR has been moved to draft because ${boxes.join(' and ')} ${boxes.length > 1 ? 'are' : 'is'} ` +
-          'not ticked in the checklist. Tick the missing boxes yourself, then mark the PR ready for review.',
-      );
+      await comment(pr.number, prLimitMessage(others));
     });
   }
 

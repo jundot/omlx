@@ -1177,6 +1177,9 @@ class TestServeCommandFunctions:
             memory_guard_tier="balanced", prefill_memory_guard=True
         )
         settings.mcp = SimpleNamespace(config_path=None)
+        settings.integrations = SimpleNamespace(
+            transformers_engine_enabled=False, latest_transformers_enabled=False
+        )
         settings.cache = SimpleNamespace(
             enabled=False,
             ane_compile_cache=False,

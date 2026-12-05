@@ -939,6 +939,33 @@ class TestOutputParserFactory:
         assert final.tool_calls == [{"name": "lookup", "arguments": '{"query":"mlx"}'}]
         assert final.finish_reason == "tool_calls"
 
+    def test_minimax_m3_parser_flags_a_call_it_cannot_parse(self, monkeypatch):
+        module = types.ModuleType("mlx_vlm.tools.parsers.minimax_m3")
+
+        def parse_tool_call(text):
+            raise ValueError("MiniMax M3 tool invocation has invalid tag")
+
+        module.parse_tool_call = parse_tool_call
+        monkeypatch.setitem(sys.modules, "mlx_vlm.tools.parsers.minimax_m3", module)
+        ns = "]<]minimax[>["
+        tokenizer = CohereTokenizer(
+            {
+                1: "Let me validate the policy.",
+                2: f'{ns}<tool_call>{ns}<invoke name="validate">{ns}</invoke>'
+                f"{ns}</tool_call>",
+            }
+        )
+        factory = detect_output_parser(
+            "MiniMax-M3-4bit",
+            tokenizer,
+            {"model_type": "minimax_m3_vl"},
+        )
+        session = factory.create_session(tokenizer)
+        for token_id in (1, 2):
+            session.process_token(token_id)
+
+        assert session.finalize().tool_call_failed
+
     @pytest.mark.parametrize(
         "key", ["ec2:ResourceTag/lab:managed", "/index.html", "Order Date"]
     )

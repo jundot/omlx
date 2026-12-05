@@ -24,7 +24,10 @@ from statistics import median
 from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+import numpy as np
+
 from omlx.prefill_progress import get_prefill_tracker
+from omlx.utils.sampling import fused_topk_logprobs
 
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
@@ -1775,6 +1778,12 @@ def _accept_lp_for(sampler, lp):
         apply_top_p_top_k,
     )
 
+    fused_density = getattr(sampler, "_mtp_sampling_density", None)
+    if callable(fused_density):
+        top_k = int(getattr(sampler, "top_k", 0) or 0)
+        if 0 < top_k < lp.shape[-1]:
+            return fused_density(lp)
+
     temp = float(getattr(sampler, "temp", 0.0) or 0.0)
     if temp == 0.0:
         # Greedy / unknown sampler — raw lp is the acceptance distribution.
@@ -1817,15 +1826,9 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
     """
     import mlx.core as mx
 
-    from omlx.utils.sampling import top_k_indices
-
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids = top_k_indices(lp, top_k)
-    vals = mx.take_along_axis(lp, ids, axis=-1).astype(mx.float32)
-    order = mx.argsort(-vals, axis=-1)
-    vals = mx.take_along_axis(vals, order, axis=-1)
-    ids = mx.take_along_axis(ids, order, axis=-1)
+    ids, vals = fused_topk_logprobs(lp, top_k, normalize=False)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
@@ -1845,15 +1848,86 @@ _COARSE_HEAD_GROUP = 128
 _COARSE_CANDIDATES = 64
 _COARSE_MIN_VOCAB = 65536
 _COARSE_HEADS: Dict[int, Any] = {}
+_DENSE_RESCORE_KERNEL: Any = None
+
+
+def _leading_row_view(weight: Any) -> Any:
+    """Return ``weight[:1]`` if it aliases ``weight`` at offset 0, else None."""
+    import mlx.core as mx
+
+    view = weight[:1]
+    mx.eval(view)
+    whole_u16 = weight.view(mx.uint16)
+    first_u16 = view.view(mx.uint16)
+    whole_mv, first_mv = memoryview(whole_u16), memoryview(first_u16)
+    if (
+        whole_mv.c_contiguous
+        and first_mv.c_contiguous
+        and np.frombuffer(first_mv, dtype=np.uint8).ctypes.data
+        == np.frombuffer(whole_mv, dtype=np.uint8).ctypes.data
+    ):
+        return view
+    return None
+
+
+def _dense_rescore(h_row: Any, head: Any, ids: Any, w_view: Any) -> Any:
+    """Exact dot products for selected dense lm_head rows without binding the full matrix."""
+    import mlx.core as mx
+
+    global _DENSE_RESCORE_KERNEL
+    flat_ids = ids.reshape(-1)
+    if (
+        w_view is None
+        or head.weight.shape[1] % 128 != 0
+        or h_row.shape[0] != 1
+        or mx.default_device() != mx.gpu
+    ):
+        return (h_row @ head.weight[flat_ids].T).astype(mx.float32)
+    if _DENSE_RESCORE_KERNEL is None:
+        _DENSE_RESCORE_KERNEL = mx.fast.metal_kernel(
+            name="omlx_mtp_dense_lm_head_rescore",
+            input_names=["h", "w", "ids"],
+            output_names=["out"],
+            source="""
+                const uint row = threadgroup_position_in_grid.y;
+                const uint lane = thread_index_in_simdgroup;
+                const size_t vocab_row = size_t(ids[row]);
+                const device T* wr = w + vocab_row * size_t(K);
+                float acc = 0.0f;
+                for (int j = int(lane) * 4; j < K; j += 128) {
+                  acc += float(h[j]) * float(wr[j]);
+                  acc += float(h[j + 1]) * float(wr[j + 1]);
+                  acc += float(h[j + 2]) * float(wr[j + 2]);
+                  acc += float(h[j + 3]) * float(wr[j + 3]);
+                }
+                acc = simd_sum(acc);
+                if (lane == 0) {
+                  out[row] = float(static_cast<T>(acc));
+                }
+            """,
+        )
+    k = int(head.weight.shape[1])
+    m = int(flat_ids.shape[0])
+    dtype = head.weight.dtype
+    h_in = h_row if h_row.dtype == dtype else h_row.astype(dtype)
+    return _DENSE_RESCORE_KERNEL(
+        inputs=[h_in, w_view, flat_ids],
+        template=[("T", dtype), ("K", k)],
+        grid=(32, m, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, m)],
+        output_dtypes=[mx.float32],
+    )[0]
 
 
 class _CoarseDraftHead:
     """MTP chain head that rescores a few coarse candidates per step."""
 
-    def __init__(self, lang, mtp, coarse):
+    def __init__(self, lang, mtp, coarse, w_view=None):
         self.lang = lang
         self.mtp = mtp
         self.coarse = coarse
+        self._w_view = w_view
 
     def hidden(self, hidden_states, tokens, cache):
         """The head's ``(logits source, chain hidden)``.
@@ -1863,6 +1937,28 @@ class _CoarseDraftHead:
         out = self.mtp(hidden_states, tokens, self.lang.model.embed_tokens, cache)
         return out if isinstance(out, tuple) else (out, out)
 
+    def _candidate_logits(self, h):
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        from omlx.utils.sampling import top_k_indices
+
+        head = self.lang.lm_head
+        h_row = h[:, -1, :]
+        approx = self.coarse(h_row).astype(mx.float32)
+        ids = top_k_indices(approx, _COARSE_CANDIDATES)
+        if type(head) is nn.Linear:
+            exact = _dense_rescore(h_row, head, ids, self._w_view)
+        else:
+            exact = mx.quantized_matmul(
+                h_row,
+                *_head_rows(head, ids.reshape(-1)),
+                transpose=True,
+                group_size=head.group_size,
+                bits=head.bits,
+            ).astype(mx.float32)
+        return ids, exact
+
     def candidates(self, h):
         """Vocab ids ``(1, M)`` and their log-probabilities for hidden ``h``.
 
@@ -1871,20 +1967,16 @@ class _CoarseDraftHead:
         """
         import mlx.core as mx
 
-        from omlx.utils.sampling import top_k_indices
-
-        head = self.lang.lm_head
-        approx = self.coarse(h[:, -1, :]).astype(mx.float32)
-        ids = top_k_indices(approx, _COARSE_CANDIDATES)
-        exact = mx.quantized_matmul(
-            h[:, -1, :],
-            *_head_rows(head, ids.reshape(-1)),
-            transpose=True,
-            group_size=head.group_size,
-            bits=head.bits,
-        )
-        exact = exact.astype(mx.float32)
+        ids, exact = self._candidate_logits(h)
         return ids, exact - mx.logsumexp(exact, axis=-1, keepdims=True)
+
+    def greedy_token(self, h):
+        """Exact argmax token among the coarse candidates for hidden ``h``."""
+        import mlx.core as mx
+
+        ids, exact = self._candidate_logits(h)
+        best = mx.argmax(exact, axis=-1)
+        return mx.take(ids.reshape(-1), best)
 
 
 def _head_rows(head, rows):
@@ -2048,10 +2140,10 @@ def _quantize_mtp_fc(mtp) -> None:
 
 
 def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
-    """The coarse chain head for Qwen3.5/Qwen4 MTP with a quantized lm_head.
+    """The coarse chain head for Qwen3.5/Qwen4 MTP.
 
-    The first call per head builds the coarse copy and stores the MTP ``fc``
-    at 4 bits.
+    The first call per head builds the 3-bit coarse copy and stores the MTP
+    ``fc`` at 4 bits.
     """
     import mlx.core as mx
     import mlx.nn as nn
@@ -2060,28 +2152,38 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
     head = getattr(lang, "lm_head", None)
     mtp = _mtp_module(lang)
     forward = getattr(type(lang), "mtp_forward", None)
+    is_quantized = (
+        isinstance(head, nn.QuantizedLinear) or hasattr(head, "quantized_rows")
+    ) and getattr(head, "mode", "affine") == "affine"
+    is_dense = (
+        type(head) is nn.Linear
+        and head.weight.dtype in (mx.bfloat16, mx.float16)
+        and head.weight.shape[1] % _COARSE_HEAD_GROUP == 0
+    )
     if (
         not getattr(forward, "_omlx_lm_head_logits", False)
         or mtp is None
         or getattr(getattr(lang, "args", None), "tie_word_embeddings", True)
-        or not (isinstance(head, nn.QuantizedLinear) or hasattr(head, "quantized_rows"))
-        or getattr(head, "mode", "affine") != "affine"
+        or not (is_quantized or is_dense)
         or "bias" in head
         or _head_vocab(head) < _COARSE_MIN_VOCAB
     ):
         return None
-    coarse = _COARSE_HEADS.get(id(head))
-    if coarse is None:
+    cached = _COARSE_HEADS.get(id(head))
+    if cached is None:
         _quantize_mtp_fc(mtp)
         rows = _head_vocab(head)
         parts = []
         for start in range(0, rows, 16384):
             end = min(rows, start + 16384)
-            weight = mx.dequantize(
-                *_head_rows(head, mx.arange(start, end)),
-                group_size=head.group_size,
-                bits=head.bits,
-            )
+            if is_dense:
+                weight = head.weight[start:end]
+            else:
+                weight = mx.dequantize(
+                    *_head_rows(head, mx.arange(start, end)),
+                    group_size=head.group_size,
+                    bits=head.bits,
+                )
             part = mx.quantize(
                 weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
             )
@@ -2098,10 +2200,13 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
             mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
         )
         mx.eval(coarse.parameters())
-        _COARSE_HEADS[id(head)] = coarse
+        w_view = _leading_row_view(head.weight) if is_dense else None
+        cached = (coarse, w_view)
+        _COARSE_HEADS[id(head)] = cached
         # The copy lives as long as its model.
         weakref.finalize(head, _COARSE_HEADS.pop, id(head), None)
-    return _CoarseDraftHead(lang, mtp, coarse)
+    coarse, w_view = cached
+    return _CoarseDraftHead(lang, mtp, coarse, w_view=w_view)
 
 
 def _trim_token_buffer(gen_batch: Any, n: int) -> None:
@@ -3409,8 +3514,13 @@ def _chain_next_drafts(
         begin(state.mtp_cache, depth)
 
     draft_procs = _live_processors(procs, depth)
+    is_greedy_draft = _is_greedy(gen_batch) and draft_procs is None
     sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
-    coarse = _coarse_draft_head(model) if 0 < sparse_k <= 32 else None
+    coarse = (
+        _coarse_draft_head(model)
+        if (is_greedy_draft or 0 < sparse_k <= 32)
+        else None
+    )
     n = committed.shape[0]
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
@@ -3445,11 +3555,16 @@ def _chain_next_drafts(
     sparse_ids: List[Any] = []
     for j in range(depth):
         if coarse is not None:
-            # Emitted drafts then report the target's own log-probabilities.
-            cand_ids, cand_lp = coarse.candidates(source)
-            tok, ids, accept_lp = _sample_candidates_fused(sampler, cand_lp, sparse_k)
-            tok = mx.take(cand_ids.reshape(-1), tok)
-            sparse_ids.append(mx.take(cand_ids.reshape(-1), ids))
+            if is_greedy_draft:
+                tok = coarse.greedy_token(source)
+            else:
+                # Emitted drafts then report the target's own log-probabilities.
+                cand_ids, cand_lp = coarse.candidates(source)
+                tok, ids, accept_lp = _sample_candidates_fused(
+                    sampler, cand_lp, sparse_k
+                )
+                tok = mx.take(cand_ids.reshape(-1), tok)
+                sparse_ids.append(mx.take(cand_ids.reshape(-1), ids))
         else:
             logits_2d = logits[:, -1, :]
             if draft_procs is not None and prev_buf is not None:
@@ -3467,7 +3582,8 @@ def _chain_next_drafts(
             draft_lps.append(lp_2d.squeeze(0))
         tok = _ensure_uint32(tok)
         draft_toks.append(tok)
-        draft_accept_lps.append(accept_lp.squeeze(0))
+        if not (coarse is not None and is_greedy_draft):
+            draft_accept_lps.append(accept_lp.squeeze(0))
         if j + 1 == depth:
             break
         # Start this step on the GPU while the host encodes the next one.
@@ -4000,7 +4116,12 @@ def _feed_next_main_to_standard(
         )
         if drafter is not None:
             drafter.observe(gen_batch.uids, captured)
-        if retain_head and state.chain and state.head_history_primed:
+        if (
+            retain_head
+            and state.chain
+            and state.head_history_primed
+            and _dspark_host(gen_batch.model) is None
+        ):
             if not state.head_clone:
                 _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
             _prompt_priming.retain_parked_head_history(
@@ -4306,7 +4427,7 @@ def _sparse_top_k(sampler) -> int:
 
 
 def _stochastic_verify_tokens_sparse(
-    sampler, combined_lp, drafts, draft_accept_lps, top_k
+    sampler, combined_lp, drafts, draft_accept_lps, top_k, *, normalize: bool = False
 ):
     """``_stochastic_verify_tokens`` on the target's top-k support only.
 
@@ -4317,15 +4438,9 @@ def _stochastic_verify_tokens_sparse(
     """
     import mlx.core as mx
 
-    from omlx.utils.sampling import top_k_indices
-
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids = top_k_indices(combined_lp, top_k)
-    vals = mx.take_along_axis(combined_lp, ids, axis=-1).astype(mx.float32)
-    order = mx.argsort(-vals, axis=-1)
-    vals = mx.take_along_axis(vals, order, axis=-1)
-    ids = mx.take_along_axis(ids, order, axis=-1)
+    ids, vals = fused_topk_logprobs(combined_lp, top_k, normalize=normalize)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
@@ -4808,16 +4923,27 @@ def _run_verify_cycle_chain(
         # ONE host sync (mirrors the greedy path's sync structure).
         host = stochastic_result
         if host is None:
-            result = _verify_stochastic(
-                sampler,
-                combined_lp,
-                state.drafts,
-                state.draft_accept_lps,
-                # A fast-path miss would also discard the queued pre-draft.
-                allow_nucleus=not (
-                    can_predraft and callable(getattr(drafter, "predraft", None))
-                ),
-            )
+            sparse_k = _sparse_top_k(sampler)
+            if sparse_k and k > 0:
+                packet = _stochastic_verify_tokens_sparse(
+                    sampler,
+                    rows,
+                    state.drafts,
+                    state.draft_accept_lps,
+                    sparse_k,
+                    normalize=True,
+                )
+                result = mx.concatenate([packet, mx.ones((1,), dtype=mx.int32)])
+            else:
+                result = _verify_stochastic(
+                    sampler,
+                    combined_lp,
+                    state.drafts,
+                    state.draft_accept_lps,
+                    allow_nucleus=not (
+                        can_predraft and callable(getattr(drafter, "predraft", None))
+                    ),
+                )
             if can_predraft:
                 m_arr = result[:1]
                 anchor = mx.where(
