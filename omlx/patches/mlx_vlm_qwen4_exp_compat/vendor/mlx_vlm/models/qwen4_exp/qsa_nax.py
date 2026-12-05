@@ -1,16 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor-unit (NAX) QSA main attention, one query per threadgroup.
+"""Tensor-unit (NAX) QSA main attention.
 
 Qwen4-Exp QSA lets every query attend its own top-512 four-token key blocks
-plus the zero-to-three token causal tail. Each threadgroup here is one
-(query, KV head): its 8 or 12 grouped heads are the rows of one 16-row
-tensor-unit tile (the rest idle) and two simdgroups split the head dim (MLX
+plus the zero-to-three token causal tail. Each (query, KV head) is a pair of
+simdgroups: its 8 or 12 grouped heads are the rows of one 16-row tensor-unit
+tile (the rest idle) and the two simdgroups split the head dim (MLX
 attention_nax_dsplit organization: each owns 128 of the 256 dims of Q K^T and
 of P V, and they add their partial scores through threadgroup memory). The
-threadgroup walks the query's ascending selection list 8 blocks (32 keys) per
-step, then its tail block, so every step is exactly the query's own keys: no
-block unions, no per-row masks (only tail tokens past the query and the slots
-past the list are -inf).
+pair walks the query's ascending selection list 8 blocks (32 keys) per step,
+then its tail block, so every step is exactly the query's own keys: no block
+unions, no per-row masks (only tail tokens past the query and the slots past
+the list are -inf).
+
+A threadgroup holds ``QUERIES_PER_GROUP`` adjacent queries of one KV head.
+Their step barriers keep them in lockstep, and adjacent queries select mostly
+the same blocks, so the later loads of a shared block hit L1 (the kernel is
+bound by these gathered K/V loads). A query whose list is shorter than its
+neighbours' runs fully masked steps, which add exact zeros: every output is
+bit-identical for any group size.
 
 Throughput: the key loop is latency bound, so the kernel keeps its register
 and threadgroup-memory footprint small for occupancy: Q is re-read from
@@ -45,6 +52,8 @@ _PV_MODES = {
     "half2": (mx.float16, 2),
     "bf16x3": (mx.bfloat16, 3),
 }
+# Adjacent queries per threadgroup (see module doc).
+QUERIES_PER_GROUP = 4
 HEAD_DIM = 256
 COMPRESS = 4
 TOPK = 512
@@ -68,7 +77,7 @@ using namespace metal;
 """
 
 _ATTN_SOURCE = r"""
-    // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
+    // Grid: (query group, KV head); 2 QPG simdgroups: query sgi / 2, half sgi % 2 of D.
     // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
     // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the GQA heads of
     // one KV head (rows GQA..15 idle); columns of S are keys.
@@ -76,11 +85,15 @@ _ATTN_SOURCE = r"""
     constexpr int TDH = 8;      // 16-wide head-dim fragments per half
     constexpr int SB = 8;       // blocks (4 tokens each) per step: 32 keys
     constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
-    threadgroup float xchg[2][8 * 32];
+    threadgroup float xchg[2 * QPG][8 * 32];
 
-    const int tq = int(threadgroup_position_in_grid.x);
+    // Simdgroups 2 g and 2 g + 1 are query g of this threadgroup's QPG.
+    const ushort sgi = simdgroup_index_in_threadgroup;
+    const int lq = params[2];
+    const int tq_raw = int(threadgroup_position_in_grid.x) * QPG + int(sgi >> 1);
+    const int tq = min(tq_raw, lq - 1);  // a past-the-end query repeats the last, unstored
     const int kvh = int(threadgroup_position_in_grid.y);
-    const ushort dh = simdgroup_index_in_threadgroup;
+    const ushort dh = sgi & 1;
     const ushort lane = thread_index_in_simdgroup;
     const short qid = lane >> 2;
     const short fm = (qid & 4) | ((lane >> 1) & 3);
@@ -94,7 +107,14 @@ _ATTN_SOURCE = r"""
     const int nsel = min(TOPK, complete);        // valid selected blocks
     const int ntail = p + 1 - (complete << 2);   // 0..3 tail tokens
     const int U = nsel + (ntail > 0 ? 1 : 0);    // blocks: selection, then tail
-    const int nsteps = (U + SB - 1) / SB;
+    // The group steps together (its barriers are shared) to its longest list.
+    int nsteps = 0;
+    for (int g = 0; g < QPG; ++g) {
+      const int pg = q_offset + min(int(threadgroup_position_in_grid.x) * QPG + g, lq - 1);
+      const int cg = (pg + 1) >> 2;
+      const int ug = min(TOPK, cg) + ((pg + 1 - (cg << 2)) > 0 ? 1 : 0);
+      nsteps = max(nsteps, (ug + SB - 1) / SB);
+    }
     const bool r1_ok = fm + 8 < GQA;             // row fm + 8 is a real head
     const int h0 = kvh * GQA + fm;
     const int h1 = kvh * GQA + (r1_ok ? fm + 8 : fm);
@@ -214,8 +234,8 @@ _ATTN_SOURCE = r"""
 
       // Add the other half's partial scores, one 16-key fragment at a time.
       UNROLL for (short f = 0; f < 2; ++f) {
-        threadgroup float* mine = xchg[dh];
-        const threadgroup float* peer = xchg[1 - dh];
+        threadgroup float* mine = xchg[sgi];
+        const threadgroup float* peer = xchg[sgi ^ 1];
         UNROLL for (short i = 0; i < 8; ++i) {
           mine[lane * 8 + i] = s[f][i];
         }
@@ -324,6 +344,9 @@ _ATTN_SOURCE = r"""
       }
     }
 
+    if (tq_raw >= lq) {
+      return;  // after the loop: its barriers need every simdgroup
+    }
     UNROLL for (short i = 0; i < 2; ++i) {
       if (i == 1 && !r1_ok) {
         continue;
@@ -396,7 +419,8 @@ def sparse_gqa_attention(
         sel = sel.astype(mx.int32)
     sel = mx.contiguous(sel)
     pt, terms = _PV_MODES[PV_MODE]
-    params = mx.array([q_offset, kl], dtype=mx.int32)
+    qpg = QUERIES_PER_GROUP
+    params = mx.array([q_offset, kl, lq], dtype=mx.int32)
     (out,) = _attn_kernel()(
         inputs=[
             queries,
@@ -411,9 +435,10 @@ def sparse_gqa_attention(
             ("TOPK", TOPK),
             ("PT", pt),
             ("PV_TERMS", terms),
+            ("QPG", qpg),
         ],
-        grid=(lq * 64, keys.shape[1], 1),
-        threadgroup=(64, 1, 1),
+        grid=(-(-lq // qpg) * 64 * qpg, keys.shape[1], 1),
+        threadgroup=(64 * qpg, 1, 1),
         output_shapes=[(1, lq, queries.shape[1], HEAD_DIM)],
         output_dtypes=[queries.dtype],
     )
