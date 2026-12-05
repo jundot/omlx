@@ -2814,6 +2814,7 @@ class ToolCallStreamFilter:
         self._pending_envelope_parts: List[str] = []
         self._pending_start_marker: Optional[str] = None
         self._recovery_candidate = ""
+        self._saw_tool_call_envelope = False
         self._completed_envelopes: List[str] = []
         self._completed_envelope_bytes = 0
         self._completed_envelope_overflowed = False
@@ -2851,7 +2852,10 @@ class ToolCallStreamFilter:
         Unsure cases count as calls, so they keep failing instead of leaking
         call markup. Read it before ``take_recovery_candidate``.
         """
-        tail = self._recovery_candidate
+        return self._tail_is_payload(self._recovery_candidate)
+
+    def _tail_is_payload(self, tail: str) -> bool:
+        """Whether ``tail`` starting at an opener holds call payload, not prose."""
         if not tail:
             return False
         if self._opens_payload_at(tail, 0):
@@ -2915,6 +2919,23 @@ class ToolCallStreamFilter:
             or self._ifm_pending_parts is not None
         )
 
+    @property
+    def call_markup_seen(self) -> bool:
+        """Whether withheld markup is call evidence, not quoted prose.
+
+        A completed or in-flight envelope counts only when its tail looks like
+        a call; a quoted marker in prose must not read as a tool call.
+        """
+
+        if self._saw_tool_call_envelope:
+            return True
+        if self._suppressing or self._ifm_pending_parts is not None:
+            return True
+        if self._suppressing_until is None:
+            return False
+        tail = "".join(self._pending_envelope_parts) + self._buffer
+        return self._tail_is_payload(tail)
+
     def _record_content(self, out: List[str], text: str) -> None:
         if not text:
             return
@@ -2923,6 +2944,8 @@ class ToolCallStreamFilter:
             self._ordered_segments.append(ToolCallStreamSegment("content", text))
 
     def _record_completed_envelope(self, completed: str) -> None:
+        if self._tail_is_payload(completed):
+            self._saw_tool_call_envelope = True
         if not self._capture_ordered_segments:
             return
         if self._completed_envelope_overflowed:

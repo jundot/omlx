@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from omlx.api.thinking import ThinkingParser, extract_thinking, leading_thinking_only
+from omlx.api.tool_calling import ToolCallStreamFilter
 
 class TestExtractThinking:
     """Tests for non-streaming extract_thinking()."""
@@ -539,6 +540,44 @@ def test_prompt_opened_complete_text_matches_stream(text, truncated):
     assert (
         extract_thinking(text, truncated=truncated, start_in_thinking=True) == streamed
     )
+
+
+def _stream_thinking_through_filter(chunks, tools=None):
+    """Drive parser.feed and the thinking-channel filter like server.py."""
+    parser = ThinkingParser(start_in_thinking=True)
+    thinking_filter = ToolCallStreamFilter(
+        SimpleNamespace(
+            tool_call_start="<tool_call>", tool_call_end="</tool_call>"
+        ),
+        tools=tools,
+    )
+    for chunk in chunks:
+        thinking_delta, _ = parser.feed(chunk)
+        thinking_filter.feed(thinking_delta)
+    return parser, thinking_filter
+
+
+def test_tool_call_in_unclosed_thinking_is_not_reemitted_as_content():
+    parser, thinking_filter = _stream_thinking_through_filter(
+        (
+            "The user wants the job off. <tool_call>",
+            "<function=cron>\n<parameter=action>disable</parameter></function>",
+        )
+    )
+    _, content_delta = parser.finish(
+        has_tool_calls=thinking_filter.call_markup_seen
+    )
+    assert content_delta == ""
+
+
+def test_quoted_tool_call_marker_in_thinking_still_recovers_content():
+    parser, thinking_filter = _stream_thinking_through_filter(
+        ("The tag <tool_call> is how calls look.",)
+    )
+    _, content_delta = parser.finish(
+        has_tool_calls=thinking_filter.call_markup_seen
+    )
+    assert content_delta == "The tag <tool_call> is how calls look."
 
 
 def test_qwen3_keeps_quoted_think_tags_in_the_answer():
