@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -53,6 +53,8 @@ class _RowContext:
     history: list[mx.array] = field(default_factory=list)
     history_len: int = 0
     history_end: int | None = None
+    acceptance_window: deque[tuple[int, int]] | None = None
+    short_block: bool = False
 
 
 @dataclass
@@ -106,6 +108,7 @@ class DFlashDrafter:
         block_size: int,
         source_path: str,
         adaptive: bool = True,
+        confidence_width: bool = False,
         window_size: int | None = None,
         value_scale: float | None = None,
         mask_embedding: mx.array | None = None,
@@ -128,12 +131,16 @@ class DFlashDrafter:
         # Lightning MTP reads this as the maximum draft depth.
         self.depth = self.block_size - 1
         # Adaptive: Lightning MTP's depth controllers choose how many drafts
-        # of each block to verify. Otherwise the whole block is verified.
+        # of each block to verify. Confidence mode picks a prefix at selection.
         self.adaptive = bool(adaptive)
+        self.confidence_width = confidence_width
         attn = model.layers[0].self_attn
         # Laguna drafts with causal block attention; DFlash v1/v2 blocks
         # attend both ways unless the checkpoint says otherwise.
-        self.causal = bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
+        causal_dflash2 = self.kind == "dflash2" and getattr(
+            model.config, "is_causal", False
+        )
+        self.causal = causal_dflash2 or bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
         self._rows: dict[Any, _RowContext] = {}
         self._cohort: _Cohort | None = None
         # Prefill captures wait under the request id until the scheduler
@@ -153,7 +160,15 @@ class DFlashDrafter:
         self._predraft: _Predraft | None = None
         # Sliding-window draft layers: block query j attends the context
         # window ending at its own position instead of the block's start.
-        self.query_windows = False
+        self.query_windows = causal_dflash2
+        self._route_confidence_width = (
+            confidence_width
+            and causal_dflash2
+            and self.block_size == 8
+            and getattr(model, "markov_head", None) is None
+            and model.candidate_selector is not None
+            and selection.fused_select_eligible(model.candidate_selector, self.depth)
+        )
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
@@ -183,7 +198,9 @@ class DFlashDrafter:
 
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
-        if isinstance(tokens, list):
+        if isinstance(tokens, selection.GreedyPrefix):
+            tokens = tokens.tokens[:, : int(tokens.length.item())]
+        elif isinstance(tokens, list):
             # DSpark keeps one lazy token per position; only the prefix the
             # row's depth controller verifies next is evaluated.
             count = self._proposal_count(state)
@@ -567,7 +584,10 @@ class DFlashDrafter:
             if isinstance(tokens, list):
                 n = self._proposal_count(state)
                 tokens, accept_lps = tokens[:n], accept_lps[:n]
-            to_eval.append(tokens)
+            if isinstance(tokens, selection.GreedyPrefix):
+                to_eval.extend(tokens)
+            else:
+                to_eval.append(tokens)
             to_eval.extend(selection.q_arrays(accept_lps))
         mx.async_eval(*to_eval)
         return True
@@ -658,6 +678,35 @@ class DFlashDrafter:
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
+    def _physical_block_size(self, rows: Sequence[tuple]) -> int:
+        if not self._route_confidence_width:
+            return self.block_size
+        if len(rows) != 1 or rows[0][-1] is not None:
+            return self.block_size
+        state, row = rows[0][:2]
+        stats = getattr(state, "stats", None)
+        if stats is None:
+            return self.block_size
+        cycles, accepted = stats.cycles, stats.accepts
+        if row.acceptance_window is None:
+            row.acceptance_window = deque(maxlen=9)
+        window = row.acceptance_window
+        if window and cycles == window[-1][0]:
+            return 3 if row.short_block else self.block_size
+        if window and (cycles != window[-1][0] + 1 or accepted < window[-1][1]):
+            window.clear()
+            row.short_block = False
+        # Nine cumulative samples measure eight completed verification cycles.
+        # Separate thresholds keep the width stable near one acceptance per cycle.
+        window.append((cycles, accepted))
+        if len(window) == window.maxlen:
+            recent = accepted - window[0][1]
+            if recent <= 8:
+                row.short_block = True
+            elif recent >= 12:
+                row.short_block = False
+        return 3 if row.short_block else self.block_size
+
     def _draft_batched(self, rows: Sequence[tuple], counts=None, commit=True):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
@@ -670,7 +719,7 @@ class DFlashDrafter:
         slots = self.ring_slots
         capacity = self.capacity
         batch = len(rows)
-        block = self.block_size
+        block = self._physical_block_size(rows)
         dtype = getattr(model, "context_dtype", None)
         if dtype is None:
             fc = model.encoder.fc if hasattr(model, "encoder") else model.fc
@@ -789,27 +838,19 @@ class DFlashDrafter:
         ring_valid = (
             (pos >= 0) & (pos >= (totals - slots)[:, None]) & (pos < totals[:, None])
         )
-        if self.causal:
-            # Each block query sees the context and the block rows up to it.
+        if self.causal or self.query_windows:
+            history = mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity))
+            positions = mx.arange(block)
+            block_mask = mx.ones((block, block), dtype=mx.bool_)
+            if self.query_windows:
+                lower = totals[:, None] + positions - slots
+                history = history & (pos[:, None, :] >= lower[:, :, None])
+            if self.causal:
+                block_mask = positions[None, :] <= positions[:, None]
+                if self.query_windows:
+                    block_mask = block_mask & (positions[None, :] >= positions[:, None] - slots)
             mask = mx.concatenate(
-                [
-                    mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity)),
-                    mx.broadcast_to(
-                        mx.tril(mx.ones((block, block), dtype=mx.bool_)),
-                        (batch, block, block),
-                    ),
-                ],
-                axis=2,
-            )[:, None]
-        elif self.query_windows:
-            lower = totals[:, None] + mx.arange(block, dtype=mx.int32) - slots
-            windowed = (
-                (pos[:, None, :] >= 0)
-                & (pos[:, None, :] >= lower[:, :, None])
-                & (pos[:, None, :] < totals[:, None, None])
-            )
-            mask = mx.concatenate(
-                [windowed, mx.ones((batch, block, block), dtype=mx.bool_)], axis=2
+                [history, mx.broadcast_to(block_mask, (batch, block, block))], axis=2
             )[:, None]
         else:
             mask = mx.concatenate(
@@ -935,7 +976,7 @@ class DFlashDrafter:
                 prepare(draft_hidden, newest, held, uids)
             proposals = selection.select_markov(markov, logits, anchors, samplers)
         elif selector is not None and selection.fused_select_eligible(
-            selector, draft_hidden
+            selector, draft_hidden.shape[1]
         ):
             proposals = selection.select_fused(
                 selector,
@@ -943,6 +984,7 @@ class DFlashDrafter:
                 logits,
                 anchors,
                 samplers,
+                confidence_width=self.confidence_width and block == self.block_size,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
             )

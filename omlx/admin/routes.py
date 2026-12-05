@@ -574,8 +574,10 @@ class ModelSettingsRequest(BaseModel):
         # Older clients may still send the removed "ddtree" mode.
         if value == "ddtree":
             return "adaptive"
-        if value not in (None, "", "dflash", "adaptive", "off"):
-            raise ValueError("dflash_verify_mode must be adaptive, dflash, or off")
+        if value not in (None, "", "dflash", "adaptive", "confidence", "off"):
+            raise ValueError(
+                "dflash_verify_mode must be adaptive, dflash, confidence, or off"
+            )
         return value or None
 
     @field_validator("reasoning_parser")

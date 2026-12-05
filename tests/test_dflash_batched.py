@@ -37,6 +37,7 @@ from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.speculative import dflash as dd
 from omlx.speculative.dflash import kernels, selection, variants
+from omlx.utils.sampling import make_sampler
 
 VOCAB = 64
 HIDDEN = 32
@@ -252,6 +253,44 @@ def test_load_rejects_a_reduced_draft_vocabulary(monkeypatch):
     monkeypatch.setattr(dflash, "load_drafter", lambda *a, **k: (model, "dflash"))
     with pytest.raises(ValueError, match="reduced vocabulary"):
         dflash.load_dflash_drafter("draft", _tiny_target())
+
+
+def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatch):
+    config = _tiny_params(architectures=["DFlash2DraftModel"])
+    config["dflash_config"]["target_layer_ids"] = [1, 3]
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(nn.utils.tree_flatten(model.parameters())),
+    )
+    config.update(num_target_layers=None, is_causal=True)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    target = _tiny_target()
+    target.language_model.model_type = "qwen4_moe_text"
+    draft = dd.load_dflash_drafter(str(tmp_path), target, window_size=3)
+    assert draft.model.config.num_target_layers == TARGET_LAYERS
+
+    masks = []
+    attention = mx.fast.scaled_dot_product_attention
+
+    def record(*args, mask, **kwargs):
+        masks.append(mask[0, 0].tolist())
+        return attention(*args, mask=mask, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", record)
+    state = SimpleNamespace(uid=0, depth=3)
+    hidden = [mx.zeros((1, 2, HIDDEN)) for _ in range(2)]
+    draft.draft([(None, state, hidden, mx.array([9]), None)])
+    # Context slots 0 and 1 hold history. The remaining ring slots are
+    # unwritten. The four proposal keys follow the ring.
+    assert [[i for i, valid in enumerate(row) if valid] for row in masks[0]] == [
+        [0, 1, 6],
+        [1, 6, 7],
+        [6, 7, 8],
+        [7, 8, 9],
+    ]
+    with pytest.raises(ValueError, match="num_target_layers"):
+        DFlash2Config.from_dict(config)
 
 
 def _captured(n, seed):
@@ -863,7 +902,7 @@ def test_fused_selector_matches_candidate_sampling():
     unary = mx.take_along_axis(logits, candidates, axis=-1).astype(mx.float32)
     projected = selector.hidden_projection(states).astype(mx.float32)
     for sampler in (make_sampler(temp=1.0, top_p=0.9, top_k=12), None):
-        assert selection.fused_select_eligible(selector, states)
+        assert selection.fused_select_eligible(selector, states.shape[1])
         proposals = selection.select_fused(
             selector, states, logits, anchors, [sampler, sampler]
         )
@@ -889,6 +928,76 @@ def test_fused_selector_matches_candidate_sampling():
                     assert mx.allclose(got, expected[0], atol=1e-4).item()
                     assert got[picked].item() > -float("inf")
                 previous = tokens[position]
+
+
+@pytest.mark.parametrize(("sharp_rows", "expected"), [(0, 1), (3, 3), (7, 7)])
+def test_confidence_width_commits_a_prefix_of_the_same_greedy_proposals(
+    sharp_rows, expected
+):
+    length, vocab, hidden = 7, 64, 32
+    selector = _Selector(vocab, 32, hidden)
+    states = mx.zeros((1, length, hidden))
+    logits = mx.zeros((1, length, vocab))
+    logits[:, :sharp_rows, 7] = 30
+    args = (selector, states, logits, mx.array([1]), [None])
+    full, _ = selection.select_fused(*args)[0]
+    prefix, accept = selection.select_fused(*args, confidence_width=True)[0]
+    assert prefix.length.item() == expected
+    state = SimpleNamespace()
+    _tiny_drafter()._commit_proposals(state, prefix, accept)
+    assert state.drafts.tolist() == full[0, :expected].tolist()
+    assert state.draft_lps == state.draft_accept_lps == []
+
+
+def test_causal_confidence_drafts_short_blocks_until_acceptance_recovers(monkeypatch):
+    model = _tiny_drafter().model
+    model.config.is_causal = True
+    model.candidate_selector = _Selector(VOCAB, 32, HIDDEN)
+    drafter = dd.DFlashDrafter(model, block_size=8, source_path="tiny", confidence_width=True)
+    selected = []
+    original = selection.select_fused
+
+    def capture(selector, hidden, *args, **kwargs):
+        selected.append((hidden.shape[1], kwargs["confidence_width"]))
+        return original(selector, hidden, *args, **kwargs)
+
+    monkeypatch.setattr(selection, "select_fused", capture)
+    stats = SimpleNamespace(cycles=0, accepts=0, mtp_head_ms=0.0)
+    state = SimpleNamespace(uid=0, stats=stats)
+    anchor = mx.array([2], dtype=mx.uint32)
+
+    def draft(accepted):
+        stats.cycles += 1
+        stats.accepts += accepted
+        drafter.draft([(None, state, _captured(1, seed=stats.cycles), anchor, None)])
+        return selected[-1]
+
+    assert [draft(1) for _ in range(8)] == [(7, True)] * 8
+    assert draft(1) == (2, False)
+    assert state.drafts.shape == (2,)
+    row = (state, drafter._row(state.uid), None, anchor, None)
+    assert drafter._physical_block_size([row, row]) == 8
+    assert drafter._physical_block_size([(*row[:-1], make_sampler(temp=1))]) == 8
+    assert [draft(2) for _ in range(3)] == [(2, False)] * 3
+    assert draft(2) == (7, True)
+    state.uid = 1
+    assert draft(0) == (7, True)
+
+
+def test_confidence_width_keeps_sampled_and_batched_proposals_at_full_length():
+    selector = _Selector(64, 32, 32)
+    for samplers in ([make_sampler(temp=1.0)], [None, None]):
+        batch = len(samplers)
+        rows = selection.select_fused(
+            selector,
+            mx.zeros((batch, 7, 32)),
+            mx.zeros((batch, 7, 64)),
+            mx.zeros((batch,), dtype=mx.int32),
+            samplers,
+            confidence_width=True,
+        )
+        for tokens, _ in rows:
+            assert tokens.shape == (1, 7)
 
 
 def test_conv_kernel_matches_grouped_dynamic_convolve():
@@ -929,6 +1038,7 @@ def test_verify_mode_selects_adaptive_depth():
     assert dd.resolve_verify_mode(None) is True
     assert dd.resolve_verify_mode("adaptive") is True
     assert dd.resolve_verify_mode("dflash") is False
+    assert dd.resolve_verify_mode("confidence") is False
     assert dd.resolve_verify_mode("off") is False
     with pytest.raises(ValueError):
         dd.resolve_verify_mode("tree")
@@ -1288,7 +1398,7 @@ def test_dflash2_post_softcap_and_valid_vocab_clamp():
     hidden = mx.zeros((1, BLOCK - 1, HIDDEN), dtype=mx.float32)
     anchors = mx.array([1], dtype=mx.int32)
     sampler = SimpleNamespace(temp=1.0, top_p=1.0, top_k=0, min_p=0.0)
-    assert selection.fused_select_eligible(selector, hidden)
+    assert selection.fused_select_eligible(selector, hidden.shape[1])
     fused = selection.select_fused(
         selector,
         hidden,
