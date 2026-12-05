@@ -1464,6 +1464,29 @@ class TestStreaming:
             pass
         assert seen["body"].get("preserve_thinking") is expected
 
+    @pytest.mark.parametrize(
+        "kwargs, expected",
+        [
+            ({"terse": False, "reasoning_effort": "low"}, {"terse": False}),
+            ({"enable_thinking": False, "preserve_thinking": True}, None),
+        ],
+    )
+    async def test_template_variables_are_forwarded(self, tmp_path, kwargs, expected):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200, content=_sse({"choices": [{"delta": {"content": "x"}}]})
+            )
+
+        engine = _engine_with_transport(tmp_path, handler)
+        async for _ in engine.stream_chat(
+            [{"role": "user", "content": "hi"}], chat_template_kwargs=kwargs
+        ):
+            pass
+        assert seen["body"].get("chat_template_kwargs") == expected
+
     async def test_unfinished_reasoning_is_closed(self, tmp_path):
         def handler(request):
             return httpx.Response(
