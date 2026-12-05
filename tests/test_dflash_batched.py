@@ -450,6 +450,27 @@ def test_prefill_seed_binds_to_uid_and_window_slicing():
     assert drafter._request_starts["r"] == 18
 
 
+def test_prefill_seeds_trim_to_ring_before_bind():
+    """Chunked prefill seeds keep only the newest ring_slots rows before
+    bind; the bound row still counts every captured column."""
+    raw = _captured(30, seed=11)
+    rows = lambda lo, hi: [layer[:, lo:hi] for layer in raw]  # noqa: E731
+    drafter = _tiny_drafter()
+    for lo in range(0, 30, 6):
+        drafter.seed_request("r", rows(lo, lo + 6), position=lo)
+    seeds = drafter._request_seeds["r"]
+    assert sum(int(seed.shape[1]) for seed in seeds) == drafter.ring_slots
+    expected = mx.concatenate(
+        [layer[:, 30 - drafter.ring_slots :] for layer in raw], axis=-1
+    )
+    assert mx.array_equal(mx.concatenate(seeds, axis=1), expected).item()
+    drafter.bind_uid("r", 0)
+    assert drafter._request_seed_dropped == {}
+    row = drafter._rows[0]
+    assert (row.fed, row.end) == (30 - drafter.ring_slots, 30)
+    assert sum(int(p.shape[1]) for p in row.pending) == drafter.ring_slots
+
+
 def _draft_one(drafter, uid, captured, anchor):
     state = SimpleNamespace(uid=uid, drafts=None, draft_lps=None, draft_accept_lps=None)
     drafter.draft([(None, state, captured, mx.array([anchor], dtype=mx.uint32), None)])
