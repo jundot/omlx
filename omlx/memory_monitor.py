@@ -12,12 +12,14 @@ Key features:
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Protocol
 
 if TYPE_CHECKING:
@@ -1694,6 +1696,33 @@ def _make_glm5_next_prefill_memory_profile(
     )
 
 
+def _qwen4_exp_loop_span() -> tuple[int, int, int] | None:
+    """``(core_start, core_end, num_passes)`` when a loop sidecar is active.
+
+    Defensive: the qwen4_exp compat patch is optional at runtime, so any
+    import or sidecar read failure leaves the trunk estimate unchanged.
+    """
+    try:
+        from mlx_vlm.models.qwen4_exp.language import get_loop_adapter_path
+
+        model_dir = get_loop_adapter_path()
+        if model_dir is None:
+            return None
+        meta = json.loads(
+            (Path(model_dir) / "loop_adapter_mlx.json").read_text()
+        )
+        cs, ce, passes = (
+            int(meta["core_start"]),
+            int(meta["core_end"]),
+            int(meta["num_passes"]),
+        )
+        if not (0 < cs < ce) or passes < 2:
+            return None
+        return cs, ce, passes
+    except Exception:  # noqa: BLE001 - patch optional; never break estimation
+        return None
+
+
 def _make_qwen4_exp_prefill_memory_profile(
     config: Any,
     *,
@@ -1722,11 +1751,20 @@ def _make_qwen4_exp_prefill_memory_profile(
     if not isinstance(compute_dtype_size, (int, float)) or compute_dtype_size <= 0:
         return None
     layer_types = _cfg_get(config, "layer_types") or ()
-    qsa_layers = sum(
-        1
-        for kind in layer_types
-        if kind in {"qwen_sparse_attention", "full_attention"}
-    )
+    qsa_kinds = {"qwen_sparse_attention", "full_attention"}
+    loop_span = _qwen4_exp_loop_span()
+    if loop_span is not None:
+        cs, ce, passes = loop_span
+        # The sidecar loops the core span and each pass keeps its own cache
+        # slice, so count the unrolled layout, not the physical trunk.
+        qsa_layers = (
+            sum(1 for kind in layer_types[:cs] if kind in qsa_kinds)
+            + passes * sum(1 for kind in layer_types[cs:ce] if kind in qsa_kinds)
+            + sum(1 for kind in layer_types[ce:] if kind in qsa_kinds)
+        )
+        num_layers += (ce - cs) * (passes - 1)
+    else:
+        qsa_layers = sum(1 for kind in layer_types if kind in qsa_kinds)
     if qsa_layers <= 0:
         interval = _cfg_get(config, "full_attention_interval") or 4
         if not _pos_int(interval):

@@ -3228,6 +3228,13 @@ def test_looped_qwen4_exp_rejects_verify_and_layer_capture(tmp_path):
     with pytest.raises(ValueError, match="layer capture"):
         trunk(ids, cache=caches, capture_layer_ids=[3])
 
+    # An armed speculation cache arms the same verify guard implicitly, so
+    # the looped path must refuse it rather than skip the check.
+    caches = language.make_cache()
+    caches[0]._speculation = {"length": 1, "records": {}}
+    with pytest.raises(ValueError, match="target verify"):
+        trunk(ids, cache=caches)
+
 
 def _lora_meta(num_passes=3, core=(1, 3), hc=4, d=8):
     return {
