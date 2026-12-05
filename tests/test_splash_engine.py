@@ -3021,3 +3021,43 @@ class TestLaterSystem:
         ]
 
         assert engine.count_chat_tokens(messages) == len("<system>lead\n\nnote<user>hi")
+
+
+class TestCompatTokenizer:
+    def test_stages_tokenizer_compat_json_at_snapshot_root(self, tmp_path):
+        from omlx.engine.splash import (
+            _has_model_file,
+            stage_model,
+        )
+
+        model = tmp_path / "Qwen4-35B-A3B-4bit"
+        (model / "tokenizer-compat").mkdir(parents=True)
+        (model / "config.json").write_text("{}")
+        (model / "tokenizer_config.json").write_text("{}")
+        compat_tok = model / "tokenizer-compat" / "tokenizer.json"
+        compat_tok.write_text('{"version":"1.0"}')
+
+        assert _has_model_file(model, "tokenizer.json")
+
+        hub = tmp_path / "hub"
+        snapshot = stage_model(model, "omlx/Qwen4-35B-A3B-4bit", hub)
+        staged = snapshot / "tokenizer.json"
+        assert staged.is_symlink()
+        assert staged.resolve() == compat_tok.resolve()
+
+    def test_root_tokenizer_takes_precedence_over_compat(self, tmp_path):
+        from omlx.engine.splash import stage_model
+
+        model = tmp_path / "Qwen4-35B-A3B-4bit"
+        (model / "tokenizer-compat").mkdir(parents=True)
+        (model / "config.json").write_text("{}")
+        (model / "tokenizer_config.json").write_text("{}")
+        root_tok = model / "tokenizer.json"
+        root_tok.write_text('{"source":"root"}')
+        (model / "tokenizer-compat" / "tokenizer.json").write_text('{"source":"compat"}')
+
+        hub = tmp_path / "hub"
+        snapshot = stage_model(model, "omlx/Qwen4-35B-A3B-4bit", hub)
+        staged = snapshot / "tokenizer.json"
+        assert staged.is_symlink()
+        assert staged.resolve() == root_tok.resolve()
