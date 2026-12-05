@@ -9531,6 +9531,7 @@ class TestStreamedCalibration:
         cfg.text_config.linear_key_head_dim = 32
         cfg.text_config.linear_value_head_dim = 32
         from mlx_vlm.models.qwen4_exp.language import (
+            configure_loop_runtime,
             configure_mtp_runtime,
             configure_ple_runtime,
         )
@@ -9544,6 +9545,7 @@ class TestStreamedCalibration:
         )
         configure_ple_runtime(source, mode="resident")
         configure_mtp_runtime(source, enabled=True)
+        configure_loop_runtime(source)
         mx.random.seed(7)
         model = Model(cfg)
         model.eval()
@@ -9579,6 +9581,7 @@ class TestStreamedCalibration:
         yield source, config, model, tokens, scale_key
         configure_mtp_runtime(source, enabled=False)
         configure_ple_runtime(source, mode="resident")
+        configure_loop_runtime(source)
         mx.synchronize()
         mx.clear_cache()
 
