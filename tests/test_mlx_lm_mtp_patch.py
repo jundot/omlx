@@ -5749,6 +5749,14 @@ def test_depth_transition_does_not_measure_mixed_async_work():
     assert list(policy.costs[2]) == [14]
 
 
+def test_calibration_drops_initial_jit_compile_spikes():
+    policy = calibrated()
+    for ms in [650.0, 520.0, 14.0, 14.5, 14.2]:
+        policy.observe_mtp(2, [2] * 4, ms, stable=True)
+    assert list(policy.costs[2]) == [14.0, 14.5, 14.2]
+    assert policy.cur == 1
+
+
 def test_depth_choice_uses_batch_cost_instead_of_draft_count():
     policy = calibrated()
     for _ in range(30):

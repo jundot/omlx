@@ -109,7 +109,11 @@ class BatchPolicy:
         # CPU dispatch shape. Wait for a complete cycle at the same depth.
         if not stable:
             return
-        self.costs.setdefault(depth, deque(maxlen=8)).append(max(1e-6, milliseconds))
+        samples = self.costs.setdefault(depth, deque(maxlen=8))
+        ms = max(1e-6, milliseconds)
+        while len(samples) < 3 and samples and samples[0] > 3.0 * ms:
+            samples.popleft()
+        samples.append(ms)
         self.last_seen[depth] = self.elapsed_ms
         pending = [
             d for d in range(self.max_depth, 0, -1) if len(self.costs.get(d, ())) < 3

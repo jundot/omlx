@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib
 import json
 import mmap
+from dataclasses import replace as dc_replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -30,6 +31,7 @@ from omlx.exceptions import InvalidRequestError
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_yarn
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
+from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     qwen4_exp_residency_estimate,
@@ -2664,3 +2666,62 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+def test_qwen4_moe_dflash_next_layer_mix_and_verify_rollback():
+    assert apply_mlx_vlm_mtp_runtime_patch("qwen4_moe") is False
+    base = _tiny_config()
+    text = dc_replace(
+        base.text_config,
+        model_type="qwen4_moe_text",
+        num_hidden_layers=3,
+        layer_types=["linear_attention", "full_attention", "linear_attention"],
+    )
+    cfg = dc_replace(base, model_type="qwen4_moe", text_config=text)
+    model = qwen4_language.LanguageModel(text, cfg)
+    hc = model.model.layers[1].attn_hyper_connection
+    hc.input_mix_weight_down.weight = mx.ones_like(hc.input_mix_weight_down.weight) * 3.0
+    mx.eval(model.parameters())
+    exp_cfg = dc_replace(base, model_type="qwen4_exp", text_config=dc_replace(text, model_type="qwen4_exp_text"))
+    exp_model = qwen4_language.LanguageModel(exp_cfg.text_config, exp_cfg)
+    exp_model.update(model.parameters())
+    cache = model.make_cache()
+    replay = model.make_cache()
+    prefix = mx.array([[2, 3, 4]], dtype=mx.int32)
+    seeded = model(prefix, cache=cache, capture_layer_ids=[0, 1])
+    exp_seeded = exp_model(prefix, cache=exp_model.make_cache(), capture_layer_ids=[0, 1])
+    model(prefix, cache=replay)
+    assert len(seeded.hidden_states) == 2
+    assert not mx.allclose(seeded.hidden_states[0], exp_seeded.hidden_states[0]).item()
+    assert seeded.gdn_states is None
+
+    observed = []
+    drafter = SimpleNamespace(
+        target_layer_ids=[0, 1],
+        scope_uids=(9,),
+        observe=lambda uids, hs: observed.append((tuple(uids), len(hs))),
+    )
+    assert model._omlx_mtp_row_exact_verify is True
+    model._omlx_drafter = drafter
+    assert model._omlx_mtp_row_exact_verify is False
+    model(mx.array([[5]], dtype=mx.int32), cache=cache)
+    drafter.scope_uids = None
+    model(mx.array([[5]], dtype=mx.int32), cache=replay)
+    assert observed == [((9,), 2)]
+
+    verified = model(
+        mx.array([[6, 7, 8]], dtype=mx.int32),
+        cache=cache,
+        return_hidden=True,
+        capture_layer_ids=[0, 1],
+    )
+    assert len(verified.hidden_states) == 3
+    assert verified.gdn_states is not None and verified.gdn_states.active
+    model.rollback_speculative_cache(cache, verified.gdn_states, accepted=1, block_size=3)
+    model(mx.array([[6]], dtype=mx.int32), cache=replay)
+    model(mx.array([[7]], dtype=mx.int32), cache=replay)
+    after_rollback = model(mx.array([[9]], dtype=mx.int32), cache=cache)
+    after_replay = model(mx.array([[9]], dtype=mx.int32), cache=replay)
+    mx.eval(after_rollback.logits, after_replay.logits)
+    assert mx.allclose(after_rollback.logits, after_replay.logits, rtol=1e-3, atol=1e-3).item()
+

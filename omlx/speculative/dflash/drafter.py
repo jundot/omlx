@@ -23,6 +23,91 @@ _KEPT_QUANT_BITS = 4
 _KEPT_QUANT_GROUP_SIZE = 64
 # Released rows waiting for the scheduler to name their tokens.
 _RELEASED_ROWS = 32
+_QWEN_VOCAB = (148288, 248000, 248320)
+_SUBSET_RECENT_TOKENS = 8
+
+
+def _quantized_subset_head(
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array | None,
+    group_size: int,
+    bits: int,
+    mode: str,
+    bias: mx.array | None = None,
+) -> nn.QuantizedLinear:
+    sub = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+    nn.Module.__init__(sub)
+    sub.group_size = int(group_size)
+    sub.bits = int(bits)
+    sub.mode = mode
+    sub["weight"] = weight
+    sub["scales"] = scales
+    if biases is not None:
+        sub["biases"] = biases
+    if bias is not None:
+        sub["bias"] = bias
+    mx.eval(sub.parameters())
+    return sub
+
+
+def _build_subset_head(
+    model: nn.Module,
+    valid_vocab_size: int | None,
+    subset_vocab: tuple[int, int, int] | None,
+) -> tuple[nn.Module | None, tuple[int, int, int] | None]:
+    if valid_vocab_size is not None or getattr(model, "markov_head", None) is not None:
+        return None, None
+    if not hasattr(model, "candidate_selector"):
+        return None, None
+    vocab = int(getattr(model.config, "vocab_size", 0) or 0)
+    if subset_vocab is None and vocab == _QWEN_VOCAB[2]:
+        subset_vocab = _QWEN_VOCAB
+    if subset_vocab is None:
+        return None, None
+    low, high, full = subset_vocab
+    if not (0 < low < high < full == vocab):
+        return None, None
+    head = getattr(model, "lm_head", None)
+    if type(head) is nn.QuantizedLinear and getattr(head, "mode", "affine") == "affine":
+        biases = (
+            mx.concatenate([head.biases[:low], head.biases[high:]], axis=0)
+            if head.get("biases") is not None
+            else None
+        )
+        bias = (
+            mx.concatenate([head.bias[:low], head.bias[high:]], axis=0)
+            if "bias" in head
+            else None
+        )
+        sub = _quantized_subset_head(
+            mx.concatenate([head.weight[:low], head.weight[high:]], axis=0),
+            mx.concatenate([head.scales[:low], head.scales[high:]], axis=0),
+            biases,
+            head.group_size,
+            head.bits,
+            head.mode,
+            bias,
+        )
+        return sub, subset_vocab
+    if hasattr(head, "quantized_rows"):
+        ids = mx.concatenate(
+            [mx.arange(low, dtype=mx.int32), mx.arange(high, full, dtype=mx.int32)]
+        )
+        weight, scales, biases = head.quantized_rows(ids)
+        sub = _quantized_subset_head(
+            weight, scales, biases, head.group_size, head.bits, "affine"
+        )
+        return sub, subset_vocab
+    if type(head) is nn.Linear:
+        sub = nn.Linear.__new__(nn.Linear)
+        nn.Module.__init__(sub)
+        sub["weight"] = mx.concatenate([head.weight[:low], head.weight[high:]], axis=0)
+        if "bias" in head:
+            sub["bias"] = mx.concatenate([head.bias[:low], head.bias[high:]], axis=0)
+        mx.eval(sub.parameters())
+        return sub, subset_vocab
+    return None, None
 
 
 @dataclass
@@ -111,16 +196,18 @@ class DFlashDrafter:
         mask_embedding: mx.array | None = None,
         post_softcap: float | None = None,
         valid_vocab_size: int | None = None,
+        subset_vocab: tuple[int, int, int] | None = None,
     ):
         self.model = model
         self.source_path = source_path
         self._window_size = window_size
-        # MiMo scales attention values and embeds masked block positions with
-        # a trained vector instead of the mask token's embedding.
         self.value_scale = value_scale
         self.mask_embedding = mask_embedding
         self.post_softcap = float(post_softcap) if post_softcap else None
         self.valid_vocab_size = int(valid_vocab_size) if valid_vocab_size else None
+        self._subset_lm_head, self._subset_vocab = _build_subset_head(
+            model, self.valid_vocab_size, subset_vocab
+        )
         self.target_layer_ids: list[int] = [
             int(i) for i in model.config.target_layer_ids
         ]
@@ -154,8 +241,6 @@ class DFlashDrafter:
         # Sliding-window draft layers: block query j attends the context
         # window ending at its own position instead of the block's start.
         self.query_windows = False
-        # A context copy that fills the block may replace the drafted block
-        # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
 
     @property
@@ -211,8 +296,6 @@ class DFlashDrafter:
 
     @property
     def capacity(self) -> int:
-        # A block of spare slots lets a predraft write every verify row
-        # without overwriting a position that is still attended.
         return self.ring_slots + self.block_size
 
     def seed(self, uid: Any, captured: Sequence[mx.array]) -> None:
@@ -263,8 +346,12 @@ class DFlashDrafter:
         """Queue one committed position per row from a batched ``(B, 1, H)`` capture."""
         if not captured:
             return
+        merged = _concat_captured(captured)
+        mx.async_eval(merged)
         for index, uid in enumerate(uids):
-            self.seed(uid, [layer[index : index + 1] for layer in captured])
+            row = self._row(uid)
+            self._queue(row, merged[index : index + 1])
+            self._bound_pending(row)
 
     def seed_request(
         self,
@@ -459,6 +546,22 @@ class DFlashDrafter:
         row = self._rows.get(uid)
         return 0 if row is None else row.fed
 
+    def _row_in_subset(self, gen_batch, state) -> bool:
+        if self._subset_lm_head is None or gen_batch is None:
+            return False
+        tokens = getattr(gen_batch, "tokens", None)
+        if not tokens or not tokens[0]:
+            return False
+        low, high, vocab = self._subset_vocab
+        for token in tokens[0][-_SUBSET_RECENT_TOKENS:]:
+            if not (0 <= token < low or high <= token < vocab):
+                return False
+        for entry in getattr(state, "queue", ()):
+            token = entry[0]
+            if not (0 <= token < low or high <= token < vocab):
+                return False
+        return True
+
     def draft(self, jobs: Sequence[tuple]) -> None:
         """Draft the next block for every job after its cycle committed.
 
@@ -487,7 +590,9 @@ class DFlashDrafter:
             sampler = None
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
-            rows.append((state, row, context, anchor, sampler))
+            rows.append(
+                (state, row, context, anchor, sampler, self._row_in_subset(gen_batch, state))
+            )
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
         started = time.perf_counter()
@@ -550,7 +655,14 @@ class DFlashDrafter:
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
             draft_rows.append(
-                (state, row, context, anchor.reshape(1).astype(mx.int32), sampler)
+                (
+                    state,
+                    row,
+                    context,
+                    anchor.reshape(1).astype(mx.int32),
+                    sampler,
+                    self._row_in_subset(gen_batch, state),
+                )
             )
             counts.append(count.reshape(1) + unfed)
             unfed_list.append(unfed)
@@ -682,7 +794,7 @@ class DFlashDrafter:
         # count the rest as skipped so absolute positions stay aligned. A
         # restored context precedes the captures and is already projected.
         segments, restored, lengths, bases = [], [], [], []
-        for _state, row, context, _anchor, _sampler in rows:
+        for _state, row, context, _anchor, _sampler, *_ in rows:
             prior = row.restored if commit else None
             if commit:
                 row.restored = None
@@ -736,7 +848,7 @@ class DFlashDrafter:
                 parts.append(part)
             h_ctx = mx.concatenate(parts, axis=0)
 
-        anchors = mx.concatenate([anchor for _, _, _, anchor, _ in rows]).astype(
+        anchors = mx.concatenate([anchor for _, _, _, anchor, *_ in rows]).astype(
             mx.int32
         )
         # DSpark's anchor row proposes the first token, so its block holds the
@@ -912,21 +1024,27 @@ class DFlashDrafter:
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
-        if self.post_softcap:
-            logits = model.lm_head(draft_hidden) * float(
+        selector = getattr(model, "candidate_selector", None)
+        use_subset = (
+            selector is not None
+            and self._subset_lm_head is not None
+            and all(len(entry) > 5 and entry[5] for entry in rows)
+        )
+        active_subset = self._subset_vocab if use_subset else None
+        if use_subset or self.post_softcap:
+            head = self._subset_lm_head if use_subset else model.lm_head
+            logits = head(draft_hidden) * float(
                 getattr(model.config, "output_multiplier", 1.0)
             )
+            softcap = getattr(model.config, "final_logit_softcapping", None)
+            if use_subset and not self.post_softcap and softcap is not None:
+                logits = mx.tanh(logits / softcap) * softcap
         else:
             logits = model._logits(draft_hidden)
-        samplers = [sampler for *_, sampler in rows]
-        selector = getattr(model, "candidate_selector", None)
+        samplers = [entry[4] for entry in rows]
         if markov is not None:
             prepare = getattr(markov, "prepare_block", None)
             if prepare is not None:
-                # Recurrent Markov heads start each block from the newest
-                # committed context row. A predraft's context holds every
-                # verify row, and only ``counts`` of them commit: the head
-                # must not read the row of a draft the target rejected.
                 newest, held = h_ctx, lengths
                 if counts is not None:
                     last = mx.concatenate(counts).astype(mx.int32) - 1
@@ -945,8 +1063,9 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                subset_vocab=active_subset,
             )
-        elif all(sampler is None for sampler in samplers):
+        elif all(sampler is None for sampler in samplers) and active_subset is None:
             if selector is not None:
                 search_logits = (
                     logits[..., : self.valid_vocab_size]
@@ -968,6 +1087,7 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                subset_vocab=active_subset,
             )
         else:
             proposals = selection.sample_positions(logits, samplers)
