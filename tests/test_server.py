@@ -2255,3 +2255,57 @@ def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
     assert srv._nonstream_recovery_text(
         extraction, content, output, tok, tools, start_in_thinking=True
     ) == (None, False)
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_tool_call_in_unclosed_thinking_stays_out_of_content():
+    """A call recovered from unclosed thinking ends the turn as tool_calls;
+    the reasoning must not also re-emit as a content delta."""
+    from omlx.api.openai_models import ChatCompletionRequest, Message
+    from omlx.server import stream_chat_completion
+
+    reasoning = "I should look up the weather first. " * 30
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+
+    class Engine:
+        tokenizer = None
+
+        async def stream_chat(self, messages, **kwargs):
+            yield GenerationOutput(
+                text="",
+                new_text=(
+                    f"<think>{reasoning}<tool_call>\n"
+                    '{"name": "get_weather", "arguments": {"city": "Paris"}}\n'
+                    "</tool_call>"
+                ),
+                prompt_tokens=8,
+                completion_tokens=60,
+                finished=True,
+                finish_reason="stop",
+            )
+
+    request = ChatCompletionRequest(
+        model="model",
+        messages=[Message(role="user", content="hi")],
+        stream=True,
+    )
+    payloads = []
+    async for chunk in stream_chat_completion(
+        Engine(),
+        [{"role": "user", "content": "hi"}],
+        request,
+        response_id="cc-2",
+        tools=tools,
+    ):
+        body = chunk.removeprefix("data: ").strip()
+        if body != "[DONE]":
+            payloads.append(json.loads(body))
+
+    deltas = [p["choices"][0].get("delta", {}) for p in payloads]
+    assert not any(reasoning in (d.get("content") or "") for d in deltas)
+    call_deltas = [d["tool_calls"] for d in deltas if d.get("tool_calls")]
+    assert call_deltas[0][0]["function"]["name"] == "get_weather"
+    finishes = [
+        c["finish_reason"] for p in payloads for c in p["choices"] if c.get("finish_reason")
+    ]
+    assert finishes[-1] == "tool_calls"
