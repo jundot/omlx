@@ -43,7 +43,7 @@ _MLX_LM_PREFIXES = (
 )
 _MLX_LM_NGRAM_TABLE_RE = re.compile(r"\.ngram_embedding\.(\d+)\.")
 _PLE_ID_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
-_LOOP_TENSOR_RE = re.compile(r"^(workspace_entry|mixer|pass)\.")
+_LOOP_TENSOR_RE = re.compile(r"^(workspace_entry|mixer|pass|coda|dflash_bridges)\.")
 _RMSNORM_CENTER_ANCHOR_RE = re.compile(
     r"^language_model\.model\.layers\.\d+"
     r"\.attn_hyper_connection\.hc_norm\.weight$"

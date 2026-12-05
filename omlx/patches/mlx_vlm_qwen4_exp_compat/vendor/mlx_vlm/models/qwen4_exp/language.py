@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -5011,6 +5012,20 @@ class Qwen4ExpModel(nn.Module):
                 else "",
             )
         self.loop = loop
+        # Loop passes, the workspace entry and the mixer all change the KV a
+        # trunk produces; the SSD cache revision must reflect the sidecar.
+        path = Path(path)
+        st_path = path / "loop_adapter_mlx.safetensors" if path.is_dir() else path
+        json_path = (
+            path / "loop_adapter_mlx.json"
+            if path.is_dir()
+            else path.with_suffix(".json")
+        )
+        stat = st_path.stat()
+        digest = hashlib.blake2b(digest_size=8)
+        digest.update(json_path.read_bytes())
+        digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
+        self._omlx_loop_signature = digest.hexdigest()
 
     def _run_loop_segment(
         self,
@@ -5237,6 +5252,10 @@ class Qwen4ExpModel(nn.Module):
         **kwargs,
     ):
         del kwargs
+        if cache is not None and any(
+            getattr(c, "_speculation", None) is not None for c in cache
+        ):
+            gdn_sink = []
         if self.loop is not None:
             return self._looped_call(
                 inputs,
@@ -5248,10 +5267,6 @@ class Qwen4ExpModel(nn.Module):
                 hidden_sink,
                 gdn_sink,
             )
-        if cache is not None and any(
-            getattr(c, "_speculation", None) is not None for c in cache
-        ):
-            gdn_sink = []
         hidden_states = (
             self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         )
