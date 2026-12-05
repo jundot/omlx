@@ -11,6 +11,9 @@ from omlx.utils.model_loading import dflash_batched_supported, dflash_compatibil
     [
         ("qwen3_5_moe", "vlm"),
         ("minicpmv4_7", "vlm"),
+        ("qwen4_moe", "vlm"),
+        ("qwen4_exp", "vlm"),
+        ("qwen4_moe_text", "vlm"),
         ("qwen3_moe", "batched"),
         ("inkling2", "vlm"),
         ("inkling2_loop", "vlm"),
@@ -25,6 +28,12 @@ def test_minicpm_v47_is_a_vlm_target_only():
     # MiniCPM-V 4.7 loads on the VLM engine (its text backbone is a Qwen3.5 MoE
     # behind a minicpmv4_7 wrapper); it is not a text-engine DFlash target.
     assert not dflash_batched_supported("minicpmv4_7", "batched")
+
+
+def test_qwen4_moe_is_a_vlm_target_only():
+    # Qwen4-35B-A3B loads on the VLM engine through the vendored Qwen4-Exp
+    # implementation; it is not a text-engine DFlash target.
+    assert not dflash_batched_supported("qwen4_moe", "batched")
 
 
 @pytest.mark.parametrize(

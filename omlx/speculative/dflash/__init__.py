@@ -47,12 +47,25 @@ _upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
     dflash = params.get("dflash_config") or {}
     ids = dflash.get("target_layer_ids") or params.get("target_layer_ids")
-    if "num_target_layers" not in params and ids:
+    if not params.get("num_target_layers") and ids:
         params = {**params, "num_target_layers": max(ids) + 1}
-    return _upstream_dflash2_from_dict(cls, params)
+    # The pinned validator rejects is_causal even though the attention
+    # implementation supports it; set it after construction instead.
+    is_causal = bool(
+        params.get("is_causal")
+        or dflash.get("is_causal")
+        or dflash.get("causal")
+    )
+    if is_causal:
+        params = {k: v for k, v in params.items() if k != "is_causal"}
+    config = _upstream_dflash2_from_dict(cls, params)
+    if is_causal:
+        config.is_causal = True
+    return config
 
 
-# mlx-vlm: DFlash2Config.from_dict lacks DFlashConfig's num_target_layers fallback.
+# mlx-vlm: DFlash2Config.from_dict lacks DFlashConfig's num_target_layers
+# fallback (and rejects is_causal, which the attention code supports).
 DFlash2Config.from_dict = classmethod(_dflash2_from_dict)
 
 
@@ -294,6 +307,13 @@ def load_dflash_drafter(
         if mask_path.is_file()
         else None
     )
+    language_model = getattr(target_model, "language_model", target_model)
+    # mlx-vlm's bind() checks num_target_layers against the real target depth;
+    # checkpoints that declare it loosely (null or max tap id + 1) normalize
+    # to the true layer count here. The field is only read by validators.
+    layers = getattr(getattr(language_model, "model", language_model), "layers", None)
+    if layers is not None and getattr(model.config, "num_target_layers", None):
+        model.config.num_target_layers = len(layers)
     if not inkling2_target:
         if (
             tokenizer is not None
@@ -302,7 +322,6 @@ def load_dflash_drafter(
             model.bind(target_model, tokenizer=tokenizer)
         else:
             model.bind(target_model)
-    language_model = getattr(target_model, "language_model", target_model)
     if inkling2_target:
         model.lm_head = language_model.lm_head
     block = resolve_block_size(

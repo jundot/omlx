@@ -88,6 +88,39 @@ def test_dflash2_num_target_layers_derives_from_target_ids():
     assert DFlash2Config.from_dict(params).num_target_layers == 41
 
 
+def test_dflash2_num_target_layers_null_derives_from_target_ids():
+    # RadixArk's Qwen4 DFlash2 checkpoint ships "num_target_layers": null.
+    params = _tiny_params(num_target_layers=None)
+    assert (
+        DFlash2Config.from_dict(params).num_target_layers
+        == max(TARGET_LAYER_IDS) + 1
+    )
+
+
+def test_dflash2_is_causal_config_loads():
+    # RadixArk's Qwen4 DFlash2 checkpoint ships "is_causal": true; the pinned
+    # validator rejects it even though the attention code supports it.
+    assert _tiny_config(is_causal=True).is_causal is True
+
+
+def test_load_dflash_drafter_normalizes_target_layer_count(tmp_path):
+    # RadixArk's checkpoint declares no target depth; the derived max-id+1
+    # value fails mlx-vlm's bind-time check against the real layer count.
+    ckpt = _tiny_params(num_target_layers=None, is_causal=True)
+    ckpt["architectures"] = ["DFlash2DraftModel"]
+    ckpt["dflash_config"]["target_layer_ids"] = [1, 3, 4]
+    model = DFlash2DraftModel(DFlash2Config.from_dict(ckpt))
+    weights = dict(nn.utils.tree_flatten(model.parameters()))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(ckpt))
+
+    drafter = dd.load_dflash_drafter(str(tmp_path), _tiny_target())
+
+    assert drafter.model.config.is_causal is True
+    assert drafter.model.layers[0].self_attn.is_causal is True
+    assert drafter.model.config.num_target_layers == TARGET_LAYERS
+
+
 def _tiny_target():
     embed = nn.Embedding(VOCAB, HIDDEN)
     lm_head = nn.Linear(HIDDEN, VOCAB, bias=False)
