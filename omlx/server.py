@@ -456,6 +456,21 @@ async def verify_inference_api_key(
     """Allow the manual inference opt-in without changing management auth."""
     if allows_unauthenticated_inference():
         return True
+
+    # An explicitly supplied API credential takes precedence over the browser
+    # session. This lets the chat UI detect and clear a revoked user sub-key
+    # instead of silently succeeding through the admin cookie.
+    if "authorization" in request.headers or "x-api-key" in request.headers:
+        return await verify_api_key(request, credentials)
+
+    # A logged-in admin session is good for inference too: the admin chat
+    # page calls /v1/* with the session cookie instead of carrying the main
+    # key in the browser (see apps/omlx-web/routes.py::chat_page).
+    from .admin.auth import verify_session
+
+    if verify_session(request):
+        return True
+
     return await verify_api_key(request, credentials)
 
 
