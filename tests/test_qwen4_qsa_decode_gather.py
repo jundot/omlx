@@ -1787,3 +1787,158 @@ def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
         assert mx.array_equal(aligned.view(mx.uint16), expected.view(mx.uint16)).item()
     else:
         assert mx.allclose(aligned, expected, rtol=1e-2, atol=1e-2).item()
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_qsa_quantized_gathered_prefill_decode_verify_and_batch_parity(
+    monkeypatch, bits
+):
+    from mlx.utils import tree_map
+
+    from omlx.patches.mlx_vlm_mtp import qwen35_verify_attention
+
+    monkeypatch.setattr(memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", 2)
+    monkeypatch.setattr(language, "_GATHERED_BATCH_DISABLED", False)
+    monkeypatch.setattr(language, "_row_exact_verify_armed", lambda: True)
+    config = _tiny_text_config()
+    config.hidden_size = config.head_dim = config.ple_embed_dim = 64
+    config.indexer_head_dim = 16
+    config.rope_parameters = {
+        "rope_type": "default",
+        "mrope_section": [4, 2, 2],
+        "rope_theta": 10_000,
+        "partial_rotary_factor": 0.25,
+    }
+
+    mx.random.seed(23)
+    attention = language.Qwen4ExpAttention(config)
+    attention.update(tree_map(lambda w: w.astype(mx.bfloat16), attention.parameters()))
+    mx.eval(attention.parameters())
+
+    prefix = mx.random.normal((1, 14, 64)).astype(mx.bfloat16)
+    step1 = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
+    verify_win = mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
+    tol = 0.01 if bits == 8 else 0.08
+
+    q_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    fp_cache = language.QSAKVCache()
+    assert attention._gathered_text_prefill_eligible(
+        prefix, "causal", q_cache, None, None, False
+    )
+    q_prefill = attention(prefix, mask="causal", cache=q_cache)
+    fp_prefill = attention(prefix, mask="causal", cache=fp_cache)
+    mx.eval(q_prefill, fp_prefill)
+    assert q_cache._omlx_last_prefill_gathered is True
+    assert mx.max(mx.abs((q_prefill - fp_prefill).astype(mx.float32))).item() < tol
+
+    assert attention._gathered_text_decode_eligible(
+        step1, "causal", q_cache, None, None, False
+    )
+    q_dec = attention(step1, mask="causal", cache=q_cache)
+    fp_dec = attention(step1, mask="causal", cache=fp_cache)
+    mx.eval(q_dec, fp_dec)
+    assert mx.max(mx.abs((q_dec - fp_dec).astype(mx.float32))).item() < tol
+
+    serial_cache, verify_cache = q_cache.extract(0), q_cache.extract(0)
+    assert attention._row_exact_gathered_verify_eligible(
+        verify_win, "causal", verify_cache, None, None, True
+    )
+    verify_out = attention(
+        verify_win, mask="causal", cache=verify_cache, target_verify=True
+    )
+    serial_out = mx.concatenate(
+        [
+            attention(verify_win[:, i : i + 1], mask="causal", cache=serial_cache)
+            for i in range(verify_win.shape[1])
+        ],
+        axis=1,
+    )
+    mx.eval(verify_out, serial_out)
+    assert mx.array_equal(verify_out, serial_out).item()
+
+    q_cache2 = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    mx.eval(
+        attention(
+            mx.random.normal((1, 11, 64)).astype(mx.bfloat16),
+            mask="causal",
+            cache=q_cache2,
+        )
+    )
+    batch_cache = language.QSAQuantizedKVCache.merge(
+        [q_cache.extract(0), q_cache2.extract(0)]
+    )
+    b_step = mx.random.normal((2, 1, 64)).astype(mx.bfloat16)
+    mask = language._create_qwen3_5_attention_mask(b_step, batch_cache)
+    assert (
+        attention._gathered_batch_paddings(b_step, mask, batch_cache, None, None, False)
+        == batch_cache.left_padding.tolist()
+    )
+    b_out = attention(b_step, mask=mask, cache=batch_cache)
+    ref_b = mx.concatenate(
+        [
+            attention(b_step[0:1], mask="causal", cache=q_cache.extract(0)),
+            attention(b_step[1:2], mask="causal", cache=q_cache2.extract(0)),
+        ],
+        axis=0,
+    )
+    mx.eval(b_out, ref_b)
+    assert mx.array_equal(b_out, ref_b).item()
+
+    short_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    mx.eval(attention(prefix[:, :4], mask="causal", cache=short_cache))
+    short_verify = attention(
+        verify_win[:, :2], mask="causal", cache=short_cache, target_verify=True
+    )
+    mx.eval(short_verify)
+    assert mx.all(mx.isfinite(short_verify)).item()
+    for bsz, cache_obj in ((1, short_cache), (2, batch_cache)):
+        assert not getattr(type(cache_obj), "_omlx_mtp_verify_attention_cache", False)
+        assert (
+            qwen35_verify_attention.verify_attention(
+                mx.zeros((bsz, 4, 2, 64), dtype=mx.bfloat16),
+                cache_obj.keys,
+                cache_obj.values,
+                cache=cache_obj,
+                scale=0.125,
+                mask="causal",
+            )
+            is None
+        )
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
+    from omlx.custom_kernels.attention import fast as attn_fast
+
+    if not (
+        attn_fast.is_native_available()
+        and attn_fast.has_symbol("sparse_gqa_attention")
+    ):
+        pytest.skip("native sparse_gqa_attention extension not built")
+
+    mx.random.seed(123 + bits)
+    queries = mx.random.normal((1, 16, 32, 256)).astype(mx.bfloat16)
+    kv_shape = (1, 2, 2112, 256)
+    q_k = tuple(mx.quantize(mx.random.normal(kv_shape).astype(mx.bfloat16), 64, bits))
+    q_v = tuple(mx.quantize(mx.random.normal(kv_shape).astype(mx.bfloat16), 64, bits))
+    iq = mx.random.normal((1, 32, 4, 128)).astype(mx.bfloat16)
+    ik = mx.random.normal((1, 2112, 128)).astype(mx.bfloat16)
+    ipos = mx.arange(2112, dtype=mx.int32)[None]
+    kw = dict(
+        num_query_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_head_dim=128,
+        compress_ratio=4,
+        token_budget=2048,
+        index_key_norm=lambda x: x,
+        apply_index_rope=lambda x, pos: x,
+        kv_group_size=64,
+        kv_bits=bits,
+    )
+    fn = qsa_fast.contiguous_causal_gathered_qsa
+    native_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", True)
+    portable_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
+    mx.eval(native_out, portable_out)
+    assert mx.max(mx.abs((native_out - portable_out).astype(mx.float32))).item() < 0.02
