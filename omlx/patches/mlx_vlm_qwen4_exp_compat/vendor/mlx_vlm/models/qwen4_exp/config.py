@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Union
 
@@ -162,6 +163,34 @@ class TextConfig(BaseModelConfig):
                 raise ValueError(f"rope_parameters must contain keys {required_keys}")
 
 
+_MLX_LM_NGRAM_QUANT_RE = re.compile(r"\.ngram_embedding\.(\d+)(?=\.|$)")
+
+
+def _remap_mlx_lm_quantization_keys(quantization):
+    """Rename mlx-lm-layout quantization entries to their load-time module paths.
+
+    ``_from_mlx_lm_layout`` moves ``ngram_embedding.<k>`` to
+    ``ngram_embedding.shards.<k>`` and splits ``input_mix_weight_down`` into a
+    truncated part plus ``block_inject_weight``.  A mixed-precision checkpoint's
+    quantization dict still names the pre-rename paths, so the renamed modules
+    fall back to the default bits.
+    """
+    if not isinstance(quantization, dict):
+        return quantization
+    remapped = {}
+    for key, value in quantization.items():
+        if not key.startswith("model.layers."):
+            remapped[key] = value
+            continue
+        key = _MLX_LM_NGRAM_QUANT_RE.sub(r".ngram_embedding.shards.\1", key)
+        remapped[key] = value
+        if "_hyper_connection.input_mix_weight_down" in key:
+            remapped.setdefault(
+                key.replace("input_mix_weight_down", "block_inject_weight"), value
+            )
+    return remapped
+
+
 @dataclass
 class ModelConfig(BaseModelConfig):
     text_config: TextConfig
@@ -188,12 +217,14 @@ class ModelConfig(BaseModelConfig):
             self.eos_token_id, self.text_config
         )
         quantization = self.quantization
-        self.quantization = sanitize_quantization_config(quantization)
+        self.quantization = _remap_mlx_lm_quantization_keys(
+            sanitize_quantization_config(quantization)
+        )
         if self.quantization_config == quantization:
             self.quantization_config = self.quantization
         else:
-            self.quantization_config = sanitize_quantization_config(
-                self.quantization_config
+            self.quantization_config = _remap_mlx_lm_quantization_keys(
+                sanitize_quantization_config(self.quantization_config)
             )
 
     @classmethod
