@@ -67,8 +67,15 @@ def audio_to_wav_bytes(audio_array, sample_rate: int) -> bytes:
                 audio_array = audio_array.astype(mx.float32)
         audio_array = np.array(audio_array)
 
-    # Flatten to 1-D (mono)
-    audio_array = audio_array.flatten()
+    # Keep the channel layout: stereo models emit (frames, channels), a
+    # channels-first array is transposed so the channel axis is last.
+    if audio_array.ndim == 2:
+        if audio_array.shape[0] < audio_array.shape[1]:
+            audio_array = audio_array.T
+        channels = audio_array.shape[1]
+    else:
+        audio_array = audio_array.reshape(-1)
+        channels = 1
 
     # Clip to [-1, 1] then convert to int16
     audio_array = np.clip(audio_array, -1.0, 1.0)
@@ -76,7 +83,7 @@ def audio_to_wav_bytes(audio_array, sample_rate: int) -> bytes:
 
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
+        wf.setnchannels(channels)
         wf.setsampwidth(2)  # 16-bit
         wf.setframerate(sample_rate)
         wf.writeframes(audio_int16.tobytes())
