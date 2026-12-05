@@ -3755,10 +3755,8 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
             state.controller = None
             state.depth = requested
     if _drafter_for(gen_batch.model) is not None or _shared_verify_width(gen_batch.model):
-        # Clip before grouping so rows that share a window verify together. A shared
-        # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
-            if state.chain:
+            if state.chain and not state.copy_drafts:
                 _clip_block_drafts(
                     state,
                     (
@@ -4661,10 +4659,8 @@ def _run_verify_cycle_chain(
     if (
         drafter is not None
         and verify_result is None
-        and not (state.copy_drafts and int(state.drafts.shape[0]) > drafter.depth)
+        and not state.copy_drafts
     ):
-        # A shared verify was already built from the drafts it was given. A
-        # copy longer than the block is not the drafter's block to clip.
         _clip_block_drafts(
             state,
             state.controller.cur if state.controller is not None else state.depth,
@@ -4723,10 +4719,9 @@ def _run_verify_cycle_chain(
             row_snaps[j] = _snap_snapshotable(verify_procs)
         rows = mx.stack(applied)
     combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
-    # A block drafter can start the next block on the GPU while the host
-    # settles this cycle; plain single-row cycles only.
     can_predraft = (
         drafter is not None
+        and not copy_cycle
         and procs is None
         and draft_jobs is None
         and commit_cache is None
@@ -4993,15 +4988,20 @@ def _run_verify_cycle_chain(
         # A block drafter's row may verify a copy of a repeated stretch of the
         # context instead of its block; only a copy that fills the block does.
         copied = []
+        copy_after = getattr(drafter, "context_copy", False)
         if (
             drafter is not None
             and draft_jobs is None
-            and getattr(drafter, "context_copy", False)
+            and copy_after
+            and (
+                copy_after is True
+                or len(gen_batch.tokens[0]) + len(committed_ids) > int(copy_after)
+            )
         ):
             copied = _context_copy_drafts(
                 gen_batch, state, committed_ids, block=drafter.depth
             )
-        if drafter is not None and predrafted and m == m_gpu:
+        if drafter is not None and predrafted and m == m_gpu and not copied:
             drafter.adopt_predraft(state, m + 1)
         elif drafter is not None:
             if predrafted:

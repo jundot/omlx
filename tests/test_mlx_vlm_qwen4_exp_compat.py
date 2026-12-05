@@ -2725,3 +2725,34 @@ def test_qwen4_moe_dflash_next_layer_mix_and_verify_rollback():
     mx.eval(after_rollback.logits, after_replay.logits)
     assert mx.allclose(after_rollback.logits, after_replay.logits, rtol=1e-3, atol=1e-3).item()
 
+
+@pytest.mark.parametrize("nax,want", [(False, False), (True, True)])
+def test_qwen4_non_exact_verify_qsa_prefers_masked_sdpa_off_nax(monkeypatch, nax, want):
+    text = dc_replace(
+        _tiny_config().text_config,
+        hidden_size=128,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+    )
+    attn = qwen4_language.Qwen4ExpAttention(text)
+    attn.set_dtype(mx.bfloat16)
+    mx.eval(attn.parameters())
+    cache = qwen4_language.QSAKVCache()
+    mx.eval(attn(mx.zeros((1, 12, 128), dtype=mx.bfloat16), cache=cache))
+    monkeypatch.setattr(qwen4_language, "_row_exact_verify_armed", lambda: False)
+    monkeypatch.setattr(qwen4_language, "is_nax_available", lambda: nax)
+    monkeypatch.setattr(qwen4_language, "masked_decode_sdpa_ready", lambda *a: True)
+    mx.eval(
+        attn(
+            mx.zeros((1, 3, 128), dtype=mx.bfloat16),
+            mask="causal",
+            cache=cache,
+            target_verify=True,
+        )
+    )
+    assert cache._omlx_last_prefill_gathered is want
+
+

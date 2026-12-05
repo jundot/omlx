@@ -1404,6 +1404,8 @@ def test_dflash2_subset_vocab_matches_full_head_and_falls_back():
     mx.eval(model.parameters())
 
     full = dd.DFlashDrafter(model, block_size=BLOCK, source_path="tiny")
+    assert full.context_copy == full.window
+    assert full.capacity == full.ring_slots + 16
     sub = dd.DFlashDrafter(
         model, block_size=BLOCK, source_path="tiny", subset_vocab=(16, 56, VOCAB)
     )

@@ -14,6 +14,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
+from ...patches.mlx_lm_mtp.context_copy import MAX_COPY
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
 
@@ -241,7 +242,9 @@ class DFlashDrafter:
         # Sliding-window draft layers: block query j attends the context
         # window ending at its own position instead of the block's start.
         self.query_windows = False
-        self.context_copy = False
+        self.context_copy = (
+            self.window if hasattr(model, "candidate_selector") else False
+        )
 
     @property
     def window(self) -> int:
@@ -296,7 +299,8 @@ class DFlashDrafter:
 
     @property
     def capacity(self) -> int:
-        return self.ring_slots + self.block_size
+        spare = max(self.block_size, MAX_COPY + 1 if self.context_copy else 0)
+        return self.ring_slots + spare
 
     def seed(self, uid: Any, captured: Sequence[mx.array]) -> None:
         """Queue prefill captures ``[(1, n, H), ...]`` as context for ``uid``."""
