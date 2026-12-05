@@ -2122,6 +2122,72 @@ class TestParseToolCallsSyntaxError:
         assert args == {"action": "disable", "job_id": "JOB-1"}
         assert cleaned == ""
 
+    def test_unclosed_envelope_ending_at_invoke_boundary_recovers_call(self):
+        """A stopped reply that never emits </tool_call> after a complete
+        invoke-dialect body is recoverable at EOF (#5972)."""
+
+        def failing_parser(text, tools):
+            raise ValueError("No function provided.")
+
+        tok = self._qwen_tok(failing_parser)
+        text = (
+            "Checking the job.\n"
+            '<tool_call>function_calls><invoke name="cron">'
+            '<parameter name="action">disable</parameter>'
+            '<parameter name="job_id">JOB-1</parameter>'
+            "</invoke></function_calls>\n"
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "cron",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string"},
+                            "job_id": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        ]
+        cleaned, tool_calls, errors = parse_qwen_tool_calls(
+            text, tok, tools, "stop"
+        )
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "cron"
+        args = json.loads(tool_calls[0].function.arguments)
+        assert args == {"action": "disable", "job_id": "JOB-1"}
+        assert cleaned == "Checking the job."
+        assert errors == ()
+
+    def test_unclosed_envelope_mid_body_stays_incomplete(self):
+        """An unclosed invoke body must not be closed at a non-dialect end."""
+
+        def failing_parser(text, tools):
+            raise ValueError("No function provided.")
+
+        tok = self._qwen_tok(failing_parser)
+        text = (
+            "Checking the job.\n"
+            '<tool_call>function_calls><invoke name="cron">'
+            '<parameter name="action">disable</parameter>'
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "cron",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        _, tool_calls, errors = parse_qwen_tool_calls(text, tok, tools, "stop")
+        assert tool_calls is None
+        assert "incomplete" in errors
+
     def test_glm_arg_value_with_quoted_invoke_is_not_a_call(self):
         """An <invoke> inside <arg_value> is quoted text, not a call (#5972)."""
 

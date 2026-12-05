@@ -2521,6 +2521,19 @@ def parse_qwen_tool_calls(
             envelope = text[start:end]
         else:
             end = function_end
+            if (
+                end is None
+                and paired
+                and finish_reason == "stop"
+                and not text.startswith(_XML_FUNCTION_OPEN, function_start)
+                and text[function_start:]
+                .rstrip()
+                .endswith(("</function_calls>", "</invoke>"))
+            ):
+                # The reply stopped at a clean invoke-dialect boundary
+                # without emitting </tool_call>: close the envelope so the
+                # drifted body reaches the recovery parse.
+                end = len(text)
             if end is None or (
                 paired
                 and (
