@@ -34,6 +34,8 @@ from ..cluster.identity import get_node_identity
 from ..cluster.pairing import get_pairing_manager
 from ..cluster.registry import get_device_registry
 from ..cluster.transport import probe_host_interfaces
+from ..settings import get_settings
+from ..utils.tls import client_ssl_context, url_scheme
 from . import wire
 from .adapter import StageAdapter
 from .adapters import adapter_for
@@ -93,11 +95,13 @@ def _data_token(cluster_key: bytes, session: bytes) -> bytes:
 
 
 def _identity(address: str, port: int) -> dict[str, Any] | None:
-    url = f"http://{address}:{port}/api/cluster/node_id"
+    tls = get_settings().tls
+    url = f"{url_scheme(tls.enabled)}://{address}:{port}/api/cluster/node_id"
+    context = client_ssl_context(tls.ca_bundle) if tls.enabled else None
     try:
-        with urllib.request.urlopen(
-            url, timeout=3
-        ) as response:  # noqa: S310 - a paired LAN address
+        with urllib.request.urlopen(  # noqa: S310 - a paired LAN address
+            url, timeout=3, context=context
+        ) as response:
             reply = json.loads(response.read(65536))
     except urllib.error.URLError as error:
         # macOS refuses a process without Local Network access this way.

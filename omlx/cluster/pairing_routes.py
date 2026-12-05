@@ -216,7 +216,7 @@ def _send_invite(manager: PairingManager, node_id: str) -> bool:
     ):
         try:
             manager._http_post(
-                f"http://{addr}:{peer.http_port}/api/cluster/pair/invited",
+                f"{manager.scheme}://{addr}:{peer.http_port}/api/cluster/pair/invited",
                 invite,
                 3.0,
             )

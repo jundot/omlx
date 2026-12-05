@@ -162,8 +162,8 @@ final class ServerScreenVM {
             self.logLevel = canonicalize(level: dto.server.logLevel)
             self.autoStartOnLaunch = dto.server.autoStartOnLaunch ?? true
             self.appliedBindAddress = dto.server.host
-            self.effectiveHost = AppConfig.connectableHost(for: dto.server.host)
-            self.effectivePort = dto.server.port
+            self.effectiveHost = client.host
+            self.effectivePort = client.port
             self.sseKeepaliveMode = dto.server.sseKeepaliveMode ?? "chunk"
             self.maxAudioUploadSizeText = dto.server.maxAudioUploadSize ?? "100MB"
             self.serverAliasesText = dto.server.serverAliases.joined(separator: ", ")
@@ -446,7 +446,7 @@ final class ServerScreenVM {
                 }
                 if let nextHost {
                     self.appliedBindAddress = nextHost
-                    self.effectiveHost = AppConfig.connectableHost(for: nextHost)
+                    self.effectiveHost = "127.0.0.1"
                 }
                 self.lastError = nil
                 self.snapshotApplyBaselines()
@@ -591,7 +591,7 @@ final class ServerScreenVM {
             do {
                 try await services.applyServerEndpoint(host: next)
                 self.appliedBindAddress = next
-                self.effectiveHost = AppConfig.connectableHost(for: next)
+                self.effectiveHost = "127.0.0.1"
             } catch {
                 self.lastError = error.omlxDescription
             }
@@ -676,7 +676,7 @@ final class ServerScreenVM {
                     if let p = parsedPort, portChanged { self.effectivePort = p }
                     if hostChanged {
                         self.appliedBindAddress = host
-                        self.effectiveHost = AppConfig.connectableHost(for: host)
+                        self.effectiveHost = "127.0.0.1"
                     }
                 } else {
                     try await services.restartServer()

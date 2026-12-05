@@ -15,6 +15,8 @@ Usage:
 """
 
 import argparse
+import asyncio
+import contextlib
 import errno
 import faulthandler
 import math
@@ -79,6 +81,10 @@ def _has_cli_overrides(args) -> bool:
         "https_proxy",
         "no_proxy",
         "ca_bundle",
+        "tls_port",
+        "tls_cert",
+        "tls_key",
+        "tls_ca_bundle",
     )
     if any(getattr(args, field, None) is not None for field in persisted_fields):
         return True
@@ -361,34 +367,119 @@ def serve_command(args):
         if not _is_local_address(h):
             print(f"Warning: skipping {h}, it is not assigned to any local interface")
             bind_hosts.remove(h)
-    for h in bind_hosts:
-        print(f"Binding server at http://{bracket_host(h)}:{settings.server.port}")
+
+    tls_enabled = settings.tls.enabled
+    ssl_certfile = (
+        str(Path(settings.tls.cert_file).expanduser()) if tls_enabled else None
+    )
+    ssl_keyfile = str(Path(settings.tls.key_file).expanduser()) if tls_enabled else None
     # uvicorn does not support "trace" — map to "debug" for its internal logging
     uvicorn_level = (
         "debug" if settings.server.log_level == "trace" else settings.server.log_level
     )
     # Only show access logs at trace level
     show_access_log = settings.server.log_level == "trace"
-    uvicorn_config = uvicorn.Config(
-        "omlx.server:app",
-        host=bind_hosts[0],
-        port=settings.server.port,
-        log_level=uvicorn_level,
-        access_log=show_access_log,
-        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
-    )
-    # Bind a socket per host so an occupied port fails fast before model preload.
-    # uvicorn.Server.run(sockets=[...]) accepts a list and listens on all of them.
-    serve_sockets = [uvicorn_config.bind_socket()]
-    for h in bind_hosts[1:]:
-        extra_cfg = uvicorn.Config(
+
+    def _make_config(
+        host: str,
+        port: int,
+        *,
+        ssl_certfile: str | None = None,
+        ssl_keyfile: str | None = None,
+        lifespan: str = "auto",
+    ) -> uvicorn.Config:
+        return uvicorn.Config(
             "omlx.server:app",
-            host=h,
-            port=settings.server.port,
+            host=host,
+            port=port,
             log_level=uvicorn_level,
             access_log=show_access_log,
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
+            lifespan=lifespan,
         )
-        serve_sockets.append(extra_cfg.bind_socket())
+
+    # Bind a socket per address so an occupied port fails fast before model
+    # preload. uvicorn's pre-bound path accepts one socket per address family.
+    def _bind_sockets(
+        hosts: list[str],
+        port: int,
+        *,
+        ssl_certfile: str | None = None,
+        ssl_keyfile: str | None = None,
+    ) -> tuple[list[str], list[socket.socket]]:
+        sockets = []
+        for h in hosts:
+            socket_cfg = _make_config(
+                h,
+                port,
+                ssl_certfile=ssl_certfile,
+                ssl_keyfile=ssl_keyfile,
+            )
+            sockets.append(socket_cfg.bind_socket())
+        return hosts, sockets
+
+    def _expand_localhost(hosts: list[str]) -> list[str]:
+        expanded: list[str] = []
+        for h in hosts:
+            if h.lower() != "localhost":
+                if h not in expanded:
+                    expanded.append(h)
+                continue
+            for loopback in ("127.0.0.1", "::1"):
+                if loopback not in expanded:
+                    expanded.append(loopback)
+        return expanded
+
+    def _with_local_control(hosts: list[str]) -> list[str]:
+        expanded = _expand_localhost(hosts)
+        lowered = {h.lower() for h in expanded}
+        if "::" in lowered:
+            return expanded
+        if "0.0.0.0" not in lowered and "127.0.0.1" not in lowered:
+            expanded.append("127.0.0.1")
+        if "::1" not in lowered:
+            expanded.append("::1")
+        return expanded
+
+    if tls_enabled:
+        # The local control endpoint always stays on loopback HTTP. The
+        # configured host and TLS port are only used by the public HTTPS
+        # listener.
+        http_hosts = ["127.0.0.1", "::1"]
+        http_port = settings.server.port
+        https_hosts = _expand_localhost(bind_hosts)
+        https_port = settings.tls.port
+        http_socket_hosts, http_sockets = _bind_sockets(http_hosts, http_port)
+        https_socket_hosts, https_sockets = _bind_sockets(
+            https_hosts,
+            https_port,
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
+        )
+        print(f"TLS: on (certificate: {settings.tls.cert_file})")
+        for h in http_socket_hosts:
+            print(f"Binding local HTTP at http://{bracket_host(h)}:{http_port}")
+        for h in https_socket_hosts:
+            print(f"Binding HTTPS at https://{bracket_host(h)}:{https_port}")
+        http_config = _make_config(http_socket_hosts[0], http_port)
+        https_config: uvicorn.Config | None = _make_config(
+            https_socket_hosts[0],
+            https_port,
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
+            lifespan="off",
+        )
+    else:
+        http_hosts = _with_local_control(bind_hosts)
+        http_port = settings.server.port
+        http_socket_hosts, http_sockets = _bind_sockets(http_hosts, http_port)
+        https_sockets: list[socket.socket] = []
+        https_config = None
+        http_config = _make_config(http_socket_hosts[0], http_port)
+        for h in http_socket_hosts:
+            print(f"Binding server at http://{bracket_host(h)}:{http_port}")
 
     # Read by omlx.server at import time.
     if getattr(args, "headless", False):
@@ -493,16 +584,60 @@ def serve_command(args):
         )
         latest_transformers(settings.base_path).finish_boot()
 
-        for h in bind_hosts:
-            print(f"Starting server at http://{bracket_host(h)}:{settings.server.port}")
-        try:
-            uvicorn.Server(uvicorn_config).run(sockets=serve_sockets)
-        except KeyboardInterrupt:
-            pass
+        if https_config is None:
+            for h in http_socket_hosts:
+                print(f"Starting server at http://{bracket_host(h)}:{http_port}")
+            try:
+                uvicorn.Server(http_config).run(sockets=http_sockets)
+            except KeyboardInterrupt:
+                pass
+        else:
+
+            class _SecondaryServer(uvicorn.Server):
+                """Serve the auxiliary listener without owning the lifespan."""
+
+                @contextlib.contextmanager
+                def capture_signals(self):
+                    yield
+
+            primary = uvicorn.Server(http_config)
+            secondary = _SecondaryServer(https_config)
+
+            for h in http_socket_hosts:
+                print(f"Starting local HTTP at http://{bracket_host(h)}:{http_port}")
+            for h in https_socket_hosts:
+                print(f"Starting HTTPS at https://{bracket_host(h)}:{https_port}")
+
+            async def _serve_both() -> None:
+                primary_task = asyncio.create_task(primary.serve(http_sockets))
+                secondary_task = asyncio.create_task(
+                    secondary.serve(https_sockets)
+                )
+                try:
+                    done, _ = await asyncio.wait(
+                        {primary_task, secondary_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in done:
+                        if task.cancelled():
+                            continue
+                        if exc := task.exception():
+                            raise exc
+                finally:
+                    primary.should_exit = True
+                    secondary.should_exit = True
+                    await asyncio.gather(
+                        primary_task, secondary_task, return_exceptions=True
+                    )
+
+            try:
+                asyncio.run(_serve_both())
+            except KeyboardInterrupt:
+                pass
     finally:
         # Uvicorn closes sockets during normal shutdown; this covers failures
         # after bind succeeds but before the server takes ownership.
-        for sock in serve_sockets:
+        for sock in http_sockets + https_sockets:
             sock.close()
 
 
@@ -545,9 +680,10 @@ def launch_command(args, extra_args: list[str] | None = None):
     # for connecting. Wildcard addresses (0.0.0.0, ::) are valid bind targets
     # but not connectable — fall back to localhost in that case.
     first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
-    connect_host = (
-        first_bind if first_bind not in ("", "0.0.0.0", "::") else "127.0.0.1"
-    )
+    if settings.tls.enabled or first_bind in ("", "0.0.0.0", "::"):
+        connect_host = "127.0.0.1"
+    else:
+        connect_host = first_bind
     base_url = f"http://{bracket_host(connect_host)}:{port}"
 
     # Claude Desktop resolves tier aliases server-side, so it needs no
@@ -1399,6 +1535,32 @@ Example directory structure:
         type=str,
         default=None,
         help="Path to CA bundle PEM file for TLS interception environments",
+    )
+    serve_parser.add_argument(
+        "--tls-port",
+        type=int,
+        default=None,
+        help="HTTPS port on the configured host (default: 8443)",
+    )
+    serve_parser.add_argument(
+        "--tls-cert",
+        type=str,
+        default=None,
+        help="Path to the PEM certificate chain for HTTPS. The server "
+        "certificate comes first, followed by any intermediates",
+    )
+    serve_parser.add_argument(
+        "--tls-key",
+        type=str,
+        default=None,
+        help="Path to the PEM private key for HTTPS. Must match --tls-cert",
+    )
+    serve_parser.add_argument(
+        "--tls-ca-bundle",
+        type=str,
+        default=None,
+        help="Path to the PEM CA bundle cluster peers and the prefill helper "
+        "use to verify this server when TLS is enabled",
     )
 
     # Base path and auth

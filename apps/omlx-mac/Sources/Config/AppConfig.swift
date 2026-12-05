@@ -27,11 +27,9 @@ import Foundation
 struct AppConfig: Sendable, Equatable, Codable {
     /// The raw bind address the user configured (e.g. `0.0.0.0`, `127.0.0.1`, `localhost`).
     var bindAddress: String
-    /// The connectable host — normalises wildcard/local binds to loopback
-    /// because they are bind addresses, not always connectable URL hosts.
-    var host: String {
-        Self.connectableHost(for: bindAddress)
-    }
+
+    /// The local control listener always binds loopback on `port`.
+    var host: String { "127.0.0.1" }
     var port: Int
     /// Whether the macOS app should start the managed server automatically
     /// when the app launches.

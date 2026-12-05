@@ -114,11 +114,8 @@ final class ServerProcess: @unchecked Sendable {
     // Inputs
 
     private(set) var bindAddress: String
-    /// The connectable host — normalises `0.0.0.0` → `127.0.0.1` because
-    /// `0.0.0.0` is a bind wildcard, not a connectable address.
-    var host: String {
-        AppConfig.connectableHost(for: bindAddress)
-    }
+    /// The local control listener always binds loopback on `port`.
+    var host: String { "127.0.0.1" }
     private(set) var port: Int
     private(set) var basePath: URL
     private let runtime: PythonRuntime
@@ -178,10 +175,7 @@ final class ServerProcess: @unchecked Sendable {
         self.port     = port
         self.basePath = basePath
         self.logURL   = ServerProcess.defaultLogURL()
-        self.resolver = PortConflictResolver(
-            host: AppConfig.connectableHost(for: bindAddress),
-            port: port
-        )
+        self.resolver = PortConflictResolver(host: "127.0.0.1", port: port)
     }
 
     // MARK: - Public surface
