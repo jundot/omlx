@@ -1224,6 +1224,8 @@ def _vision_weight_bytes(model_path: Path) -> int:
                 if header_len > 512 * 1024 * 1024:  # corrupt / not safetensors
                     continue
                 header = json.loads(f.read(header_len))
+                if not isinstance(header, dict):
+                    continue
         except (OSError, ValueError, struct.error):
             continue
         for name, meta in header.items():
