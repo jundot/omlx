@@ -312,6 +312,36 @@ class TestLlama4PreLoadDispatch:
         apply_mock.assert_called_once_with()
 
 
+class TestVendoredAutoMapPreLoadDispatch:
+    def test_vendored_model_type_applies_patch(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(model_loading, "_patch_mlx_lm_load_config", lambda: None)
+        apply_mock = MagicMock(return_value=True)
+        monkeypatch.setitem(
+            sys.modules,
+            "omlx.patches.vendored_auto_map",
+            MagicMock(apply_vendored_auto_map_patch=apply_mock),
+        )
+
+        path = _write_config(tmp_path, '{"model_type": "qwen4_moe"}')
+        maybe_apply_pre_load_patches(path)
+
+        apply_mock.assert_called_once_with()
+
+    def test_unvendored_model_type_skips_patch(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(model_loading, "_patch_mlx_lm_load_config", lambda: None)
+        apply_mock = MagicMock(return_value=True)
+        monkeypatch.setitem(
+            sys.modules,
+            "omlx.patches.vendored_auto_map",
+            MagicMock(apply_vendored_auto_map_patch=apply_mock),
+        )
+
+        path = _write_config(tmp_path, '{"model_type": "llama"}')
+        maybe_apply_pre_load_patches(path)
+
+        apply_mock.assert_not_called()
+
+
 class TestLoadTextModel:
     def test_forwards_trust_remote_code(self, tmp_path, monkeypatch):
         path = _write_config(tmp_path, '{"model_type": "llama"}')

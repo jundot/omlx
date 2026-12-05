@@ -1,0 +1,6 @@
+{
+    "processor_class": "Qwen4VLProcessor",
+    "auto_map": {
+        "AutoProcessor": "processing_qwen4.Qwen4VLProcessor"
+    }
+}
