@@ -419,6 +419,8 @@ def serve_command(args):
         # Build scheduler config for BatchedEngine. Settings already include
         # the CLI args and leave the SSD cache dir unset when it is off.
         scheduler_config = settings.to_scheduler_config()
+        if args.prefill_step_size is not None:
+            scheduler_config.prefill_step_size = args.prefill_step_size
         if args.no_cache:
             scheduler_config.paged_ssd_cache_dir = None
         paged_ssd_cache_dir = scheduler_config.paged_ssd_cache_dir
@@ -1288,6 +1290,16 @@ Example directory structure:
         type=int,
         default=None,
         help="Max embedding inputs processed in one forward pass. Higher values increase throughput but use more memory. (default: 32)",
+    )
+
+    serve_parser.add_argument(
+        "--prefill-step-size",
+        type=int,
+        choices=(256, 512, 1024, 2048),
+        default=None,
+        help="Base number of prompt tokens per prefill step for this server. "
+        "Smaller steps can reduce peak memory at the cost of throughput. "
+        "Model-specific prefill rules may adjust the effective step size.",
     )
 
     # Memory guard options

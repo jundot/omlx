@@ -1128,6 +1128,7 @@ class TestServeCommandFunctions:
             "max_audio_upload_size": None,
             "max_concurrent_requests": None,
             "embedding_batch_size": None,
+            "prefill_step_size": None,
             "memory_guard": None,
             "memory_guard_gb": None,
             "paged_ssd_cache_dir": None,
@@ -1194,6 +1195,7 @@ class TestServeCommandFunctions:
         settings.save = MagicMock()
         settings.save_cli_overrides = MagicMock()
         settings.to_scheduler_config = lambda: SimpleNamespace(
+            prefill_step_size=2048,
             paged_ssd_cache_dir=None,
             paged_ssd_cache_max_size=0,
             hot_cache_max_size=0,
@@ -1401,9 +1403,11 @@ class TestServeCommandFunctions:
         assert _is_local_address("127.0.0.1")
         assert not _is_local_address("192.0.2.1")
 
-    @pytest.mark.parametrize("headless", [False, True])
+    @pytest.mark.parametrize(
+        ("headless", "prefill_step_size"), [(False, None), (True, None), (False, 512)]
+    )
     def test_serve_hands_prebound_socket_to_uvicorn(
-        self, tmp_path, monkeypatch, headless
+        self, tmp_path, monkeypatch, headless, prefill_step_size
     ):
         """Successful serve startup should pass the pre-bound socket into uvicorn."""
         import os
@@ -1411,11 +1415,16 @@ class TestServeCommandFunctions:
         import omlx
         import uvicorn
 
-        from omlx.cli import serve_command
+        from omlx.cli import main
 
         host, port = "127.0.0.1", 0
         settings = self._make_settings(tmp_path, host=host, port=port)
-        args = self._make_serve_args(tmp_path, host=host, port=port, headless=headless)
+        argv = ["omlx", "serve", "--base-path", str(tmp_path), "--no-cache"]
+        if headless:
+            argv.append("--headless")
+        if prefill_step_size is not None:
+            argv.extend(["--prefill-step-size", str(prefill_step_size)])
+        monkeypatch.setattr(sys, "argv", argv)
         events = []
         monkeypatch.delenv("OMLX_HEADLESS", raising=False)
 
@@ -1466,9 +1475,11 @@ class TestServeCommandFunctions:
         monkeypatch.setattr("uvicorn.Config.bind_socket", tracking_bind_socket)
         monkeypatch.setattr("uvicorn.Server.run", fake_run)
 
-        serve_command(args)
+        main()
 
         fake_server.init_server.assert_called_once()
+        scheduler_config = fake_server.init_server.call_args.kwargs["scheduler_config"]
+        assert scheduler_config.prefill_step_size == (prefill_step_size or 2048)
         assert events == ["bind", "init", "1" if headless else None, "run"]
         assert captured["shutdown"] == 5
         assert captured["socket_count"] == 1
