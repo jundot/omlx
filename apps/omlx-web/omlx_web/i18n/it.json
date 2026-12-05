@@ -2175,6 +2175,7 @@
   "chat.allow_svg": "Consenti SVG",
   "chat.allow_svg_warning": "Attenzione all'iniezione di codice dannoso.",
   "chat.close_sidebar": "Chiudi barra laterale",
+  "chat.go_to_admin": "Torna all'Admin",
   "chat.drawer_title": "Impostazioni modello e profilo",
   "chat.stop_generating_tooltip": "Interrompi generazione",
   "chat.show_settings_tooltip": "Mostra impostazioni",
