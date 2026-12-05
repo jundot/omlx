@@ -210,6 +210,141 @@ _D_SOURCE = r"""
     }
 """
 
+# Ten-row M5 Pro verification. Each group reads the quantized weights once for
+# five activation rows. The lane dots and four K-slice sums keep their original order.
+_D_Q8_VERIFY_SOURCE = r"""
+    constexpr int ROWS = 5;
+
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint row = threadgroup_position_in_grid.z * ROWS;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr int KS = 4;
+    constexpr int SLICE = K / KS;
+    constexpr int GROUPS = K / GS_D;
+    threadgroup float part[ROWS][KS][8];
+    const device T *x = xn + (size_t)row * K;
+    const int rg = int(sg & 1);
+    const int ks = int(sg >> 1);
+    if (tg < R / 8) {
+        constexpr int PF = hc_pack_factor<BITS_D>();
+        constexpr int BP = hc_bytes_per_pack<BITS_D>();
+        constexpr int ROW_BYTES = K * BP / PF;
+        constexpr int PPT = 2;
+        constexpr int VPT = PF * PPT;
+        constexpr int BLOCK = VPT * 32;
+        constexpr int SCALE_STEP = GS_D / VPT;
+        const int out_row = int(tg) * 8 + rg * 4;
+        const device uint8_t *wp = (const device uint8_t *)down_w + out_row * ROW_BYTES +
+                                   ks * (SLICE * BP / PF) + int(lane) * PPT * BP;
+        const device T *sp =
+            down_s + out_row * GROUPS + ks * (SLICE / GS_D) + int(lane) / SCALE_STEP;
+        const device T *bp =
+            down_b + out_row * GROUPS + ks * (SLICE / GS_D) + int(lane) / SCALE_STEP;
+        const device T *xp = x + ks * SLICE + int(lane) * VPT;
+        float result[ROWS][4] = {};
+
+        static_assert(SLICE % BLOCK == 0, "Q8 verify slice must contain whole SIMD blocks");
+        for (int k = 0; k < SLICE; k += BLOCK) {
+            float values[ROWS][VPT], sums[ROWS];
+            for (int m = 0; m < ROWS; m++)
+                sums[m] = hc_load_vector<T, VPT, BITS_D>(xp + m * K, values[m]);
+            for (int r = 0; r < 4; r++) {
+                const float scale = float(sp[r * GROUPS]), bias = float(bp[r * GROUPS]);
+                uint8_t weights[VPT];
+                for (int j = 0; j < VPT; j++)
+                    weights[j] = wp[r * ROW_BYTES + j];
+                for (int m = 0; m < ROWS; m++) {
+                    float dot = 0;
+                    for (int j = 0; j < VPT; j++)
+                        dot += values[m][j] * float(weights[j]);
+                    result[m][r] += scale * dot + sums[m] * bias;
+                }
+            }
+            wp += BLOCK * BP / PF;
+            sp += BLOCK / GS_D;
+            bp += BLOCK / GS_D;
+            xp += BLOCK;
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int m = 0; m < ROWS; m++) {
+                float v = simd_sum(result[m][r]);
+                if (lane == 0)
+                    part[m][ks][rg * 4 + r] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 2 && lane < 4) {
+            const int r = int(lane);
+            for (int m = 0; m < ROWS; m++) {
+                float v = part[m][0][sg * 4 + r] + part[m][1][sg * 4 + r] + part[m][2][sg * 4 + r] +
+                          part[m][3][sg * 4 + r];
+                v = v / float(HC);
+                act[(size_t)(row + m) * R + int(tg) * 8 + int(sg) * 4 + r] =
+                    T(v / (1.0f + metal::exp(-v)));
+            }
+        }
+        return;
+    }
+    if (INJ == 0)
+        return;
+    {
+        constexpr int PF = hc_pack_factor<BITS_I>();
+        constexpr int BP = hc_bytes_per_pack<BITS_I>();
+        constexpr int ROW_BYTES = K * BP / PF;
+        constexpr int PPT = 1;
+        constexpr int VPT = PF;
+        constexpr int BLOCK = VPT * 32;
+        constexpr int GROUPS_I = K / GS_I;
+        constexpr int SCALE_STEP = GS_I / VPT;
+        const device uint8_t *wp =
+            (const device uint8_t *)inject_w + ks * (SLICE * BP / PF) + int(lane) * BP;
+        const device T *sp = inject_s + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
+        const device T *bp = inject_b + ks * (SLICE / GS_I) + int(lane) / SCALE_STEP;
+        const device T *xp = x + ks * SLICE + int(lane) * VPT;
+        float result[ROWS][HC] = {};
+
+        static_assert(SLICE % BLOCK == 0, "Q8 verify slice must contain whole SIMD blocks");
+        for (int k = 0; k < SLICE; k += BLOCK) {
+            float values[ROWS][VPT], sums[ROWS];
+            for (int m = 0; m < ROWS; m++)
+                sums[m] = hc_load_vector<T, VPT, BITS_I>(xp + m * K, values[m]);
+            for (int r = 0; r < HC; r++) {
+                const float scale = float(sp[r * GROUPS_I]), bias = float(bp[r * GROUPS_I]);
+                uint8_t weights[VPT];
+                for (int j = 0; j < VPT; j++)
+                    weights[j] = wp[r * ROW_BYTES + j];
+                for (int m = 0; m < ROWS; m++) {
+                    float dot = 0;
+                    for (int j = 0; j < VPT; j++)
+                        dot += values[m][j] * float(weights[j]);
+                    result[m][r] += scale * dot + sums[m] * bias;
+                }
+            }
+            wp += BLOCK * BP / PF;
+            sp += BLOCK / GS_I;
+            bp += BLOCK / GS_I;
+            xp += BLOCK;
+        }
+        for (int r = 0; r < HC; ++r) {
+            for (int m = 0; m < ROWS; m++) {
+                float v = simd_sum(result[m][r]);
+                if (rg == 0 && lane == 0)
+                    part[m][ks][r] = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0 && lane < HC) {
+            const int r = int(lane);
+            for (int m = 0; m < ROWS; m++) {
+                float v = part[m][0][r] + part[m][1][r] + part[m][2][r] + part[m][3][r];
+                v = v / float(HC);
+                inj[(size_t)(row + m) * HC + r] = T(2.0f / (1.0f + metal::exp(-v)));
+            }
+        }
+    }
+"""
+
 _U_SOURCE = r"""
     const uint g = threadgroup_position_in_grid.y;
     const uint t = thread_index_in_threadgroup;
@@ -1398,11 +1533,18 @@ def fused_forward(module, hyper_input, write=None):
                 inject_tensors = (inject.weight, inject.scales, inject.biases)
             else:
                 inject_tensors = (down.weight, down.scales, down.biases)
+            share_verify_weights = (
+                rows == 10 and hc == 4 and hidden == 2048 and lowrank == 256
+                and dtype == mx.bfloat16
+                and down.bits == up.bits == 8 and down.group_size == up.group_size == 64
+                and (inject is None or (inject.bits == 8 and inject.group_size == 64))
+                and _device_name() == "Apple M5 Pro"
+            )
             act, injection = _kernel(
-                "omlx_qwen4_hc_fused_down",
+                "omlx_qwen4_hc_verify_q8_down" if share_verify_weights else "omlx_qwen4_hc_fused_down",
                 ["xn", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
                 ["act", "inj"],
-                _D_SOURCE,
+                _D_Q8_VERIFY_SOURCE if share_verify_weights else _D_SOURCE,
                 header=_HEADER,
             )(
                 inputs=[normed, down.weight, down.scales, down.biases, *inject_tensors],
@@ -1417,23 +1559,16 @@ def fused_forward(module, hyper_input, write=None):
                     ("HC", hc),
                     ("INJ", 1 if inject is not None else 0),
                 ],
-                grid=(32, 8 * (lowrank // 8 + 1), rows),
+                grid=(32, 8 * (lowrank // 8 + 1), rows // 5 if share_verify_weights else rows),
                 threadgroup=(32, 8, 1),
                 output_shapes=[(rows, lowrank), (rows, hc)],
                 output_dtypes=[dtype, dtype],
             )
-            share_up_weights = (
-                rows == 10 and hc == 4 and hidden == 2048 and lowrank == 256
-                and dtype == mx.bfloat16
-                and down.bits == up.bits == 8 and down.group_size == up.group_size == 64
-                and (inject is None or (inject.bits == 8 and inject.group_size == 64))
-                and _device_name() == "Apple M5 Pro"
-            )
             mixed = _kernel(
-                "omlx_qwen4_hc_verify_q8_up" if share_up_weights else "omlx_qwen4_hc_fused_up",
+                "omlx_qwen4_hc_verify_q8_up" if share_verify_weights else "omlx_qwen4_hc_fused_up",
                 ["xn", "act", "up_w", "up_s", "up_b"],
                 ["mixed"],
-                _U_Q8_VERIFY_SOURCE if share_up_weights else _U_SOURCE,
+                _U_Q8_VERIFY_SOURCE if share_verify_weights else _U_SOURCE,
                 header=_HEADER,
             )(
                 inputs=[normed, act, up.weight, up.scales, up.biases],
@@ -1446,7 +1581,7 @@ def fused_forward(module, hyper_input, write=None):
                     ("HC", hc),
                     ("H", hidden),
                 ],
-                grid=(256, hidden // 64, rows // 5 if share_up_weights else rows),
+                grid=(256, hidden // 64, rows // 5 if share_verify_weights else rows),
                 threadgroup=(256, 1, 1),
                 output_shapes=[(rows, hidden)],
                 output_dtypes=[dtype],

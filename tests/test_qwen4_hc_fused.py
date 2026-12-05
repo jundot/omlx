@@ -1109,7 +1109,8 @@ def test_m5_pro_verify_tile_preserves_output_bits(monkeypatch, rows):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("inject", [False, True])
-def test_m5_pro_ten_row_q8_verify_matches_original_bits(monkeypatch, inject):
+@pytest.mark.parametrize("pending_write", [False, True])
+def test_m5_pro_ten_row_q8_verify_matches_original_bits(monkeypatch, inject, pending_write):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
     mx.random.seed(726)
@@ -1118,7 +1119,7 @@ def test_m5_pro_ten_row_q8_verify_matches_original_bits(monkeypatch, inject):
     write = (
         (mx.random.normal((1, 10, 2048)).astype(mx.bfloat16),
          mx.random.normal((1, 10, 4)).astype(mx.bfloat16))
-        if inject else None
+        if pending_write else None
     )
     outputs = []
     for device in ("Apple M4", "Apple M5 Pro"):
@@ -1126,6 +1127,7 @@ def test_m5_pro_ten_row_q8_verify_matches_original_bits(monkeypatch, inject):
         out = hc_fused.fused_forward(module, hyper, write)
         assert out is not None
         outputs.append(out if isinstance(out, tuple) else (out,))
+    assert "omlx_qwen4_hc_verify_q8_down" in hc_fused._KERNELS
     assert "omlx_qwen4_hc_verify_q8_up" in hc_fused._KERNELS
     _assert_same_bits(outputs)
 
