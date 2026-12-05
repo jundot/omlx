@@ -68,6 +68,7 @@ from .qsa_fast import (
     pool_completed_index_keys,
 )
 from . import attn_fused, hc_fused
+from .loop import LoopAdapter
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
@@ -203,6 +204,31 @@ def configure_ple_runtime(model_path: str | Path, mode: str | None = None) -> st
 
 def get_ple_runtime_mode() -> str:
     return _PLE_RUNTIME_MODE
+
+
+_LOOP_ADAPTER_PATH: Path | None = None
+
+
+def configure_loop_runtime(model_path: str | Path) -> Path | None:
+    """Detect a ``loop_adapter_mlx`` sidecar beside the checkpoint.
+
+    A sidecar is the pair ``loop_adapter_mlx.safetensors`` +
+    ``loop_adapter_mlx.json`` in the model directory. Returns the model
+    directory when both exist, else ``None``.
+    """
+    global _LOOP_ADAPTER_PATH
+    _LOOP_ADAPTER_PATH = None
+    model_dir = Path(model_path).expanduser().resolve()
+    if (
+        (model_dir / "loop_adapter_mlx.safetensors").is_file()
+        and (model_dir / "loop_adapter_mlx.json").is_file()
+    ):
+        _LOOP_ADAPTER_PATH = model_dir
+    return _LOOP_ADAPTER_PATH
+
+
+def get_loop_adapter_path() -> Path | None:
+    return _LOOP_ADAPTER_PATH
 
 
 def _append_indexer_positions(
@@ -5461,6 +5487,226 @@ class Qwen4ExpModel(nn.Module):
         self._ple_layer_ids = tuple(
             i for i, layer in enumerate(self.layers) if "ple" in layer
         )
+        self.loop: Optional[LoopAdapter] = None
+
+    def attach_loop(self, path) -> None:
+        loop = LoopAdapter.from_dir(path)
+        if loop.hc_count != self.args.hc_count or (
+            loop.hidden_size != self.args.hidden_size
+        ):
+            raise ValueError(
+                f"loop adapter is hc={loop.hc_count}x{loop.hidden_size}, model "
+                f"is {self.args.hc_count}x{self.args.hidden_size}"
+            )
+        n = len(self.layers)
+        if not (0 < loop.core_start < loop.core_end <= n):
+            raise ValueError(
+                f"loop core [{loop.core_start}, {loop.core_end}) outside "
+                f"{n} layers"
+            )
+        self.loop = loop
+
+    def _run_loop_segment(
+        self,
+        h,
+        layers,
+        caches,
+        inputs,
+        position_ids,
+        target_verify,
+        ssm_mask_override,
+        eager,
+    ):
+        fa_cache = next(
+            (c for layer, c in zip(layers, caches) if not layer.is_linear), None
+        )
+        lin_cache = next(
+            (c for layer, c in zip(layers, caches) if layer.is_linear), None
+        )
+        fa_mask = (
+            _create_qwen3_5_attention_mask(h, fa_cache)
+            if fa_cache is not None
+            else None
+        )
+        ssm_mask = (
+            q35_language._create_qwen3_5_ssm_mask(h, lin_cache)
+            if lin_cache is not None
+            else None
+        )
+        if ssm_mask_override is not None:
+            ssm_mask = ssm_mask_override
+        for index, (layer, layer_cache) in enumerate(zip(layers, caches)):
+            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            h = layer(
+                h,
+                inputs,
+                mask=layer_mask,
+                cache=layer_cache,
+                position_ids=position_ids,
+                gdn_sink=None,
+                target_verify=target_verify,
+                write=None,
+                defer_write=False,
+            )
+            if eager and (
+                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+            ):
+                mx.async_eval(h)
+        return h
+
+    def _looped_call(
+        self,
+        inputs,
+        inputs_embeds,
+        mask,
+        cache,
+        position_ids,
+        capture_layer_ids,
+        hidden_sink,
+        gdn_sink,
+        **kwargs,
+    ):
+        del kwargs
+        loop = self.loop
+        cs, ce, T = loop.core_start, loop.core_end, loop.num_passes
+        n_core = ce - cs
+        prelude, core, coda = (
+            self.layers[:cs],
+            self.layers[cs:ce],
+            self.layers[ce:],
+        )
+        n_cache = cs + T * n_core + len(coda)
+        if gdn_sink is not None:
+            raise ValueError("looped qwen4_exp does not support target verify")
+        if capture_layer_ids:
+            raise ValueError("looped qwen4_exp does not support layer capture")
+        if cache is None:
+            cache = [None] * n_cache
+        else:
+            if len(cache) < n_cache:
+                raise ValueError(
+                    f"loop cache has {len(cache)} slots, expected {n_cache} "
+                    f"(prelude {cs} + {T} x core {n_core} + coda {len(coda)})"
+                )
+            cache = cache[:n_cache]
+        core_caches = [
+            cache[cs + p * n_core : cs + (p + 1) * n_core] for p in range(T)
+        ]
+        coda_cache = cache[cs + T * n_core :]
+
+        hidden_states = (
+            self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
+        )
+        hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
+        eager = (
+            _EAGER_DISPATCH
+            and hidden_states.shape[0] * hidden_states.shape[1]
+            <= _EAGER_DISPATCH_MAX_ROWS
+        )
+        ssm_mask_override = (
+            mask if isinstance(mask, mx.array) and mask.ndim == 2 else None
+        )
+
+        hidden_states = self._run_loop_segment(
+            hidden_states,
+            prelude,
+            cache[:cs],
+            inputs,
+            position_ids,
+            False,
+            ssm_mask_override,
+            eager,
+        )
+        anchor = hidden_states
+
+        m_prev = self._run_loop_segment(
+            anchor,
+            core,
+            core_caches[0],
+            inputs,
+            position_ids,
+            False,
+            ssm_mask_override,
+            eager,
+        )
+        s0 = m_prev
+        for p in range(1, T):
+            out = loop.workspace_entry(p, anchor, m_prev)
+            pass_caches = core_caches[p]
+            fa_cache = next(
+                (c for l, c in zip(core, pass_caches) if not l.is_linear), None
+            )
+            lin_cache = next(
+                (c for l, c in zip(core, pass_caches) if l.is_linear), None
+            )
+            fa_mask = (
+                _create_qwen3_5_attention_mask(out, fa_cache)
+                if fa_cache is not None
+                else None
+            )
+            ssm_mask = (
+                q35_language._create_qwen3_5_ssm_mask(out, lin_cache)
+                if lin_cache is not None
+                else None
+            )
+            if ssm_mask_override is not None:
+                ssm_mask = ssm_mask_override
+            for index, (layer, layer_cache) in enumerate(
+                zip(core, pass_caches)
+            ):
+                out = loop.mixer(p, cs + index, out, m_prev)
+                layer_mask = ssm_mask if layer.is_linear else fa_mask
+                out = layer(
+                    out,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=None,
+                    target_verify=False,
+                    write=None,
+                    defer_write=False,
+                )
+                if eager and (
+                    index < _EAGER_DISPATCH_WARMUP
+                    or index % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    mx.async_eval(out)
+            m_prev = out
+
+        ref = s0 if loop.loop_cd_ref == "first" else m_prev
+        hidden_states = loop.apply_loop_cd(m_prev, ref)
+        hidden_states = self._run_loop_segment(
+            hidden_states,
+            coda,
+            coda_cache,
+            inputs,
+            position_ids,
+            False,
+            ssm_mask_override,
+            eager,
+        )
+
+        if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
+            host_ref = getattr(self, "_omlx_mtp_prime_host", None)
+            host = host_ref() if host_ref is not None else None
+            if host is not None:
+                from omlx.patches.mlx_lm_mtp import prompt_priming
+
+                if prompt_priming.capture_eligible(host, cache):
+                    prompt_priming.maybe_capture(
+                        host,
+                        inputs,
+                        hidden_states,
+                        cache,
+                    )
+
+        if hidden_sink is not None and capture_layer_ids == []:
+            # Lightning MTP consumes all residual streams before the final
+            # mixer. Ordinary layer captures retain their mixed representation.
+            hidden_sink.append(hidden_states)
+
+        return self.hyper_connection_mixer(hidden_states)
 
     def __call__(
         self,
@@ -5475,6 +5721,17 @@ class Qwen4ExpModel(nn.Module):
         **kwargs,
     ):
         del kwargs
+        if self.loop is not None:
+            return self._looped_call(
+                inputs,
+                inputs_embeds,
+                mask,
+                cache,
+                position_ids,
+                capture_layer_ids,
+                hidden_sink,
+                gdn_sink,
+            )
         if cache is not None and any(
             getattr(c, "_speculation", None) is not None for c in cache
         ):
@@ -5733,6 +5990,17 @@ class LanguageModel(Qwen3_5LanguageModel):
         self._rope_deltas = None
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+
+    @property
+    def layers(self):
+        held = self.model.layers
+        loop = self.model.loop
+        if loop is None:
+            return held
+        # Each extra core pass gets its own cache slot, so the layer list
+        # repeats the core span once per pass.
+        cs, ce = loop.core_start, loop.core_end
+        return held[:cs] + held[cs:ce] * loop.num_passes + held[ce:]
 
     def get_rope_index(
         self, input_ids, image_grid_thw=None, video_grid_thw=None, attention_mask=None

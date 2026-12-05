@@ -181,12 +181,20 @@ def configure_qwen4_exp_runtime(
     """Select PLE storage and optional Lightning MTP before construction."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
+        configure_loop_runtime,
         configure_mtp_runtime,
         configure_ple_runtime,
     )
 
     resolved = configure_ple_runtime(model_path, mode=mode)
     mtp_runtime = configure_mtp_runtime(model_path, enabled=mtp_enabled)
+    loop_dir = configure_loop_runtime(model_path)
+    if loop_dir is not None:
+        logger.info(
+            "Qwen4-Exp loop sidecar detected for %s; the trunk runs its "
+            "core span once per sidecar pass",
+            model_path,
+        )
     logger.info("Qwen4-Exp PLE mode for %s: %s", model_path, resolved)
     if mtp_enabled and not mtp_runtime.enabled:
         logger.warning(
