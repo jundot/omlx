@@ -620,6 +620,21 @@ def _own_rows(caches) -> None:
         _own_rows(getattr(c, "caches", ()))
 
 
+def reserve_append_room(caches) -> None:
+    """Move extracted mlx-lm rows into ladder-sized buffers that MLX's pool can reuse."""
+    for c in caches:
+        if type(c) is not LMKVCache:
+            reserve_append_room(getattr(c, "caches", ()))
+            continue
+        length = c.offset
+        capacity = _ladder_capacity(length + c.step, c.step)
+        for name in ("keys", "values"):
+            old = getattr(c, name)
+            buffer = mx.zeros((*old.shape[:2], capacity, old.shape[3]), old.dtype)
+            buffer[..., :length, :] = old[..., :length, :]
+            setattr(c, name, buffer)
+
+
 def _install_refill_order() -> None:
     """Let a finished row's slot take a later row instead of shifting every row."""
     if getattr(GenerationBatch, "_omlx_refill_order", False):
