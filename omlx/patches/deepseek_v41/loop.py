@@ -324,6 +324,7 @@ class LoopSpec:
     control: bool
     digest: str
     resident_bytes: int = 0
+    delta_rms_match: bool = False
 
 
 @dataclass(frozen=True)
@@ -336,6 +337,8 @@ class EntryWeights:
     b: mx.array
     is_zero: bool
     tanh_gs: mx.array | None = None
+    delta_rms_match: bool = False
+    tanh_gm: mx.array | None = None
 
     @classmethod
     def create(
@@ -345,6 +348,7 @@ class EntryWeights:
         a: mx.array,
         b: mx.array,
         *,
+        delta_rms_match: bool = False,
         is_zero: bool | None = None,
         eval_now: bool = True,
     ) -> EntryWeights:
@@ -357,11 +361,18 @@ class EntryWeights:
             mx.eval(nz)
             is_zero = not bool(nz.item())
         tanh_gs = None if is_zero else mx.contiguous(mx.tanh(gs_c))
+        tanh_gm = (
+            mx.contiguous(mx.tanh(gm_c))
+            if (delta_rms_match and not is_zero)
+            else None
+        )
         if eval_now:
+            to_eval = [gs_c, gm_c, a_c, b_c]
             if tanh_gs is not None:
-                mx.eval(gs_c, gm_c, a_c, b_c, tanh_gs)
-            else:
-                mx.eval(gs_c, gm_c, a_c, b_c)
+                to_eval.append(tanh_gs)
+            if tanh_gm is not None:
+                to_eval.append(tanh_gm)
+            mx.eval(*to_eval)
         return cls(
             gs=gs_c,
             gm=gm_c,
@@ -369,6 +380,8 @@ class EntryWeights:
             b=b_c,
             is_zero=bool(is_zero),
             tanh_gs=tanh_gs,
+            delta_rms_match=bool(delta_rms_match),
+            tanh_gm=tanh_gm,
         )
 
 
@@ -608,6 +621,31 @@ def _entry_apply_compiled(
     return out.astype(anchor.dtype)
 
 
+@mx.compile
+def _entry_apply_delta_rms_match_compiled(
+    anchor: mx.array,
+    prev: mx.array,
+    tanh_gs: mx.array,
+    tanh_gm: mx.array,
+    a: mx.array,
+    b: mx.array,
+) -> mx.array:
+    af = anchor.astype(mx.float32)
+    sf = prev.astype(mx.float32)
+    rms_af = mx.sqrt(mx.mean(af * af, axis=-1, keepdims=True) + ENTRY_EPS)
+    rms_sf = mx.sqrt(mx.mean(sf * sf, axis=-1, keepdims=True) + ENTRY_EPS)
+    ns = sf / rms_sf
+    na = af / rms_af
+    rms_ns = mx.sqrt(mx.mean(ns * ns, axis=-1, keepdims=True) + ENTRY_EPS)
+    s_hat = ns * (rms_af / rms_ns)
+    pair = mx.concatenate([ns, na], axis=-1)
+    delta = (pair @ a) @ b
+    rms_delta = mx.sqrt(mx.mean(delta * delta, axis=-1, keepdims=True) + ENTRY_EPS)
+    gm_term = tanh_gm * (delta * (rms_af / rms_delta))
+    out = af + tanh_gs * (s_hat - af) + gm_term
+    return out.astype(anchor.dtype)
+
+
 def entry_apply(
     anchor: mx.array,
     prev: mx.array,
@@ -629,6 +667,23 @@ def entry_apply(
     if weights.is_zero:
         return anchor
     tanh_gs = weights.tanh_gs if weights.tanh_gs is not None else mx.tanh(weights.gs)
+    if weights.delta_rms_match:
+        tanh_gm = (
+            weights.tanh_gm if weights.tanh_gm is not None else mx.tanh(weights.gm)
+        )
+        if exact_rows and anchor.shape[-3] > 1:
+            return _run_exact_rows(
+                _entry_apply_delta_rms_match_compiled,
+                (anchor, prev),
+                -3,
+                tanh_gs,
+                tanh_gm,
+                weights.a,
+                weights.b,
+            )
+        return _entry_apply_delta_rms_match_compiled(
+            anchor, prev, tanh_gs, tanh_gm, weights.a, weights.b
+        )
     if exact_rows and anchor.shape[-3] > 1:
         return _run_exact_rows(
             _entry_apply_compiled,
@@ -2095,6 +2150,10 @@ def _load_sushi_export(
     if not isinstance(control, bool):
         raise LoopError("loop.json: control must be a boolean")
 
+    delta_rms_match = meta.get("delta_rms_match", False)
+    if not isinstance(delta_rms_match, bool):
+        raise LoopError("loop.json: delta_rms_match must be a boolean")
+
     entry_sha_expected = _parse_hex_sha256(
         meta.get("entry_sha256"), "loop.json entry_sha256"
     )
@@ -2133,6 +2192,7 @@ def _load_sushi_export(
             entry_tensors[f"entry.p{q}.gm"],
             entry_tensors[f"entry.p{q}.a"],
             entry_tensors[f"entry.p{q}.b"],
+            delta_rms_match=delta_rms_match,
             is_zero=not bool(gate_nz[q - 1].item()),
             eval_now=False,
         )
@@ -2143,6 +2203,8 @@ def _load_sushi_export(
         entry_arrs.extend((ew.gs, ew.gm, ew.a, ew.b))
         if ew.tanh_gs is not None:
             entry_arrs.append(ew.tanh_gs)
+        if ew.tanh_gm is not None:
+            entry_arrs.append(ew.tanh_gm)
     if entry_arrs:
         mx.eval(*entry_arrs)
 
@@ -2192,6 +2254,8 @@ def _load_sushi_export(
         struct.pack("<IIIfB", core_start, core_end, passes, lora_scale_f, int(control))
     )
     h.update(lora_round.encode("ascii"))
+    if delta_rms_match:
+        h.update(b"\x01delta_rms_match")
 
     spec = LoopSpec(
         core=core,
@@ -2205,6 +2269,7 @@ def _load_sushi_export(
         control=control,
         digest=h.hexdigest(),
         resident_bytes=total_bytes,
+        delta_rms_match=delta_rms_match,
     )
     eff_depth = (1 if control else passes) if depth is None else depth
     validate(config, spec, depth=eff_depth, cd_omega=cd_omega, cd_ref=cd_ref)
@@ -2272,6 +2337,10 @@ def _load_trainer_export(
     control = tcfg.get("control", False)
     if not isinstance(control, bool):
         raise LoopError("loop_config.json: control must be a boolean")
+
+    delta_rms_match = raw_spec.get("delta_rms_match", False)
+    if not isinstance(delta_rms_match, bool):
+        raise LoopError("loop_config.json: spec.delta_rms_match must be a boolean")
 
     st_path = loop_dir / "loop.safetensors"
     header, data_len = _read_safetensors_header(st_path, "loop.safetensors")
@@ -2382,6 +2451,7 @@ def _load_trainer_export(
             tensors[f"loop.entry.p{q}.gm"],
             tensors[f"loop.entry.p{q}.a"],
             tensors[f"loop.entry.p{q}.b"],
+            delta_rms_match=delta_rms_match,
             is_zero=not bool(gate_nz[q - 1].item()),
             eval_now=False,
         )
@@ -2392,6 +2462,8 @@ def _load_trainer_export(
         entry_arrs.extend((ew.gs, ew.gm, ew.a, ew.b))
         if ew.tanh_gs is not None:
             entry_arrs.append(ew.tanh_gs)
+        if ew.tanh_gm is not None:
+            entry_arrs.append(ew.tanh_gm)
     if entry_arrs:
         mx.eval(*entry_arrs)
 
@@ -2419,6 +2491,8 @@ def _load_trainer_export(
         struct.pack("<IIIfB", core_start, core_end, passes, lora_scale_f, int(control))
     )
     h.update(lora_round.encode("ascii"))
+    if delta_rms_match:
+        h.update(b"\x01delta_rms_match")
 
     spec = LoopSpec(
         core=range(core_start, core_end),
@@ -2432,6 +2506,7 @@ def _load_trainer_export(
         control=control,
         digest=h.hexdigest(),
         resident_bytes=total_bytes,
+        delta_rms_match=delta_rms_match,
     )
     eff_depth = (1 if control else passes) if depth is None else depth
     validate(config, spec, depth=eff_depth, cd_omega=cd_omega, cd_ref=cd_ref)

@@ -4917,3 +4917,154 @@ def test_lora_decode_rope_zero_rope_dim_gpu_mult32(monkeypatch):
     assert recorded_sizes, "expected _lora_b_kernel to be invoked"
     assert all(sz > 0 for sizes in recorded_sizes for sz in sizes)
     assert mx.array_equal(got, ref).item()
+
+
+def test_entry_apply_delta_rms_match_exact_and_zero_short_circuit():
+    """v4.1 delta_rms_match: tanh(gm) * (delta * (rms_af / rms_delta)) across 3D/4D and exact_rows."""
+    rng = np.random.default_rng(4101)
+    hc, dim, rank = 4, 64, 8
+    anchor_np = rng.standard_normal((1, 4, hc, dim)).astype(np.float32)
+    prev_np = rng.standard_normal((1, 4, hc, dim)).astype(np.float32)
+    gs_np = rng.standard_normal((hc, dim)).astype(np.float32) * 0.2
+    gm_np = rng.standard_normal((hc, dim)).astype(np.float32) * 0.5
+    a_np = rng.standard_normal((2 * dim, rank)).astype(np.float32) * 0.1
+    b_np = rng.standard_normal((rank, dim)).astype(np.float32) * 0.1
+
+    anchor = mx.array(anchor_np, mx.bfloat16)
+    prev = mx.array(prev_np, mx.bfloat16)
+    ew_drm = EntryWeights.create(
+        mx.array(gs_np), mx.array(gm_np), mx.array(a_np), mx.array(b_np),
+        delta_rms_match=True,
+    )
+    ew_plain = EntryWeights.create(
+        mx.array(gs_np), mx.array(gm_np), mx.array(a_np), mx.array(b_np),
+        delta_rms_match=False,
+    )
+    assert ew_drm.delta_rms_match is True and ew_drm.tanh_gm is not None
+    assert ew_plain.delta_rms_match is False and ew_plain.tanh_gm is None
+
+    def ref_drm(a_bf: mx.array, p_bf: mx.array) -> mx.array:
+        af = a_bf.astype(mx.float32)
+        sf = p_bf.astype(mx.float32)
+        rms_af = mx.sqrt(mx.mean(af * af, axis=-1, keepdims=True) + ENTRY_EPS)
+        rms_sf = mx.sqrt(mx.mean(sf * sf, axis=-1, keepdims=True) + ENTRY_EPS)
+        ns = sf / rms_sf
+        na = af / rms_af
+        rms_ns = mx.sqrt(mx.mean(ns * ns, axis=-1, keepdims=True) + ENTRY_EPS)
+        s_hat = ns * (rms_af / rms_ns)
+        delta = (mx.concatenate([ns, na], axis=-1) @ ew_drm.a) @ ew_drm.b
+        rms_d = mx.sqrt(mx.mean(delta * delta, axis=-1, keepdims=True) + ENTRY_EPS)
+        out = af + mx.tanh(ew_drm.gs) * (s_hat - af) + mx.tanh(ew_drm.gm) * (delta * (rms_af / rms_d))
+        return out.astype(a_bf.dtype)
+
+    for a_in, p_in in (
+        (anchor[0, :1], prev[0, :1]),
+        (anchor[0], prev[0]),
+        (anchor, prev),
+    ):
+        got = entry_apply(a_in, p_in, ew_drm)
+        got_ex = entry_apply(a_in, p_in, ew_drm, exact_rows=True)
+        plain = entry_apply(a_in, p_in, ew_plain)
+        exp = ref_drm(a_in, p_in)
+        mx.eval(got, got_ex, plain, exp)
+        np.testing.assert_allclose(
+            np.asarray(got.astype(mx.float32)),
+            np.asarray(exp.astype(mx.float32)),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_ex.astype(mx.float32)),
+            np.asarray(exp.astype(mx.float32)),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        assert not mx.array_equal(got, plain).item()
+
+    ew_zero = EntryWeights.create(
+        mx.zeros((hc, dim), mx.float32),
+        mx.zeros((hc, dim), mx.float32),
+        mx.array(a_np),
+        mx.array(b_np),
+        delta_rms_match=True,
+    )
+    assert ew_zero.is_zero and ew_zero.tanh_gm is None
+    assert entry_apply(anchor, prev, ew_zero) is anchor
+
+
+def test_load_export_delta_rms_match_and_partial_coda_v41(tmp_path: Path):
+    """v4.1 exports: partial coda (frozen trailing readout layers) and delta_rms_match parsing/digest."""
+    from omlx.patches.deepseek_v41.loop import LoopError
+
+    cfg = _loop_config()
+    et, ct, dt = _make_synthetic_weights(cfg, core=(6, 8), coda_layers=(8,), passes=3, seed=4102)
+
+    s_default = _write_sushi_export(
+        tmp_path / "sushi_default", cfg, core=(6, 8), coda_layers=(8,),
+        entry_tensors=et, core_tensors=ct, coda_tensors=dt,
+    )
+    s_false = _write_sushi_export(
+        tmp_path / "sushi_false", cfg, core=(6, 8), coda_layers=(8,),
+        entry_tensors=et, core_tensors=ct, coda_tensors=dt,
+    )
+    meta_f = json.loads((s_false / "loop.json").read_text())
+    meta_f["delta_rms_match"] = False
+    (s_false / "loop.json").write_text(json.dumps(meta_f, indent=2))
+
+    s_true = _write_sushi_export(
+        tmp_path / "sushi_true", cfg, core=(6, 8), coda_layers=(8,),
+        entry_tensors=et, core_tensors=ct, coda_tensors=dt,
+    )
+    meta_t = json.loads((s_true / "loop.json").read_text())
+    meta_t["delta_rms_match"] = True
+    (s_true / "loop.json").write_text(json.dumps(meta_t, indent=2))
+
+    p_def = load_export(s_default, cfg, depth=3)
+    p_false = load_export(s_false, cfg, depth=3)
+    p_true = load_export(s_true, cfg, depth=3)
+
+    assert p_def.spec.delta_rms_match is False
+    assert p_false.spec.delta_rms_match is False
+    assert p_def.spec.digest == p_false.spec.digest
+    assert p_true.spec.delta_rms_match is True
+    assert p_true.spec.digest != p_false.spec.digest
+    assert all(e.delta_rms_match and e.tanh_gm is not None for e in p_true.entries)
+
+    # Partial coda (layer 8 adapted, layer 9 frozen readout) schedules cleanly.
+    visits = p_true.visits(cfg.n_layers)
+    coda_visits = {v.layer: v.adapter for v in visits if v.layer >= 8}
+    assert coda_visits[8] is not None
+    assert coda_visits[9] is None
+
+    # Trainer layout spec.delta_rms_match parity + digest separation.
+    t_false = _write_trainer_export(
+        tmp_path / "tr_false", cfg, core=(6, 8),
+        entry_tensors=et, core_tensors=ct, coda_tensors=dt,
+    )
+    t_true = _write_trainer_export(
+        tmp_path / "tr_true", cfg, core=(6, 8),
+        entry_tensors=et, core_tensors=ct, coda_tensors=dt,
+    )
+    tcfg = json.loads((t_true / "loop" / "loop_config.json").read_text())
+    tcfg["spec"]["delta_rms_match"] = True
+    (t_true / "loop" / "loop_config.json").write_text(json.dumps(tcfg, indent=2))
+
+    pt_false = load_export(t_false, cfg, depth=3)
+    pt_true = load_export(t_true, cfg, depth=3)
+    assert pt_false.spec.delta_rms_match is False
+    assert pt_true.spec.delta_rms_match is True
+    assert pt_true.spec.digest != pt_false.spec.digest
+    assert all(e.delta_rms_match and e.tanh_gm is not None for e in pt_true.entries)
+
+    # Fail-closed rejection of non-boolean delta_rms_match in both layouts.
+    meta_bad = json.loads((s_true / "loop.json").read_text())
+    meta_bad["delta_rms_match"] = 1
+    (s_true / "loop.json").write_text(json.dumps(meta_bad, indent=2))
+    with pytest.raises(LoopError, match="delta_rms_match"):
+        load_export(s_true, cfg, depth=3)
+
+    tcfg_bad = json.loads((t_true / "loop" / "loop_config.json").read_text())
+    tcfg_bad["spec"]["delta_rms_match"] = "true"
+    (t_true / "loop" / "loop_config.json").write_text(json.dumps(tcfg_bad, indent=2))
+    with pytest.raises(LoopError, match="delta_rms_match"):
+        load_export(t_true, cfg, depth=3)
