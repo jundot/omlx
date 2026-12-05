@@ -24,6 +24,7 @@ from omlx.settings import (
     MemorySettings,
     ModelSettings,
     NetworkSettings,
+    OtelSettings,
     SamplingSettings,
     SchedulerSettings,
     ServerSettings,
@@ -889,6 +890,85 @@ class TestUsageSettings:
         gs.save()
         monkeypatch.setenv("OMLX_USAGE_HISTORY", value)
         assert GlobalSettings.load(base_path=tmp_path).usage.usage_history is expected
+
+
+class TestOtelSettings:
+    """Tests for OtelSettings, keyed after the OTEL_* exporter env vars."""
+
+    def test_defaults(self):
+        settings = OtelSettings()
+        assert settings.enabled is False
+        assert settings.exporter_otlp_endpoint == ""
+        assert settings.exporter_otlp_protocol == "http/protobuf"
+        assert settings.exporter_otlp_headers == ""
+        assert GlobalSettings().otel.exporter_otlp_endpoint == ""
+
+    def test_save_load_round_trip_keeps_the_base_url(self, tmp_path):
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.otel.enabled = True
+        gs.otel.exporter_otlp_endpoint = "http://collector:4318"
+        gs.save()
+        data = json.loads((tmp_path / "settings.json").read_text())
+        assert data["otel"]["exporter_otlp_endpoint"] == "http://collector:4318"
+        restored = GlobalSettings.load(base_path=tmp_path)
+        assert restored.otel.exporter_otlp_endpoint == "http://collector:4318"
+
+    @pytest.mark.parametrize(
+        ("saved", "expected"),
+        [
+            ("http://collector:4318", "http://collector:4318"),
+            ("http://collector:4318/", "http://collector:4318"),
+            ("http://collector:4318/v1/traces", "http://collector:4318"),
+            ("http://collector:4318/v1/traces/", "http://collector:4318"),
+            ("http://collector:4318/mycollector/v1/traces", "http://collector:4318/mycollector"),
+        ],
+    )
+    def test_from_dict_strips_the_traces_signal_path(self, saved, expected):
+        settings = OtelSettings.from_dict({"exporter_otlp_endpoint": saved})
+        assert settings.exporter_otlp_endpoint == expected
+
+    def test_legacy_tracing_section_migrates_to_a_base_url(self, tmp_path):
+        """Files written before the rename stored the full traces URL."""
+        settings_file = tmp_path / "settings.json"
+        settings_file.write_text(
+            json.dumps(
+                {
+                    "tracing": {
+                        "enabled": True,
+                        "otlp_endpoint": "http://collector:4318/v1/traces",
+                        "otlp_protocol": "grpc",
+                        "sample_ratio": 0.5,
+                        "capture_content": True,
+                        "otlp_headers": "authorization=Bearer x",
+                    }
+                }
+            )
+        )
+
+        restored = GlobalSettings.load(base_path=tmp_path)
+
+        assert restored.otel == OtelSettings(
+            enabled=True,
+            exporter_otlp_endpoint="http://collector:4318",
+            exporter_otlp_protocol="grpc",
+            sample_ratio=0.5,
+            capture_content=True,
+            exporter_otlp_headers="authorization=Bearer x",
+        )
+
+    def test_save_drops_the_legacy_tracing_section(self, tmp_path):
+        settings_file = tmp_path / "settings.json"
+        settings_file.write_text(
+            json.dumps(
+                {"tracing": {"enabled": True, "otlp_endpoint": "http://c:4318/v1/traces"}}
+            )
+        )
+
+        GlobalSettings.load(base_path=tmp_path).save()
+
+        data = json.loads(settings_file.read_text())
+        assert "tracing" not in data
+        assert data["otel"]["exporter_otlp_endpoint"] == "http://c:4318"
 
 
 class TestHuggingFaceSettings:

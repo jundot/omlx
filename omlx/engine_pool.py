@@ -61,6 +61,7 @@ from .engine.transformers_llm import TransformersLLMEngine
 from .engine.tts import TTSEngine
 from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
+from .otel import model_load_span
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
     InsufficientMemoryError,
@@ -3231,12 +3232,14 @@ class EnginePool:
                         ),
                     )
 
-            # Now load the model
-            await self._load_engine(
-                model_id,
-                force_lm=force_lm,
-                runtime_settings=runtime_load_settings,
-            )
+            # The cold-load gap between a request arriving and the engine
+            # span opening; parented to the request's SERVER span.
+            with model_load_span(model_id):
+                await self._load_engine(
+                    model_id,
+                    force_lm=force_lm,
+                    runtime_settings=runtime_load_settings,
+                )
 
             loaded = self._entries[model_id]
             if ngram_admission_override and expected_signature is not None:
@@ -4242,8 +4245,9 @@ class EnginePool:
         task.add_done_callback(self._finish_failed_load_reclaim_task)
 
     @staticmethod
-    async def _start_engine(engine) -> None:
+    async def _start_engine(engine, model_id: str) -> None:
         """Drain startup before stopping an engine whose acquisition was cancelled."""
+        engine.model_id = model_id
         if isinstance(engine, SplashEngine):
             # Splash stops its subprocess when readiness is cancelled; do not
             # defer that cleanup until its startup timeout expires.
@@ -4539,7 +4543,7 @@ class EnginePool:
                 type(engine), "prefill_helper"
             ) and self._start_prefill_helper_early(entry, model_settings)
             try:
-                await self._start_engine(engine)
+                await self._start_engine(engine, model_id)
                 if isinstance(engine, SplashEngine):
                     await self._fit_splash_context(entry, model_settings, engine)
             except Exception as start_error:
@@ -4585,7 +4589,7 @@ class EnginePool:
                         prefill_eviction_callback=prefill_eviction_callback,
                     )
                     try:
-                        await self._start_engine(engine)
+                        await self._start_engine(engine, model_id)
                     except Exception as fallback_error:
                         raise RuntimeError(
                             f"LM load failed (force_lm=True): {start_error}; "
@@ -4621,7 +4625,7 @@ class EnginePool:
                         prefill_eviction_callback=prefill_eviction_callback,
                     )
                     try:
-                        await self._start_engine(engine)
+                        await self._start_engine(engine, model_id)
                     except Exception as fallback_error:
                         raise RuntimeError(
                             f"VLM load failed: {start_error}; "

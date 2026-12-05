@@ -41,6 +41,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from opentelemetry.context import get_current
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 from transformers import AutoTokenizer
 
 from ..api.utils import _consolidate_system_messages
@@ -48,6 +50,7 @@ from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
+from ..otel import emit_phase_spans, genai_engine_span, otel_enabled
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
 from .base import BaseEngine, GenerationOutput
@@ -1092,6 +1095,8 @@ class _LiveRequest:
     last_token_at: float | None = None
     generated_tokens: int = 0
     decode_marks: DecodeMarks = ()
+    otel_context: Any = None
+    arrival_wall_ns: int = 0
 
     def add_progress(self, progress: dict[str, Any]) -> None:
         self.prompt_tokens = int(progress.get("total", self.prompt_tokens))
@@ -1539,7 +1544,9 @@ class SplashEngine(BaseEngine):
         task = asyncio.current_task()
         cancelling = task.cancelling()
         try:
-            response = await self._client.get("/status", timeout=2)
+            with suppress_http_instrumentation():
+                # Control-plane polling is noise on every inference trace.
+                response = await self._client.get("/status", timeout=2)
             response.raise_for_status()
             data = response.json()
         except Exception:
@@ -1566,7 +1573,8 @@ class SplashEngine(BaseEngine):
 
     async def _serves_model(self) -> bool:
         try:
-            response = await self._client.get("/v1/models", timeout=2)
+            with suppress_http_instrumentation():
+                response = await self._client.get("/v1/models", timeout=2)
             models = response.json()
         except (httpx.HTTPError, ValueError):
             return False
@@ -1679,6 +1687,9 @@ class SplashEngine(BaseEngine):
         state = _StreamState()
         request_id = request_id or uuid.uuid4().hex
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
+        if otel_enabled():
+            live.otel_context = get_current()
+            live.arrival_wall_ns = time.time_ns()
         self._live[request_id] = live
         self._active += 1
         self._requests += 1
@@ -1711,6 +1722,16 @@ class SplashEngine(BaseEngine):
                         )
             yield self._final_output(state)
         finally:
+            emit_phase_spans(
+                live.otel_context,
+                live.arrival_wall_ns,
+                live.started_at,
+                prefill_started=live.started_at,
+                gen_started=live.first_token_at,
+                finished=live.last_token_at,
+                cached_tokens=live.cached_tokens,
+                output_tokens=live.generated_tokens,
+            )
             self._live.pop(request_id, None)
             self._active -= 1
             # Pick up the request's cache counters without waiting for the
@@ -1760,6 +1781,7 @@ class SplashEngine(BaseEngine):
 
     # -- chat ----------------------------------------------------------------------
 
+    @genai_engine_span("chat", stream=True)
     async def stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -1800,6 +1822,7 @@ class SplashEngine(BaseEngine):
         async for output in self._stream(body, kwargs.get("_request_id")):
             yield output
 
+    @genai_engine_span("chat")
     async def chat(self, messages: list[dict[str, Any]], **kwargs) -> GenerationOutput:
         return await self._collect(self.stream_chat(messages, **kwargs))
 
@@ -1834,6 +1857,7 @@ class SplashEngine(BaseEngine):
 
     # -- plain completions -----------------------------------------------------------
 
+    @genai_engine_span("text_completion", stream=True)
     async def stream_generate(
         self,
         prompt: str | list[int],
@@ -1863,6 +1887,7 @@ class SplashEngine(BaseEngine):
         ):
             yield output
 
+    @genai_engine_span("text_completion")
     async def generate(self, prompt: str | list[int], **kwargs) -> GenerationOutput:
         return await self._collect(self.stream_generate(prompt, **kwargs))
 

@@ -18,6 +18,7 @@ import mlx.core as mx
 
 from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.reranker import MLXRerankerModel, RerankOutput
+from ..otel import genai_engine_span
 from .base import BaseNonStreamingEngine
 from .transformers_engine import TorchRerankerModel
 
@@ -110,6 +111,7 @@ class RerankerEngine(BaseNonStreamingEngine):
         )
         logger.info(f"Reranker engine stopped: {self._model_name}")
 
+    @genai_engine_span("retrieval", token_modality="rerank")
     async def rerank(
         self,
         query: "str | dict",

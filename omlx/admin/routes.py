@@ -123,6 +123,7 @@ from ..settings import (
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
+    otel_base_url,
 )
 from ..utils import gpu_power
 from ..utils.fatal import is_command_buffer_error
@@ -917,6 +918,14 @@ class GlobalSettingsRequest(BaseModel):
     web_search_ddgs_backends: str | None = None
     web_search_max_results: int | None = None
     web_search_content_mode: str | None = None
+
+    # OpenTelemetry (OTEL_* exporter env var conventions)
+    otel_enabled: bool | None = None
+    otel_exporter_otlp_endpoint: str | None = None
+    otel_exporter_otlp_protocol: Literal["http/protobuf", "grpc"] | None = None
+    otel_sample_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    otel_capture_content: bool | None = None
+    otel_exporter_otlp_headers: str | None = None
     web_search_content_truncate: bool | None = None
     web_search_content_max_chars: int | None = None
     # External engines: Splash. An empty path means automatic detection.
@@ -5250,6 +5259,14 @@ def _global_settings_response(global_settings):
         "usage": {
             "usage_history": global_settings.usage.usage_history,
         },
+        "otel": {
+            "enabled": global_settings.otel.enabled,
+            "exporter_otlp_endpoint": global_settings.otel.exporter_otlp_endpoint,
+            "exporter_otlp_protocol": global_settings.otel.exporter_otlp_protocol,
+            "sample_ratio": global_settings.otel.sample_ratio,
+            "capture_content": global_settings.otel.capture_content,
+            "exporter_otlp_headers": global_settings.otel.exporter_otlp_headers,
+        },
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
@@ -6537,6 +6554,33 @@ async def update_global_settings(
         previous_embedding_batch_size = global_settings.scheduler.embedding_batch_size
         global_settings.scheduler.embedding_batch_size = pending_embedding_batch_size
 
+    otel_changed = False
+    if request.otel_enabled is not None:
+        otel_changed |= global_settings.otel.enabled != request.otel_enabled
+        global_settings.otel.enabled = request.otel_enabled
+    if request.otel_exporter_otlp_endpoint is not None:
+        endpoint = otel_base_url(request.otel_exporter_otlp_endpoint)
+        otel_changed |= global_settings.otel.exporter_otlp_endpoint != endpoint
+        global_settings.otel.exporter_otlp_endpoint = endpoint
+    if request.otel_exporter_otlp_protocol is not None:
+        otel_changed |= (
+            global_settings.otel.exporter_otlp_protocol
+            != request.otel_exporter_otlp_protocol
+        )
+        global_settings.otel.exporter_otlp_protocol = (
+            request.otel_exporter_otlp_protocol
+        )
+    if request.otel_sample_ratio is not None:
+        otel_changed |= global_settings.otel.sample_ratio != request.otel_sample_ratio
+        global_settings.otel.sample_ratio = request.otel_sample_ratio
+    if request.otel_capture_content is not None:
+        global_settings.otel.capture_content = request.otel_capture_content
+    if request.otel_exporter_otlp_headers is not None:
+        otel_changed |= (
+            global_settings.otel.exporter_otlp_headers
+            != request.otel_exporter_otlp_headers
+        )
+        global_settings.otel.exporter_otlp_headers = request.otel_exporter_otlp_headers
     # Validate settings
     errors = global_settings.validate()
     if errors:
@@ -6564,6 +6608,23 @@ async def update_global_settings(
             )
         raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
 
+    if otel_changed:
+        from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+
+        from ..otel import init_otel, shutdown_otel
+
+        # The lifespan only instruments httpx when OTel was already on.
+        if global_settings.otel.enabled:
+            init_otel(global_settings.otel)
+            HTTPXClientInstrumentor().instrument()
+        else:
+            HTTPXClientInstrumentor().uninstrument()
+            shutdown_otel()
+        runtime_applied.append("otel")
+        logger.info(
+            f"OTel re-initialized: enabled={global_settings.otel.enabled}, "
+            f"endpoint={global_settings.otel.exporter_otlp_endpoint!r}"
+        )
     if pending_max_concurrent_requests is not None:
         from ..server import _server_state
 

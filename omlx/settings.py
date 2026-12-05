@@ -1115,6 +1115,72 @@ class IntegrationSettings:
         )
 
 
+def otel_base_url(endpoint: str) -> str:
+    """Normalize a collector endpoint to a base URL without a signal path.
+
+    The exporter appends the per-signal path (v1/traces) to the base URL, so a
+    saved value that already carries it would export to /v1/traces/v1/traces.
+    """
+    return endpoint.rstrip("/").removesuffix("/v1/traces")
+
+
+@dataclass
+class OtelSettings:
+    """OpenTelemetry settings, keyed after the OTEL_* exporter env vars."""
+
+    enabled: bool = False
+    # Base URL of the collector, e.g. http://localhost:4318. Empty exports to
+    # the console (debug mode, no collector).
+    exporter_otlp_endpoint: str = ""
+    # "http/protobuf" | "grpc"
+    exporter_otlp_protocol: str = "http/protobuf"
+    # TraceIdRatioBased head sampler ratio, 0.0..1.0
+    sample_ratio: float = 1.0
+    # Gates gen_ai.input.messages / output.messages / system_instructions
+    capture_content: bool = False
+    # Comma-separated k=v pairs for authenticated collectors
+    exporter_otlp_headers: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary."""
+        return {
+            "enabled": self.enabled,
+            "exporter_otlp_endpoint": self.exporter_otlp_endpoint,
+            "exporter_otlp_protocol": self.exporter_otlp_protocol,
+            "sample_ratio": self.sample_ratio,
+            "capture_content": self.capture_content,
+            "exporter_otlp_headers": self.exporter_otlp_headers,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> OtelSettings:
+        """Create from dictionary."""
+        return cls(
+            enabled=data.get("enabled", False),
+            exporter_otlp_endpoint=otel_base_url(
+                data.get("exporter_otlp_endpoint", "")
+            ),
+            exporter_otlp_protocol=data.get("exporter_otlp_protocol", "http/protobuf"),
+            sample_ratio=data.get("sample_ratio", 1.0),
+            capture_content=data.get("capture_content", False),
+            exporter_otlp_headers=data.get("exporter_otlp_headers", ""),
+        )
+
+    @classmethod
+    def from_legacy_dict(cls, data: dict[str, Any]) -> OtelSettings:
+        """Create from the retired `tracing` section, whose endpoint was the
+        full traces URL."""
+        return cls(
+            enabled=data.get("enabled", False),
+            exporter_otlp_endpoint=otel_base_url(data.get("otlp_endpoint", "")),
+            exporter_otlp_protocol=data.get("otlp_protocol", "http/protobuf"),
+            sample_ratio=data.get("sample_ratio", 1.0),
+            capture_content=data.get("capture_content", False),
+            exporter_otlp_headers=data.get("otlp_headers", ""),
+        )
+
+
+
 _CREDENTIAL_SECTIONS = frozenset({"auth", "network", "huggingface", "modelscope"})
 
 
@@ -1166,6 +1232,7 @@ class GlobalSettings:
     integrations: IntegrationSettings = field(default_factory=IntegrationSettings)
     ui: UISettings = field(default_factory=UISettings)
     usage: UsageSettings = field(default_factory=UsageSettings)
+    otel: OtelSettings = field(default_factory=OtelSettings)
     idle_timeout: ModelIdleTimeoutSettings = field(
         default_factory=ModelIdleTimeoutSettings
     )
@@ -1264,6 +1331,10 @@ class GlobalSettings:
                 self.ui = UISettings.from_dict(data["ui"])
             if "usage" in data:
                 self.usage = UsageSettings.from_dict(data["usage"])
+            if "otel" in data:
+                self.otel = OtelSettings.from_dict(data["otel"])
+            elif "tracing" in data:
+                self.otel = OtelSettings.from_legacy_dict(data["tracing"])
             if "idle_timeout" in data:
                 self.idle_timeout = ModelIdleTimeoutSettings.from_dict(
                     data["idle_timeout"]
@@ -1643,6 +1714,7 @@ class GlobalSettings:
             "integrations": self.integrations.to_dict(),
             "ui": self.ui.to_dict(),
             "usage": self.usage.to_dict(),
+            "otel": self.otel.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
         }
 
@@ -2118,6 +2190,7 @@ class GlobalSettings:
             "integrations": self.integrations.to_dict(),
             "ui": self.ui.to_dict(),
             "usage": self.usage.to_dict(),
+            "otel": self.otel.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
         }
 
@@ -2161,6 +2234,11 @@ def init_settings(
     global _global_settings
     _global_settings = GlobalSettings.load(base_path=base_path, cli_args=cli_args)
     logger.info(f"Initialized settings with base_path: {_global_settings.base_path}")
+    return _global_settings
+
+
+def get_settings_if_initialized() -> GlobalSettings | None:
+    """The global settings, or None before init_settings()."""
     return _global_settings
 
 
