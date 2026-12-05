@@ -446,6 +446,9 @@ class ModelSettings:
         dflash_draft_quant_enabled: Enable draft model quantization.
         dflash_draft_quant_weight_bits: Quantization weight bits (2, 4, 8).
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
+        dflash_draft_entropy_tau: Truncate each block of a single greedy
+            request to the drafts whose summed draft entropy (nats) stays
+            within this value, at least one (>= 0; None = verify the block).
         dflash_draft_window_size: Context tokens the drafter attends to
             (None = the draft checkpoint's sliding_window, else 2048).
         dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default).
@@ -602,6 +605,7 @@ class ModelSettings:
     dflash_draft_quant_enabled: Optional[bool] = None
     dflash_draft_quant_weight_bits: Optional[int] = None  # 2, 4, 8
     dflash_draft_quant_group_size: Optional[int] = None  # 32, 64, 128
+    dflash_draft_entropy_tau: float | None = None
     # None uses the draft checkpoint's sliding_window.
     dflash_draft_window_size: Optional[int] = None
     dflash_block_size: Optional[int] = None
@@ -680,6 +684,10 @@ class ModelSettings:
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
+        if self.dflash_draft_entropy_tau is not None:
+            self.dflash_draft_entropy_tau = float(self.dflash_draft_entropy_tau)
+            if not self.dflash_draft_entropy_tau >= 0:
+                raise ValueError("dflash_draft_entropy_tau must be at least 0")
         if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
             raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping

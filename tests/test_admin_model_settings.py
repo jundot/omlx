@@ -1211,3 +1211,21 @@ async def test_deleting_a_model_releases_its_helper():
         await asyncio.get_running_loop().shutdown_default_executor()
     manager.delete_settings.assert_called_once_with("ling")
     assert released == ["m5"]
+
+
+@pytest.mark.asyncio
+async def test_dflash_draft_entropy_tau_is_saved_and_cleared():
+    pool, _ = _failed_pool()
+    settings = ModelSettings()
+
+    await _update_settings(
+        pool, settings, admin_routes.ModelSettingsRequest(dflash_draft_entropy_tau=1.5)
+    )
+    assert settings.dflash_draft_entropy_tau == 1.5
+    await _update_settings(
+        pool, settings, admin_routes.ModelSettingsRequest(dflash_draft_entropy_tau=None)
+    )
+    assert settings.dflash_draft_entropy_tau is None
+
+    with pytest.raises(pydantic.ValidationError):
+        admin_routes.ModelSettingsRequest(dflash_draft_entropy_tau=-0.5)

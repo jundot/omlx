@@ -8,6 +8,7 @@ import copy
 import gc
 import importlib.util
 import json
+import math
 import sys
 from types import SimpleNamespace
 
@@ -4343,6 +4344,89 @@ def test_clip_block_drafts_keeps_aligned_proposal_prefix():
     assert [row[0].item() for row in state.draft_accept_lps] == [0.0]
     bg._clip_block_drafts(state, 3)
     assert state.drafts.tolist() == [1]
+
+
+@pytest.mark.parametrize(
+    ("entropy", "count", "tau", "depth"),
+    [
+        ([0.5, 0.5, 1.0, 0.0], 4, 1.5, 2),
+        ([0.5, 0.5, 0.5, 0.0], 4, 1.5, 4),  # a sum equal to tau passes
+        ([2.0, 0.0, 0.0, 0.0], 4, 1.5, 1),  # at least one draft
+        ([0.0, 0.0, 0.1, 0.0], 4, 0.0, 2),
+        ([0.1, math.nan, 0.0, 0.0], 4, 1.5, 1),
+        ([0.1] * 7, 3, 1.5, 3),
+    ],
+)
+def test_entropy_depth_verifies_drafts_while_the_summed_entropy_fits(
+    entropy, count, tau, depth
+):
+    assert bg._entropy_depth(entropy, count, tau) == depth
+
+
+# Draft entropy that counts its host reads.
+class _Entropy:
+    def __init__(self, values):
+        self.values = values
+        self.reads = 0
+
+    def tolist(self):
+        self.reads += 1
+        return list(self.values)
+
+
+class EntropyDrafter(TableDrafter):
+    def __init__(self, depth, entropy, entropy_tau, after=None, adaptive=False):
+        super().__init__(depth, adaptive=adaptive)
+        self.entropy = entropy
+        self.entropy_tau = entropy_tau
+        self.after = after
+
+    def draft(self, jobs):
+        super().draft(jobs)
+        for _, state, *_ in jobs:
+            state.draft_entropy = (state.drafts, self.entropy)
+            if self.after is not None:
+                self.after(state)
+
+
+def _decode(drafter, limit=16):
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, [[1, 2]], [limit])
+    model = CapturingCountingModel()
+    model._omlx_mtp_depth = drafter.depth
+    model._omlx_drafter = drafter
+    output, _ = generate(model, [[1, 2]], [limit])
+    assert output == expected
+    return {shape[1] for shape in _verify_widths(model)}
+
+
+def test_verify_clips_the_block_to_its_entropy_depth():
+    entropy = _Entropy([0.5, 0.5, 1.0, 0.0, 0.0])
+    assert _decode(EntropyDrafter(5, entropy, 1.5)) == {3}
+    assert entropy.reads > 0
+
+
+@pytest.mark.parametrize(
+    ("entropy_tau", "after", "adaptive", "widths"),
+    [
+        (None, None, False, {6}),
+        # The drafts were replaced by an equal array after the drafter's block.
+        (1.5, lambda state: setattr(state, "drafts", state.drafts + 0), False, {6}),
+        (1.5, lambda state: bg._clip_block_drafts(state, 4), False, {5}),
+        (1.5, None, True, None),
+    ],
+    ids=["setting-none", "drafts-replaced", "drafts-clipped", "controller"],
+)
+def test_ineligible_or_stale_blocks_are_not_clipped(
+    entropy_tau, after, adaptive, widths
+):
+    entropy = _Entropy([0.5, 0.5, 1.0, 0.0, 0.0])
+    drafter = EntropyDrafter(5, entropy, entropy_tau, after=after, adaptive=adaptive)
+    got = _decode(drafter)
+    assert entropy.reads == 0
+    if widths is not None:
+        assert got == widths
 
 
 def test_clip_to_shared_window_aligns_rows_that_verify():

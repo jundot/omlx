@@ -87,6 +87,7 @@ class _Predraft:
     unfed: list[int]
     proposals: list[tuple]
     contexts: list[mx.array] = field(default_factory=list)
+    entropy: mx.array | None = None
 
 
 def _concat_captured(captured: Sequence[mx.array]) -> mx.array:
@@ -111,6 +112,7 @@ class DFlashDrafter:
         mask_embedding: mx.array | None = None,
         post_softcap: float | None = None,
         valid_vocab_size: int | None = None,
+        entropy_tau: float | None = None,
     ):
         self.model = model
         self.source_path = source_path
@@ -130,6 +132,9 @@ class DFlashDrafter:
         # Adaptive: Lightning MTP's depth controllers choose how many drafts
         # of each block to verify. Otherwise the whole block is verified.
         self.adaptive = bool(adaptive)
+        # A single greedy row verifies the drafts whose summed entropy stays
+        # within this many nats (at least one); None verifies the whole block.
+        self.entropy_tau = entropy_tau
         attn = model.layers[0].self_attn
         # Laguna drafts with causal block attention; DFlash v1/v2 blocks
         # attend both ways unless the checkpoint says otherwise.
@@ -181,7 +186,7 @@ class DFlashDrafter:
             count = max(0, min(count, int(controller.cur)))
         return count
 
-    def _commit_proposals(self, state, tokens, accept_lps) -> None:
+    def _commit_proposals(self, state, tokens, accept_lps, entropy=None) -> None:
         """Hand the row its drafts and their draft distributions."""
         if isinstance(tokens, list):
             # DSpark keeps one lazy token per position; only the prefix the
@@ -194,6 +199,7 @@ class DFlashDrafter:
             )
             accept_lps = accept_lps[:count]
         state.drafts = tokens.reshape(-1).astype(mx.uint32)
+        state.draft_entropy = None if entropy is None else (state.drafts, entropy)
         state.draft_lps = []
         state.draft_accept_lps = accept_lps
 
@@ -491,13 +497,16 @@ class DFlashDrafter:
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
         started = time.perf_counter()
+        entropy = []
         set_verify_qmm_armed(True)
         try:
-            proposals = self._draft_batched(rows)
+            proposals = self._draft_batched(rows, entropy_out=entropy)
         finally:
             set_verify_qmm_armed(False)
         for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
-            self._commit_proposals(state, tokens, accept_lps)
+            self._commit_proposals(
+                state, tokens, accept_lps, entropy[0] if entropy else None
+            )
             mx.async_eval(state.drafts)
         # Dispatch time shared across the rows; the GPU work overlaps the
         # next verify like the MTP head's async draft.
@@ -554,14 +563,16 @@ class DFlashDrafter:
             )
             counts.append(count.reshape(1) + unfed)
             unfed_list.append(unfed)
+        entropy = []
         set_verify_qmm_armed(True)
         try:
             proposals = self._draft_batched(
-                draft_rows, counts=counts, commit=False
+                draft_rows, counts=counts, commit=False, entropy_out=entropy
             )
         finally:
             set_verify_qmm_armed(False)
         self._predraft.unfed = unfed_list
+        self._predraft.entropy = entropy[0] if entropy else None
         to_eval = []
         for (state, *_), (tokens, accept_lps) in zip(draft_rows, proposals):
             if isinstance(tokens, list):
@@ -594,7 +605,7 @@ class DFlashDrafter:
                 row, pre.contexts[idx][:, : pre.unfed[idx] + int(count)]
             )
             tokens, accept_lps = pre.proposals[idx]
-            self._commit_proposals(state, tokens, accept_lps)
+            self._commit_proposals(state, tokens, accept_lps, pre.entropy)
 
     def discard_predraft(self) -> None:
         self._predraft = None
@@ -658,12 +669,16 @@ class DFlashDrafter:
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
-    def _draft_batched(self, rows: Sequence[tuple], counts=None, commit=True):
+    def _draft_batched(
+        self, rows: Sequence[tuple], counts=None, commit=True, entropy_out=None
+    ):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
         ``counts`` optionally gives each row's committed context rows as a lazy
         ``(1,)`` array; the rest of its context is written but never attended.
-        Without ``commit`` the new rings wait in ``self._predraft``.
+        Without ``commit`` the new rings wait in ``self._predraft``. While
+        ``entropy_tau`` is set, a single row drafted by the fused selector
+        appends its draft entropy to ``entropy_out``.
         """
         model = self.model
         uids = [state.uid for state, *_ in rows]
@@ -945,6 +960,7 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                entropy_out=entropy_out if self.entropy_tau is not None else None,
             )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:

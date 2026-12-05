@@ -241,12 +241,14 @@ def load_dflash_drafter(
     quant_group_size: int = 64,
     verify_mode: str | None = None,
     window_size: int | None = None,
+    entropy_tau: float | None = None,
 ) -> DFlashDrafter:
     """Load a DFlash checkpoint through mlx-vlm and bind it to ``target_model``.
 
     ``target_model`` is the mlx-vlm model whose ``language_model`` owns the
     embeddings and lm_head the drafter borrows. ``window_size`` overrides the
-    checkpoint's context window.
+    checkpoint's context window. ``entropy_tau`` truncates a single greedy
+    row's block by draft entropy (see ``DFlashDrafter.entropy_tau``).
     """
     adaptive = resolve_verify_mode(verify_mode)
     inkling2_target = False
@@ -332,6 +334,7 @@ def load_dflash_drafter(
         mask_embedding=mask_embedding,
         post_softcap=post_softcap,
         valid_vocab_size=valid_vocab_size,
+        entropy_tau=entropy_tau,
     )
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
@@ -341,6 +344,10 @@ def load_dflash_drafter(
         drafter.adaptive,
         drafter.target_layer_ids,
     )
+    if entropy_tau is not None:
+        logger.info(
+            "DFlash drafter truncates blocks by draft entropy: tau=%s", entropy_tau
+        )
     return drafter
 
 

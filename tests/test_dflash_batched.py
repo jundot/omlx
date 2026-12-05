@@ -37,6 +37,7 @@ from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.speculative import dflash as dd
 from omlx.speculative.dflash import kernels, selection, variants
+from omlx.utils.sampling import top_k_indices
 
 VOCAB = 64
 HIDDEN = 32
@@ -891,6 +892,174 @@ def test_fused_selector_matches_candidate_sampling():
                 previous = tokens[position]
 
 
+# Stands in for the Metal selector kernel: position j takes candidate picks[j].
+def _kernel_with_picks(picks):
+    def kernel(*, inputs, output_shapes, **_):
+        columns = mx.array(picks, dtype=mx.int32)[None, :, None]
+        tokens = mx.take_along_axis(inputs[0], columns, axis=-1)[..., 0]
+        return tokens, mx.zeros(output_shapes[1], dtype=mx.float32)
+
+    return kernel
+
+
+@pytest.mark.parametrize("post_softcap", [None, 30.0])
+def test_select_fused_entropy_is_the_candidate_softmax_entropy(
+    monkeypatch, post_softcap
+):
+    length = 7
+    monkeypatch.setattr(
+        selection, "select_kernel", lambda: _kernel_with_picks([0, 3, 1, 15, 0, 7, 2])
+    )
+    mx.random.seed(8)
+    # Under 256 entries top_k_indices stays off its Metal kernel.
+    vocab, rank, hidden = 250, 64, 32
+    selector = _Selector(vocab, rank, hidden)
+    selector.update(
+        nn.utils.tree_map(lambda p: (p * 3).astype(mx.bfloat16), selector.parameters())
+    )
+    states = mx.random.normal((1, length, hidden)).astype(mx.bfloat16)
+    logits = (mx.random.normal((1, length, vocab)) * 4).astype(mx.bfloat16)
+    anchors = mx.array([3], dtype=mx.int32)
+
+    entropy = []
+    proposals = selection.select_fused(
+        selector,
+        states,
+        logits,
+        anchors,
+        [None],
+        post_softcap=post_softcap,
+        entropy_out=entropy,
+    )
+
+    assert len(entropy) == 1 and entropy[0].shape == (length,)
+    tokens = proposals[0][0].reshape(-1).tolist()
+    candidates = top_k_indices(logits, 16)
+    unary = mx.take_along_axis(logits, candidates, axis=-1).astype(mx.float32)
+    projected = selector.hidden_projection(states).astype(mx.float32)
+    previous = 3
+    for position in range(length):
+        edges = mx.sum(
+            selector.predecessor_codebook.weight[previous].astype(mx.float32)
+            * projected[0, position]
+            * selector.successor_codebook.weight[candidates[0, position]].astype(
+                mx.float32
+            ),
+            axis=-1,
+        )
+        scores = unary[0, position] + edges
+        if post_softcap:
+            scores = post_softcap * mx.tanh(scores / post_softcap)
+        log_p = scores - mx.logsumexp(scores)
+        expected = -mx.sum(mx.exp(log_p) * log_p).item()
+        assert entropy[0][position].item() == pytest.approx(expected, abs=1e-4)
+        previous = tokens[position]
+
+
+def test_select_fused_gives_no_entropy_for_two_rows(monkeypatch):
+    monkeypatch.setattr(selection, "select_kernel", lambda: _kernel_with_picks([0] * 3))
+    selector = _Selector(VOCAB, 32, HIDDEN)
+    states = mx.random.normal((2, 3, HIDDEN))
+    logits = mx.random.normal((2, 3, VOCAB))
+    entropy = []
+    selection.select_fused(
+        selector, states, logits, mx.array([1, 2]), [None, None], entropy_out=entropy
+    )
+    assert entropy == []
+
+
+# Laguna drafts without Metal convolutions; a top-16 selector takes the fused path.
+def _fused_drafter(monkeypatch, entropy_tau):
+    monkeypatch.setattr(selection, "select_kernel", lambda: _kernel_with_picks([0] * 3))
+    produced = []
+    select_fused = selection.select_fused
+
+    def spy(*args, entropy_out=None, **kwargs):
+        out = select_fused(*args, entropy_out=entropy_out, **kwargs)
+        produced.append(None if entropy_out is None else list(entropy_out))
+        return out
+
+    monkeypatch.setattr(selection, "select_fused", spy)
+    drafter = _tiny_laguna_drafter()
+    drafter.model.candidate_selector = _Selector(VOCAB, 32, HIDDEN)
+    drafter.entropy_tau = entropy_tau
+    drafter.seed(0, _captured(5, seed=77))
+    drafter.seed(1, _captured(4, seed=78))
+    return drafter, produced
+
+
+def _state(uid=0):
+    return SimpleNamespace(uid=uid, drafts=None, draft_lps=None, draft_accept_lps=None)
+
+
+def _draft(drafter, *states):
+    drafter.draft(
+        [
+            (None, state, _captured(2, seed=90 + state.uid), mx.array([5]), None)
+            for state in states
+        ]
+    )
+
+
+@pytest.mark.parametrize("entropy_tau", [None, 1.5])
+def test_drafted_block_carries_its_own_entropy(monkeypatch, entropy_tau):
+    drafter, produced = _fused_drafter(monkeypatch, entropy_tau)
+    state = _state()
+    _draft(drafter, state)
+    if entropy_tau is None:
+        assert produced == [None]
+        assert state.draft_entropy is None
+        return
+    (entropy,) = produced[-1]
+    assert state.draft_entropy[0] is state.drafts
+    assert state.draft_entropy[1] is entropy
+    assert entropy.shape == (BLOCK - 1,)
+
+
+def test_adopted_predraft_carries_its_entropy(monkeypatch):
+    drafter, produced = _fused_drafter(monkeypatch, 1.5)
+    state = _state()
+    _draft(drafter, state)
+    rows = _captured(BLOCK, seed=91)
+    assert drafter.predraft(None, state, rows, mx.array([2]), mx.array([6]))
+    (entropy,) = produced[-1]
+    drafter.adopt_predraft(state, 2)
+    assert state.draft_entropy[0] is state.drafts
+    assert state.draft_entropy[1] is entropy
+
+
+def test_predraft_of_two_rows_carries_no_entropy(monkeypatch):
+    drafter, produced = _fused_drafter(monkeypatch, 1.5)
+    state, other = _state(0), _state(1)
+    _draft(drafter, state)
+    _draft(drafter, other)
+    assert state.draft_entropy is not None and other.draft_entropy is not None
+    items = [
+        (None, row, _captured(BLOCK, seed=91 + row.uid), mx.array([2]), mx.array([6]))
+        for row in (state, other)
+    ]
+    assert drafter.predraft_batch(items)
+    assert produced[-1] == []
+    drafter.adopt_predraft_batch([state, other], [2, 2])
+    assert state.drafts.shape == other.drafts.shape == (BLOCK - 1,)
+    assert state.draft_entropy is None and other.draft_entropy is None
+
+
+def test_discarded_predraft_leaves_no_entropy(monkeypatch):
+    drafter, produced = _fused_drafter(monkeypatch, 1.5)
+    state, other = _state(0), _state(1)
+    _draft(drafter, state)
+    assert drafter.predraft(
+        None, state, _captured(BLOCK, seed=91), mx.array([2]), mx.array([6])
+    )
+    drafter.discard_predraft()
+    assert drafter._predraft is None
+    # Two rows draft no entropy, so neither keeps an older block's.
+    _draft(drafter, state, other)
+    assert produced[-1] == []
+    assert state.draft_entropy is None and other.draft_entropy is None
+
+
 def test_conv_kernel_matches_grouped_dynamic_convolve():
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import (
         GroupedDynamicCausalConv,
@@ -1364,8 +1533,9 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     language = SimpleNamespace(model=text, lm_head=head)
     target = SimpleNamespace(language_model=language)
 
-    drafter = dd.load_dflash_drafter("tiny-inkling2-dflash2", target)
+    drafter = dd.load_dflash_drafter("tiny-inkling2-dflash2", target, entropy_tau=1.5)
     assert drafter.valid_vocab_size == VOCAB - 8
     assert drafter.post_softcap == 30.0
+    assert drafter.entropy_tau == 1.5
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
