@@ -1361,7 +1361,9 @@ class ProcessMemoryEnforcer:
         except (TypeError, ValueError):
             return 0
 
-    def _request_scheduler_cache_reclaim(self, freed_hot: int) -> int:
+    def _request_scheduler_cache_reclaim(
+        self, freed_hot: int, relieves: bool = False
+    ) -> int:
         """Ask each scheduler to run its step-boundary Metal cache clear.
 
         Routes the reclaim through the scheduler's shipped, lock-protected,
@@ -1374,13 +1376,14 @@ class ProcessMemoryEnforcer:
         running and so cannot recover a busy server from hard pressure.
 
         Fires before destructive hard-pressure enforcement when the MLX buffer
-        pool alone holds a meaningful amount, or after a hot-cache shrink just
+        pool alone holds a meaningful amount or ``relieves`` says clearing it
+        brings usage under the hard watermark, or after a hot-cache shrink just
         freed references so those newly pooled buffers can return to the OS.
         """
         # A non-numeric reading (e.g. a wholesale-mocked mx in unit tests)
         # cannot justify a clear; _pool_bytes treats it as an empty pool.
         pool_bytes = self._pool_bytes()
-        if freed_hot <= 0 and pool_bytes <= self._POOL_RECLAIM_FLOOR:
+        if freed_hot <= 0 and pool_bytes <= self._POOL_RECLAIM_FLOOR and not relieves:
             return 0
         requested = 0
         for entry in self._engine_pool._entries.values():
@@ -1764,6 +1767,9 @@ class ProcessMemoryEnforcer:
             self._pressure_reclaim_grace_polls = 0
             return
 
+        # Read before the usage: an engine thread can clear the pool at any
+        # time, and a clear between the two reads only lowers the usage.
+        pool = self._pool_bytes()
         current = self._current_usage_bytes()
         soft = int(ceiling * self._soft_threshold)
         hard = int(ceiling * self._hard_threshold)
@@ -1772,6 +1778,7 @@ class ProcessMemoryEnforcer:
         if current >= soft:
             dropped_images = await asyncio.to_thread(clear_image_decode_cache)
             if dropped_images:
+                pool = self._pool_bytes()
                 current = self._current_usage_bytes()
         prev_level = self._pressure_level
         # Admission may follow a dynamic ceiling, but emergency aborts must
@@ -1814,7 +1821,9 @@ class ProcessMemoryEnforcer:
             and self._pressure_reclaim_grace_polls
             < self._PRESSURE_RECLAIM_GRACE_POLLS_MAX
         ):
-            requested = self._request_scheduler_cache_reclaim(0)
+            requested = self._request_scheduler_cache_reclaim(
+                0, relieves=new_level == "hard" and current - pool < hard
+            )
             if requested:
                 self._pressure_reclaim_grace_polls += 1
                 logger.info(

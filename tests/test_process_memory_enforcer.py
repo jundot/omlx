@@ -3301,6 +3301,66 @@ class TestPressureReclaimGrace:
         assert enforcer._pressure_reclaim_grace_polls == 0
 
     @pytest.mark.asyncio
+    async def test_pool_below_floor_that_covers_the_overage_defers_abort(
+        self, enforcer
+    ):
+        """A pool under the floor is still drained first when clearing it
+        alone brings usage back under the hard watermark."""
+        gb = 1024**3
+        engine = self._busy_setup(enforcer)
+        with (
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch(
+                "omlx.process_memory_enforcer.get_phys_footprint",
+                return_value=11 * gb,
+            ),
+            patch.object(
+                enforcer, "_shrink_hot_cache_for_pressure", return_value=0
+            ) as shrink,
+        ):
+            mock_mx.get_active_memory.return_value = int(9.5 * gb)
+            mock_mx.get_cache_memory.return_value = int(1.5 * gb)
+            await enforcer._check_and_enforce()
+        engine.abort_all_requests.assert_not_awaited()
+        shrink.assert_not_called()
+        engine.scheduler.request_pressure_reclaim.assert_called_once()
+        assert enforcer._pressure_reclaim_grace_polls == 1
+
+    @pytest.mark.asyncio
+    async def test_pool_cleared_after_the_usage_reading_does_not_abort(
+        self, mock_engine_pool
+    ):
+        """An engine thread can return the pool to the OS while the enforcer
+        awaits the image-cache reclaim; the usage read before it counted it."""
+        gb = 1024**3
+        enforcer = _make_enforcer(
+            mock_engine_pool, ceiling=10 * gb, soft_threshold=0.85, hard_threshold=0.95
+        )
+        engine = self._busy_setup(enforcer)
+        with (
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch(
+                "omlx.process_memory_enforcer.get_phys_footprint",
+                return_value=11 * gb,
+            ) as phys,
+            patch.object(enforcer, "_shrink_hot_cache_for_pressure", return_value=0),
+        ):
+
+            def engine_clears_pool():
+                mock_mx.get_cache_memory.return_value = 0
+                phys.return_value = 9 * gb
+
+            mock_mx.get_active_memory.return_value = 8 * gb
+            mock_mx.get_cache_memory.return_value = int(2.5 * gb)
+            with patch(
+                "omlx.process_memory_enforcer.clear_image_decode_cache",
+                side_effect=engine_clears_pool,
+            ):
+                await enforcer._check_and_enforce()
+        engine.abort_all_requests.assert_not_awaited()
+        engine.scheduler.request_pressure_reclaim.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_soft_pressure_reclaims_pool_before_evicting_idle_model(
         self, mock_engine_pool
     ):
