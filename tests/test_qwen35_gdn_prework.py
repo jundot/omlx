@@ -1734,3 +1734,40 @@ def test_qwen4_fused_verify_multi_row_blocks_need_row_exact_arming(qwen4_verify)
         )
         transaction.abort()
     assert qwen4_verify == [1]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_verify_plan_selects_8bit_tiles_and_matches_serial(qwen4_verify):
+    from mlx_vlm.models.cache import ArraysCache
+
+    mod8 = _real_qwen4_decode_module(((8, 64),) * 4, 29, mx.bfloat16, 2048, 32)
+    mod8.out_proj = _random_projection(32 * DV, 2048, 8, 64, mx.bfloat16)
+    mx.eval(mod8.parameters())
+
+    mod6 = _real_qwen4_decode_module(((6, 64),) * 4, 30, mx.bfloat16, 2048, 32)
+
+    plan8 = prework_mod._build_qwen4_verify_plan(mod8)
+    plan6 = prework_mod._build_qwen4_verify_plan(mod6)
+    assert plan8 is not None and plan6 is not None
+    assert plan8[0]._geometry(4) == (4, 4)
+    assert plan8[0]._geometry(8) == (4, 4)
+    assert plan8[1]._geometry(2) == (2, 2)
+    assert plan6[0]._geometry(4) == (4, 2)
+    assert plan6[1]._geometry(2) == (4, 1)
+
+    rows = 4
+    inputs, conv_state, recurrent_state = _verify_inputs(rows, 31, mx.bfloat16, 2048, 32)
+    serial = ArraysCache(size=2)
+    serial[0], serial[1] = conv_state, recurrent_state
+    expected = []
+    for t in range(rows):
+        out = mod8(inputs[:, t : t + 1], cache=serial)
+        mx.eval(out, serial[0], serial[1])
+        expected.append(out[:, 0])
+
+    got, cache, transaction = _verify_block(mod8, inputs, conv_state, recurrent_state)
+    assert qwen4_verify == [rows]
+    for t in range(rows):
+        assert _same(expected[t], got[:, t]), t
+    assert _same(serial[0], cache[0]) and _same(serial[1], cache[1])
+    transaction.abort()

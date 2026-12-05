@@ -52,14 +52,21 @@ from ..qwen3_5 import language as q35_language
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_fast import (
+    _portable_indexer_head_scores,
     batched_causal_block_selection,
+    batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
     contiguous_causal_gathered_qsa_decode,
     decode_block_selection_mask,
+    decode_block_selection_masks_rows,
+    decode_block_selection_scores_masks,
     masked_decode_sdpa,
+    masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
 from . import attn_fused, hc_fused
+
+_ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
 logger = logging.getLogger(__name__)
 
@@ -1774,6 +1781,22 @@ class Qwen4ExpQSAIndexer(nn.Module):
         against the completed-block bank ``[B, blocks, D]`` of ``key_len`` keys."""
 
         batch, _, seq_len, _ = query.shape
+        if (
+            batch == 1
+            and seq_len == 1
+            and past_len == key_len - 1
+            and _indexer_fast_select_allowed(self)
+        ):
+            fused_mask = decode_block_selection_scores_masks(
+                query,
+                pooled_keys,
+                head_dim=self.head_dim,
+                past_len=past_len,
+                compress_ratio=self.compress_ratio,
+                block_topk=self.block_topk,
+            )
+            if fused_mask is not None:
+                return fused_mask.reshape(1, 1, 1, key_len)
         pooled_keys = mx.expand_dims(pooled_keys, axis=1)
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
@@ -1912,6 +1935,17 @@ class Qwen4ExpQSAIndexer(nn.Module):
             use_sparse[None, :, None], selected_tokens | tail, causal
         )
         return selected_tokens[:, None]
+
+
+_ORIGINAL_ALIGNED_ROW_MASK = Qwen4ExpQSAIndexer.aligned_row_mask
+
+
+def _indexer_fast_select_allowed(indexer: Qwen4ExpQSAIndexer) -> bool:
+    return (
+        type(indexer).aligned_row_mask is _ORIGINAL_ALIGNED_ROW_MASK
+        and "aligned_row_mask" not in indexer.__dict__
+        and decode_block_selection_mask is _ORIGINAL_DECODE_SELECT_MASK
+    )
 
 
 class Qwen4ExpAttention(Qwen3_5Attention):
@@ -2252,11 +2286,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     ) -> mx.array:
         """Attend every verify row exactly as its serial decode step would.
 
-        Projections, norms and RoPE are per-row arithmetic already. Each row
-        then appends its own indexer key, pools blocks on the serial schedule
-        and runs the serial arm for its prefix: gathered QSA decode past the
-        block budget, otherwise plain one-row SDPA over the whole prefix
-        (what the official path computes when the indexer selects every block).
+        A row may select only blocks completed at its position. The remaining
+        causal tail is handled by the singleton decode path.
         """
 
         batch, length, _ = x.shape
@@ -2286,25 +2317,46 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             text_position_ids,
         ).transpose(0, 2, 1, 3)
 
+        ratio = self.indexer.compress_ratio
+        grouped_scores = None
+        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
+            cache.update_indexer(raw_index_keys, text_position_ids)
+            bank = cache.pooled_indexer_keys(
+                ratio,
+                self.indexer.k_layernorm,
+                self.indexer._apply_rope,
+                cache_tag=self.indexer,
+            )
+            grouped_scores = _portable_indexer_head_scores(
+                index_queries, bank, self.indexer.head_dim
+            )
+
         outputs = []
         for row in range(length):
             key_tokens = past_len + row + 1
             # A decode step's query is a contiguous [1, H, 1, D] array; the
             # native decode SDPA accepts only that layout.
             row_queries = mx.contiguous(queries[:, :, row : row + 1])
-            cache.update_indexer(
-                raw_index_keys[:, row : row + 1],
-                text_position_ids[..., row : row + 1],
-            )
+            if grouped_scores is None:
+                cache.update_indexer(
+                    raw_index_keys[:, row : row + 1],
+                    text_position_ids[..., row : row + 1],
+                )
             row_keys = keys[..., :key_tokens, :]
             row_values = values[..., :key_tokens, :]
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
-                pooled_index_keys = cache.pooled_indexer_keys(
-                    self.indexer.compress_ratio,
-                    self.indexer.k_layernorm,
-                    self.indexer._apply_rope,
-                    cache_tag=self.indexer,
-                )
+                row_scores = None
+                if grouped_scores is None:
+                    pooled_index_keys = cache.pooled_indexer_keys(
+                        ratio,
+                        self.indexer.k_layernorm,
+                        self.indexer._apply_rope,
+                        cache_tag=self.indexer,
+                    )
+                else:
+                    complete = key_tokens // ratio
+                    pooled_index_keys = bank[:, :complete]
+                    row_scores = grouped_scores[:, row : row + 1, :, :complete]
                 output = contiguous_causal_gathered_qsa_decode(
                     row_queries,
                     row_keys,
@@ -2317,6 +2369,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     indexer_head_dim=self.indexer.head_dim,
                     compress_ratio=self.indexer.compress_ratio,
                     token_budget=self.indexer.token_budget,
+                    head_scores=row_scores,
                 )
             else:
                 output = q35_language.scaled_dot_product_attention(
@@ -2414,15 +2467,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
         cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
         index_queries = indexer._apply_rope(index_queries, index_positions)
-        pooled_keys = mx.expand_dims(
-            cache.pooled_indexer_keys(
-                indexer.compress_ratio,
-                indexer.k_layernorm,
-                indexer._apply_rope,
-                cache_tag=indexer,
-            ),
-            axis=1,
-        ).astype(mx.float32)
+        raw_pooled_keys = cache.pooled_indexer_keys(
+            indexer.compress_ratio,
+            indexer.k_layernorm,
+            indexer._apply_rope,
+            cache_tag=indexer,
+        )
 
         if fused:
             values = v_out.reshape(batch, length, self.num_key_value_heads, -1).transpose(
@@ -2441,34 +2491,99 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
             gate = mx.sigmoid(gate)
 
-        outputs = []
-        for row in range(length):
-            key_tokens = past_len + row + 1
-            blocks = key_tokens // indexer.compress_ratio
-            # A contiguous one-row FP32 query, as the serial step builds it: a
-            # strided row view takes another matmul kernel (other FP32 sums).
-            scores = index_queries[:, :, row : row + 1].astype(mx.float32) @ pooled_keys[
-                :, :, :blocks
-            ].transpose(0, 1, 3, 2)
-            row_mask = indexer.aligned_row_mask(scores, key_tokens)
-            row_queries = queries[:, :, row : row + 1]
-            row_keys = keys[..., :key_tokens, :]
-            row_values = values[..., :key_tokens, :]
-            output = masked_decode_sdpa(
-                row_queries, row_keys, row_values, row_mask, self.scale
+        n_last = past_len + length
+        fast_select = _indexer_fast_select_allowed(indexer)
+        masks_2d = None
+        row_masks = None
+        if fast_select:
+            masks_2d = decode_block_selection_scores_masks(
+                index_queries,
+                raw_pooled_keys,
+                head_dim=indexer.head_dim,
+                past_len=past_len,
+                compress_ratio=indexer.compress_ratio,
+                block_topk=indexer.block_topk,
             )
-            if output is None:
-                output = q35_language.scaled_dot_product_attention(
-                    row_queries,
-                    row_keys,
-                    row_values,
-                    cache=cache,
-                    scale=self.scale,
-                    mask=row_mask,
+            if masks_2d is None and batched_indexer_scores_exact(
+                index_queries.dtype, indexer.n_heads, indexer.head_dim, length
+            ):
+                max_blocks = n_last // indexer.compress_ratio
+                pooled_keys = mx.expand_dims(
+                    raw_pooled_keys[:, :max_blocks], axis=1
+                ).astype(mx.float32)
+                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
+                    0, 1, 3, 2
                 )
-            outputs.append(output)
-        output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
-        output = output.reshape(batch, length, -1) * gate
+                masks_2d = decode_block_selection_masks_rows(
+                    all_scores,
+                    head_dim=indexer.head_dim,
+                    past_len=past_len,
+                    compress_ratio=indexer.compress_ratio,
+                    block_topk=indexer.block_topk,
+                )
+        if masks_2d is None:
+            pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
+            row_masks = []
+            for row in range(length):
+                key_tokens = past_len + row + 1
+                blocks = key_tokens // indexer.compress_ratio
+                # A contiguous one-row FP32 query, as the serial step builds it: a
+                # strided row view takes another matmul kernel (other FP32 sums).
+                scores = index_queries[:, :, row : row + 1].astype(
+                    mx.float32
+                ) @ pooled_keys[:, :, :blocks].transpose(0, 1, 3, 2)
+                row_masks.append(indexer.aligned_row_mask(scores, key_tokens))
+            if all(m.dtype == mx.bool_ and m.shape == (1, 1, 1, past_len + r + 1) for r, m in enumerate(row_masks)):
+                padded = [
+                    mx.pad(m.reshape(-1), [(0, n_last - (past_len + r + 1))])
+                    if past_len + r + 1 < n_last
+                    else m.reshape(-1)
+                    for r, m in enumerate(row_masks)
+                ]
+                masks_2d = mx.stack(padded, axis=0)
+
+        output = (
+            masked_decode_sdpa_rows(
+                queries,
+                keys[..., :n_last, :],
+                values[..., :n_last, :],
+                masks_2d,
+                gate,
+                self.scale,
+                past_len,
+            )
+            if masks_2d is not None
+            else None
+        )
+        if output is None:
+            outputs = []
+            for row in range(length):
+                key_tokens = past_len + row + 1
+                row_mask = (
+                    row_masks[row]
+                    if row_masks is not None
+                    else masks_2d[row : row + 1, :key_tokens].reshape(
+                        1, 1, 1, key_tokens
+                    )
+                )
+                row_queries = queries[:, :, row : row + 1]
+                row_keys = keys[..., :key_tokens, :]
+                row_values = values[..., :key_tokens, :]
+                row_out = masked_decode_sdpa(
+                    row_queries, row_keys, row_values, row_mask, self.scale
+                )
+                if row_out is None:
+                    row_out = q35_language.scaled_dot_product_attention(
+                        row_queries,
+                        row_keys,
+                        row_values,
+                        cache=cache,
+                        scale=self.scale,
+                        mask=row_mask,
+                    )
+                outputs.append(row_out)
+            output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
+            output = output.reshape(batch, length, -1) * gate
         if fused:
             return self._fused_output(output, length)
         return _VERIFIER._linear(self.o_proj, output)
@@ -2826,7 +2941,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if not (dense or rows == 1):
             return 0
         if (
-            dense
+            not self._dense_sdpa_gate_ready(x, position_ids)
+            or dense
             and attn_fused.row_plan(past + 1, past + rows) is None
             or not self._fused_projections_ready(x, position_ids)
         ):
@@ -2929,22 +3045,27 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             rope_scale=rotary.attention_scaling,
         )
 
+    def _dense_sdpa_gate_ready(self, x: mx.array, position_ids: Optional[mx.array]) -> bool:
+        rotary = self.rotary_emb
+        return attn_fused.ready(
+            x.dtype,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+            rotary.dim,
+            3 if position_ids is None else position_ids.ndim,
+        )
+
     def _fused_projections_ready(self, x: mx.array, position_ids: Optional[mx.array]) -> bool:
         """Whether ``_fused_prologue`` runs these rows: the grouped projection
-        launch takes the four projections and the kernels this layout."""
-        rotary = self.rotary_emb
+        launch takes the four projections and ``prep_qk`` this layout."""
         projs = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
         if not (
-            self._prep_ready(x, 3 if position_ids is None else position_ids.ndim)
-            and attn_fused.ready(
-                x.dtype,
-                self.num_attention_heads,
-                self.num_key_value_heads,
-                self.head_dim,
-                rotary.dim,
-                3 if position_ids is None else position_ids.ndim,
-            )
+            position_ids is None
+            or tuple(position_ids.shape) in ((1, x.shape[1]), (3, 1, x.shape[1]))
         ):
+            return False
+        if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
             return False
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
             return (
@@ -2956,11 +3077,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
                 is not None
             )
-        return all(
-            type(proj) is nn.Linear
-            and proj.weight.dtype == x.dtype
-            and "bias" not in proj
-            for proj in projs
+        k = int(x.shape[-1])
+        return (
+            x.dtype in (mx.bfloat16, mx.float16)
+            and k >= 128
+            and k % 128 == 0
+            and mx.default_device() == mx.gpu
+            and all(
+                type(proj) is nn.Linear
+                and proj.weight.dtype == x.dtype
+                and "bias" not in proj
+                and 4 <= int(proj.weight.shape[0])
+                and k < 16 * int(proj.weight.shape[0])
+                for proj in projs
+            )
         )
 
     def _fused_prologue(self, x: mx.array, past: int, position_ids: Optional[mx.array]):

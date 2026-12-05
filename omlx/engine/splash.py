@@ -1246,7 +1246,13 @@ def _splash_env(api_key: str | None, hub_dir: Path | None = None) -> dict[str, s
     env = {
         key: value
         for key, value in os.environ.items()
-        if key not in ("PYTHONHOME", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE")
+        if key
+        not in (
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONNOUSERSITE",
+        )
     }
     path = env.get("PATH", "/usr/bin:/bin").split(":")
     env["PATH"] = ":".join([d for d in _BREW_BIN_DIRS if d not in path] + path)
