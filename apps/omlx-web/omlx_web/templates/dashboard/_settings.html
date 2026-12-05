@@ -1874,23 +1874,23 @@
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.tracing.enabled_hint') }}</p>
                                     </div>
                                     <button type="button" role="switch"
-                                            :aria-checked="globalSettings.tracing.enabled ? 'true' : 'false'"
-                                            @click="globalSettings.tracing.enabled = !globalSettings.tracing.enabled; saveGlobalSettings()"
-                                            :class="globalSettings.tracing.enabled ? 'bg-black' : 'bg-neutral-200'"
+                                            :aria-checked="globalSettings.otel.enabled ? 'true' : 'false'"
+                                            @click="globalSettings.otel.enabled = !globalSettings.otel.enabled; saveGlobalSettings()"
+                                            :class="globalSettings.otel.enabled ? 'bg-black' : 'bg-neutral-200'"
                                             class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                        <span :class="globalSettings.tracing.enabled ? 'translate-x-5' : 'translate-x-0'"
+                                        <span :class="globalSettings.otel.enabled ? 'translate-x-5' : 'translate-x-0'"
                                               class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                     </button>
                                 </div>
-                                <div x-show="globalSettings.tracing.enabled" class="px-4 sm:px-6 py-4 space-y-4">
+                                <div x-show="globalSettings.otel.enabled" class="px-4 sm:px-6 py-4 space-y-4">
                                     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                                         <div>
                                             <label class="text-sm text-neutral-700">{{ t('settings.integrations.tracing.endpoint') }}</label>
                                             <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.tracing.endpoint_hint') }}</p>
                                         </div>
-                                        <input type="text" x-model="globalSettings.tracing.otlp_endpoint"
+                                        <input type="text" x-model="globalSettings.otel.exporter_otlp_endpoint"
                                                @change="saveGlobalSettings()"
-                                               placeholder="http://localhost:4318/v1/traces"
+                                               placeholder="http://localhost:4318"
                                                class="w-full sm:w-72 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                     </div>
                                     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1898,7 +1898,7 @@
                                             <label class="text-sm text-neutral-700">{{ t('settings.integrations.tracing.protocol') }}</label>
                                             <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.tracing.protocol_hint') }}</p>
                                         </div>
-                                        <select x-model="globalSettings.tracing.otlp_protocol"
+                                        <select x-model="globalSettings.otel.exporter_otlp_protocol"
                                                 @change="saveGlobalSettings()"
                                                 class="w-full sm:w-72 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                             <option value="http/protobuf">http/protobuf</option>
@@ -1910,7 +1910,7 @@
                                             <label class="text-sm text-neutral-700">{{ t('settings.integrations.tracing.sample_ratio') }}</label>
                                             <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.tracing.sample_ratio_hint') }}</p>
                                         </div>
-                                        <input type="number" x-model.number="globalSettings.tracing.sample_ratio"
+                                        <input type="number" x-model.number="globalSettings.otel.sample_ratio"
                                                @change="saveGlobalSettings()"
                                                min="0" max="1" step="0.1"
                                                class="w-full sm:w-72 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
@@ -1921,11 +1921,11 @@
                                             <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.tracing.capture_content_hint') }}</p>
                                         </div>
                                         <button type="button" role="switch"
-                                                :aria-checked="globalSettings.tracing.capture_content ? 'true' : 'false'"
-                                                @click="globalSettings.tracing.capture_content = !globalSettings.tracing.capture_content; saveGlobalSettings()"
-                                                :class="globalSettings.tracing.capture_content ? 'bg-black' : 'bg-neutral-200'"
+                                                :aria-checked="globalSettings.otel.capture_content ? 'true' : 'false'"
+                                                @click="globalSettings.otel.capture_content = !globalSettings.otel.capture_content; saveGlobalSettings()"
+                                                :class="globalSettings.otel.capture_content ? 'bg-black' : 'bg-neutral-200'"
                                                 class="relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                            <span :class="globalSettings.tracing.capture_content ? 'translate-x-5' : 'translate-x-0'"
+                                            <span :class="globalSettings.otel.capture_content ? 'translate-x-5' : 'translate-x-0'"
                                                   class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                         </button>
                                     </div>
@@ -1934,7 +1934,7 @@
                                             <label class="text-sm text-neutral-700">{{ t('settings.integrations.tracing.headers') }}</label>
                                             <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.tracing.headers_hint') }}</p>
                                         </div>
-                                        <input type="text" x-model="globalSettings.tracing.otlp_headers"
+                                        <input type="text" x-model="globalSettings.otel.exporter_otlp_headers"
                                                @change="saveGlobalSettings()"
                                                placeholder="authorization=Bearer xyz"
                                                class="w-full sm:w-72 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">

@@ -52,7 +52,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     let externalEngines: ExternalEnginesStatus?
     let mcp: MCPSettings?
     let usage: UsageSettings?
-    let tracing: TracingSettings?
+    let otel: OtelSettings?
 
     struct ServerSettings: Codable, Equatable, Sendable {
         let host: String
@@ -291,17 +291,19 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let usageHistory: Bool?
     }
 
-    /// Mirrors `omlx.settings.TracingSettings`. OpenTelemetry OTLP export
-    /// config for `/v1/*` inference spans. Patched via the flat `tracing_*`
-    /// keys; toggling `enabled`, `otlpEndpoint`, `otlpProtocol`, `sampleRatio`
-    /// or `otlpHeaders` re-initializes the provider live on save.
-    struct TracingSettings: Codable, Equatable, Sendable {
+    /// Mirrors `omlx.settings.OtelSettings`, keyed after the OTEL_* exporter
+    /// env vars. `exporterOtlpEndpoint` is the collector base URL; the exporter
+    /// appends the traces signal path. Patched via the flat `otel_*` keys;
+    /// toggling `enabled`, `exporterOtlpEndpoint`, `exporterOtlpProtocol`,
+    /// `sampleRatio` or `exporterOtlpHeaders` re-initializes the provider live
+    /// on save.
+    struct OtelSettings: Codable, Equatable, Sendable {
         let enabled: Bool?
-        let otlpEndpoint: String?
-        let otlpProtocol: String?
+        let exporterOtlpEndpoint: String?
+        let exporterOtlpProtocol: String?
         let sampleRatio: Double?
         let captureContent: Bool?
-        let otlpHeaders: String?
+        let exporterOtlpHeaders: String?
     }
 
     /// Mirrors `omlx.settings.ModelScopeSettings`. Empty string means
@@ -403,15 +405,16 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// it back on resumes the same history.
     var usageHistory: Bool? = nil
 
-    /// OpenTelemetry OTLP tracing. Flat `tracing_*` keys. Changing enabled,
-    /// endpoint, protocol, sampleRatio or headers re-initializes the
-    /// provider live; captureContent toggles without a restart.
-    var tracingEnabled: Bool? = nil
-    var tracingOtlpEndpoint: String? = nil
-    var tracingOtlpProtocol: String? = nil
-    var tracingSampleRatio: Double? = nil
-    var tracingCaptureContent: Bool? = nil
-    var tracingOtlpHeaders: String? = nil
+    /// OpenTelemetry, keyed after the OTEL_* exporter env vars. Flat `otel_*`
+    /// keys. Changing enabled, endpoint, protocol, sampleRatio or headers
+    /// re-initializes the provider live; captureContent toggles without a
+    /// restart.
+    var otelEnabled: Bool? = nil
+    var otelExporterOtlpEndpoint: String? = nil
+    var otelExporterOtlpProtocol: String? = nil
+    var otelSampleRatio: Double? = nil
+    var otelCaptureContent: Bool? = nil
+    var otelExporterOtlpHeaders: String? = nil
 
     // Auth (PR 9)
     var skipApiKeyVerification: Bool? = nil

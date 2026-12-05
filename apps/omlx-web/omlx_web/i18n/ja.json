@@ -622,7 +622,7 @@
   "settings.integrations.tracing.enabled": "Enable tracing",
   "settings.integrations.tracing.enabled_hint": "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector.",
   "settings.integrations.tracing.endpoint": "OTLP endpoint",
-  "settings.integrations.tracing.endpoint_hint": "Collector URL. Use http://host:4318 for HTTP or http://host:4317 for gRPC.",
+  "settings.integrations.tracing.endpoint_hint": "Collector base URL. Spans go to <base>/v1/traces, so use http://host:4318 for an OTLP/HTTP collector and http://host:4317 for gRPC.",
   "settings.integrations.tracing.protocol": "Protocol",
   "settings.integrations.tracing.protocol_hint": "OTLP transport. http/protobuf needs no extra dependency; grpc requires grpcio.",
   "settings.integrations.tracing.sample_ratio": "Sample ratio",

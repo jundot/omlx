@@ -17,6 +17,7 @@ from omlx import settings as settings_mod
 from omlx.engine.base import GenerationOutput
 from omlx.request import Request, SamplingParams
 from omlx.tracing import (
+    _build_exporter,  # noqa: PLC2701
     build_sampling_params,
     emit_phase_spans,
     emit_scheduler_spans,
@@ -49,8 +50,8 @@ def tracing_on():
     """Force the settings singleton on, restoring it after the test."""
     saved = settings_mod._global_settings  # noqa: SLF001
     settings = settings_mod.GlobalSettings()
-    settings.tracing.enabled = True
-    settings.tracing.capture_content = True
+    settings.otel.enabled = True
+    settings.otel.capture_content = True
     settings_mod._global_settings = settings  # noqa: SLF001
     try:
         yield settings
@@ -136,7 +137,7 @@ def test_record_content_gated_by_capture_setting(exporter):
     # Off: content is not recorded.
     saved = settings_mod._global_settings  # noqa: SLF001
     off = GlobalSettings()
-    off.tracing.capture_content = False
+    off.otel.capture_content = False
     settings_mod._global_settings = off  # noqa: SLF001
     span = trace.get_tracer("t").start_span("chat")
     record_genai_content(span, input_messages=[{"role": "user", "content": "hi"}])
@@ -145,7 +146,7 @@ def test_record_content_gated_by_capture_setting(exporter):
 
     # On: content is recorded as an AnyValue part list.
     on = GlobalSettings()
-    on.tracing.capture_content = True
+    on.otel.capture_content = True
     settings_mod._global_settings = on  # noqa: SLF001
     span2 = trace.get_tracer("t").start_span("chat")
     record_genai_content(span2, input_messages=[{"role": "user", "content": "hi"}])
@@ -226,10 +227,10 @@ def test_emit_phase_spans_skips_queue_and_missing_phases(exporter):
 
 def test_init_tracing_replaces_the_registered_provider():
     class _S:
-        otlp_endpoint = ""  # console exporter, no network
-        otlp_protocol = "http/protobuf"
+        exporter_otlp_endpoint = ""  # console exporter, no network
+        exporter_otlp_protocol = "http/protobuf"
         sample_ratio = 1.0
-        otlp_headers = ""
+        exporter_otlp_headers = ""
 
     previous = trace._TRACER_PROVIDER  # noqa: SLF001
     first = TracerProvider()
@@ -254,6 +255,15 @@ def test_init_tracing_replaces_the_registered_provider():
         third.shutdown()
     finally:
         trace._TRACER_PROVIDER = previous  # noqa: SLF001
+
+
+def test_http_exporter_appends_the_traces_path_to_the_base_url():
+    exporter = _build_exporter("http://collector:4318/", "http/protobuf", "")
+    assert exporter._endpoint == "http://collector:4318/v1/traces"  # noqa: SLF001
+
+    # gRPC targets the receiver endpoint, which carries no signal path.
+    exporter = _build_exporter("http://collector:4317", "grpc", "")
+    assert exporter._endpoint == "collector:4317"  # noqa: SLF001
 
 
 def _engine_class():
@@ -324,7 +334,7 @@ async def test_engine_span_prefers_the_registry_model_id(exporter, tracing_on):
 async def test_engine_span_disabled_tracing_runs_untouched(exporter):
     saved = settings_mod._global_settings  # noqa: SLF001
     settings = settings_mod.GlobalSettings()
-    settings.tracing.enabled = False
+    settings.otel.enabled = False
     settings_mod._global_settings = settings  # noqa: SLF001
     try:
         engine = _engine_class()()

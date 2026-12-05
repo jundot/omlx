@@ -1115,43 +1115,68 @@ class IntegrationSettings:
         )
 
 
+def otel_base_url(endpoint: str) -> str:
+    """Normalize a collector endpoint to a base URL without a signal path.
+
+    The exporter appends the per-signal path (v1/traces) to the base URL, so a
+    saved value that already carries it would export to /v1/traces/v1/traces.
+    """
+    return endpoint.rstrip("/").removesuffix("/v1/traces")
+
+
 @dataclass
-class TracingSettings:
-    """OpenTelemetry tracing and OTLP export settings."""
+class OtelSettings:
+    """OpenTelemetry settings, keyed after the OTEL_* exporter env vars."""
 
     enabled: bool = False
-    # Empty endpoint exports to the console (debug mode, no collector).
-    otlp_endpoint: str = ""
+    # Base URL of the collector, e.g. http://localhost:4318. Empty exports to
+    # the console (debug mode, no collector).
+    exporter_otlp_endpoint: str = ""
     # "http/protobuf" | "grpc"
-    otlp_protocol: str = "http/protobuf"
+    exporter_otlp_protocol: str = "http/protobuf"
     # TraceIdRatioBased head sampler ratio, 0.0..1.0
     sample_ratio: float = 1.0
     # Gates gen_ai.input.messages / output.messages / system_instructions
     capture_content: bool = False
     # Comma-separated k=v pairs for authenticated collectors
-    otlp_headers: str = ""
+    exporter_otlp_headers: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
         return {
             "enabled": self.enabled,
-            "otlp_endpoint": self.otlp_endpoint,
-            "otlp_protocol": self.otlp_protocol,
+            "exporter_otlp_endpoint": self.exporter_otlp_endpoint,
+            "exporter_otlp_protocol": self.exporter_otlp_protocol,
             "sample_ratio": self.sample_ratio,
             "capture_content": self.capture_content,
-            "otlp_headers": self.otlp_headers,
+            "exporter_otlp_headers": self.exporter_otlp_headers,
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> TracingSettings:
+    def from_dict(cls, data: dict[str, Any]) -> OtelSettings:
         """Create from dictionary."""
         return cls(
             enabled=data.get("enabled", False),
-            otlp_endpoint=data.get("otlp_endpoint", ""),
-            otlp_protocol=data.get("otlp_protocol", "http/protobuf"),
+            exporter_otlp_endpoint=otel_base_url(
+                data.get("exporter_otlp_endpoint", "")
+            ),
+            exporter_otlp_protocol=data.get("exporter_otlp_protocol", "http/protobuf"),
             sample_ratio=data.get("sample_ratio", 1.0),
             capture_content=data.get("capture_content", False),
-            otlp_headers=data.get("otlp_headers", ""),
+            exporter_otlp_headers=data.get("exporter_otlp_headers", ""),
+        )
+
+    @classmethod
+    def from_legacy_dict(cls, data: dict[str, Any]) -> OtelSettings:
+        """Create from the retired `tracing` section, whose endpoint was the
+        full traces URL."""
+        return cls(
+            enabled=data.get("enabled", False),
+            exporter_otlp_endpoint=otel_base_url(data.get("otlp_endpoint", "")),
+            exporter_otlp_protocol=data.get("otlp_protocol", "http/protobuf"),
+            sample_ratio=data.get("sample_ratio", 1.0),
+            capture_content=data.get("capture_content", False),
+            exporter_otlp_headers=data.get("otlp_headers", ""),
         )
 
 
@@ -1207,7 +1232,7 @@ class GlobalSettings:
     integrations: IntegrationSettings = field(default_factory=IntegrationSettings)
     ui: UISettings = field(default_factory=UISettings)
     usage: UsageSettings = field(default_factory=UsageSettings)
-    tracing: TracingSettings = field(default_factory=TracingSettings)
+    otel: OtelSettings = field(default_factory=OtelSettings)
     idle_timeout: ModelIdleTimeoutSettings = field(
         default_factory=ModelIdleTimeoutSettings
     )
@@ -1306,8 +1331,10 @@ class GlobalSettings:
                 self.ui = UISettings.from_dict(data["ui"])
             if "usage" in data:
                 self.usage = UsageSettings.from_dict(data["usage"])
-            if "tracing" in data:
-                self.tracing = TracingSettings.from_dict(data["tracing"])
+            if "otel" in data:
+                self.otel = OtelSettings.from_dict(data["otel"])
+            elif "tracing" in data:
+                self.otel = OtelSettings.from_legacy_dict(data["tracing"])
             if "idle_timeout" in data:
                 self.idle_timeout = ModelIdleTimeoutSettings.from_dict(
                     data["idle_timeout"]
@@ -1687,7 +1714,7 @@ class GlobalSettings:
             "integrations": self.integrations.to_dict(),
             "ui": self.ui.to_dict(),
             "usage": self.usage.to_dict(),
-            "tracing": self.tracing.to_dict(),
+            "otel": self.otel.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
         }
 
@@ -2163,7 +2190,7 @@ class GlobalSettings:
             "integrations": self.integrations.to_dict(),
             "ui": self.ui.to_dict(),
             "usage": self.usage.to_dict(),
-            "tracing": self.tracing.to_dict(),
+            "otel": self.otel.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
         }
 

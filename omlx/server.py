@@ -771,12 +771,12 @@ async def lifespan(app: FastAPI):
 
     # OpenTelemetry tracing: register the provider, then instrument httpx once.
     # Gated so the disabled path is a single boolean check.
-    if _server_state.global_settings and _server_state.global_settings.tracing.enabled:
+    if _server_state.global_settings and _server_state.global_settings.otel.enabled:
         from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
         from .tracing import init_tracing
 
-        init_tracing(_server_state.global_settings.tracing)
+        init_tracing(_server_state.global_settings.otel)
         HTTPXClientInstrumentor().instrument()
 
     yield
@@ -830,7 +830,7 @@ async def lifespan(app: FastAPI):
         await _server_state.engine_pool.shutdown()
         _reset_boundary_snapshots_for_server()
         logger.info("Engine pool shutdown")
-    if _server_state.global_settings and _server_state.global_settings.tracing.enabled:
+    if _server_state.global_settings and _server_state.global_settings.otel.enabled:
         from .tracing import shutdown_tracing
 
         shutdown_tracing()

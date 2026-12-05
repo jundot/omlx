@@ -61798,25 +61798,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Collector-Traces-URL. Für einen OTLP/HTTP-Collector http://host:4318/v1/traces verwenden; manche Collector akzeptieren nur Host:Port."
+            "value" : "Basis-URL des Collectors. Spans gehen an <base>/v1/traces; für einen OTLP/HTTP-Collector http://host:4318 verwenden, für gRPC http://host:4317."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Collector traces URL. For an OTLP/HTTP collector use http://host:4318/v1/traces; some collectors accept the bare host:port."
+            "value" : "Collector base URL. Spans go to <base>/v1/traces, so use http://host:4318 for an OTLP/HTTP collector and http://host:4317 for gRPC."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "URL traces del collettore. Per un collettore OTLP/HTTP usa http://host:4318/v1/traces; alcuni collettori accettano host:port."
+            "value" : "URL base del collettore. Gli span vanno a <base>/v1/traces; per un collettore OTLP/HTTP usa http://host:4318, per gRPC http://host:4317."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "收集器 traces URL。OTLP/HTTP 收集器请使用 http://host:4318/v1/traces；某些收集器也可接受裸 host:port。"
+            "value" : "收集器基础 URL。跨度会发送到 <base>/v1/traces；OTLP/HTTP 收集器请使用 http://host:4318，gRPC 请使用 http://host:4317。"
           }
         }
       }

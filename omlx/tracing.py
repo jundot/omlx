@@ -71,7 +71,7 @@ def init_tracing(settings: Any, *, use_simple_processor: bool = False) -> None:
     Idempotent: an already-registered provider is shut down (flushed) first so
     admin-driven restarts do not leak a processor or drop queued spans.
     """
-    endpoint = settings.otlp_endpoint.strip()
+    endpoint = settings.exporter_otlp_endpoint.strip()
     resource = Resource.create(
         {
             "service.name": "omlx-server",
@@ -79,7 +79,9 @@ def init_tracing(settings: Any, *, use_simple_processor: bool = False) -> None:
         }
     )
 
-    exporter = _build_exporter(endpoint, settings.otlp_protocol, settings.otlp_headers)
+    exporter = _build_exporter(
+        endpoint, settings.exporter_otlp_protocol, settings.exporter_otlp_headers
+    )
     processor = (
         SimpleSpanProcessor(exporter)
         if use_simple_processor
@@ -109,13 +111,13 @@ def init_tracing(settings: Any, *, use_simple_processor: bool = False) -> None:
     logger.info(
         "Tracing enabled: endpoint=%s protocol=%s sample_ratio=%s",
         endpoint or "console",
-        settings.otlp_protocol,
+        settings.exporter_otlp_protocol,
         settings.sample_ratio,
     )
 
 
-def _build_exporter(endpoint: str, protocol: str, headers: str):
-    if not endpoint:
+def _build_exporter(base_url: str, protocol: str, headers: str):
+    if not base_url:
         return ConsoleSpanExporter()
     parsed = _parse_kv(headers)
     if protocol == "grpc":
@@ -123,12 +125,16 @@ def _build_exporter(endpoint: str, protocol: str, headers: str):
             OTLPSpanExporter,
         )
 
-        return OTLPSpanExporter(endpoint=endpoint, headers=parsed or None)
+        # gRPC targets a receiver endpoint, no per-signal path.
+        return OTLPSpanExporter(endpoint=base_url, headers=parsed or None)
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
         OTLPSpanExporter,
     )
 
-    return OTLPSpanExporter(endpoint=endpoint, headers=parsed or None)
+    # The HTTP exporter takes the full signal URL; the base URL has no path.
+    return OTLPSpanExporter(
+        endpoint=f"{base_url.rstrip('/')}/v1/traces", headers=parsed or None
+    )
 
 
 def shutdown_tracing() -> None:
@@ -168,7 +174,7 @@ def tracing_enabled() -> bool:
     from .settings import get_settings_if_initialized
 
     settings = get_settings_if_initialized()
-    return settings is not None and settings.tracing.enabled
+    return settings is not None and settings.otel.enabled
 
 
 def mono_to_wall_ns(anchor_wall_ns: int, anchor_mono: float, mono: float) -> int:
@@ -461,7 +467,7 @@ def record_genai_content(
     """Write message content attributes; a no-op unless capture_content is on."""
     from .settings import get_settings
 
-    if not get_settings().tracing.capture_content:
+    if not get_settings().otel.capture_content:
         return
     if input_messages:
         span.set_attribute(

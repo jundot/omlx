@@ -99,23 +99,23 @@ final class IntegrationsScreenVM {
     private(set) var webSearchTestMessage: String?
     private(set) var webSearchTestOK: Bool?
 
-    // Tracing (OpenTelemetry OTLP)
-    enum TracingField: CaseIterable {
-        case enabled, otlpEndpoint, otlpProtocol, sampleRatio, captureContent, otlpHeaders
+    // OpenTelemetry (OTEL_* exporter env var conventions)
+    enum OtelField: CaseIterable {
+        case enabled, exporterOtlpEndpoint, exporterOtlpProtocol, sampleRatio, captureContent, exporterOtlpHeaders
     }
 
-    struct TracingForm: Equatable {
+    struct OtelForm: Equatable {
         var enabled = false
-        var otlpEndpoint = ""
-        var otlpProtocol = "http/protobuf"
+        var exporterOtlpEndpoint = ""
+        var exporterOtlpProtocol = "http/protobuf"
         var sampleRatio = "1"
         var captureContent = false
-        var otlpHeaders = ""
+        var exporterOtlpHeaders = ""
     }
 
-    var tracing = TracingForm()
-    private var tracingLoaded = TracingForm()
-    private(set) var savingTracingFields: Set<TracingField> = []
+    var otel = OtelForm()
+    private var otelLoaded = OtelForm()
+    private(set) var savingOtelFields: Set<OtelField> = []
 
     // MCP
     var mcpConfigPath: String = ""
@@ -355,16 +355,16 @@ final class IntegrationsScreenVM {
                 contentMaxChars: String(settings.integrations?.webSearchContentMaxChars ?? 20000)
             )
             self.webSearchLoaded = webSearch
-            if let tracing = settings.tracing {
-                self.tracing = TracingForm(
-                    enabled: tracing.enabled ?? false,
-                    otlpEndpoint: tracing.otlpEndpoint ?? "",
-                    otlpProtocol: tracing.otlpProtocol ?? "http/protobuf",
-                    sampleRatio: tracing.sampleRatio.map { String($0) } ?? "1",
-                    captureContent: tracing.captureContent ?? false,
-                    otlpHeaders: tracing.otlpHeaders ?? ""
+            if let otel = settings.otel {
+                self.otel = OtelForm(
+                    enabled: otel.enabled ?? false,
+                    exporterOtlpEndpoint: otel.exporterOtlpEndpoint ?? "",
+                    exporterOtlpProtocol: otel.exporterOtlpProtocol ?? "http/protobuf",
+                    sampleRatio: otel.sampleRatio.map { String($0) } ?? "1",
+                    captureContent: otel.captureContent ?? false,
+                    exporterOtlpHeaders: otel.exporterOtlpHeaders ?? ""
                 )
-                self.tracingLoaded = self.tracing
+                self.otelLoaded = self.otel
             }
             self.splash = settings.externalEngines?.splash
             self.transformers = settings.externalEngines?.transformers
@@ -690,21 +690,21 @@ final class IntegrationsScreenVM {
         }
     }
 
-    func saveTracing(_ field: TracingField, client: OMLXClient) async {
-        guard !savingTracingFields.contains(field) else { return }
-        var submitted = tracing
+    func saveOtel(_ field: OtelField, client: OMLXClient) async {
+        guard !savingOtelFields.contains(field) else { return }
+        var submitted = otel
         var patch = GlobalSettingsPatch()
         switch field {
         case .enabled:
-            guard submitted.enabled != tracingLoaded.enabled else { lastError = nil; return }
-            patch.tracingEnabled = submitted.enabled
-        case .otlpEndpoint:
-            submitted.otlpEndpoint = Self.trimmed(submitted.otlpEndpoint)
-            guard submitted.otlpEndpoint != tracingLoaded.otlpEndpoint else { lastError = nil; return }
-            patch.tracingOtlpEndpoint = submitted.otlpEndpoint
-        case .otlpProtocol:
-            guard submitted.otlpProtocol != tracingLoaded.otlpProtocol else { lastError = nil; return }
-            patch.tracingOtlpProtocol = submitted.otlpProtocol
+            guard submitted.enabled != otelLoaded.enabled else { lastError = nil; return }
+            patch.otelEnabled = submitted.enabled
+        case .exporterOtlpEndpoint:
+            submitted.exporterOtlpEndpoint = Self.trimmed(submitted.exporterOtlpEndpoint)
+            guard submitted.exporterOtlpEndpoint != otelLoaded.exporterOtlpEndpoint else { lastError = nil; return }
+            patch.otelExporterOtlpEndpoint = submitted.exporterOtlpEndpoint
+        case .exporterOtlpProtocol:
+            guard submitted.exporterOtlpProtocol != otelLoaded.exporterOtlpProtocol else { lastError = nil; return }
+            patch.otelExporterOtlpProtocol = submitted.exporterOtlpProtocol
         case .sampleRatio:
             guard let value = Double(Self.trimmed(submitted.sampleRatio)), (0.0...1.0).contains(value) else {
                 lastError = String(localized: "integrations.tracing.ratio_invalid",
@@ -713,42 +713,42 @@ final class IntegrationsScreenVM {
                 return
             }
             submitted.sampleRatio = String(value)
-            guard submitted.sampleRatio != tracingLoaded.sampleRatio else { lastError = nil; return }
-            patch.tracingSampleRatio = value
+            guard submitted.sampleRatio != otelLoaded.sampleRatio else { lastError = nil; return }
+            patch.otelSampleRatio = value
         case .captureContent:
-            guard submitted.captureContent != tracingLoaded.captureContent else { lastError = nil; return }
-            patch.tracingCaptureContent = submitted.captureContent
-        case .otlpHeaders:
-            submitted.otlpHeaders = Self.trimmed(submitted.otlpHeaders)
-            guard submitted.otlpHeaders != tracingLoaded.otlpHeaders else { lastError = nil; return }
-            patch.tracingOtlpHeaders = submitted.otlpHeaders
+            guard submitted.captureContent != otelLoaded.captureContent else { lastError = nil; return }
+            patch.otelCaptureContent = submitted.captureContent
+        case .exporterOtlpHeaders:
+            submitted.exporterOtlpHeaders = Self.trimmed(submitted.exporterOtlpHeaders)
+            guard submitted.exporterOtlpHeaders != otelLoaded.exporterOtlpHeaders else { lastError = nil; return }
+            patch.otelExporterOtlpHeaders = submitted.exporterOtlpHeaders
         }
-        savingTracingFields.insert(field)
-        defer { savingTracingFields.remove(field) }
+        savingOtelFields.insert(field)
+        defer { savingOtelFields.remove(field) }
         do {
             _ = try await client.updateGlobalSettings(patch)
-            Self.copy(field, from: submitted, to: &tracingLoaded)
-            Self.copy(field, from: submitted, to: &tracing)
+            Self.copy(field, from: submitted, to: &otelLoaded)
+            Self.copy(field, from: submitted, to: &otel)
             lastError = nil
         } catch {
             switch field {
-            case .enabled, .otlpProtocol, .captureContent:
-                Self.copy(field, from: tracingLoaded, to: &tracing)
-            case .otlpEndpoint, .sampleRatio, .otlpHeaders:
+            case .enabled, .exporterOtlpProtocol, .captureContent:
+                Self.copy(field, from: otelLoaded, to: &otel)
+            case .exporterOtlpEndpoint, .sampleRatio, .exporterOtlpHeaders:
                 break
             }
             lastError = error.omlxDescription
         }
     }
 
-    private static func copy(_ field: TracingField, from source: TracingForm, to target: inout TracingForm) {
+    private static func copy(_ field: OtelField, from source: OtelForm, to target: inout OtelForm) {
         switch field {
         case .enabled: target.enabled = source.enabled
-        case .otlpEndpoint: target.otlpEndpoint = source.otlpEndpoint
-        case .otlpProtocol: target.otlpProtocol = source.otlpProtocol
+        case .exporterOtlpEndpoint: target.exporterOtlpEndpoint = source.exporterOtlpEndpoint
+        case .exporterOtlpProtocol: target.exporterOtlpProtocol = source.exporterOtlpProtocol
         case .sampleRatio: target.sampleRatio = source.sampleRatio
         case .captureContent: target.captureContent = source.captureContent
-        case .otlpHeaders: target.otlpHeaders = source.otlpHeaders
+        case .exporterOtlpHeaders: target.exporterOtlpHeaders = source.exporterOtlpHeaders
         }
     }
 
