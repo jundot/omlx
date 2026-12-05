@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -53,6 +53,8 @@ class _RowContext:
     history: list[mx.array] = field(default_factory=list)
     history_len: int = 0
     history_end: int | None = None
+    acceptance_window: deque[tuple[int, int]] | None = None
+    short_block: bool = False
 
 
 @dataclass
@@ -159,6 +161,14 @@ class DFlashDrafter:
         # Sliding-window draft layers: block query j attends the context
         # window ending at its own position instead of the block's start.
         self.query_windows = causal_dflash2
+        self._route_confidence_width = (
+            confidence_width
+            and causal_dflash2
+            and self.block_size == 8
+            and getattr(model, "markov_head", None) is None
+            and model.candidate_selector is not None
+            and selection.fused_select_eligible(model.candidate_selector, self.depth)
+        )
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
@@ -668,6 +678,35 @@ class DFlashDrafter:
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
+    def _physical_block_size(self, rows: Sequence[tuple]) -> int:
+        if not self._route_confidence_width:
+            return self.block_size
+        if len(rows) != 1 or rows[0][-1] is not None:
+            return self.block_size
+        state, row = rows[0][:2]
+        stats = getattr(state, "stats", None)
+        if stats is None:
+            return self.block_size
+        cycles, accepted = stats.cycles, stats.accepts
+        if row.acceptance_window is None:
+            row.acceptance_window = deque(maxlen=9)
+        window = row.acceptance_window
+        if window and cycles == window[-1][0]:
+            return 3 if row.short_block else self.block_size
+        if window and (cycles != window[-1][0] + 1 or accepted < window[-1][1]):
+            window.clear()
+            row.short_block = False
+        # Nine cumulative samples measure eight completed verification cycles.
+        # Separate thresholds keep the width stable near one acceptance per cycle.
+        window.append((cycles, accepted))
+        if len(window) == window.maxlen:
+            recent = accepted - window[0][1]
+            if recent <= 8:
+                row.short_block = True
+            elif recent >= 12:
+                row.short_block = False
+        return 3 if row.short_block else self.block_size
+
     def _draft_batched(self, rows: Sequence[tuple], counts=None, commit=True):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
@@ -680,7 +719,7 @@ class DFlashDrafter:
         slots = self.ring_slots
         capacity = self.capacity
         batch = len(rows)
-        block = self.block_size
+        block = self._physical_block_size(rows)
         dtype = getattr(model, "context_dtype", None)
         if dtype is None:
             fc = model.encoder.fc if hasattr(model, "encoder") else model.fc
@@ -937,7 +976,7 @@ class DFlashDrafter:
                 prepare(draft_hidden, newest, held, uids)
             proposals = selection.select_markov(markov, logits, anchors, samplers)
         elif selector is not None and selection.fused_select_eligible(
-            selector, draft_hidden
+            selector, draft_hidden.shape[1]
         ):
             proposals = selection.select_fused(
                 selector,
@@ -945,7 +984,7 @@ class DFlashDrafter:
                 logits,
                 anchors,
                 samplers,
-                confidence_width=self.confidence_width,
+                confidence_width=self.confidence_width and block == self.block_size,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
             )

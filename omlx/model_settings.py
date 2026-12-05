@@ -453,8 +453,9 @@ class ModelSettings:
             "adaptive" verifies the number of drafts per cycle that the
             Lightning MTP depth controllers pick from measured cost and
             acceptance. "confidence" selects a prefix using the current draft
-            scores on fused single-row greedy DFlash2 requests. Other requests
-            in this mode, "dflash" and "off" verify the whole block. A stored
+            scores on fused single-row greedy DFlash2 requests. Causal eight-row
+            blocks also shorten the draft when recent request acceptance is low.
+            Other requests in this mode, "dflash" and "off" verify the whole block. A stored
             "ddtree" from older versions loads as "adaptive".
         mtp_enabled: Enable native multi-token prediction (mlx-lm PR 990 / PR 15 monkey-patch).
             When True, BatchGenerator uses MTP draft+verify for singleton decode and

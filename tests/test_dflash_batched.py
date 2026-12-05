@@ -902,7 +902,7 @@ def test_fused_selector_matches_candidate_sampling():
     unary = mx.take_along_axis(logits, candidates, axis=-1).astype(mx.float32)
     projected = selector.hidden_projection(states).astype(mx.float32)
     for sampler in (make_sampler(temp=1.0, top_p=0.9, top_k=12), None):
-        assert selection.fused_select_eligible(selector, states)
+        assert selection.fused_select_eligible(selector, states.shape[1])
         proposals = selection.select_fused(
             selector, states, logits, anchors, [sampler, sampler]
         )
@@ -947,6 +947,41 @@ def test_confidence_width_commits_a_prefix_of_the_same_greedy_proposals(
     _tiny_drafter()._commit_proposals(state, prefix, accept)
     assert state.drafts.tolist() == full[0, :expected].tolist()
     assert state.draft_lps == state.draft_accept_lps == []
+
+
+def test_causal_confidence_drafts_short_blocks_until_acceptance_recovers(monkeypatch):
+    model = _tiny_drafter().model
+    model.config.is_causal = True
+    model.candidate_selector = _Selector(VOCAB, 32, HIDDEN)
+    drafter = dd.DFlashDrafter(model, block_size=8, source_path="tiny", confidence_width=True)
+    selected = []
+    original = selection.select_fused
+
+    def capture(selector, hidden, *args, **kwargs):
+        selected.append((hidden.shape[1], kwargs["confidence_width"]))
+        return original(selector, hidden, *args, **kwargs)
+
+    monkeypatch.setattr(selection, "select_fused", capture)
+    stats = SimpleNamespace(cycles=0, accepts=0, mtp_head_ms=0.0)
+    state = SimpleNamespace(uid=0, stats=stats)
+    anchor = mx.array([2], dtype=mx.uint32)
+
+    def draft(accepted):
+        stats.cycles += 1
+        stats.accepts += accepted
+        drafter.draft([(None, state, _captured(1, seed=stats.cycles), anchor, None)])
+        return selected[-1]
+
+    assert [draft(1) for _ in range(8)] == [(7, True)] * 8
+    assert draft(1) == (2, False)
+    assert state.drafts.shape == (2,)
+    row = (state, drafter._row(state.uid), None, anchor, None)
+    assert drafter._physical_block_size([row, row]) == 8
+    assert drafter._physical_block_size([(*row[:-1], make_sampler(temp=1))]) == 8
+    assert [draft(2) for _ in range(3)] == [(2, False)] * 3
+    assert draft(2) == (7, True)
+    state.uid = 1
+    assert draft(0) == (7, True)
 
 
 def test_confidence_width_keeps_sampled_and_batched_proposals_at_full_length():
@@ -1363,7 +1398,7 @@ def test_dflash2_post_softcap_and_valid_vocab_clamp():
     hidden = mx.zeros((1, BLOCK - 1, HIDDEN), dtype=mx.float32)
     anchors = mx.array([1], dtype=mx.int32)
     sampler = SimpleNamespace(temp=1.0, top_p=1.0, top_k=0, min_p=0.0)
-    assert selection.fused_select_eligible(selector, hidden)
+    assert selection.fused_select_eligible(selector, hidden.shape[1])
     fused = selection.select_fused(
         selector,
         hidden,
