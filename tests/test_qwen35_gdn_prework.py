@@ -1646,7 +1646,7 @@ def test_qwen4_batched_decode_rows_equal_their_one_row_decode(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("rows", [2, 5, 8, 16])
+@pytest.mark.parametrize("rows", [2, 5, 8, 16, 24, 32, 64])
 def test_qwen4_batched_decode_step_equals_one_row_steps(rows):
     """Each row of the batched step launch (outputs, next conv and recurrent
     states) equals the B1 decode step on that row's inputs and states."""
@@ -1783,3 +1783,191 @@ def test_qwen4_verify_plan_selects_8bit_tiles_and_matches_serial(qwen4_verify):
         assert _same(expected[t], got[:, t]), t
     assert _same(serial[0], cache[0]) and _same(serial[1], cache[1])
     transaction.abort()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [24, 32, 64])
+def test_qwen4_batched_decode_engages_above_16_rows(monkeypatch, qwen4_verify, rows):
+    """Batched decode engages the fused step up to 64 rows and falls back past it."""
+    from mlx_vlm.models.cache import ArraysCache
+
+    module = _real_qwen4_decode_module(((4, 64),) * 4, 41, mx.bfloat16, 2048, 32)
+    mx.random.seed(rows)
+    inputs = (mx.random.normal((rows, 1, 2048)) * 0.3).astype(mx.bfloat16)
+    conv_state = (mx.random.normal((rows, 3, module.conv_dim)) * 0.3).astype(mx.bfloat16)
+    recurrent_state = mx.random.normal((rows, 32, DV, DK)) * 0.05
+    cache = ArraysCache(size=2)
+    cache[0], cache[1] = conv_state, recurrent_state
+    engaged = []
+    launch = prework_mod.qwen4_batch_decode_step_fused
+
+    def counted(*args):
+        engaged.append(args[0].shape[0])
+        return launch(*args)
+
+    monkeypatch.setattr(prework_mod, "qwen4_batch_decode_step_fused", counted)
+    out = module(inputs, cache=cache)
+    mx.eval(out, cache[0], cache[1])
+    assert engaged == [rows]
+    assert out.shape == (rows, 1, 2048)
+
+    over = prework_mod._QWEN4_BATCH_DECODE_MAX_ROWS + 1
+    assert not prework_mod._qwen4_batch_decode_state_eligible(
+        module,
+        mx.zeros((over, 1, 2048), dtype=mx.bfloat16),
+        cache,
+        mx.bfloat16,
+    )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("batch,steps", [(4, 1), (4, 4), (8, 6)])
+@pytest.mark.parametrize("history", [True, False])
+def test_qwen4_batch_verify_step_and_replay_match_b1_bit_exact(
+    dtype, batch, steps, history
+):
+    """Batched verify step and heterogeneous keep_rows replay match B1 bit for bit."""
+    mx.random.seed(60 + batch * 10 + steps)
+    hv = 32
+    c_dim = 2 * HK * DK + hv * DV
+    p_tot = c_dim + hv * DV + 2 * hv
+    conv_w = (mx.random.normal((c_dim, 4, 1)) * 0.2).astype(dtype)
+    q_scale = mx.array(DK**-0.5, dtype=dtype)
+    A_log = (mx.random.normal((hv,)) * 0.5).astype(dtype)
+    dt_bias = (mx.random.normal((hv,)) * 0.5).astype(dtype)
+    norm_w = (1 + mx.random.normal((DV,)) * 0.1).astype(dtype)
+    eps = mx.array(1e-6, dtype=mx.float32)
+    conv_state = (mx.random.normal((batch, 3, c_dim)) * 0.4).astype(dtype)
+    state_in = mx.random.normal((batch, hv, DV, DK)) * 0.05
+    proj = (mx.random.normal((batch, steps, p_tot)) * 0.6).astype(dtype)
+
+    b_conv, b_win, b_hist, b_state, b_out = prework_mod.qwen4_batch_verify_step_fused(
+        proj, conv_state, conv_w, q_scale, A_log, dt_bias, state_in, norm_w, eps,
+        HK, hv, DK, DV, history=history,
+    )
+    assert (b_hist is None) == (not history or steps == 1)
+
+    keeps = [r % (steps + 1) for r in range(batch)]
+    keep_arr = mx.array(keeps, dtype=mx.int32)
+    b_replayed = prework_mod.qwen4_batch_verify_replay_state_fused(
+        proj, conv_state, conv_w, A_log, dt_bias, state_in, keep_arr, HK, hv, DK, DV
+    )
+    mx.eval(b_conv, b_win, b_state, b_out, b_replayed)
+    if b_hist is not None:
+        mx.eval(b_hist)
+
+    for r in range(batch):
+        row = slice(r, r + 1)
+        s_conv, s_win, s_hist, s_state, s_out = prework_mod.qwen4_verify_step_fused(
+            proj[row], conv_state[row], conv_w, q_scale, A_log, dt_bias, state_in[row],
+            norm_w, eps, HK, hv, DK, DV, history=True,
+        )
+        mx.eval(s_conv, s_win, s_state, s_out)
+        if s_hist is not None:
+            mx.eval(s_hist)
+        assert _same(s_conv, b_conv[row]), r
+        assert _same(s_win, b_win[row]), r
+        assert _same(s_state, b_state[row]), r
+        assert _same(s_out, b_out[row]), r
+        if b_hist is not None:
+            assert _same(s_hist, b_hist[row]), r
+        keep = keeps[r]
+        if keep == 0:
+            want_state = state_in[row]
+        elif keep == steps:
+            want_state = s_state
+        else:
+            want_state = s_hist[:, keep - 1]
+        assert _same(want_state, b_replayed[row]), (r, keep)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("signatures", [((4, 64),) * 4, ((6, 64),) * 4, None])
+@pytest.mark.parametrize("steps", [1, 4, 6])
+def test_qwen4_batched_fused_verify_end_to_end_and_hetero_rollback(
+    monkeypatch, qwen4_verify, signatures, steps
+):
+    """Batched verify engages when row_exact is False, commits heterogeneous
+    accepted lengths bit-identically between deferred and recorded states,
+    and stays off when row_exact is armed."""
+    import copy
+
+    from mlx.utils import tree_flatten
+
+    batch = 8
+    hidden, value_heads = 2048, 32
+    module = _real_qwen4_decode_module(signatures, 71, mx.bfloat16, hidden, value_heads)
+    mx.random.seed(71 + steps)
+    inputs = (mx.random.normal((batch, steps, hidden)) * 0.4).astype(mx.bfloat16)
+    conv_state = (mx.random.normal((batch, 3, module.conv_dim)) * 0.4).astype(mx.bfloat16)
+    recurrent_state = mx.random.normal((batch, value_heads, DV, DK)) * 0.05
+
+    engaged = []
+    real_step = prework_mod.qwen4_batch_verify_step_fused
+
+    def counted(*args, **kwargs):
+        engaged.append((args[0].shape[0], args[0].shape[1]))
+        return real_step(*args, **kwargs)
+
+    monkeypatch.setattr(prework_mod, "qwen4_batch_verify_step_fused", counted)
+
+    # Armed row_exact must NOT take the batched stacked-qmm verify path.
+    _, _, row_exact_tx = _verify_block(
+        module, inputs, conv_state, recurrent_state, row_exact=True
+    )
+    row_exact_tx.abort()
+    assert engaged == []
+
+    # Compare deferred=False (recorded per-step states) vs deferred=True (replay).
+    monkeypatch.setattr(prework_mod, "_QWEN4_VERIFY_DEFERRED_STATES", False)
+    want, want_cache, want_tx = _verify_block(
+        module, inputs, conv_state, recurrent_state, row_exact=False
+    )
+    assert engaged == [(batch, steps)]
+
+    monkeypatch.setattr(prework_mod, "_QWEN4_VERIFY_DEFERRED_STATES", True)
+    got, got_cache, got_tx = _verify_block(
+        module, inputs, conv_state, recurrent_state, row_exact=False
+    )
+    assert engaged == [(batch, steps), (batch, steps)]
+    assert _same(want, got)
+    assert _same(want_cache[0], got_cache[0]) and _same(want_cache[1], got_cache[1])
+    if steps > 1:
+        assert got_cache._speculation["records"][1][0] == "deferred_batch"
+
+    hetero = [r % (steps + 1) for r in range(batch)]
+    for commit_lengths in ([0] * batch, [steps] * batch, hetero):
+        w_cache, w_tx = copy.deepcopy((want_cache, want_tx))
+        g_cache, g_tx = copy.deepcopy((got_cache, got_tx))
+        w_tx.commit(commit_lengths)
+        g_tx.commit(commit_lengths)
+        mx.eval(w_cache.state, g_cache.state)
+        for (_, a), (_, b) in zip(
+            tree_flatten(w_cache.state), tree_flatten(g_cache.state), strict=True
+        ):
+            assert _same(a, b), commit_lengths
+    want_tx.abort()
+    got_tx.abort()
+
+
+def test_legacy_deferred_states_still_reject_mixed_batch_lengths():
+    """per_row=False preserves the single-shared-length contract."""
+    from mlx_vlm.models.cache import ArraysCache
+    from omlx.patches import qwen35_gdn_verify_fused
+
+    qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+    cache = ArraysCache(size=2)
+    start = mx.zeros((2, 2, 2, 2), dtype=mx.float32)
+    final = mx.ones((2, 2, 2, 2), dtype=mx.float32)
+    cache[0] = mx.zeros((2, 3, 4), dtype=mx.bfloat16)
+    cache[1] = start
+    tx = start_speculative_cache([cache], 3)
+    cache.record_speculative_window(0, mx.zeros((2, 6, 4), dtype=mx.bfloat16), 3)
+    qwen35_gdn_verify_fused.record_deferred_states(
+        cache, 1, start, final, 3, lambda m: final
+    )
+    cache[1] = final
+    with pytest.raises(ValueError, match="one shared length"):
+        tx.commit([1, 2])
+    tx.abort()
