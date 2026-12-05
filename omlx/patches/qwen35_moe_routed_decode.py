@@ -120,8 +120,9 @@ _PROVEN = False
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
 # Row-exact verify windows; the kernels index rows from the grid and stay
-# faster than stock gather_qmm through 64 rows on M1-M5 and 5/6-bit weights.
-# On M5 NAX-supported formats, routed_nax_moe takes over from 1.0 pair/expert.
+# faster than stock gather_qmm through 64 rows (measured on M4 Max and M5
+# Ultra). On M5 NAX-supported formats, routed_nax_moe takes over on L > 1
+# windows from 1.0 pair/expert.
 WINDOW_MAX_ROWS = 64
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
@@ -1027,12 +1028,13 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
         global _DISABLED, _PROVEN
         plan = routed_decode_plan(self, x)
         if plan is None and x.ndim == 3 and x.shape[0] > 1:
-            if not is_row_exact_armed():
+            if x.shape[1] > 1 and not is_row_exact_armed():
                 y = routed_nax_moe(self, x, target_verify=False)
                 if y is not None:
                     return y
-            # Batched decode or multi-request verify/block calls: every row
-            # runs the one-token arithmetic of its own stream in the window launches.
+            # Batched one-token decode (L == 1) and short multi-request calls:
+            # every row runs the one-token arithmetic of its own stream so
+            # batched L == 1 decode stays row-exact with solo decode.
             y = routed_verify_window(self, x)
             if y is not None:
                 return y.reshape(x.shape)

@@ -234,16 +234,19 @@ def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     _check(block, _inputs(4, 1, batch=2), engaged)
 
 
-@pytest.mark.parametrize("rows", [3, 8])
-def test_batched_decode_rows_equal_one_token_decode(rows, engaged):
+@pytest.mark.parametrize("rows", [3, 8, 32])
+def test_batched_decode_rows_equal_one_token_decode(rows, engaged, monkeypatch):
     """Several requests' one-token decode ([B, 1, hidden], not a verify
-    window) runs the window launches: every row equals its own fused
-    one-token call bit for bit."""
+    window) runs the window launches and never enters NAX: every row equals
+    its own fused one-token call bit for bit."""
     block = _block(0)
     x = _inputs(rows, 0).reshape(rows, 1, HIDDEN)
+    nax_calls = []
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a, **kw: nax_calls.append(1))
     count = len(engaged)
     got = block(x)
     ref = _serial(block, x)
+    assert not nax_calls
     assert engaged[count:] == [True]
     assert _same_bits(got, ref.reshape(got.shape))
 

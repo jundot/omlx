@@ -34,7 +34,6 @@ _MIN_TOKENS = 1024
 # Multi-request verify/batched NAX crossover measured on M5 Ultra:
 # NAX beats routed_verify_window from 1.0 pair/expert (32 rows at E=256).
 _NAX_MIN_ROWS_PER_EXPERT = 1
-_NAX_BATCHED_DISABLED = False
 
 
 def _native_weighted_sum():
@@ -193,8 +192,7 @@ def routed_nax_moe(
     Returns None when unsupported or below the crossover so callers keep
     their window or stock path.
     """
-    global _NAX_BATCHED_DISABLED
-    if _NAX_BATCHED_DISABLED or x.ndim != 3 or x.dtype not in (mx.float16, mx.bfloat16):
+    if x.ndim != 3 or x.dtype not in (mx.float16, mx.bfloat16):
         return None
     if getattr(block, "sharding_group", None) is not None:
         return None
@@ -217,57 +215,52 @@ def routed_nax_moe(
     if weighted_sum is None:
         return None
 
-    try:
-        logits = block.gate(x)
-        norm_topk = getattr(block, "norm_topk_prob", True)
-        routing = (
-            softmax_topk_rows(logits, int(top_k), max_rows=rows) if norm_topk else None
-        )
-        if routing is not None:
-            inds, scores = routing
-        else:
-            gates = mx.softmax(logits, axis=-1, precise=True)
-            inds = mx.argpartition(gates, kth=-int(top_k), axis=-1)[..., -int(top_k) :]
-            scores = mx.take_along_axis(gates, inds, axis=-1)
-            if norm_topk:
-                scores = scores / scores.sum(axis=-1, keepdims=True)
+    logits = block.gate(x)
+    norm_topk = getattr(block, "norm_topk_prob", True)
+    routing = (
+        softmax_topk_rows(logits, int(top_k), max_rows=rows) if norm_topk else None
+    )
+    if routing is not None:
+        inds, scores = routing
+    else:
+        gates = mx.softmax(logits, axis=-1, precise=True)
+        inds = mx.argpartition(gates, kth=-int(top_k), axis=-1)[..., -int(top_k) :]
+        scores = mx.take_along_axis(gates, inds, axis=-1)
+        if norm_topk:
+            scores = scores / scores.sum(axis=-1, keepdims=True)
 
-        x_tok, row_map, idx, inv_order = sort_routes(mx.expand_dims(x, (-2, -3)), inds)
-        idx32 = idx.astype(mx.uint32)
-        rmap32 = row_map.astype(mx.uint32)
-        x_sorted_lazy = x_tok[rmap32]
-        x_act = fused_gate_up_activation(
-            switch_mlp.gate_up_proj,
-            x_sorted_lazy,
-            idx32,
-            switch_mlp.activation,
-            token_rows=(x_tok, rmap32),
-            min_rows_per_expert=_NAX_MIN_ROWS_PER_EXPERT,
-        )
-        if x_act is None:
-            return None
-        down_out = nax_sorted_switch_linear(
-            switch_mlp.down_proj,
-            x_act,
-            idx32,
-            min_rows_per_expert=_NAX_MIN_ROWS_PER_EXPERT,
-        )
-        if down_out is None:
-            return None
-        y = weighted_sum(
-            mx.contiguous(down_out),
-            mx.contiguous(inv_order.astype(mx.uint32)),
-            mx.contiguous(scores.astype(mx.float32)),
-        )
-        if hasattr(block, "shared_expert") and hasattr(block, "shared_expert_gate"):
-            shared_y = _call_shared_expert(block, x, target_verify)
-            shared_y = mx.sigmoid(block.shared_expert_gate(x)) * shared_y
-            y = y + shared_y
-        return y
-    except Exception:
-        _NAX_BATCHED_DISABLED = True
-        logger.warning("Qwen MoE batched NAX fast path failed; fallback", exc_info=True)
+    x_tok, row_map, idx, inv_order = sort_routes(mx.expand_dims(x, (-2, -3)), inds)
+    idx32 = idx.astype(mx.uint32)
+    rmap32 = row_map.astype(mx.uint32)
+    x_sorted_lazy = x_tok[rmap32]
+    x_act = fused_gate_up_activation(
+        switch_mlp.gate_up_proj,
+        x_sorted_lazy,
+        idx32,
+        switch_mlp.activation,
+        token_rows=(x_tok, rmap32),
+        min_rows_per_expert=_NAX_MIN_ROWS_PER_EXPERT,
+    )
+    if x_act is None:
         return None
+    down_out = nax_sorted_switch_linear(
+        switch_mlp.down_proj,
+        x_act,
+        idx32,
+        min_rows_per_expert=_NAX_MIN_ROWS_PER_EXPERT,
+    )
+    if down_out is None:
+        return None
+    y = weighted_sum(
+        mx.contiguous(down_out),
+        mx.contiguous(inv_order.astype(mx.uint32)),
+        mx.contiguous(scores.astype(mx.float32)),
+    )
+    if hasattr(block, "shared_expert") and hasattr(block, "shared_expert_gate"):
+        shared_y = _call_shared_expert(block, x, target_verify)
+        shared_y = mx.sigmoid(block.shared_expert_gate(x)) * shared_y
+        y = y + shared_y
+    return y
 
 
 def _make_patched_call(orig_call: Callable[..., mx.array], min_tokens: int):

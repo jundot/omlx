@@ -251,7 +251,6 @@ def test_routed_nax_moe_matches_stock_and_respects_crossover(monkeypatch):
         pytest.skip("requires M5 NAX and native moe_weighted_sum")
 
     m5_gather_qmm.apply_m5_gather_qmm_workaround()
-    monkeypatch.setattr(ws, "_NAX_BATCHED_DISABLED", False)
 
     class _FakeQwen4Model:
         pass
