@@ -848,6 +848,14 @@ def universal_quant_predicate(
     if "shared_expert_gate" in path and "gate_proj" not in path:
         return {"bits": 8, "group_size": 64, "mode": "affine"}
 
+    # The fused Qwen4 hyper-connection projection needs both banks of a layer
+    # at the same 4/5/6/8-bit affine width with group 32/64, or decode falls
+    # back to two dispatches. One fixed width keeps each pair matched at every
+    # level and above what the ladder would give; the tensors are under 1% of
+    # the parameters.
+    if _is_qwen4_exp_config(config) and "hyper_connection" in path:
+        return {"bits": 8, "group_size": 64, "mode": "affine"}
+
     # Shared experts run for every token and must keep their precision floor
     # even when the byte-budgeted plan is active. Keeping this before the
     # budget-plan fast path also lets native MXFP8 shared weights be recognized

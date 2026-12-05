@@ -292,6 +292,37 @@ class TestUniversalQuantPredicate:
         }
         assert universal_quant_predicate(f"{path}.weight", module, config) == boost
 
+    @pytest.mark.parametrize("oq_level", [2, 3.5, 4, 6, 8])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "language_model.model.layers.3.attn_hyper_connection.input_mix_weight_down",
+            "language_model.model.layers.3.attn_hyper_connection.block_inject_weight",
+            "language_model.model.layers.3.mlp_hyper_connection.input_mix_weight_down",
+            "language_model.model.hyper_connection_mixer.input_mix_weight_up",
+        ],
+    )
+    def test_qwen4_hyper_connection_pinned_to_fused_kernel_width(
+        self, module, oq_level, path
+    ):
+        # Both banks of a pair must match a width the fused HC kernel accepts.
+        config = {
+            "model_type": "qwen4_moe",
+            "text_config": {"model_type": "qwen4_moe_text", "num_experts": 256},
+            "_oq_use_budget_plan": True,
+            "_oq_boost_map": {path: {"bits": 5, "group_size": 128, "mode": "affine"}},
+        }
+        assert universal_quant_predicate(path, module, config, oq_level) == {
+            "bits": 8,
+            "group_size": 64,
+            "mode": "affine",
+        }
+
+    def test_hyper_connection_floor_is_qwen4_only(self, dense_config, module):
+        path = "model.layers.3.attn_hyper_connection.input_mix_weight_down"
+        result = universal_quant_predicate(path, module, dense_config, 3)
+        assert result != {"bits": 8, "group_size": 64, "mode": "affine"}
+
     def test_qwen35_linear_attn_in_proj_qkv_quantized(self, dense_config, module):
         # Regression guard: existing behavior should still return a quant dict/True, not skip.
         path = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
