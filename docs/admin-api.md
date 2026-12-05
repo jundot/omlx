@@ -100,6 +100,12 @@ The same endpoints accept an `X-oMLX-Cache-Store: off` request header. The reque
 | `/admin/api/bench/accuracy/...` | Accuracy benchmark queue |
 | `/admin/api/bench/ane-tune/...` | ANE prefill tuning |
 
+Local throughput runs accept an optional `speculative_mode`: `current`
+(default), `none`, `dspark` (bundled Inkling drafter), or `dflash2`
+(a configured compatible external drafter). This selection is scoped to the
+benchmark and does not change model settings. An explicit `dspark` or
+`dflash2` selection cannot be combined with `force_lm_engine`.
+
 Cluster endpoints are described in [distributed-cluster.md](experimental/distributed-cluster.md), and the Prefill Accelerator endpoints in [prefill-accelerator.md](experimental/prefill-accelerator.md).
 
 ## Long-running tasks

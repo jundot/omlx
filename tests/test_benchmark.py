@@ -117,6 +117,23 @@ class TestBenchmarkRequest:
         )
         assert req.force_lm_engine is True
 
+    def test_speculative_mode_defaults_to_current_settings(self):
+        req = BenchmarkRequest(model_id="test-model", prompt_lengths=[1024])
+        assert req.speculative_mode == "current"
+
+    @pytest.mark.parametrize("mode", ["current", "none", "dspark", "dflash2"])
+    def test_speculative_mode_accepts_benchmark_options(self, mode):
+        req = BenchmarkRequest(
+            model_id="test-model", prompt_lengths=[1024], speculative_mode=mode
+        )
+        assert req.speculative_mode == mode
+
+    def test_speculative_mode_rejects_unknown_option(self):
+        with pytest.raises(ValueError):
+            BenchmarkRequest(
+                model_id="test-model", prompt_lengths=[1024], speculative_mode="other"
+            )
+
     def test_context_profile_defaults_to_python_code(self):
         req = BenchmarkRequest(model_id="test-model", prompt_lengths=[1024])
         assert req.context_profile is BenchmarkContextProfile.CODE_PYTHON
@@ -745,6 +762,8 @@ class _FakeBenchTokenizer:
 class _FakeBenchEngine:
     tokenizer = _FakeBenchTokenizer()
     _engine = None
+    dflash_drafter = None
+    vlm_mtp_drafter = None
 
     async def stream_generate(self, **kwargs):
         yield SimpleNamespace(
@@ -772,15 +791,21 @@ class _FakeBenchEnginePool:
         )
         self._engine = engine or _FakeBenchEngine()
         self.force_lm_values = []
+        self.runtime_settings_values = []
 
     def get_loaded_model_ids(self):
         return []
 
     def get_entry(self, model_id):
-        return SimpleNamespace(config_model_type="llama")
+        return SimpleNamespace(
+            config_model_type="llama",
+            engine_type="vlm",
+            model_path="/models/test-model",
+        )
 
     async def get_engine(self, model_id, force_lm=False, runtime_settings=None):
         self.force_lm_values.append(force_lm)
+        self.runtime_settings_values.append(runtime_settings)
         return self._engine
 
     async def _unload_engine(self, model_id):
@@ -788,7 +813,7 @@ class _FakeBenchEnginePool:
 
 
 class TestBenchmarkEngineSelection:
-    async def _run(self, *, settings=None, force_lm_engine=False):
+    async def _run(self, *, settings=None, force_lm_engine=False, speculative_mode="current"):
         run = BenchmarkRun(
             bench_id="bench-test",
             request=BenchmarkRequest(
@@ -796,6 +821,7 @@ class TestBenchmarkEngineSelection:
                 prompt_lengths=[1024],
                 generation_length=1,
                 force_lm_engine=force_lm_engine,
+                speculative_mode=speculative_mode,
             ),
         )
         pool = _FakeBenchEnginePool(settings)
@@ -817,6 +843,159 @@ class TestBenchmarkEngineSelection:
         assert run.status == "completed"
 
     @pytest.mark.asyncio
+    async def test_none_mode_disables_saved_speculative_paths_transiently(self):
+        from omlx.model_settings import ModelSettings
+
+        settings = ModelSettings(
+            dflash_enabled=True,
+            dflash_draft_model="draft-model",
+            specprefill_enabled=True,
+            specprefill_draft_model="specprefill-model",
+        )
+        run, pool = await self._run(settings=settings, speculative_mode="none")
+
+        runtime_settings = pool.runtime_settings_values[0]
+        assert runtime_settings.dflash_enabled is False
+        assert runtime_settings.specprefill_enabled is False
+        assert runtime_settings.mtp_enabled is False
+        assert runtime_settings.vlm_mtp_enabled is False
+        assert settings.dflash_enabled is True
+        assert settings.specprefill_enabled is True
+        assert run.experimental_features == []
+        assert pool.force_lm_values == [False]
+        assert run.speculative_mode_result == {
+            "mode": "none",
+            "effective_features": [],
+            "attachment_status": "not_attached",
+        }
+        assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_dspark_mode_uses_bundled_mtp_without_mutating_saved_settings(self):
+        from omlx.model_settings import ModelSettings
+
+        settings = ModelSettings(dflash_draft_model="draft-model")
+        pool = _FakeBenchEnginePool(settings)
+        pool.get_entry = lambda model_id: SimpleNamespace(
+            config_model_type="inkling2",
+            engine_type="vlm",
+            model_path="/models/test-model",
+        )
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(
+                model_id="test-model",
+                prompt_lengths=[1024],
+                generation_length=1,
+                speculative_mode="dspark",
+            ),
+        )
+
+        with patch(
+            "omlx.patches.inkling2.dspark.bundled_inkling2_dspark_path",
+            return_value="/models/test-model/mtp.safetensors",
+        ):
+            with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+                pool._engine.dflash_drafter = SimpleNamespace(
+                    kind="dflash", source_path="/models/test-model"
+                )
+                await run_benchmark(run, pool)
+
+        runtime_settings = pool.runtime_settings_values[0]
+        assert runtime_settings.mtp_enabled is True
+        assert runtime_settings.dflash_enabled is False
+        assert runtime_settings.specprefill_enabled is False
+        assert settings.mtp_enabled is False
+        assert settings.dflash_enabled is False
+        assert run.experimental_features == ["mtp"]
+        assert pool.force_lm_values == [False]
+        assert run.speculative_mode_result == {
+            "mode": "dspark",
+            "effective_features": ["lightning_mtp"],
+            "attachment_status": "attached",
+        }
+        assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_dflash2_mode_uses_external_draft_without_mutating_saved_settings(self):
+        from omlx.model_settings import ModelSettings
+
+        settings = ModelSettings(
+            dflash_draft_model="/drafts/inkling-dflash2",
+            specprefill_enabled=True,
+            specprefill_draft_model="specprefill-model",
+        )
+        pool = _FakeBenchEnginePool(settings)
+        pool.get_entry = lambda model_id: SimpleNamespace(
+            config_model_type="inkling2",
+            engine_type="vlm",
+            model_path="/models/test-model",
+        )
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(
+                model_id="test-model",
+                prompt_lengths=[1024],
+                generation_length=1,
+                speculative_mode="dflash2",
+            ),
+        )
+
+        pool._engine.dflash_drafter = SimpleNamespace(kind="dflash2")
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+
+        runtime_settings = pool.runtime_settings_values[0]
+        assert runtime_settings.dflash_enabled is True
+        assert runtime_settings.dflash_draft_model == "/drafts/inkling-dflash2"
+        assert runtime_settings.mtp_enabled is False
+        assert runtime_settings.specprefill_enabled is False
+        assert settings.dflash_enabled is False
+        assert settings.specprefill_enabled is True
+        assert run.experimental_features == ["dflash"]
+        assert pool.force_lm_values == [False]
+        assert run.speculative_mode_result == {
+            "mode": "dflash2",
+            "effective_features": ["dflash"],
+            "attachment_status": "attached",
+        }
+        assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_dflash2_mode_stops_if_a_dflash_v1_drafter_attaches(self):
+        from omlx.model_settings import ModelSettings
+
+        settings = ModelSettings(dflash_draft_model="/drafts/inkling-dflash2")
+        pool = _FakeBenchEnginePool(settings)
+        pool.get_entry = lambda model_id: SimpleNamespace(
+            config_model_type="inkling2",
+            engine_type="vlm",
+            model_path="/models/test-model",
+        )
+        pool._engine.dflash_drafter = SimpleNamespace(kind="dflash")
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(
+                model_id="test-model",
+                prompt_lengths=[1024],
+                generation_length=1,
+                speculative_mode="dflash2",
+            ),
+        )
+
+        upload = AsyncMock()
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", upload):
+            await run_benchmark(run, pool)
+
+        upload.assert_not_awaited()
+        assert run.status == "error"
+        assert run.speculative_mode_result == {
+            "mode": "dflash2",
+            "effective_features": [],
+            "attachment_status": "not_attached",
+        }
+
+    @pytest.mark.asyncio
     async def test_auto_uses_vlm_engine_for_lightning_mtp(self):
         settings = SimpleNamespace(mtp_enabled=True)
 
@@ -824,6 +1003,43 @@ class TestBenchmarkEngineSelection:
 
         assert pool.force_lm_values == [False]
         assert run.experimental_features == ["mtp"]
+        assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_auto_uses_vlm_engine_for_dflash(self):
+        from omlx.model_settings import ModelSettings
+
+        settings = ModelSettings(
+            dflash_enabled=True,
+            dflash_draft_model="draft-model",
+        )
+        pool = _FakeBenchEnginePool(settings)
+        pool.get_entry = lambda model_id: SimpleNamespace(
+            config_model_type="inkling2",
+            engine_type="vlm",
+            model_path="/models/test-model",
+        )
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(
+                model_id="test-model",
+                prompt_lengths=[1024],
+                generation_length=1,
+            ),
+        )
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+
+        assert pool.force_lm_values == [False]
+        assert run.experimental_features == []
+        assert run.model_settings_snapshot["dflash_enabled"] is False
+        assert run.model_settings_snapshot.get("dflash_draft_model") is None
+        assert run.speculative_mode_result == {
+            "mode": "current",
+            "effective_features": [],
+            "attachment_status": "not_attached",
+        }
         assert run.status == "completed"
 
     @pytest.mark.asyncio
