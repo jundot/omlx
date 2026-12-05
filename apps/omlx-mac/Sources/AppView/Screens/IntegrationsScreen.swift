@@ -716,14 +716,14 @@ private struct TracingSection: View {
         SectionHeader(String(localized: "integrations.tracing.section_label", defaultValue: "Observability", comment: "OpenTelemetry tracing settings"))
         ListGroup {
             Row(label: String(localized: "integrations.tracing.enabled", defaultValue: "Enable tracing", comment: "OpenTelemetry tracing settings"),
-                sublabel: String(localized: "integrations.tracing.enabled_hint", defaultValue: "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector such as Jaeger.", comment: "OpenTelemetry tracing settings")) {
+                sublabel: String(localized: "integrations.tracing.enabled_hint", defaultValue: "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector.", comment: "OpenTelemetry tracing settings")) {
                 RowSwitch(isOn: vm.bind($vm.tracing.enabled, save: { save(.enabled) }))
                     .disabled(vm.savingTracingFields.contains(.enabled))
                     .accessibilityLabel(Text("integrations.tracing.enabled"))
             }
             if vm.tracing.enabled {
                 Row(label: String(localized: "integrations.tracing.endpoint", defaultValue: "OTLP endpoint", comment: "OpenTelemetry tracing settings"),
-                    sublabel: String(localized: "integrations.tracing.endpoint_hint", defaultValue: "Collector traces URL. For Jaeger use http://localhost:4318/v1/traces; some collectors accept the bare host:port.", comment: "OpenTelemetry tracing settings")) {
+                    sublabel: String(localized: "integrations.tracing.endpoint_hint", defaultValue: "Collector traces URL. For an OTLP/HTTP collector use http://host:4318/v1/traces; some collectors accept the bare host:port.", comment: "OpenTelemetry tracing settings")) {
                     TextInput("integrations.tracing.endpoint", text: $vm.tracing.otlpEndpoint, placeholder: "http://localhost:4318/v1/traces", width: .controlMedium)
                         .focused($focusedField, equals: .otlpEndpoint)
                         .onSubmit { save(.otlpEndpoint) }

@@ -61738,25 +61738,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OpenTelemetry-Spans für jede /v1-Inferenzanfrage an einen OTLP-Collector wie Jaeger exportieren."
+            "value" : "OpenTelemetry-Spans für jede /v1-Inferenzanfrage an einen OTLP-Collector exportieren."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector such as Jaeger."
+            "value" : "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esporta gli span OpenTelemetry di ogni richiesta di inferenza /v1 verso un collettore OTLP come Jaeger."
+            "value" : "Esporta gli span OpenTelemetry di ogni richiesta di inferenza /v1 verso un collettore OTLP."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将每个 /v1 推理请求的 OpenTelemetry 跨度导出到 Jaeger 等 OTLP 收集器。"
+            "value" : "将每个 /v1 推理请求的 OpenTelemetry 跨度导出到 OTLP 收集器。"
           }
         }
       }
@@ -61798,25 +61798,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Collector-Traces-URL. Für Jaeger http://localhost:4318/v1/traces verwenden; manche Collector akzeptieren nur Host:Port."
+            "value" : "Collector-Traces-URL. Für einen OTLP/HTTP-Collector http://host:4318/v1/traces verwenden; manche Collector akzeptieren nur Host:Port."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Collector traces URL. For Jaeger use http://localhost:4318/v1/traces; some collectors accept the bare host:port."
+            "value" : "Collector traces URL. For an OTLP/HTTP collector use http://host:4318/v1/traces; some collectors accept the bare host:port."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "URL traces del collettore. Per Jaeger usa http://localhost:4318/v1/traces; alcuni collettori accettano host:port."
+            "value" : "URL traces del collettore. Per un collettore OTLP/HTTP usa http://host:4318/v1/traces; alcuni collettori accettano host:port."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "收集器 traces URL。Jaeger 请使用 http://localhost:4318/v1/traces；某些收集器也可接受裸 host:port。"
+            "value" : "收集器 traces URL。OTLP/HTTP 收集器请使用 http://host:4318/v1/traces；某些收集器也可接受裸 host:port。"
           }
         }
       }

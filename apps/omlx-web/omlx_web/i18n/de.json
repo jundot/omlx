@@ -620,7 +620,7 @@
   "settings.integrations.websearch.test_failed": "Suchtest fehlgeschlagen",
   "settings.integrations.tracing.section_label": "Observability",
   "settings.integrations.tracing.enabled": "Enable tracing",
-  "settings.integrations.tracing.enabled_hint": "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector such as Jaeger.",
+  "settings.integrations.tracing.enabled_hint": "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector.",
   "settings.integrations.tracing.endpoint": "OTLP endpoint",
   "settings.integrations.tracing.endpoint_hint": "Collector URL. Use http://host:4318 for HTTP or http://host:4317 for gRPC.",
   "settings.integrations.tracing.protocol": "Protocol",
