@@ -1931,6 +1931,8 @@ class BatchQuantizedKVCache(_BaseCache):
             return cache
         padding = int(self.left_padding[idx].item())
         end = self._idx
+        if padding >= end:
+            return cache
         cache.keys = tuple(
             mx.contiguous(k[idx : idx + 1, :, padding:end, :]) for k in self.keys
         )
@@ -2065,6 +2067,60 @@ class BatchQuantizedKVCache(_BaseCache):
 
     def is_single_row(self):
         return self.batch_size == 1
+
+    def size(self):
+        return self._idx
+
+    @property
+    def nbytes(self):
+        total = self.offset.nbytes + self.left_padding.nbytes
+        if self.keys is not None:
+            total += sum(x.nbytes for x in self.keys)
+            total += sum(x.nbytes for x in self.values)
+        return total
+
+    @classmethod
+    def merge(cls, caches):
+        if not caches:
+            return cls([])
+        group_size, bits = caches[0].group_size, caches[0].bits
+        if any(c.group_size != group_size or c.bits != bits for c in caches[1:]):
+            raise ValueError("Cannot merge quantized KV caches with different configs")
+        lengths = [int(c.offset) for c in caches]
+        max_len = max(lengths)
+        left_padding = [max_len - length for length in lengths]
+        out = cls(left_padding, group_size=group_size, bits=bits)
+        sample = next((c for c in caches if c.keys is not None), None)
+        if sample is None or max_len == 0:
+            return out
+
+        def _row(c, attr):
+            src, ref = getattr(c, attr), getattr(sample, attr)
+            if src is None:
+                return tuple(
+                    mx.zeros((1, p.shape[1], max_len, p.shape[3]), dtype=p.dtype)
+                    for p in ref
+                )
+            pad = max_len - int(c.offset)
+            parts = tuple(p[:, :, : int(c.offset), :] for p in src)
+            return (
+                tuple(mx.pad(p, [(0, 0), (0, 0), (pad, 0), (0, 0)]) for p in parts)
+                if pad
+                else parts
+            )
+
+        k_rows = [_row(c, "keys") for c in caches]
+        v_rows = [_row(c, "values") for c in caches]
+        out.keys = tuple(
+            mx.concatenate([r[i] for r in k_rows], axis=0) for i in range(3)
+        )
+        out.values = tuple(
+            mx.concatenate([r[i] for r in v_rows], axis=0) for i in range(3)
+        )
+        out.offset = mx.array(lengths, dtype=mx.int32)
+        out.left_padding = mx.array(left_padding, dtype=mx.int32)
+        out._idx = max_len
+        return out
 
     def make_mask(self, N: int, return_array: bool = False, **kwargs):
         return create_causal_mask(
