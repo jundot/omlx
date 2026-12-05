@@ -1302,20 +1302,39 @@ def test_qwen4_pricing_tracks_execution_route():
     assert route(query_tokens=n, cache_tokens=2048, position_ids=equal) is True
     assert route(query_tokens=n, cache_tokens=2048, position_ids=differing) is False
 
-    # Runtime requires the exact floating-point QSA cache type. Quantized QSA
-    # caches use the official dense path and must be priced that way before it runs.
-    assert route(
-        query_tokens=n,
-        cache_tokens=2048,
-        position_ids=equal,
-        prompt_cache=[QSAKVCache()],
-    ) is True
-    assert route(
-        query_tokens=n,
-        cache_tokens=2048,
-        position_ids=equal,
-        prompt_cache=[QSAQuantizedKVCache()],
-    ) is False
+    # Both float and quantized singleton QSA caches run on the gathered prefill
+    # route; non-singleton or foreign QSA caches stay dense-priced.
+    class _OtherQSACache:
+        def reserve_index_capacity(self, tokens):
+            del tokens
+
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[QSAKVCache()],
+        )
+        is True
+    )
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[QSAQuantizedKVCache()],
+        )
+        is True
+    )
+    assert (
+        route(
+            query_tokens=n,
+            cache_tokens=2048,
+            position_ids=equal,
+            prompt_cache=[_OtherQSACache()],
+        )
+        is False
+    )
 
 
 def test_qwen4_preflight_doors_admit_at_the_gathered_price():

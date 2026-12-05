@@ -1452,6 +1452,15 @@ _TURBOQUANT_KV_CACHE_TYPES = frozenset(
     }
 )
 
+_QSA_KV_CACHE_TYPES = frozenset(
+    {
+        "QSAKVCache",
+        "QSAQuantizedKVCache",
+        "BatchQSAKVCache",
+        "BatchQSAQuantizedKVCache",
+    }
+)
+
 
 # The one snapshot source allowed off the block grid.
 _TAIL_SNAPSHOT_SOURCE = "prefill_tail"
@@ -1461,11 +1470,17 @@ def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
     return type(cache_obj).__name__ in _TURBOQUANT_KV_CACHE_TYPES
 
 
+def _is_qsa_kv_cache(cache_obj: Any) -> bool:
+    return type(cache_obj).__name__ in _QSA_KV_CACHE_TYPES
+
+
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
     """Cache layer counted by TurboQuant's skip-last full-attention rule."""
-    return isinstance(
-        cache_obj, (_MLXKVCache, _vlm_cache.KVCache)
-    ) or _is_turboquant_kv_cache(cache_obj)
+    return (
+        isinstance(cache_obj, (_MLXKVCache, _vlm_cache.KVCache))
+        or _is_turboquant_kv_cache(cache_obj)
+        or _is_qsa_kv_cache(cache_obj)
+    )
 
 
 class _BoundaryStoreUnavailable(Exception):
@@ -4429,18 +4444,23 @@ class Scheduler:
         ):
             return False
 
+        scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
+        uniform_qsa = scheme in ("affine4", "affine8")
+
         def _ok(c: Any) -> bool:
+            class_name = type(c).__name__
+            if uniform_qsa and class_name in _QSA_KV_CACHE_TYPES:
+                return True
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
-                type(c).__name__ == "RingSlidingKVCache"
+                class_name == "RingSlidingKVCache"
             ):
                 return False
             if isinstance(c, (KVCache, _vlm_cache.KVCache)):
                 return True
             if isinstance(c, (ArraysCache, _vlm_cache.ArraysCache)):
                 return True
-            class_name = type(c).__name__
             if class_name in (
                 "SizedArraysCache",
                 "RotatingKVCache",
@@ -4507,8 +4527,17 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
+        qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
+                "affine4",
+                "affine8",
+            ):
+                if i == last_kv_idx:
+                    continue
+                prompt_cache[i] = cache_obj.to_quantized(group_size=64, bits=qsa_bits)
+                converted += 1
+            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
                 prompt_cache[i] = cache_class(bits=bits)
@@ -4551,8 +4580,17 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
+        qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
+                "affine4",
+                "affine8",
+            ):
+                if i == last_kv_idx:
+                    continue
+                prompt_cache[i] = cache_obj.to_quantized(group_size=64, bits=qsa_bits)
+                converted += 1
+            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
                 if restored_prefix is not None:
                     prompt_cache[i] = _requantize_onto_restored_prefix(
@@ -4703,9 +4741,9 @@ class Scheduler:
                 for cache in prompt_cache
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
-            # Runtime gathers only on the exact float QSAKVCache type.
             if not qsa_caches or any(
-                type(cache).__name__ != "QSAKVCache" for cache in qsa_caches
+                type(cache).__name__ not in ("QSAKVCache", "QSAQuantizedKVCache")
+                for cache in qsa_caches
             ):
                 return False
         monitor = getattr(self, "memory_monitor", None)
@@ -17353,10 +17391,34 @@ class Scheduler:
 
             kv_bytes_per_token = None
             if estimate_qwen4_exp_kv_bytes_per_token is not None:
+                qsa_kv_dtype_size = base_dtype_size
+                if (
+                    self._turboquant_kv_bits is not None
+                    and getattr(self, "_turboquant_kv_scheme", "turboquant")
+                    in ("affine4", "affine8")
+                    and cache_list_for_tq is not None
+                    and any(_is_qsa_kv_cache(c) for c in cache_list_for_tq)
+                    and self._turboquant_eligible(cache_list_for_tq)
+                    and isinstance(head_dim, int)
+                    and head_dim > 0
+                ):
+                    qsa_bits = int(round(float(self._turboquant_kv_bits)))
+                    quant_dtype_size = (
+                        (head_dim * qsa_bits + 31) // 32 * 4
+                        + 2 * max(1, head_dim // 64) * base_dtype_size
+                    ) / head_dim
+                    qsa_count = sum(1 for c in cache_list_for_tq if _is_qsa_kv_cache(c))
+                    if self._turboquant_skip_last and qsa_count > 1:
+                        qsa_kv_dtype_size = (
+                            (qsa_count - 1) * quant_dtype_size + base_dtype_size
+                        ) / qsa_count
+                    else:
+                        qsa_kv_dtype_size = quant_dtype_size
                 kv_bytes_per_token = estimate_qwen4_exp_kv_bytes_per_token(
                     config,
                     cache_list_for_tq,
                     base_dtype_size,
+                    kv_dtype_size=qsa_kv_dtype_size,
                 )
             if (
                 kv_bytes_per_token is None
@@ -17536,7 +17598,10 @@ class Scheduler:
         }.get(scheme, "TurboQuantKVCache")
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):
-                layer_cache_types[idx] = packed_type
+                if _is_qsa_kv_cache(cache_list[idx]):
+                    layer_cache_types[idx] = "QSAQuantizedKVCache"
+                else:
+                    layer_cache_types[idx] = packed_type
 
         # The depth is keyed off the same eligibility gate the request path
         # uses, not the rewritten names: models whose convertible caches sit
