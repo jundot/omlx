@@ -334,7 +334,7 @@ A bare JSON, EBNF, or regex grammar constrains the answer from the first generat
 
 ## Models
 
-Point `--model-dir` at a directory containing MLX-format model subdirectories. Two-level organization folders (e.g., `mlx-community/model-name/`) are also supported. GGUF files in these folders are listed one model per file and run on an [external engine](docs/Splash.md#gguf-models).
+Point `--model-dir` at a directory containing MLX-format model subdirectories. Two-level organization folders (e.g., `mlx-community/model-name/`) are also supported. GGUF files in these folders are listed one model per file and run on an [external engine](docs/Splash.md#gguf-models). When a Hugging Face repository packages its standalone safetensors checkpoints in sibling folders rather than at the root, the downloader lets you select individual variants. Each downloaded variant under `owner/repo/variant/` is listed as a separate model.
 
 ```
 ~/models/
