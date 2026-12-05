@@ -245,6 +245,41 @@ _U_SOURCE = r"""
     if (s == 0) mixed[(size_t)r * H + h] = T(v / float(HC));
 """
 
+# Each thread reads a block of eight Q8 weights once for five verify rows. Each
+# activation keeps the stock lane dot and four-stream shuffle reduction.
+_U_Q8_VERIFY_SOURCE = r"""
+    constexpr int ROWS = 5, CH = 8;
+    const int row = int(threadgroup_position_in_grid.z) * ROWS;
+    const int t = int(thread_index_in_threadgroup);
+    const int h = int(threadgroup_position_in_grid.y) * 64 + (t >> 2);
+    const int stream = t & 3, col = stream * H + h;
+    const device uint8_t* w = (const device uint8_t*)up_w + size_t(col) * R;
+    float acc[ROWS] = {};
+    for (int g = 0; g < R / GS_U; ++g) {
+        float scale = float(up_s[col * (R / GS_U) + g]);
+        float bias = float(up_b[col * (R / GS_U) + g]);
+        for (int c = 0; c < GS_U; c += CH) {
+            int offset = g * GS_U + c;
+            uint8_t packed[CH];
+            for (int i = 0; i < CH; ++i) packed[i] = w[offset + i];
+            for (int m = 0; m < ROWS; ++m) {
+                float values[CH];
+                float sum = hc_load_vector<T, CH, 8>(act + size_t(row + m) * R + offset, values);
+                float dot = 0.0f;
+                for (int i = 0; i < CH; ++i) dot += values[i] * float(packed[i]);
+                acc[m] += scale * dot + bias * sum;
+            }
+        }
+    }
+    for (int m = 0; m < ROWS; ++m) {
+        float gate = 1.0f / (1.0f + metal::exp(-acc[m]));
+        float value = gate * float(xn[size_t(row + m) * K + col]);
+        value += simd_shuffle_down(value, 1);
+        value += simd_shuffle_down(value, 2);
+        if (stream == 0) mixed[size_t(row + m) * H + h] = T(value / float(HC));
+    }
+"""
+
 # Two-launch decode, bit-identical to _N_SOURCE/_WND_SOURCE -> _D_SOURCE -> _U_SOURCE.
 # A dependent launch costs ~2 us of GPU time on its own, and the three-launch
 # kernels ran on 4, 41 and 40 threadgroups of an 80-core GPU. With four streams
@@ -1387,11 +1422,18 @@ def fused_forward(module, hyper_input, write=None):
                 output_shapes=[(rows, lowrank), (rows, hc)],
                 output_dtypes=[dtype, dtype],
             )
+            share_up_weights = (
+                rows == 10 and hc == 4 and hidden == 2048 and lowrank == 256
+                and dtype == mx.bfloat16
+                and down.bits == up.bits == 8 and down.group_size == up.group_size == 64
+                and (inject is None or (inject.bits == 8 and inject.group_size == 64))
+                and _device_name() == "Apple M5 Pro"
+            )
             mixed = _kernel(
-                "omlx_qwen4_hc_fused_up",
+                "omlx_qwen4_hc_verify_q8_up" if share_up_weights else "omlx_qwen4_hc_fused_up",
                 ["xn", "act", "up_w", "up_s", "up_b"],
                 ["mixed"],
-                _U_SOURCE,
+                _U_Q8_VERIFY_SOURCE if share_up_weights else _U_SOURCE,
                 header=_HEADER,
             )(
                 inputs=[normed, act, up.weight, up.scales, up.biases],
@@ -1404,7 +1446,7 @@ def fused_forward(module, hyper_input, write=None):
                     ("HC", hc),
                     ("H", hidden),
                 ],
-                grid=(256, hidden // 64, rows),
+                grid=(256, hidden // 64, rows // 5 if share_up_weights else rows),
                 threadgroup=(256, 1, 1),
                 output_shapes=[(rows, hidden)],
                 output_dtypes=[dtype],

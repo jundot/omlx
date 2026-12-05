@@ -1108,6 +1108,29 @@ def test_m5_pro_verify_tile_preserves_output_bits(monkeypatch, rows):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("inject", [False, True])
+def test_m5_pro_ten_row_q8_verify_matches_original_bits(monkeypatch, inject):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    mx.random.seed(726)
+    module = _module(8, use_combine=inject, hidden=2048, lowrank=256)
+    hyper = mx.random.normal((1, 10, 8192)).astype(mx.bfloat16)
+    write = (
+        (mx.random.normal((1, 10, 2048)).astype(mx.bfloat16),
+         mx.random.normal((1, 10, 4)).astype(mx.bfloat16))
+        if inject else None
+    )
+    outputs = []
+    for device in ("Apple M4", "Apple M5 Pro"):
+        monkeypatch.setattr(hc_fused, "_device_name", lambda: device)
+        out = hc_fused.fused_forward(module, hyper, write)
+        assert out is not None
+        outputs.append(out if isinstance(out, tuple) else (out,))
+    assert "omlx_qwen4_hc_verify_q8_up" in hc_fused._KERNELS
+    _assert_same_bits(outputs)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
     "bits,use_combine,gpu_class",
     [
