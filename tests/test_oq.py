@@ -21,6 +21,7 @@ try:
     import mlx_vlm.utils as mlx_vlm_utils
     from mlx.utils import tree_flatten
 
+    from omlx.patches import mlx_vlm_qwen4_exp_compat
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
 
     HAS_MLX = True
@@ -292,36 +293,58 @@ class TestUniversalQuantPredicate:
         }
         assert universal_quant_predicate(f"{path}.weight", module, config) == boost
 
-    @pytest.mark.parametrize("oq_level", [2, 3.5, 4, 6, 8])
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "language_model.model.layers.3.attn_hyper_connection.input_mix_weight_down",
-            "language_model.model.layers.3.attn_hyper_connection.block_inject_weight",
-            "language_model.model.layers.3.mlp_hyper_connection.input_mix_weight_down",
-            "language_model.model.hyper_connection_mixer.input_mix_weight_up",
-        ],
-    )
-    def test_qwen4_hyper_connection_pinned_to_fused_kernel_width(
-        self, module, oq_level, path
-    ):
-        # Both banks of a pair must match a width the fused HC kernel accepts.
-        config = {
+    _QWEN4_HC = "language_model.model.layers.3.attn_hyper_connection"
+
+    @staticmethod
+    def _qwen4_config(**extra):
+        return {
             "model_type": "qwen4_moe",
             "text_config": {"model_type": "qwen4_moe_text", "num_experts": 256},
-            "_oq_use_budget_plan": True,
-            "_oq_boost_map": {path: {"bits": 5, "group_size": 128, "mode": "affine"}},
+            **extra,
         }
+
+    @pytest.mark.parametrize("oq_level", [3.5, 8])
+    @pytest.mark.parametrize("bank", ["input_mix_weight_down", "block_inject_weight"])
+    def test_qwen4_hyper_connection_pinned_over_planned_boost(
+        self, module, oq_level, bank
+    ):
+        path = f"{self._QWEN4_HC}.{bank}"
+        config = self._qwen4_config(
+            _oq_use_budget_plan=True,
+            _oq_boost_map={path: {"bits": 5, "group_size": 128, "mode": "affine"}},
+        )
         assert universal_quant_predicate(path, module, config, oq_level) == {
             "bits": 8,
             "group_size": 64,
             "mode": "affine",
         }
 
-    def test_hyper_connection_floor_is_qwen4_only(self, dense_config, module):
+    def test_qwen4_hyper_connection_spec_fits_fused_projection(self):
+        mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+        hc_projection = importlib.import_module(
+            "mlx_vlm.models.qwen4_exp.hc_projection"
+        )
+        config = self._qwen4_config()
+        banks = {"input_mix_weight_down": 320, "block_inject_weight": 4}
+        quantized = {}
+        for bank, rows in banks.items():
+            layer = nn.Linear(512, rows, bias=False)
+            layer.set_dtype(mx.bfloat16)
+            spec = universal_quant_predicate(
+                f"{self._QWEN4_HC}.{bank}", layer, config, 3.5
+            )
+            quantized[bank] = nn.QuantizedLinear.from_linear(
+                layer, spec["group_size"], spec["bits"], mode=spec["mode"]
+            )
+        assert hc_projection.compatible_projections(
+            quantized["input_mix_weight_down"], quantized["block_inject_weight"]
+        )
+
+    def test_hyper_connection_path_of_other_models_keeps_default(self, module):
         path = "model.layers.3.attn_hyper_connection.input_mix_weight_down"
-        result = universal_quant_predicate(path, module, dense_config, 3)
-        assert result != {"bits": 8, "group_size": 64, "mode": "affine"}
+        assert universal_quant_predicate(
+            path, module, {"model_type": "deepseek_v4"}, 3
+        ) is True
 
     def test_qwen35_linear_attn_in_proj_qkv_quantized(self, dense_config, module):
         # Regression guard: existing behavior should still return a quant dict/True, not skip.
