@@ -2050,7 +2050,12 @@ _ROTATING_CACHE_CLASS_NAMES = frozenset(
 # Scheduler._cache_tree_has_arrays_cache plus mlx-lm's MambaCache.
 _ARRAYS_CACHE_CLASS_NAMES = frozenset({"ArraysCache", "SizedArraysCache", "MambaCache"})
 _FULL_KV_CACHE_CLASS_NAMES = frozenset(
-    {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+    {
+        "QSAKVCache",
+        "QSAQuantizedKVCache",
+        "BatchQSAKVCache",
+        "BatchQSAQuantizedKVCache",
+    }
 )
 
 
@@ -2131,6 +2136,8 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     config: Any,
     cache_list: Any,
     dtype_size: float,
+    *,
+    kv_dtype_size: float | None = None,
 ) -> float | None:
     """Price Qwen4 QSA K/V plus its raw index keys and MRoPE positions."""
     if not is_qwen4_exp_model_type(_cfg_get(config, "model_type", "")):
@@ -2142,8 +2149,7 @@ def estimate_qwen4_exp_kv_bytes_per_token(
         qsa_layers = sum(
             1
             for cache in cache_list
-            if type(cache).__name__
-            in {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+            if type(cache).__name__ in _FULL_KV_CACHE_CLASS_NAMES
         )
     except Exception:
         return None
@@ -2157,12 +2163,15 @@ def estimate_qwen4_exp_kv_bytes_per_token(
         return None
     if not isinstance(dtype_size, (int, float)) or dtype_size <= 0:
         return None
+    effective_kv_dtype = dtype_size if kv_dtype_size is None else kv_dtype_size
+    if not isinstance(effective_kv_dtype, (int, float)) or effective_kv_dtype <= 0:
+        return None
 
     # QSA keeps ordinary K/V, one raw index-key vector, and up to three int64
     # MRoPE coordinates for every cached token. Text-only positions use one
     # coordinate, but charging all three keeps image requests conservative.
     per_layer = (
-        2 * num_kv_heads * head_dim * float(dtype_size)
+        2 * num_kv_heads * head_dim * float(effective_kv_dtype)
         + indexer_head_dim * float(dtype_size)
         + 3 * 8
     )
