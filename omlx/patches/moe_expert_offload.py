@@ -18,14 +18,9 @@ the non-resident experts are never materialized at all. Instances that are
 unsupported (non-quantized, fused ``gate_up_proj``, per-expert ``bias``, or
 tensor names the checkpoint does not contain) are left untouched.
 
-Numerical contract, measured against the pinned mlx-lm: decode and unsorted
-prefill are bit-identical to the stock path at any residency; the sorted
-prefill kernel (``indices.size >= 64``) is presentation-invariant at real
-model dimensions, so full-residency prefill is bit-identical too. Partial
-residency can legitimately chunk a prefill below the sort threshold, where
-the sorted and unsorted gather_qmm kernels differ by ~4e-3 absolute on
-~5-magnitude outputs — rounding, not routing (see the test suite's
-assertion policy).
+Decode and unsorted prefill use the stock per-row arithmetic. Sorted prefill
+uses the cache's guaranteed capacity to keep the gather shapes independent of
+residency. Its arithmetic can differ from a stock gather over the whole bank.
 """
 
 from __future__ import annotations
@@ -45,11 +40,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx_lm.models.switch_layers import (
-    SwitchGLU,
-    _gather_sort,
-    _scatter_unsort,
-)
+from mlx_lm.models.switch_layers import SwitchGLU
 
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
@@ -653,12 +644,17 @@ class ExpertCache:
         return slow
 
     def qmm(
-        self, name: str, x: mx.array, slots: mx.array, sorted_indices: bool = False
+        self,
+        name: str,
+        x: mx.array,
+        slots: mx.array,
+        bank_slots: mx.array | None = None,
     ) -> mx.array:
-        # sorted_indices selects a different kernel; the wrapper mirrors the
-        # stock SwitchGLU's sort decision so the kernel choice — and with it
-        # the numerics — matches the path the resident model would take.
         rw, rs, rb = self.resident[name]
+        if bank_slots is not None:
+            rw, rs = mx.take(rw, bank_slots, axis=0), mx.take(rs, bank_slots, axis=0)
+            if rb is not None:
+                rb = mx.take(rb, bank_slots, axis=0)
         group_size, bits, mode = self.qparams[name]
         return mx.gather_qmm(
             x,
@@ -670,7 +666,7 @@ class ExpertCache:
             group_size=group_size,
             bits=bits,
             mode=mode,
-            sorted_indices=sorted_indices,
+            sorted_indices=bank_slots is not None,
         )
 
 
@@ -798,76 +794,42 @@ class OffloadSwitchGLU(nn.Module):
 
     def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
         c = self.cache
-        if (
-            self._overlap
-            and not c.warm
-            and indices.size < _SORT_MIN_ROUTES
-            and _io_pool() is not None
-        ):
+        if self._overlap and not c.warm and _io_pool() is not None:
             return self._forward_overlap(x, indices)
         c.ensure(indices)
         slots = mx.take(c.map, indices)
         x = mx.expand_dims(x, (-2, -3))
-        # Mirror the stock SwitchGLU's sort rule exactly (threshold and all):
-        # decode calls are far below it, and forcing the sort there measured
-        # slower than it saved.
-        do_sort = indices.size >= _SORT_MIN_ROUTES
-        inv = None
-        if do_sort:
-            x, slots, inv = _gather_sort(x, slots)
-        up = c.qmm("up_proj", x, slots, do_sort)
-        gate = c.qmm("gate_proj", x, slots, do_sort)
-        out = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
-        if do_sort:
-            out = _scatter_unsort(out, inv, indices.shape)
-        return out.squeeze(-2)
+        return self._glu(x, slots).squeeze(-2)
 
     def _forward_expert_major(
         self, flat_x: mx.array, ids: list[int], k: int, do_sort: bool
     ) -> mx.array:
-        """Over-capacity prefill: chunk the routes on expert boundaries.
-
-        ``ids[t * k + j]`` is the expert of token ``t``'s ``j``-th route. The
-        routes are sorted by expert, resident experts first, and cut into
-        chunks of up to ``capacity`` distinct experts (see
-        :func:`_expert_route_chunks`), the same shape as the DeepSeek V4.1
-        adapter's sorted prefill: each expert is installed at most once per call
-        (the token-chunked path re-fetched an expert in every chunk that
-        touched it, evicting on the way). Routes within a chunk are
-        independent — the cross-expert weighted sum happens in the caller —
-        so the chunk runs with one expert index per route, under the kernel
-        the resident model would choose for the whole call (sorted at or
-        above the stock threshold, else unsorted), and the outputs are put
-        back in route order once at the end. Each chunk is evaluated before
-        the next is built, which bounds the prefill transient. The next
-        chunk's first reads start before that eval; their slot writes wait.
-        """
         c = self.cache
         d_model = flat_x.shape[-1]
         ids_np = np.asarray(ids, dtype=np.int64)
-        resident = np.zeros(c.n_experts, dtype=np.bool_)
-        resident[c.slot_expert[c.slot_expert >= 0]] = True
-        # Resident experts first: a miss evicts only experts already used.
-        rank = ids_np + (~resident[ids_np]) * c.n_experts
-        order = np.argsort(rank, kind="stable")  # routes grouped by expert
+        order = np.argsort(ids_np, kind="stable")
         sorted_ids = ids_np[order]
-        # every position where a new expert's run begins, chunked by capacity
         run_starts = np.flatnonzero(np.diff(sorted_ids)) + 1
         run_starts = np.concatenate(([0], run_starts))
-        chunks = _expert_route_chunks(run_starts, len(ids), c.capacity)
+        # MLX selects the sorted kernel using both route rows and bank rows.
+        capacity = c.floor if do_sort else c.capacity
+        pad_floor = _pad_floor(capacity)
+        stock_uses_qmm = do_sort and len(ids) >= _pad_floor(c.n_experts)
+        chunks = _expert_route_chunks(run_starts, len(ids), capacity)
         outs = []
         ahead: dict = {}
         try:
             for n, (start, end) in enumerate(chunks):
                 chunk_ids = sorted_ids[start:end]
-                c._ensure_ids(np.unique(chunk_ids).tolist(), pending=ahead)
+                experts = np.unique(chunk_ids).tolist()
+                c._ensure_ids(experts, pending=ahead)
                 ahead = {}
                 n_routes = end - start
                 padded_routes = n_routes
-                if n_routes >= _pad_floor(c.capacity):
+                if n_routes >= pad_floor or stock_uses_qmm:
                     # Power-of-two sizes repeat across layers, so the Metal pool
                     # reuses those buffers instead of keeping one per size.
-                    padded_routes = 1 << (n_routes - 1).bit_length()
+                    padded_routes = 1 << (max(n_routes, pad_floor) - 1).bit_length()
                 token_ids = order[start:end] // k
                 if padded_routes != n_routes:
                     chunk_ids = np.pad(
@@ -876,19 +838,22 @@ class OffloadSwitchGLU(nn.Module):
                     token_ids = np.pad(
                         token_ids, (0, padded_routes - n_routes), mode="edge"
                     )
-                slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
-                slots = slots.reshape(-1, 1)
                 t_idx = mx.array(token_ids, dtype=mx.int32)
-                xe = mx.expand_dims(mx.take(flat_x, t_idx, axis=0), (-2, -3))
-                inv = None
+                xe = mx.take(flat_x, t_idx, axis=0)[..., None, :]
+                bank_slots = None
                 if do_sort:
-                    xe, slots, inv = _gather_sort(xe, slots)
-                up = c.qmm("up_proj", xe, slots, do_sort)
-                gate = c.qmm("gate_proj", xe, slots, do_sort)
-                o = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
-                if do_sort:
-                    o = _scatter_unsort(o, inv, (padded_routes, 1))
-                o = o.squeeze(-2)[:n_routes, 0, :]
+                    physical_slots = [c.slot_of[e] for e in experts]
+                    physical_slots += [physical_slots[-1]] * (capacity - len(experts))
+                    bank_slots = mx.array(physical_slots, dtype=mx.int32)
+                    slots = mx.array(
+                        np.searchsorted(experts, chunk_ids), dtype=mx.int32
+                    )
+                else:
+                    slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
+                up = c.qmm("up_proj", xe, slots, bank_slots)
+                gate = c.qmm("gate_proj", xe, slots, bank_slots)
+                o = c.qmm("down_proj", self.activation(up, gate), slots, bank_slots)
+                o = o[:n_routes, 0, :]
                 if n + 1 < len(chunks):
                     s1, e1 = chunks[n + 1]
                     ahead = c._read_ahead(
@@ -903,27 +868,19 @@ class OffloadSwitchGLU(nn.Module):
         return mx.take(out, inverse, axis=0).reshape(-1, k, d_model)
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
-        # A single _forward must have every expert it routes to resident AT
-        # ONCE: a long prefill can route to more distinct experts than the
-        # cache holds, in which case earlier installs would be evicted before
-        # the gather runs and their slots would read garbage. Decode (working
-        # set = batch x top_k) takes the no-sync fast path; larger calls pay
-        # one readback to decide, and go expert-major only when the distinct
-        # working set genuinely exceeds capacity.
         c = self.cache
         flat_i = indices.reshape(-1, indices.shape[-1])
         n_tok, k = flat_i.shape
         if k > c.capacity:
             raise ValueError("Expert cache capacity is smaller than routing top-k")
-        if n_tok * k <= c.capacity or n_tok == 1:
+        do_sort = indices.size >= _SORT_MIN_ROUTES
+        if not do_sort and (n_tok * k <= c.capacity or n_tok == 1):
             return self._forward(x, indices)
         ids = flat_i.reshape(-1).tolist()
-        if len(set(ids)) <= c.capacity:
+        if not do_sort and len(set(ids)) <= c.capacity:
             return self._forward(x, indices)
         flat_x = x.reshape(-1, x.shape[-1])
-        # Mirror the stock SwitchGLU's sort rule for the call as a whole, so
-        # every chunk runs the kernel the resident model would have used.
-        out = self._forward_expert_major(flat_x, ids, k, indices.size >= 64)
+        out = self._forward_expert_major(flat_x, ids, k, do_sort)
         return out.reshape(indices.shape + (x.shape[-1],))
 
 

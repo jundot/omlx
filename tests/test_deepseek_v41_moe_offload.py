@@ -787,7 +787,7 @@ def test_sorted_routes_chunk_on_expert_boundaries(tmp_path, monkeypatch):
     original = Expert.__call__
 
     def counted(self, x, indices=None, *args, **kwargs):
-        if self is disk.slots.expert and kwargs.get("sorted_indices"):
+        if kwargs.get("sorted_indices") and self is not reference:
             calls.append(indices.size)
         return original(self, x, indices, *args, **kwargs)
 
@@ -812,13 +812,12 @@ def test_sorted_routes_chunk_on_expert_boundaries(tmp_path, monkeypatch):
         assert disk.slots.misses == 8 and disk.slots.hits == 0
         # Read-ahead must not outlive the call that started it.
         assert disk.slots._ahead == {}
-        # A second sweep runs the resident pair (6, 7) first, before any miss
-        # evicts it: six reads instead of eight, same outputs.
+        # A second sweep keeps the same order, even with (6, 7) resident.
         calls.clear()
         again = disk(x, idx, weights, sorted_indices=True)
         mx.eval(again)
-        assert calls == [3, 4, 3, 5]
-        assert disk.slots.misses == 14 and disk.slots.hits == 2
+        assert calls == [4, 3, 5, 3]
+        assert disk.slots.misses == 16 and disk.slots.hits == 0
         assert disk.slots._ahead == {}
         np.testing.assert_allclose(
             again.astype(mx.float32),
@@ -828,6 +827,59 @@ def test_sorted_routes_chunk_on_expert_boundaries(tmp_path, monkeypatch):
         )
     finally:
         plan.close()
+
+
+def test_sorted_gather_is_independent_of_expert_residency(tmp_path, monkeypatch):
+    ids = [0] * 21 + [1] * 12 + [2] * 17 + [3] * 14
+    indices = mx.array(ids)
+    x = mx.broadcast_to(mx.arange(len(ids)).reshape(-1, 1, 1), (len(ids), 1, 64))
+    x = (x / 64).astype(mx.bfloat16)
+    scores = mx.ones(indices.shape) / 2
+    calls = []
+    gather = mx.gather_qmm
+
+    def record(x, weight, *args, **kwargs):
+        calls.append(
+            (x.shape, weight.shape, x[:, 0, 0].tolist(), kwargs["rhs_indices"].tolist())
+        )
+        return gather(x, weight, *args, **kwargs)
+
+    traces, outputs = [], []
+    for capacity, resident in ((4, [3, 2]), (4, [0, 3]), (2, [1, 3])):
+        _, disk, plan = _synthetic_affine_experts(tmp_path, 0.5)
+        try:
+            disk.slots.release_slots(capacity)
+            disk.slots.ensure_ids(resident)
+            assert disk.slots.capacity == capacity
+            assert set(disk.slots.slot_of) == set(resident)
+            with monkeypatch.context() as patch:
+                patch.setattr(mx, "gather_qmm", record)
+                out = disk(
+                    x, indices, scores, sorted_indices=True, input_quantized=True
+                )
+                mx.eval(out)
+            traces.append(calls[:])
+            calls.clear()
+            outputs.append(out)
+        finally:
+            plan.close()
+
+    for trace in traces:
+        assert len(trace) == 6
+        for chunk, (begin, end) in enumerate(((0, 33), (33, 64))):
+            expected = (
+                (end - begin, 1, 64),
+                (2, 64, 8),
+                [i / 64 for i in range(begin, end)],
+                [expert - 2 * chunk for expert in ids[begin:end]],
+            )
+            assert trace[3 * chunk : 3 * chunk + 2] == [expected, expected]
+            assert trace[3 * chunk + 2][:2] == expected[:2]
+            assert trace[3 * chunk + 2][3] == expected[3]
+    assert all(
+        mx.array_equal(outputs[0].view(mx.uint8), out.view(mx.uint8)).item()
+        for out in outputs[1:]
+    )
 
 
 def test_read_ahead_folds_into_the_inflight_window(tmp_path, monkeypatch):
@@ -1155,8 +1207,7 @@ def test_admin_validate_offload_mtp_family_gate(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
-def test_resident_first_groups_restore_the_sorted_route_order(tmp_path, seed):
-    """Non-contiguous groups (resident experts first) give every route its own output."""
+def test_sorted_groups_keep_each_routes_expert(tmp_path, seed):
     reference, disk, plan = _synthetic_affine_experts(tmp_path, 0.25)
     rng = np.random.default_rng(seed)
     try:
@@ -1177,8 +1228,10 @@ def test_resident_first_groups_restore_the_sorted_route_order(tmp_path, seed):
                 rtol=0.01,
                 atol=0.002,
             )
-            # Experts resident before the call are never read again by it.
-            assert disk.slots.misses - misses == len(set(ids) - before)
+            experts = sorted(set(ids))
+            first_chunk = set(experts[: disk.slots.floor])
+            expected_misses = len(experts) - len(first_chunk & before)
+            assert disk.slots.misses - misses == expected_misses
             assert disk.slots._ahead == {}
     finally:
         plan.close()

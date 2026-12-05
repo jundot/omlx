@@ -1543,7 +1543,65 @@ def _offloaded_switch(tmp_path, glu, fraction):
     return model.layers[0].experts.switch_glu
 
 
-def test_over_capacity_prefill_runs_resident_experts_first(tmp_path):
+def test_sorted_prefill_gather_is_independent_of_residency(tmp_path, monkeypatch):
+    glu = _make_glu()
+    ids = list(range(12)) * 4 + list(range(8)) * 2
+    indices = mx.array(ids).reshape(1, -1, K)
+    x = mx.broadcast_to(mx.arange(len(ids) // K).reshape(1, -1, 1), (1, 32, D))
+    x = x.astype(mx.bfloat16)
+    calls = []
+    gather = mx.gather_qmm
+
+    def record(x, weight, *args, **kwargs):
+        calls.append(
+            (
+                x.shape,
+                weight.shape,
+                x.reshape(-1, x.shape[-1])[:, 0].tolist(),
+                kwargs["rhs_indices"].reshape(-1).tolist(),
+            )
+        )
+        return gather(x, weight, *args, **kwargs)
+
+    traces, outputs = [], []
+    for capacity, resident in ((16, [10, 11]), (16, [1, 3]), (8, [0, 2])):
+        cold = _offloaded_switch(tmp_path, glu, 0.5)
+        cache = cold.cache
+        cache.release_slots(capacity)
+        cache._ensure_ids(resident)
+        assert cache.capacity == capacity and set(cache.slot_of) == set(resident)
+        with monkeypatch.context() as patch:
+            patch.setattr(mx, "gather_qmm", record)
+            out = cold(x, indices)
+            mx.eval(out)
+        traces.append(calls[:])
+        calls.clear()
+        outputs.append(out)
+
+    order = sorted(range(len(ids)), key=ids.__getitem__)
+    for trace in traces:
+        assert len(trace) == 6
+        for i, (begin, end, padded, first_expert) in enumerate(
+            ((0, 48, 64, 0), (48, 64, 16, 8))
+        ):
+            routes = order[begin:end] + [order[end - 1]] * (padded - (end - begin))
+            expected = (
+                (padded, 1, D),
+                (8, INTER, D // 8),
+                [route // K for route in routes],
+                [ids[route] - first_expert for route in routes],
+            )
+            assert trace[3 * i : 3 * i + 2] == [expected, expected]
+            down = trace[3 * i + 2]
+            assert down[:2] == ((padded, 1, INTER), (8, D, INTER // 8))
+            assert down[3] == expected[3]
+    assert all(
+        mx.array_equal(outputs[0].view(mx.uint8), out.view(mx.uint8)).item()
+        for out in outputs[1:]
+    )
+
+
+def test_over_capacity_prefill_reuses_slots_in_expert_order(tmp_path):
     glu = _make_glu(seed=34, d=256, inter=256, group=64)
     switch = _offloaded_switch(tmp_path, glu, 0.5)
     cache = switch.cache
@@ -1551,11 +1609,10 @@ def test_over_capacity_prefill_runs_resident_experts_first(tmp_path):
     x = mx.random.normal((1, indices.shape[1], 256)).astype(mx.bfloat16)
     first = switch(x, indices)
     mx.eval(first)
-    # High ids stay resident; ascending order would evict them first.
     misses = cache.misses
     second = switch(x, indices)
     mx.eval(second)
-    assert cache.misses - misses == E - cache.capacity
+    assert cache.misses - misses == 24
     assert bool(mx.array_equal(first, second))
 
 
@@ -1575,7 +1632,7 @@ def test_packed_route_chunks_cover_routes_within_capacity():
 
 def test_packed_prefill_chunks_match_whole_expert_chunks(tmp_path, monkeypatch):
     glu = _make_glu(seed=71, d=256, inter=256, group=64)
-    # 32 experts x 10 routes at capacity 16: the chunks split experts 12 and 25.
+    # 32 experts x 10 routes at floor 8: packed chunks split expert runs.
     indices = mx.tile(mx.arange(E), 10).reshape(1, -1, K)
     x = mx.random.normal((1, indices.shape[1], 256)).astype(mx.bfloat16)
     packed = []
@@ -1595,7 +1652,7 @@ def test_packed_prefill_chunks_match_whole_expert_chunks(tmp_path, monkeypatch):
         out = switch(x, indices)
         mx.eval(out)
         outputs.append(out)
-    assert packed == [[(0, 128), (128, 256), (256, 320)]]
+    assert packed == [[(0, 64), (64, 128), (128, 192), (192, 256), (256, 320)]]
     assert bool(mx.array_equal(*outputs))
 
 
