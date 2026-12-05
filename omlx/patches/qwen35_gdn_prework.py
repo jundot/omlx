@@ -77,7 +77,7 @@ _QWEN4_DECODE_QMV = True
 _QWEN4_VERIFY_FUSED = True
 # Rows of a batched one-token decode per step launch, and the widest batch
 # whose projections run per row (bit-identical to each row decoded alone).
-_QWEN4_BATCH_DECODE_MAX_ROWS = 16
+_QWEN4_BATCH_DECODE_MAX_ROWS = 64
 _QWEN4_BATCH_ROW_EXACT_ROWS = 3
 # The verify's rollback records skip the per-step recurrent states (S-1 x 3 MB per
 # layer, written on every verify and read only on a partial accept): a commit
@@ -1164,15 +1164,15 @@ _QWEN4_BATCH_DECODE_STEP_SOURCE = (
     """
     const uint batch_row = threadgroup_position_in_grid.z / uint(HV);
     const uint head_in_row = threadgroup_position_in_grid.z % uint(HV);
-    const auto qkv_row = qkv + batch_row * uint(C);
-    const auto z_row = z + batch_row * uint(HV) * uint(DV);
-    const auto b_row = b_in + batch_row * uint(HV);
-    const auto a_row = a_in + batch_row * uint(HV);
-    const auto conv_state_row = conv_state + batch_row * 3 * uint(C);
-    const auto state_in_row = state_in + batch_row * uint(HV) * uint(DV) * uint(DK);
-    const auto conv_out_row = conv_out + batch_row * 3 * uint(C);
-    const auto state_out_row = state_out + batch_row * uint(HV) * uint(DV) * uint(DK);
-    const auto out_row = out + batch_row * uint(HV) * uint(DV);
+    const auto qkv_row = qkv + ulong(batch_row) * ulong(C);
+    const auto z_row = z + ulong(batch_row) * ulong(HV) * ulong(DV);
+    const auto b_row = b_in + ulong(batch_row) * ulong(HV);
+    const auto a_row = a_in + ulong(batch_row) * ulong(HV);
+    const auto conv_state_row = conv_state + ulong(batch_row) * 3ul * ulong(C);
+    const auto state_in_row = state_in + ulong(batch_row) * ulong(HV) * ulong(DV) * ulong(DK);
+    const auto conv_out_row = conv_out + ulong(batch_row) * 3ul * ulong(C);
+    const auto state_out_row = state_out + ulong(batch_row) * ulong(HV) * ulong(DV) * ulong(DK);
+    const auto out_row = out + ulong(batch_row) * ulong(HV) * ulong(DV);
     {
     const auto qkv = qkv_row;
     const auto z = z_row;
@@ -1820,7 +1820,7 @@ def _qwen4_state_after(
 
 
 def _qwen4_batch_decode_state_eligible(module, inputs, cache, dtype) -> bool:
-    """2..16 one-token ``dtype`` rows against canonical per-row conv and
+    """2..64 one-token ``dtype`` rows against canonical per-row conv and
     recurrent states, outside a speculative transaction."""
     if not (
         isinstance(inputs, mx.array)
