@@ -61678,25 +61678,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Prompts und Vervollständigungen als Span-Attribute aufzeichnen. Standardmäßig aus, damit Nutzertext nicht exportiert wird."
+            "value" : "Prompts und Vervollständigungen in der exportierten Telemetrie aufzeichnen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Record prompts and completions as span attributes. Off by default so user text is not exported."
+            "value" : "Record prompts and completions in the exported telemetry."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Registra prompt e completamenti come attributi di span. Disattivato di default per non esportare il testo utente."
+            "value" : "Registra prompt e completamenti nella telemetria esportata."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将提示和补全记录为跨度属性。默认关闭，避免导出用户文本。"
+            "value" : "将提示和补全记录到导出的遥测数据中。"
           }
         }
       }
@@ -61738,25 +61738,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OpenTelemetry-Spans für jede /v1-Inferenzanfrage an einen OTLP-Collector exportieren."
+            "value" : "Telemetrie an einen OTLP-Endpoint exportieren."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Export OpenTelemetry spans for every /v1 inference request to an OTLP collector."
+            "value" : "Export telemetry to an OTLP endpoint"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esporta gli span OpenTelemetry di ogni richiesta di inferenza /v1 verso un collettore OTLP."
+            "value" : "Esporta la telemetria a un endpoint OTLP."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将每个 /v1 推理请求的 OpenTelemetry 跨度导出到 OTLP 收集器。"
+            "value" : "将遥测数据导出到 OTLP 端点。"
           }
         }
       }
@@ -61798,25 +61798,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Basis-URL des Collectors. Spans gehen an <base>/v1/traces; für einen OTLP/HTTP-Collector http://host:4318 verwenden, für gRPC http://host:4317."
+            "value" : "Beispiel: http://localhost:4318."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Collector base URL. Spans go to <base>/v1/traces, so use http://host:4318 for an OTLP/HTTP collector and http://host:4317 for gRPC."
+            "value" : "Example: http://localhost:4318."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "URL base del collettore. Gli span vanno a <base>/v1/traces; per un collettore OTLP/HTTP usa http://host:4318, per gRPC http://host:4317."
+            "value" : "Esempio: http://localhost:4318."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "收集器基础 URL。跨度会发送到 <base>/v1/traces；OTLP/HTTP 收集器请使用 http://host:4318，gRPC 请使用 http://host:4317。"
+            "value" : "示例：http://localhost:4318。"
           }
         }
       }
@@ -61858,25 +61858,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Zusätzliche OTLP-Anfrageheader als key=value-Paare, durch Kommas getrennt."
+            "value" : "Zusätzliche Header als key=value-Paare, durch Kommas getrennt."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Extra OTLP request headers, as key=value pairs separated by commas."
+            "value" : "Extra headers as key=value pairs, comma-separated."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Header di richiesta OTLP aggiuntivi, come coppie chiave=valore separate da virgole."
+            "value" : "Header aggiuntivi come coppie chiave=valore, separati da virgole."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "额外的 OTLP 请求头，以逗号分隔的 key=value 对表示。"
+            "value" : "额外的请求头，以逗号分隔的 key=value 对。"
           }
         }
       }
@@ -62008,25 +62008,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Anteil der verfolgten Anfragen, 0,0 bis 1,0. 1,0 verfolgt alles."
+            "value" : "Anteil der verfolgten Anfragen, von 0 bis 1."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fraction of requests traced, 0.0 to 1.0. 1.0 traces everything."
+            "value" : "Fraction of requests to trace, from 0 to 1."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Frazione di richieste tracciate, da 0,0 a 1,0. 1,0 traccia tutto."
+            "value" : "Frazione di richieste tracciate, da 0 a 1."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "被跟踪的请求比例，0.0 到 1.0。1.0 跟踪所有请求。"
+            "value" : "要跟踪的请求比例，0 到 1。"
           }
         }
       }
