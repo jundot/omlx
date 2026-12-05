@@ -6,6 +6,7 @@ engine-method span decorator, and the deferred scheduler-phase span emitter.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import json
@@ -652,8 +653,10 @@ def genai_engine_span(
                             finally:
                                 token = _ENGINE_SPAN.set(span)
                                 ctx_token = context_api.attach(ctx)
-                    except GeneratorExit:
-                        # Consumer closed the stream: cleanup ran, the turn is cut.
+                    except (GeneratorExit, asyncio.CancelledError):
+                        # The consumer closed the stream or its task was
+                        # cancelled: the turn is cut; control flow records no
+                        # exception event.
                         span.set_status(Status(StatusCode.ERROR))
                         raise
                     except BaseException as exc:
@@ -682,6 +685,9 @@ def genai_engine_span(
             start = time.perf_counter()
             try:
                 result = await func(self, *args, **kwargs)
+            except asyncio.CancelledError:
+                span.set_status(Status(StatusCode.ERROR))
+                raise
             except BaseException as exc:
                 span.record_exception(exc)
                 span.set_status(Status(StatusCode.ERROR, str(exc)))

@@ -425,6 +425,50 @@ async def test_engine_span_stream_finalized_in_other_context(exporter, tracing_o
 
 
 @pytest.mark.asyncio
+async def test_engine_span_stream_cancellation_records_no_exception(
+    exporter, tracing_on
+):
+    """A cancelled consuming task cuts the turn: the span ends with error
+    status, and CancelledError must not be recorded as an exception event."""
+    import asyncio
+
+    from opentelemetry.trace import StatusCode
+
+    from omlx.tracing import genai_engine_span
+
+    class _Engine:
+        @property
+        def model_name(self):
+            return "fake-model"
+
+        @genai_engine_span("chat", stream=True)
+        async def stream_chat(self, messages, **kwargs):
+            for i in range(50):
+                yield GenerationOutput(
+                    text="tok", prompt_tokens=3, completion_tokens=i + 1
+                )
+                await asyncio.sleep(0)
+
+    engine = _Engine()
+    started = asyncio.Event()
+
+    async def consume():
+        async for _ in engine.stream_chat([{"role": "user", "content": "hi"}]):
+            started.set()
+
+    task = asyncio.create_task(consume())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["chat fake-model"]
+    assert spans[0].status.status_code == StatusCode.ERROR
+    assert [e.name for e in spans[0].events] == []
+
+
+@pytest.mark.asyncio
 async def test_engine_span_stream_full_iteration_ends_ok(exporter, tracing_on):
     from opentelemetry.trace import StatusCode
 
