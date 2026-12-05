@@ -167,14 +167,8 @@ _MLX_LM_NGRAM_QUANT_RE = re.compile(r"\.ngram_embedding\.(\d+)(?=\.|$)")
 
 
 def _remap_mlx_lm_quantization_keys(quantization):
-    """Rename mlx-lm-layout quantization entries to their load-time module paths.
-
-    ``_from_mlx_lm_layout`` moves ``ngram_embedding.<k>`` to
-    ``ngram_embedding.shards.<k>`` and splits ``input_mix_weight_down`` into a
-    truncated part plus ``block_inject_weight``.  A mixed-precision checkpoint's
-    quantization dict still names the pre-rename paths, so the renamed modules
-    fall back to the default bits.
-    """
+    # _from_mlx_lm_layout renamed these paths at load time; a mixed-precision
+    # checkpoint's quantization dict still names the pre-rename paths.
     if not isinstance(quantization, dict):
         return quantization
     remapped = {}
