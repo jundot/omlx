@@ -139,6 +139,13 @@ def _patch_model(model_cls: Any) -> None:
 
 def apply(model: Any) -> bool:
     """Install the drafter hooks on ``model``'s classes. Idempotent."""
+    model_type = getattr(model, "model_type", None) or getattr(
+        getattr(model, "args", None), "model_type", None
+    )
+    if model_type == "gigachat4":
+        from . import gigachat4_dflash
+
+        return gigachat4_dflash.apply(model)
     layers = getattr(getattr(model, "model", None), "layers", None)
     if not layers:
         return False
