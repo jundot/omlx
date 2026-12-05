@@ -31,7 +31,8 @@ from omlx.memory_monitor import (
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
-from omlx.patches import row_exact_qmv
+from omlx.patches import row_exact_gemv, row_exact_qmv
+from omlx.patches.module_cache import stacked_weights
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -51,14 +52,21 @@ from ..qwen3_5 import language as q35_language
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_fast import (
+    _portable_indexer_head_scores,
     batched_causal_block_selection,
+    batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
     contiguous_causal_gathered_qsa_decode,
     decode_block_selection_mask,
+    decode_block_selection_masks_rows,
+    decode_block_selection_scores_masks,
     masked_decode_sdpa,
+    masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
 from . import attn_fused, hc_fused
+
+_ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
 logger = logging.getLogger(__name__)
 
@@ -1739,6 +1747,22 @@ class Qwen4ExpQSAIndexer(nn.Module):
         against the completed-block bank ``[B, blocks, D]`` of ``key_len`` keys."""
 
         batch, _, seq_len, _ = query.shape
+        if (
+            batch == 1
+            and seq_len == 1
+            and past_len == key_len - 1
+            and _indexer_fast_select_allowed(self)
+        ):
+            fused_mask = decode_block_selection_scores_masks(
+                query,
+                pooled_keys,
+                head_dim=self.head_dim,
+                past_len=past_len,
+                compress_ratio=self.compress_ratio,
+                block_topk=self.block_topk,
+            )
+            if fused_mask is not None:
+                return fused_mask.reshape(1, 1, 1, key_len)
         pooled_keys = mx.expand_dims(pooled_keys, axis=1)
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
@@ -1877,6 +1901,17 @@ class Qwen4ExpQSAIndexer(nn.Module):
             use_sparse[None, :, None], selected_tokens | tail, causal
         )
         return selected_tokens[:, None]
+
+
+_ORIGINAL_ALIGNED_ROW_MASK = Qwen4ExpQSAIndexer.aligned_row_mask
+
+
+def _indexer_fast_select_allowed(indexer: Qwen4ExpQSAIndexer) -> bool:
+    return (
+        type(indexer).aligned_row_mask is _ORIGINAL_ALIGNED_ROW_MASK
+        and "aligned_row_mask" not in indexer.__dict__
+        and decode_block_selection_mask is _ORIGINAL_DECODE_SELECT_MASK
+    )
 
 
 class Qwen4ExpAttention(Qwen3_5Attention):
@@ -2217,11 +2252,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     ) -> mx.array:
         """Attend every verify row exactly as its serial decode step would.
 
-        Projections, norms and RoPE are per-row arithmetic already. Each row
-        then appends its own indexer key, pools blocks on the serial schedule
-        and runs the serial arm for its prefix: gathered QSA decode past the
-        block budget, otherwise plain one-row SDPA over the whole prefix
-        (what the official path computes when the indexer selects every block).
+        A row may select only blocks completed at its position. The remaining
+        causal tail is handled by the singleton decode path.
         """
 
         batch, length, _ = x.shape
@@ -2251,25 +2283,46 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             text_position_ids,
         ).transpose(0, 2, 1, 3)
 
+        ratio = self.indexer.compress_ratio
+        grouped_scores = None
+        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
+            cache.update_indexer(raw_index_keys, text_position_ids)
+            bank = cache.pooled_indexer_keys(
+                ratio,
+                self.indexer.k_layernorm,
+                self.indexer._apply_rope,
+                cache_tag=self.indexer,
+            )
+            grouped_scores = _portable_indexer_head_scores(
+                index_queries, bank, self.indexer.head_dim
+            )
+
         outputs = []
         for row in range(length):
             key_tokens = past_len + row + 1
             # A decode step's query is a contiguous [1, H, 1, D] array; the
             # native decode SDPA accepts only that layout.
             row_queries = mx.contiguous(queries[:, :, row : row + 1])
-            cache.update_indexer(
-                raw_index_keys[:, row : row + 1],
-                text_position_ids[..., row : row + 1],
-            )
+            if grouped_scores is None:
+                cache.update_indexer(
+                    raw_index_keys[:, row : row + 1],
+                    text_position_ids[..., row : row + 1],
+                )
             row_keys = keys[..., :key_tokens, :]
             row_values = values[..., :key_tokens, :]
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
-                pooled_index_keys = cache.pooled_indexer_keys(
-                    self.indexer.compress_ratio,
-                    self.indexer.k_layernorm,
-                    self.indexer._apply_rope,
-                    cache_tag=self.indexer,
-                )
+                row_scores = None
+                if grouped_scores is None:
+                    pooled_index_keys = cache.pooled_indexer_keys(
+                        ratio,
+                        self.indexer.k_layernorm,
+                        self.indexer._apply_rope,
+                        cache_tag=self.indexer,
+                    )
+                else:
+                    complete = key_tokens // ratio
+                    pooled_index_keys = bank[:, :complete]
+                    row_scores = grouped_scores[:, row : row + 1, :, :complete]
                 output = contiguous_causal_gathered_qsa_decode(
                     row_queries,
                     row_keys,
@@ -2282,6 +2335,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     indexer_head_dim=self.indexer.head_dim,
                     compress_ratio=self.indexer.compress_ratio,
                     token_budget=self.indexer.token_budget,
+                    head_scores=row_scores,
                 )
             else:
                 output = q35_language.scaled_dot_product_attention(
@@ -2379,15 +2433,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
         cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), index_positions)
         index_queries = indexer._apply_rope(index_queries, index_positions)
-        pooled_keys = mx.expand_dims(
-            cache.pooled_indexer_keys(
-                indexer.compress_ratio,
-                indexer.k_layernorm,
-                indexer._apply_rope,
-                cache_tag=indexer,
-            ),
-            axis=1,
-        ).astype(mx.float32)
+        raw_pooled_keys = cache.pooled_indexer_keys(
+            indexer.compress_ratio,
+            indexer.k_layernorm,
+            indexer._apply_rope,
+            cache_tag=indexer,
+        )
 
         if fused:
             values = v_out.reshape(batch, length, self.num_key_value_heads, -1).transpose(
@@ -2406,34 +2457,99 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
             gate = mx.sigmoid(gate)
 
-        outputs = []
-        for row in range(length):
-            key_tokens = past_len + row + 1
-            blocks = key_tokens // indexer.compress_ratio
-            # A contiguous one-row FP32 query, as the serial step builds it: a
-            # strided row view takes another matmul kernel (other FP32 sums).
-            scores = index_queries[:, :, row : row + 1].astype(mx.float32) @ pooled_keys[
-                :, :, :blocks
-            ].transpose(0, 1, 3, 2)
-            row_mask = indexer.aligned_row_mask(scores, key_tokens)
-            row_queries = queries[:, :, row : row + 1]
-            row_keys = keys[..., :key_tokens, :]
-            row_values = values[..., :key_tokens, :]
-            output = masked_decode_sdpa(
-                row_queries, row_keys, row_values, row_mask, self.scale
+        n_last = past_len + length
+        fast_select = _indexer_fast_select_allowed(indexer)
+        masks_2d = None
+        row_masks = None
+        if fast_select:
+            masks_2d = decode_block_selection_scores_masks(
+                index_queries,
+                raw_pooled_keys,
+                head_dim=indexer.head_dim,
+                past_len=past_len,
+                compress_ratio=indexer.compress_ratio,
+                block_topk=indexer.block_topk,
             )
-            if output is None:
-                output = q35_language.scaled_dot_product_attention(
-                    row_queries,
-                    row_keys,
-                    row_values,
-                    cache=cache,
-                    scale=self.scale,
-                    mask=row_mask,
+            if masks_2d is None and batched_indexer_scores_exact(
+                index_queries.dtype, indexer.n_heads, indexer.head_dim, length
+            ):
+                max_blocks = n_last // indexer.compress_ratio
+                pooled_keys = mx.expand_dims(
+                    raw_pooled_keys[:, :max_blocks], axis=1
+                ).astype(mx.float32)
+                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
+                    0, 1, 3, 2
                 )
-            outputs.append(output)
-        output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
-        output = output.reshape(batch, length, -1) * gate
+                masks_2d = decode_block_selection_masks_rows(
+                    all_scores,
+                    head_dim=indexer.head_dim,
+                    past_len=past_len,
+                    compress_ratio=indexer.compress_ratio,
+                    block_topk=indexer.block_topk,
+                )
+        if masks_2d is None:
+            pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
+            row_masks = []
+            for row in range(length):
+                key_tokens = past_len + row + 1
+                blocks = key_tokens // indexer.compress_ratio
+                # A contiguous one-row FP32 query, as the serial step builds it: a
+                # strided row view takes another matmul kernel (other FP32 sums).
+                scores = index_queries[:, :, row : row + 1].astype(
+                    mx.float32
+                ) @ pooled_keys[:, :, :blocks].transpose(0, 1, 3, 2)
+                row_masks.append(indexer.aligned_row_mask(scores, key_tokens))
+            if all(m.dtype == mx.bool_ and m.shape == (1, 1, 1, past_len + r + 1) for r, m in enumerate(row_masks)):
+                padded = [
+                    mx.pad(m.reshape(-1), [(0, n_last - (past_len + r + 1))])
+                    if past_len + r + 1 < n_last
+                    else m.reshape(-1)
+                    for r, m in enumerate(row_masks)
+                ]
+                masks_2d = mx.stack(padded, axis=0)
+
+        output = (
+            masked_decode_sdpa_rows(
+                queries,
+                keys[..., :n_last, :],
+                values[..., :n_last, :],
+                masks_2d,
+                gate,
+                self.scale,
+                past_len,
+            )
+            if masks_2d is not None
+            else None
+        )
+        if output is None:
+            outputs = []
+            for row in range(length):
+                key_tokens = past_len + row + 1
+                row_mask = (
+                    row_masks[row]
+                    if row_masks is not None
+                    else masks_2d[row : row + 1, :key_tokens].reshape(
+                        1, 1, 1, key_tokens
+                    )
+                )
+                row_queries = queries[:, :, row : row + 1]
+                row_keys = keys[..., :key_tokens, :]
+                row_values = values[..., :key_tokens, :]
+                row_out = masked_decode_sdpa(
+                    row_queries, row_keys, row_values, row_mask, self.scale
+                )
+                if row_out is None:
+                    row_out = q35_language.scaled_dot_product_attention(
+                        row_queries,
+                        row_keys,
+                        row_values,
+                        cache=cache,
+                        scale=self.scale,
+                        mask=row_mask,
+                    )
+                outputs.append(row_out)
+            output = mx.concatenate(outputs, axis=2).transpose(0, 2, 1, 3)
+            output = output.reshape(batch, length, -1) * gate
         if fused:
             return self._fused_output(output, length)
         return _VERIFIER._linear(self.o_proj, output)
@@ -2777,7 +2893,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if not (dense or rows == 1):
             return 0
         if (
-            dense
+            not self._dense_sdpa_gate_ready(x, position_ids)
+            or dense
             and attn_fused.row_plan(past + 1, past + rows) is None
             or not self._fused_projections_ready(x, position_ids)
         ):
@@ -2880,32 +2997,52 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             rope_scale=rotary.attention_scaling,
         )
 
+    def _dense_sdpa_gate_ready(self, x: mx.array, position_ids: Optional[mx.array]) -> bool:
+        rotary = self.rotary_emb
+        return attn_fused.ready(
+            x.dtype,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+            rotary.dim,
+            3 if position_ids is None else position_ids.ndim,
+        )
+
     def _fused_projections_ready(self, x: mx.array, position_ids: Optional[mx.array]) -> bool:
         """Whether ``_fused_prologue`` runs these rows: the grouped projection
-        launch takes the four projections and the kernels this layout."""
-        rotary = self.rotary_emb
+        launch takes the four projections and ``prep_qk`` this layout."""
+        projs = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+        if not (
+            position_ids is None
+            or tuple(position_ids.shape) in ((1, x.shape[1]), (3, 1, x.shape[1]))
+        ):
+            return False
+        if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
+            return False
+        if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
+            return (
+                row_exact_qmv._group_plan(
+                    projs,
+                    x,
+                    x.shape[0] * x.shape[1],
+                    _fused_tile(x.shape[0] * x.shape[1]),
+                )
+                is not None
+            )
+        k = int(x.shape[-1])
         return (
-            self._prep_ready(x, 3 if position_ids is None else position_ids.ndim)
-            and attn_fused.ready(
-                x.dtype,
-                self.num_attention_heads,
-                self.num_key_value_heads,
-                self.head_dim,
-                rotary.dim,
-                3 if position_ids is None else position_ids.ndim,
-            )
-            # The grouped launch reads quantized weights; dense projections keep the MLX ops.
+            x.dtype in (mx.bfloat16, mx.float16)
+            and k >= 128
+            and k % 128 == 0
+            and mx.default_device() == mx.gpu
             and all(
-                isinstance(proj, nn.QuantizedLinear)
-                for proj in (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+                type(proj) is nn.Linear
+                and proj.weight.dtype == x.dtype
+                and "bias" not in proj
+                and 4 <= int(proj.weight.shape[0])
+                and k < 16 * int(proj.weight.shape[0])
+                for proj in projs
             )
-            and row_exact_qmv._group_plan(
-                (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj),
-                x,
-                x.shape[0] * x.shape[1],
-                _fused_tile(x.shape[0] * x.shape[1]),
-            )
-            is not None
         )
 
     def _fused_prologue(self, x: mx.array, past: int, position_ids: Optional[mx.array]):
@@ -2914,11 +3051,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         index_positions)``, each value as the MLX ops compute it."""
         rows = x.shape[1]
         indexer = self.indexer
-        q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
-            (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj),
-            x,
-            *_fused_tile(rows),
-        )
+        projs = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
+        if isinstance(self.q_proj, nn.QuantizedLinear):
+            q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
+                projs,
+                x,
+                *_fused_tile(rows),
+            )
+        else:
+            weights, splits = stacked_weights(projs, "_omlx_fused_dense_qkv_index")
+            projected = row_exact_gemv.linear(weights, x) if rows > 1 else None
+            if projected is None:
+                projected = mx.matmul(x, weights.swapaxes(-1, -2))
+            q_out, k_out, v_out, index_out = mx.split(projected, splits, axis=-1)
         if position_ids is None:
             # What the indexer and _prepare_projected_qkv build.
             index_positions = indexer._default_position_ids(1, past, rows)
@@ -2933,11 +3078,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
     def _fused_output(self, output: mx.array, rows: int) -> mx.array:
         """``o_proj`` of the gated rows in one launch (each row's one-row bits)."""
-        projected = row_exact_qmv.quantized_linears_tiled(
-            (self.o_proj,), output, *_fused_tile(rows)
-        )
-        if projected is not None:
-            return projected[0]
+        if isinstance(self.o_proj, nn.QuantizedLinear):
+            projected = row_exact_qmv.quantized_linears_tiled(
+                (self.o_proj,), output, *_fused_tile(rows)
+            )
+            if projected is not None:
+                return projected[0]
         return self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
 
     def _fused_forward(
@@ -3057,6 +3203,12 @@ class Qwen4ExpGatedResidual(nn.Module):
                 fused = hc_fused.fused_forward(self, hyper_input, write)
             elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
                 fused = hc_fused.prefill_forward(self, hyper_input, write)
+            elif hc_fused.write_enabled() and hc_fused.dense_compatible(
+                self, hyper_input
+            ):
+                fused = hc_fused.dense_forward(
+                    self, hyper_input, write, target_verify=target_verify
+                )
             if fused is not None:
                 return fused
             hyper_input = _hc_write(hyper_input, *write)
@@ -3068,6 +3220,12 @@ class Qwen4ExpGatedResidual(nn.Module):
                 return fused
         if not target_verify and hc_fused.prefill_compatible(self, hyper_input):
             fused = hc_fused.prefill_forward(self, hyper_input)
+            if fused is not None:
+                return fused
+        if hc_fused.dense_compatible(self, hyper_input):
+            fused = hc_fused.dense_forward(
+                self, hyper_input, target_verify=target_verify
+            )
             if fused is not None:
                 return fused
         compiled_forward = getattr(self, "_compiled_forward", None)
@@ -3088,7 +3246,7 @@ class Qwen4ExpGatedResidual(nn.Module):
         if (
             getattr(self, "_omlx_exact_hybrid_projection", False)
             and not target_verify
-            and hyper_input.shape == (1, 1, 10240)
+            and hyper_input.shape == (1, 1, self.hc_count * self.hidden_size)
             and hyper_input.dtype == self.hc_norm.weight.dtype
             and not get_mtp_runtime().enabled
         ):
@@ -3215,11 +3373,7 @@ def _can_fuse_hyper_connection(module: Qwen4ExpGatedResidual) -> bool:
 
 
 def _can_prepare_exact_hybrid(module: Qwen4ExpGatedResidual) -> bool:
-    if not (
-        module.hc_count == 4
-        and module.hidden_size == 2560
-        and module.hc_lowrank == 320
-    ):
+    if module.hc_count != 4:
         return False
     from .hc_projection import compatible_projections
 
@@ -3589,17 +3743,13 @@ class DiskBackedShardedEmbedding(nn.Module):
         self,
         model_path: str | Path,
         prefix: str,
-        num_embeddings: int,
+        shard_sizes: tuple[int, ...],
         dims: int,
-        num_shards: int,
     ):
         _ple_require_owner()
         super().__init__()
         self._owner_pid = os.getpid()
-        base, remainder = divmod(num_embeddings, num_shards)
-        self.shard_sizes = tuple(
-            base + (1 if index < remainder else 0) for index in range(num_shards)
-        )
+        self.shard_sizes = shard_sizes
         offsets = [0]
         for size in self.shard_sizes:
             offsets.append(offsets[-1] + size)
@@ -3625,14 +3775,7 @@ class DiskBackedShardedEmbedding(nn.Module):
 
         register_ple_resource(self, priority=1)
         model_path = Path(model_path)
-        index_path = model_path / "model.safetensors.index.json"
-        if index_path.is_file():
-            weight_map = json.loads(index_path.read_text()).get("weight_map", {})
-        else:
-            # A checkpoint saved as one model.safetensors has no index.
-            reader = _SafeTensorMMap(model_path / "model.safetensors")
-            self._readers[reader.path.name] = reader
-            weight_map = dict.fromkeys(reader._header, reader.path.name)
+        weight_map = _ple_weight_map(model_path)
 
         def register_reader(key: str) -> _SafeTensorMMap:
             filename = weight_map[key]
@@ -3648,12 +3791,14 @@ class DiskBackedShardedEmbedding(nn.Module):
             runtime_prefix = (
                 "language_model.model." + runtime_prefix[len("model.language_model.") :]
             )
+        mlx_lm_prefix = prefix.replace("model.language_model.", "model.", 1)
         for shard_index, shard_size in enumerate(self.shard_sizes):
             bases = (
                 f"{prefix}.shard_{shard_index}",
                 f"{prefix}.shards.{shard_index}",
                 f"{runtime_prefix}.shard_{shard_index}",
                 f"{runtime_prefix}.shards.{shard_index}",
+                f"{mlx_lm_prefix}.{shard_index}",
             )
             base = next(
                 (
@@ -4002,6 +4147,39 @@ def _shard_gather_kernel(window: int):
     return kernel
 
 
+_DENSE_SHARD_GATHER_KERNELS: dict[int, Any] = {}
+
+
+def _dense_shard_gather_kernel(window: int):
+    kernel = _DENSE_SHARD_GATHER_KERNELS.get(window)
+    if kernel is None:
+        select = "\n".join(
+            f"        {'if' if k == 0 else 'else if'} "
+            f"({f'row < offsets[{k + 1}]' if k < window - 1 else 'true'}) "
+            f"{{ w = w{k}; local = row - offsets[{k}]; }}"
+            for k in range(window)
+        )
+        source = f"""
+        uint n = thread_position_in_grid.x;
+        int64_t row = idx[n];
+        const device T* w;
+        int64_t local;
+{select}
+        for (int j = 0; j < DIMS; ++j) {{
+            out[n * DIMS + j] = w[local * DIMS + j];
+        }}
+"""
+        names = [f"w{k}" for k in range(window)]
+        kernel = mx.fast.metal_kernel(
+            name=f"omlx_qwen4_ple_dense_shard_gather_{window}",
+            input_names=["idx", "offsets", *names],
+            output_names=["out"],
+            source=source,
+        )
+        _DENSE_SHARD_GATHER_KERNELS[window] = kernel
+    return kernel
+
+
 def _buffer_address(a: mx.array) -> int:
     return np.frombuffer(memoryview(a), dtype=np.uint8).ctypes.data
 
@@ -4024,17 +4202,40 @@ def _bound_rows(a: mx.array) -> mx.array:
     return a
 
 
+def even_shard_sizes(num_embeddings: int, num_shards: int) -> tuple[int, ...]:
+    if num_shards <= 0 or num_shards > num_embeddings:
+        raise ValueError("num_shards must be in [1, num_embeddings]")
+    base, remainder = divmod(num_embeddings, num_shards)
+    return tuple(base + (1 if index < remainder else 0) for index in range(num_shards))
+
+
+def _ple_weight_map(model_path: Path) -> dict[str, str]:
+    index_path = model_path / "model.safetensors.index.json"
+    if index_path.is_file():
+        return json.loads(index_path.read_text()).get("weight_map", {})
+    weight_map = {}
+    for path in sorted(model_path.glob("*.safetensors")):
+        with path.open("rb") as handle:
+            header_size = struct.unpack("<Q", handle.read(8))[0]
+            weight_map.update(dict.fromkeys(json.loads(handle.read(header_size)), path.name))
+    return weight_map
+
+
+def _ngram_tables_per_head(layer_idx: int) -> bool:
+    """Whether the bound checkpoint stores one n-gram table per head, as
+    mlx-lm's Qwen4 conversion does, instead of the padded 128-way split."""
+    if _PLE_RUNTIME_MODEL_PATH is None:
+        return False
+    key = f"model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding.0.weight"
+    return key in _ple_weight_map(_PLE_RUNTIME_MODEL_PATH)
+
+
 class ShardedEmbedding(nn.Module):
     """Embedding kept in checkpoint-sized row shards to avoid a 100 GB join."""
 
-    def __init__(self, num_embeddings: int, dims: int, num_shards: int):
+    def __init__(self, shard_sizes: tuple[int, ...], dims: int):
         super().__init__()
-        if num_shards <= 0 or num_shards > num_embeddings:
-            raise ValueError("num_shards must be in [1, num_embeddings]")
-        base, remainder = divmod(num_embeddings, num_shards)
-        self.shard_sizes = tuple(
-            base + (1 if index < remainder else 0) for index in range(num_shards)
-        )
+        self.shard_sizes = shard_sizes
         self.shards = [nn.Embedding(size, dims) for size in self.shard_sizes]
         # Official FP8 checkpoints keep one shared scale for every PLE shard.
         # Decode only the selected rows so the 100 GB table stays compact.
@@ -4100,8 +4301,12 @@ class ShardedEmbedding(nn.Module):
 
         layout = getattr(self, "_window_layout", None)
         if layout is None:
-            layout = self._window_layout = self._uniform_affine_layout()
+            layout = self._uniform_affine_layout()
+            if not layout:
+                layout = self._uniform_dense_layout()
+            self._window_layout = layout
             self._window_offsets = {}
+            self._bound_shards = {}
         if (
             not layout
             or not indices.size
@@ -4117,35 +4322,36 @@ class ShardedEmbedding(nn.Module):
                 return None
             windows.append((start, stop))
 
-        words, groups = layout
-        first = self.shards[0]
         rows = indices.size // len(column_ranges)
         columns = mx.contiguous(
             indices.reshape(rows, len(column_ranges)).astype(mx.int64).T
         )
-        offset_arrays = self._window_offsets
-        # Shard index -> (weight, then the weight, scales and biases views the
-        # launches bind); a replaced shard is bound anew.
-        bound = getattr(self, "_bound_shards", None)
-        if bound is None:
-            bound = self._bound_shards = {}
+        if layout[0] == "dense":
+            weight_dtype = layout[1]
+            gathered_cols = []
+            for column, (start, stop) in enumerate(windows):
+                views, offsets = self._window_operands(start, stop, ("weight",))
+                gathered = _dense_shard_gather_kernel(stop - start)(
+                    inputs=[columns[column], offsets, *(view[0] for view in views)],
+                    template=[("T", weight_dtype), ("DIMS", self.dims)],
+                    grid=(rows, 1, 1),
+                    threadgroup=(min(rows, 64), 1, 1),
+                    output_shapes=[(rows, self.dims)],
+                    output_dtypes=[weight_dtype],
+                )[0]
+                gathered_cols.append(gathered)
+            values = mx.stack(gathered_cols, axis=1)
+            if weight_dtype == mx.uint8:
+                values = mx.from_fp8(values, dtype=mx.bfloat16)
+            return values.reshape(*indices.shape, self.dims)
+
+        words, groups = layout
+        first = self.shards[0]
         packed, scales, biases = [], [], []
         for column, (start, stop) in enumerate(windows):
-            views = []
-            for index in range(start, stop):
-                shard = self.shards[index]
-                entry = bound.get(index)
-                if entry is None or entry[0] is not shard.weight:
-                    entry = bound[index] = (
-                        shard.weight,
-                        *(_bound_rows(a) for a in (shard.weight, shard.scales, shard.biases)),
-                    )
-                views.append(entry[1:])
-            offsets = offset_arrays.get((start, stop))
-            if offsets is None:
-                offsets = offset_arrays[start, stop] = mx.array(
-                    self.shard_offsets[start : stop + 1], dtype=mx.int64
-                )
+            views, offsets = self._window_operands(
+                start, stop, ("weight", "scales", "biases")
+            )
             gathered = _shard_gather_kernel(stop - start)(
                 inputs=[
                     columns[column],
@@ -4177,6 +4383,25 @@ class ShardedEmbedding(nn.Module):
         )
         return values.reshape(*indices.shape, self.dims)
 
+    def _window_operands(self, start: int, stop: int, names: tuple[str, ...]):
+        bound = self._bound_shards
+        views = []
+        for index in range(start, stop):
+            shard = self.shards[index]
+            entry = bound.get(index)
+            if entry is None or entry[0] is not shard.weight:
+                entry = bound[index] = (
+                    shard.weight,
+                    *(_bound_rows(getattr(shard, name)) for name in names),
+                )
+            views.append(entry[1:])
+        offsets = self._window_offsets.get((start, stop))
+        if offsets is None:
+            offsets = self._window_offsets[start, stop] = mx.array(
+                self.shard_offsets[start : stop + 1], dtype=mx.int64
+            )
+        return views, offsets
+
     def _uniform_affine_layout(self) -> tuple[int, int] | bool:
         """(packed words, groups) per row when every shard is an affine
         QuantizedEmbedding of one layout, else False."""
@@ -4204,6 +4429,23 @@ class ShardedEmbedding(nn.Module):
             ):
                 return False
         return words, groups
+
+    def _uniform_dense_layout(self) -> tuple[str, mx.Dtype] | bool:
+        shards = self.shards
+        if not shards or not all(type(shard) is nn.Embedding for shard in shards):
+            return False
+        first = shards[0]
+        dtype = first.weight.dtype
+        if dtype not in (mx.bfloat16, mx.float16, mx.float32, mx.uint8):
+            return False
+        for shard in shards:
+            if (
+                shard.weight.ndim != 2
+                or shard.weight.shape[1] != self.dims
+                or shard.weight.dtype != dtype
+            ):
+                return False
+        return ("dense", dtype)
 
     def fuse_quantized_shards(
         self, load_sources: Callable[[], list | None] | None = None
@@ -4297,7 +4539,7 @@ def _droppable_ple_shards(layer_idx: int) -> list | None:
         return None
     key_re = re.compile(
         rf"layers\.{layer_idx}\.ple\.ple_embedding\.ngram_embedding"
-        r"\.shards?[._](\d+)\.(weight|scales|biases)$"
+        r"\.(?:shards?[._])?(\d+)\.(weight|scales|biases)$"
     )
     files, shards = {}, {}
     for key, filename in json.loads(index.read_text())["weight_map"].items():
@@ -4390,13 +4632,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             (offset, offset + size)
             for offset, size in zip(head_offsets, head_vocab_sizes)
         )
-        divisor = config.make_ngram_vocab_size_divisible_by
-        padded_vocab_size = math.ceil(total_vocab_size / divisor) * divisor
-        embedding_args = (
-            padded_vocab_size,
-            embedding_dim // self.ngram_heads,
-            config.split_ngram_parts,
-        )
+        if _ngram_tables_per_head(layer_idx):
+            shard_sizes = tuple(head_vocab_sizes)
+        else:
+            divisor = config.make_ngram_vocab_size_divisible_by
+            padded_vocab_size = math.ceil(total_vocab_size / divisor) * divisor
+            shard_sizes = even_shard_sizes(padded_vocab_size, config.split_ngram_parts)
+        embedding_args = (shard_sizes, embedding_dim // self.ngram_heads)
         if _PLE_RUNTIME_MODE == "mmap":
             if _PLE_RUNTIME_MODEL_PATH is None:
                 raise RuntimeError("SSD-backed PLE has no configured model path")
@@ -5042,6 +5284,26 @@ class LanguageModel(Qwen3_5LanguageModel):
         self._rope_deltas = None
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+
+    def get_rope_index(
+        self, input_ids, image_grid_thw=None, video_grid_thw=None, attention_mask=None
+    ):
+        # mlx-vlm: reads vision_config.spatial_merge_size before checking for media.
+        if self.config.vision_config is not None:
+            return super().get_rope_index(
+                input_ids, image_grid_thw, video_grid_thw, attention_mask
+            )
+        batch, length = input_ids.shape
+        if attention_mask is None:
+            positions = mx.broadcast_to(mx.arange(length)[None], (batch, length))
+            return positions, mx.zeros((batch, 1), dtype=input_ids.dtype)
+        positions = mx.cumsum(attention_mask.astype(mx.int64), axis=-1) - 1
+        deltas = (
+            positions.max(axis=-1, keepdims=True)
+            + 1
+            - attention_mask.sum(axis=-1, keepdims=True)
+        )
+        return mx.where(attention_mask == 0, mx.ones_like(positions), positions), deltas
 
     def bind_mtp_owner(self, owner) -> None:
         """Reference a root-level Lightning MTP head without double registration."""

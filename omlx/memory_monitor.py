@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from omlx.cache.paged_cache import PagedCacheManager
 
 from omlx.exceptions import PrefillMemoryExceededError, describe_ceiling_binding
+from omlx.model_settings import is_qwen4_exp_model_type
 from omlx.patches.deepseek_v4.indexer_dispatch import (
     native_indexer_available,
     native_indexer_eligible,
@@ -1971,7 +1972,7 @@ def make_prefill_memory_profile(
     model_type = str(_cfg_get(config, "model_type", "") or "")
     if model_type == "ernie5_5_moe":
         return _Ernie55PrefillMemoryProfile(config, float(compute_dtype_size))
-    if model_type.startswith("qwen4_exp"):
+    if is_qwen4_exp_model_type(model_type):
         return _make_qwen4_exp_prefill_memory_profile(
             config, compute_dtype_size=compute_dtype_size
         )
@@ -2132,7 +2133,7 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     dtype_size: float,
 ) -> float | None:
     """Price Qwen4 QSA K/V plus its raw index keys and MRoPE positions."""
-    if not str(_cfg_get(config, "model_type", "")).startswith("qwen4_exp"):
+    if not is_qwen4_exp_model_type(_cfg_get(config, "model_type", "")):
         return None
     if cache_list is None:
         return None

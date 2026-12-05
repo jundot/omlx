@@ -93,6 +93,7 @@ class QuantTask:
     mtp_assistant_model_path: str = ""
     preserve_ngram_table: bool = False
     hadamard: bool = False
+    trust_remote_code: bool = False
 
     @property
     def variant(self) -> str:
@@ -335,6 +336,7 @@ class OQManager:
         mtp_assistant_model_path: str = "",
         preserve_ngram_table: bool = False,
         hadamard: bool = False,
+        trust_remote_code: bool = False,
     ) -> QuantTask:
         """Start a quantization job.
 
@@ -511,6 +513,7 @@ class OQManager:
             mtp_assistant_model_path=mtp_assistant_model_path,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
+            trust_remote_code=trust_remote_code,
         )
         self._tasks[task_id] = task
 
@@ -684,6 +687,7 @@ class OQManager:
                     task.dtype,
                     task.preserve_mtp,
                     task.auto_proxy_sensitivity,
+                    trust_remote_code=task.trust_remote_code,
                     enhanced=task.enhanced,
                     imatrix_cache_path=task.imatrix_cache_path,
                     imatrix_reuse_cache=task.imatrix_reuse_cache,

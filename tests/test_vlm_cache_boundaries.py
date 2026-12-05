@@ -21,6 +21,7 @@ def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_
         len(messages)
     )
     engine._vlm_model = MagicMock()
+    engine._vlm_model.__contains__.return_value = True
     engine._vlm_model.config.model_type = model_type
     engine._vlm_model.config.image_token_id = 99
     engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(

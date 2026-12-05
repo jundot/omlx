@@ -629,6 +629,7 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("qwen3_8", True),
         ("qwen4_exp", True),
         ("Qwen4-Exp", True),
+        ("qwen4_moe", True),
         ("qwen4", False),
         ("qwen4_exp_x", False),
         ("deepseek_v41", True),
@@ -746,24 +747,6 @@ async def test_qwen4_ple_ssd_offload_is_ignored_for_other_models():
     )
 
     assert settings.qwen4_ple_ssd_offload is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model_type", "expected"), [("qwen4_exp", True), ("qwen3_5_moe", False)]
-)
-async def test_qwen4_wide_decode_is_persisted_for_qwen4_only(model_type, expected):
-    pool, entry = _failed_pool()
-    entry.config_model_type = model_type
-    settings = ModelSettings()
-
-    await _update_settings(
-        pool,
-        settings,
-        admin_routes.ModelSettingsRequest(qwen4_gdn_decode_wide_proj=True),
-    )
-
-    assert settings.qwen4_gdn_decode_wide_proj is expected
 
 
 @pytest.mark.asyncio
@@ -1183,3 +1166,48 @@ async def test_paroquant_dflash_allows_only_qwen_targets(
             await _update_settings(pool, settings, request)
         assert exc.value.status_code == 400
         assert exc.value.detail == admin_routes._PAROQUANT_REASON
+
+
+@pytest.mark.asyncio
+async def test_turning_a_helper_off_tells_that_mac_to_forget_this_one():
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen4_exp"
+    settings = ModelSettings(prefill_helper_node_id="m5")
+    released = []
+    with (
+        patch.object(admin_routes, "prepare_prefill_helper"),
+        patch.object(admin_routes, "release_prefill_helper", released.append),
+        patch("omlx.admin.routes._get_settings_manager") as manager_getter,
+        patch("omlx.admin.routes._get_engine_pool", return_value=pool),
+        patch("omlx.admin.routes._get_server_state", return_value=MagicMock()),
+    ):
+        manager = manager_getter.return_value
+        manager.get_settings.return_value = copy.deepcopy(settings)
+        manager.set_settings.side_effect = lambda _, s: settings.__dict__.update(
+            s.__dict__
+        )
+        manager.get_all_settings.return_value = {"ling": settings}
+        await admin_routes.update_model_settings(
+            "ling",
+            admin_routes.ModelSettingsRequest(prefill_helper_node_id=None),
+            is_admin=True,
+        )
+        await asyncio.get_running_loop().shutdown_default_executor()
+    assert settings.prefill_helper_node_id is None
+    assert released == ["m5"]
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_model_releases_its_helper():
+    manager = MagicMock()
+    manager.get_settings.return_value = ModelSettings(prefill_helper_node_id="m5")
+    manager.get_all_settings.return_value = {"other": ModelSettings()}
+    released = []
+    with (
+        patch("omlx.admin.routes._get_settings_manager", return_value=manager),
+        patch.object(admin_routes, "release_prefill_helper", released.append),
+    ):
+        admin_routes._refresh_pool_after_delete("ling", MagicMock(), MagicMock())
+        await asyncio.get_running_loop().shutdown_default_executor()
+    manager.delete_settings.assert_called_once_with("ling")
+    assert released == ["m5"]

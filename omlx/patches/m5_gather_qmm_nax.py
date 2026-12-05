@@ -1178,7 +1178,9 @@ _FP_SOURCE = _mm_source(*_FP_MM_Q, mapped=False)
 _AFFINE_MAP_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=True)
 _FP_MAP_SOURCE = _mm_source(*_FP_MM_Q, mapped=True)
 
-_FP8_SOURCE = _mm_source("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};", False)
+_FP8_MM_Q = ("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};")
+_FP8_SOURCE = _mm_source(*_FP8_MM_Q, mapped=False)
+_FP8_MAP_SOURCE = _mm_source(*_FP8_MM_Q, mapped=True)
 
 _ROW_SOURCE = _mm_source(
     "using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};", False
@@ -1325,8 +1327,10 @@ _AFFINE_Q = (
 _FP_Q = ("using Q = omlx_gqmm::Fp4Q<GS>;", "Q q{scales};")
 _AFFINE_ACT_SOURCE = _act_source(*_AFFINE_Q, mapped=False)
 _FP_ACT_SOURCE = _act_source(*_FP_Q, mapped=False)
+_FP8_ACT_SOURCE = _act_source(*_FP8_MM_Q, mapped=False)
 _AFFINE_ACT_MAP_SOURCE = _act_source(*_AFFINE_Q, mapped=True)
 _FP_ACT_MAP_SOURCE = _act_source(*_FP_Q, mapped=True)
+_FP8_ACT_MAP_SOURCE = _act_source(*_FP8_MM_Q, mapped=True)
 _FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, oai=True)
 _FP_OAI_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, oai=True)
 
@@ -1423,16 +1427,19 @@ def _get_act_kernel(kind: str):
         source = {
             "affine_act": _AFFINE_ACT_SOURCE,
             "fp_act": _FP_ACT_SOURCE,
+            "fp8_act": _FP8_ACT_SOURCE,
             "fp_oai": _FP_OAI_SOURCE,
             "affine_act_map": _AFFINE_ACT_MAP_SOURCE,
             "affine_split_act_map": _AFFINE_SPLIT_ACT,
             "fp_act_map": _FP_ACT_MAP_SOURCE,
+            "fp8_act_map": _FP8_ACT_MAP_SOURCE,
             "fp_oai_map": _FP_OAI_MAP_SOURCE,
         }[kind]
         name = {
             "affine_act": "omlx_gqmm_affine_swiglu",
             "affine_split_act": "omlx_gqmm_affine_split_swiglu",
             "fp_act": "omlx_gqmm_mxfp4_swiglu",
+            "fp8_act": "omlx_gqmm_mxfp8_swiglu",
             "fp_oai": "omlx_gqmm_fp4_swiglu_oai",
         }[family]
         kernel = mx.fast.metal_kernel(
@@ -1487,6 +1494,7 @@ def _get_kernel(kind: str):
                 "fp": ("omlx_gqmm_mxfp4_v2", _FP_SOURCE),
                 "fp_map": ("omlx_gqmm_mxfp4_v2_map", _FP_MAP_SOURCE),
                 "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
+                "fp8_map": ("omlx_gqmm_mxfp8_map", _FP8_MAP_SOURCE),
                 "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
             }[kind]
             kernel = mx.fast.metal_kernel(
@@ -1630,7 +1638,7 @@ def _launch(
 ):
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
-    if row_map is not None and not epi and kind not in ("affine", "fp"):
+    if row_map is not None and not epi and kind not in ("affine", "fp", "fp8"):
         return None
     if epi:
         if mode == "affine" and up is not None:
@@ -2132,7 +2140,7 @@ def sorted_gather_qmm_swiglu(
     not verified; the caller then
     keeps the unfused path (materialising ``x[row_map]``).
     """
-    if mode == "mxfp8" or not supports(
+    if not supports(
         x, w, scales, biases, indices, group_size, bits, mode, row_map
     ):
         return None
