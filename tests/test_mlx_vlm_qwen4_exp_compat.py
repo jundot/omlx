@@ -1047,6 +1047,49 @@ def test_qwen4_quantization_sanitize_keeps_mmap_ple_shards(tmp_path):
     assert sanitized_key.removesuffix(".weight") + ".biases" in sanitized
 
 
+def test_qwen4_mlx_lm_quantization_keys_remap_to_runtime_paths():
+    from mlx_vlm.models import qwen4_exp
+
+    config = _tiny_config()
+    config.quantization = {
+        "group_size": 64,
+        "bits": 4,
+        "model.layers.1.ple.ple_embedding.ngram_embedding.2": {"bits": 6},
+        "model.layers.1.attn_hyper_connection.input_mix_weight_down": {
+            "bits": 8
+        },
+        "language_model.model.layers.0.self_attn.q_proj": {"bits": 8},
+    }
+    config.quantization_config = None
+    config.__post_init__()
+
+    quantization = config.quantization
+    assert (
+        quantization["model.layers.1.ple.ple_embedding.ngram_embedding.shards.2"]
+        == {"bits": 6}
+    )
+    assert quantization[
+        "model.layers.1.attn_hyper_connection.input_mix_weight_down"
+    ] == {"bits": 8}
+    assert quantization[
+        "model.layers.1.attn_hyper_connection.block_inject_weight"
+    ] == {"bits": 8}
+    assert (
+        quantization["language_model.model.layers.0.self_attn.q_proj"]
+        == {"bits": 8}
+    )
+    assert config.quantization_config is None
+
+    config.quantization_config = dict(config.quantization)
+    config.__post_init__()
+    assert (
+        config.quantization_config[
+            "model.layers.1.ple.ple_embedding.ngram_embedding.shards.2"
+        ]
+        == {"bits": 6}
+    )
+
+
 def test_qwen4_exp_tiny_text_prefill_and_decode():
     from mlx_vlm.models.qwen4_exp.language import LanguageModel
 
