@@ -99,4 +99,28 @@ def stacked_weights(
     return stacked, offsets
 
 
-__all__ = ["cached_per_module", "stacked_weights"]
+def quantized_row_slice(proj: nn.QuantizedLinear, start: int, end: int | None):
+    """A QuantizedLinear over output rows ``[start:end]`` of ``proj``.
+
+    Calling it rather than ``quantized_matmul`` lets the row-exact verify
+    patch of ``QuantizedLinear`` serve the slice. Cached per weight arrays.
+    """
+    source = (proj.weight, proj.scales, proj.get("biases"))
+    cache = proj.__dict__.get("_omlx_row_slices")
+    if cache is None or any(a is not b for a, b in zip(cache[0], source)):
+        cache = (source, {})
+        object.__setattr__(proj, "_omlx_row_slices", cache)
+    sub = cache[1].get((start, end))
+    if sub is None:
+        sub = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+        nn.Module.__init__(sub)
+        sub.group_size, sub.bits, sub.mode = proj.group_size, proj.bits, proj.mode
+        sub.weight = proj.weight[start:end]
+        sub.scales = proj.scales[start:end]
+        if proj.get("biases") is not None:
+            sub.biases = proj.biases[start:end]
+        cache[1][(start, end)] = sub
+    return sub
+
+
+__all__ = ["cached_per_module", "quantized_row_slice", "stacked_weights"]

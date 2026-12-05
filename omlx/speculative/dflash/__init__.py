@@ -20,6 +20,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -41,12 +42,27 @@ logger = logging.getLogger(__name__)
 _FP16_MAX = 65504.0
 
 
+_qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
 _upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 
 
 def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
     dflash = params.get("dflash_config") or {}
     ids = dflash.get("target_layer_ids") or params.get("target_layer_ids")
+    depth = _qwen4_target_depth.get()
+    if depth is not None:
+        if params.get("num_target_layers") is None:
+            params = {**params, "num_target_layers": depth}
+        if params.get("is_causal"):
+            # mlx-vlm's standalone drafter rejects causal blocks. oMLX supplies
+            # its own causal sliding-window attention in DFlashDrafter.
+            if set(params.get("layer_types") or ()) != {"sliding_attention"}:
+                raise ValueError(
+                    "Qwen4 causal DFlash2 requires sliding attention in every layer"
+                )
+            config = _upstream_dflash2_from_dict(cls, {**params, "is_causal": False})
+            config.is_causal = True
+            return config
     if "num_target_layers" not in params and ids:
         params = {**params, "num_target_layers": max(ids) + 1}
     return _upstream_dflash2_from_dict(cls, params)
@@ -262,7 +278,17 @@ def load_dflash_drafter(
         assert local is not None and config is not None
         model, valid_vocab_size = _load_inkling2_dflash2(local, config, target_model)
     else:
-        model, kind = load_drafter(path, kind="dflash")
+        language_model = getattr(target_model, "language_model", target_model)
+        depth = (
+            len(language_model.model.layers)
+            if getattr(language_model, "model_type", None) == "qwen4_moe_text"
+            else None
+        )
+        token = _qwen4_target_depth.set(depth)
+        try:
+            model, kind = load_drafter(path, kind="dflash")
+        finally:
+            _qwen4_target_depth.reset(token)
         if kind != "dflash":
             raise ValueError(
                 f"{path} resolved to drafter kind {kind!r}, expected 'dflash'"
@@ -333,6 +359,9 @@ def load_dflash_drafter(
         post_softcap=post_softcap,
         valid_vocab_size=valid_vocab_size,
     )
+    if getattr(language_model, "model_type", None) == "qwen4_moe_text":
+        drafter.context_copy = True
+        drafter.wide_after_one_window = True
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
         path,
