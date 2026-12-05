@@ -72,7 +72,7 @@ _POSITIONAL = (
     "mode",
     "global_scale",
 )
-_DEFAULT_GROUP_SIZE = {"affine": 64, "mxfp4": 32, "nvfp4": 16}
+_DEFAULT_GROUP_SIZE = {"affine": 64, "mxfp4": 32, "mxfp8": 32, "nvfp4": 16}
 
 
 def _poisoned_tail(a: mx.array, value) -> mx.array:

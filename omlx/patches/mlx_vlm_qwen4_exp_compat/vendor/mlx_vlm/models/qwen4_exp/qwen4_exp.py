@@ -84,10 +84,10 @@ def _normalize_ones_centered_rmsnorm_weights(model, weights):
 
     means = mx.stack([mx.mean(value.astype(mx.float32)) for value in anchors])
     median = mx.median(means)
-    ones_vote = mx.mean((means > 0.5).astype(mx.float32))
-    mx.eval(median, ones_vote)
+    ones_count = mx.sum((means > 0.5).astype(mx.int32))
+    mx.eval(median, ones_count)
     median_value = float(median.item())
-    ones_vote_value = float(ones_vote.item())
+    ones_vote_value = int(ones_count.item()) / len(anchors)
 
     ones_centered = (
         ones_vote_value >= _RMSNORM_ONES_CENTERED_VOTE

@@ -137,11 +137,224 @@ def _down_rows(rows: int) -> int:
 
 
 class _Format(NamedTuple):
-    """One weight format: MLX's ``qmv_fast`` (fast) or ``qmv`` traversal."""
+    """One weight format: affine qmv(_fast), mxfp8 qmv(_fast), or dense gemv."""
 
     bits: int
     group_size: int
     fast: bool
+    mode: str = "affine"
+
+
+# MXFP8 (E4M3 weights, E8M0 group-32 scales) rows matching MLX 0.32.5
+# fp_qmv_fast_impl (FAST=1, K % 256 == 0) and fp_qmv_impl (FAST=0).
+_MXFP8_ROWS = r"""
+constant constexpr int FAST = __FAST__;
+constant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;
+constant constexpr int VALUES_PER_THREAD = 4 * PACKS_PER_THREAD;
+constant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * 32;
+constant constexpr int SCALE_STEP_PER_THREAD = 32 / VALUES_PER_THREAD;
+
+inline float omlx_e8m0_to_float(uint8_t bits) {
+  uint32_t out = (bits == 0)
+      ? 0x400000u
+      : (bits == 0xFFu ? 0x7FC00000u : (uint32_t(bits) << 23));
+  return as_type<float>(out);
+}
+
+inline float omlx_e4m3_to_float(uint8_t bits) {
+  uint16_t v = bits & 127;
+  uint16_t sign_bit = ((uint16_t)((bits >> 7) & 1)) << 15;
+  uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
+  half scaled = as_type<half>(u) * 256.0;
+  return static_cast<float>(scaled);
+}
+
+template <typename T, int K, int NA, int NB>
+METAL_FUNC void qmv_rows(
+    const device uint8_t* wa,
+    const device uint8_t* sa,
+    const device uint8_t* ba,
+    size_t row_a,
+    const device uint8_t* wb,
+    const device uint8_t* sb,
+    const device uint8_t* bb,
+    size_t row_b,
+    const device T* x,
+    uint simd_lid,
+    thread float* result) {
+  (void)ba;
+  (void)bb;
+  constexpr int in_vec_size_w = K;
+  constexpr int in_vec_size_g = K / 32;
+  const int lane_w = int(simd_lid) * VALUES_PER_THREAD;
+  const int lane_g = int(simd_lid) / SCALE_STEP_PER_THREAD;
+  wa += row_a * size_t(in_vec_size_w) + lane_w;
+  sa += row_a * size_t(in_vec_size_g) + lane_g;
+  wb += row_b * size_t(in_vec_size_w) + lane_w;
+  sb += row_b * size_t(in_vec_size_g) + lane_g;
+  x += lane_w;
+
+  float x_thread[VALUES_PER_THREAD];
+  for (int row = 0; row < NA + NB; row++) {
+    result[row] = 0.0f;
+  }
+  int k = 0;
+  for (; k < (FAST ? K : K - BLOCK_SIZE); k += BLOCK_SIZE) {
+    for (int i = 0; i < VALUES_PER_THREAD; i++) {
+      x_thread[i] = float(x[i]);
+    }
+    for (int row = 0; row < NA + NB; row++) {
+      const bool a = row < NA;
+      const int r = a ? row : row - NA;
+      const device uint8_t* wl = (a ? wa : wb) + r * in_vec_size_w;
+      float s = omlx_e8m0_to_float((a ? sa : sb)[r * in_vec_size_g]);
+      float accum = 0.0f;
+      for (int i = 0; i < VALUES_PER_THREAD; i++) {
+        accum += x_thread[i] * omlx_e4m3_to_float(wl[i]);
+      }
+      result[row] += s * accum;
+    }
+    wa += BLOCK_SIZE;
+    wb += BLOCK_SIZE;
+    sa += BLOCK_SIZE / 32;
+    sb += BLOCK_SIZE / 32;
+    x += BLOCK_SIZE;
+  }
+  if (!FAST) {
+    const int remaining = clamp(
+        int(K - k - int(simd_lid) * VALUES_PER_THREAD), 0, VALUES_PER_THREAD);
+    if (remaining > 0) {
+      for (int i = 0; i < remaining; i++) {
+        x_thread[i] = float(x[i]);
+      }
+      for (int row = 0; row < NA + NB; row++) {
+        const bool a = row < NA;
+        const int r = a ? row : row - NA;
+        const device uint8_t* wl = (a ? wa : wb) + r * in_vec_size_w;
+        float s = omlx_e8m0_to_float((a ? sa : sb)[r * in_vec_size_g]);
+        float accum = 0.0f;
+        for (int i = 0; i < remaining; i++) {
+          accum += x_thread[i] * omlx_e4m3_to_float(wl[i]);
+        }
+        result[row] += s * accum;
+      }
+    }
+  }
+  for (int row = 0; row < NA + NB; row++) {
+    result[row] = simd_sum(result[row]);
+  }
+}
+"""
+
+# Dense bf16/fp16 rows matching MLX gemv_t (BN=1, SN=32, TN=4, K % 128 == 0).
+_DENSE_ROWS = r"""
+template <typename T, int K, int NA, int NB>
+METAL_FUNC void qmv_rows(
+    const device uint8_t* wa_u8,
+    const constant T* sa,
+    const constant T* ba,
+    size_t row_a,
+    const device uint8_t* wb_u8,
+    const constant T* sb,
+    const constant T* bb,
+    size_t row_b,
+    const device T* x,
+    uint simd_lid,
+    thread float* result) {
+  (void)sa;
+  (void)ba;
+  (void)sb;
+  (void)bb;
+  const device T* wa = ((const device T*)wa_u8) + row_a * size_t(K);
+  const device T* wb = ((const device T*)wb_u8) + row_b * size_t(K);
+  for (int row = 0; row < NA + NB; row++) {
+    result[row] = 0.0f;
+  }
+  for (int i = 0; i < K / 128; i++) {
+    const int bn = int(simd_lid) * 4 + i * 128;
+    float v_coeff[4];
+    for (int tn = 0; tn < 4; tn++) {
+      v_coeff[tn] = static_cast<float>(x[bn + tn]);
+    }
+    for (int row = 0; row < NA + NB; row++) {
+      const bool a = row < NA;
+      const int r = a ? row : row - NA;
+      const device T* wl = (a ? wa : wb) + r * size_t(K) + bn;
+      T inter[4];
+      for (int tn = 0; tn < 4; tn++) {
+        inter[tn] = wl[tn];
+      }
+      for (int tn = 0; tn < 4; tn++) {
+        result[row] += inter[tn] * v_coeff[tn];
+      }
+    }
+  }
+  for (int row = 0; row < NA + NB; row++) {
+    for (ushort sn = 16; sn >= 1; sn >>= 1) {
+      result[row] += simd_shuffle_down(result[row], sn);
+    }
+  }
+}
+"""
+
+# Dense bf16/fp16 rows matching MLX gemv_t split-K (BN=8, SN=32, TN=4,
+# K >= 16 * N and K % 1024 == 0) used for shared_expert_gate (N=1).
+_DENSE_SPLIT8_ROWS = r"""
+template <typename T, int K, int NA, int NB>
+METAL_FUNC void qmv_rows(
+    const device uint8_t* wa_u8,
+    const constant T* sa,
+    const constant T* ba,
+    size_t row_a,
+    const device uint8_t* wb_u8,
+    const constant T* sb,
+    const constant T* bb,
+    size_t row_b,
+    const device T* x,
+    uint simd_lid,
+    thread float* result) {
+  (void)sa;
+  (void)ba;
+  (void)wb_u8;
+  (void)sb;
+  (void)bb;
+  (void)row_b;
+  const device T* wa = ((const device T*)wa_u8) + row_a * size_t(K);
+  for (int row = 0; row < NA; row++) {
+    const device T* wl = wa + row * size_t(K);
+    float acc[8];
+    for (int sgn = 0; sgn < 8; sgn++) {
+      acc[sgn] = 0.0f;
+    }
+    for (int i = 0; i < K / 1024; i++) {
+      for (int sgn = 0; sgn < 8; sgn++) {
+        const int bn = i * 1024 + (sgn * 32 + int(simd_lid)) * 4;
+        float v_coeff[4];
+        for (int tn = 0; tn < 4; tn++) {
+          v_coeff[tn] = static_cast<float>(x[bn + tn]);
+        }
+        T inter[4];
+        for (int tn = 0; tn < 4; tn++) {
+          inter[tn] = wl[bn + tn];
+        }
+        for (int tn = 0; tn < 4; tn++) {
+          acc[sgn] += inter[tn] * v_coeff[tn];
+        }
+      }
+    }
+    for (int sgn = 0; sgn < 8; sgn++) {
+      for (ushort sn = 16; sn >= 1; sn >>= 1) {
+        acc[sgn] += simd_shuffle_down(acc[sgn], sn);
+      }
+    }
+    float total = acc[0];
+    for (int sgn = 1; sgn < 8; sgn++) {
+      total += acc[sgn];
+    }
+    result[row] = total;
+  }
+}
+"""
 
 
 # Rows of one mat-vec, per format namespace: MLX's qmv_fast (FAST) or qmv
@@ -448,6 +661,13 @@ _GATE_UP_TOPK_ROUTED = _GATE_UP_ROUTED.replace(
 
 
 def _format_header(namespace: str, fmt: _Format) -> str:
+    if fmt.mode == "mxfp8":
+        body = _MXFP8_ROWS.replace("__FAST__", "1" if fmt.fast else "0")
+        return f"namespace {namespace} {{\n{body}\n}}  // namespace {namespace}\n"
+    if fmt.mode == "dense":
+        return f"namespace {namespace} {{\n{_DENSE_ROWS}\n}}  // namespace {namespace}\n"
+    if fmt.mode == "dense_split8":
+        return f"namespace {namespace} {{\n{_DENSE_SPLIT8_ROWS}\n}}  // namespace {namespace}\n"
     header = (
         _QMV_HEADER.replace("__BITS__", str(fmt.bits))
         .replace("__GS__", str(fmt.group_size))
@@ -457,6 +677,10 @@ def _format_header(namespace: str, fmt: _Format) -> str:
 
 
 def _name(fmt: _Format) -> str:
+    if fmt.mode == "mxfp8":
+        return f"mxfp8_b{fmt.bits}g{fmt.group_size}{'f' if fmt.fast else 's'}"
+    if fmt.mode in ("dense", "dense_split8"):
+        return fmt.mode
     return f"b{fmt.bits}g{fmt.group_size}{'f' if fmt.fast else 's'}"
 
 
@@ -594,15 +818,47 @@ def _quantized_ok(layer, cls) -> bool:
     )
 
 
+def _mxfp8_ok(layer, cls) -> bool:
+    return (
+        type(layer) is cls
+        and layer.bits == 8
+        and layer.group_size == 32
+        and layer.mode == "mxfp8"
+        and layer.get("biases") is None
+        and "bias" not in layer
+        and "global_scale" not in layer
+        and layer["scales"].dtype == mx.uint8
+    )
+
+
+def _dense_linear_ok(layer, dtype: mx.Dtype) -> bool:
+    return (
+        type(layer) is nn.Linear
+        and "bias" not in layer
+        and layer["weight"].ndim == 2
+        and layer["weight"].dtype == dtype
+    )
+
+
+@cache
+def _dense_stub(dtype: mx.Dtype) -> mx.array:
+    stub = mx.zeros((1,), dtype=dtype)
+    mx.eval(stub)
+    return stub
+
+
 def _mlx_format(layer, k: int, n: int) -> _Format | None:
     """The format MLX's one-row mat-vec runs for ``layer`` ([n, k] weights),
     or None when the packed shape does not match."""
     if layer["weight"].shape[-2:] != (n, k * layer.bits // 32) or k % layer.group_size:
         return None
+    if layer["scales"].shape[-2:] != (n, k // layer.group_size):
+        return None
     return _Format(
         layer.bits,
         layer.group_size,
         qmv_fast_layout(k, n, layer.bits, gathered=layer["weight"].ndim == 3),
+        layer.mode,
     )
 
 
@@ -648,7 +904,23 @@ class _Plan(NamedTuple):
     topk_width: int = 0  # its gate+up output per row
 
 
-def _shared_formats(block, hidden: int, dtype: mx.Dtype):
+def _mxfp8_activation_dtype(block) -> mx.Dtype | None:
+    """Activation dtype for an mxfp8 block whose expert scales are uint8."""
+    gate = block.get("gate")
+    if type(gate) is nn.Linear and gate["weight"].dtype in (mx.bfloat16, mx.float16):
+        return gate["weight"].dtype
+    if type(gate) is nn.QuantizedLinear and gate["scales"].dtype in (mx.bfloat16, mx.float16):
+        return gate["scales"].dtype
+    shared = block.get("shared_expert")
+    gp = shared.get("gate_proj") if shared is not None else None
+    if type(gp) is nn.Linear and gp["weight"].dtype in (mx.bfloat16, mx.float16):
+        return gp["weight"].dtype
+    if type(gp) is nn.QuantizedLinear and gp["scales"].dtype in (mx.bfloat16, mx.float16):
+        return gp["scales"].dtype
+    return None
+
+
+def _shared_formats(block, hidden: int, dtype: mx.Dtype, *, allow_dense: bool = False):
     """(gate+up, down, gate) formats and operands of a foldable shared
     expert and gate, or None."""
     from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
@@ -657,30 +929,55 @@ def _shared_formats(block, hidden: int, dtype: mx.Dtype):
     if type(shared) is not Qwen3_5MLP:
         return None
     layers = (shared.get("gate_proj"), shared.get("up_proj"), shared.get("down_proj"), gate)
-    if not all(
+    gate_proj, up_proj, down_proj, _ = layers
+    if all(
         _quantized_ok(layer, nn.QuantizedLinear) and layer["scales"].dtype == dtype
         for layer in layers
     ):
+        width = gate_proj["weight"].shape[0]
+        gu_fmt = _mlx_format(gate_proj, hidden, width)
+        d_fmt = _mlx_format(down_proj, width, hidden)
+        g_fmt = _mlx_format(gate, hidden, 1)
+        if (
+            gu_fmt is None
+            or d_fmt is None
+            or g_fmt is None
+            or _mlx_format(up_proj, hidden, width) != gu_fmt
+            or width % (_GATE_UP_ROWS * _GATE_UP_SIMDGROUPS)
+        ):
+            return None
+        operands = lambda layer: tuple(layer[k] for k in ("weight", "scales", "biases"))
+        return (
+            width,
+            gu_fmt,
+            d_fmt,
+            g_fmt,
+            operands(gate_proj) + operands(up_proj) + operands(gate),
+            operands(down_proj),
+        )
+    if not allow_dense or not all(_dense_linear_ok(layer, dtype) for layer in layers):
         return None
-    gate_proj, up_proj, down_proj, _ = layers
     width = gate_proj["weight"].shape[0]
-    gu_fmt = _mlx_format(gate_proj, hidden, width)
-    d_fmt = _mlx_format(down_proj, width, hidden)
-    g_fmt = _mlx_format(gate, hidden, 1)
     if (
-        gu_fmt is None
-        or d_fmt is None
-        or g_fmt is None
-        or _mlx_format(up_proj, hidden, width) != gu_fmt
+        gate_proj["weight"].shape != (width, hidden)
+        or up_proj["weight"].shape != (width, hidden)
+        or down_proj["weight"].shape != (hidden, width)
+        or gate["weight"].shape != (1, hidden)
         or width % (_GATE_UP_ROWS * _GATE_UP_SIMDGROUPS)
+        or not (64 < hidden < 16 * width and hidden % 128 == 0)
+        or not (64 < width < 16 * hidden and width % 128 == 0)
+        or not (hidden >= 16 and hidden % 1024 == 0)
     ):
         return None
-    operands = lambda layer: tuple(layer[k] for k in ("weight", "scales", "biases"))
+    stub = _dense_stub(dtype)
+    dense_fmt = _Format(0, 0, True, "dense")
+    gate_fmt = _Format(0, 0, True, "dense_split8")
+    operands = lambda layer: (layer["weight"], stub, stub)
     return (
         width,
-        gu_fmt,
-        d_fmt,
-        g_fmt,
+        dense_fmt,
+        dense_fmt,
+        gate_fmt,
         operands(gate_proj) + operands(up_proj) + operands(gate),
         operands(down_proj),
     )
@@ -697,10 +994,15 @@ def _build_plan(block) -> _Plan | None:
         return None
     gate_up = switch_mlp.get("gate_up_proj")
     down = switch_mlp.get("down_proj")
-    if not (
-        _quantized_ok(gate_up, QuantizedSwitchLinear)
-        and _quantized_ok(down, QuantizedSwitchLinear)
-    ):
+    is_affine = _quantized_ok(gate_up, QuantizedSwitchLinear) and _quantized_ok(
+        down, QuantizedSwitchLinear
+    )
+    is_mxfp8 = (
+        not is_affine
+        and _mxfp8_ok(gate_up, QuantizedSwitchLinear)
+        and _mxfp8_ok(down, QuantizedSwitchLinear)
+    )
+    if not (is_affine or is_mxfp8):
         return None
     hidden = down["weight"].shape[1]
     inter = down["weight"].shape[-1] * 32 // down.bits
@@ -714,12 +1016,22 @@ def _build_plan(block) -> _Plan | None:
         or down["scales"].dtype != gate_up["scales"].dtype
     ):
         return None
-    dtype, top_k = gate_up["scales"].dtype, block.top_k
-    gate_up_operands = tuple(
-        _expert_view(gate_up[k]) for k in ("weight", "scales", "biases")
-    )
-    down_operands = tuple(_expert_view(down[k]) for k in ("weight", "scales", "biases"))
-    shared = _shared_formats(block, hidden, dtype)
+    if is_mxfp8:
+        dtype = _mxfp8_activation_dtype(block)
+        if dtype is None:
+            return None
+        gu_scales = _expert_view(gate_up["scales"])
+        d_scales = _expert_view(down["scales"])
+        gate_up_operands = (_expert_view(gate_up["weight"]), gu_scales, gu_scales)
+        down_operands = (_expert_view(down["weight"]), d_scales, d_scales)
+    else:
+        dtype = gate_up["scales"].dtype
+        gate_up_operands = tuple(
+            _expert_view(gate_up[k]) for k in ("weight", "scales", "biases")
+        )
+        down_operands = tuple(_expert_view(down[k]) for k in ("weight", "scales", "biases"))
+    top_k = block.top_k
+    shared = _shared_formats(block, hidden, dtype, allow_dense=is_mxfp8)
     gate = block.get("gate")
     router_logits = None
     if (
