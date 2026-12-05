@@ -1000,15 +1000,21 @@ class EngineCore:
         # aborts as fresh progress, hiding a stuck scheduler from the
         # enforcer's escalation logic.
         pending_aborts: set[str] = set()
+        requests: dict[str, Request] = {}
         sched_for_filter = self.scheduler
         if sched_for_filter is not None:
             pending_aborts = set(
                 getattr(sched_for_filter, "_pending_abort_ids", None) or ()
             )
+            requests = sched_for_filter.requests
+        # The scheduler frees a finished request only after its cache store,
+        # so aborting it just discards the answer.
         request_ids = [
             rid
             for rid in self._output_collectors
-            if rid not in self._finished_at and rid not in pending_aborts
+            if rid not in self._finished_at
+            and rid not in pending_aborts
+            and not ((request := requests.get(rid)) and request.is_finished())
         ]
         ceiling = 0
         watermark = 0
