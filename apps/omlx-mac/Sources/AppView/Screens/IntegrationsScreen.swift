@@ -713,58 +713,58 @@ private struct TracingSection: View {
     @FocusState private var focusedField: IntegrationsScreenVM.OtelField?
 
     var body: some View {
-        SectionHeader(String(localized: "integrations.tracing.section_label", defaultValue: "Observability", comment: "OpenTelemetry tracing settings"))
+        SectionHeader(String(localized: "integrations.otel.section_label", defaultValue: "Observability", comment: "OpenTelemetry tracing settings"))
         ListGroup {
-            Row(label: String(localized: "integrations.tracing.enabled", defaultValue: "Enable tracing", comment: "OpenTelemetry tracing settings"),
-                sublabel: String(localized: "integrations.tracing.enabled_hint", defaultValue: "Export telemetry to an OTLP endpoint", comment: "OpenTelemetry tracing settings")) {
+            Row(label: String(localized: "integrations.otel.enabled", defaultValue: "Enable OTel export", comment: "OpenTelemetry tracing settings"),
+                sublabel: String(localized: "integrations.otel.enabled_hint", defaultValue: "Export telemetry to an OTLP endpoint", comment: "OpenTelemetry tracing settings")) {
                 RowSwitch(isOn: vm.bind($vm.otel.enabled, save: { save(.enabled) }))
                     .disabled(vm.savingOtelFields.contains(.enabled))
-                    .accessibilityLabel(Text("integrations.tracing.enabled"))
+                    .accessibilityLabel(Text("integrations.otel.enabled"))
             }
             if vm.otel.enabled {
-                Row(label: String(localized: "integrations.tracing.endpoint", defaultValue: "OTLP endpoint", comment: "OpenTelemetry tracing settings"),
-                    sublabel: String(localized: "integrations.tracing.endpoint_hint", defaultValue: "Example: http://localhost:4318.", comment: "OpenTelemetry tracing settings")) {
-                    TextInput("integrations.tracing.endpoint", text: $vm.otel.exporterOtlpEndpoint, placeholder: "http://localhost:4318", width: .controlMedium)
+                Row(label: String(localized: "integrations.otel.endpoint", defaultValue: "OTLP endpoint", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.otel.endpoint_hint", defaultValue: "Example: http://localhost:4318.", comment: "OpenTelemetry tracing settings")) {
+                    TextInput("integrations.otel.endpoint", text: $vm.otel.exporterOtlpEndpoint, placeholder: "http://localhost:4318", width: .controlMedium)
                         .focused($focusedField, equals: .exporterOtlpEndpoint)
                         .onSubmit { save(.exporterOtlpEndpoint) }
                         .onDisappear { save(.exporterOtlpEndpoint) }
                         .disabled(vm.savingOtelFields.contains(.exporterOtlpEndpoint))
-                        .accessibilityLabel(Text("integrations.tracing.endpoint"))
+                        .accessibilityLabel(Text("integrations.otel.endpoint"))
                 }
-                Row(label: String(localized: "integrations.tracing.protocol", defaultValue: "Protocol", comment: "OpenTelemetry tracing settings"),
-                    sublabel: String(localized: "integrations.tracing.protocol_hint", defaultValue: "OTLP transport. http/protobuf needs no extra dependency; grpc requires grpcio.", comment: "OpenTelemetry tracing settings")) {
-                    Popup("integrations.tracing.protocol", selection: vm.bind($vm.otel.exporterOtlpProtocol, save: { save(.exporterOtlpProtocol) }),
+                Row(label: String(localized: "integrations.otel.protocol", defaultValue: "Protocol", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.otel.protocol_hint", defaultValue: "OTLP transport. http/protobuf needs no extra dependency; grpc requires grpcio.", comment: "OpenTelemetry tracing settings")) {
+                    Popup("integrations.otel.protocol", selection: vm.bind($vm.otel.exporterOtlpProtocol, save: { save(.exporterOtlpProtocol) }),
                           width: .controlMedium, options: [
                         ("http/protobuf", "http/protobuf"),
                         ("grpc", "grpc")
                     ])
                         .disabled(vm.savingOtelFields.contains(.exporterOtlpProtocol))
-                        .accessibilityLabel(Text("integrations.tracing.protocol"))
+                        .accessibilityLabel(Text("integrations.otel.protocol"))
                 }
-                Row(label: String(localized: "integrations.tracing.sample_ratio", defaultValue: "Sample ratio", comment: "OpenTelemetry tracing settings"),
-                    sublabel: String(localized: "integrations.tracing.sample_ratio_hint", defaultValue: "Fraction of requests to trace, from 0 to 1.", comment: "OpenTelemetry tracing settings")) {
-                    TextInput("integrations.tracing.sample_ratio", text: $vm.otel.sampleRatio, isNumeric: true, range: 0...1, step: 0.1, width: .controlNarrow,
+                Row(label: String(localized: "integrations.otel.sample_ratio", defaultValue: "Sample ratio", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.otel.sample_ratio_hint", defaultValue: "Fraction of requests to trace, from 0 to 1.", comment: "OpenTelemetry tracing settings")) {
+                    TextInput("integrations.otel.sample_ratio", text: $vm.otel.sampleRatio, isNumeric: true, range: 0...1, step: 0.1, width: .controlNarrow,
                               onStep: { save(.sampleRatio) })
                         .focused($focusedField, equals: .sampleRatio)
                         .onSubmit { save(.sampleRatio) }
                         .onDisappear { save(.sampleRatio) }
                         .disabled(vm.savingOtelFields.contains(.sampleRatio))
-                        .accessibilityLabel(Text("integrations.tracing.sample_ratio"))
+                        .accessibilityLabel(Text("integrations.otel.sample_ratio"))
                 }
-                Row(label: String(localized: "integrations.tracing.capture_content", defaultValue: "Capture message content", comment: "OpenTelemetry tracing settings"),
-                    sublabel: String(localized: "integrations.tracing.capture_content_hint", defaultValue: "Record prompts and completions in the exported telemetry.", comment: "OpenTelemetry tracing settings")) {
+                Row(label: String(localized: "integrations.otel.capture_content", defaultValue: "Capture message content", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.otel.capture_content_hint", defaultValue: "Record prompts and completions in the exported telemetry.", comment: "OpenTelemetry tracing settings")) {
                     RowSwitch(isOn: vm.bind($vm.otel.captureContent, save: { save(.captureContent) }))
                         .disabled(vm.savingOtelFields.contains(.captureContent))
-                        .accessibilityLabel(Text("integrations.tracing.capture_content"))
+                        .accessibilityLabel(Text("integrations.otel.capture_content"))
                 }
-                Row(label: String(localized: "integrations.tracing.headers", defaultValue: "Export headers", comment: "OpenTelemetry tracing settings"),
-                    sublabel: String(localized: "integrations.tracing.headers_hint", defaultValue: "Extra headers as key=value pairs, comma-separated.", comment: "OpenTelemetry tracing settings")) {
-                    TextInput("integrations.tracing.headers", text: $vm.otel.exporterOtlpHeaders, placeholder: "authorization=Bearer xyz", width: .controlMedium)
+                Row(label: String(localized: "integrations.otel.headers", defaultValue: "Export headers", comment: "OpenTelemetry tracing settings"),
+                    sublabel: String(localized: "integrations.otel.headers_hint", defaultValue: "Extra headers as key=value pairs, comma-separated.", comment: "OpenTelemetry tracing settings")) {
+                    TextInput("integrations.otel.headers", text: $vm.otel.exporterOtlpHeaders, placeholder: "authorization=Bearer xyz", width: .controlMedium)
                         .focused($focusedField, equals: .exporterOtlpHeaders)
                         .onSubmit { save(.exporterOtlpHeaders) }
                         .onDisappear { save(.exporterOtlpHeaders) }
                         .disabled(vm.savingOtelFields.contains(.exporterOtlpHeaders))
-                        .accessibilityLabel(Text("integrations.tracing.headers"))
+                        .accessibilityLabel(Text("integrations.otel.headers"))
                 }
             }
         }

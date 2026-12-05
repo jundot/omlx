@@ -26,7 +26,7 @@ import numpy as np
 
 from ..engine_core import get_mlx_executor
 from ..patches.mlx_audio_compat import ensure_qwen3_asr_audio_quantization
-from ..tracing import genai_engine_span
+from ..otel import genai_engine_span
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)

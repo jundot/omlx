@@ -1,4 +1,4 @@
-"""Tests for the OpenTelemetry tracing layer in omlx/tracing.py."""
+"""Tests for the OpenTelemetry layer in omlx/otel.py."""
 
 from __future__ import annotations
 
@@ -16,17 +16,17 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 from omlx import settings as settings_mod
 from omlx.engine.base import GenerationOutput
 from omlx.request import Request, SamplingParams
-from omlx.tracing import (
-    _build_exporter,  # noqa: PLC2701
+from omlx.otel import (
+    _build_span_exporter,  # noqa: PLC2701
     build_sampling_params,
     emit_phase_spans,
     emit_scheduler_spans,
-    init_tracing,
+    init_otel,
     mono_to_wall_ns,
     record_genai_content,
     record_genai_request_attrs,
     record_genai_usage_attrs,
-    tracing_enabled,
+    otel_enabled,
 )
 
 
@@ -46,7 +46,7 @@ def exporter():
 
 
 @pytest.fixture
-def tracing_on():
+def otel_on():
     """Force the settings singleton on, restoring it after the test."""
     saved = settings_mod._global_settings  # noqa: SLF001
     settings = settings_mod.GlobalSettings()
@@ -59,11 +59,11 @@ def tracing_on():
         settings_mod._global_settings = saved  # noqa: SLF001
 
 
-def test_tracing_enabled_is_false_before_settings_exist():
+def test_otel_enabled_is_false_before_settings_exist():
     saved = settings_mod._global_settings  # noqa: SLF001
     settings_mod._global_settings = None  # noqa: SLF001
     try:
-        assert tracing_enabled() is False
+        assert otel_enabled() is False
     finally:
         settings_mod._global_settings = saved  # noqa: SLF001
 
@@ -225,7 +225,7 @@ def test_emit_phase_spans_skips_queue_and_missing_phases(exporter):
     assert {s.name for s in exporter.get_finished_spans()} == {"chat inkling 2"}
 
 
-def test_init_tracing_replaces_the_registered_provider():
+def test_init_otel_replaces_the_registered_provider():
     class _S:
         exporter_otlp_endpoint = ""  # console exporter, no network
         exporter_otlp_protocol = "http/protobuf"
@@ -236,7 +236,7 @@ def test_init_tracing_replaces_the_registered_provider():
     first = TracerProvider()
     trace._TRACER_PROVIDER = first  # noqa: SLF001
     try:
-        init_tracing(_S())
+        init_otel(_S())
         second = trace.get_tracer_provider()
         assert second is not first
         second.shutdown()
@@ -247,7 +247,7 @@ def test_init_tracing_replaces_the_registered_provider():
         with patch(
             "opentelemetry.sdk.trace.export.ConsoleSpanExporter.export"
         ) as export:
-            init_tracing(_S(), use_simple_processor=True)
+            init_otel(_S(), use_simple_processor=True)
             third = trace.get_tracer_provider()
             assert third is not second
             third.get_tracer("t").start_span("after-re-init").end()
@@ -258,17 +258,17 @@ def test_init_tracing_replaces_the_registered_provider():
 
 
 def test_http_exporter_appends_the_traces_path_to_the_base_url():
-    exporter = _build_exporter("http://collector:4318/", "http/protobuf", "")
+    exporter = _build_span_exporter("http://collector:4318/", "http/protobuf", "")
     assert exporter._endpoint == "http://collector:4318/v1/traces"  # noqa: SLF001
 
     # gRPC targets the receiver endpoint, which carries no signal path.
-    exporter = _build_exporter("http://collector:4317", "grpc", "")
+    exporter = _build_span_exporter("http://collector:4317", "grpc", "")
     assert exporter._endpoint == "collector:4317"  # noqa: SLF001
 
 
 def _engine_class():
     """A fake engine with decorated chat / generate methods, batched-shaped."""
-    from omlx.tracing import genai_engine_span
+    from omlx.otel import genai_engine_span
 
     class _Engine:
         def __init__(self):
@@ -299,7 +299,7 @@ def _engine_class():
 
 
 @pytest.mark.asyncio
-async def test_engine_span_decorated_call_emits_one_span(exporter, tracing_on):
+async def test_engine_span_decorated_call_emits_one_span(exporter, otel_on):
     engine = _engine_class()()
     result = await engine.chat([{"role": "user", "content": "hi"}], temperature=0.2)
     assert result.text == "hello"
@@ -321,7 +321,7 @@ async def test_engine_span_decorated_call_emits_one_span(exporter, tracing_on):
 
 
 @pytest.mark.asyncio
-async def test_engine_span_prefers_the_registry_model_id(exporter, tracing_on):
+async def test_engine_span_prefers_the_registry_model_id(exporter, otel_on):
     engine = _engine_class()()
     engine.model_id = "inkling 2"
     await engine.chat([{"role": "user", "content": "hi"}])
@@ -331,7 +331,7 @@ async def test_engine_span_prefers_the_registry_model_id(exporter, tracing_on):
 
 
 @pytest.mark.asyncio
-async def test_engine_span_disabled_tracing_runs_untouched(exporter):
+async def test_engine_span_disabled_otel_runs_untouched(exporter):
     saved = settings_mod._global_settings  # noqa: SLF001
     settings = settings_mod.GlobalSettings()
     settings.otel.enabled = False
@@ -348,11 +348,11 @@ async def test_engine_span_disabled_tracing_runs_untouched(exporter):
 
 @pytest.mark.asyncio
 async def test_engine_span_stream_closed_early_ends_span_with_error(
-    exporter, tracing_on
+    exporter, otel_on
 ):
     from contextlib import aclosing
 
-    from omlx.tracing import genai_engine_span
+    from omlx.otel import genai_engine_span
 
     closed = []
 
@@ -391,7 +391,7 @@ async def test_engine_span_stream_closed_early_ends_span_with_error(
 
 
 @pytest.mark.asyncio
-async def test_engine_span_stream_finalized_in_other_context(exporter, tracing_on):
+async def test_engine_span_stream_finalized_in_other_context(exporter, otel_on):
     """Client-abort teardown may run in a copied context (async-gen finalizers,
     anyio cancellation scopes); context tokens must not cross that boundary."""
     import asyncio
@@ -399,7 +399,7 @@ async def test_engine_span_stream_finalized_in_other_context(exporter, tracing_o
 
     from opentelemetry.trace import StatusCode
 
-    from omlx.tracing import genai_engine_span
+    from omlx.otel import genai_engine_span
 
     class _Engine:
         @property
@@ -426,7 +426,7 @@ async def test_engine_span_stream_finalized_in_other_context(exporter, tracing_o
 
 @pytest.mark.asyncio
 async def test_engine_span_stream_cancellation_records_no_exception(
-    exporter, tracing_on
+    exporter, otel_on
 ):
     """A cancelled consuming task cuts the turn: the span ends with error
     status, and CancelledError must not be recorded as an exception event."""
@@ -434,7 +434,7 @@ async def test_engine_span_stream_cancellation_records_no_exception(
 
     from opentelemetry.trace import StatusCode
 
-    from omlx.tracing import genai_engine_span
+    from omlx.otel import genai_engine_span
 
     class _Engine:
         @property
@@ -469,10 +469,10 @@ async def test_engine_span_stream_cancellation_records_no_exception(
 
 
 @pytest.mark.asyncio
-async def test_engine_span_stream_full_iteration_ends_ok(exporter, tracing_on):
+async def test_engine_span_stream_full_iteration_ends_ok(exporter, otel_on):
     from opentelemetry.trace import StatusCode
 
-    from omlx.tracing import genai_engine_span
+    from omlx.otel import genai_engine_span
 
     class _Engine:
         @property
@@ -498,8 +498,8 @@ async def test_engine_span_stream_full_iteration_ends_ok(exporter, tracing_on):
     assert spans[0].attributes["gen_ai.usage.output_tokens"] == 3
 
 
-def test_record_wire_request_attrs_from_openai_payload(exporter, tracing_on):
-    from omlx.tracing import record_genai_wire_request_attrs
+def test_record_wire_request_attrs_from_openai_payload(exporter, otel_on):
+    from omlx.otel import record_genai_wire_request_attrs
 
     span = trace.get_tracer("t").start_span("server")
     record_genai_wire_request_attrs(
@@ -525,7 +525,7 @@ def test_record_wire_request_attrs_from_openai_payload(exporter, tracing_on):
 
 
 def test_record_usage_payload_shapes(exporter):
-    from omlx.tracing import record_genai_usage_payload
+    from omlx.otel import record_genai_usage_payload
 
     span = trace.get_tracer("t").start_span("server")
     # OpenAI chat non-stream.
@@ -571,7 +571,7 @@ def test_record_usage_payload_shapes(exporter):
 
 
 def test_record_sse_attrs_reads_data_frames(exporter):
-    from omlx.tracing import record_genai_sse_attrs
+    from omlx.otel import record_genai_sse_attrs
 
     span = trace.get_tracer("t").start_span("server")
     record_genai_sse_attrs(
@@ -590,8 +590,8 @@ def test_record_sse_attrs_reads_data_frames(exporter):
     assert attrs["gen_ai.response.id"] == "chatcmpl-9"
 
 
-def test_model_load_span_parents_children(exporter, tracing_on):
-    from omlx.tracing import model_load_span
+def test_model_load_span_parents_children(exporter, otel_on):
+    from omlx.otel import model_load_span
 
     with model_load_span("inkling 2"):
         trace.get_tracer("omlx").start_span("llm.prefill").end()
@@ -603,7 +603,7 @@ def test_model_load_span_parents_children(exporter, tracing_on):
 
 
 def test_model_load_span_is_noop_when_tracing_off(exporter):
-    from omlx.tracing import model_load_span
+    from omlx.otel import model_load_span
 
     with model_load_span("inkling 2"):
         pass

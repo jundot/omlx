@@ -19,7 +19,7 @@ import mlx.core as mx
 
 from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.embedding import EmbeddingOutput, MLXEmbeddingModel
-from ..tracing import genai_engine_span
+from ..otel import genai_engine_span
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
 from .transformers_engine import TorchEmbeddingModel

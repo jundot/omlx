@@ -30,7 +30,7 @@ from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
-from ..tracing import genai_engine_span
+from ..otel import genai_engine_span
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.tokenizer import get_tokenizer_config, is_mimo_tool_template
 from .base import (

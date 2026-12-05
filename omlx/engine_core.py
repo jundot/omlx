@@ -50,7 +50,7 @@ from .model_registry import get_registry
 from .output_collector import RequestOutputCollector, RequestStreamState
 from .request import Request, RequestOutput, SamplingParams
 from .scheduler import Scheduler, SchedulerConfig, _sync_and_clear_cache
-from .tracing import tracing_enabled
+from .otel import otel_enabled
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
     exit_if_gpu_submissions_ignored,
@@ -856,7 +856,7 @@ class EngineCore:
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,
         )
 
-        if tracing_enabled():
+        if otel_enabled():
             request.otel_context = get_current()
             request.arrival_wall_ns = time.time_ns()
 

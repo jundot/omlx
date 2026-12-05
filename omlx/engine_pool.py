@@ -61,7 +61,7 @@ from .engine.transformers_llm import TransformersLLMEngine
 from .engine.tts import TTSEngine
 from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
-from .tracing import model_load_span
+from .otel import model_load_span
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
     InsufficientMemoryError,

@@ -262,12 +262,12 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
-from .tracing import (
+from .otel import (
     API_SPAN_STATE_KEY,
     record_genai_sse_attrs,
     record_genai_usage_payload,
     record_genai_wire_request_attrs,
-    tracing_enabled,
+    otel_enabled,
 )
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
@@ -769,14 +769,14 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # pragma: no cover - never block startup
             logger.warning("MS download queue restore failed: %s", exc)
 
-    # OpenTelemetry tracing: register the provider, then instrument httpx once.
+    # OTel: register the provider, then instrument httpx once.
     # Gated so the disabled path is a single boolean check.
     if _server_state.global_settings and _server_state.global_settings.otel.enabled:
         from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
-        from .tracing import init_tracing
+        from .otel import init_otel
 
-        init_tracing(_server_state.global_settings.otel)
+        init_otel(_server_state.global_settings.otel)
         HTTPXClientInstrumentor().instrument()
 
     yield
@@ -831,9 +831,9 @@ async def lifespan(app: FastAPI):
         _reset_boundary_snapshots_for_server()
         logger.info("Engine pool shutdown")
     if _server_state.global_settings and _server_state.global_settings.otel.enabled:
-        from .tracing import shutdown_tracing
+        from .otel import shutdown_otel
 
-        shutdown_tracing()
+        shutdown_otel()
 
 
 app = FastAPI(
@@ -1500,7 +1500,7 @@ app.add_middleware(DebugRequestLoggingMiddleware)
 
 
 # Inference routes get a propagating SERVER span. Added unconditionally; the
-# gate skips every other route and the whole middleware when tracing is off.
+# gate skips every other route and the whole middleware when OTel is off.
 # The gen_ai model/usage attributes live on the engine-layer spans; this span
 # carries the HTTP identity plus the wire request/response attributes.
 _INFERENCE_ROUTES: tuple[tuple[str, str, str], ...] = (
@@ -1626,11 +1626,11 @@ def _json_object(body: bytes) -> dict | None:
 
 
 class _GatedOpenTelemetryMiddleware(OpenTelemetryMiddleware):
-    """``OpenTelemetryMiddleware`` for inference routes only, while tracing is on."""
+    """``OpenTelemetryMiddleware`` for inference routes only, while OTel is on."""
 
     async def __call__(self, scope, receive, send):
         route = _inference_route(scope["path"]) if scope["type"] == "http" else None
-        if route is None or not tracing_enabled():
+        if route is None or not otel_enabled():
             await self.app(scope, receive, send)
             return
         scope["omlx.inference_route"] = route

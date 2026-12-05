@@ -117,7 +117,7 @@ from .speculative.vlm_mtp import (
     run_vlm_mtp_decode,
     vlm_mtp_positioned_sampling_available,
 )
-from .tracing import emit_scheduler_spans
+from .otel import emit_scheduler_spans
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
     fatal_exit,

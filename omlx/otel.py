@@ -1,4 +1,4 @@
-"""OpenTelemetry tracing for oMLX.
+"""OpenTelemetry for oMLX: provider lifecycle, propagation and gen_ai span helpers.
 
 Owner of the TracerProvider lifecycle, the gen_ai.* attribute writers, the
 engine-method span decorator, and the deferred scheduler-phase span emitter.
@@ -66,7 +66,7 @@ def _parse_kv(raw: str) -> dict[str, str]:
     return headers
 
 
-def init_tracing(settings: Any, *, use_simple_processor: bool = False) -> None:
+def init_otel(settings: Any, *, use_simple_processor: bool = False) -> None:
     """Build and register the global TracerProvider for oMLX.
 
     Idempotent: an already-registered provider is shut down (flushed) first so
@@ -80,7 +80,7 @@ def init_tracing(settings: Any, *, use_simple_processor: bool = False) -> None:
         }
     )
 
-    exporter = _build_exporter(
+    exporter = _build_span_exporter(
         endpoint, settings.exporter_otlp_protocol, settings.exporter_otlp_headers
     )
     processor = (
@@ -110,14 +110,14 @@ def init_tracing(settings: Any, *, use_simple_processor: bool = False) -> None:
         )
     )
     logger.info(
-        "Tracing enabled: endpoint=%s protocol=%s sample_ratio=%s",
+        "OTel enabled: endpoint=%s protocol=%s sample_ratio=%s",
         endpoint or "console",
         settings.exporter_otlp_protocol,
         settings.sample_ratio,
     )
 
 
-def _build_exporter(base_url: str, protocol: str, headers: str):
+def _build_span_exporter(base_url: str, protocol: str, headers: str):
     if not base_url:
         return ConsoleSpanExporter()
     parsed = _parse_kv(headers)
@@ -138,7 +138,7 @@ def _build_exporter(base_url: str, protocol: str, headers: str):
     )
 
 
-def shutdown_tracing() -> None:
+def shutdown_otel() -> None:
     """Flush and shut down the global provider."""
     provider = trace.get_tracer_provider()
     if isinstance(provider, TracerProvider):
@@ -158,7 +158,7 @@ def model_load_span(model_id: str) -> "Iterator[Span | None]":
     which runs before any engine span opens. Without this the SERVER span's
     duration and its engine child's start leave the load as an unexplained gap.
     """
-    if not tracing_enabled():
+    if not otel_enabled():
         yield None
         return
     tracer = get_tracer()
@@ -170,7 +170,7 @@ def model_load_span(model_id: str) -> "Iterator[Span | None]":
         yield span
 
 
-def tracing_enabled() -> bool:
+def otel_enabled() -> bool:
     """The live setting; False while settings are not initialized."""
     from .settings import get_settings_if_initialized
 
@@ -572,7 +572,7 @@ def genai_engine_span(
         signature = inspect.signature(func)
 
         def open_span(self: Any, args: tuple, kwargs: dict) -> Span | None:
-            if not tracing_enabled() or _ENGINE_SPAN.get() is not None:
+            if not otel_enabled() or _ENGINE_SPAN.get() is not None:
                 return None
             bound = signature.bind(self, *args, **kwargs)
             values = dict(bound.arguments)

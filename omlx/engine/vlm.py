@@ -84,7 +84,7 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
-from ..tracing import genai_engine_span
+from ..otel import genai_engine_span
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (

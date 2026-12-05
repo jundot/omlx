@@ -25,7 +25,7 @@ from ..patches.mlx_audio_ming3 import (
     prepare_ming3_state,
     release_ming3_state,
 )
-from ..tracing import genai_engine_span
+from ..otel import genai_engine_span
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
 from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
 from .base import BaseNonStreamingEngine

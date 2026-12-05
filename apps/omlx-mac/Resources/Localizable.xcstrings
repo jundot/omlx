@@ -61641,7 +61641,7 @@
         }
       }
     },
-    "integrations.tracing.capture_content" : {
+    "integrations.otel.capture_content" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61671,7 +61671,7 @@
         }
       }
     },
-    "integrations.tracing.capture_content_hint" : {
+    "integrations.otel.capture_content_hint" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61701,37 +61701,37 @@
         }
       }
     },
-    "integrations.tracing.enabled" : {
+    "integrations.otel.enabled" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tracing aktivieren"
+            "value" : "OTel-Export aktivieren"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enable tracing"
+            "value" : "Enable OTel export"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Abilita tracing"
+            "value" : "Abilita esportazione OTel"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用跟踪"
+            "value" : "启用 OTel 导出"
           }
         }
       }
     },
-    "integrations.tracing.enabled_hint" : {
+    "integrations.otel.enabled_hint" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61761,7 +61761,7 @@
         }
       }
     },
-    "integrations.tracing.endpoint" : {
+    "integrations.otel.endpoint" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61791,7 +61791,7 @@
         }
       }
     },
-    "integrations.tracing.endpoint_hint" : {
+    "integrations.otel.endpoint_hint" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61821,7 +61821,7 @@
         }
       }
     },
-    "integrations.tracing.headers" : {
+    "integrations.otel.headers" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61851,7 +61851,7 @@
         }
       }
     },
-    "integrations.tracing.headers_hint" : {
+    "integrations.otel.headers_hint" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61881,7 +61881,7 @@
         }
       }
     },
-    "integrations.tracing.protocol" : {
+    "integrations.otel.protocol" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61911,7 +61911,7 @@
         }
       }
     },
-    "integrations.tracing.protocol_hint" : {
+    "integrations.otel.protocol_hint" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61941,7 +61941,7 @@
         }
       }
     },
-    "integrations.tracing.ratio_invalid" : {
+    "integrations.otel.ratio_invalid" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -61971,7 +61971,7 @@
         }
       }
     },
-    "integrations.tracing.sample_ratio" : {
+    "integrations.otel.sample_ratio" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -62001,7 +62001,7 @@
         }
       }
     },
-    "integrations.tracing.sample_ratio_hint" : {
+    "integrations.otel.sample_ratio_hint" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
@@ -62031,7 +62031,7 @@
         }
       }
     },
-    "integrations.tracing.section_label" : {
+    "integrations.otel.section_label" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {

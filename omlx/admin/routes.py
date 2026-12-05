@@ -6611,18 +6611,18 @@ async def update_global_settings(
     if otel_changed:
         from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
-        from ..tracing import init_tracing, shutdown_tracing
+        from ..otel import init_otel, shutdown_otel
 
-        # The lifespan only instruments httpx when tracing was already on.
+        # The lifespan only instruments httpx when OTel was already on.
         if global_settings.otel.enabled:
-            init_tracing(global_settings.otel)
+            init_otel(global_settings.otel)
             HTTPXClientInstrumentor().instrument()
         else:
             HTTPXClientInstrumentor().uninstrument()
-            shutdown_tracing()
+            shutdown_otel()
         runtime_applied.append("otel")
         logger.info(
-            f"Tracing re-initialized: enabled={global_settings.otel.enabled}, "
+            f"OTel re-initialized: enabled={global_settings.otel.enabled}, "
             f"endpoint={global_settings.otel.exporter_otlp_endpoint!r}"
         )
     if pending_max_concurrent_requests is not None:

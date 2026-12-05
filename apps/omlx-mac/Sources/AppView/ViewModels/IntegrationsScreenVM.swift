@@ -707,7 +707,7 @@ final class IntegrationsScreenVM {
             patch.otelExporterOtlpProtocol = submitted.exporterOtlpProtocol
         case .sampleRatio:
             guard let value = Double(Self.trimmed(submitted.sampleRatio)), (0.0...1.0).contains(value) else {
-                lastError = String(localized: "integrations.tracing.ratio_invalid",
+                lastError = String(localized: "integrations.otel.ratio_invalid",
                                    defaultValue: "Enter a number between 0 and 1.",
                                    comment: "Invalid tracing sample ratio")
                 return

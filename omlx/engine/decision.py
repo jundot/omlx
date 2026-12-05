@@ -25,7 +25,7 @@ from ..models.d1 import D1Model
 from ..models.d3 import D3Model
 from ..models.openjev import OpenJevModel
 from ..scheduler import _CONTENDED_CHUNK_FLOOR, SchedulerConfig
-from ..tracing import genai_engine_span
+from ..otel import genai_engine_span
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
 

@@ -50,7 +50,7 @@ from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
-from ..tracing import emit_phase_spans, genai_engine_span, tracing_enabled
+from ..otel import emit_phase_spans, genai_engine_span, otel_enabled
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
 from .base import BaseEngine, GenerationOutput
@@ -1687,7 +1687,7 @@ class SplashEngine(BaseEngine):
         state = _StreamState()
         request_id = request_id or uuid.uuid4().hex
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
-        if tracing_enabled():
+        if otel_enabled():
             live.otel_context = get_current()
             live.arrival_wall_ns = time.time_ns()
         self._live[request_id] = live
