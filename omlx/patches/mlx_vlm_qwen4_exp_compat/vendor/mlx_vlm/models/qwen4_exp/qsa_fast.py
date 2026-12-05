@@ -959,6 +959,25 @@ def _two_pass_blocks(n_simds: int, keys: int) -> int | None:
     return None
 
 
+def masked_decode_sdpa_ready(
+    query_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    key_len: int,
+    dtype: mx.Dtype,
+) -> bool:
+    if (
+        _DECODE_SDPA_DISABLED
+        or head_dim != 256
+        or dtype not in (mx.bfloat16, mx.float16)
+        or key_len < 1024
+        or kv_heads <= 0
+        or query_heads % kv_heads
+    ):
+        return False
+    return _two_pass_blocks(query_heads // kv_heads, key_len) is not None
+
+
 def masked_decode_sdpa(
     queries: mx.array,
     keys: mx.array,
@@ -971,8 +990,6 @@ def masked_decode_sdpa(
     only the unmasked keys; None where MLX's kernel plan is not transcribed."""
 
     global _DECODE_SDPA_DISABLED, _DECODE_SDPA_KERNELS
-    if _DECODE_SDPA_DISABLED:
-        return None
     if queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4 or mask.ndim != 4:
         return None
     _, query_heads, rows, head_dim = queries.shape
@@ -980,16 +997,15 @@ def masked_decode_sdpa(
     if (
         queries.shape[0] != 1
         or rows != 1
-        or head_dim != 256
         or keys.shape != (1, kv_heads, key_len, head_dim)
         or values.shape != keys.shape
-        or queries.dtype not in (mx.bfloat16, mx.float16)
         or keys.dtype != queries.dtype
         or values.dtype != queries.dtype
         or mask.dtype != mx.bool_
         or mask.shape != (1, 1, 1, key_len)
-        or key_len < 1024  # below it MLX may run the one-pass kernel
-        or query_heads % kv_heads
+        or not masked_decode_sdpa_ready(
+            query_heads, kv_heads, head_dim, key_len, queries.dtype
+        )
     ):
         return None
     gqa_factor = query_heads // kv_heads
@@ -2310,5 +2326,6 @@ __all__ = [
     "contiguous_causal_query_chunk",
     "decode_block_selection_mask",
     "masked_decode_sdpa",
+    "masked_decode_sdpa_ready",
     "pool_completed_index_keys",
 ]

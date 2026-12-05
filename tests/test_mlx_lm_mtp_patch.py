@@ -32,6 +32,7 @@ from omlx.patches.mlx_lm_mtp import batch_generator as bg
 from omlx.patches.mlx_lm_mtp import (
     batched_head,
     cache_rollback,
+    context_copy,
     fused_batch,
     qwen35_model,
 )
@@ -3968,18 +3969,24 @@ def test_first_token_streams_before_mtp_init(monkeypatch, limit, align, fail, se
     assert actual == expected
 
 
+@pytest.mark.parametrize("adaptive", [False, True])
 @pytest.mark.parametrize("wrong", [None, 0, 3])
-def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
-    from omlx.patches.mlx_lm_mtp import context_copy
-
+def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong, adaptive):
     prompt, limit = [1, 2], 30
     standard = CapturingCountingModel()
     standard._omlx_mtp_decode_enabled = False
     expected, _ = generate(standard, [prompt], [limit])
 
-    model = _drafted_counting_model(5)
+    model = _drafted_counting_model(5, adaptive=adaptive)
     drafter = model._omlx_drafter
     drafter.context_copy = True
+    predraft_log = []
+    if adaptive:
+        drafter.predraft = (
+            lambda _b, s, *_a: predraft_log.append(("pre", s.copy_drafts)) or True
+        )
+        drafter.adopt_predraft = lambda state, n: predraft_log.append(("adopt", n))
+        drafter.discard_predraft = lambda: predraft_log.append("discard")
     copies = []
 
     def propose(self, limit):
@@ -3993,14 +4000,24 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     monkeypatch.setattr(
         context_copy.ContextCopy,
         "observe",
-        lambda self, accepted, drafted: copies.append(accepted),
+        lambda self, accepted, drafted: copies.append((accepted, drafted)),
     )
     output, terminal = generate(model, [prompt], [limit])
     assert output == expected
     assert copies
-    # Copy cycles feed their committed rows without drafting a block.
+    if adaptive:
+        assert copies[0][1] == 5
+        assert ("pre", True) not in predraft_log
+        assert predraft_log[:2] == [("pre", False), "discard"]
     for uid in terminal:
-        assert drafter.fed[uid] == len(output[uid])
+        assert drafter.fed[uid] - len(output[uid]) in ((0, 1) if adaptive else (0,))
+
+    gated = _drafted_counting_model(5, adaptive=adaptive)
+    gated._omlx_drafter.context_copy = 64
+    copies.clear()
+    gated_out, _ = generate(gated, [prompt], [limit])
+    assert gated_out == expected
+    assert not copies
 
 
 class IllegalThenLegalDrafter(TableDrafter):

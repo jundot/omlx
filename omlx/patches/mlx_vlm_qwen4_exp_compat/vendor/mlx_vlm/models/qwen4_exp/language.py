@@ -33,7 +33,7 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import cached_per_module, stacked_weights
-from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
+from omlx.patches.qwen35_verify_qmm import is_nax_available, is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
 
@@ -67,6 +67,7 @@ from .qsa_fast import (
     decode_block_selection_masks_rows,
     decode_block_selection_scores_masks,
     masked_decode_sdpa,
+    masked_decode_sdpa_ready,
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
@@ -2699,9 +2700,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 pooled_keys = mx.expand_dims(
                     raw_pooled_keys[:, :max_blocks], axis=1
                 ).astype(mx.float32)
-                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
-                    0, 1, 3, 2
-                )
+                if _row_exact_verify_armed():
+                    all_scores = index_queries.astype(
+                        mx.float32
+                    ) @ pooled_keys.transpose(0, 1, 3, 2)
+                else:
+                    all_scores = (
+                        index_queries.transpose(0, 2, 1, 3)
+                        .reshape(batch, length * indexer.n_heads, indexer.head_dim)
+                        .astype(mx.float32)
+                        @ pooled_keys[:, 0, :max_blocks].swapaxes(-1, -2)
+                    ).reshape(batch, length, indexer.n_heads, max_blocks).transpose(
+                        0, 2, 1, 3
+                    )
                 masks_2d = decode_block_selection_masks_rows(
                     all_scores,
                     head_dim=indexer.head_dim,
@@ -2715,8 +2726,14 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             scores_all = (
                 None
                 if _row_exact_verify_armed()
-                else index_queries.astype(mx.float32)
-                @ pooled_keys[:, :, :max_blocks].transpose(0, 1, 3, 2)
+                else (
+                    index_queries.transpose(0, 2, 1, 3)
+                    .reshape(batch, length * indexer.n_heads, indexer.head_dim)
+                    .astype(mx.float32)
+                    @ pooled_keys[:, 0, :max_blocks].swapaxes(-1, -2)
+                )
+                .reshape(batch, length, indexer.n_heads, max_blocks)
+                .transpose(0, 2, 1, 3)
             )
             row_masks = []
             for row in range(length):
@@ -3022,7 +3039,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 cache._omlx_last_prefill_gathered = True
             return self._row_exact_gathered_verify(x, cache, position_ids)
 
-        if self._gathered_text_verify_eligible(
+        prefer_masked = (
+            not is_nax_available()
+            and self._row_exact_masked_verify_eligible(
+                x, mask, cache, position_embeddings, target_verify
+            )
+            and masked_decode_sdpa_ready(
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+                cache.offset + 1,
+                x.dtype,
+            )
+        )
+        if not prefer_masked and self._gathered_text_verify_eligible(
             x,
             mask,
             cache,
@@ -3035,7 +3065,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 x, cache, position_ids, target_verify=True
             )
 
-        if self._row_exact_masked_verify_eligible(
+        if prefer_masked or self._row_exact_masked_verify_eligible(
             x, mask, cache, position_embeddings, target_verify
         ):
             cache._omlx_last_prefill_gathered = False
