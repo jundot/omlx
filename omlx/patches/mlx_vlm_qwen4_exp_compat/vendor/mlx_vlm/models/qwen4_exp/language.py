@@ -32,7 +32,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_pl
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
-from omlx.patches.module_cache import stacked_weights
+from omlx.patches.module_cache import cached_per_module, stacked_weights
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -2584,13 +2584,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]],
         target_verify: bool,
     ) -> bool:
-        """Multi-row row-exact verify windows whose serial decode steps all take
-        the masked QSA arm (``_masked_decode``): past the block budget from the
-        first row on, positions the gathered arms above do not take. One-row
-        windows keep the path below, which already selects with the decode
-        kernel and runs MLX's SDPA (same bits, faster below ~16K keys)."""
-
-        if not (target_verify and _row_exact_verify_armed()):
+        if not target_verify:
             return False
         causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
         if not (
@@ -2695,8 +2689,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 compress_ratio=indexer.compress_ratio,
                 block_topk=indexer.block_topk,
             )
-            if masks_2d is None and batched_indexer_scores_exact(
-                index_queries.dtype, indexer.n_heads, indexer.head_dim, length
+            if masks_2d is None and (
+                not _row_exact_verify_armed()
+                or batched_indexer_scores_exact(
+                    index_queries.dtype, indexer.n_heads, indexer.head_dim, length
+                )
             ):
                 max_blocks = n_last // indexer.compress_ratio
                 pooled_keys = mx.expand_dims(
@@ -2714,15 +2711,25 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
         if masks_2d is None:
             pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
+            max_blocks = n_last // indexer.compress_ratio
+            scores_all = (
+                None
+                if _row_exact_verify_armed()
+                else index_queries.astype(mx.float32)
+                @ pooled_keys[:, :, :max_blocks].transpose(0, 1, 3, 2)
+            )
             row_masks = []
             for row in range(length):
                 key_tokens = past_len + row + 1
                 blocks = key_tokens // indexer.compress_ratio
                 # A contiguous one-row FP32 query, as the serial step builds it: a
                 # strided row view takes another matmul kernel (other FP32 sums).
-                scores = index_queries[:, :, row : row + 1].astype(
-                    mx.float32
-                ) @ pooled_keys[:, :, :blocks].transpose(0, 1, 3, 2)
+                scores = (
+                    scores_all[:, :, row : row + 1, :blocks]
+                    if scores_all is not None
+                    else index_queries[:, :, row : row + 1].astype(mx.float32)
+                    @ pooled_keys[:, :, :blocks].transpose(0, 1, 3, 2)
+                )
                 row_masks.append(indexer.aligned_row_mask(scores, key_tokens))
             if all(m.dtype == mx.bool_ and m.shape == (1, 1, 1, past_len + r + 1) for r, m in enumerate(row_masks)):
                 padded = [
@@ -3115,7 +3122,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return 0
         rows = x.shape[1]
         if target_verify:
-            if not (2 <= rows <= attn_fused.MAX_ROWS and _row_exact_verify_armed()):
+            if not (2 <= rows <= attn_fused.MAX_ROWS):
                 return 0
         elif rows != 1:
             return 0
@@ -3126,18 +3133,17 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return 0
         indexer = self.indexer
         past = cache.offset
-        # The indexer returns no mask while its blocks fit the budget; past it
-        # only a decode row gets here (_masked_decode).
         dense = (cache._index_offset + rows) // indexer.compress_ratio <= indexer.block_topk
         if not (dense or rows == 1):
             return 0
-        if (
-            not self._dense_sdpa_gate_ready(x, position_ids)
-            or dense
-            and attn_fused.row_plan(past + 1, past + rows) is None
-            or not self._fused_projections_ready(x, position_ids)
-        ):
+        exact = rows == 1 or _row_exact_verify_armed()
+        if not self._fused_projections_ready(x, position_ids):
             return 0
+        if exact:
+            if not self._dense_sdpa_gate_ready(x, position_ids) or (
+                dense and attn_fused.row_plan(past + 1, past + rows) is None
+            ):
+                return 0
         return rows
 
     def _prep_ready(self, x: mx.array, pos_ndim: int) -> bool:
@@ -3247,7 +3253,47 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             3 if position_ids is None else position_ids.ndim,
         )
 
-    def _fused_projections_ready(self, x: mx.array, position_ids: Optional[mx.array]) -> bool:
+    def _build_stacked_qkv_index(self):
+        projs = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+        first = projs[0]
+        if not all(
+            isinstance(p, nn.QuantizedLinear)
+            and getattr(p, "mode", "affine") == "affine"
+            and p.bits == first.bits
+            and p.group_size == first.group_size
+            and p.get("biases") is not None
+            and p.scales.dtype == first.scales.dtype
+            and p.biases.dtype == first.scales.dtype
+            and "bias" not in p
+            and p.weight.shape[1] == first.weight.shape[1]
+            for p in projs
+        ):
+            return None
+        weights = mx.concatenate([p.weight for p in projs], axis=0)
+        scales = mx.concatenate([p.scales for p in projs], axis=0)
+        biases = mx.concatenate([p.biases for p in projs], axis=0)
+        mx.eval(weights, scales, biases)
+        splits = []
+        offset = 0
+        for p in projs[:-1]:
+            offset += int(p.weight.shape[0])
+            splits.append(offset)
+        stacked = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+        nn.Module.__init__(stacked)
+        stacked.group_size = first.group_size
+        stacked.bits = first.bits
+        stacked.mode = first.mode
+        stacked["weight"] = weights
+        stacked["scales"] = scales
+        stacked["biases"] = biases
+        stacked.freeze()
+        return stacked, splits
+
+    def _fused_projections_ready(
+        self,
+        x: mx.array,
+        position_ids: Optional[mx.array],
+    ) -> bool:
         """Whether ``_fused_prologue`` runs these rows: the grouped projection
         launch takes the four projections and ``prep_qk`` this layout."""
         projs = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
@@ -3258,53 +3304,74 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return False
         if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
             return False
+        rows = x.shape[0] * x.shape[1]
+        row_exact = rows == 1 or _row_exact_verify_armed()
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
-            return (
-                row_exact_qmv._group_plan(
-                    projs,
-                    x,
-                    x.shape[0] * x.shape[1],
-                    _fused_tile(x.shape[0] * x.shape[1]),
+            if row_exact:
+                return (
+                    row_exact_qmv._group_plan(
+                        projs,
+                        x,
+                        rows,
+                        _fused_tile(rows),
+                    )
+                    is not None
                 )
-                is not None
+            stacked = cached_per_module(
+                self,
+                "_omlx_stacked_qkv_index",
+                Qwen4ExpAttention._build_stacked_qkv_index,
             )
-        k = int(x.shape[-1])
-        return (
-            x.dtype in (mx.bfloat16, mx.float16)
-            and k >= 128
-            and k % 128 == 0
-            and mx.default_device() == mx.gpu
-            and all(
-                type(proj) is nn.Linear
-                and proj.weight.dtype == x.dtype
-                and "bias" not in proj
-                and 4 <= int(proj.weight.shape[0])
-                and k < 16 * int(proj.weight.shape[0])
-                for proj in projs
+            return stacked is not None and stacked[0].scales.dtype == x.dtype
+        if rows > 1 and row_exact:
+            k = int(x.shape[-1])
+            return (
+                x.dtype in (mx.bfloat16, mx.float16)
+                and k >= 128
+                and k % 128 == 0
+                and mx.default_device() == mx.gpu
+                and all(
+                    type(proj) is nn.Linear
+                    and proj.weight.dtype == x.dtype
+                    and "bias" not in proj
+                    and 4 <= int(proj.weight.shape[0])
+                    and k < 16 * int(proj.weight.shape[0])
+                    for proj in projs
+                )
             )
+        return all(
+            type(proj) is nn.Linear
+            and proj.weight.dtype == x.dtype
+            and "bias" not in proj
+            for proj in projs
         )
 
     def _fused_prologue(self, x: mx.array, past: int, position_ids: Optional[mx.array]):
-        """The four projections in one launch, then the q/k norms and MRoPE in
-        one: ``(q_out [R, heads * 2 * D], index_out, v_out, queries, keys,
-        index_positions)``, each value as the MLX ops compute it."""
         rows = x.shape[1]
         indexer = self.indexer
         projs = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
+        exact = rows == 1 or _row_exact_verify_armed()
         if isinstance(self.q_proj, nn.QuantizedLinear):
-            q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
-                projs,
-                x,
-                *_fused_tile(rows),
-            )
+            if exact:
+                q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
+                    projs,
+                    x,
+                    *_fused_tile(rows),
+                )
+            else:
+                stacked, splits = cached_per_module(
+                    self,
+                    "_omlx_stacked_qkv_index",
+                    Qwen4ExpAttention._build_stacked_qkv_index,
+                )
+                q_out, k_out, v_out, index_out = mx.split(stacked(x), splits, axis=-1)
         else:
             weights, splits = stacked_weights(projs, "_omlx_fused_dense_qkv_index")
-            projected = row_exact_gemv.linear(weights, x) if rows > 1 else None
+            projected = row_exact_gemv.linear(weights, x) if rows > 1 and exact else None
             if projected is None:
                 projected = mx.matmul(x, weights.swapaxes(-1, -2))
             q_out, k_out, v_out, index_out = mx.split(projected, splits, axis=-1)
         if position_ids is None:
-            # What the indexer and _prepare_projected_qkv build.
             index_positions = indexer._default_position_ids(1, past, rows)
             rope_positions = mx.tile(
                 mx.expand_dims(mx.arange(past, past + rows), axis=0), (3, 1, 1)
@@ -3316,13 +3383,15 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         return q_out, index_out, v_out, queries, keys, index_positions
 
     def _fused_output(self, output: mx.array, rows: int) -> mx.array:
-        """``o_proj`` of the gated rows in one launch (each row's one-row bits)."""
         if isinstance(self.o_proj, nn.QuantizedLinear):
-            projected = row_exact_qmv.quantized_linears_tiled(
-                (self.o_proj,), output, *_fused_tile(rows)
-            )
-            if projected is not None:
-                return projected[0]
+            if rows == 1 or _row_exact_verify_armed():
+                projected = row_exact_qmv.quantized_linears_tiled(
+                    (self.o_proj,), output, *_fused_tile(rows)
+                )
+                if projected is not None:
+                    return projected[0]
+            else:
+                return self.o_proj(output)
         return self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
 
     def _fused_forward(
@@ -3331,13 +3400,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         cache: QSAKVCache,
         position_ids: Optional[mx.array],
     ) -> mx.array:
-        """The generic path's result for ``_fused_rows``' calls in five
-        launches (the four projections; q/k norms and MRoPE; SDPA with the
-        gate in two; o_proj) plus the four cache appends and the gate's
-        sigmoid; a masked decode row keeps the indexer's selection and the
-        selected-keys SDPA. Every value takes the float operations of the MLX
-        ops it replaces, in their order."""
-
         rows = x.shape[1]
         indexer = self.indexer
         past = cache.offset
@@ -3346,7 +3408,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x, past, position_ids
         )
         if dense:
-            # indexer.from_projected's append; it then selects every block.
             index_out = index_out.reshape(
                 1, rows, indexer.n_heads + indexer.kv_heads, indexer.head_dim
             )
@@ -3356,17 +3417,38 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             qsa_mask = indexer.from_projected(index_out, cache, index_positions)
         values = v_out.reshape(1, rows, self.num_key_value_heads, -1).transpose(0, 2, 1, 3)
         keys, values = cache.update_and_fetch(keys, values)
-        # MLX's own sigmoid of each head's gate half.
         gate = mx.sigmoid(q_out.reshape(rows, self.num_attention_heads, 2, -1)[:, :, 1])
         if qsa_mask is None:
-            output = attn_fused.dense_sdpa_gate(
-                queries,
-                keys,
-                values,
-                gate,
-                self.scale,
-                attn_fused.row_plan(past + 1, past + rows),
-            )
+            if rows == 1 or _row_exact_verify_armed():
+                output = attn_fused.dense_sdpa_gate(
+                    queries,
+                    keys,
+                    values,
+                    gate,
+                    self.scale,
+                    attn_fused.row_plan(past + 1, past + rows),
+                )
+            else:
+                output = q35_language._qwen3_5_left_padded_attention(
+                    queries,
+                    keys,
+                    values,
+                    cache=cache,
+                    scale=self.scale,
+                    mask="causal",
+                )
+                if output is None:
+                    output = q35_language.scaled_dot_product_attention(
+                        queries,
+                        keys,
+                        values,
+                        cache=cache,
+                        scale=self.scale,
+                        mask="causal",
+                    )
+                output = output.transpose(0, 2, 1, 3).reshape(
+                    1, rows, -1
+                ) * gate.reshape(1, rows, -1)
         else:
             output = masked_decode_sdpa(queries, keys, values, qsa_mask, self.scale)
             if output is None:
@@ -5548,15 +5630,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
         target_verify: bool = False,
         write=None,
         defer_write: bool = False,
+        capture_mixed: Optional[list] = None,
     ):
         """``write`` is the previous layer's pending (branch, gate) residual
         write onto ``hidden_states``. ``defer_write`` returns this layer's own
         pending write as ``(residual, branch, gate)`` instead of applying it."""
-        # Children by item (one dict lookup, not nn.Module.__getattr__):
-        # this runs for every layer of every decode step.
         if "ple" in self:
             if write is not None:
-                # The PLE block reads the full residual.
                 hidden_states = _hc_write(hidden_states, *write)
                 write = None
             hidden_states = hidden_states + self["ple"](
@@ -5572,6 +5652,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             target_verify=target_verify,
             write=write,
         )
+        if capture_mixed is not None:
+            capture_mixed.append(mixed)
         if self.is_linear:
             linear_attn = self["linear_attn"]
             branch = (
@@ -5648,12 +5730,13 @@ class Qwen4ExpModel(nn.Module):
             ssm_mask = mask
 
         capture = set(capture_layer_ids or [])
+        next_layer_mix = (
+            hidden_sink is not None
+            and bool(capture)
+            and str(self.args.model_type).startswith("qwen4_moe")
+        )
         target_verify = gdn_sink is not None
-        # Each layer's tail residual write stays pending and is applied inside
-        # the next hyper-connection norm; ``hidden_states`` is the residual
-        # before it.
         defer_write = hc_fused.write_enabled()
-        # Every layer keeps the residual's leading (batch, rows) dims.
         eager = (
             _EAGER_DISPATCH
             and hidden_states.shape[0] * hidden_states.shape[1]
@@ -5662,6 +5745,11 @@ class Qwen4ExpModel(nn.Module):
         write = None
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
+            layer_capture = (
+                hidden_sink
+                if next_layer_mix and index > 0 and (index - 1) in capture
+                else None
+            )
             hidden_states = layer(
                 hidden_states,
                 inputs,
@@ -5672,6 +5760,7 @@ class Qwen4ExpModel(nn.Module):
                 target_verify=target_verify,
                 write=write,
                 defer_write=defer_write,
+                capture_mixed=layer_capture,
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
@@ -5679,7 +5768,7 @@ class Qwen4ExpModel(nn.Module):
                 index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
             ):
                 mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and index in capture:
+            if hidden_sink is not None and not next_layer_mix and index in capture:
                 if write is None:
                     mixed = self.hyper_connection_mixer(
                         hidden_states, target_verify=target_verify
@@ -5693,7 +5782,6 @@ class Qwen4ExpModel(nn.Module):
 
         mixed = None
         if write is not None:
-            # The final mixer applies the last write and returns the residual.
             mixed, hidden_states = self.hyper_connection_mixer(
                 hidden_states, target_verify=target_verify, write=write
             )
@@ -5713,14 +5801,14 @@ class Qwen4ExpModel(nn.Module):
                     )
 
         if hidden_sink is not None and capture_layer_ids == []:
-            # Lightning MTP consumes all residual streams before the final
-            # mixer. Ordinary layer captures retain their mixed representation.
             hidden_sink.append(hidden_states)
 
         if mixed is None:
             mixed = self.hyper_connection_mixer(
                 hidden_states, target_verify=target_verify
             )
+        if next_layer_mix and len(self.layers) - 1 in capture:
+            hidden_sink.append(mixed)
         return mixed
 
 
@@ -5854,9 +5942,14 @@ class Qwen4ExpMTPModule(nn.Module):
 class LanguageModel(Qwen3_5LanguageModel):
     _omlx_mtp_multi_request = True
     _omlx_mtp_batch_rollback = True
-    # Lightning MTP verify rows reproduce one-row decode arithmetic, so
-    # greedy MTP output equals MTP-off output (batch_generator._row_exact_verify).
-    _omlx_mtp_row_exact_verify = True
+    _omlx_mtp_max_verify_rows = 16
+
+    @property
+    def _omlx_mtp_row_exact_verify(self) -> bool:
+        return getattr(self, "_omlx_drafter", None) is None
+
+    def mtp_shared_verify_rows(self) -> int:
+        return self._omlx_mtp_max_verify_rows
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)
@@ -5913,22 +6006,45 @@ class LanguageModel(Qwen3_5LanguageModel):
         return getattr(owner, "mtp", None) if owner is not None else None
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
+        kwargs.pop("n_confirmed", None)
         return_hidden = bool(kwargs.get("return_hidden", False))
-        mtp_capture = return_hidden and kwargs.get("capture_layer_ids") is None
+        if not return_hidden:
+            drafter = getattr(self, "_omlx_drafter", None)
+            scope = getattr(drafter, "scope_uids", None)
+            if (
+                scope
+                and inputs is not None
+                and inputs_embeds is None
+                and inputs.ndim == 2
+                and inputs.shape[0] == len(scope)
+                and inputs.shape[1] == 1
+                and kwargs.get("capture_layer_ids") is None
+            ):
+                output = super().__call__(
+                    inputs,
+                    inputs_embeds,
+                    mask,
+                    cache,
+                    capture_layer_ids=list(drafter.target_layer_ids),
+                    **kwargs,
+                )
+                drafter.observe(scope, output.hidden_states)
+                return output
+            return super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
+
+        mtp_capture = kwargs.get("capture_layer_ids") is None
         if mtp_capture:
             kwargs["capture_layer_ids"] = []
-        # One-row windows (the activation step, depth-0 cycles) have no draft to
-        # reject, so they run the serial decode step rather than a verify forward.
         one_row_step = (
-            mtp_capture
-            and inputs_embeds is None
-            and tuple(inputs.shape) == (1, 1)
+            inputs_embeds is None
+            and inputs.ndim == 2
+            and inputs.shape[1] == 1
             and cache is not None
             and not any(getattr(c, "_speculation", None) is not None for c in cache)
         )
         transaction = (
             start_speculative_cache(cache or [], inputs.shape[1])
-            if mtp_capture and not one_row_step
+            if not one_row_step
             else None
         )
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None

@@ -10,6 +10,8 @@ from omlx.utils.model_loading import dflash_batched_supported, dflash_compatibil
     ("model_type", "engine_type"),
     [
         ("qwen3_5_moe", "vlm"),
+        ("qwen4_exp", "vlm"),
+        ("qwen4_moe", "vlm"),
         ("minicpmv4_7", "vlm"),
         ("qwen3_moe", "batched"),
         ("inkling2", "vlm"),

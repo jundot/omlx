@@ -17,25 +17,24 @@ import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.rope_utils import initialize_rope
 
-from ...patches import qwen35_verify_qmm
+from ...patches import qwen35_packed_linear, qwen35_verify_qmm
 
 
 def gated_mlp(mlp, x: mx.array) -> mx.array:
     """Gated MLP; eight-row verify shapes fuse gate, up and swiglu."""
     gate = getattr(mlp, "gate_proj", None)
     up = getattr(mlp, "up_proj", None)
-    # The fused kernel computes SiLU gating; MLPs with their own activation
-    # (MiniMax SwiGLU-OAI) run their module.
-    if (
-        gate is not None
-        and not hasattr(mlp, "act_fn")
-        and qwen35_verify_qmm.sg8_swiglu_eligible(gate, up, x)
-    ):
-        batch, length, width = x.shape
-        hidden = qwen35_verify_qmm.vk_swiglu_sg8(
-            x.reshape(batch * length, width), gate, up
-        )
-        return mlp.down_proj(hidden.reshape(batch, length, -1))
+    if gate is not None and not hasattr(mlp, "act_fn"):
+        packed = qwen35_packed_linear.project((gate, up), x)
+        if packed is not None:
+            g, u = packed
+            return mlp.down_proj(nn.silu(g) * u)
+        if qwen35_verify_qmm.sg8_swiglu_eligible(gate, up, x):
+            batch, length, width = x.shape
+            hidden = qwen35_verify_qmm.vk_swiglu_sg8(
+                x.reshape(batch * length, width), gate, up
+            )
+            return mlp.down_proj(hidden.reshape(batch, length, -1))
     return mlp(x)
 
 
@@ -66,16 +65,21 @@ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
         return (attn.q_proj(x), *context_kv(context), attn.k_proj(x), attn.v_proj(x))
     fused = getattr(attn, "qkv_proj", None)
     if fused is None:
+        v_proj = getattr(attn, "v_proj", None)
+        qkv = qwen35_packed_linear.project((attn.q_proj, attn.k_proj, v_proj), x)
+        ckv = qwen35_packed_linear.project((attn.k_proj, v_proj), context)
+        if qkv is not None and ckv is not None:
+            return (qkv[0], ckv[0], ckv[1], qkv[1], qkv[2])
         project_kv = getattr(attn, "_project_kv", None)
-        if project_kv is None:
-            return (
-                attn.q_proj(x),
-                attn.k_proj(context),
-                attn.v_proj(context),
-                attn.k_proj(x),
-                attn.v_proj(x),
-            )
-        return (attn.q_proj(x), *project_kv(context), *project_kv(x))
+        if project_kv is not None:
+            return (attn.q_proj(x), *project_kv(context), *project_kv(x))
+        return (
+            attn.q_proj(x),
+            attn.k_proj(context),
+            attn.v_proj(context),
+            attn.k_proj(x),
+            attn.v_proj(x),
+        )
     # One read of the fused weight serves the context and the block rows.
     width = int(context.shape[1])
     out = fused(mx.concatenate([context, x], axis=1))
