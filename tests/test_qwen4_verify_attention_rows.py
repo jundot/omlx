@@ -333,3 +333,74 @@ def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width)
             assert _bit_equal(actual, wanted)
         cache.trim(width - 1)
         reference.trim(width - 1)
+
+
+def _packed_state(cache):
+    arrays = [
+        cache.packed[..., : cache.offset, :],
+        cache.index_keys,
+        cache.index_position_ids,
+    ]
+    copies = [mx.array(a) for a in arrays]
+    mx.eval(copies)
+    return copies
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+@pytest.mark.parametrize(
+    "context,rows,text_positions",
+    # Inside the budget, across its edge, past it; served rank-three and
+    # rank-two text positions.
+    [
+        (600, 3, False),
+        (2049, 4, False),
+        (2060, 3, False),
+        (16382, 4, False),
+        (900, 2, True),
+        (8200, 2, True),
+    ],
+)
+def test_turboquant_verify_rows_equal_serial_decode_steps(
+    shared_prefill, monkeypatch, bits, context, rows, text_positions
+):
+    """A packed QSA cache: the window and each serial step on the packed rows
+    kernels, every output and packed cache array equal."""
+    attn, cache = shared_prefill(context)
+    cache = cache.to_turboquant(bits)
+    served = []
+    original = language.qsa_turboquant_attention
+
+    def recording(queries, *args, **kwargs):
+        output = original(queries, *args, **kwargs)
+        if output is not None:
+            served.append(int(queries.shape[2]))
+        return output
+
+    monkeypatch.setattr(language, "qsa_turboquant_attention", recording)
+    mx.random.seed(41 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+
+    verified = _verify(attn, cache, x, text_positions=text_positions)
+    verified_state = _packed_state(cache)
+    cache.trim(rows)
+    serial = _serial(attn, cache, x, text_positions=text_positions)
+    serial_state = _packed_state(cache)
+
+    assert served == [rows] + [1] * rows
+    assert _bit_equal(verified, serial)
+    for got, want in zip(verified_state, serial_state):
+        assert _bit_equal(got, want)
+
+
+def test_turboquant_decode_tracks_the_float_cache(shared_prefill):
+    """8-bit packed K/V: decode outputs within a few percent of float."""
+    attn, cache = shared_prefill(16382)
+    packed = _copy_cache(cache).to_turboquant(8)
+    mx.random.seed(5)
+    x = (mx.random.normal((1, 1, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    float_out = _serial(attn, cache, x)
+    packed_out = _serial(attn, packed, x)
+    a = float_out.astype(mx.float32)
+    b = packed_out.astype(mx.float32)
+    rel = (mx.linalg.norm(a - b) / mx.linalg.norm(a)).item()
+    assert rel < 0.05, rel
