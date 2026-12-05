@@ -49,6 +49,13 @@ _THINK_TAG_PATTERN = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 _THINK_OPEN = "<think>\n"
 _THINK_CLOSE = "</think>\n"
 
+# A low-bit gpt-oss can cut a tool header to "to=functions.grep>{...}" with no
+# <|constrain|>/<|message|>; the Harmony parser then drops the whole call (#5224).
+_CUT_TOOL_HEADER = re.compile(
+    r"(<\|channel\|>\w+ to=functions\.[^\s<>]+)\s*>((?:(?!<\|).)*)<\|call\|>",
+    re.DOTALL,
+)
+
 # Harmony special tokens that should not be streamed
 _HARMONY_SPECIAL_TOKENS = [
     "<|start|>",
@@ -59,6 +66,17 @@ _HARMONY_SPECIAL_TOKENS = [
     "<|call|>",
     "<|constrain|>",
 ]
+
+
+def _restore_cut_tool_header(match: re.Match[str]) -> str:
+    """Rebuild a cut tool header when what follows is a JSON object."""
+    header, arguments = match.group(1), match.group(2)
+    try:
+        if not isinstance(json.loads(arguments), dict):
+            return match.group(0)
+    except ValueError:
+        return match.group(0)
+    return f"{header} <|constrain|>json<|message|>{arguments}<|call|>"
 
 
 def _has_no_real_recipient(recipient: str | None) -> bool:
@@ -466,6 +484,11 @@ def parse_tool_calls_from_tokens(
         logger.info(
             f"parse_tool_calls input ({len(full_token_ids)} tokens): {decoded_text[:300]!r}..."
         )
+
+        repaired_text = _CUT_TOOL_HEADER.sub(_restore_cut_tool_header, decoded_text)
+        if repaired_text != decoded_text:
+            logger.warning("Harmony tool call header was missing <|message|>; repaired it")
+            full_token_ids = encoding.encode(repaired_text, allowed_special="all")
 
         # Same parse as parse_messages_from_completion_tokens, but a malformed
         # or cut-off last message keeps the messages completed before it.
