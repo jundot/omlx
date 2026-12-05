@@ -259,6 +259,8 @@ class Qwen4ExpAdapter(StageAdapter):
 
     def keep_first(self, lm: Any, k: int) -> None:
         lm.model.layers = _layers(lm)[:k]
+        # A partial trunk cannot run the loop span.
+        lm.model.loop = None
         for layer in lm.model.layers:
             if "ple" in layer:
                 embedding = layer.ple.ple_embedding
@@ -270,11 +272,14 @@ class Qwen4ExpAdapter(StageAdapter):
     @contextmanager
     def use_first(self, lm: Any, k: int):
         layers = _layers(lm)
+        loop = getattr(lm.model, "loop", None)
         lm.model.layers = layers[:k]
+        lm.model.loop = None
         try:
             yield
         finally:
             lm.model.layers = layers
+            lm.model.loop = loop
 
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
         maybe_apply_pre_load_patches(path, None, for_vlm=True)

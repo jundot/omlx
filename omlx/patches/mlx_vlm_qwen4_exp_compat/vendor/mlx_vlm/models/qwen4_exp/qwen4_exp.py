@@ -16,6 +16,7 @@ from .language import (
     compile_hyper_connections,
     fuse_hyper_connection_projections,
     fuse_resident_ple_embeddings,
+    get_loop_adapter_path,
     get_mtp_runtime,
     get_ple_runtime_mode,
 )
@@ -42,6 +43,7 @@ _MLX_LM_PREFIXES = (
 )
 _MLX_LM_NGRAM_TABLE_RE = re.compile(r"\.ngram_embedding\.(\d+)\.")
 _PLE_ID_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+_LOOP_TENSOR_RE = re.compile(r"^(workspace_entry|mixer|pass)\.")
 _RMSNORM_CENTER_ANCHOR_RE = re.compile(
     r"^language_model\.model\.layers\.\d+"
     r"\.attn_hyper_connection\.hc_norm\.weight$"
@@ -212,6 +214,14 @@ class Model(Qwen3_5Model):
 
     def sanitize(self, weights):
         weights = _from_mlx_lm_layout(self, weights)
+        if get_loop_adapter_path() is not None:
+            # The loop_adapter_mlx.safetensors shards share the model
+            # directory but are not trunk weights.
+            weights = {
+                key: value
+                for key, value in weights.items()
+                if not _LOOP_TENSOR_RE.match(key)
+            }
         if get_ple_runtime_mode() == "mmap" and not getattr(
             self, "_omlx_preserve_qwen4_ple_for_quantization", False
         ):
@@ -344,6 +354,16 @@ class Model(Qwen3_5Model):
 
     def load_weights(self, weights, strict=True):
         result = super().load_weights(weights, strict=strict)
+        loop_dir = get_loop_adapter_path()
+        if loop_dir is not None:
+            self.language_model.model.attach_loop(loop_dir)
+            logger.info(
+                "Attached Qwen4-Exp loop sidecar from %s (T=%d, core %d-%d)",
+                loop_dir,
+                self.language_model.model.loop.num_passes,
+                self.language_model.model.loop.core_start,
+                self.language_model.model.loop.core_end,
+            )
         mtp_enabled = get_mtp_runtime().enabled
         hybrid = 0 if mtp_enabled else fuse_hyper_connection_projections(self)
         fused_ple = fuse_resident_ple_embeddings(self)
