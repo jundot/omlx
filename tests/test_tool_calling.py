@@ -916,6 +916,32 @@ class TestToolCallStreamFilter:
         assert f.take_completed_envelopes() == []
         assert f.take_ordered_segments() == []
 
+    def test_call_markup_seen_reports_withheld_and_open_envelopes(self):
+        f = ToolCallStreamFilter(_make_tokenizer())
+        assert not f.call_markup_seen
+        assert f.feed("<tool_call><function=get_weather>") == ""
+        assert f.call_markup_seen
+        assert (
+            f.feed(
+                "<parameter=city>Seattle</parameter>"
+                "</function></tool_call>"
+            )
+            == ""
+        )
+        assert not f.envelope_open
+        assert f.call_markup_seen
+
+    def test_call_markup_seen_ignores_quoted_marker_prose(self):
+        f = ToolCallStreamFilter(_make_tokenizer())
+        assert f.feed("The tag <tool_call> is how qwen calls a tool.") == (
+            "The tag "
+        )
+        assert f.envelope_open
+        assert not f.call_markup_seen
+        assert f.feed("</tool_call>") == ""
+        assert not f.envelope_open
+        assert not f.call_markup_seen
+
     def test_seventeenth_queued_envelope_latches_off_eighteenth(self):
         f = ToolCallStreamFilter(
             _make_tokenizer(),
