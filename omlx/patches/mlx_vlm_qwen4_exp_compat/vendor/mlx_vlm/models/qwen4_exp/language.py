@@ -52,6 +52,7 @@ from ..qwen3_5 import language as q35_language
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_fast import (
+    _portable_indexer_head_scores,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
@@ -2251,11 +2252,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     ) -> mx.array:
         """Attend every verify row exactly as its serial decode step would.
 
-        Projections, norms and RoPE are per-row arithmetic already. Each row
-        then appends its own indexer key, pools blocks on the serial schedule
-        and runs the serial arm for its prefix: gathered QSA decode past the
-        block budget, otherwise plain one-row SDPA over the whole prefix
-        (what the official path computes when the indexer selects every block).
+        A row may select only blocks completed at its position. The remaining
+        causal tail is handled by the singleton decode path.
         """
 
         batch, length, _ = x.shape
@@ -2285,25 +2283,46 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             text_position_ids,
         ).transpose(0, 2, 1, 3)
 
+        ratio = self.indexer.compress_ratio
+        grouped_scores = None
+        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
+            cache.update_indexer(raw_index_keys, text_position_ids)
+            bank = cache.pooled_indexer_keys(
+                ratio,
+                self.indexer.k_layernorm,
+                self.indexer._apply_rope,
+                cache_tag=self.indexer,
+            )
+            grouped_scores = _portable_indexer_head_scores(
+                index_queries, bank, self.indexer.head_dim
+            )
+
         outputs = []
         for row in range(length):
             key_tokens = past_len + row + 1
             # A decode step's query is a contiguous [1, H, 1, D] array; the
             # native decode SDPA accepts only that layout.
             row_queries = mx.contiguous(queries[:, :, row : row + 1])
-            cache.update_indexer(
-                raw_index_keys[:, row : row + 1],
-                text_position_ids[..., row : row + 1],
-            )
+            if grouped_scores is None:
+                cache.update_indexer(
+                    raw_index_keys[:, row : row + 1],
+                    text_position_ids[..., row : row + 1],
+                )
             row_keys = keys[..., :key_tokens, :]
             row_values = values[..., :key_tokens, :]
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
-                pooled_index_keys = cache.pooled_indexer_keys(
-                    self.indexer.compress_ratio,
-                    self.indexer.k_layernorm,
-                    self.indexer._apply_rope,
-                    cache_tag=self.indexer,
-                )
+                row_scores = None
+                if grouped_scores is None:
+                    pooled_index_keys = cache.pooled_indexer_keys(
+                        ratio,
+                        self.indexer.k_layernorm,
+                        self.indexer._apply_rope,
+                        cache_tag=self.indexer,
+                    )
+                else:
+                    complete = key_tokens // ratio
+                    pooled_index_keys = bank[:, :complete]
+                    row_scores = grouped_scores[:, row : row + 1, :, :complete]
                 output = contiguous_causal_gathered_qsa_decode(
                     row_queries,
                     row_keys,
@@ -2316,6 +2335,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     indexer_head_dim=self.indexer.head_dim,
                     compress_ratio=self.indexer.compress_ratio,
                     token_budget=self.indexer.token_budget,
+                    head_scores=row_scores,
                 )
             else:
                 output = q35_language.scaled_dot_product_attention(

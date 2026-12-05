@@ -180,14 +180,16 @@ def shared_prefill(_stock_sdpa_helper):
     return prefilled
 
 
-def _verify(attn, cache, x):
+def _verify(attn, cache, x, *, text_positions=False):
     qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
     try:
         out = attn(
             x,
             mask="causal",
             cache=cache,
-            position_ids=_positions(cache.offset, x.shape[1]),
+            position_ids=(
+                None if text_positions else _positions(cache.offset, x.shape[1])
+            ),
             target_verify=True,
         )
         mx.eval(out)
@@ -196,14 +198,14 @@ def _verify(attn, cache, x):
     return out
 
 
-def _serial(attn, cache, x):
+def _serial(attn, cache, x, *, text_positions=False):
     rows = []
     for row in range(x.shape[1]):
         out = attn(
             x[:, row : row + 1],
             mask=None,
             cache=cache,
-            position_ids=_positions(cache.offset, 1),
+            position_ids=None if text_positions else _positions(cache.offset, 1),
         )
         mx.eval(out)
         rows.append(out)
@@ -382,3 +384,19 @@ def test_dense_masked_verify_rejects_unaligned_fused_projections():
     assert valid._fused_projections_ready(x, mx.zeros((3, 2, 4), dtype=mx.int32)) is False
     assert valid._fused_projections_ready(x, mx.zeros((1, 3), dtype=mx.int32)) is False
     assert valid._fused_projections_ready(x, mx.zeros((2, 4), dtype=mx.int32)) is False
+
+
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width):
+    attn, cache = shared_prefill(32770)
+    reference = _copy_cache(cache)
+    mx.random.seed(108 + width)
+    for _ in range(2):
+        x = mx.random.normal((1, width, _CONFIG.hidden_size)).astype(mx.bfloat16)
+        verified = _verify(attn, cache, x, text_positions=True)
+        expected = _serial(attn, reference, x, text_positions=True)
+        assert _bit_equal(verified, expected)
+        for actual, wanted in zip(_state(cache), _state(reference)):
+            assert _bit_equal(actual, wanted)
+        cache.trim(width - 1)
+        reference.trim(width - 1)
