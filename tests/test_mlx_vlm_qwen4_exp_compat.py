@@ -2749,3 +2749,209 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+def _loop_sidecar(dir_path, hc, d, core, passes, mixer_layers, zero_gate=True):
+    """Write a minimal loop_adapter_mlx sidecar (identity gates by default)."""
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    cs, ce = core
+    s = hc * d
+    w = {}
+    w["workspace_entry.norm_s.weight"] = mx.zeros((hc, d))
+    w["workspace_entry.norm_a.weight"] = mx.zeros((hc, d))
+    w["workspace_entry.entry_a_t"] = mx.array(
+        rng.normal(scale=0.02, size=(2 * s, 8)).astype(np.float32)
+    )
+    w["workspace_entry.entry_b_t"] = mx.array(
+        rng.normal(scale=0.02, size=(8, s)).astype(np.float32)
+    )
+    for layer in range(cs, ce):
+        w[f"mixer.{layer}.norm.weight"] = mx.zeros((hc, d))
+        w[f"mixer.{layer}.mix_a_t"] = mx.array(
+            rng.normal(scale=0.02, size=(s, 8)).astype(np.float32)
+        )
+        w[f"mixer.{layer}.mix_b_t"] = mx.array(
+            rng.normal(scale=0.02, size=(8, s)).astype(np.float32)
+        )
+    for p in range(passes):
+        gate = mx.zeros if zero_gate else mx.ones
+        w[f"pass.{p}.workspace_entry.gm"] = gate((hc, d))
+        w[f"pass.{p}.workspace_entry.gm_tanh"] = gate((hc, d))
+        w[f"pass.{p}.workspace_entry.gs_tanh"] = gate((hc, d))
+        for layer in mixer_layers:
+            w[f"pass.{p}.mixer.{layer}.gamma"] = gate((hc, d))
+            w[f"pass.{p}.mixer.{layer}.gamma_tanh"] = gate((hc, d))
+            one = mx.ones((hc, d)) if zero_gate else mx.zeros((hc, d))
+            w[f"pass.{p}.mixer.{layer}.one_plus_dkappa"] = one
+            w[f"pass.{p}.mixer.{layer}.one_plus_dkappa_tanh"] = one
+    meta = {
+        "format": "mlx_serve_looped_qwen4_exp_v1",
+        "num_passes": passes,
+        "core_start": cs,
+        "core_end": ce,
+        "hc_count": hc,
+        "hidden_size": d,
+        "mixer_layers": mixer_layers,
+        "mixer_source": "core_exit",
+        "s_hat_mode": "rms_match",
+        "delta_rms_match": True,
+        "loop_cd_omega": 0.0,
+    }
+    mx.save_safetensors(str(dir_path / "loop_adapter_mlx.safetensors"), w)
+    (dir_path / "loop_adapter_mlx.json").write_text(json.dumps(meta))
+
+
+def _loop_language_model():
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    from mlx_vlm.models.qwen4_exp.language import LanguageModel
+
+    layer_types = ["linear_attention"] * 8
+    layer_types[3] = "full_attention"
+    layer_types[5] = "full_attention"
+    text = TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=64,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        num_experts=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=32,
+        moe_intermediate_size=32,
+        rms_norm_eps=1e-6,
+        vocab_size=128,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        hc_count=4,
+        layer_types=layer_types,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=16,
+        indexer_compress_ratio=2,
+        mtp_num_hidden_layers=0,
+        tie_word_embeddings=True,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_section": [4, 3, 3],
+            "rope_theta": 10_000,
+            "partial_rotary_factor": 1.0,
+        },
+    )
+    model = LanguageModel(text, None)
+    mx.eval(model.parameters())
+    return model
+
+
+def test_loop_runtime_detects_sidecar_pair(tmp_path):
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    language = qwen4_language
+
+    assert language.configure_loop_runtime(tmp_path) is None
+    _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
+    assert language.configure_loop_runtime(tmp_path) == tmp_path.resolve()
+    assert language.get_loop_adapter_path() == tmp_path.resolve()
+
+
+def test_looped_qwen4_exp_expands_layers_and_zero_gate_is_identity(tmp_path):
+    language = _loop_language_model()
+    trunk = language.model
+    ids = mx.array([[1, 2, 3, 4, 5]])
+
+    base = trunk(ids, cache=language.make_cache())
+    mx.eval(base)
+
+    _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
+    trunk.attach_loop(tmp_path)
+
+    # T=2 repeats the 4-layer core: 2 + 2*4 + 2 = 12 cache slots.
+    assert len(language.layers) == 12
+    caches = language.make_cache()
+    assert len(caches) == 12
+
+    looped = trunk(ids, cache=caches)
+    mx.eval(looped)
+    assert mx.array_equal(looped, base).item()
+
+
+def test_looped_qwen4_exp_rejects_verify_and_layer_capture(tmp_path):
+    language = _loop_language_model()
+    trunk = language.model
+    ids = mx.array([[1, 2, 3]])
+
+    _loop_sidecar(tmp_path, hc=4, d=64, core=(2, 6), passes=2, mixer_layers=[3, 5])
+    trunk.attach_loop(tmp_path)
+    caches = language.make_cache()
+
+    with pytest.raises(ValueError, match="target verify"):
+        trunk(ids, cache=caches, gdn_sink=[])
+    with pytest.raises(ValueError, match="layer capture"):
+        trunk(ids, cache=caches, capture_layer_ids=[3])
+
+    # An armed speculation cache arms the same verify guard implicitly, so
+    # the looped path must refuse it rather than skip the check.
+    caches = language.make_cache()
+    caches[0]._speculation = {"length": 1, "records": {}}
+    with pytest.raises(ValueError, match="target verify"):
+        trunk(ids, cache=caches)
+
+
+def _lora_meta(num_passes=3, core=(1, 3), hc=4, d=8):
+    return {
+        "format": "mlx_serve_looped_qwen4_exp_v1",
+        "num_passes": num_passes,
+        "core_start": core[0],
+        "core_end": core[1],
+        "hc_count": hc,
+        "hidden_size": d,
+        "mixer_layers": [core[0]],
+        "mixer_source": "core_exit",
+        "s_hat_mode": "mul_ref_rms",
+        "delta_rms_match": False,
+        "loop_cd_omega": 0.0,
+        "loop_cd_ref": "first",
+    }
+
+
+def test_loop_adapter_applies_lora_pairs_bit_exact():
+    """LoRA pairs add ``(x @ a_t) @ b_eff_t`` and are scoped to extra passes."""
+    from mlx_vlm.models.qwen4_exp.loop import LoopAdapter
+
+    d, rank = 8, 2
+    a = mx.random.normal((d, rank)).astype(mx.bfloat16)
+    b = mx.random.normal((rank, 2 * d)).astype(mx.bfloat16)
+    weights = {
+        "pass.1.layers.0.linear_attn.in_proj_qkv.a_t": a,
+        "pass.1.layers.0.linear_attn.in_proj_qkv.b_eff_t": b,
+        "coda.layers.2.mlp.shared_expert.down_proj.a_t": a,
+        "coda.layers.2.mlp.shared_expert.down_proj.b_eff_t": b,
+    }
+    adapter = LoopAdapter(weights, _lora_meta())
+
+    x = mx.random.normal((1, 3, d)).astype(mx.bfloat16)
+    got = adapter.core_lora(1, 0, "linear_attn.in_proj_qkv", x)
+    want = (x.astype(a.dtype) @ a) @ b
+    assert mx.array_equal(got.astype(want.dtype), want).item()
+
+    assert adapter.lora_sites("core") == {0: {"linear_attn.in_proj_qkv"}}
+    assert adapter.lora_sites("coda") == {2: {"mlp.shared_expert.down_proj"}}
+    # Trunk pass 0 and unlisted projections never carry a LoRA.
+    assert adapter.core_lora(0, 0, "linear_attn.in_proj_qkv", x) is None
+    assert adapter.core_lora(1, 0, "linear_attn.out_proj", x) is None
+
+
+def test_loop_adapter_without_lora_keeps_empty_sites():
+    """The 35B sidecar ships no LoRA pairs; both scopes stay empty."""
+    from mlx_vlm.models.qwen4_exp.loop import LoopAdapter
+
+    adapter = LoopAdapter({}, _lora_meta())
+    assert adapter.lora_sites("core") == {}
+    assert adapter.lora_sites("coda") == {}
