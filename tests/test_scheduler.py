@@ -3920,6 +3920,167 @@ class TestSchedulerBoundarySnapshots:
             (4, 6), list(range(9)), stop_at_generation_prompt=False
         ) == (4, None, False)
 
+    def test_displaced_prompt_tail_end_guards(self):
+        """displaced_prompt_tail_end filters non-displaced, aligned, and small tails."""
+        from types import SimpleNamespace
+
+        from omlx.scheduler import displaced_prompt_tail_end
+
+        def make_req(prompt_len, gen_start=0, cached=0, requeued=0):
+            return SimpleNamespace(
+                prompt_token_ids=list(range(prompt_len)),
+                generation_prompt_start=gen_start,
+                cached_tokens=cached,
+                requeued_output_tokens=requeued,
+            )
+
+        # Typical #5961 case: 16216-token prompt, gen_start=16211, stored=16384.
+        req = make_req(16216, gen_start=16211, cached=8192)
+        assert (
+            displaced_prompt_tail_end(req, 16384, 8192, {8192, 16211, 16384}) == 16211
+        )
+        # Decode did not cross boundary: stored_tokens == prompt_end.
+        assert displaced_prompt_tail_end(req, 16211, 8192, {8192, 16211}) == 0
+        # Snapshot missing.
+        assert displaced_prompt_tail_end(req, 16384, 8192, {8192, 16384}) == 0
+        # On-grid prompt tail needs no side store.
+        aligned = make_req(16389, gen_start=16384, cached=8192)
+        assert displaced_prompt_tail_end(aligned, 24576, 8192, {16384, 24576}) == 0
+        # Below threshold past the aligned grid (even when cold, cached=0).
+        tiny_cold = make_req(8250, gen_start=8245, cached=0)
+        assert (
+            displaced_prompt_tail_end(tiny_cold, 16384, 8192, {8192, 8245, 16384}) == 0
+        )
+        # Below threshold past an already-cached shared prefix tail.
+        near_cached = make_req(16216, gen_start=16211, cached=16000)
+        assert (
+            displaced_prompt_tail_end(near_cached, 16384, 8192, {16211, 16384}) == 0
+        )
+        # Raw prompt (gen_start=0) with requeued output folded into prompt_token_ids.
+        raw_requeued = make_req(16220, gen_start=0, cached=8192, requeued=4)
+        assert (
+            displaced_prompt_tail_end(raw_requeued, 16384, 8192, {8192, 16215, 16384})
+            == 16215
+        )
+
+    def test_prepare_system_prefix_store_promotes_repeated_displaced_tail(
+        self, mock_model, mock_tokenizer, monkeypatch
+    ):
+        """Priority, VLM key isolation, failed-override retention, LRU, and reset."""
+        from omlx.scheduler import (
+            _DisplacedPromptTailTracker,
+            displaced_prompt_tail_digest,
+        )
+
+        tracker = _DisplacedPromptTailTracker(max_entries=2)
+        tracker.record(b"a")
+        tracker.record(b"b")
+        tracker.record(b"a")  # refreshes "a"
+        tracker.record(b"c")  # evicts "b"
+        assert tracker.contains(b"a")
+        assert not tracker.contains(b"b")
+        assert tracker.contains(b"c")
+
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        monkeypatch.setattr(Scheduler, "_JUNCTION_MIN_TOKENS", 2)
+
+        prompt = list(range(10, 21))  # len=11, gen_start=10 -> displaced by 12
+        raw_6, raw_10, raw_12 = object(), object(), object()
+        extracted = {
+            6: [{"state": (6,)}],
+            10: [{"state": (10,)}],
+            12: [{"state": (12,)}],
+        }
+        full_cache = [{"state": ("full",)}]
+
+        def extract(raw_cache):
+            for tc, obj in ((6, raw_6), (10, raw_10), (12, raw_12)):
+                if raw_cache is obj:
+                    return extracted[tc], f"cfg-{tc}"
+            raise AssertionError("unexpected raw cache")
+
+        def make_req(rid, *, system_end=0, cached=0, image_hash=None):
+            req = Request(
+                request_id=rid,
+                prompt=list(prompt),
+                sampling_params=SamplingParams(),
+            )
+            req.prompt_token_ids = list(prompt)
+            req.generation_prompt_start = 10
+            req.generation_prompt_persists = True
+            req.system_prefix_end = system_end
+            req.cached_tokens = cached
+            req.vlm_image_hash = image_hash
+            scheduler.requests[rid] = req
+            return req
+
+        # 1. Req 1 has system_prefix_end=6 AND displaced prompt tail=10:
+        #    system_prefix_end wins the side store, while 10 is recorded.
+        r1 = make_req("r1", system_end=6, cached=0)
+        scheduler._boundary_cache_snapshots["r1"] = {6: raw_6, 10: raw_10, 12: raw_12}
+        with patch.object(scheduler, "_extract_cache_states", side_effect=extract):
+            res1 = scheduler._prepare_system_prefix_store(
+                r1, full_cache, stored_tokens=12
+            )
+        assert res1 is not None
+        assert len(res1[0]) == 6
+        digest_text = displaced_prompt_tail_digest(prompt[:10])
+        assert scheduler._displaced_prompt_tails.contains(digest_text)
+
+        # 2. VLM request with identical token IDs but different extra_keys must
+        #    NOT consume or promote the text prompt's displaced-tail digest.
+        r_vlm = make_req("r-vlm", cached=8, image_hash="img-hash-A")
+        scheduler._boundary_cache_snapshots["r-vlm"] = {10: raw_10, 12: raw_12}
+        with patch.object(scheduler, "_extract_cache_states", side_effect=extract):
+            res_vlm = scheduler._prepare_system_prefix_store(
+                r_vlm, full_cache, stored_tokens=12
+            )
+        assert res_vlm is None
+        assert scheduler._displaced_prompt_tails.contains(digest_text)
+
+        # 3. Failed override on Req 2 retains the digest so the next repeat can
+        #    still promote it.
+        r2_fail = make_req("r2-fail", cached=8)
+        scheduler._boundary_cache_snapshots["r2-fail"] = {10: raw_10, 12: raw_12}
+        with patch.object(
+            scheduler, "_get_boundary_store_override", return_value=None
+        ):
+            assert (
+                scheduler._prepare_system_prefix_store(
+                    r2_fail, full_cache, stored_tokens=12
+                )
+                is None
+            )
+        assert scheduler._displaced_prompt_tails.contains(digest_text)
+
+        # 4. Successful repeat promotes tail 10 and consumes the digest.
+        r2_ok = make_req("r2-ok", cached=8)
+        scheduler._boundary_cache_snapshots["r2-ok"] = {10: raw_10, 12: raw_12}
+        with patch.object(scheduler, "_extract_cache_states", side_effect=extract):
+            res2 = scheduler._prepare_system_prefix_store(
+                r2_ok, full_cache, stored_tokens=12
+            )
+        assert res2 is not None
+        assert len(res2[0]) == 10
+        assert res2[3].tail_terminal_token_count == 10
+        assert not scheduler._displaced_prompt_tails.contains(digest_text)
+
+        # 5. system_prefix_end == displaced_end does not re-record the digest,
+        #    and scheduler.reset() clears any remaining tracked digests.
+        r_same = make_req("r-same", system_end=10, cached=0)
+        scheduler._boundary_cache_snapshots["r-same"] = {10: raw_10, 12: raw_12}
+        with patch.object(scheduler, "_extract_cache_states", side_effect=extract):
+            res_same = scheduler._prepare_system_prefix_store(
+                r_same, full_cache, stored_tokens=12
+            )
+        assert res_same is not None and len(res_same[0]) == 10
+        assert not scheduler._displaced_prompt_tails.contains(digest_text)
+
+        scheduler._displaced_prompt_tails.record(digest_text)
+        scheduler.reset()
+        assert not scheduler._displaced_prompt_tails.contains(digest_text)
+
     def test_boundary_override_prefers_aligned_snapshot_past_tail(
         self, mock_model, mock_tokenizer
     ):
