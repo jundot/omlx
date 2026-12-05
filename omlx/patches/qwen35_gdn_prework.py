@@ -1651,8 +1651,8 @@ _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3),
 _QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
 _QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2)}
-_M5_PRO_VERIFY_IN_TILES = {7: (2, 7), 16: (4, 4)}
-_M5_PRO_VERIFY_OUT_TILES = {7: (2, 7), 16: (4, 4)}
+_M5_PRO_VERIFY_IN_TILES = {7: (2, 7), 12: (4, 4), 14: (2, 7), 16: (4, 4)}
+_M5_PRO_VERIFY_OUT_TILES = {7: (2, 7), 12: (4, 4), 14: (2, 7), 16: (4, 4)}
 
 
 def _qwen4_verify_in_tile(rows):
@@ -1726,6 +1726,7 @@ def _build_qwen4_verify_plan(module):
             dtype,
             in_tile,
             unrolled=True,
+            pad_rows=(11, 13) if m5_pro else (),
         )
         out_rows = rows_qmv(
             out.weight,
@@ -1737,6 +1738,7 @@ def _build_qwen4_verify_plan(module):
             dtype,
             out_tile,
             unrolled=True,
+            pad_rows=(11, 13) if m5_pro else (),
         )
         if in_rows is None or out_rows is None:
             return None
