@@ -435,6 +435,31 @@ def test_pending_captures_stay_within_the_window():
     assert kept.context_length(0) == tail.context_length(0) == 30
 
 
+def test_causal_dflash2_grows_short_ring_and_rejoins_a_full_batch():
+    single, reference = _tiny_drafter(), _tiny_drafter()
+    for drafter in (single, reference):
+        drafter.causal = drafter.query_windows = True
+        drafter._window_size = 300
+
+    plan = [{0: (125, 2)}, {0: (7, 3)}, {0: (8, 4), 1: (3, 5)}, {0: (170, 6)}]
+    for cycle, jobs in enumerate(plan):
+        expected = _run_cycles(reference, [{**jobs, 2: (1, 9)}], cycle)[0]
+        actual = _run_cycles(single, [jobs], cycle)[0]
+        assert actual == {uid: expected[uid] for uid in jobs}
+        if cycle == 0:
+            assert single._cohort.pos.shape == (1, 128)
+            state = SimpleNamespace(uid=0)
+            assert single.predraft(
+                None, state, _captured(7, seed=5), mx.array([1]), mx.array([3])
+            )
+            single.discard_predraft()
+            assert single._cohort.pos[0, 125:132].tolist() == [-1] * 7
+        elif cycle == 1:
+            assert single._cohort.pos[0, :132].tolist() == list(range(132))
+        else:
+            assert single._cohort.pos[0].tolist() == reference._cohort.pos[0].tolist()
+
+
 def test_release_detaches_rows_and_new_cohort_reuses_ring():
     drafter = _tiny_drafter()
     _run_cycles(drafter, [{0: (3, 1), 1: (2, 2)}])

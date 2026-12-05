@@ -89,6 +89,15 @@ class _Predraft:
     contexts: list[mx.array] = field(default_factory=list)
 
 
+def _pad_ring(array: mx.array, capacity: int, axis: int, fill: int = 0) -> mx.array:
+    missing = capacity - array.shape[axis]
+    if not missing:
+        return array
+    widths = [(0, 0)] * array.ndim
+    widths[axis] = (0, missing)
+    return mx.pad(array, widths, constant_values=fill)
+
+
 def _concat_captured(captured: Sequence[mx.array]) -> mx.array:
     """Join per-layer captures ``[(1, n, H), ...]`` into ``(1, n, K*H)``."""
     if len(captured) == 1:
@@ -616,26 +625,34 @@ class DFlashDrafter:
                 row.pos = cohort.pos[index]
         self._cohort = None
 
-    def _assemble_cohort(self, uids: Sequence[Any], dtype) -> _Cohort:
+    def _assemble_cohort(self, uids: Sequence[Any], dtype, capacity: int) -> _Cohort:
         uids = tuple(uids)
         cohort = self._cohort
-        if cohort is not None and cohort.uids == uids:
+        if (
+            cohort is not None
+            and cohort.uids == uids
+            and cohort.pos.shape[-1] >= capacity
+        ):
             return cohort
         self._detach_cohort()
+        rows = [self._rows[uid] for uid in uids]
+        for row in rows:
+            if row.pos is not None:
+                capacity = max(capacity, row.pos.shape[-1])
         layers = self.model.layers
         attn = layers[0].self_attn
-        shape = (attn.n_kv_heads, self.capacity, attn.head_dim)
+        shape = (attn.n_kv_heads, capacity, attn.head_dim)
         keys, values = [], []
         for layer_index in range(len(layers)):
             keys.append(
                 mx.stack(
                     [
                         (
-                            self._rows[uid].keys[layer_index]
-                            if self._rows[uid].keys is not None
+                            _pad_ring(row.keys[layer_index], capacity, -2)
+                            if row.keys is not None
                             else mx.zeros(shape, dtype=dtype)
                         )
-                        for uid in uids
+                        for row in rows
                     ]
                 )
             )
@@ -643,19 +660,19 @@ class DFlashDrafter:
                 mx.stack(
                     [
                         (
-                            self._rows[uid].values[layer_index]
-                            if self._rows[uid].values is not None
+                            _pad_ring(row.values[layer_index], capacity, -2)
+                            if row.values is not None
                             else mx.zeros(shape, dtype=dtype)
                         )
-                        for uid in uids
+                        for row in rows
                     ]
                 )
             )
-        empty = mx.full((self.capacity,), -1, dtype=mx.int32)
+        empty = mx.full((capacity,), -1, dtype=mx.int32)
         pos = mx.stack(
             [
-                self._rows[uid].pos if self._rows[uid].pos is not None else empty
-                for uid in uids
+                _pad_ring(row.pos, capacity, -1, -1) if row.pos is not None else empty
+                for row in rows
             ]
         )
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
@@ -769,7 +786,19 @@ class DFlashDrafter:
 
         if wide:
             h = h.astype(mx.float32)
-        cohort = self._assemble_cohort(uids, dtype)
+        if (
+            self.kind == "dflash2"
+            and self.causal
+            and self.query_windows
+            and batch == 1
+            and rows[0][-1] is None
+        ):
+            # Unwrapped positions are their own slot indices. Reserve even the
+            # tentative rows of a predraft before writing any of them.
+            end = max(1, bases[0] + lengths[0])
+            capacity = min(capacity, ((end + 127) // 128) * 128)
+        cohort = self._assemble_cohort(uids, dtype, capacity)
+        capacity = cohort.pos.shape[-1]
         base_arr = mx.array(bases, dtype=mx.int32)
         if counts is None:
             totals = mx.array([b + n for b, n in zip(bases, lengths)], dtype=mx.int32)
