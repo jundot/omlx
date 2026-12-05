@@ -82,7 +82,7 @@ _HF_MODEL_TYPES = {
 CONFIG_FILE = "config.json"
 _CHAT_TEMPLATE_FILE = "chat_template.jinja"
 _GENERATION_CONFIG_FILE = "generation_config.json"
-_FOLDER_LAYOUT = 7
+_FOLDER_LAYOUT = 8
 
 # The qwen35 pre-tokenizer: Qwen2's letter class extended to combining
 # marks, then byte-level BPE.
@@ -533,9 +533,17 @@ def derive_config(
     text["model_type"] = f"{hf_type}_text" if hf_type else arch
     config: dict[str, Any] = {"model_type": hf_type or arch, "text_config": text}
     if projector is not None:
-        vision = {"model_type": projector.get("general.architecture") or "clip"}
-        if isinstance(projector.get("clip.projector_type"), str):
-            vision["projector_type"] = projector["clip.projector_type"]
+        if inkling:
+            # transformers validates vision_config.text_hidden_size here.
+            vision = {"model_type": "inkling2_vision"}
+            if text.get("hidden_size") is not None:
+                vision["text_hidden_size"] = text["hidden_size"]
+        else:
+            vision = {
+                "model_type": projector.get("general.architecture") or "clip"
+            }
+            if isinstance(projector.get("clip.projector_type"), str):
+                vision["projector_type"] = projector["clip.projector_type"]
         config["vision_config"] = vision
     return config
 
