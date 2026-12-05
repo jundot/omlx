@@ -186,15 +186,27 @@ test('Cancel restores unsaved edits, controls, and the previous pending state', 
     assert.equal(requests.length, 0);
 });
 
+test('the memory bar labels binary sizes with GiB and MiB', () => {
+    const {state, win} = fixture();
+    win.t = () => '{current} / {soft} / {hard}';
+    state.stats.active_models = {memory_pressure: {
+        enabled: true,
+        current_bytes: 512 * 1024 ** 2,
+        soft_bytes: 1.5 * 1024 ** 3,
+        hard_bytes: 2 * 1024 ** 3,
+    }};
+    assert.equal(state.activeModelsPressureLabel(), '512 MiB / 1.5 GiB / 2.0 GiB');
+});
+
 test('the download queue formats bytes per second across units', () => {
     const {state} = fixture();
     // A stopped transfer reads an explicit 0 B/s (hiding the readout made an
     // interrupted row look like a UI bug); a live one scales.
     assert.equal(state.formatSpeed({speed_bps: 0}), '0 B/s');
     assert.equal(state.formatSpeed({speed_bps: 512}), '512 B/s');
-    assert.equal(state.formatSpeed({speed_bps: 1024}), '1.0 KB/s');
-    assert.equal(state.formatSpeed({speed_bps: 45298483.2}), '43.2 MB/s');
-    assert.equal(state.formatSpeed({speed_bps: 3.5 * 1024 ** 3}), '3.5 GB/s');
+    assert.equal(state.formatSpeed({speed_bps: 1024}), '1.0 KiB/s');
+    assert.equal(state.formatSpeed({speed_bps: 45298483.2}), '43.2 MiB/s');
+    assert.equal(state.formatSpeed({speed_bps: 3.5 * 1024 ** 3}), '3.5 GiB/s');
 });
 
 test('the rate reaches the progress line and both queue templates', () => {
@@ -205,7 +217,7 @@ test('the rate reaches the progress line and both queue templates', () => {
         total_size: 1073741824,
         speed_bps: 45298483.2,
     }));
-    assert.ok(line.includes('43.2 MB/s'), line);
+    assert.equal(line, '46% · 0.5 GiB / 1.0 GiB · 43.2 MiB/s');
     // Each queue (HuggingFace and ModelScope) hands the task to the shared
     // formatters: one progress line and one queued-row rate per queue.
     const template = fs.readFileSync(
@@ -228,6 +240,6 @@ test('the ETA joins the progress line only while it is known', () => {
         total_size: 1073741824,
         speed_bps: 45298483.2,
     };
-    assert.ok(state.formatProgress({...task, eta_seconds: 42}).endsWith('MB/s \u00b7 42s left'));
-    assert.ok(state.formatProgress({...task, eta_seconds: null}).endsWith('MB/s'));
+    assert.ok(state.formatProgress({...task, eta_seconds: 42}).endsWith('MiB/s \u00b7 42s left'));
+    assert.ok(state.formatProgress({...task, eta_seconds: null}).endsWith('MiB/s'));
 });
