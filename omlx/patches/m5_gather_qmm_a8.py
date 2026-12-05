@@ -83,7 +83,7 @@ logger = logging.getLogger(__name__)
 _BN = 64
 _WN = 2
 _GROUP = 64
-_BITS = (2, 3, 4)
+_BITS = (2, 3, 4, 6, 8)
 # Stage A activation scaling: one scale per row, or one per GS64 group.
 _ACT_ROW = 0
 _ACT_G64 = 1
@@ -141,8 +141,9 @@ constant constexpr ushort kE2M1x2[256] = {__E2M1_LUT__};
 //      as [group][local row] (G = SG, a multiple of 4, at most 64)
 //   0  scalar loads straight from the checkpoint layout
 //
-// BITS 4 reads Qa in the Stage A v8 slot order (nibble pairs); BITS 2 and 3
-// read it in checkpoint K order, decoding each lane's 16 consecutive codes.
+// BITS 4 reads Qa in the Stage A v8 slot order (nibble pairs); BITS 2, 3, 6
+// and 8 read it in checkpoint K order, decoding each lane's 16 consecutive
+// codes (BITS 8 XORs 0x80 into signed INT8 and restores +128 * Ra in INT32).
 // ACT 1: Sa holds one scale per GS64 group ([G, n_tok], like Ra) instead of
 // one per row. SPLIT 1: gate and up are separate [E, N / 2, K] tensors (w and
 // wu). EPI 2: the paired epilogue clamps at `limit` and runs the SwiGLU in
@@ -505,23 +506,31 @@ METAL_FUNC void omlx_a8_gather_nax(
   }
 
   for (int g = 0; FMT == 0 && g < groups; ++g) {
-    // BITS 4: two words of nibbles in v8 slot order. BITS 2 / 3: the lane's 16
-    // consecutive codes k = 16 cx .. 16 cx + 15, right-aligned in 64 bits.
+    // BITS 4: two words of nibbles in v8 slot order. BITS 2 / 3 / 6: the lane's
+    // 16 consecutive codes k = 16 cx .. 16 cx + 15. BITS 8 loads on demand.
     uint2 wg[4];
     ulong wl[4];
-    STEEL_PRAGMA_UNROLL
-    for (int q = 0; q < 4; ++q) {
-      const device uint32_t* wr =
-          ((q >> 1) ? wbase1 : wbase) + (q & 1) * w_stride8 + size_t(g) * words;
-      if (BITS == 4) {
-        wg[q] = reinterpret_cast<const device uint2*>(wr)[cx];
-      } else if (BITS == 2) {
-        wl[q] = ulong(wr[cx]);
-      } else {
-        const int bit = 48 * cx;
-        const ulong pair =
-            ulong(wr[bit >> 5]) | (ulong(wr[(bit >> 5) + 1]) << 32);
-        wl[q] = pair >> (bit & 31);
+    uint32_t w6[4][3];
+    if (BITS != 8) {
+      STEEL_PRAGMA_UNROLL
+      for (int q = 0; q < 4; ++q) {
+        const device uint32_t* wr =
+            ((q >> 1) ? wbase1 : wbase) + (q & 1) * w_stride8 + size_t(g) * words;
+        if (BITS == 4) {
+          wg[q] = reinterpret_cast<const device uint2*>(wr)[cx];
+        } else if (BITS == 2) {
+          wl[q] = ulong(wr[cx]);
+        } else if (BITS == 6) {
+          const device uint32_t* w6r = wr + 3 * cx;
+          w6[q][0] = w6r[0];
+          w6[q][1] = w6r[1];
+          w6[q][2] = w6r[2];
+        } else {
+          const int bit = 48 * cx;
+          const ulong pair =
+              ulong(wr[bit >> 5]) | (ulong(wr[(bit >> 5) + 1]) << 32);
+          wl[q] = pair >> (bit & 31);
+        }
       }
     }
 
@@ -534,6 +543,30 @@ METAL_FUNC void omlx_a8_gather_nax(
           const uint32_t word = wg[q][t >> 1];
           const char4 quad = as_type<char4>(
               ((t & 1) ? (word >> 4) : word) & 0x0f0f0f0fu);
+          ct_b[base + 0] = quad.x;
+          ct_b[base + 1] = quad.y;
+          ct_b[base + 2] = quad.z;
+          ct_b[base + 3] = quad.w;
+        } else if (BITS == 6) {
+          uint32_t run;
+          if (t == 0) {
+            run = w6[q][0];
+          } else if (t == 1) {
+            run = (w6[q][0] >> 24) | (w6[q][1] << 8);
+          } else if (t == 2) {
+            run = (w6[q][1] >> 16) | (w6[q][2] << 16);
+          } else {
+            run = w6[q][2] >> 8;
+          }
+          STEEL_PRAGMA_UNROLL
+          for (int j = 0; j < 4; ++j) {
+            ct_b[base + j] =
+                static_cast<int8_t>(metal::extract_bits(run, j * 6, 6));
+          }
+        } else if (BITS == 8) {
+          const device uint32_t* w8r = ((q >> 1) ? wbase1 : wbase) +
+              (q & 1) * w_stride8 + size_t(g) * words + 4 * cx;
+          const char4 quad = as_type<char4>(w8r[t] ^ 0x80808080u);
           ct_b[base + 0] = quad.x;
           ct_b[base + 1] = quad.y;
           ct_b[base + 2] = quad.z;
@@ -609,13 +642,16 @@ METAL_FUNC void omlx_a8_gather_nax(
     // scaling, applied in the epilogue instead) and its product with Ra.
     float s_g[TM][2];
     float r_g[TM][2];
+    int ra_i[TM][2];
     STEEL_PRAGMA_UNROLL
     for (int i = 0; i < TM; ++i) {
       STEEL_PRAGMA_UNROLL
       for (int r = 0; r < 2; ++r) {
         const size_t at = size_t(g) * size_t(n_tok) + size_t(mt_row[i][r]);
+        const int rraw = int(ra[at]);
+        ra_i[i][r] = rraw;
         s_g[i][r] = ACT ? sa[at] : 1.0f;
-        r_g[i][r] = float(ra[at]) * s_g[i][r];
+        r_g[i][r] = float(rraw) * s_g[i][r];
       }
     }
 
@@ -624,10 +660,12 @@ METAL_FUNC void omlx_a8_gather_nax(
       const int r = ((e & 7) >> 2);
       const float swc = float(sv[e >> 3][e & 3]);
       const float bwc = float(bv[e >> 3][e & 3]);
+      const float a0 = float(acc0[e] + (BITS == 8 ? (ra_i[0][r] << 7) : 0));
+      const float a1 = float(acc1[e] + (BITS == 8 ? (ra_i[1][r] << 7) : 0));
       Cf[0][e] = metal::fma(
-          swc * s_g[0][r], float(acc0[e]), metal::fma(bwc, r_g[0][r], Cf[0][e]));
+          swc * s_g[0][r], a0, metal::fma(bwc, r_g[0][r], Cf[0][e]));
       Cf[1][e] = metal::fma(
-          swc * s_g[1][r], float(acc1[e]), metal::fma(bwc, r_g[1][r], Cf[1][e]));
+          swc * s_g[1][r], a1, metal::fma(bwc, r_g[1][r], Cf[1][e]));
     }
   }
 
@@ -795,7 +833,7 @@ def supports(
 ) -> bool:
     """Layout gate for the A8 gather.
 
-    Accepts affine Q2/Q3/Q4 with GS64 and metadata of the activation dtype, a
+    Accepts affine Q2/Q3/Q4/Q6/Q8 with GS64 and metadata of the activation dtype, a
     fused or plain expert weight ``[E, N, K * bits / 32]`` with ``N % 64 == 0``
     and ``K % 64 == 0``, scale/bias in the checkpoint layout ``[E, N, K / 64]``,
     and a uint32 row map of the sorted rows onto the token rows.
@@ -828,8 +866,6 @@ def supports(
 
 
 def _stage_a(x, bits, act):
-    """Q4 reads Qa in the v8 slot order; Q2/Q3 read it in K order. Ra (and
-    group-wise Sa) are group-major [G, T] either way."""
     from omlx.custom_kernels.quant_matmul import fast
 
     stage = fast.oq_a8_stage_a_v8 if bits == 4 else fast.oq_a8_stage_a_natural
@@ -1365,9 +1401,6 @@ _CANARY_OAI = (1.702, 1.0)
 
 
 def _self_test_extended(key: tuple):
-    """The canary of :func:`_self_test` for the Q2/Q3, group-scaled, split,
-    clamped, weighted and SwiGLU-OAI instantiations, and for the MX formats
-    (``"a8mx"`` keys), against a float reference on the dequantized weights."""
     if key[0] == "a8mx":
         _, dtype, groups, fmt, swiglu, split, clamp, weighted, act, bm, oai = key
         bits = 4 if fmt == _FMT_MXFP4 else 8
@@ -1550,8 +1583,6 @@ def tag_routed_a8_modules(model, min_tokens: int) -> int:
 
 
 def _eligible(switch_mlp, activation) -> bool:
-    """Plain affine Q4 / GS64 fused Gate+Up with an unclamped SwiGLU, on a
-    module that is not an expert-offload wrapper."""
     if not _is_fused_routed_glu(switch_mlp) or isinstance(switch_mlp, OffloadSwitchGLU):
         return False
     gate_up, down = switch_mlp.get("gate_up_proj"), switch_mlp.get("down_proj")
@@ -1560,7 +1591,11 @@ def _eligible(switch_mlp, activation) -> bool:
     # ``None in (...)`` would call ``mx.array.__eq__(None)`` and raise.
     if any(gate_up.get(k) is None for k in ("weight", "scales", "biases")):
         return False
-    if (gate_up.bits, gate_up.group_size, gate_up.mode) != (4, _GROUP, "affine"):
+    if (
+        gate_up.bits not in _BITS
+        or gate_up.group_size != _GROUP
+        or gate_up.mode != "affine"
+    ):
         return False
     # Unknown or clamped activations are not fused; only silu(gate) * up is.
     return _swiglu_limit(activation) is None
@@ -1596,7 +1631,7 @@ def try_routed_a8(switch_mlp, token_rows, idx, seq_len=None):
             idx,
             row_map,
             group_size=_GROUP,
-            bits=4,
+            bits=gate_up.bits,
             swiglu=True,
         )
         if h is None:
