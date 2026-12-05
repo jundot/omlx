@@ -4242,8 +4242,9 @@ class EnginePool:
         task.add_done_callback(self._finish_failed_load_reclaim_task)
 
     @staticmethod
-    async def _start_engine(engine) -> None:
+    async def _start_engine(engine, model_id: str) -> None:
         """Drain startup before stopping an engine whose acquisition was cancelled."""
+        engine.model_id = model_id
         if isinstance(engine, SplashEngine):
             # Splash stops its subprocess when readiness is cancelled; do not
             # defer that cleanup until its startup timeout expires.
@@ -4539,7 +4540,7 @@ class EnginePool:
                 type(engine), "prefill_helper"
             ) and self._start_prefill_helper_early(entry, model_settings)
             try:
-                await self._start_engine(engine)
+                await self._start_engine(engine, model_id)
                 if isinstance(engine, SplashEngine):
                     await self._fit_splash_context(entry, model_settings, engine)
             except Exception as start_error:
@@ -4585,7 +4586,7 @@ class EnginePool:
                         prefill_eviction_callback=prefill_eviction_callback,
                     )
                     try:
-                        await self._start_engine(engine)
+                        await self._start_engine(engine, model_id)
                     except Exception as fallback_error:
                         raise RuntimeError(
                             f"LM load failed (force_lm=True): {start_error}; "
@@ -4621,7 +4622,7 @@ class EnginePool:
                         prefill_eviction_callback=prefill_eviction_callback,
                     )
                     try:
-                        await self._start_engine(engine)
+                        await self._start_engine(engine, model_id)
                     except Exception as fallback_error:
                         raise RuntimeError(
                             f"VLM load failed: {start_error}; "

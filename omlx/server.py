@@ -841,6 +841,10 @@ app = FastAPI(
     description="LLM inference, optimized for your Mac",
     version=__version__,
     lifespan=lifespan,
+    # oMLX opens its own SERVER span on the inference routes; FastAPI's native
+    # OTel keys off the global provider and would trace every request,
+    # including the dashboard's status/stats/health polls.
+    telemetry={"tracing": False, "metrics": False, "logs": False},
 )
 
 # Include MCP routes
@@ -1641,6 +1645,9 @@ app.add_middleware(_InferenceWireCaptureMiddleware)
 app.add_middleware(
     _GatedOpenTelemetryMiddleware,
     server_request_hook=_record_route_attrs,
+    # One send span per SSE frame would put a span per streamed token on
+    # every chat trace.
+    exclude_spans=["send", "receive"],
 )
 # Outermost so oversized bodies are rejected before any buffering below
 # (the debug middleware caches the whole textual body at trace level).

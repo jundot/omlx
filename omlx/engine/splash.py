@@ -42,6 +42,7 @@ from typing import Any
 
 import httpx
 from opentelemetry.context import get_current
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
 from transformers import AutoTokenizer
 
 from ..api.utils import _consolidate_system_messages
@@ -1543,7 +1544,9 @@ class SplashEngine(BaseEngine):
         task = asyncio.current_task()
         cancelling = task.cancelling()
         try:
-            response = await self._client.get("/status", timeout=2)
+            with suppress_http_instrumentation():
+                # Control-plane polling is noise on every inference trace.
+                response = await self._client.get("/status", timeout=2)
             response.raise_for_status()
             data = response.json()
         except Exception:
@@ -1570,7 +1573,8 @@ class SplashEngine(BaseEngine):
 
     async def _serves_model(self) -> bool:
         try:
-            response = await self._client.get("/v1/models", timeout=2)
+            with suppress_http_instrumentation():
+                response = await self._client.get("/v1/models", timeout=2)
             models = response.json()
         except (httpx.HTTPError, ValueError):
             return False

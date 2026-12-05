@@ -549,7 +549,7 @@ def genai_engine_span(
             bound = signature.bind(self, *args, **kwargs)
             values = dict(bound.arguments)
             values.update(values.pop("kwargs", {}))
-            model = getattr(self, "model_name", "") or ""
+            model = getattr(self, "model_id", None) or getattr(self, "model_name", "") or ""
             span_cm = get_tracer().start_as_current_span(
                 f"{operation} {model}",
                 kind=SpanKind.INTERNAL,

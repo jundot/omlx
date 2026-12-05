@@ -311,6 +311,16 @@ async def test_engine_span_decorated_call_emits_one_span(exporter, tracing_on):
 
 
 @pytest.mark.asyncio
+async def test_engine_span_prefers_the_registry_model_id(exporter, tracing_on):
+    engine = _engine_class()()
+    engine.model_id = "inkling 2"
+    await engine.chat([{"role": "user", "content": "hi"}])
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["chat inkling 2"]
+    assert spans[0].attributes["gen_ai.request.model"] == "inkling 2"
+
+
+@pytest.mark.asyncio
 async def test_engine_span_disabled_tracing_runs_untouched(exporter):
     saved = settings_mod._global_settings  # noqa: SLF001
     settings = settings_mod.GlobalSettings()
