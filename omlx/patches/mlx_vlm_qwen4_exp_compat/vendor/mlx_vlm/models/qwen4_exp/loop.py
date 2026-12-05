@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "LoopAdapter",
@@ -80,7 +83,16 @@ class LoopAdapter:
     @classmethod
     def _load(cls, st_path: Path, json_path: Path) -> "LoopAdapter":
         meta = json.loads(json_path.read_text())
-        return cls(mx.load(str(st_path)), meta)
+        weights = mx.load(str(st_path))
+        # mx.load arrays bind to the loading stream; evaluate here or the
+        # first request on another thread has no stream to run them on.
+        mx.eval(list(weights.values()))
+        if any(k.startswith("dflash_bridges.") for k in weights):
+            logger.warning(
+                "loop sidecar carries dflash_bridges tensors; "
+                "this runtime does not consume them"
+            )
+        return cls(weights, meta)
 
     def workspace_entry(
         self, pass_idx: int, anchor: mx.array, s_prev: mx.array
