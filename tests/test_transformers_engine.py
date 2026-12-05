@@ -135,6 +135,38 @@ async def test_settings_pick_transformers_for_hugging_face_checkpoints(
 
 
 @pytest.mark.parametrize(
+    "config",
+    [
+        {
+            "omlx_oqh": {
+                "version": 1,
+                "tensors": {
+                    "language_model.layers.0.ffn.experts.w1": {
+                        "bits": 3,
+                        "block": 256,
+                    }
+                },
+            }
+        },
+        {"quantization": {"group_size": 64, "bits": 4}},
+        {"quantization_config": {"group_size": 64, "bits": 4}},
+    ],
+    ids=["omlx_oqh", "quantization", "quantization_config"],
+)
+def test_mlx_quantized_checkpoints_are_refused(tmp_path, config):
+    path = tmp_path / "model"
+    path.mkdir()
+    (path / "config.json").write_text(json.dumps(config))
+    (path / "model.safetensors").write_bytes(b"")
+    assert transformers_engine.transformers_engine_problem(
+        "batched", True, str(path)
+    ) == (
+        "The Transformers engine loads Hugging Face weights, and this "
+        "checkpoint is quantized for MLX"
+    )
+
+
+@pytest.mark.parametrize(
     "enabled, torch, reason",
     [(True, None, "needs the PyTorch runtime"), (False, "2", "is turned off")],
 )
