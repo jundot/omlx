@@ -1376,12 +1376,16 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         return logits
 
     def _batched_verify_ok(self, input_ids, cache, masks, inputs_embeds, kwargs):
-        """B >= 2 requests' MTP verify blocks of one width, run through the fused layers:
-        the B * R rows fit the multi-vector kernels and no request has a pending replay."""
+        """B >= 2 requests' MTP verify blocks, run through the fused layers: their rows
+        together fit the multi-vector kernels and no request has a pending replay. The
+        blocks hold kwargs["verify_counts"][r] tokens each, or all of input_ids' R."""
         b_n, r_n = input_ids.shape
+        counts = kwargs.get("verify_counts") or [r_n] * b_n
         if not (
             b_n >= 2
-            and b_n * r_n <= decode_fused.MAX_BATCH
+            and len(counts) == b_n
+            and all(1 <= n <= r_n for n in counts)
+            and sum(counts) <= decode_fused.MAX_BATCH
             and inputs_embeds is None
             and not kwargs.get("_ced_prefill", False)
             and self._stage()[0][1]._tensor_group is None
@@ -1393,13 +1397,23 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
 
-    def _forward_verify_batched(self, input_ids, cache, verify_states, capture, skip_logits=False):
+    def _forward_verify_batched(
+        self, input_ids, cache, verify_states, capture, skip_logits=False, counts=None
+    ):
         """_forward for B requests' verify blocks ([B, R] tokens): each request gets the
         result of its own verify forward (decode_fused.decode_block_verify_nb), with the
-        weights read once for all B * R rows. verify_states[r] holds request r's per-layer
-        rollback states."""
+        weights read once for all rows. verify_states[r] holds request r's per-layer
+        rollback states.
+
+        With `counts`, request r's block is input_ids[r, :counts[r]] and the rest of its
+        row is padding. The results are then [T, 1, ...] with T = sum(counts), the requests'
+        rows in order, instead of [B, R, ...]."""
         c = self._config
         b_n, r_n = input_ids.shape
+        ragged = counts is not None
+        if not ragged:
+            counts = [r_n] * b_n
+        blocks = [input_ids[r : r + 1, :n] for r, n in enumerate(counts)]
         rcs = [[item.extract(row) for item in cache] for row in range(b_n)]
         starts = []
         for rc, states in zip(rcs, verify_states):
@@ -1411,10 +1425,13 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 item._mtp_verify_state = state
         hashes, histories = None, None
         if self._hasher is not None:
-            per_row = [self._hasher(input_ids[r : r + 1], rcs[r][0][6], None) for r in range(b_n)]
-            hashes = np.concatenate([p[0] for p in per_row], 0)
+            per_row = [self._hasher(blocks[r], rcs[r][0][6], None) for r in range(b_n)]
+            # One row per token, as B one-token requests hash: [T, 1, tables].
+            hashes = np.concatenate([p[0] for p in per_row], 1).swapaxes(0, 1)
             histories = [p[1] for p in per_row]
-        h = self.embed(input_ids)
+        # Every token is a row of its own from here on, so blocks of any lengths share the
+        # kernels; request r owns counts[r] consecutive rows.
+        h = self.embed(mx.concatenate(blocks, 1).reshape(-1, 1))
         h = mx.repeat(h[..., None, :], c.hc_mult, -2)
         pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
         if self.pipeline_rank < self.pipeline_size - 1:
@@ -1445,12 +1462,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 if capture and i in c.dspark_target_layer_ids:
                     captured[i] = mx.mean(h, axis=2)
                 h, pre = decode_fused.decode_block_verify_nb(
-                    layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c
+                    layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c, counts
                 )
                 mx.async_eval(h, pre)
                 for r in range(b_n):
                     rc = rcs[r]
-                    rc[j][0] = mx.array([starts[r] + r_n], mx.int32)
+                    rc[j][0] = mx.array([starts[r] + counts[r]], mx.int32)
                     if histories is not None and j == 0:
                         rc[j][6] = mx.array(histories[r], mx.int64)
                     for slot in range(1, 7):
@@ -1471,10 +1488,13 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         for i, item in enumerate(cache):
             item.adopt_rows([rcs[r][i] for r in range(b_n)])
             item.advance(r_n)
+        if not ragged:
+            logits = logits.reshape(b_n, r_n, *logits.shape[2:])
         if capture:
             if set(captured) != set(c.dspark_target_layer_ids):
                 raise ValueError("Incomplete DSpark target hidden capture")
-            return logits, mx.concatenate([captured[i] for i in c.dspark_target_layer_ids], axis=-1)
+            hidden = mx.concatenate([captured[i] for i in c.dspark_target_layer_ids], axis=-1)
+            return logits, hidden if ragged else hidden.reshape(b_n, r_n, -1)
         return logits
 
     def _forward(
@@ -1504,7 +1524,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if verify_rows is not None and input_ids.shape[0] > 1:
             if not self._batched_verify_ok(input_ids, cache, masks, inputs_embeds, kwargs):
                 raise ValueError("DeepSeek V4.1 cannot verify these requests together")
-            return self._forward_verify_batched(input_ids, cache, verify_rows, capture, skip_logits)
+            return self._forward_verify_batched(
+                input_ids, cache, verify_rows, capture, skip_logits, kwargs.get("verify_counts")
+            )
         if capture and input_ids.shape[0] != 1:
             raise ValueError(
                 "DSpark target capture currently requires one unpadded row"

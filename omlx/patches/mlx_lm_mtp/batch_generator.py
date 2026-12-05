@@ -876,6 +876,9 @@ class _MtpState:
     # acceptance. Lazy arrays; only evaluated if a consumer touches them.
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
+    # Lazy count of leading drafts worth a verify row, from a host's
+    # ``dspark_draft_keep``; None when the whole block is verified.
+    draft_keep: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
     # from verify-forward hidden rows so the head sees a dense, committed-only
@@ -1407,6 +1410,15 @@ def _batch_park_memory(model: Any):
     return entry[1]
 
 
+def _ragged_verify(model: Any) -> bool:
+    """Whether the shared verify host takes one block per request, of any width
+    (``mtp_verify_rows_ragged``); otherwise blocks share a forward at one width."""
+    for host in (model, getattr(model, "language_model", None), getattr(model, "_language_model", None)):
+        if host is not None and callable(getattr(host, "mtp_shared_verify_rows", None)):
+            return bool(getattr(host, "mtp_verify_rows_ragged", False))
+    return False
+
+
 def _shared_verify_width(model: Any) -> int:
     """Rows one shared verify forward of an independent-verify host holds (0: none)."""
     for host in (model, getattr(model, "language_model", None), getattr(model, "_language_model", None)):
@@ -1427,8 +1439,16 @@ def _batch_policy_for_next(gen_batch: Any):
         chain, depth, _ = _resolve_mtp_chain_depth(gen_batch.model)
         width = _shared_verify_width(gen_batch.model)
         if chain and width:
-            # Deeper blocks than one shared verify forward holds verify row by row.
-            depth = max(1, min(depth, width // len(gen_batch.uids) - 1))
+            requests = len(gen_batch.uids)
+            if getattr(_dspark_host(gen_batch.model), "dspark_draft_keep", None) is not None:
+                # A shared verify forward holds every request's confirmed token and as
+                # many drafts as fit beside them; the host's keep rule shares those rows
+                # out. Drafting more than twice a request's share of them costs more
+                # than the extra candidates return.
+                depth = max(1, min(depth, 2 * (width - requests) // requests))
+            else:
+                # Deeper blocks than one shared verify forward holds verify row by row.
+                depth = max(1, min(depth, width // requests - 1))
         policy = BatchPolicy(
             gen_batch.uids,
             depth if chain else 1,
@@ -3220,7 +3240,12 @@ def _dspark_host(model: Any) -> Optional[Any]:
 
 def _dspark_draft_depth(host, state, depth=None):
     if depth is None:
-        depth = state.controller.cur if state.controller is not None else state.depth
+        controller = state.controller
+        depth = controller.cur if controller is not None else state.depth
+        if depth > 0 and getattr(host, "dspark_draft_keep", None) is not None:
+            # A single request drafts its whole block; the host's keep rule
+            # then picks the verify width from the drafts themselves.
+            depth = controller.max_depth if controller is not None else state.depth
     return min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
 
 
@@ -3274,8 +3299,12 @@ def _dspark_next_drafts(
     if host is None:
         raise _MtpStepFallback("embedded DSpark host is unavailable")
 
+    keep_rule = None
+    if depth is None and logits is None:
+        keep_rule = getattr(host, "dspark_draft_keep", None)
     depth = _dspark_draft_depth(host, state, depth)
     n = int(committed.shape[0])
+    state.draft_keep = None
     if depth <= 0:
         host.dspark_append_context(hidden_rows, state.mtp_cache)
         state.hist_offset += n
@@ -3339,17 +3368,35 @@ def _dspark_next_drafts(
     state.drafts = mx.concatenate(draft_toks)
     state.draft_lps = draft_lps
     state.draft_accept_lps = draft_accept_lps
+    if keep_rule is not None:
+        # One request keeps the greedy reading of each position's likeliest draft also when
+        # it samples: over 24 runs per build the sampling fit made no measurable difference.
+        state.draft_keep = keep_rule(mx.stack([mx.max(lp) for lp in draft_lps]))
+        mx.async_eval(state.drafts, state.draft_keep)
+        return
     mx.async_eval(state.drafts)
 
 
-def _dspark_draft_jobs(jobs: List[tuple]) -> None:
+# Draft log-probability a copied token stands for in a host's keep rule: about 0.97 a token
+# under DeepSeek V4.1's fit, so a long copy still yields rows to another request's
+# confident drafts.
+_COPY_DRAFT_LP = -0.01
+_NO_DRAFT_LP = -50.0
+
+
+def _dspark_draft_jobs(jobs: List[tuple], room: Optional[int] = None) -> None:
     """``draft_next`` for several requests' chain jobs (``_run_verify_cycle_chain`` with
     ``draft_jobs``) on an embedded DSpark host.
+
+    ``room`` is the number of draft rows these requests may bring to their next shared
+    verify. A host with ``dspark_draft_keep`` then says how many drafts each request
+    verifies (``state.draft_keep``); the drafts themselves stay whole until that verify.
     """
     import mlx.core as mx
 
     host = _dspark_host(jobs[0][0].model)
     shared: List[tuple] = []
+    copies: List[tuple] = []
     for gen_batch, state, hidden_rows, committed, prev_buf in jobs:
         if not state.head_clone:
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
@@ -3365,10 +3412,9 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
                     [] if _is_greedy(gen_batch) else _copy_draft_q(copied, int(host.args.vocab_size))
                 )
                 state.copy_drafts = True
+                copies.append((gen_batch, state))
             continue
         shared.append((gen_batch, state, hidden_rows, committed, prev_buf))
-    if not shared:
-        return
     depths = {}
     for job in shared:
         state = job[1]
@@ -3441,6 +3487,36 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
                 _accept_lp_for(samplers[r], lp[r : r + 1]).squeeze(0) for lp in lps
             ]
             mx.async_eval(state.drafts)
+    keep_rule = getattr(host, "dspark_draft_keep", None)
+    if room is None or keep_rule is None:
+        return
+    # One ranking over every request of the forward: each drafted token's log-probability,
+    # and _COPY_DRAFT_LP for a copied one, which is accepted far more often than a draft.
+    # Shorter blocks are padded with a log-probability no row is worth.
+    ranked = [(job[0], job[1]) for group in depths.values() for job in group] + copies
+    if not ranked:
+        return
+    width = max(int(state.drafts.shape[0]) for _, state in ranked)
+    rows = []
+    for _, state in ranked:
+        count = int(state.drafts.shape[0])
+        if state.copy_drafts:
+            row = mx.full((count,), _COPY_DRAFT_LP)
+        else:
+            row = mx.take_along_axis(
+                mx.stack(state.draft_lps), state.drafts.astype(mx.int32)[:, None], axis=-1
+            ).squeeze(-1)
+        if count < width:
+            row = mx.concatenate([row, mx.full((width - count,), _NO_DRAFT_LP, dtype=row.dtype)])
+        rows.append(row)
+    keeps = keep_rule(
+        mx.stack(rows),
+        room=max(0, room),
+        sampled=[not _is_greedy(gen_batch) for gen_batch, _ in ranked],
+    )
+    for r, (_, state) in enumerate(ranked):
+        state.draft_keep = keeps[r]
+    mx.async_eval(keeps)
 
 
 def _chain_next_drafts(
@@ -3869,11 +3945,13 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         for state in states:
             state.controller = None
             state.depth = requested
-    if _drafter_for(gen_batch.model) is not None or _shared_verify_width(gen_batch.model):
+    shared_width = _shared_verify_width(gen_batch.model)
+    if _drafter_for(gen_batch.model) is not None or shared_width:
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
-            if state.chain:
+            # A copy the keep rule ranked (draft_keep) takes the rows that gave it.
+            if state.chain and not (state.copy_drafts and state.draft_keep is not None):
                 _clip_block_drafts(
                     state,
                     (
@@ -3882,7 +3960,16 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
                         else state.depth
                     ),
                 )
-    _clip_to_shared_window(states)
+    drafted = None
+    if shared_width and _ragged_verify(gen_batch.model):
+        # This host's shared verify forward takes blocks of any widths, so each request
+        # brings the drafts its keep rule chose. The policy still sees the drafted depth.
+        # A cluster follower has no drafts yet: rank zero's clipped ones reach it below.
+        if all(state.drafts is not None for state in states if state.chain):
+            drafted = [int(state.drafts.shape[0]) if state.chain else 1 for state in states]
+        _keep_likely_drafts(states)
+    else:
+        _clip_to_shared_window(states)
     sync = _cluster_mtp(gen_batch.model)
     started = time.perf_counter()
     try:
@@ -3891,7 +3978,9 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
             for state in states:
                 _share_cycle_inputs(sync, state)
                 state.cluster_inputs_shared = True
-        depths = [int(state.drafts.shape[0]) if state.chain else 1 for state in states]
+        depths = drafted or [
+            int(state.drafts.shape[0]) if state.chain else 1 for state in states
+        ]
         advance(gen_batch, batch_state)
         per_row = {}
         for uid in gen_batch.uids:
@@ -4393,6 +4482,28 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
         state.draft_accept_lps = list(q)[:limit]
 
 
+def _keep_likely_drafts(states: List[_MtpState]) -> None:
+    """Clip each request's block to the count its host's keep rule chose at draft time.
+
+    The counts were dispatched with the drafts, so one read resolves them all.
+    """
+    import mlx.core as mx
+
+    planned = [(state, state.draft_keep) for state in states if state.draft_keep is not None]
+    for state, _ in planned:
+        state.draft_keep = None
+    planned = [
+        (state, keep)
+        for state, keep in planned
+        if state.chain and state.drafts is not None
+    ]
+    if not planned:
+        return
+    counts = mx.stack([keep.reshape(()) for _, keep in planned]).tolist()
+    for (state, _), count in zip(planned, counts):
+        _clip_block_drafts(state, int(count))
+
+
 def _clip_to_shared_window(states: List[_MtpState]) -> None:
     """Clip the rows verifying this cycle to their shortest proposal.
 
@@ -4763,6 +4874,12 @@ def _run_verify_cycle_chain(
     sync = _cluster_mtp(gen_batch.model)
     follower = sync is not None and not sync.is_leader
     seed = None
+    keep = state.draft_keep
+    state.draft_keep = None
+    if keep is not None and not state.copy_drafts and verify_result is None:
+        # Before the cluster shares this cycle's tokens: every rank verifies the
+        # kept drafts. The drafts are awaited on the host anyway, so this adds no sync.
+        _clip_block_drafts(state, int(keep.item()))
     if sync is not None and not state.cluster_inputs_shared:
         _share_cycle_inputs(sync, state)
     state.cluster_inputs_shared = False
@@ -4868,10 +4985,14 @@ def _run_verify_cycle_chain(
         # plain 1-token step at [next_main]; sample its next token and emit
         # it as the bonus. No drafts to accept, nothing to roll back —
         # per-cycle cost is the baseline step the controller tracks as t[0].
-        step_tok = _ensure_uint32(sampler(combined_lp[:1]).reshape(1))
         m = 0
         draft_ids: List[int] = []
-        emit_last_id = int(step_tok.tolist()[0])
+        if greedy_result is not None:
+            # Resolved with the other requests of a shared verify: [0, target].
+            emit_last_id = int(greedy_result[1])
+        else:
+            step_tok = _ensure_uint32(sampler(combined_lp[:1]).reshape(1))
+            emit_last_id = int(step_tok.tolist()[0])
         emit_last_lp = combined_lp[0]
         state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter()
