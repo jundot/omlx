@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for VisionFeatureSSDCache (memory LRU + SSD persistence)."""
 
+import errno
 import logging
+import os
+import shutil
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +18,7 @@ from omlx.cache.vision_feature_cache import (
     VisionFeatureSSDCache,
     _composite_hash,
     _composite_key,
+    configure_vision_ssd_directory,
 )
 
 
@@ -55,8 +59,8 @@ def _wait_until(predicate, timeout=5.0):
 
 def _write_finished(cache, image_hash, model_name):
     key = _composite_key(model_name, image_hash)
-    with cache._pending_lock:
-        return key not in cache._pending_write_keys
+    with cache._ssd.lock:
+        return key not in cache._ssd.pending
 
 
 class TestCompositeKey:
@@ -235,7 +239,7 @@ class TestSSDCache:
                 cache_dir=tmp_cache_dir, max_memory_entries=3, numerics=numerics
             )
             cache.put("img_hash", "model_a", features)
-            assert _wait_until(lambda: not cache._pending_write_keys)
+            assert _wait_until(lambda: not cache._ssd.pending)
             cache.close()
 
         def lookup(numerics):
@@ -272,9 +276,186 @@ class TestSSDCache:
             lambda: all(_write_finished(cache, f"img_{i}", "model") for i in range(3))
         )
 
-        # SSD index should have evicted older entries
-        assert cache._ssd_total_size <= 100 or len(cache._ssd_index) <= 1
+        assert not list(tmp_cache_dir.rglob("*.safetensors"))
         cache.close()
+
+    def test_zero_ssd_budget_clears_disk_without_resetting_ram(self, tmp_cache_dir):
+        cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir)
+        features = mx.ones((4, 8))
+        try:
+            cache.put("image", "model", features)
+            assert _wait_until(lambda: _write_finished(cache, "image", "model"))
+            assert len(list(tmp_cache_dir.rglob("*.safetensors"))) == 1
+
+            configure_vision_ssd_directory(tmp_cache_dir, 0, 0)
+            assert mx.array_equal(cache.get("image", "model"), features)
+            cache.put("second", "model", features)
+            assert _write_finished(cache, "second", "model")
+            assert not list(tmp_cache_dir.rglob("*.safetensors"))
+
+            configure_vision_ssd_directory(tmp_cache_dir, 10 * 1024**3, 0)
+            cache.put("third", "model", features)
+            assert _wait_until(lambda: _write_finished(cache, "third", "model"))
+            assert len(list(tmp_cache_dir.rglob("*.safetensors"))) == 1
+        finally:
+            cache.close()
+
+    def test_symlinked_vision_root_preserves_paged_ssd_cache(self, tmp_path):
+        kv_root = tmp_path / "cache"
+        kv_file = kv_root / "a" / ("a" * 64 + ".safetensors")
+        kv_file.parent.mkdir(parents=True)
+        mx.save_safetensors(
+            str(kv_file), {"keys": mx.ones((4,))}, {"block_hash": "a" * 64}
+        )
+        data = kv_file.read_bytes()
+        vision = kv_root / "vision_features"
+        vision.symlink_to(kv_root, target_is_directory=True)
+
+        cache = VisionFeatureSSDCache(cache_dir=vision)
+        try:
+            features = mx.ones((4, 8))
+            cache.put("image", "model", features)
+            assert mx.array_equal(cache.get("image", "model"), features)
+            assert not cache.ssd_enabled
+        finally:
+            cache.close()
+
+        with pytest.raises(OSError, match="cache directory is a symlink"):
+            configure_vision_ssd_directory(vision, 0, 0)
+        assert list(kv_root.glob("?/*.safetensors")) == [kv_file]
+        assert kv_file.read_bytes() == data
+
+    def test_symlinked_shard_is_not_written_and_zero_keeps_ram(self, tmp_path):
+        root = tmp_path / "vision_features"
+        root.mkdir()
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        cache = VisionFeatureSSDCache(cache_dir=root)
+        file_path = cache._file_path_for_key(_composite_key("model", "image"))
+        file_path.parent.symlink_to(outside, target_is_directory=True)
+        features = mx.ones((4, 8))
+        try:
+            cache.put("image", "model", features)
+            assert _wait_until(lambda: _write_finished(cache, "image", "model"))
+            assert not list(outside.iterdir())
+        finally:
+            cache.close()
+
+        cache = VisionFeatureSSDCache(cache_dir=root, max_size_bytes=0)
+        try:
+            cache.put("image", "model", features)
+            assert mx.array_equal(cache.get("image", "model"), features)
+            with pytest.raises(OSError, match="cache shard is a symlink"):
+                configure_vision_ssd_directory(root, 10 * 1024**3, 0)
+            file_path.parent.unlink()
+            configure_vision_ssd_directory(root, 10 * 1024**3, 0)
+            cache.put("image", "model", features)
+            assert _wait_until(lambda: _write_finished(cache, "image", "model"))
+            assert file_path.is_file()
+        finally:
+            cache.close()
+
+    def test_models_share_actual_ssd_budget_and_restart_prunes(self, tmp_cache_dir):
+        a = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=500)
+        b = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=500)
+        try:
+            features = mx.ones((32,))
+            a.put("a" * 64, "model-a", features)
+            assert _wait_until(lambda: _write_finished(a, "a" * 64, "model-a"))
+            old = a._file_path_for_key(_composite_key("model-a", "a" * 64))
+            write = vfc_mod._write_safetensors_no_mx
+
+            def write_with_space_limit(*args):
+                if old.exists():
+                    raise OSError(errno.ENOSPC, "one committed cache file fits")
+                return write(*args)
+
+            with patch.object(
+                vfc_mod, "_write_safetensors_no_mx", write_with_space_limit
+            ):
+                b.put("b" * 64, "model-b", features)
+                assert _wait_until(lambda: _write_finished(b, "b" * 64, "model-b"))
+            files = list(tmp_cache_dir.rglob("*.safetensors"))
+            assert len(files) == 1
+            assert files[0].stat().st_size <= 500
+            assert not old.exists()
+        finally:
+            a.close()
+            b.close()
+
+        reopened = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=150)
+        try:
+            # The tensor fits in 150 bytes, but its complete safetensors file does not.
+            assert not list(tmp_cache_dir.rglob("*.safetensors"))
+            reopened.put("c" * 64, "model-c", features)
+            assert _wait_until(lambda: _write_finished(reopened, "c" * 64, "model-c"))
+            assert not list(tmp_cache_dir.rglob("*.safetensors"))
+        finally:
+            reopened.close()
+
+    def test_restart_keeps_recent_hit_and_discards_duplicate_temp(self, tmp_cache_dir):
+        initial = VisionFeatureSSDCache(cache_dir=tmp_cache_dir)
+        features = mx.ones((4, 8))
+        initial.put("first", "model", features)
+        initial.put("other", "model", features)
+        initial.close()
+        first = initial._file_path_for_key(_composite_key("model", "first"))
+        other = initial._file_path_for_key(_composite_key("model", "other"))
+        os.utime(first, (100, 100))
+        os.utime(other, (110, 110))
+        with patch.object(vfc_mod, "time", SimpleNamespace(time=lambda: 120)):
+            cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir)
+            try:
+                assert cache.get("first", "model") is not None
+            finally:
+                cache.close()
+
+        stale = first.with_name(f"{first.stem}_tmp_deadbeef.safetensors")
+        active = first.with_name(f"{first.stem}_tmp_abcdef12.safetensors")
+        shutil.copyfile(first, stale)
+        shutil.copyfile(first, active)
+        os.utime(stale, (100, 100))
+        active_mtime = active.stat().st_mtime
+        cap = first.stat().st_size
+        cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, max_size_bytes=cap)
+        try:
+            assert set(tmp_cache_dir.rglob("*.safetensors")) == {first, active}
+            later = active_mtime + vfc_mod._STALE_TMP_CLEANUP_SECONDS + 1
+            with patch.object(vfc_mod, "time", SimpleNamespace(time=lambda: later)):
+                configure_vision_ssd_directory(tmp_cache_dir, cap, 0)
+            assert list(tmp_cache_dir.rglob("*.safetensors")) == [first]
+        finally:
+            cache.close()
+
+    def test_idle_ttl_persists_ram_hit_and_expires_after_restart(self, tmp_cache_dir):
+        features = mx.ones((4, 8))
+        initial = VisionFeatureSSDCache(cache_dir=tmp_cache_dir)
+        initial.put("image", "model", features)
+        initial.close()
+        (path,) = tmp_cache_dir.rglob("*.safetensors")
+        os.utime(path, (100, 100))
+
+        with patch.object(vfc_mod, "time", SimpleNamespace(time=lambda: 105)):
+            cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, ttl_seconds=10)
+            assert cache.get("image", "model") is not None
+
+        with patch.object(vfc_mod, "time", SimpleNamespace(time=lambda: 112)):
+            assert cache.get("image", "model") is not None
+            assert path.stat().st_mtime == 112
+            cache.close()
+
+        with patch.object(vfc_mod, "time", SimpleNamespace(time=lambda: 121)):
+            cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, ttl_seconds=10)
+            assert path.exists()
+            cache.close()
+
+        with patch.object(vfc_mod, "time", SimpleNamespace(time=lambda: 122)):
+            cache = VisionFeatureSSDCache(cache_dir=tmp_cache_dir, ttl_seconds=10)
+            try:
+                assert cache.get("image", "model") is None
+                assert not path.exists()
+            finally:
+                cache.close()
 
     def test_corrupted_file_recovery(self, ssd_cache, tmp_cache_dir):
         features = mx.ones((4, 8))
@@ -315,18 +496,18 @@ class TestSSDCache:
         assert not file_path.exists()
 
     @pytest.mark.parametrize("operation", ["evict", "load"])
-    def test_cleanup_unlink_failure(self, ssd_cache, caplog, operation):
+    def test_cleanup_unlink_failure(self, ssd_cache, tmp_cache_dir, caplog, operation):
         key = _composite_key("model", "image")
         ssd_cache.put("image", "model", mx.ones((2, 2)))
         assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
-        file_path = ssd_cache._ssd_index[key].file_path
+        file_path = ssd_cache._ssd.index[key].file_path
         assert file_path.exists()
 
         with patch.object(Path, "unlink", side_effect=OSError("unlink denied")):
             if operation == "evict":
-                with ssd_cache._ssd_lock:
-                    ssd_cache._max_size_bytes = 0
-                    ssd_cache._evict_ssd_if_needed()
+                with ssd_cache._ssd.lock:
+                    ssd_cache._ssd.max_size_bytes = 0
+                    ssd_cache._ssd.evict()
                 message = "Failed to remove evicted vision cache file"
             else:
                 file_path.write_bytes(b"corrupted")
@@ -335,8 +516,15 @@ class TestSSDCache:
                 assert ssd_cache.get("image", "model") is None
                 message = "Failed to remove unusable vision cache file"
 
-        assert key not in ssd_cache._ssd_index
-        assert ssd_cache._ssd_total_size == 0
+            if operation == "evict":
+                with ssd_cache._ssd.lock:
+                    ssd_cache._ssd.max_size_bytes = file_path.stat().st_size + 64
+                ssd_cache.put("other", "model", mx.ones((2, 2)))
+                assert _wait_until(lambda: _write_finished(ssd_cache, "other", "model"))
+                assert list(tmp_cache_dir.rglob("*.safetensors")) == [file_path]
+
+        assert key not in ssd_cache._ssd.index
+        assert ssd_cache._ssd.total_size == file_path.stat().st_size
         assert file_path.exists()
         assert any(
             r.levelno == logging.WARNING
@@ -345,6 +533,20 @@ class TestSSDCache:
             and "unlink denied" in r.getMessage()
             for r in caplog.records
         )
+
+    @pytest.mark.parametrize(
+        "stage", ["_extract_tensor_bytes", "_write_safetensors_no_mx"]
+    )
+    def test_memory_pressure_allows_same_image_to_retry(self, ssd_cache, stage):
+        features = mx.ones((4, 8))
+        with patch.object(vfc_mod, stage, side_effect=MemoryError("buffer allocation")):
+            ssd_cache.put("image", "model", features)
+            assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
+
+        ssd_cache.put("image", "model", features)
+        assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
+        file_path = ssd_cache._file_path_for_key(_composite_key("model", "image"))
+        assert file_path.is_file()
 
     def test_writer_cleanup_unlink_failure(self, ssd_cache, caplog):
         key = _composite_key("model", "image")
@@ -362,13 +564,15 @@ class TestSSDCache:
             ssd_cache.put("image", "model", mx.ones((2, 2)))
             assert _wait_until(lambda: _write_finished(ssd_cache, "image", "model"))
 
-        assert key not in ssd_cache._ssd_index
-        assert ssd_cache._ssd_total_size == 0
+        assert key not in ssd_cache._ssd.index
         # Temp names carry a per-writer suffix.
         leftover_tmps = list(
             file_path.parent.glob(f"{file_path.stem}_tmp*.safetensors")
         )
         assert leftover_tmps, "failed write should leave its temp file behind"
+        assert ssd_cache._ssd.total_size == sum(
+            path.stat().st_size for path in (file_path, *leftover_tmps)
+        )
         for path in (file_path, *leftover_tmps):
             assert path.exists()
             assert any(

@@ -68,6 +68,8 @@ def _has_cli_overrides(args) -> bool:
         "memory_guard_gb",
         "paged_ssd_cache_dir",
         "paged_ssd_cache_max_size",
+        "vision_ssd_cache_max_size",
+        "vision_ssd_cache_ttl_seconds",
         "hot_cache_max_size",
         "hot_cache_write_through",
         "initial_cache_blocks",
@@ -1317,6 +1319,17 @@ Example directory structure:
         type=str,
         default=None,
         help="Maximum paged SSD cache size (e.g., '100GB', '50GB'). Default: 100GB",
+    )
+    serve_parser.add_argument(
+        "--vision-ssd-cache-max-size",
+        default=None,
+        help="Maximum SSD space for vision features, e.g. '2GB', or '0' for RAM only (default: 10GB).",
+    )
+    serve_parser.add_argument(
+        "--vision-ssd-cache-ttl-seconds",
+        type=int,
+        default=None,
+        help="Expire SSD vision features after this many seconds without reuse (default: 0, no expiry).",
     )
     serve_parser.add_argument(
         "--hot-cache-max-size",

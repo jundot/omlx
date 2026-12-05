@@ -1569,6 +1569,8 @@ class TestHasCliOverrides:
             ("max_concurrent_requests", 2),
             ("paged_ssd_cache_dir", "/tmp/cache"),
             ("paged_ssd_cache_max_size", "2GB"),
+            ("vision_ssd_cache_max_size", "1GB"),
+            ("vision_ssd_cache_ttl_seconds", 0),
             ("hot_cache_max_size", "1GB"),
             ("no_cache", True),
             ("initial_cache_blocks", 64),

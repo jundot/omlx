@@ -504,6 +504,8 @@ class TestCacheSettings:
             "gdn_sidecar_precision": "fp32",
             "ssd_cache_dir": "/cache",
             "ssd_cache_max_size": "50GB",
+            "vision_ssd_cache_max_size": "10GB",
+            "vision_ssd_cache_ttl_seconds": 0,
             "hot_cache_max_size": "0",
             "hot_cache_write_through": False,
             "ane_compile_cache": False,
@@ -522,6 +524,23 @@ class TestCacheSettings:
         assert settings.ssd_cache_dir == "/cache"
         assert settings.ssd_cache_max_size == "200GB"
         assert settings.initial_cache_blocks == 256  # default
+
+    @pytest.mark.parametrize(
+        ("vision_size", "vision_bytes"), [("0", 0), ("1GB", 1024**3)]
+    )
+    def test_vision_ssd_settings_round_trip(self, tmp_path, vision_size, vision_bytes):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.cache.ssd_cache_max_size = "20GB"
+        settings.cache.vision_ssd_cache_max_size = vision_size
+        settings.cache.vision_ssd_cache_ttl_seconds = 86400
+        settings.save()
+
+        loaded = GlobalSettings.load(base_path=tmp_path)
+        config = loaded.to_scheduler_config()
+        assert config.paged_ssd_cache_dir == str(tmp_path / "cache")
+        assert config.paged_ssd_cache_max_size == 20 * 1024**3
+        assert config.vision_ssd_cache_max_size == vision_bytes
+        assert config.vision_ssd_cache_ttl_seconds == 86400
 
     def test_from_dict_loads_gdn_split_settings(self):
         """GDN split settings round-trip through the settings file shape."""
@@ -1743,6 +1762,23 @@ class TestGlobalSettings:
         errors = settings.validate()
         assert any("ssd_cache_max_size" in e.lower() for e in errors)
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("vision_ssd_cache_max_size", "auto"),
+            ("vision_ssd_cache_max_size", "-0.5B"),
+            ("vision_ssd_cache_max_size", "0.5B"),
+            ("vision_ssd_cache_max_size", None),
+            ("vision_ssd_cache_ttl_seconds", -1),
+            ("vision_ssd_cache_ttl_seconds", True),
+            ("vision_ssd_cache_ttl_seconds", 0.5),
+        ],
+    )
+    def test_validate_vision_ssd_settings(self, field, value):
+        settings = GlobalSettings()
+        setattr(settings.cache, field, value)
+        assert any(field in error for error in settings.validate())
+
     def test_validate_hot_cache_size(self):
         """Hot cache accepts explicit sizes only; auto is SSD-cache-only."""
         settings = GlobalSettings()
@@ -2145,6 +2181,8 @@ class TestGlobalSettings:
             args = Namespace(
                 paged_ssd_cache_dir="/cli/cache",
                 paged_ssd_cache_max_size="500GB",
+                vision_ssd_cache_max_size="0",
+                vision_ssd_cache_ttl_seconds=30,
                 hot_cache_max_size="8GB",
                 no_cache=False,
             )
@@ -2154,6 +2192,8 @@ class TestGlobalSettings:
             assert settings.cache.enabled is True
             assert settings.cache.ssd_cache_dir == "/cli/cache"
             assert settings.cache.ssd_cache_max_size == "500GB"
+            assert settings.cache.vision_ssd_cache_max_size == "0"
+            assert settings.cache.vision_ssd_cache_ttl_seconds == 30
             assert settings.cache.hot_cache_max_size == "8GB"
 
     def test_cli_override_no_cache(self):

@@ -62,6 +62,7 @@ from .cache.prefix_cache import (
     BlockAwarePrefixCache,
     cachelist_pm_member_plan,
 )
+from .config import DEFAULT_VISION_SSD_CACHE_SIZE, parse_size
 from .decode_activity import get_decode_activity
 from .exceptions import (
     InvalidRequestError,
@@ -2144,6 +2145,8 @@ class SchedulerConfig:
     hot_cache_write_through: bool = False
     paged_ssd_cache_max_size: int = 100 * 1024 * 1024 * 1024  # 100GB default
     paged_ssd_cache_auto_size: bool = False
+    vision_ssd_cache_max_size: int = parse_size(DEFAULT_VISION_SSD_CACHE_SIZE)
+    vision_ssd_cache_ttl_seconds: int = 0
     hot_cache_max_size: int = 0  # In-memory hot cache size in bytes (0 = disabled)
     hot_cache_budget: Any | None = None  # Shared process-wide hot cache budget
     # Store top-level ArraysCache recurrent state as SSD sidecars while the

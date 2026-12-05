@@ -1336,6 +1336,129 @@ def test_cache_settings_roundtrip_preserves_engines(tmp_path, cache_size):
         assert pool._scheduler_config.initial_cache_blocks == 512
 
 
+def test_vision_ssd_settings_update_runtime(tmp_path):
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.cache.ssd_cache_max_size = "20GB"
+    pool = MagicMock()
+    pool._scheduler_config = gs.to_scheduler_config()
+    pool.get_loaded_model_ids.return_value = ["loaded-model"]
+    pool._unload_engine = AsyncMock()
+    kv_dir = tmp_path / "cache" / "a"
+    vision_dir = tmp_path / "cache" / "vision_features" / "a"
+    for directory in (kv_dir, vision_dir):
+        directory.mkdir(parents=True)
+        (directory / "cache.safetensors").write_bytes(b"cached")
+
+    with _patched_global_settings(gs), patch.object(_server_state, "engine_pool", pool):
+        request = GlobalSettingsRequest(
+            vision_ssd_cache_max_size="0", vision_ssd_cache_ttl_seconds=120
+        )
+        result = asyncio.run(
+            admin_routes.update_global_settings(request, is_admin=True)
+        )
+        data = asyncio.run(admin_routes.get_global_settings(is_admin=True))
+
+    assert "cache" in result["runtime_applied"]
+    assert data["cache"]["vision_ssd_cache_max_size"] == "0"
+    assert data["cache"]["vision_ssd_cache_ttl_seconds"] == 120
+    assert pool._scheduler_config.vision_ssd_cache_max_size == 0
+    assert pool._scheduler_config.vision_ssd_cache_ttl_seconds == 120
+    assert pool._scheduler_config.paged_ssd_cache_max_size == 20 * 1024**3
+    pool._unload_engine.assert_not_awaited()
+    assert not list(vision_dir.iterdir())
+    assert (kv_dir / "cache.safetensors").read_bytes() == b"cached"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_vision_ssd_settings_preserve_both_updates(tmp_path):
+    gs = GlobalSettings(base_path=tmp_path)
+    pool = MagicMock()
+    pool._scheduler_config = gs.to_scheduler_config()
+    zero_started, release_zero = threading.Event(), threading.Event()
+    ttl_started = asyncio.Event()
+    applied = []
+
+    def configure(path, size, ttl):
+        applied.append((size, ttl))
+        if (size, ttl) == (0, 0):
+            zero_started.set()
+            assert release_zero.wait(5)
+
+    async def save_ttl():
+        ttl_started.set()
+        return await admin_routes.update_global_settings(
+            GlobalSettingsRequest(vision_ssd_cache_ttl_seconds=120), is_admin=True
+        )
+
+    with (
+        _patched_global_settings(gs),
+        patch.object(_server_state, "engine_pool", pool),
+        patch.object(admin_routes, "_vision_cache_settings_lock", asyncio.Lock()),
+        patch.object(admin_routes, "configure_vision_ssd_directory", configure),
+    ):
+        zero = asyncio.create_task(
+            admin_routes.update_global_settings(
+                GlobalSettingsRequest(vision_ssd_cache_max_size="0"), is_admin=True
+            )
+        )
+        try:
+            assert await asyncio.to_thread(zero_started.wait, 5)
+            ttl = asyncio.create_task(save_ttl())
+            await asyncio.wait_for(ttl_started.wait(), 5)
+        finally:
+            release_zero.set()
+        results = await asyncio.gather(zero, ttl)
+
+    assert all(result["success"] for result in results)
+    assert applied == [(0, 0), (0, 120)]
+    assert gs.cache.vision_ssd_cache_max_size == "0"
+    assert gs.cache.vision_ssd_cache_ttl_seconds == 120
+    assert pool._scheduler_config.vision_ssd_cache_max_size == 0
+
+
+@pytest.mark.parametrize(
+    "failure, status", [("validate", 400), ("save", 500), ("apply", 503)]
+)
+def test_rejected_settings_update_preserves_vision_ssd(
+    tmp_path, monkeypatch, failure, status
+):
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.save()
+    pool = MagicMock()
+    pool._scheduler_config = gs.to_scheduler_config()
+    shard = tmp_path / "cache" / "vision_features" / "a"
+    shard.mkdir(parents=True)
+    cached_file = shard / "cached.safetensors"
+    cached_file.write_bytes(b"vision features")
+
+    request = GlobalSettingsRequest(vision_ssd_cache_max_size="0")
+    if failure == "validate":
+        monkeypatch.setenv("HTTP_PROXY", "")
+        monkeypatch.setenv("http_proxy", "")
+        request.network_http_proxy = "127.0.0.1:8123"
+    elif failure == "save":
+        monkeypatch.setattr(gs, "save", MagicMock(side_effect=OSError("write failed")))
+    else:
+        monkeypatch.setattr(
+            admin_routes,
+            "configure_vision_ssd_directory",
+            MagicMock(side_effect=OSError("cleanup failed")),
+        )
+
+    with _patched_global_settings(gs), patch.object(_server_state, "engine_pool", pool):
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(admin_routes.update_global_settings(request, is_admin=True))
+
+    assert exc.value.status_code == status
+    assert cached_file.read_bytes() == b"vision features"
+    assert gs.cache.vision_ssd_cache_max_size == "10GB"
+    assert (
+        GlobalSettings.load(base_path=tmp_path).cache.vision_ssd_cache_max_size
+        == "10GB"
+    )
+    assert pool._scheduler_config.vision_ssd_cache_max_size == 10 * 1024**3
+
+
 @pytest.mark.parametrize("alias, split", [("ssd", True), ("hot", False)])
 def test_gdn_storage_alias_only_rebuilds_on_policy_change(alias, split):
     gs = GlobalSettings()

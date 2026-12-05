@@ -31,7 +31,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
-from .config import parse_size
+from .config import (
+    DEFAULT_VISION_SSD_CACHE_SIZE,
+    parse_size,
+    validate_vision_ssd_cache_max_size,
+)
 
 if TYPE_CHECKING:
     from .scheduler import SchedulerConfig
@@ -415,6 +419,8 @@ class CacheSettings:
     hot_cache_only: bool = False
     ssd_cache_dir: str | None = None  # None means ~/.omlx/cache
     ssd_cache_max_size: str = "auto"  # "auto" reserves half of available cache space
+    vision_ssd_cache_max_size: str = DEFAULT_VISION_SSD_CACHE_SIZE
+    vision_ssd_cache_ttl_seconds: int = 0
     hot_cache_max_size: str = "0"  # "0" = disabled, e.g. "8GB"
     # When True (and the hot cache is enabled), every saved block is kept in
     # RAM AND persisted to SSD immediately — RAM-speed resume for recent
@@ -530,6 +536,8 @@ class CacheSettings:
             "gdn_sidecar_precision": self.gdn_sidecar_state_dtype,
             "ssd_cache_dir": self.ssd_cache_dir,
             "ssd_cache_max_size": self.ssd_cache_max_size,
+            "vision_ssd_cache_max_size": self.vision_ssd_cache_max_size,
+            "vision_ssd_cache_ttl_seconds": self.vision_ssd_cache_ttl_seconds,
             "hot_cache_max_size": self.hot_cache_max_size,
             "hot_cache_write_through": self.hot_cache_write_through,
             "ane_compile_cache": self.ane_compile_cache,
@@ -578,6 +586,10 @@ class CacheSettings:
             ).lower(),
             ssd_cache_dir=data.get("ssd_cache_dir"),
             ssd_cache_max_size=data.get("ssd_cache_max_size", "auto"),
+            vision_ssd_cache_max_size=data.get(
+                "vision_ssd_cache_max_size", DEFAULT_VISION_SSD_CACHE_SIZE
+            ),
+            vision_ssd_cache_ttl_seconds=data.get("vision_ssd_cache_ttl_seconds", 0),
             hot_cache_max_size=hot_cache_max_size,
             hot_cache_write_through=bool(
                 data.get("hot_cache_write_through", False)
@@ -1542,6 +1554,13 @@ class GlobalSettings:
         if cache_max_size is not None:
             self.cache.ssd_cache_max_size = cache_max_size
 
+        vision_max_size = getattr(args, "vision_ssd_cache_max_size", None)
+        if vision_max_size is not None:
+            self.cache.vision_ssd_cache_max_size = vision_max_size
+        vision_ttl = getattr(args, "vision_ssd_cache_ttl_seconds", None)
+        if vision_ttl is not None:
+            self.cache.vision_ssd_cache_ttl_seconds = vision_ttl
+
         if hasattr(args, "hot_cache_max_size") and args.hot_cache_max_size is not None:
             self.cache.hot_cache_max_size = args.hot_cache_max_size
         if getattr(args, "hot_cache_write_through", None) is not None:
@@ -1936,6 +1955,15 @@ class GlobalSettings:
                 errors.append(f"Invalid ssd_cache_max_size: {e}")
 
         try:
+            validate_vision_ssd_cache_max_size(self.cache.vision_ssd_cache_max_size)
+        except ValueError as e:
+            errors.append(f"Invalid vision_ssd_cache_max_size: {e}")
+
+        vision_ttl = self.cache.vision_ssd_cache_ttl_seconds
+        if type(vision_ttl) is not int or vision_ttl < 0:
+            errors.append("vision_ssd_cache_ttl_seconds must be a non-negative integer")
+
+        try:
             hot_cache_size = parse_size(self.cache.hot_cache_max_size)
             if hot_cache_size < 0:
                 errors.append("hot_cache_max_size must be non-negative")
@@ -2088,6 +2116,8 @@ class GlobalSettings:
                 self.base_path
             ),
             paged_ssd_cache_auto_size=self.cache.ssd_cache_max_size.lower() == "auto",
+            vision_ssd_cache_max_size=parse_size(self.cache.vision_ssd_cache_max_size),
+            vision_ssd_cache_ttl_seconds=self.cache.vision_ssd_cache_ttl_seconds,
             hot_cache_max_size=self.cache.get_hot_cache_max_size_bytes(),
             hot_cache_write_through=self.cache.hot_cache_write_through,
             gdn_ssd_split_enabled=self.cache.get_gdn_ssd_split_enabled(),
