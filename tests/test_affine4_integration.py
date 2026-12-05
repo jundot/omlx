@@ -410,3 +410,105 @@ def test_unlimited_ocr_caches_are_not_packed(scheduler, scheme):
     scheduler._turboquant_kv_scheme = scheme
     assert not scheduler._turboquant_eligible([DashKVCache(None)])
     assert not scheduler._turboquant_eligible([RingSlidingKVCache(128)])
+
+
+@pytest.mark.parametrize(("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0)])
+@pytest.mark.parametrize("populated", [False, True])
+def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
+    scheduler, scheme, bits, populated
+):
+    from omlx.cache.paged_ssd_cache import _canonicalize_layer_cache_types
+    from omlx.cache.type_registry import CacheTypeRegistry
+    from omlx.memory_monitor import estimate_qwen4_exp_kv_bytes_per_token
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import (
+        BatchQSAQuantizedKVCache,
+        QSAKVCache,
+        QSAQuantizedKVCache,
+    )
+
+    def _fill(cache, n):
+        cache.update_and_fetch(
+            mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16),
+            mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16),
+        )
+        cache.update_indexer(
+            mx.random.normal((1, n, 16)).astype(mx.bfloat16),
+            mx.arange(n, dtype=mx.int32)[None],
+        )
+
+    scheduler._turboquant_kv_scheme = scheme
+    scheduler._turboquant_kv_bits = bits
+    caches = [ArraysCache(size=2), QSAKVCache(), ArraysCache(size=2), QSAKVCache()]
+    if populated:
+        _fill(caches[1], 7)
+        _fill(caches[3], 7)
+
+    assert scheduler._turboquant_eligible(caches)
+    (
+        scheduler._apply_turboquant_kv_convert
+        if populated
+        else scheduler._apply_turboquant_kv_empty
+    )(caches)
+    assert type(caches[1]) is QSAQuantizedKVCache
+    assert (caches[1].bits, caches[1].group_size, caches[1].offset) == (
+        int(bits),
+        64,
+        7 if populated else 0,
+    )
+    assert type(caches[3]) is QSAKVCache
+    assert scheduler._turboquant_eligible(caches)
+
+    scheduler.model = SimpleNamespace(
+        make_cache=lambda: [
+            ArraysCache(size=2),
+            QSAKVCache(),
+            ArraysCache(size=2),
+            QSAKVCache(),
+        ]
+    )
+    types, sig_bits, _ = scheduler._infer_live_layer_cache_types()
+    assert types == ["ArraysCache", "QSAQuantizedKVCache", "ArraysCache", "QSAKVCache"]
+    assert sig_bits == bits
+
+    scheduler._turboquant_kv_scheme = "turboquant"
+    assert not scheduler._turboquant_eligible([ArraysCache(size=2), QSAKVCache()])
+    assert scheduler._infer_live_layer_cache_types()[1] is None
+
+    cfg = SimpleNamespace(
+        model_type="qwen4_moe",
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_head_dim=128,
+    )
+    bf16_bpt = estimate_qwen4_exp_kv_bytes_per_token(cfg, [QSAKVCache()], 2.0)
+    quant_dtype_size = ((256 * int(bits) + 31) // 32 * 4 + 2 * 4 * 2.0) / 256
+    q_bpt = estimate_qwen4_exp_kv_bytes_per_token(
+        cfg,
+        [QSAQuantizedKVCache(group_size=64, bits=int(bits))],
+        2.0,
+        kv_dtype_size=quant_dtype_size,
+    )
+    assert q_bpt < bf16_bpt
+
+    if populated:
+        handler = CacheTypeRegistry.get_handler_for_object(caches[1])
+        restored = handler.deserialize_state(handler.serialize_state(caches[1]))
+        assert type(restored) is QSAKVCache and restored.offset == 7
+
+        other = QSAQuantizedKVCache(group_size=64, bits=int(bits))
+        _fill(other, 4)
+        merged = QSAQuantizedKVCache.merge([caches[1], other])
+        assert type(merged) is BatchQSAQuantizedKVCache
+        assert merged.offset.tolist() == [7, 4]
+        assert merged.left_padding.tolist() == [0, 3]
+        extracted = merged.extract(1)
+        assert type(extracted) is QSAQuantizedKVCache
+        assert extracted.offset == 4 and extracted.index_keys.shape == (1, 4, 16)
+        b_ser = CacheTypeRegistry.get_handler_for_object(merged).serialize_state(merged)
+        assert b_ser[0].shape == (2, 2, 7, 64)
+        assert _canonicalize_layer_cache_types(["BatchQSAQuantizedKVCache"]) == [
+            "QSAQuantizedKVCache"
+        ]

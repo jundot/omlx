@@ -45,6 +45,7 @@ class CacheType(Enum):
     QWEN4_QSA_KVCACHE = "QSAKVCache"
     QWEN4_QSA_QUANTIZED_KVCACHE = "QSAQuantizedKVCache"
     QWEN4_BATCH_QSA_KVCACHE = "BatchQSAKVCache"
+    QWEN4_BATCH_QSA_QUANTIZED_KVCACHE = "BatchQSAQuantizedKVCache"
 
 
 @dataclass
@@ -1943,6 +1944,25 @@ class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):
                 state.get(info.name) for info in self.get_state_axis_info()
             )
         return self.deserialize_state(tuple(elements), meta_state)
+
+
+class Qwen4BatchQSAQuantizedKVCacheHandler(Qwen4BatchQSAKVCacheHandler):
+    """Full-state handler storing quantized batched QSA caches as dense APC arrays."""
+
+    @property
+    def cache_type(self) -> CacheType:
+        return CacheType.QWEN4_BATCH_QSA_QUANTIZED_KVCACHE
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        keys, values = cache_obj.dequantize_for_apc()
+        return (
+            keys,
+            values,
+            cache_obj.offset,
+            cache_obj.left_padding,
+            cache_obj.index_keys,
+            _serialize_qsa_positions(cache_obj.index_position_ids),
+        )
 
 
 # Default handler for unknown types - falls back to KVCache behavior
