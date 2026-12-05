@@ -16,7 +16,7 @@ from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from opentelemetry import trace
+from opentelemetry import context as context_api, trace
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.propagate import set_global_textmap
 from opentelemetry.propagators.composite import CompositePropagator
@@ -29,7 +29,7 @@ from opentelemetry.sdk.trace.export import (
 )
 from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
 from opentelemetry.semconv._incubating.attributes import gen_ai_attributes as genai
-from opentelemetry.trace import Span, SpanKind, Status, StatusCode
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode, set_span_in_context
 from opentelemetry.trace.propagation.tracecontext import (
     TraceContextTextMapPropagator,
 )
@@ -564,14 +564,14 @@ def genai_engine_span(
     def decorate(func: Callable) -> Callable:
         signature = inspect.signature(func)
 
-        def open_span(self: Any, args: tuple, kwargs: dict) -> tuple[Any, Span | None]:
+        def open_span(self: Any, args: tuple, kwargs: dict) -> Span | None:
             if not tracing_enabled() or _ENGINE_SPAN.get() is not None:
-                return None, None
+                return None
             bound = signature.bind(self, *args, **kwargs)
             values = dict(bound.arguments)
             values.update(values.pop("kwargs", {}))
             model = getattr(self, "model_id", None) or getattr(self, "model_name", "") or ""
-            span_cm = get_tracer().start_as_current_span(
+            span = get_tracer().start_span(
                 f"{operation} {model}",
                 kind=SpanKind.INTERNAL,
                 attributes={
@@ -581,7 +581,6 @@ def genai_engine_span(
                     genai.GEN_AI_REQUEST_STREAM: stream,
                 },
             )
-            span = span_cm.__enter__()
             record_genai_request_attrs(
                 span,
                 operation=operation,
@@ -606,70 +605,88 @@ def genai_engine_span(
                 input_messages=_input_messages(values),
                 tool_definitions=values.get("tools"),
             )
-            return span_cm, span
+            return span
 
         if inspect.isasyncgenfunction(func):
 
             @functools.wraps(func)
             async def async_gen_wrapper(self: Any, *args: Any, **kwargs: Any):
-                span_cm, span = open_span(self, args, kwargs)
-                if span is None:
-                    # Close the body generator on early exit; an ``async for``
-                    # broken by GeneratorExit leaves it to GC otherwise.
-                    async with aclosing(func(self, *args, **kwargs)) as body:
+                span = open_span(self, args, kwargs)
+                # Close the body generator on early exit; an ``async for``
+                # broken by GeneratorExit leaves it to GC otherwise.
+                async with aclosing(func(self, *args, **kwargs)) as body:
+                    if span is None:
                         async for item in body:
                             yield item
-                    return
-                token = _ENGINE_SPAN.set(span)
-                start = time.perf_counter()
-                last: Any = None
-                ttft_s: float | None = None
-                try:
-                    async with aclosing(func(self, *args, **kwargs)) as body:
-                        async for item in body:
+                        return
+                    # An async generator resumes in the consumer's context and
+                    # is finalized in the closing caller's, so a context token
+                    # attached in one resumption cannot be detached in another;
+                    # the span is made current only while the body runs.
+                    start = time.perf_counter()
+                    last: Any = None
+                    ttft_s: float | None = None
+                    ctx = set_span_in_context(span)
+                    token = _ENGINE_SPAN.set(span)
+                    ctx_token = context_api.attach(ctx)
+                    try:
+                        it = body.__aiter__()
+                        while True:
+                            try:
+                                item = await it.__anext__()
+                            except StopAsyncIteration:
+                                break
                             if ttft_s is None:
                                 ttft_s = time.perf_counter() - start
                             last = item
-                            yield item
-                except GeneratorExit:
-                    # Consumer closed the stream: cleanup ran, the turn is cut.
-                    span.set_status(Status(StatusCode.ERROR))
-                    raise
-                except BaseException as exc:
-                    span.record_exception(exc)
-                    span.set_status(Status(StatusCode.ERROR, str(exc)))
-                    raise
-                finally:
-                    first_token_at = getattr(last, "first_token_at", None)
-                    if first_token_at is not None:
-                        ttft_s = max(0.0, first_token_at - start)
-                    if last is not None:
-                        _record_engine_output(span, last, ttft_s)
-                    _ENGINE_SPAN.reset(token)
-                    span_cm.__exit__(None, None, None)
+                            context_api.detach(ctx_token)
+                            _ENGINE_SPAN.reset(token)
+                            try:
+                                yield item
+                            finally:
+                                token = _ENGINE_SPAN.set(span)
+                                ctx_token = context_api.attach(ctx)
+                    except GeneratorExit:
+                        # Consumer closed the stream: cleanup ran, the turn is cut.
+                        span.set_status(Status(StatusCode.ERROR))
+                        raise
+                    except BaseException as exc:
+                        span.record_exception(exc)
+                        span.set_status(Status(StatusCode.ERROR, str(exc)))
+                        raise
+                    finally:
+                        context_api.detach(ctx_token)
+                        _ENGINE_SPAN.reset(token)
+                        first_token_at = getattr(last, "first_token_at", None)
+                        if first_token_at is not None:
+                            ttft_s = max(0.0, first_token_at - start)
+                        if last is not None:
+                            _record_engine_output(span, last, ttft_s)
+                        span.end()
 
             return async_gen_wrapper
 
         @functools.wraps(func)
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any):
-            span_cm, span = open_span(self, args, kwargs)
+            span = open_span(self, args, kwargs)
             if span is None:
                 return await func(self, *args, **kwargs)
             token = _ENGINE_SPAN.set(span)
+            ctx_token = context_api.attach(set_span_in_context(span))
             start = time.perf_counter()
             try:
                 result = await func(self, *args, **kwargs)
             except BaseException as exc:
                 span.record_exception(exc)
                 span.set_status(Status(StatusCode.ERROR, str(exc)))
-                _ENGINE_SPAN.reset(token)
-                span_cm.__exit__(None, None, None)
                 raise
+            finally:
+                context_api.detach(ctx_token)
+                _ENGINE_SPAN.reset(token)
             first_token_at = getattr(result, "first_token_at", None)
             ttft_s = max(0.0, first_token_at - start) if first_token_at else None
             _record_engine_output(span, result, ttft_s)
-            _ENGINE_SPAN.reset(token)
-            span_cm.__exit__(None, None, None)
+            span.end()
             return result
 
         return async_wrapper

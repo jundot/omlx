@@ -379,6 +379,71 @@ async def test_engine_span_stream_closed_early_ends_span_with_error(
     assert attrs["gen_ai.request.stream"] is True
 
 
+
+@pytest.mark.asyncio
+async def test_engine_span_stream_finalized_in_other_context(exporter, tracing_on):
+    """Client-abort teardown may run in a copied context (async-gen finalizers,
+    anyio cancellation scopes); context tokens must not cross that boundary."""
+    import asyncio
+    import contextvars
+
+    from opentelemetry.trace import StatusCode
+
+    from omlx.tracing import genai_engine_span
+
+    class _Engine:
+        @property
+        def model_name(self):
+            return "fake-model"
+
+        @genai_engine_span("chat", stream=True)
+        async def stream_chat(self, messages, **kwargs):
+            for i in range(5):
+                yield GenerationOutput(
+                    text="tok", prompt_tokens=3, completion_tokens=i + 1
+                )
+
+    engine = _Engine()
+    stream = engine.stream_chat([{"role": "user", "content": "hi"}])
+    await anext(stream)
+    ctx = contextvars.copy_context()
+    await asyncio.get_running_loop().create_task(stream.aclose(), context=ctx)
+
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["chat fake-model"]
+    assert spans[0].status.status_code == StatusCode.ERROR
+
+
+@pytest.mark.asyncio
+async def test_engine_span_stream_full_iteration_ends_ok(exporter, tracing_on):
+    from opentelemetry.trace import StatusCode
+
+    from omlx.tracing import genai_engine_span
+
+    class _Engine:
+        @property
+        def model_name(self):
+            return "fake-model"
+
+        @genai_engine_span("chat", stream=True)
+        async def stream_chat(self, messages, **kwargs):
+            for i in range(3):
+                yield GenerationOutput(
+                    text="tok",
+                    prompt_tokens=3,
+                    completion_tokens=i + 1,
+                    finish_reason=None if i < 2 else "stop",
+                )
+
+    engine = _Engine()
+    items = [c async for c in engine.stream_chat([{"role": "user", "content": "hi"}])]
+    assert len(items) == 3
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["chat fake-model"]
+    assert spans[0].status.status_code == StatusCode.UNSET
+    assert spans[0].attributes["gen_ai.usage.output_tokens"] == 3
+
+
 def test_record_wire_request_attrs_from_openai_payload(exporter, tracing_on):
     from omlx.tracing import record_genai_wire_request_attrs
 
