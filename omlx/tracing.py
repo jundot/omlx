@@ -11,8 +11,8 @@ import inspect
 import json
 import logging
 import time
-from collections.abc import Callable
-from contextlib import aclosing
+from collections.abc import Callable, Iterator
+from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -140,6 +140,27 @@ def shutdown_tracing() -> None:
 
 def get_tracer() -> trace.Tracer:
     return trace.get_tracer(_TRACER_NAME, __version__)
+
+
+@contextmanager
+def model_load_span(model_id: str) -> "Iterator[Span | None]":
+    """Span bracketing a cold model load, under the requesting SERVER span.
+
+    A request that first touches an unloaded model spends most of its life in
+    the engine start (weights, tokenizer, splash subprocess, readiness poll),
+    which runs before any engine span opens. Without this the SERVER span's
+    duration and its engine child's start leave the load as an unexplained gap.
+    """
+    if not tracing_enabled():
+        yield None
+        return
+    tracer = get_tracer()
+    with tracer.start_as_current_span(
+        f"model.load {model_id}",
+        kind=SpanKind.INTERNAL,
+        attributes={genai.GEN_AI_PROVIDER_NAME: "omlx", "omlx.model_id": model_id},
+    ) as span:
+        yield span
 
 
 def tracing_enabled() -> bool:

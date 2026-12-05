@@ -61,6 +61,7 @@ from .engine.transformers_llm import TransformersLLMEngine
 from .engine.tts import TTSEngine
 from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
+from .tracing import model_load_span
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
     InsufficientMemoryError,
@@ -3231,12 +3232,14 @@ class EnginePool:
                         ),
                     )
 
-            # Now load the model
-            await self._load_engine(
-                model_id,
-                force_lm=force_lm,
-                runtime_settings=runtime_load_settings,
-            )
+            # The cold-load gap between a request arriving and the engine
+            # span opening; parented to the request's SERVER span.
+            with model_load_span(model_id):
+                await self._load_engine(
+                    model_id,
+                    force_lm=force_lm,
+                    runtime_settings=runtime_load_settings,
+                )
 
             loaded = self._entries[model_id]
             if ngram_admission_override and expected_signature is not None:

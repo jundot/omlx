@@ -469,3 +469,23 @@ def test_record_sse_attrs_reads_data_frames(exporter):
     assert attrs["gen_ai.usage.input_tokens"] == 8
     assert attrs["gen_ai.usage.output_tokens"] == 2
     assert attrs["gen_ai.response.id"] == "chatcmpl-9"
+
+
+def test_model_load_span_parents_children(exporter, tracing_on):
+    from omlx.tracing import model_load_span
+
+    with model_load_span("inkling 2"):
+        trace.get_tracer("omlx").start_span("llm.prefill").end()
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    load = spans["model.load inkling 2"]
+    assert load.attributes["omlx.model_id"] == "inkling 2"
+    # The load span must be current so the engine work it brackets parents to it.
+    assert spans["llm.prefill"].parent.span_id == load.context.span_id
+
+
+def test_model_load_span_is_noop_when_tracing_off(exporter):
+    from omlx.tracing import model_load_span
+
+    with model_load_span("inkling 2"):
+        pass
+    assert exporter.get_finished_spans() == ()
