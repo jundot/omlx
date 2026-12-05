@@ -35,7 +35,6 @@ from typing import Any
 from openai_harmony import (
     HarmonyEncoding,
     HarmonyError,
-    Role,
     StreamableParser,
     load_harmony_encoding,
 )
@@ -469,7 +468,10 @@ def parse_tool_calls_from_tokens(
 
         # Same parse as parse_messages_from_completion_tokens, but a malformed
         # or cut-off last message keeps the messages completed before it.
-        parser = StreamableParser(encoding, Role.ASSISTANT, strict=False)
+        # role=None so the parser consumes the prepended "<|start|>assistant"
+        # header itself; Role.ASSISTANT would read it as header content and
+        # drop a first message that carries a "to=functions.*" recipient.
+        parser = StreamableParser(encoding, None, strict=False)
         try:
             for token_id in full_token_ids:
                 parser.process(token_id)
