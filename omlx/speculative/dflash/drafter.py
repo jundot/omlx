@@ -140,6 +140,7 @@ class DFlashDrafter:
         # learns the row uid at insert time.
         self._request_seeds: dict[str, list[mx.array]] = {}
         self._request_starts: dict[str, int] = {}
+        self._request_seed_dropped: dict[str, int] = {}
         self._request_restored: dict[str, tuple[mx.array, int]] = {}
         self._request_uids: dict[str, Any] = {}
         self._uid_requests: dict[Any, str] = {}
@@ -276,12 +277,28 @@ class DFlashDrafter:
 
         ``position`` is the prompt position of the first captured row.
         """
-        if captured:
-            self._request_seeds.setdefault(request_id, []).append(
-                _concat_captured(captured)
+        if not captured:
+            return
+        seeds = self._request_seeds.setdefault(request_id, [])
+        seeds.append(_concat_captured(captured))
+        if position is not None:
+            self._request_starts.setdefault(request_id, int(position))
+        # Only the newest ring_slots rows are attended at bind; count the
+        # dropped columns so fed and end still line up.
+        overflow = sum(int(seed.shape[1]) for seed in seeds) - self.ring_slots
+        dropped = 0
+        while dropped < overflow and seeds:
+            head = seeds[0]
+            if int(head.shape[1]) <= overflow - dropped:
+                dropped += int(head.shape[1])
+                seeds.pop(0)
+            else:
+                seeds[0] = head[:, overflow - dropped :]
+                dropped = overflow
+        if dropped:
+            self._request_seed_dropped[request_id] = (
+                self._request_seed_dropped.get(request_id, 0) + dropped
             )
-            if position is not None:
-                self._request_starts.setdefault(request_id, int(position))
 
     def prepare_request(
         self, request_id: str, prompt_tokens: Sequence[int], cached: int
@@ -338,6 +355,7 @@ class DFlashDrafter:
         restored = self._request_restored.pop(request_id, None)
         start = self._request_starts.pop(request_id, None)
         seeds = self._request_seeds.pop(request_id, None)
+        dropped = self._request_seed_dropped.pop(request_id, 0)
         if restored is None and not seeds and start is None:
             return
         row = self._row(uid)
@@ -346,6 +364,9 @@ class DFlashDrafter:
             row.end = start + int(row.restored.shape[1])
         else:
             row.end = start
+        row.fed += dropped
+        if row.end is not None:
+            row.end += dropped
         for seed in seeds or ():
             self._queue(row, seed)
         self._bound_pending(row)
@@ -356,6 +377,7 @@ class DFlashDrafter:
         """Forget a request; with its ``tokens``, keep its context for hits."""
         self._request_seeds.pop(request_id, None)
         self._request_starts.pop(request_id, None)
+        self._request_seed_dropped.pop(request_id, None)
         self._request_restored.pop(request_id, None)
         uid = self._request_uids.pop(request_id, None)
         if uid is None:
@@ -441,6 +463,7 @@ class DFlashDrafter:
         self.reset_rows()
         self._request_seeds.clear()
         self._request_starts.clear()
+        self._request_seed_dropped.clear()
         self._request_restored.clear()
         self._kept.clear()
 
