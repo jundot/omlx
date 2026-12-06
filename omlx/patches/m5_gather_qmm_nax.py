@@ -42,6 +42,12 @@ package's ``include`` directory):
 mean rows per expert and K (measured on M5 Ultra at the Qwen3.8, GLM-5.3
 and MiMo-V2.6 expert shapes).
 
+The affine kernels, plain and with the activation epilogue, read their
+weights through the affine tile face (``omlx.formats.affine``;
+docs/quant-formats.md, The tile face): one kernel per face and kind, the
+face's runs of 8 codes decoded by ``FaceLoader``. FP4 weights keep their own
+dequantizer.
+
 Every configuration dequantizes exactly like mlx (fp32 ``scale * q +
 bias`` rounded once to the activation dtype for affine; ``bfloat(scale) *
 e2m1`` for MXFP4/NVFP4) and issues the same 16x32x16 tensor ops in the same K
@@ -107,6 +113,10 @@ from typing import NamedTuple, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+
+from omlx.formats import Tile
+from omlx.formats import affine as affine_format
+from omlx.formats import kernels as format_kernels
 
 logger = logging.getLogger(__name__)
 
@@ -323,58 +333,6 @@ struct Geo {
   static_assert(kTPR >= 1 && kTPR * kVPT == BK, "loader split");
 };
 
-// Affine: w = scale * q + bias computed in fp32 and rounded once to T, as
-// mlx's dequantize() does (scale * q is exact in fp32).
-template <typename T, int GS, int BITS>
-struct AffineQ {
-  using WT = T;
-  STEEL_CONST int kBits = BITS;
-  STEEL_CONST int kGroup = GS;
-  const device T* scales;
-  const device T* biases;
-
-  struct P {
-    float s;
-    float b;
-  };
-
-  METAL_FUNC void advance(const size_t n) thread {
-    scales += n;
-    biases += n;
-  }
-  METAL_FUNC P params(const int g) const thread {
-    return P{float(scales[g]), float(biases[g])};
-  }
-  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
-    return static_cast<WT>(p.s * float(q) + p.b);
-  }
-};
-
-template <typename T, int GS, int BITS>
-struct RowQ {
-  using WT = T;
-  STEEL_CONST int kBits = BITS;
-  STEEL_CONST int kGroup = GS;
-  const device T* rscale;
-  int row_groups;
-
-  struct P {
-    float s;
-    float b;
-  };
-
-  METAL_FUNC void advance(const size_t n) thread {
-    rscale += n / row_groups;
-  }
-  METAL_FUNC P params(const int) const thread {
-    const float s = float(rscale[0]);
-    return P{s, -0.5f * float((1 << BITS) - 1) * s};
-  }
-  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
-    return static_cast<WT>(p.s * float(q) + p.b);
-  }
-};
-
 // FP4: e2m1 values times the group scale, dequantized to bfloat like
 // mlx's fp QuantizedBlockLoader (Wtype = bfloat).
 // GS 32 is MXFP4 (e8m0 scales), GS 16 is NVFP4 (e4m3 scales).
@@ -403,30 +361,6 @@ struct Fp4Q {
   METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
     uint8_t qb = uint8_t(q);
     return static_cast<WT>(p.s * float(*(thread fp4_e2m1*)(&qb)));
-  }
-};
-
-template <int GS>
-struct Fp8Q {
-  using WT = bfloat;
-  STEEL_CONST int kBits = 8;
-  STEEL_CONST int kGroup = GS;
-  const device uint8_t* scales;
-
-  struct P {
-    float s;
-  };
-
-  METAL_FUNC void advance(const size_t n) thread {
-    scales += n;
-  }
-  METAL_FUNC P params(const int g) const thread {
-    uint8_t sb = scales[g];
-    return P{float(static_cast<bfloat>(*(thread fp8_e8m0*)(&sb)))};
-  }
-  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
-    uint8_t qb = uint8_t(q);
-    return static_cast<WT>(p.s * float(*(thread fp8_e4m3*)(&qb)));
   }
 };
 
@@ -483,25 +417,21 @@ struct TileLoader {
   using P = typename Q::P;
   STEEL_CONST int kBits = Q::kBits;
   STEEL_CONST int kVPT = G::kVPT;
-  STEEL_CONST bool kShort5 = (kBits == 5 && (kVPT * kBits) % 32 != 0);
-  STEEL_CONST int kWords = kShort5 ? 1 : (kVPT * kBits / 32);
-  STEEL_CONST int kShorts = kShort5 ? (kVPT * kBits / 16) : 1;
+  STEEL_CONST int kWords = kVPT * kBits / 32;
   STEEL_CONST int kPer = 32 / kBits;
   STEEL_CONST uint32_t kMask = (1u << kBits) - 1u;
   STEEL_CONST int kGV = kVPT < Q::kGroup ? kVPT : Q::kGroup;
   STEEL_CONST int kNG = kVPT / kGV;
-  STEEL_CONST int kWPG = kShort5 ? 1 : (kGV * kBits / 32);
+  STEEL_CONST int kWPG = kGV * kBits / 32;
   STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
-  static_assert(kShort5 ? (kShorts * 16 == kVPT * kBits) : (kWords * 32 == kVPT * kBits), "whole words per thread");
-  static_assert(kShort5 || (kWPG >= 1 && kNG * kWPG == kWords), "group split");
+  static_assert(kWords * 32 == kVPT * kBits, "whole words per thread");
+  static_assert(kWPG >= 1 && kNG * kWPG == kWords, "group split");
 
   const device uint32_t* src;
-  const device uint16_t* src16;
   Q q;
   const short row;
   const short col;
   uint32_t raw[kWords];
-  uint16_t raw16[kShorts];
   P p[kNG];
 
   METAL_FUNC TileLoader(
@@ -514,25 +444,16 @@ struct TileLoader {
         row(short(lid / G::kTPR)),
         col(short((lid % G::kTPR) * kVPT)) {
     const size_t w_off = PAIR ? size_t(pair_row(row, half_n)) : size_t(row);
-    const device uint8_t* base = w_tile + w_off * (K * kBits / 8) + col * kBits / 8;
-    src = (const device uint32_t*)base;
-    src16 = (const device uint16_t*)base;
+    src = (const device uint32_t*)(w_tile + w_off * (K * kBits / 8) +
+                                   col * kBits / 8);
     q.advance(w_off * (K / Q::kGroup));
   }
 
   METAL_FUNC void fetch(const int kb) thread {
-    if constexpr (kShort5) {
-      const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kShorts; i++) {
-        raw16[i] = ptr[i];
-      }
-    } else {
-      const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kWords; i++) {
-        raw[i] = ptr[i];
-      }
+    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      raw[i] = ptr[i];
     }
     STEEL_PRAGMA_UNROLL
     for (short g = 0; g < kNG; g++) {
@@ -541,25 +462,11 @@ struct TileLoader {
   }
 
   METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
-    if constexpr (kShort5) {
-      const device uint16_t* ptr = src16 + kb * (G::kBK * kBits / 16);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kShorts; i++) {
-        if (col + (i * 16) / kBits < k_valid) {
-          raw16[i] = ptr[i];
-        }
-      }
-    } else {
-      const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kWords; i++) {
-        if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
-          if (col + (i * 32) / kBits < k_valid) {
-            raw[i] = ptr[i];
-          }
-        } else if (col + i * kPer < k_valid) {
-          raw[i] = ptr[i];
-        }
+    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      if (col + i * kPer < k_valid) {
+        raw[i] = ptr[i];
       }
     }
     STEEL_PRAGMA_UNROLL
@@ -573,45 +480,15 @@ struct TileLoader {
   METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
       thread {
     threadgroup WT* dst = Ws + row * kBKP + col;
-    if constexpr (kShort5) {
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kVPT; ++i) {
-        if (col + i < k_valid) {
-          const short bit = i * 5;
-          const short word = bit / 16;
-          const short shift = bit % 16;
-          uint32_t code = uint32_t(raw16[word]) >> shift;
-          if (shift > 11 && word + 1 < kShorts) {
-            code |= uint32_t(raw16[word + 1]) << (16 - shift);
-          }
-          dst[i] = Q::dq(p[i / kGV], code & kMask);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      if (col + i * kPer < k_valid) {
+        vec<WT, kPer> v;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < kPer; j++) {
+          v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
         }
-      }
-    } else if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kVPT; ++i) {
-        if (col + i < k_valid) {
-          const short bit = i * kBits;
-          const short word = bit / 32;
-          const short shift = bit % 32;
-          uint32_t code = raw[word] >> shift;
-          if (shift > 32 - kBits && word + 1 < kWords) {
-            code |= raw[word + 1] << (32 - shift);
-          }
-          dst[i] = Q::dq(p[i / kGV], code & kMask);
-        }
-      }
-    } else {
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kWords; i++) {
-        if (col + i * kPer < k_valid) {
-          vec<WT, kPer> v;
-          STEEL_PRAGMA_UNROLL
-          for (short j = 0; j < kPer; j++) {
-            v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
-          }
-          *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
-        }
+        *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
       }
     }
   }
@@ -628,6 +505,23 @@ struct TileLoader {
     }
   }
 };
+
+// The loader of a gather's thread over the weight rows from w_row (paired:
+// through pair_row): the packed words w through dequantizer q (FP4), q
+// advanced to row w_row. A tile face's matrix has a factory of its own
+// (_FACE_HEADER), which the gathers find by the type of their q.
+template <typename G, bool PAIR, typename Q>
+METAL_FUNC TileLoader<Q, G, PAIR> make_loader(
+    const device uint8_t* w,
+    thread Q& q,
+    const size_t w_row,
+    const int K,
+    const uint lid,
+    const int half_n) {
+  q.advance(w_row * (K / Q::kGroup));
+  return TileLoader<Q, G, PAIR>(
+      w + w_row * (K * Q::kBits / 8), K, q, lid, half_n);
+}
 
 // One 32-deep sub-step of a simdgroup's 32 x 32 block: full row blocks run
 // tile_matmad_nax; partial ones skip the 16-row fragments without rows
@@ -842,8 +736,6 @@ METAL_FUNC void gather_seg(
   const uint32_t expert = desc.y;
   const int rows = int(desc.z);
 
-  const int K_w = K * Q::kBits / 8;
-  const int K_g = K / Q::kGroup;
   const int K_it = K / G::kBK;
   const short tgp_bn = ALIGN_N ? short(kBN) : short(min(kBN, N - y_col));
   const int k_remain = K - K_it * G::kBK;
@@ -854,9 +746,8 @@ METAL_FUNC void gather_seg(
   const int ldy = kPair ? half_n : N;
 
   const size_t w_row = size_t(expert) * (SPLIT ? half_n : N) + w_col;
-  q.advance(w_row * K_g);
-  TileLoader<Q, G, kPair> loader(
-      w + w_row * K_w, K, q, sgid * 32 + lane, SPLIT ? 0 : half_n);
+  auto loader = make_loader<G, kPair>(
+      w, q, w_row, K, sgid * 32 + lane, SPLIT ? 0 : half_n);
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
   const bool row_live = ALIGN_N || loader.row < tgp_bn;
 
@@ -950,9 +841,11 @@ METAL_FUNC void gather_seg(
 }
 
 // db: the same tiles and arithmetic with double-buffered 64-deep weight
-// tiles: the packed words of step k + 1 are fetched before the tensor ops
-// of step k and dequantized into the other buffer after them, so each K
-// step has a single barrier. Activation fragments are read straight from
+// tiles. Each step fetches the next tile before its tensor ops. The last
+// barrier freed the other bank: a mapped tile face can dequantize there
+// immediately, so its codes and group parameters need not span the tensor
+// ops. Other loaders fill that bank after the tensor ops. Each K step
+// still has a single barrier. Activation fragments are read straight from
 // device memory (rows past the tile are clamped to its last row and never
 // stored) and 16-row fragments without rows of the tile are skipped.
 // Requires K % 64 == 0 and N % 64 == 0. EPI > 0: the activation epilogue
@@ -963,7 +856,8 @@ template <
     typename G,
     int EPI = 0,
     bool MAP = false,
-    bool SPLIT = false>
+    bool SPLIT = false,
+    bool STORE_ON_FETCH = false>
 METAL_FUNC void gather_db(
     const device T* x,
     const device uint32_t* rmap,
@@ -987,16 +881,13 @@ METAL_FUNC void gather_db(
   const uint32_t expert = desc.y;
   const int tile_rows = int(desc.z);
 
-  const int K_w = K * Q::kBits / 8;
-  const int K_g = K / Q::kGroup;
   const int K_it = K / G::kBK;
   const int half_n = N / 2;
   const int w_col = kPair ? y_col / 2 : y_col;
 
   const size_t w_row = size_t(expert) * (SPLIT ? half_n : N) + w_col;
-  q.advance(w_row * K_g);
-  TileLoader<Q, G, kPair> loader(
-      w + w_row * K_w, K, q, sgid * 32 + lane, SPLIT ? 0 : half_n);
+  auto loader = make_loader<G, kPair>(
+      w, q, w_row, K, sgid * 32 + lane, SPLIT ? 0 : half_n);
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
 
   const int m0 = kSM * int(sgid / kWN);
@@ -1034,8 +925,12 @@ METAL_FUNC void gather_db(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int kb = 0; kb < K_it; kb++) {
     const bool more = kb + 1 < K_it;
+    threadgroup WT* next = Ws + ((kb + 1) & 1) * kTile;
     if (more && loads) {
       loader.fetch(kb + 1);
+      if constexpr (STORE_ON_FETCH) {
+        loader.store(next);
+      }
     }
     const threadgroup WT* wb = wsg + (kb & 1) * kTile;
     STEEL_PRAGMA_UNROLL
@@ -1075,8 +970,8 @@ METAL_FUNC void gather_db(
         }
       }
     }
-    if (more && loads) {
-      loader.store(Ws + ((kb + 1) & 1) * kTile);
+    if (!STORE_ON_FETCH && more && loads) {
+      loader.store(next);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -1171,11 +1066,8 @@ def _mm_source(q_type: str, q_init: str, mapped: bool) -> str:
     )
 
 
-_AFFINE_MM_Q = ("using Q = omlx_gqmm::AffineQ<T, GS, BITS>;", "Q q{scales, biases};")
 _FP_MM_Q = ("using Q = omlx_gqmm::Fp4Q<GS>;", "Q q{scales};")
-_AFFINE_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=False)
 _FP_SOURCE = _mm_source(*_FP_MM_Q, mapped=False)
-_AFFINE_MAP_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=True)
 _FP_MAP_SOURCE = _mm_source(*_FP_MM_Q, mapped=True)
 
 _FP8_MM_Q = ("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};")
@@ -1185,6 +1077,444 @@ _FP8_MAP_SOURCE = _mm_source(*_FP8_MM_Q, mapped=True)
 _ROW_SOURCE = _mm_source(
     "using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};", False
 )
+
+# 3-bit packed word loader (kept out of _MM_HEADER so tile-face kernels compile
+# unchanged Metal). Shared by RowQ (3-bit) and split AffineQ (3-bit).
+_PACKED_3_LOADER = r"""
+template <typename Q, typename G, bool PAIR = false>
+struct Packed3TileLoader {
+  using WT = typename Q::WT;
+  using P = typename Q::P;
+  STEEL_CONST int kBits = Q::kBits;
+  STEEL_CONST int kVPT = G::kVPT;
+  STEEL_CONST int kWords = kVPT * kBits / 32;
+  STEEL_CONST uint32_t kMask = (1u << kBits) - 1u;
+  STEEL_CONST int kGV = kVPT < Q::kGroup ? kVPT : Q::kGroup;
+  STEEL_CONST int kNG = kVPT / kGV;
+  STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
+  static_assert(kWords * 32 == kVPT * kBits, "whole words per thread");
+
+  const device uint32_t* src;
+  Q q;
+  const short row;
+  const short col;
+  uint32_t raw[kWords];
+  P p[kNG];
+
+  METAL_FUNC Packed3TileLoader(
+      const device uint8_t* w_tile,
+      const int K,
+      thread const Q& q_,
+      const uint lid,
+      const int half_n = 0) thread
+      : q(q_),
+        row(short(lid / G::kTPR)),
+        col(short((lid % G::kTPR) * kVPT)) {
+    const size_t w_off = PAIR ? size_t(pair_row(row, half_n)) : size_t(row);
+    const device uint8_t* base =
+        w_tile + w_off * (K * kBits / 8) + col * kBits / 8;
+    src = (const device uint32_t*)base;
+    q.advance(w_off * (K / Q::kGroup));
+  }
+
+  METAL_FUNC void fetch(const int kb) thread {
+    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      raw[i] = ptr[i];
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short g = 0; g < kNG; g++) {
+      p[g] = q.params((kb * G::kBK + col + g * kGV) / Q::kGroup);
+    }
+  }
+
+  METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
+    const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kWords; i++) {
+      if (col + (i * 32) / kBits < k_valid) {
+        raw[i] = ptr[i];
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short g = 0; g < kNG; g++) {
+      if (col + g * kGV < k_valid) {
+        p[g] = q.params((kb * G::kBK + col + g * kGV) / Q::kGroup);
+      }
+    }
+  }
+
+  METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
+      thread {
+    threadgroup WT* dst = Ws + row * kBKP + col;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kVPT; ++i) {
+      if (col + i < k_valid) {
+        const short bit = i * kBits;
+        const short word = bit / 32;
+        const short shift = bit % 32;
+        uint32_t code = raw[word] >> shift;
+        if (shift > 32 - kBits && word + 1 < kWords) {
+          code |= raw[word + 1] << (32 - shift);
+        }
+        dst[i] = Q::dq(p[i / kGV], code & kMask);
+      }
+    }
+  }
+
+  METAL_FUNC void store(threadgroup WT* Ws) const thread {
+    store_words(Ws, G::kBK);
+  }
+
+  METAL_FUNC void zero(threadgroup WT* Ws) const thread {
+    threadgroup WT* dst = Ws + row * kBKP + col;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kVPT; i++) {
+      dst[i] = WT(0);
+    }
+  }
+};
+"""
+
+# Fp8Q and RowQ (kept out of _MM_HEADER so tile-face kernels compile unchanged
+# Metal, and split so neither kernel hashes the other's dequantizer).
+_FP8_HEADER = r"""
+namespace omlx_gqmm {
+template <int GS>
+struct Fp8Q {
+  using WT = bfloat;
+  STEEL_CONST int kBits = 8;
+  STEEL_CONST int kGroup = GS;
+  const device uint8_t* scales;
+
+  struct P {
+    float s;
+  };
+
+  METAL_FUNC void advance(const size_t n) thread {
+    scales += n;
+  }
+  METAL_FUNC P params(const int g) const thread {
+    uint8_t sb = scales[g];
+    return P{float(static_cast<bfloat>(*(thread fp8_e8m0*)(&sb)))};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    uint8_t qb = uint8_t(q);
+    return static_cast<WT>(p.s * float(*(thread fp8_e4m3*)(&qb)));
+  }
+};
+} // namespace omlx_gqmm
+"""
+
+_ROW_HEADER = (
+    r"""
+namespace omlx_gqmm {
+template <typename T, int GS, int BITS>
+struct RowQ {
+  using WT = T;
+  STEEL_CONST int kBits = BITS;
+  STEEL_CONST int kGroup = GS;
+  const device T* rscale;
+  int row_groups;
+
+  struct P {
+    float s;
+    float b;
+  };
+
+  METAL_FUNC void advance(const size_t n) thread {
+    rscale += n / row_groups;
+  }
+  METAL_FUNC P params(const int) const thread {
+    const float s = float(rscale[0]);
+    return P{s, -0.5f * float((1 << BITS) - 1) * s};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    return static_cast<WT>(p.s * float(q) + p.b);
+  }
+};
+"""
+    + _PACKED_3_LOADER
+    + r"""
+template <typename G, bool PAIR, typename T, int GS>
+METAL_FUNC Packed3TileLoader<RowQ<T, GS, 3>, G, PAIR> make_loader(
+    const device uint8_t* w,
+    thread RowQ<T, GS, 3>& q,
+    const size_t w_row,
+    const int K,
+    const uint lid,
+    const int half_n) {
+  q.advance(w_row * size_t(K / GS));
+  return Packed3TileLoader<RowQ<T, GS, 3>, G, PAIR>(
+      w + w_row * size_t(K * 3 / 8), K, q, lid, half_n);
+}
+} // namespace omlx_gqmm
+"""
+)
+
+# The gathers over a tile face (docs/quant-formats.md, The tile face). A
+# kernel over a face includes this after the face's skeletons
+# (omlx.formats.kernels.Matrices) and _MM_HEADER.
+_FACE_HEADER = """
+namespace omlx_gqmm {
+
+// A tile face's matrix in the place of a gather's dequantizer: F is the
+// face, T the activations' type and the tile's, K the rows' inputs.
+template <typename T, typename F, int K>
+struct FaceQ {
+  using WT = T;
+  F m;
+};
+
+// Weight-tile loader over a tile face: loader thread lid owns TileLoader's
+// row and kVPT columns, reads its row through the face's cursor (in a stack
+// of N-row matrices, row expert * N + n), and per K step fetches its kVPT / 8
+// runs and the parameters of the kNG groups they lie in, then stores each
+// run's 8 weights, rounded to T, as one 8-wide threadgroup write. The K
+// tail's guards are TileLoader's, per run: with K % 32 == 0 they select the
+// same codes. PAIR maps tile rows through pair_row(), as TileLoader does.
+template <typename T, typename F, typename G, int K, bool PAIR>
+struct FaceLoader {
+  using R = typename F::template Runs<K>;
+  using P = typename R::P;
+  using Codes = typename R::Codes;
+  STEEL_CONST int kVPT = G::kVPT;
+  STEEL_CONST int kRuns = kVPT / R::RUN;
+  STEEL_CONST int kGV = kVPT < R::GROUP ? kVPT : R::GROUP;
+  STEEL_CONST int kNG = kVPT / kGV;
+  STEEL_CONST int kRPG = kGV / R::RUN;
+  STEEL_CONST int kBKP = G::kBK + 16 / sizeof(T);
+  static_assert(kRuns * R::RUN == kVPT && kNG * kRPG == kRuns, "group split");
+
+  const R runs;
+  const short row;
+  const short col;
+  Codes codes[kRuns];
+  P p[kNG];
+
+  METAL_FUNC FaceLoader(
+      const F m,
+      const size_t w_row,
+      const uint lid,
+      const int half_n) thread
+      : runs(
+            m,
+            w_row +
+                size_t(PAIR ? pair_row(int(lid / G::kTPR), half_n)
+                            : int(lid / G::kTPR))),
+        row(short(lid / G::kTPR)),
+        col(short((lid % G::kTPR) * kVPT)) {}
+
+  template <int... Rn, int... Gn>
+  METAL_FUNC void fetch_(omlx_ints<Rn...>, omlx_ints<Gn...>, const int kb)
+      thread {
+    const int run0 = (kb * G::kBK + col) / R::RUN;
+    ((codes[Rn] = runs.fetch(run0 + Rn)), ...);
+    ((p[Gn] = runs.params((kb * G::kBK + col + Gn * kGV) / R::GROUP)), ...);
+  }
+
+  template <int... Rn, int... Gn>
+  METAL_FUNC void fetch_tail_(
+      omlx_ints<Rn...>,
+      omlx_ints<Gn...>,
+      const int kb,
+      const int k_valid) thread {
+    const int run0 = (kb * G::kBK + col) / R::RUN;
+    ((col + Rn * R::RUN < k_valid ? void(codes[Rn] = runs.fetch(run0 + Rn))
+                                  : void()),
+     ...);
+    ((col + Gn * kGV < k_valid
+          ? void(p[Gn] = runs.params((kb * G::kBK + col + Gn * kGV) / R::GROUP))
+          : void()),
+     ...);
+  }
+
+  template <int r, int... I>
+  METAL_FUNC void store_run_(threadgroup T* dst, omlx_ints<I...>) const
+      thread {
+    vec<T, R::RUN> v;
+    ((v[I] = static_cast<T>(R::weight(p[r / kRPG], codes[r], I))), ...);
+    *(threadgroup vec<T, R::RUN>*)(dst + r * R::RUN) = v;
+  }
+
+  template <int... Rn>
+  METAL_FUNC void store_(
+      omlx_ints<Rn...>,
+      threadgroup T* dst,
+      const int k_valid) const thread {
+    ((col + Rn * R::RUN < k_valid
+          ? store_run_<Rn>(dst, omlx_iota<R::RUN>())
+          : void()),
+     ...);
+  }
+
+  METAL_FUNC void fetch(const int kb) thread {
+    fetch_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb);
+  }
+
+  METAL_FUNC void fetch_tail(const int kb, const int k_valid) thread {
+    fetch_tail_(omlx_iota<kRuns>(), omlx_iota<kNG>(), kb, k_valid);
+  }
+
+  METAL_FUNC void store_words(threadgroup T* Ws, const int k_valid) const
+      thread {
+    store_(omlx_iota<kRuns>(), Ws + row * kBKP + col, k_valid);
+  }
+
+  METAL_FUNC void store(threadgroup T* Ws) const thread {
+    store_words(Ws, G::kBK);
+  }
+
+  template <int... I>
+  METAL_FUNC void zero_(omlx_ints<I...>, threadgroup T* dst) const thread {
+    ((dst[I] = T(0)), ...);
+  }
+
+  METAL_FUNC void zero(threadgroup T* Ws) const thread {
+    zero_(omlx_iota<kVPT>(), Ws + row * kBKP + col);
+  }
+};
+
+// make_loader for a tile face's matrix: the gathers find it by their q's
+// type (FaceQ), and pass no words (w).
+template <typename G, bool PAIR, typename T, typename F, int K>
+METAL_FUNC FaceLoader<T, F, G, K, PAIR> make_loader(
+    const device uint8_t*,
+    thread FaceQ<T, F, K>& q,
+    const size_t w_row,
+    const int,
+    const uint lid,
+    const int half_n) {
+  return FaceLoader<T, F, G, K, PAIR>(q.m, w_row, lid, half_n);
+}
+
+// The gather over tile face m of rows of K inputs, of either schedule,
+// plain (EPI 0) or with the activation epilogue of fused [gate; up] rows
+// (EPI > 0, rows read through rmap with MAP): in a template of F, so that a
+// face that breaks a rule of the contract fails with that rule alone
+// (omlx_tile_face).
+template <
+    typename T,
+    typename G,
+    int SCHED,
+    bool ALIGN_N,
+    int K,
+    int EPI,
+    bool MAP,
+    typename F>
+METAL_FUNC void gather_face(
+    const device T* x,
+    const device uint32_t* rmap,
+    const F m,
+    const uint4 desc,
+    const int y_col,
+    device T* y,
+    const int N,
+    threadgroup T* Ws,
+    const uint sgid,
+    const uint lane,
+    const ActArgs<T> args) {
+  if constexpr (omlx_tile_face<F, K>::value) {
+    static_assert(
+        K > 0 && K % kSK == 0, "NAX gather: K is whole 32-deep sub-steps");
+    static_assert(
+        SCHED != 1 || (ALIGN_N && K % G::kBK == 0),
+        "NAX gather: the double-buffer schedule takes whole tiles of N and K");
+    using Q = FaceQ<T, F, K>;
+    Q q{m};
+    if constexpr (SCHED == 1) {
+      // With a partial loader group, finish its stores before the mapped
+      // activation MMAs. Full loader groups overlap the fetch with those MMAs.
+      constexpr bool store_on_fetch = MAP && G::kLT != G::kThreads;
+      gather_db<T, Q, G, EPI, MAP, false, store_on_fetch>(
+          x, rmap, nullptr, q, desc, y_col, y, N, K, Ws, sgid, lane, args);
+    } else {
+      gather_seg<T, Q, G, ALIGN_N, K % G::kBK == 0, EPI, MAP>(
+          x, rmap, nullptr, q, desc, y_col, y, N, K, Ws, sgid, lane, args);
+    }
+  }
+}
+
+} // namespace omlx_gqmm
+"""
+
+# A kernel over a tile face: its matrix is ``w``, declared by
+# omlx.formats.kernels.Matrices.declarations ahead of this. Plain kernels pass
+# ``tiles`` as the (unread) row map, as the words kernels do.
+_SCANNED_TILE = """omlx_gqmm::tile_of<GX>(
+            tiles, tile_count[0], threadgroup_position_in_grid, params[0],
+            desc, y_col)"""
+
+_FACE_SOURCE_TMPL = """
+    using G = omlx_gqmm::Geo<BM, BK>;
+    constexpr int BKP = BK + 16 / sizeof(T);
+    threadgroup T Ws[(SCHED == 1 ? 2 : 1) * omlx_gqmm::kBN * BKP +
+                     PAD / sizeof(T)];
+    uint4 desc;
+    int y_col;
+    if (!{tile}) {{
+        return;
+    }}
+    omlx_gqmm::gather_face<T, G, SCHED, {align_n}, K, {epi}, {mapped}>(
+        x, {rmap}, w, desc, y_col, y, params[0], Ws,
+        simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
+        omlx_gqmm::ActArgs<T>{{{args}}});
+"""
+
+# The kernels over a face, by kind: the plain sorted gather and its activation
+# epilogue on a fused [gate; up] matrix, on the sorted rows or through the row
+# map: (name suffix, source, inputs after params).
+_FACE_KINDS = {
+    "plain": (
+        "",
+        _FACE_SOURCE_TMPL.format(
+            tile=_SCANNED_TILE,
+            align_n="ALIGN_N",
+            epi="0",
+            mapped="false",
+            rmap="tiles",
+            args="",
+        ),
+        [],
+    ),
+    "plain_map": (
+        "_map",
+        _FACE_SOURCE_TMPL.format(
+            tile=_SCANNED_TILE,
+            align_n="ALIGN_N",
+            epi="0",
+            mapped="true",
+            rmap="rmap",
+            args="",
+        ),
+        ["rmap"],
+    ),
+    "act": (
+        "_swiglu",
+        _FACE_SOURCE_TMPL.format(
+            tile=_SCANNED_TILE,
+            align_n="true",
+            epi="EPI",
+            mapped="false",
+            rmap="tiles",
+            args="lim[0]",
+        ),
+        ["lim"],
+    ),
+    "act_map": (
+        "_swiglu_map",
+        _FACE_SOURCE_TMPL.format(
+            tile=_SCANNED_TILE,
+            align_n="true",
+            epi="EPI",
+            mapped="true",
+            rmap="rmap",
+            args="lim[0]",
+        ),
+        ["lim", "rmap"],
+    ),
+}
 
 # ---------------------------------------------------------------------------
 # Gate/up activation epilogue
@@ -1320,15 +1650,60 @@ def _act_source(q_type: str, q_init: str, mapped: bool, oai: bool = False) -> st
     )
 
 
+# AffineQ is kept out of _MM_HEADER so tile-face kernels compile unchanged Metal.
+_AFFINE_SPLIT_HEADER = (
+    r"""
+namespace omlx_gqmm {
+template <typename T, int GS, int BITS>
+struct AffineQ {
+  using WT = T;
+  STEEL_CONST int kBits = BITS;
+  STEEL_CONST int kGroup = GS;
+  const device T* scales;
+  const device T* biases;
+
+  struct P {
+    float s;
+    float b;
+  };
+
+  METAL_FUNC void advance(const size_t n) thread {
+    scales += n;
+    biases += n;
+  }
+  METAL_FUNC P params(const int g) const thread {
+    return P{float(scales[g]), float(biases[g])};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    return static_cast<WT>(p.s * float(q) + p.b);
+  }
+};
+"""
+    + _PACKED_3_LOADER
+    + r"""
+template <typename G, bool PAIR, typename T, int GS>
+METAL_FUNC Packed3TileLoader<AffineQ<T, GS, 3>, G, PAIR> make_loader(
+    const device uint8_t* w,
+    thread AffineQ<T, GS, 3>& q,
+    const size_t w_row,
+    const int K,
+    const uint lid,
+    const int half_n) {
+  q.advance(w_row * size_t(K / GS));
+  return Packed3TileLoader<AffineQ<T, GS, 3>, G, PAIR>(
+      w + w_row * size_t(K * 3 / 8), K, q, lid, half_n);
+}
+} // namespace omlx_gqmm
+"""
+)
+
 _AFFINE_Q = (
     "using Q = omlx_gqmm::AffineQ<T, GS, BITS>;",
     "Q q{scales, biases};",
 )
 _FP_Q = ("using Q = omlx_gqmm::Fp4Q<GS>;", "Q q{scales};")
-_AFFINE_ACT_SOURCE = _act_source(*_AFFINE_Q, mapped=False)
 _FP_ACT_SOURCE = _act_source(*_FP_Q, mapped=False)
 _FP8_ACT_SOURCE = _act_source(*_FP8_MM_Q, mapped=False)
-_AFFINE_ACT_MAP_SOURCE = _act_source(*_AFFINE_Q, mapped=True)
 _FP_ACT_MAP_SOURCE = _act_source(*_FP_Q, mapped=True)
 _FP8_ACT_MAP_SOURCE = _act_source(*_FP8_MM_Q, mapped=True)
 _FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, oai=True)
@@ -1382,25 +1757,27 @@ class Plan(NamedTuple):
 
 
 _lock = threading.RLock()
-_kernels: dict[str, object] = {}
+_kernels: dict[object, object] = {}
 _header_failed = False
 _act_header_failed = False
 # Self-test verdict per kernel instantiation:
-# (dtype, mode, bits, group_size, plan, align_n, align_k) -> bool, and for
+# (dtype, mode, bits, group_size, plan, align_n, align_k or, for the plain
+# affine kernel, the call's K) -> bool, and for
 # the activation epilogue the same key + (epi, limit).
 _verified: dict[tuple, bool] = {}
 
 
 def _get_act_kernel(kind: str):
-    """Build (once) the ``affine_act``, ``fp_act`` or ``fp_oai`` kernel object,
-    or its row-mapped variant (``*_map``: sorted rows read through ``rmap``)."""
+    """Build (once) the ``fp_act`` or ``fp_oai`` kernel object, or its
+    row-mapped variant (``*_map``: sorted rows read through ``rmap``). The
+    affine epilogues are kernels over a tile face (``_face_kernel``)."""
     global _act_header_failed
     kernel = _kernels.get(kind)
     if kernel is not None or _act_header_failed:
         return kernel
     with _lock:
         kernel = _kernels.get(kind)
-        if kernel is not None:
+        if kernel is not None or _act_header_failed:
             return kernel
         mlx_src = _read_mlx_headers(_MLX_MM_HEADERS + _MLX_OPS_HEADERS)
         if mlx_src is None:
@@ -1411,12 +1788,17 @@ def _get_act_kernel(kind: str):
                 Path(mx.__file__).parent / "include",
             )
             return None
-        header = mlx_src + _MM_HEADER + _ACT_HEADER
         mapped = kind.endswith("_map")
         family = kind.removesuffix("_map")
+        header = (
+            mlx_src
+            + _MM_HEADER
+            + (_AFFINE_SPLIT_HEADER if family == "affine_split_act" else "")
+            + (_FP8_HEADER if family == "fp8_act" else "")
+            + _ACT_HEADER
+        )
         inputs = ["x", "w", "scales"]
         inputs += {
-            "affine_act": ["biases"],
             "affine_split_act": ["biases", "wu", "su", "bu"],
             "fp_oai": ["wu", "su"],
         }.get(family, [])
@@ -1425,18 +1807,15 @@ def _get_act_kernel(kind: str):
         if mapped:
             inputs.append("rmap")
         source = {
-            "affine_act": _AFFINE_ACT_SOURCE,
             "fp_act": _FP_ACT_SOURCE,
             "fp8_act": _FP8_ACT_SOURCE,
             "fp_oai": _FP_OAI_SOURCE,
-            "affine_act_map": _AFFINE_ACT_MAP_SOURCE,
             "affine_split_act_map": _AFFINE_SPLIT_ACT,
             "fp_act_map": _FP_ACT_MAP_SOURCE,
             "fp8_act_map": _FP8_ACT_MAP_SOURCE,
             "fp_oai_map": _FP_OAI_MAP_SOURCE,
         }[kind]
         name = {
-            "affine_act": "omlx_gqmm_affine_swiglu",
             "affine_split_act": "omlx_gqmm_affine_split_swiglu",
             "fp_act": "omlx_gqmm_mxfp4_swiglu",
             "fp8_act": "omlx_gqmm_mxfp8_swiglu",
@@ -1454,6 +1833,9 @@ def _get_act_kernel(kind: str):
 
 
 def _get_kernel(kind: str):
+    """Build (once) the ``scan``, ``fp``, ``fp8``, or ``row`` kernel object
+    (and the ``*_act`` / ``fp_oai`` / ``*_map`` variants). The plain affine
+    kernel is a kernel over a tile face (``_face_kernel``)."""
     global _header_failed
     if kind.removesuffix("_map").endswith(("_act", "_oai")):
         return _get_act_kernel(kind)
@@ -1462,7 +1844,7 @@ def _get_kernel(kind: str):
         return kernel
     with _lock:
         kernel = _kernels.get(kind)
-        if kernel is not None:
+        if kernel is not None or _header_failed:
             return kernel
         if kind == "scan":
             kernel = mx.fast.metal_kernel(
@@ -1483,28 +1865,102 @@ def _get_kernel(kind: str):
                 )
                 return None
             mapped = kind.endswith("_map")
-            affine = kind.removesuffix("_map") == "affine"
-            inputs = ["x", "w", "scales"] + (["biases"] if affine else [])
-            inputs += ["tiles", "tile_count", "params"]
+            inputs = ["x", "w", "scales", "tiles", "tile_count", "params"]
             if mapped:
                 inputs.append("rmap")
             name, source = {
-                "affine": ("omlx_gqmm_affine_v2", _AFFINE_SOURCE),
-                "affine_map": ("omlx_gqmm_affine_v2_map", _AFFINE_MAP_SOURCE),
                 "fp": ("omlx_gqmm_mxfp4_v2", _FP_SOURCE),
                 "fp_map": ("omlx_gqmm_mxfp4_v2_map", _FP_MAP_SOURCE),
                 "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
                 "fp8_map": ("omlx_gqmm_mxfp8_map", _FP8_MAP_SOURCE),
                 "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
             }[kind]
+            extra = {
+                "fp8": _FP8_HEADER,
+                "fp8_map": _FP8_HEADER,
+                "row": _ROW_HEADER,
+            }.get(kind, "")
+            header = mlx_src + _MM_HEADER + extra
             kernel = mx.fast.metal_kernel(
                 name=name,
                 input_names=inputs,
                 output_names=["y"],
-                header=mlx_src + _MM_HEADER,
+                header=header,
                 source=source,
             )
         _kernels[kind] = kernel
+        return kernel
+
+
+def _face_kernel(face: Tile, kind: str = "plain"):
+    """Build (once) the kernel of ``kind`` (``_FACE_KINDS``) over tile face
+    ``face``, ``omlx_gqmm_<key>[_swiglu[_map]]``: its inputs are ``x``, the
+    face's matrix (``w_weight`` and ``w_<tensor>``), ``tiles``, ``tile_count``,
+    and ``params``, plus the activation kinds' ``lim`` and the mapped one's
+    row map ``rmap``."""
+    global _header_failed, _act_header_failed
+    kernel = _kernels.get((face, kind))
+    act = kind in ("act", "act_map")
+    if kernel is not None or _header_failed or (act and _act_header_failed):
+        return kernel
+    with _lock:
+        kernel = _kernels.get((face, kind))
+        act = kind in ("act", "act_map")
+        if kernel is not None or _header_failed or (act and _act_header_failed):
+            return kernel
+        mlx_src = _read_mlx_headers(_MLX_MM_HEADERS + (_MLX_OPS_HEADERS if act else ()))
+        if mlx_src is None:
+            if act:
+                _act_header_failed = True
+            else:
+                _header_failed = True
+            logger.warning(
+                "mlx kernel headers not found under %s; NAX %s disabled",
+                Path(mx.__file__).parent / "include",
+                "gate/up activation epilogue" if act else "sorted gather_qmm",
+            )
+            return None
+        suffix, source, extra = _FACE_KINDS[kind]
+        matrices = format_kernels.Matrices()
+        inputs = ["x", *matrices.add("w", face), "tiles", "tile_count", "params"]
+        staged = matrices.staged_bytes
+        if staged:
+            # The face's staged tables take threadgroup memory: the pad,
+            # which sets how many threadgroups a core holds, gives it back.
+            source = source.replace(
+                "PAD / sizeof(T)];",
+                f"(PAD > {staged} ? PAD - {staged} : 0) / sizeof(T)];",
+            )
+        kernel = mx.fast.metal_kernel(
+            name=f"omlx_gqmm_{face.key}{suffix}",
+            input_names=inputs + extra,
+            output_names=["y"],
+            header=mlx_src
+            + matrices.header
+            + _MM_HEADER
+            + (_ACT_HEADER if act else "")
+            + _FACE_HEADER,
+            source=matrices.declarations + source,
+        )
+        _kernels[(face, kind)] = kernel
+        return kernel
+
+
+def _affine_kernel(bits: int, group_size: int, dtype: mx.Dtype, kind: str):
+    """The kernel of ``kind`` over the affine tile face of ``bits``-bit
+    weights in groups of ``group_size`` with scales of ``dtype``, found by
+    those four once it is built."""
+    key = ("affine", bits, group_size, dtype, kind)
+    kernel = _kernels.get(key)
+    if kernel is not None:
+        return kernel
+    with _lock:
+        kernel = _kernels.get(key)
+        if kernel is None:
+            face = affine_format.tile_face(bits, group_size, dtype)
+            kernel = _face_kernel(face, kind)
+            if kernel is not None:
+                _kernels[key] = kernel
         return kernel
 
 
@@ -1558,38 +2014,20 @@ def supports(
     With ``row_map`` (uint32 ``[M]``, sorted row -> row of ``x``) the rows
     are read through the map and ``x`` may have any row count (32-bit
     element offsets: fewer than 2**32 elements)."""
-    if x.dtype not in (mx.bfloat16, mx.float16):
-        return False
-    if x.ndim != 3 or x.shape[1] != 1 or indices.ndim != 1:
-        return False
-    M, K = int(indices.shape[0]), int(x.shape[2])
-    if row_map is None:
-        if int(x.shape[0]) != M:
-            return False
-    elif (
-        row_map.ndim != 1
-        or int(row_map.shape[0]) != M
-        or row_map.dtype != mx.uint32
-        or int(x.shape[0]) * K >= 2**32
-    ):
-        return False
-    # Fewer than 8 indices would be bound as a constant buffer.
-    if M < 8 or indices.dtype != mx.uint32:
-        return False
     if w.ndim != 3 or w.dtype != mx.uint32:
         return False
     E, N = int(w.shape[0]), int(w.shape[1])
-    # Ragged N is canaried at N % 64 == 32 only.
-    if E == 0 or E > _MAX_EXPERTS or N == 0 or N % 32 or K % 32:
+    if not geometry(x, indices, E, N, row_map):
         return False
+    k = int(x.shape[2])
     if mode == "affine":
         if bits not in (4, 5, 6, 8) and not (allow_low_bit_affine and bits in (2, 3)):
             return False
         if group_size not in (32, 64, 128):
             return False
-        if bits in (2, 3) and (group_size != 64 or K % 64):
+        if bits in (2, 3) and (group_size != 64 or k % 64):
             return False
-        if biases is None or K % group_size:
+        if biases is None or k % group_size:
             return False
         if scales.dtype != x.dtype or biases.dtype != x.dtype:
             return False
@@ -1606,17 +2044,70 @@ def supports(
         if scales.dtype != mx.uint8:
             return False
     elif mode == "oqh":
-        if bits not in (2, 3, 4) or group_size != 64 or K % 64 or biases is not None:
+        if (
+            row_map is not None
+            or bits not in (2, 3, 4)
+            or group_size != 64
+            or k % 64
+            or biases is not None
+        ):
             return False
         if scales.dtype != x.dtype:
             return False
     else:
         return False
-    if w.shape[2] * 32 != K * bits:
+    if w.shape[2] * 32 != k * bits:
         return False
     if mode == "oqh":
         return scales.shape == (E, N)
-    return scales.shape == (E, N, K // group_size)
+    return scales.shape == (E, N, k // group_size)
+
+
+def geometry(
+    x: mx.array,
+    indices: mx.array,
+    experts: int,
+    n: int,
+    row_map: mx.array | None = None,
+) -> bool:
+    """True when the kernels take sorted rows ``x`` ``[M, 1, K]`` of
+    activations ``indices`` (uint32 ``[M]``) into a stack of ``experts``
+    matrices of ``n`` rows, read in place through ``row_map`` (as
+    ``supports``) or not: what the call's shapes and types allow, whatever
+    the weights' format."""
+    if x.dtype not in (mx.bfloat16, mx.float16):
+        return False
+    if x.ndim != 3 or x.shape[1] != 1 or indices.ndim != 1:
+        return False
+    rows, k = int(indices.shape[0]), int(x.shape[2])
+    if row_map is None:
+        if int(x.shape[0]) != rows:
+            return False
+    elif (
+        row_map.ndim != 1
+        or int(row_map.shape[0]) != rows
+        or row_map.dtype != mx.uint32
+        or int(x.shape[0]) * k >= 2**32
+    ):
+        return False
+    # Fewer than 8 indices would be bound as a constant buffer.
+    if rows < 8 or indices.dtype != mx.uint32:
+        return False
+    # Ragged N is canaried at N % 64 == 32 only.
+    return (
+        0 < experts <= _MAX_EXPERTS and n > 0 and n % 32 == 0 and k > 0 and k % 32 == 0
+    )
+
+
+def face_plan(rows: int, experts: int, k: int, n: int) -> Plan:
+    """The configuration of a sorted call of ``rows`` rows into ``experts``
+    matrices of N x K: ``_plan``'s, on aligned 64-deep K steps for the
+    double buffer."""
+    plan = _plan(rows, experts, k, n)
+    if plan.sched == _SCHED_DB and (k % 64 or n % 64 or plan.bk != 64):
+        # db runs aligned 64-deep K steps only.
+        plan = plan._replace(sched=_SCHED_SEG)
+    return plan
 
 
 def _launch(
@@ -1636,9 +2127,22 @@ def _launch(
     up=None,
     expert_scales=None,
 ):
+    """Tile pre-pass + matmul. ``epi`` > 0 runs the activation epilogue on
+    the ``[gate; up]`` rows of ``w`` (``N % 64 == 0``) and returns
+    ``[M, 1, N / 2]``; with it, ``row_map`` reads the sorted rows as
+    ``x[row_map]`` in place. ``_EPI_OAI`` takes the gate rows in ``w`` and the
+    up operand in ``up`` = ``(w, scales)``, ``limit`` = ``(alpha, limit,
+    beta)`` and ``expert_scales`` = ``(gate, up)``. An affine matmul is a
+    kernel over the affine tile face (``_launch_face``)."""
+    if mode == "affine" and up is None:
+        kind = ("plain" if not epi else "act") + ("_map" if row_map is not None else "")
+        mm = _affine_kernel(bits, group_size, scales.dtype, kind)
+        return _launch_face(
+            mm, x, (w, scales, biases), indices, plan, stream, epi, limit, row_map
+        )
     scan = _get_kernel("scan")
-    kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
-    if row_map is not None and not epi and kind not in ("affine", "fp", "fp8"):
+    kind = {"mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
+    if row_map is not None and not epi and kind not in ("fp", "fp8"):
         return None
     if epi:
         if mode == "affine" and up is not None:
@@ -1655,17 +2159,8 @@ def _launch(
     if up is not None:
         N *= 2
     bm = plan.bm
-    max_tiles = (M + bm - 1) // bm + min(E, M)
     kw = {} if stream is None else {"stream": stream}
-    tiles, tile_count = scan(
-        inputs=[indices, mx.array([M, E, max_tiles], dtype=mx.int32)],
-        template=[("BM", bm), ("MAXE", _MAX_EXPERTS)],
-        grid=(1024, 1, 1),
-        threadgroup=(1024, 1, 1),
-        output_shapes=[(max_tiles * 4,), (1,)],
-        output_dtypes=[mx.uint32, mx.uint32],
-        **kw,
-    )
+    tiles, tile_count, max_tiles = _tiles(scan, indices, E, bm, kw)
     inputs = [x, w, scales]
     template = [("T", x.dtype), ("GS", group_size)]
     if mode == "affine":
@@ -1697,20 +2192,87 @@ def _launch(
         ("GX", plan.gx),
         ("PAD", plan.pad),
     ]
+    return mm(
+        inputs=inputs,
+        template=template,
+        **_grid(N, max_tiles, plan),
+        output_shapes=[(M, 1, N // 2 if epi else N)],
+        output_dtypes=[x.dtype],
+        **kw,
+    )[0]
+
+
+def _launch_face(
+    mm, x, operands, indices, plan, stream, epi=0, limit=None, row_map=None
+):
+    """Tile pre-pass + a matmul over a tile face's matrix: ``mm`` its kernel
+    (``_face_kernel``), ``operands`` its weight and the face's tensors, each
+    with the stack's E and N first; ``epi``, ``limit`` and ``row_map`` as
+    ``_launch``'s, ``mm`` a kernel of the matching kind."""
+    scan = _get_kernel("scan")
+    if scan is None or mm is None:
+        return None
+    M, K = int(indices.shape[0]), int(x.shape[2])
+    E, N = int(operands[0].shape[0]), int(operands[0].shape[1])
+    kw = {} if stream is None else {"stream": stream}
+    tiles, tile_count, max_tiles = _tiles(scan, indices, E, plan.bm, kw)
+    inputs = [x, *operands, tiles, tile_count, mx.array([N], dtype=mx.int32)]
+    template = [("T", x.dtype), ("K", K), ("SCHED", int(plan.sched))]
+    if epi:
+        # The clip bound converts like the unfused path's Python-float
+        # operand of mx.clip (float, then the activation dtype).
+        bound = 0.0 if limit is None else limit
+        inputs.append(mx.array(bound, dtype=x.dtype).reshape(1))
+        template.append(("EPI", int(epi)))
+    else:
+        template.append(("ALIGN_N", N % _BN == 0))
+    if row_map is not None:
+        inputs.append(row_map)
+    template += [
+        ("BM", plan.bm),
+        ("BK", plan.bk),
+        ("GX", plan.gx),
+        ("PAD", plan.pad),
+    ]
+    return mm(
+        inputs=inputs,
+        template=template,
+        **_grid(N, max_tiles, plan),
+        output_shapes=[(M, 1, N // 2 if epi else N)],
+        output_dtypes=[x.dtype],
+        **kw,
+    )[0]
+
+
+def _tiles(scan, indices, E, bm, kw):
+    """The tile pre-pass over the sorted ``indices`` of ``E`` experts in tiles
+    of ``bm`` rows: ``tiles``, ``tile_count`` and the most tiles there are."""
+    M = int(indices.shape[0])
+    max_tiles = (M + bm - 1) // bm + min(E, M)
+    tiles, tile_count = scan(
+        inputs=[indices, mx.array([M, E, max_tiles], dtype=mx.int32)],
+        template=[("BM", bm), ("MAXE", _MAX_EXPERTS)],
+        grid=(1024, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(max_tiles * 4,), (1,)],
+        output_dtypes=[mx.uint32, mx.uint32],
+        **kw,
+    )
+    return tiles, tile_count, max_tiles
+
+
+def _grid(N, max_tiles, plan) -> dict:
+    """The matmul's grid and threadgroup for N output columns and
+    ``max_tiles`` row tiles."""
     n_cols = (N + _BN - 1) // _BN
     if plan.gx:
         tg_grid = (plan.gx, ((max_tiles + plan.gx - 1) // plan.gx) * n_cols)
     else:
         tg_grid = (n_cols, max_tiles)
-    return mm(
-        inputs=inputs,
-        template=template,
-        grid=(tg_grid[0] * 32, tg_grid[1] * _WN, bm // 32),
-        threadgroup=(32, _WN, bm // 32),
-        output_shapes=[(M, 1, N // 2 if epi else N)],
-        output_dtypes=[x.dtype],
-        **kw,
-    )[0]
+    return dict(
+        grid=(tg_grid[0] * 32, tg_grid[1] * _WN, plan.bm // 32),
+        threadgroup=(32, _WN, plan.bm // 32),
+    )
 
 
 def _stock_gather_qmm():
@@ -1767,7 +2329,8 @@ def _self_test(key: tuple) -> Optional[bool]:
     """
     dtype, mode, bits, group_size, plan, align_n, align_k = key
     N = 128 if align_n else 96
-    K = _canary_k(plan, align_k)
+    # A K in the key (an int, not a bool) is the call's: the canary's too.
+    K = align_k if type(align_k) is int else _canary_k(plan, align_k)
     ref_mode = "affine" if mode == "oqh" else mode
     try:
         wq, scales, biases, wd, x, idx = _canary_problem(
@@ -1801,10 +2364,7 @@ def _self_test(key: tuple) -> Optional[bool]:
             ok = bool(mx.array_equal(out, ref).item())
             detail = "not bit-identical to mlx's sorted kernel"
         else:
-            ref = (
-                x.astype(mx.float32)
-                @ wd[idx].swapaxes(-1, -2).astype(mx.float32)
-            )
+            ref = x.astype(mx.float32) @ wd[idx].swapaxes(-1, -2).astype(mx.float32)
             err = mx.abs(out.astype(mx.float32) - ref).max().item()
             scale = mx.abs(ref).max().item()
             ok = err <= scale / 64
@@ -1829,6 +2389,8 @@ def _self_test(key: tuple) -> Optional[bool]:
 
 def _describe(key: tuple) -> str:
     dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
+    if type(align_k) is int:
+        align_k = align_k % plan.bk == 0
     epi = ""
     if len(key) > 7:
         limit = key[8]
@@ -1914,12 +2476,12 @@ def _self_test_act(key: tuple) -> Optional[bool]:
     scale so the projections cover sigmoid's saturated tails and the clip
     bounds. None: could not be evaluated here (see ``_self_test``)."""
     dtype, mode, bits, group_size, plan, _, align_k, epi, limit = key
-    K = _canary_k(plan, align_k)
+    k = align_k if type(align_k) is int else _canary_k(plan, align_k)
     try:
         M = sum(_CANARY_COUNTS)
         row_scale = mx.power(10.0, mx.linspace(-1.0, 1.2, M)).reshape(M, 1, 1)
         wq, scales, biases, _, x, idx = _canary_problem(
-            dtype, mode, bits, group_size, 2 * _BN, K, x_scale=row_scale
+            dtype, mode, bits, group_size, 2 * _BN, k, x_scale=row_scale
         )
         ops, kw = _canary_epilogue(wq, scales, biases, epi, limit)
         tail = (idx, group_size, bits, mode, plan, None)
@@ -1959,16 +2521,16 @@ def _self_test_act_map(key: tuple) -> Optional[bool]:
     (the same configuration's unmapped instantiation is itself checked
     against the unfused path). None: could not be evaluated here."""
     dtype, mode, bits, group_size, plan, _, align_k, epi, limit, _ = key
-    K = _canary_k(plan, align_k)
+    k = align_k if type(align_k) is int else _canary_k(plan, align_k)
     try:
         M = sum(_CANARY_COUNTS)
         T = M // 3
         tok_scale = mx.power(10.0, mx.linspace(-1.0, 1.2, T)).reshape(T, 1, 1)
         wq, scales, biases, _, _, idx = _canary_problem(
-            dtype, mode, bits, group_size, 2 * _BN, K
+            dtype, mode, bits, group_size, 2 * _BN, k
         )
         x_tok = (
-            mx.random.normal((T, 1, K), key=mx.random.key(0x70C)) * tok_scale
+            mx.random.normal((T, 1, k), key=mx.random.key(0x70C)) * tok_scale
         ).astype(dtype)
         row_map = ((mx.arange(M, dtype=mx.uint32) * 7 + 3) % T).astype(mx.uint32)
         ops, kw = _canary_epilogue(wq, scales, biases, epi, limit)
@@ -1999,7 +2561,7 @@ def _self_test_act_map(key: tuple) -> Optional[bool]:
 def _self_test_map(key: tuple) -> bool | None:
     dtype, mode, bits, group_size, plan, align_n, align_k = key[:7]
     n = 128 if align_n else 96
-    k = _canary_k(plan, align_k)
+    k = align_k if type(align_k) is int else _canary_k(plan, align_k)
     try:
         m = sum(_CANARY_COUNTS)
         t = m // 3
@@ -2074,12 +2636,15 @@ def sorted_gather_qmm(
     M, K = int(indices.shape[0]), int(x.shape[2])
     E, N = int(w.shape[0]), int(w.shape[1])
     if plan is None:
-        plan = _plan(M, E, K, N)
-    if plan.sched == _SCHED_DB and (K % 64 or N % 64 or plan.bk != 64):
+        plan = face_plan(M, E, K, N)
+    elif plan.sched == _SCHED_DB and (K % 64 or N % 64 or plan.bk != 64):
         # db runs aligned 64-deep K steps only.
         plan = plan._replace(sched=_SCHED_SEG)
     if verify:
-        key = (x.dtype, mode, bits, group_size, plan, N % _BN == 0, K % plan.bk == 0)
+        # The affine kernel compiles K in: its canary is the call's K, so the
+        # kernel a call launches is the one proven. FP4's takes K as a value.
+        k_key = K if mode == "affine" else K % plan.bk == 0
+        key = (x.dtype, mode, bits, group_size, plan, N % _BN == 0, k_key)
         if not _checked(key, _self_test):
             return None
         if row_map is not None and not _checked(key + ("map",), _self_test_map):
@@ -2140,7 +2705,7 @@ def sorted_gather_qmm_swiglu(
     not verified; the caller then
     keeps the unfused path (materialising ``x[row_map]``).
     """
-    if not supports(
+    if mode == "oqh" or not supports(
         x, w, scales, biases, indices, group_size, bits, mode, row_map
     ):
         return None
@@ -2159,7 +2724,9 @@ def sorted_gather_qmm_swiglu(
         plan = plan._replace(sched=_SCHED_SEG)
     epi = _EPI_SWIGLU if limit is None else _EPI_CLAMPED
     if verify:
-        key = (x.dtype, mode, bits, group_size, plan, True, K % plan.bk == 0)
+        # Affine kernels compile K in: their canaries are the call's K.
+        k_key = K if mode == "affine" else K % plan.bk == 0
+        key = (x.dtype, mode, bits, group_size, plan, True, k_key)
         # The plain instantiation (the unfused path's kernel) must hold too.
         if not _checked(key, _self_test) or not _checked(
             key + (epi, limit), _self_test_act
@@ -2170,8 +2737,19 @@ def sorted_gather_qmm_swiglu(
         ):
             return None
     return _launch(
-        x, w, scales, biases, indices, group_size, bits, mode, plan, stream,
-        epi=epi, limit=limit, row_map=row_map,
+        x,
+        w,
+        scales,
+        biases,
+        indices,
+        group_size,
+        bits,
+        mode,
+        plan,
+        stream,
+        epi=epi,
+        limit=limit,
+        row_map=row_map,
     )
 
 
@@ -2236,8 +2814,20 @@ def sorted_gather_qmm_swiglu_oai(
         ):
             return None
     return _launch(
-        x, w, scales, None, indices, group_size, bits, mode, plan, stream,
-        epi=_EPI_OAI, limit=consts, row_map=row_map, up=(wu, su),
+        x,
+        w,
+        scales,
+        None,
+        indices,
+        group_size,
+        bits,
+        mode,
+        plan,
+        stream,
+        epi=_EPI_OAI,
+        limit=consts,
+        row_map=row_map,
+        up=(wu, su),
         expert_scales=expert_scales,
     )
 

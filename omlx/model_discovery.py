@@ -516,7 +516,9 @@ def _is_d3_decision_config(path: Path) -> bool:
         return False
 
 
-def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind | None:
+def decision_kind(
+    model_path: Path, config: dict | None = None, *, use_name_hint: bool = True
+) -> DecisionKind | None:
     """Return the decision-model family of a checkpoint, or None.
 
     Clef is identified by its joint head files and Decision 3.0 by its
@@ -547,8 +549,8 @@ def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind 
         return "d1"
     if model_type != "qwen3_5":
         return None
-    if (model_path / _OPENJEV_HELPER).is_file() or "openjev" in _model_name_hint(
-        model_path
+    if (model_path / _OPENJEV_HELPER).is_file() or (
+        use_name_hint and "openjev" in _model_name_hint(model_path)
     ):
         return "openjev"
     return None
@@ -1284,8 +1286,13 @@ def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> 
 
 
 def _is_model_dir(path: Path) -> bool:
-    """Check if a directory contains a valid model (has config.json)."""
-    return (path / "config.json").exists() and not _is_adapter_dir(path)
+    """Check if a directory contains a valid model (has config.json), one
+    no run left unverified."""
+    return (
+        (path / "config.json").exists()
+        and not _is_adapter_dir(path)
+        and not unverified(path)
+    )
 
 
 _SHARD_FILE_RE = re.compile(r"-(\d+)-of-(\d+)\.safetensors$")
@@ -1475,6 +1482,79 @@ def model_directory_write_error(path: Path, *, create: bool = False) -> str | No
         )
 
     return None
+
+
+# A quantization in a quant format writes its checkpoint here, beside its
+# place, until it is verified and renamed: nothing serves it before.
+UNVERIFIED_SUFFIX = ".unverified"
+# The config's record of that verification: {"verified": ..., "mode": the
+# run's quant format, "verify_version": the version of oQ's checks, and
+# "reason" while not verified}. A load refuses a checkpoint whose record is
+# not verified.
+
+
+VERIFICATION = "omlx_verification"
+# A checkpoint's records of the run in a quant format that wrote it: what
+# reads its layers, and its verification. A checkpoint written from it
+# keeps neither.
+SOURCE_RECORDS = ("omlx_quant_formats", VERIFICATION)
+
+
+def unverified_reason(config) -> str | None:
+    """The reason a present verification record refuses this checkpoint."""
+    if not isinstance(config, dict) or VERIFICATION not in config:
+        return None
+    record = config[VERIFICATION]
+    if not isinstance(record, dict):
+        return "its verification record is not an object"
+    if record.get("verified") is True:
+        return None
+    return str(record.get("reason", "its verification record does not say verified"))
+
+
+# unverified()'s verdicts, a path's config identity stamp beside it: one
+# scan asks through _skipped_entry and then _is_model_dir about the same
+# directory, and should parse its config once. The stamp (device, inode,
+# mtime, ctime, size) catches a rewrite that keeps the old mtime; a parse
+# that fails is not kept.
+_UNVERIFIED_CACHE: dict[str, tuple[tuple[int, int, int, int, int], bool]] = {}
+
+
+def unverified(path: Path) -> bool:
+    """A checkpoint a run in a quant format wrote and did not verify: in
+    its <output>.unverified folder, or with a config whose record does not
+    say verified (moved by hand, or its checks failed)."""
+    if path.name.endswith(UNVERIFIED_SUFFIX):
+        return True
+    config_path = path / "config.json"
+    try:
+        info = config_path.stat()
+    except OSError:
+        return False
+    stamp = (
+        info.st_dev,
+        info.st_ino,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_size,
+    )
+    key = str(path)
+    found = _UNVERIFIED_CACHE.get(key)
+    if found is not None and found[0] == stamp:
+        return found[1]
+    try:
+        config = json.loads(config_path.read_text())
+    except (OSError, ValueError):
+        return False
+    verdict = unverified_reason(config) is not None
+    _UNVERIFIED_CACHE[key] = (stamp, verdict)
+    return verdict
+
+
+def _skipped_entry(path: Path) -> bool:
+    """An entry no scan serves: a hidden one (.Trashes, .Spotlight-V100,
+    ...) or a checkpoint not verified."""
+    return path.name.startswith(".") or unverified(path)
 
 
 def _iter_readable_entries(path: Path, context: str) -> list[Path]:
@@ -2109,7 +2189,7 @@ def discover_models(
     models: dict[str, DiscoveredModel] = {}
 
     for subdir in _iter_readable_entries(model_dir, "model directory"):
-        if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
+        if not _is_readable_dir(subdir, "model entry") or _skipped_entry(subdir):
             continue
         if gguf_root is not None and subdir.resolve() == gguf_root.resolve():
             continue
@@ -2156,9 +2236,8 @@ def discover_models(
             # Level 2: organization folder — scan children
             has_children = False
             for child in _iter_readable_entries(subdir, "model group"):
-                if (
-                    not _is_readable_dir(child, "model group entry")
-                    or child.name.startswith(".")
+                if not _is_readable_dir(child, "model group entry") or _skipped_entry(
+                    child
                 ):
                     continue
                 if _is_adapter_dir(child):

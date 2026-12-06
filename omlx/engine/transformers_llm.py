@@ -66,6 +66,7 @@ from ..engine_core import (
 )
 from ..exceptions import InvalidRequestError
 from ..output_collector import RequestOutputCollector
+from ..patches.format_load import refuse_format_checkpoint
 from ..prefill_boundaries import clamp_prefill_chunk_to_boundary
 from ..request import Request, RequestOutput, SamplingParams
 from ..scheduler import (
@@ -1434,6 +1435,7 @@ class TransformersLLMEngine(BatchedEngine):
         """Load the tokenizer and model, check the prefix cache, start the core."""
         if self._loaded:
             return
+        refuse_format_checkpoint(self._model_name, "Transformers LLM")
         config = self._scheduler_config or SchedulerConfig()
         checkpoint_config = load_config(Path(self._model_name))
         self._tokenizer = await asyncio.to_thread(

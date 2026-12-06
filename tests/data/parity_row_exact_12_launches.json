@@ -1,0 +1,1231 @@
+{
+  "attn4_m1": {
+    "grid": [
+      32,
+      2,
+      3488
+    ],
+    "input_shapes": [
+      [
+        1,
+        2560
+      ],
+      [
+        12288,
+        640
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        640,
+        640
+      ],
+      [
+        640,
+        40
+      ],
+      [
+        640,
+        40
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        1,
+        12288
+      ],
+      [
+        1,
+        512
+      ],
+      [
+        1,
+        512
+      ],
+      [
+        1,
+        640
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL \n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w0",
+        "scales0",
+        "biases0",
+        "w1",
+        "scales1",
+        "biases1",
+        "w2",
+        "scales2",
+        "biases2",
+        "w3",
+        "scales3",
+        "biases3"
+      ],
+      "name": "omlx_row_exact_qmv_group4_b8_gs64_1",
+      "output_names": [
+        "y0",
+        "y1",
+        "y2",
+        "y3"
+      ],
+      "source": "    const int tile = int(threadgroup_position_in_grid.z);\n    const int row0 = int(threadgroup_position_in_grid.y) * ROWS;\n    const uint sg = simdgroup_index_in_threadgroup;\n    const uint sl = thread_index_in_simdgroup;\n    int start = 0;\n    constexpr int TILES_0 = (N_0 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_0) {\n      row_exact_tile<T, K_SIZE, N_0, ROWS, RPS>(\n          x, w0, scales0, biases0, y0, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_0;\n    constexpr int TILES_1 = (N_1 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_1) {\n      row_exact_tile<T, K_SIZE, N_1, ROWS, RPS>(\n          x, w1, scales1, biases1, y1, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_1;\n    constexpr int TILES_2 = (N_2 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_2) {\n      row_exact_tile<T, K_SIZE, N_2, ROWS, RPS>(\n          x, w2, scales2, biases2, y2, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_2;\n    constexpr int TILES_3 = (N_3 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_3) {\n      row_exact_tile<T, K_SIZE, N_3, ROWS, RPS>(\n          x, w3, scales3, biases3, y3, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_3;\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        2560
+      ],
+      [
+        "N_0",
+        12288
+      ],
+      [
+        "N_1",
+        512
+      ],
+      [
+        "N_2",
+        512
+      ],
+      [
+        "N_3",
+        640
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        2
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "attn4_m2": {
+    "grid": [
+      32,
+      2,
+      1744
+    ],
+    "input_shapes": [
+      [
+        2,
+        2560
+      ],
+      [
+        12288,
+        640
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        640,
+        640
+      ],
+      [
+        640,
+        40
+      ],
+      [
+        640,
+        40
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        2,
+        12288
+      ],
+      [
+        2,
+        512
+      ],
+      [
+        2,
+        512
+      ],
+      [
+        2,
+        640
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL _Pragma(\"clang loop unroll(full)\")\n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w0",
+        "scales0",
+        "biases0",
+        "w1",
+        "scales1",
+        "biases1",
+        "w2",
+        "scales2",
+        "biases2",
+        "w3",
+        "scales3",
+        "biases3"
+      ],
+      "name": "omlx_row_exact_qmv_group4_b8_gs64_1_u",
+      "output_names": [
+        "y0",
+        "y1",
+        "y2",
+        "y3"
+      ],
+      "source": "    const int tile = int(threadgroup_position_in_grid.z);\n    const int row0 = int(threadgroup_position_in_grid.y) * ROWS;\n    const uint sg = simdgroup_index_in_threadgroup;\n    const uint sl = thread_index_in_simdgroup;\n    int start = 0;\n    constexpr int TILES_0 = (N_0 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_0) {\n      row_exact_tile<T, K_SIZE, N_0, ROWS, RPS>(\n          x, w0, scales0, biases0, y0, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_0;\n    constexpr int TILES_1 = (N_1 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_1) {\n      row_exact_tile<T, K_SIZE, N_1, ROWS, RPS>(\n          x, w1, scales1, biases1, y1, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_1;\n    constexpr int TILES_2 = (N_2 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_2) {\n      row_exact_tile<T, K_SIZE, N_2, ROWS, RPS>(\n          x, w2, scales2, biases2, y2, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_2;\n    constexpr int TILES_3 = (N_3 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_3) {\n      row_exact_tile<T, K_SIZE, N_3, ROWS, RPS>(\n          x, w3, scales3, biases3, y3, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_3;\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        2560
+      ],
+      [
+        "N_0",
+        12288
+      ],
+      [
+        "N_1",
+        512
+      ],
+      [
+        "N_2",
+        512
+      ],
+      [
+        "N_3",
+        640
+      ],
+      [
+        "ROWS",
+        2
+      ],
+      [
+        "RPS",
+        4
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "attn4_m3": {
+    "grid": [
+      32,
+      6,
+      1744
+    ],
+    "input_shapes": [
+      [
+        3,
+        2560
+      ],
+      [
+        12288,
+        640
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        640,
+        640
+      ],
+      [
+        640,
+        40
+      ],
+      [
+        640,
+        40
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        3,
+        12288
+      ],
+      [
+        3,
+        512
+      ],
+      [
+        3,
+        512
+      ],
+      [
+        3,
+        640
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL _Pragma(\"clang loop unroll(full)\")\n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w0",
+        "scales0",
+        "biases0",
+        "w1",
+        "scales1",
+        "biases1",
+        "w2",
+        "scales2",
+        "biases2",
+        "w3",
+        "scales3",
+        "biases3"
+      ],
+      "name": "omlx_row_exact_qmv_group4_b8_gs64_1_u",
+      "output_names": [
+        "y0",
+        "y1",
+        "y2",
+        "y3"
+      ],
+      "source": "    const int tile = int(threadgroup_position_in_grid.z);\n    const int row0 = int(threadgroup_position_in_grid.y) * ROWS;\n    const uint sg = simdgroup_index_in_threadgroup;\n    const uint sl = thread_index_in_simdgroup;\n    int start = 0;\n    constexpr int TILES_0 = (N_0 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_0) {\n      row_exact_tile<T, K_SIZE, N_0, ROWS, RPS>(\n          x, w0, scales0, biases0, y0, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_0;\n    constexpr int TILES_1 = (N_1 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_1) {\n      row_exact_tile<T, K_SIZE, N_1, ROWS, RPS>(\n          x, w1, scales1, biases1, y1, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_1;\n    constexpr int TILES_2 = (N_2 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_2) {\n      row_exact_tile<T, K_SIZE, N_2, ROWS, RPS>(\n          x, w2, scales2, biases2, y2, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_2;\n    constexpr int TILES_3 = (N_3 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_3) {\n      row_exact_tile<T, K_SIZE, N_3, ROWS, RPS>(\n          x, w3, scales3, biases3, y3, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_3;\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        2560
+      ],
+      [
+        "N_0",
+        12288
+      ],
+      [
+        "N_1",
+        512
+      ],
+      [
+        "N_2",
+        512
+      ],
+      [
+        "N_3",
+        640
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        4
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "gdn27b_4b_m2": {
+    "grid": [
+      32,
+      4,
+      1280
+    ],
+    "input_shapes": [
+      [
+        2,
+        5120
+      ],
+      [
+        10240,
+        640
+      ],
+      [
+        10240,
+        80
+      ],
+      [
+        10240,
+        80
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        2,
+        10240
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL \n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 4;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i += 4) {\n    sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);\n    x_thread[i] = x[i];\n    x_thread[i + 1] = x[i + 1] / 16.0f;\n    x_thread[i + 2] = x[i + 2] / 256.0f;\n    x_thread[i + 3] = x[i + 3] / 4096.0f;\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  const device uint16_t* ws = (const device uint16_t*)w;\n  for (int i = 0; i < VALUES_PER_THREAD / 4; i++) {\n    wq[4 * i] = ws[i] & 0x000f;\n    wq[4 * i + 1] = ws[i] & 0x00f0;\n    wq[4 * i + 2] = ws[i] & 0x0f00;\n    wq[4 * i + 3] = ws[i] & 0xf000;\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD / 4; i++) {\n    accum +=\n        (x[4 * i] * wq[4 * i] + x[4 * i + 1] * wq[4 * i + 1] +\n         x[4 * i + 2] * wq[4 * i + 2] + x[4 * i + 3] * wq[4 * i + 3]);\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w",
+        "scales",
+        "biases"
+      ],
+      "name": "omlx_row_exact_qmv_b4_gs64_1",
+      "output_names": [
+        "y"
+      ],
+      "source": "\n    row_exact_tile<T, K_SIZE, N_SIZE, ROWS, RPS>(\n        x, w, scales, biases, y,\n        int(threadgroup_position_in_grid.z),\n        int(threadgroup_position_in_grid.y) * ROWS,\n        simdgroup_index_in_threadgroup,\n        thread_index_in_simdgroup);\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        5120
+      ],
+      [
+        "N_SIZE",
+        10240
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        4
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "gdn27b_4b_m8": {
+    "grid": [
+      32,
+      16,
+      1280
+    ],
+    "input_shapes": [
+      [
+        8,
+        5120
+      ],
+      [
+        10240,
+        640
+      ],
+      [
+        10240,
+        80
+      ],
+      [
+        10240,
+        80
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        8,
+        10240
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL \n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 4;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i += 4) {\n    sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);\n    x_thread[i] = x[i];\n    x_thread[i + 1] = x[i + 1] / 16.0f;\n    x_thread[i + 2] = x[i + 2] / 256.0f;\n    x_thread[i + 3] = x[i + 3] / 4096.0f;\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  const device uint16_t* ws = (const device uint16_t*)w;\n  for (int i = 0; i < VALUES_PER_THREAD / 4; i++) {\n    wq[4 * i] = ws[i] & 0x000f;\n    wq[4 * i + 1] = ws[i] & 0x00f0;\n    wq[4 * i + 2] = ws[i] & 0x0f00;\n    wq[4 * i + 3] = ws[i] & 0xf000;\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD / 4; i++) {\n    accum +=\n        (x[4 * i] * wq[4 * i] + x[4 * i + 1] * wq[4 * i + 1] +\n         x[4 * i + 2] * wq[4 * i + 2] + x[4 * i + 3] * wq[4 * i + 3]);\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w",
+        "scales",
+        "biases"
+      ],
+      "name": "omlx_row_exact_qmv_b4_gs64_1",
+      "output_names": [
+        "y"
+      ],
+      "source": "\n    row_exact_tile<T, K_SIZE, N_SIZE, ROWS, RPS>(\n        x, w, scales, biases, y,\n        int(threadgroup_position_in_grid.z),\n        int(threadgroup_position_in_grid.y) * ROWS,\n        simdgroup_index_in_threadgroup,\n        thread_index_in_simdgroup);\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        5120
+      ],
+      [
+        "N_SIZE",
+        10240
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        4
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "gdn_in_m1": {
+    "grid": [
+      32,
+      2,
+      4120
+    ],
+    "input_shapes": [
+      [
+        1,
+        1,
+        2560
+      ],
+      [
+        16480,
+        640
+      ],
+      [
+        16480,
+        40
+      ],
+      [
+        16480,
+        40
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        1,
+        1,
+        16480
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL \n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w",
+        "scales",
+        "biases"
+      ],
+      "name": "omlx_row_exact_qmv_b8_gs64_1",
+      "output_names": [
+        "y"
+      ],
+      "source": "\n    row_exact_tile<T, K_SIZE, N_SIZE, ROWS, RPS>(\n        x, w, scales, biases, y,\n        int(threadgroup_position_in_grid.z),\n        int(threadgroup_position_in_grid.y) * ROWS,\n        simdgroup_index_in_threadgroup,\n        thread_index_in_simdgroup);\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        2560
+      ],
+      [
+        "N_SIZE",
+        16480
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        2
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "gdn_out_m1": {
+    "grid": [
+      32,
+      2,
+      1280
+    ],
+    "input_shapes": [
+      [
+        1,
+        1,
+        6144
+      ],
+      [
+        2560,
+        1536
+      ],
+      [
+        2560,
+        96
+      ],
+      [
+        2560,
+        96
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        1,
+        1,
+        2560
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL \n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w",
+        "scales",
+        "biases"
+      ],
+      "name": "omlx_row_exact_qmv_b8_gs64_1",
+      "output_names": [
+        "y"
+      ],
+      "source": "\n    row_exact_tile<T, K_SIZE, N_SIZE, ROWS, RPS>(\n        x, w, scales, biases, y,\n        int(threadgroup_position_in_grid.z),\n        int(threadgroup_position_in_grid.y) * ROWS,\n        simdgroup_index_in_threadgroup,\n        thread_index_in_simdgroup);\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        6144
+      ],
+      [
+        "N_SIZE",
+        2560
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        1
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "head_8b_m5": {
+    "grid": [
+      32,
+      4,
+      18992
+    ],
+    "input_shapes": [
+      [
+        8,
+        2560
+      ],
+      [
+        151936,
+        640
+      ],
+      [
+        151936,
+        40
+      ],
+      [
+        151936,
+        40
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        8,
+        151936
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL _Pragma(\"clang loop unroll(full)\")\n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w",
+        "scales",
+        "biases"
+      ],
+      "name": "omlx_row_exact_qmv_b8_gs64_1_u",
+      "output_names": [
+        "y"
+      ],
+      "source": "\n    row_exact_tile<T, K_SIZE, N_SIZE, ROWS, RPS>(\n        x, w, scales, biases, y,\n        int(threadgroup_position_in_grid.z),\n        int(threadgroup_position_in_grid.y) * ROWS,\n        simdgroup_index_in_threadgroup,\n        thread_index_in_simdgroup);\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        2560
+      ],
+      [
+        "N_SIZE",
+        151936
+      ],
+      [
+        "ROWS",
+        4
+      ],
+      [
+        "RPS",
+        4
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "oproj_m1": {
+    "grid": [
+      32,
+      2,
+      640
+    ],
+    "input_shapes": [
+      [
+        1,
+        6144
+      ],
+      [
+        2560,
+        1536
+      ],
+      [
+        2560,
+        96
+      ],
+      [
+        2560,
+        96
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        1,
+        2560
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL \n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w0",
+        "scales0",
+        "biases0"
+      ],
+      "name": "omlx_row_exact_qmv_group1_b8_gs64_1",
+      "output_names": [
+        "y0"
+      ],
+      "source": "    const int tile = int(threadgroup_position_in_grid.z);\n    const int row0 = int(threadgroup_position_in_grid.y) * ROWS;\n    const uint sg = simdgroup_index_in_threadgroup;\n    const uint sl = thread_index_in_simdgroup;\n    int start = 0;\n    constexpr int TILES_0 = (N_0 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_0) {\n      row_exact_tile<T, K_SIZE, N_0, ROWS, RPS>(\n          x, w0, scales0, biases0, y0, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_0;\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        6144
+      ],
+      [
+        "N_0",
+        2560
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        2
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "oproj_m2": {
+    "grid": [
+      32,
+      2,
+      320
+    ],
+    "input_shapes": [
+      [
+        2,
+        6144
+      ],
+      [
+        2560,
+        1536
+      ],
+      [
+        2560,
+        96
+      ],
+      [
+        2560,
+        96
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        2,
+        2560
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL _Pragma(\"clang loop unroll(full)\")\n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w0",
+        "scales0",
+        "biases0"
+      ],
+      "name": "omlx_row_exact_qmv_group1_b8_gs64_1_u",
+      "output_names": [
+        "y0"
+      ],
+      "source": "    const int tile = int(threadgroup_position_in_grid.z);\n    const int row0 = int(threadgroup_position_in_grid.y) * ROWS;\n    const uint sg = simdgroup_index_in_threadgroup;\n    const uint sl = thread_index_in_simdgroup;\n    int start = 0;\n    constexpr int TILES_0 = (N_0 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_0) {\n      row_exact_tile<T, K_SIZE, N_0, ROWS, RPS>(\n          x, w0, scales0, biases0, y0, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_0;\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        6144
+      ],
+      [
+        "N_0",
+        2560
+      ],
+      [
+        "ROWS",
+        2
+      ],
+      [
+        "RPS",
+        4
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "qkv_ql_m2": {
+    "grid": [
+      32,
+      4,
+      1664
+    ],
+    "input_shapes": [
+      [
+        2,
+        2560
+      ],
+      [
+        12288,
+        640
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        2,
+        12288
+      ],
+      [
+        2,
+        512
+      ],
+      [
+        2,
+        512
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL \n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w0",
+        "scales0",
+        "biases0",
+        "w1",
+        "scales1",
+        "biases1",
+        "w2",
+        "scales2",
+        "biases2"
+      ],
+      "name": "omlx_row_exact_qmv_group3_b8_gs64_1",
+      "output_names": [
+        "y0",
+        "y1",
+        "y2"
+      ],
+      "source": "    const int tile = int(threadgroup_position_in_grid.z);\n    const int row0 = int(threadgroup_position_in_grid.y) * ROWS;\n    const uint sg = simdgroup_index_in_threadgroup;\n    const uint sl = thread_index_in_simdgroup;\n    int start = 0;\n    constexpr int TILES_0 = (N_0 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_0) {\n      row_exact_tile<T, K_SIZE, N_0, ROWS, RPS>(\n          x, w0, scales0, biases0, y0, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_0;\n    constexpr int TILES_1 = (N_1 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_1) {\n      row_exact_tile<T, K_SIZE, N_1, ROWS, RPS>(\n          x, w1, scales1, biases1, y1, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_1;\n    constexpr int TILES_2 = (N_2 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_2) {\n      row_exact_tile<T, K_SIZE, N_2, ROWS, RPS>(\n          x, w2, scales2, biases2, y2, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_2;\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        2560
+      ],
+      [
+        "N_0",
+        12288
+      ],
+      [
+        "N_1",
+        512
+      ],
+      [
+        "N_2",
+        512
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        4
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  },
+  "qkv_ql_m8": {
+    "grid": [
+      32,
+      16,
+      1664
+    ],
+    "input_shapes": [
+      [
+        8,
+        2560
+      ],
+      [
+        12288,
+        640
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        12288,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        640
+      ],
+      [
+        512,
+        40
+      ],
+      [
+        512,
+        40
+      ]
+    ],
+    "output_dtypes": [
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16",
+      "mlx.core.bfloat16"
+    ],
+    "output_shapes": [
+      [
+        8,
+        12288
+      ],
+      [
+        8,
+        512
+      ],
+      [
+        8,
+        512
+      ]
+    ],
+    "spec": {
+      "header": "#define ROW_EXACT_UNROLL \n\nusing namespace metal;\n\nconstant constexpr int SIMD_SIZE = 32;\nconstant constexpr int BITS = 8;\nconstant constexpr int GS = 64;\nconstant constexpr int FAST = 1;\nconstant constexpr int PACK_FACTOR =\n    (BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS);\nconstant constexpr int BYTES_PER_PACK =\n    ((BITS & (BITS - 1)) == 0) ? 4 : (BITS == 5 ? 5 : 3);\nconstant constexpr int PACKS_PER_THREAD = FAST ? 2 : 1;\nconstant constexpr int VALUES_PER_THREAD = PACK_FACTOR * PACKS_PER_THREAD;\nconstant constexpr int BLOCK_SIZE = VALUES_PER_THREAD * SIMD_SIZE;\nconstant constexpr int SCALE_STEP_PER_THREAD = GS / VALUES_PER_THREAD;\n\ntemplate <typename XP>\ninline float load_vector(XP x, thread float* x_thread) {\n  float sum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    sum += x[i];\n    x_thread[i] = x[i];\n  }\n  return sum;\n}\n\nconstant constexpr int W_TERMS = VALUES_PER_THREAD;\n\ninline void decode_w(const device uint8_t* w, thread float* wq) {\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    wq[i] = w[i];\n  }\n}\n\ninline float wdot(const thread float* wq, const thread float* x) {\n  float accum = 0;\n  for (int i = 0; i < VALUES_PER_THREAD; i++) {\n    accum += x[i] * wq[i];\n  }\n  return accum;\n}\n\n// Tiny scale/bias arrays (N < 8) arrive in the constant address space, so\n// their pointer type is a template parameter.\ntemplate <typename T, int K_SIZE, int N_OUT, int ROWS, int RPS, typename SP>\nMETAL_FUNC void row_exact_tile(\n    const device T* x,\n    const device uint32_t* w,\n    SP scales,\n    SP biases,\n    device T* y,\n    int tile,\n    int row0,\n    uint simd_gid,\n    uint simd_lid) {\n  constexpr bool PARTIAL = (N_OUT % (2 * RPS)) != 0;\n  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n  const int in_vec_size_g = K_SIZE / GS;\n  const int out_row = tile * (2 * RPS) + int(simd_gid) * RPS;\n  if (PARTIAL && out_row >= N_OUT) {\n    return;\n  }\n  const int valid = PARTIAL ? min(RPS, N_OUT - out_row) : RPS;\n\n  const device uint8_t* ws = (const device uint8_t*)w + out_row * in_vec_size_w +\n      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;\n  SP sc = scales + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  SP bs = biases + out_row * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;\n  const device T* xp = x + row0 * K_SIZE + int(simd_lid) * VALUES_PER_THREAD;\n\n  float result[ROWS][RPS];\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      result[i][r] = 0;\n    }\n  }\n\n  int k = 0;\n  const int full_limit = FAST ? K_SIZE : K_SIZE - BLOCK_SIZE;\n  for (; k < full_limit; k += BLOCK_SIZE) {\n    float xs[ROWS][VALUES_PER_THREAD];\n    float sums[ROWS];\n    ROW_EXACT_UNROLL\n    for (int i = 0; i < ROWS; i++) {\n      sums[i] = load_vector(xp + i * K_SIZE, xs[i]);\n    }\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float wq[W_TERMS];\n      decode_w(ws + r * in_vec_size_w, wq);\n      float s = sc[r * in_vec_size_g];\n      float b = bs[r * in_vec_size_g];\n      ROW_EXACT_UNROLL\n      for (int i = 0; i < ROWS; i++) {\n        result[i][r] += s * wdot(wq, xs[i]) + sums[i] * b;\n      }\n    }\n    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;\n    sc += BLOCK_SIZE / GS;\n    bs += BLOCK_SIZE / GS;\n    xp += BLOCK_SIZE;\n  }\n\n  ROW_EXACT_UNROLL\n  for (int i = 0; i < ROWS; i++) {\n    ROW_EXACT_UNROLL\n    for (int r = 0; r < RPS; r++) {\n      if (PARTIAL && r >= valid) {\n        break;\n      }\n      float v = simd_sum(result[i][r]);\n      if (simd_lid == 0) {\n        y[(row0 + i) * N_OUT + out_row + r] = static_cast<T>(v);\n      }\n    }\n  }\n}\n",
+      "input_names": [
+        "x",
+        "w0",
+        "scales0",
+        "biases0",
+        "w1",
+        "scales1",
+        "biases1",
+        "w2",
+        "scales2",
+        "biases2"
+      ],
+      "name": "omlx_row_exact_qmv_group3_b8_gs64_1",
+      "output_names": [
+        "y0",
+        "y1",
+        "y2"
+      ],
+      "source": "    const int tile = int(threadgroup_position_in_grid.z);\n    const int row0 = int(threadgroup_position_in_grid.y) * ROWS;\n    const uint sg = simdgroup_index_in_threadgroup;\n    const uint sl = thread_index_in_simdgroup;\n    int start = 0;\n    constexpr int TILES_0 = (N_0 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_0) {\n      row_exact_tile<T, K_SIZE, N_0, ROWS, RPS>(\n          x, w0, scales0, biases0, y0, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_0;\n    constexpr int TILES_1 = (N_1 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_1) {\n      row_exact_tile<T, K_SIZE, N_1, ROWS, RPS>(\n          x, w1, scales1, biases1, y1, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_1;\n    constexpr int TILES_2 = (N_2 + 2 * RPS - 1) / (2 * RPS);\n    if (tile < start + TILES_2) {\n      row_exact_tile<T, K_SIZE, N_2, ROWS, RPS>(\n          x, w2, scales2, biases2, y2, tile - start, row0, sg, sl);\n      return;\n    }\n    start += TILES_2;\n"
+    },
+    "template": [
+      [
+        "T",
+        "mlx.core.bfloat16"
+      ],
+      [
+        "K_SIZE",
+        2560
+      ],
+      [
+        "N_0",
+        12288
+      ],
+      [
+        "N_1",
+        512
+      ],
+      [
+        "N_2",
+        512
+      ],
+      [
+        "ROWS",
+        1
+      ],
+      [
+        "RPS",
+        4
+      ]
+    ],
+    "threadgroup": [
+      32,
+      2,
+      1
+    ]
+  }
+}

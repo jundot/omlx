@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
+import threading
 from functools import wraps
 from typing import Any
 
@@ -47,12 +49,20 @@ from mlx_vlm.models.switch_layers import (
     SwitchLinear as VLMSwitchLinear,
 )
 
+from .. import formats
+from ..formats import transforms
+from ..formats.linear import (
+    _SWITCH_CLASSES,
+    FormatSwitchLinear,
+    _TransformedFormatSwitchLinear,
+)
 from ..scheduler import _sync_and_clear_cache
+from . import m5_gather_qmm as _m5
 from . import moe_verify_gather
 from .m5_gather_qmm import fused_gate_up_activation
 from .m5_gather_qmm_a8 import try_routed_a8
-from .moe_routes import sort_routes
 from .module_cache import cached_per_module
+from .moe_routes import sort_routes
 
 logger = logging.getLogger(__name__)
 
@@ -104,44 +114,148 @@ def _can_fuse(switch_mlp: Any) -> bool:
             return False
         if (gate.get("biases") is None) != (up.get("biases") is None):
             return False
+    elif isinstance(gate, FormatSwitchLinear):
+        fmt = gate.fmt
+        k, n = gate.input_dims, gate.output_dims
+        if (
+            fmt is not up.fmt
+            or (k, gate.bits, gate.group_size)
+            != (up.input_dims, up.bits, up.group_size)
+            or not formats.stackable(fmt, k, n, gate.bits, gate.group_size)
+        ):
+            return False
+        # The declaration covers one matrix. Both expert stacks must actually
+        # store it, with the same concrete dtype even for a floating placeholder.
+        layout = fmt.layout(k, n, gate.bits, gate.group_size)
+        if layout.keys() != set(formats.all_tensor_names(fmt)):
+            return False
+        shared = set(fmt.shared_tensors)
+        for name, (shape, dtype) in layout.items():
+            a, b = gate.get(name), up.get(name)
+            held = tuple(shape) if name in shared else (gate.num_experts, *shape)
+            if (
+                not isinstance(a, mx.array)
+                or not isinstance(b, mx.array)
+                or a.shape != held
+                or a.shape != b.shape
+                or a.dtype != b.dtype
+                or (
+                    not mx.issubdtype(a.dtype, mx.floating)
+                    if dtype is None
+                    else a.dtype != dtype
+                )
+            ):
+                return False
+            if name in shared and not mx.array_equal(a, b).item():
+                return False
     elif not isinstance(gate, (SwitchLinear, VLMSwitchLinear)):
         return False
     if ("bias" in gate) != ("bias" in up):
         return False
-    gate_w, up_w = gate["weight"], up["weight"]
-    return gate_w.shape == up_w.shape and gate_w.dtype == up_w.dtype
+    gate_w = gate[formats.tensor_names(gate)[0]]
+    up_w = up[formats.tensor_names(up)[0]]
+    if gate_w.shape != up_w.shape or gate_w.dtype != up_w.dtype:
+        return False
+    if isinstance(gate, FormatSwitchLinear):
+        # Check every target before installing hooks or rewriting any block.
+        gate.refuse_placeholders()
+        up.refuse_placeholders()
+    return True
 
 
 def _fuse_one(switch_mlp: Any) -> None:
     gate, up = switch_mlp.gate_proj, switch_mlp.up_proj
     # Concat order is [gate, up] along the output axis, matching the GLM
     # DSA fused layout and the HF gate_up_proj checkpoint convention.
-    fused = {"weight": mx.concatenate([gate["weight"], up["weight"]], axis=1)}
-    if isinstance(gate, (QuantizedSwitchLinear, VLMQuantizedSwitchLinear)):
-        fused["scales"] = mx.concatenate([gate["scales"], up["scales"]], axis=1)
-        if gate.get("biases") is not None:
-            fused["biases"] = mx.concatenate([gate["biases"], up["biases"]], axis=1)
-    if "bias" in gate:
-        fused["bias"] = mx.concatenate([gate["bias"], up["bias"]], axis=-1)
+    keep_views = type(switch_mlp) is VLMSwitchGLU
+    if isinstance(gate, FormatSwitchLinear):
+        gate_up = gate._stacked_outputs(up)
+        fused = gate_up.parameters()
+    else:
+        names = ["weight"]
+        if isinstance(gate, (QuantizedSwitchLinear, VLMQuantizedSwitchLinear)):
+            names.append("scales")
+            if gate.get("biases") is not None:
+                names.append("biases")
+        if "bias" in gate:
+            names.append("bias")
+        fused = {
+            name: mx.concatenate(
+                [gate[name], up[name]], axis=-1 if name == "bias" else 1
+            )
+            for name in names
+        }
+        gate_up = copy.copy(gate) if keep_views else gate
     mx.eval(list(fused.values()))
-
-    # Reuse the gate module as the fused container so quant params and
-    # frozen state carry over; dropping gate_proj/up_proj frees the
-    # original buffers.
-    if type(switch_mlp) is VLMSwitchGLU:
-        gate_up = copy.copy(gate)
+    if not isinstance(gate, FormatSwitchLinear):
         for name, array in fused.items():
             setattr(gate_up, name, array)
+
+    if keep_views:
+        shared = (
+            set(gate.fmt.shared_tensors)
+            if isinstance(gate, FormatSwitchLinear)
+            else set()
+        )
+        for name, array in fused.items():
+            if name in shared:
+                # One layer keeps one of it: the views read it whole.
+                gate[name] = up[name] = array
+                continue
             gate[name], up[name] = mx.split(array, 2, axis=-1 if name == "bias" else 1)
         # Verify uses these views on the engine thread after loading.
         mx.eval([gate[name] for name in fused], [up[name] for name in fused])
-        switch_mlp.gate_up_proj = gate_up
-    else:
-        for name, array in fused.items():
-            setattr(gate, name, array)
-        switch_mlp.gate_up_proj = gate
+    switch_mlp.gate_up_proj = gate_up
+    if not keep_views:
         del switch_mlp.gate_proj
         del switch_mlp.up_proj
+    if (
+        type(gate_up) is _TransformedFormatSwitchLinear
+        or type(switch_mlp.down_proj) is _TransformedFormatSwitchLinear
+    ):
+        _bind_transformed_switch(switch_mlp)
+
+
+_TRANSFORMED_SWITCH_LOCK = threading.Lock()
+_TRANSFORMED_SWITCH_CLS: dict[type, type] = {}
+
+
+def _bind_transformed_switch(switch_mlp: Any) -> None:
+    """Bind the transformed SwitchGLU call path once at fusion time so plain
+    SwitchGLU instances run the pre-oQh call with zero transform checks."""
+    base_cls = type(switch_mlp)
+    if getattr(base_cls, "_omlx_transformed_switch", False):
+        return
+    if base_cls.__call__ not in (SwitchGLU.__call__, VLMSwitchGLU.__call__):
+        return
+    with _TRANSFORMED_SWITCH_LOCK:
+        sub = _TRANSFORMED_SWITCH_CLS.get(base_cls)
+        if sub is None:
+            orig = getattr(base_cls, "_omlx_gate_up_original_call", base_cls.__call__)
+            if issubclass(base_cls, VLMSwitchGLU):
+                call_fn = _make_vlm_patched_call(orig, _make_transformed_patched_call)
+            else:
+                call_fn = _make_transformed_patched_call(orig)
+            sub = type(
+                f"_Transformed{base_cls.__name__}",
+                (base_cls,),
+                {"__call__": call_fn, "_omlx_transformed_switch": True},
+            )
+            _TRANSFORMED_SWITCH_CLS[base_cls] = sub
+    switch_mlp.__class__ = sub
+
+
+def _bind_with_key(layer):
+    bound = formats.input_transform(layer)
+    return None if bound is None else (*bound, transforms.key(*bound))
+
+
+def _stack_transforms(switch_mlp):
+    """The gate/up and down input transforms of a fused stack, bound once."""
+    return (
+        _bind_with_key(getattr(switch_mlp, "gate_up_proj", None)),
+        _bind_with_key(getattr(switch_mlp, "down_proj", None)),
+    )
 
 
 def _make_patched_call(orig_call):
@@ -198,6 +312,87 @@ def _make_patched_call(orig_call):
     return patched
 
 
+def _make_transformed_patched_call(orig_call):
+    def patched(self, x: mx.array, indices: mx.array) -> mx.array:
+        gate_up = getattr(self, "gate_up_proj", None)
+        if gate_up is None:
+            return orig_call(self, x, indices)
+
+        pair = cached_per_module(self, "_omlx_stack_transforms", _stack_transforms)
+        gu, dn = (None, None) if pair is None else pair
+        down = self.down_proj
+        prepared = gu is not None
+        if prepared and x.size:
+            # Rotate the token rows once, before sorting expands them.
+            x = transforms.prepare_bound(gu, x)
+        x = mx.expand_dims(x, (-2, -3))
+        do_sort = indices.size >= 64
+        idx = indices
+        inv_order = None
+        token_rows = None
+        if do_sort:
+            # mlx-lm's _gather_sort with the replicated rows left lazy.
+            x_tok, row_map, idx, inv_order = sort_routes(x, indices)
+            x = x_tok[row_map]
+            token_rows = (x_tok, row_map)
+        if self.training:
+            idx = mx.stop_gradient(idx)
+        x_act = None
+        rotated = False
+        if do_sort and not self.training and gu is None and dn is None:
+            routed = try_routed_a8(
+                self,
+                token_rows,
+                idx,
+                seq_len=int(indices.shape[-2]) if indices.ndim >= 3 else None,
+            )
+            if routed is not None:
+                x = _scatter_unsort(routed, inv_order, indices.shape)
+                return x.squeeze(-2)
+        if do_sort and not self.training:
+            x_act = fused_gate_up_activation(
+                gate_up,
+                x,
+                idx,
+                self.activation,
+                token_rows=token_rows,
+                **({"prepared": True} if prepared else {}),
+            )
+        if x_act is None:
+            x_gate_up = (
+                gate_up._call_prepared(x, idx, sorted_indices=do_sort)
+                if prepared
+                else gate_up(x, idx, sorted_indices=do_sort)
+            )
+            limit = _m5._swiglu_limit(self.activation) if dn is not None else None
+            if (
+                dn is not None
+                and dn[0].apply_split_swiglu is not None
+                and x_gate_up.size
+                and limit is not _m5._UNSUPPORTED
+                and (limit is None or math.isfinite(limit))
+            ):
+                # The M3 steel route: split, SwiGLU and rotation in one pass.
+                x_act = dn[0].apply_split_swiglu(x_gate_up, *dn[1], limit=limit)
+                rotated = x_act is not None
+            if x_act is None:
+                x_gate, x_up = mx.split(x_gate_up, 2, axis=-1)
+                x_act = self.activation(x_up, x_gate)
+                if dn is not None and x_act.size:
+                    x_act = transforms.prepare_bound(dn, x_act)
+                    rotated = True
+        x = (
+            down._call_prepared(x_act, idx, sorted_indices=do_sort)
+            if rotated
+            else down(x_act, idx, sorted_indices=do_sort)
+        )
+        if do_sort:
+            x = _scatter_unsort(x, inv_order, indices.shape)
+        return x.squeeze(-2)
+
+    return patched
+
+
 def _quantized_operands(linear) -> tuple | None:
     """``mx.gather_qmm`` operands of an mlx-vlm QuantizedSwitchLinear without bias."""
     if type(linear) is not VLMQuantizedSwitchLinear or "bias" in linear:
@@ -231,7 +426,11 @@ def _unsorted_switch(plan, x, indices):
     activation and ``down_proj(..., sorted_indices=False)`` through
     mlx-vlm's ``QuantizedSwitchLinear.__call__``.
     """
-    (gw, gs, gb, g_group, g_bits, g_mode), (dw, ds, db, d_group, d_bits, d_mode), act = plan
+    (
+        (gw, gs, gb, g_group, g_bits, g_mode),
+        (dw, ds, db, d_group, d_bits, d_mode),
+        act,
+    ) = plan
     x_gate_up = mx.gather_qmm(
         mx.expand_dims(x, (-2, -3)),
         gw,
@@ -260,20 +459,25 @@ def _unsorted_switch(plan, x, indices):
     return x.squeeze(-2)
 
 
-def _make_vlm_patched_call(original):
-    fused_call = _make_patched_call(original)
+def _make_vlm_patched_call(original, fused_call_factory=_make_patched_call):
+    fused_call = fused_call_factory(original)
 
     def patched(self, x, indices, weights=None, shared=None, residual=None):
         if getattr(self, "gate_up_proj", None) is None:
             return original(self, x, indices, weights, shared, residual)
         if not self.training and x.ndim == 3 and 1 < x.shape[1] <= DECODE_BLOCK_SIZE:
-            if x.shape[0] * indices.shape[-1] >= 64:
+            # original() runs the gate and up views, which a format stack's
+            # rows kernel would copy whole at every launch.
+            fused_format = type(self.gate_up_proj) in _SWITCH_CLASSES
+            if x.shape[0] * indices.shape[-1] >= 64 and not fused_format:
                 return original(self, x, indices, weights, shared, residual)
             routed = _fused_verify_switch(self, x, indices)
             return self._combine(routed, weights, shared, residual)
         if indices.size < 64:
             # fused_call's unsorted branch (decode rows) with cached operands.
-            plan = cached_per_module(self, "_omlx_gate_up_decode_plan", _build_decode_plan)
+            plan = cached_per_module(
+                self, "_omlx_gate_up_decode_plan", _build_decode_plan
+            )
             if plan is not None:
                 routed = _unsorted_switch(plan, x, indices)
                 return self._combine(routed, weights, shared, residual)
@@ -353,6 +557,14 @@ def apply_qwen35_moe_gate_up_fusion(model: Any) -> int:
     ]
     if not targets:
         return 0
+    # Read the weight formats with the model rather than in its first verify
+    # block. A registry that cannot load leaves the model unfused. The engine
+    # applies its patches under a guard that logs at debug level.
+    try:
+        formats.load()
+    except Exception:
+        logger.exception("quant formats did not load; MoE gate+up fusion not applied")
+        raise
     _ensure_call_patch()
     _ensure_vlm_verify_patch()
     for switch_mlp in targets:

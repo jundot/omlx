@@ -540,3 +540,209 @@ def test_core_sized_long_kv_split_matches_per_row(monkeypatch):
     got = _gqa_causal_sdpa(q, k, v, scale).astype(mx.float32)
     assert got.shape == ref.shape
     assert mx.abs(ref - got).max().item() <= 2e-2
+
+
+def _fp32_attention_reference(q, k, v, scale, prob_dtype=None):
+    """Causal per-row attention with FP32 scores/softmax; ``prob_dtype``
+    rounds each row's probabilities before the P x V product (the bf16-P
+    control the C1.2 test must be able to fail)."""
+    q_len, kv_len = q.shape[2], k.shape[2]
+    prefix = kv_len - q_len
+    outs = []
+    for i in range(q_len):
+        qf = q[:, :, i : i + 1].astype(mx.float32)
+        kf = k[:, :, : prefix + i + 1].astype(mx.float32)
+        vf = v[:, :, : prefix + i + 1].astype(mx.float32)
+        scores = (qf @ kf.transpose(0, 1, 3, 2)) * scale
+        probs = mx.softmax(scores, axis=-1)
+        if prob_dtype is not None:
+            probs = probs.astype(prob_dtype).astype(mx.float32)
+        outs.append(probs @ vf)
+    return mx.concatenate(outs, axis=2)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_wide_causal_sdpa_keeps_probabilities_in_fp32(dtype):
+    """C1.2 (rule 33): P reaches the P x V product in FP32. The fixture has a
+    peak key (V=1) and eight near-equal tail keys whose V alternates +-250
+    (four at +250, four at -250, scores -1.20 vs -1.24), so a bf16 P breaks
+    the cancellation and moves the output by ~1e-1: that control must fail
+    while the kernel matches the FP32 reference."""
+    heads, q_len, prefix, dim = 4, 8, 8, 256
+    kv_len = prefix + q_len
+    scale = 1.0 / 16.0
+    q = mx.zeros((1, heads, q_len, dim), dtype=dtype)
+    q[:, :, :, 0] = 128.0
+    k = mx.zeros((1, heads, kv_len, dim), dtype=dtype)
+    k[:, :, 1:, 0] = -0.15
+    v = mx.zeros((1, heads, kv_len, dim), dtype=dtype)
+    v[:, :, 0, :] = 1.0
+    # Eight near-equal tail keys every row sees, four at +250 and four at
+    # -250; the two groups differ slightly in score (-1.20 vs -1.24), so
+    # FP32 P cancels them closely while a bf16 P leaves a large residual.
+    for j in range(1, prefix + 1):
+        v[:, :, j, :] = 250.0 if j % 2 else -250.0
+        if j % 2 == 0:
+            k[:, :, j, 0] = -0.155
+
+    ref = _fp32_attention_reference(q, k, v, scale)
+    bf16_p = _fp32_attention_reference(q, k, v, scale, prob_dtype=mx.bfloat16)
+    control_error = mx.abs(bf16_p - ref).max().item()
+    assert control_error > 1e-2, control_error
+
+    got = _wide_causal_sdpa(q, k, v, scale).astype(mx.float32)
+    assert got.shape == ref.shape
+    tolerance = 5e-2 if dtype == mx.bfloat16 else 5e-3
+    assert mx.abs(got - ref).max().item() <= tolerance
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("keys", [3, 7, 129, 256])
+def test_three_row_short_verify_attention_against_fp32(dtype, keys):
+    mx.random.seed(419 + keys)
+
+    def strided(heads, length):
+        array = mx.random.normal((1, heads, length + 17, 512)).astype(dtype)
+        return array[:, :, :length, 1::2]
+
+    q, k, v = strided(24, 3), strided(2, keys), strided(2, keys)
+    scale = HD**-0.5
+    kv = mx.repeat(k.astype(mx.float32), 12, axis=1)
+    scores = (q.astype(mx.float32) @ kv.swapaxes(-1, -2)) * scale
+    visible = mx.arange(keys)[None, :] <= mx.arange(keys - 3, keys)[:, None]
+    probs = mx.softmax(mx.where(visible, scores, -mx.inf), axis=-1)
+    reference = probs @ mx.repeat(v.astype(mx.float32), 12, axis=1)
+    old = (
+        _wide_causal_sdpa(q, mx.contiguous(k), mx.contiguous(v), scale)
+        if keys >= 8
+        else _chunked_causal_sdpa(q, k, v, scale, limit=2)
+    )
+    result = vs._short_causal_sdpa(q, k, v, scale)
+
+    def rel_l2(output):
+        error = mx.linalg.norm(output.astype(mx.float32) - reference)
+        return (error / mx.linalg.norm(reference)).item()
+
+    assert result.shape == q.shape and result.dtype == dtype
+    assert rel_l2(result) <= 1.05 * rel_l2(old) + 1e-6
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_short_verify_routes_three_rows_to_short_causal_kernel(monkeypatch):
+    """The verify seam itself (not just the kernel) must route a 3-row
+    24q/2kv attention with <=256 keys to _short_causal_sdpa, and must not
+    for 257 keys."""
+    from mlx_vlm.models.qwen3_5 import language as q35_lang
+
+    from omlx.patches import qwen35_verify_sdpa_split as vs
+
+    # Re-apply the split patch so the seam under test is its wrapper (the
+    # module remembers a prior application from other tests), and let
+    # monkeypatch put the seam back afterwards so later tests see one wrapper.
+    monkeypatch.setattr(
+        q35_lang,
+        "_qwen3_5_left_padded_attention",
+        q35_lang._qwen3_5_left_padded_attention,
+    )
+    monkeypatch.setattr(
+        q35_lang,
+        "_omlx_verify_attention",
+        getattr(q35_lang, "_omlx_verify_attention", False),
+        raising=False,
+    )
+    monkeypatch.setattr(vs, "_PATCHED", False)
+    if not vs.apply_qwen35_verify_sdpa_split_patch():
+        pytest.skip("verify-split patch unavailable")
+    assert vs._PATCHED is True
+    # Keep the process-global verify arming out of this test.
+    monkeypatch.setattr(vs, "is_row_exact_armed", lambda: False)
+    calls = []
+
+    def spy(q, k, v, scale):
+        calls.append(k.shape)
+        return mx.zeros_like(q)
+
+    monkeypatch.setattr(vs, "_short_causal_sdpa", spy)
+    mx.random.seed(1201)
+    q = mx.random.normal((1, 24, 3, 256)).astype(mx.bfloat16)
+    seam = q35_lang._qwen3_5_left_padded_attention
+    k = mx.random.normal((1, 2, 256, 256)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, 256, 256)).astype(mx.bfloat16)
+    out = seam(q, k, v, cache=KVCache(), scale=0.0625, mask=None)
+    assert out is not None and calls == [(1, 2, 256, 256)]
+    calls.clear()
+    k = mx.random.normal((1, 2, 257, 256)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, 257, 256)).astype(mx.bfloat16)
+    seam(q, k, v, cache=KVCache(), scale=0.0625, mask=None)
+    assert calls == []
+    # The 27B dense 24/4 layout (4 KV heads) is not this route.
+    k4 = mx.random.normal((1, 4, 256, 256)).astype(mx.bfloat16)
+    v4 = mx.random.normal((1, 4, 256, 256)).astype(mx.bfloat16)
+    seam(q, k4, v4, cache=KVCache(), scale=0.0625, mask=None)
+    assert calls == []
+
+    # Other row heights and head layouts are not the 3-row 24q/2kv route.
+    k2 = mx.random.normal((1, 2, 256, 256)).astype(mx.bfloat16)
+    v2 = mx.random.normal((1, 2, 256, 256)).astype(mx.bfloat16)
+    q2 = mx.random.normal((1, 24, 2, 256)).astype(mx.bfloat16)
+    seam(q2, k2, v2, cache=KVCache(), scale=0.0625, mask=None)
+    assert calls == []  # 2 rows: the tuned chunked critical path (kills <=3).
+    q32 = mx.random.normal((1, 32, 3, 256)).astype(mx.bfloat16)
+    seam(q32, k2, v2, cache=KVCache(), scale=0.0625, mask=None)
+    assert calls == []  # 32q/2kv (122B): not this route (kills >=24).
+    q4 = mx.random.normal((1, 24, 4, 256)).astype(mx.bfloat16)
+    seam(q4, k2, v2, cache=KVCache(), scale=0.0625, mask=None)
+    assert calls == []
+    q16 = mx.random.normal((1, 16, 3, 256)).astype(mx.bfloat16)
+    seam(q16, k2, v2, cache=KVCache(), scale=0.0625, mask=None)
+    assert calls == []
+
+    # Row-exact mode takes precedence over the short path.
+    row_exact = []
+
+    def spy_row_exact(q, k, v, scale, limit, mask=None):
+        row_exact.append(limit)
+        return mx.zeros_like(q)
+
+    monkeypatch.setattr(vs, "row_exact_causal_sdpa", spy_row_exact)
+    k = mx.random.normal((1, 2, 256, 256)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, 256, 256)).astype(mx.bfloat16)
+    monkeypatch.setattr(vs, "is_row_exact_armed", lambda: True)
+    out = seam(q, k, v, cache=KVCache(), scale=0.0625, mask=None)
+    assert out is not None and calls == [] and len(row_exact) == 1
+
+
+def test_short_verify_route_restores_seam():
+    """The seam test re-applies the split patch under a monkeypatch context;
+    afterwards the seam must be the one installed before the test."""
+    q35_lang = pytest.importorskip("mlx_vlm.models.qwen3_5.language")
+    from omlx.patches import qwen35_verify_sdpa_split as vs
+
+    missing = object()
+    with pytest.MonkeyPatch.context() as outer:
+        # Force the state a fresh process has, so a leak is visible in any order.
+        outer.setattr(q35_lang, "_omlx_verify_attention", False, raising=False)
+        outer.setattr(vs, "_PATCHED", False)
+        before = q35_lang._qwen3_5_left_padded_attention
+        before_flag = q35_lang.__dict__.get("_omlx_verify_attention", missing)
+        with pytest.MonkeyPatch.context() as mp:
+            test_short_verify_routes_three_rows_to_short_causal_kernel(mp)
+        assert q35_lang._qwen3_5_left_padded_attention is before
+        assert q35_lang.__dict__.get("_omlx_verify_attention", missing) is before_flag
+        assert vs._PATCHED is False
+
+
+def test_short_verify_route_preserves_global_arming():
+    """The route test must not mutate the process-global verify arming."""
+    from omlx.patches import qwen35_verify_qmm
+
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
+    try:
+        before = qwen35_verify_qmm.is_row_exact_armed()
+        with pytest.MonkeyPatch.context() as mp:
+            test_short_verify_routes_three_rows_to_short_causal_kernel(mp)
+        assert qwen35_verify_qmm.is_row_exact_armed() is before
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False, row_exact=True)

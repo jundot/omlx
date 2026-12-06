@@ -3,6 +3,7 @@
 
 import json
 import logging
+import os
 import struct
 from pathlib import Path
 
@@ -1031,6 +1032,168 @@ class TestEstimateModelSize:
         assert size == int(1000 * 1.05)
 
 
+@pytest.mark.parametrize("record", [None, []])
+def test_discovery_skips_a_present_invalid_verification_record(tmp_path, record):
+    from omlx.model_discovery import unverified
+
+    (tmp_path / "config.json").write_text(json.dumps({"omlx_verification": record}))
+    assert unverified(tmp_path)
+
+
+def test_a_scan_parses_each_config_once(tmp_path, monkeypatch):
+    """_skipped_entry and then _is_model_dir ask about the same directory in
+    one scan: the verification record is parsed once per (path, config
+    identity stamp), not once per ask."""
+    from omlx import model_discovery
+
+    for name in ("first", "second", "third"):
+        model = tmp_path / name
+        model.mkdir()
+        (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        (model / "model.safetensors").write_bytes(b"0" * 1000)
+    parsed = []
+    record = model_discovery.unverified_reason
+
+    def counting(config):
+        parsed.append(config)
+        return record(config)
+
+    monkeypatch.setattr(model_discovery, "unverified_reason", counting)
+    models = discover_models(tmp_path)
+    assert len(models) == 3
+    assert len(parsed) == 3
+
+
+def test_the_unverified_cache_follows_the_config_mtime(tmp_path):
+    """A cached verdict is only used while the config's mtime is the one it
+    was read at: a rewrite (here: adding a failed record) is seen."""
+    from omlx.model_discovery import unverified
+
+    model = tmp_path / "model"
+    model.mkdir()
+    config = model / "config.json"
+    config.write_text(json.dumps({"model_type": "llama"}))
+    assert not unverified(model)
+    config.write_text(json.dumps({"omlx_verification": {"verified": False}}))
+    stamp = config.stat().st_mtime_ns
+    os.utime(config, ns=(stamp + 1_000_000, stamp + 1_000_000))
+    assert unverified(model)
+
+
+def test_the_unverified_cache_invalidates_when_mtime_is_preserved(tmp_path):
+    """A rewrite can keep the old mtime (cp -p, tar, rsync -a) and even the
+    old length; on filesystems whose ctime advances per write the identity
+    stamp still changes (same-length in-place rewrites inside one coarse
+    tick cannot be distinguished)."""
+    from omlx.model_discovery import unverified
+
+    model = tmp_path / "model"
+    model.mkdir()
+    config = model / "config.json"
+    kept = '{"omlx_verification": {"verified": true, "reason": ""}}'
+    dropped = '{"omlx_verification": {"verified": false, "reason":""}}'
+    assert len(kept) == len(dropped)
+    config.write_text(kept)
+    assert not unverified(model)
+    stamp = config.stat().st_mtime_ns
+    config.write_text(dropped)
+    os.utime(config, ns=(stamp, stamp))
+    assert unverified(model)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["st_dev", "st_ino", "st_mtime_ns", "st_ctime_ns", "st_size"],
+)
+def test_every_stamp_field_forces_a_reread(tmp_path, monkeypatch, field):
+    """Each field of the identity stamp is load-bearing: a change in any
+    one of them is a new stamp and re-reads the config."""
+    import types
+
+    from omlx.model_discovery import unverified
+
+    model = tmp_path / "model"
+    model.mkdir()
+    config = model / "config.json"
+    vals = {
+        "st_dev": 1,
+        "st_ino": 1,
+        "st_mtime_ns": 10,
+        "st_ctime_ns": 10,
+        "st_size": 9,
+    }
+    text = [json.dumps({"model_type": "llama"})]
+    orig_stat, orig_read = Path.stat, Path.read_text
+
+    def counting_stat(self, *args, **kwargs):
+        if self == config:
+            return types.SimpleNamespace(**vals)
+        return orig_stat(self, *args, **kwargs)
+
+    def counting_read(self, *args, **kwargs):
+        if self == config:
+            return text[0]
+        return orig_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", counting_stat)
+    monkeypatch.setattr(Path, "read_text", counting_read)
+    assert not unverified(model)
+    text[0] = json.dumps({"omlx_verification": {"verified": False}})
+    vals[field] += 1
+    assert unverified(model)
+
+
+def test_the_unverified_cache_follows_an_older_config(tmp_path):
+    """A config restored with an older mtime than the one read before is
+    parsed again, not served from the cache."""
+    from omlx.model_discovery import unverified
+
+    model = tmp_path / "model"
+    model.mkdir()
+    config = model / "config.json"
+    config.write_text(json.dumps({"omlx_verification": {"verified": False}}))
+    assert unverified(model)
+    config.write_text(json.dumps({"model_type": "llama"}))
+    stamp = config.stat().st_mtime_ns
+    os.utime(config, ns=(stamp - 1_000_000_000, stamp - 1_000_000_000))
+    assert not unverified(model)
+
+
+def test_a_failed_parse_is_not_cached(tmp_path):
+    """A half-written config is refused, and the refusal is not kept: the
+    finished rewrite is read."""
+    from omlx import model_discovery
+
+    model = tmp_path / "model"
+    model.mkdir()
+    config = model / "config.json"
+    config.write_text("{not json")
+    assert not model_discovery.unverified(model)
+    assert str(model) not in model_discovery._UNVERIFIED_CACHE
+    config.write_text(json.dumps({"omlx_verification": {"verified": False}}))
+    assert model_discovery.unverified(model)
+
+
+def test_unverified_cache_hit_does_not_read_config(tmp_path, monkeypatch):
+    """A hit returns the verdict without opening config.json again."""
+    from omlx import model_discovery
+
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    reads = []
+    read_text = Path.read_text
+
+    def counting(self, *args, **kwargs):
+        reads.append(self)
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    assert not model_discovery.unverified(model)
+    assert not model_discovery.unverified(model)
+    assert len(reads) == 1
+
+
 class TestDiscoverModels:
     """Tests for discover_models function."""
 
@@ -1487,6 +1650,16 @@ class TestDiscoverModels:
         models = discover_models(tmp_path)
         assert len(models) == 0
 
+    def test_skip_unverified_directories(self, tmp_path):
+        """A checkpoint written in a quant format and not yet verified (still
+        <name>.unverified) is not served."""
+        unverified = tmp_path / "llama-3b-oQ4.unverified"
+        unverified.mkdir()
+        (unverified / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        (unverified / "model.safetensors").write_bytes(b"0" * 1000)
+
+        assert discover_models(tmp_path) == {}
+
     def test_skip_files(self, tmp_path):
         """Test that files are skipped (only directories processed)."""
         # Create a file at top level
@@ -1775,10 +1948,14 @@ class TestReadModelContextLength:
 class TestTwoLevelDiscovery:
     """Tests for two-level model discovery."""
 
-    def _make_model(self, path: Path, model_type: str = "llama"):
-        """Helper to create a valid model directory."""
+    def _make_model(self, path: Path, model_type: str = "llama", verified=None):
+        """Helper to create a valid model directory; ``verified``: the record
+        of a run in a quant format that wrote it."""
         path.mkdir(parents=True, exist_ok=True)
-        (path / "config.json").write_text(json.dumps({"model_type": model_type}))
+        config = {"model_type": model_type}
+        if verified is not None:
+            config["omlx_verification"] = {"verified": verified, "mode": "toy"}
+        (path / "config.json").write_text(json.dumps(config))
         (path / "model.safetensors").write_bytes(b"0" * 1000)
 
     def test_two_level_org_folder(self, tmp_path):
@@ -1830,6 +2007,24 @@ class TestTwoLevelDiscovery:
         models = discover_models(tmp_path)
         assert len(models) == 1
         assert "llama-3b" in models
+
+    def test_org_folder_unverified_children_skipped(self, tmp_path):
+        org = tmp_path / "mlx-community"
+        self._make_model(org / "llama-3b")
+        self._make_model(org / "llama-3b-oQ4.unverified")
+        self._make_model(org / "llama-3b-oQ3", verified=False)
+
+        models = discover_models(tmp_path)
+        assert list(models) == ["llama-3b"]
+
+    def test_a_checkpoint_its_run_did_not_verify_is_not_served(self, tmp_path):
+        """Moved out of its <name>.unverified folder by hand, or with failed
+        checks: its config's record says so."""
+        self._make_model(tmp_path / "llama-3b-oQ4", verified=False)
+        self._make_model(tmp_path / "llama-3b-oQ3", verified=True)
+        assert list(discover_models(tmp_path)) == ["llama-3b-oQ3"]
+        # Pointed at the checkpoint itself.
+        assert discover_models(tmp_path / "llama-3b-oQ4") == {}
 
     def test_org_folder_invalid_children_skipped(self, tmp_path):
         """Test that children without config.json in org folders are skipped."""

@@ -907,6 +907,48 @@ def _shard_muse_spark(
     _shard_layers(list(model.layers), shard_layer, mx, progress, MUSE_SPARK)
 
 
+def _refuse_recorded_module(module: Any) -> None:
+    refuse = getattr(module, "__dict__", {}).get("_omlx_refuse_sharding")
+    if refuse is not None:
+        refuse()
+
+
+def format_layer(
+    model: Any, *, refuse_recorded: bool = False
+) -> tuple[str, Any] | None:
+    """A quant format's layer that ``model`` holds, with its path, or None:
+    no strategy splits a format's tensors. A model is walked through its
+    ``named_modules`` (an ``nn.Module``'s). During sharding, a checkpoint
+    refusal from any submodule takes precedence over a bare format layer."""
+    named_modules = getattr(model, "named_modules", None)
+    if not callable(named_modules):
+        return None
+    from ..formats.linear import _FormatLayer
+
+    first = None
+    for name, module in named_modules():
+        if refuse_recorded:
+            _refuse_recorded_module(module)
+        if first is None and isinstance(module, _FormatLayer):
+            first = name, module
+            if not refuse_recorded:
+                return first
+    return first
+
+
+def _refuse_format_layers(model: Any, *, operation: str = "tensor parallelism") -> None:
+    """Refuse a model that holds a quant format's layer, naming one."""
+    _refuse_recorded_module(model)
+    held = format_layer(model, refuse_recorded=True)
+    if held is not None:
+        name, module = held
+        raise RuntimeError(
+            f"{operation} cannot shard {name}: a layer of quant "
+            f"format {module.mode!r}, which no strategy splits; serve this "
+            "model on one machine"
+        )
+
+
 def apply_tensor_strategy(
     model: Any,
     group: Any,
@@ -914,8 +956,12 @@ def apply_tensor_strategy(
     mx_module: Any,
     progress: ProgressCallback | None = None,
 ) -> str:
-    """Shard ``model`` with the registered adapter or its native implementation."""
+    """Shard ``model`` with the registered adapter or its native implementation.
 
+    A model that holds a quant format's layer is refused: no strategy splits
+    a format's tensors."""
+
+    _refuse_format_layers(model)
     model_type = _model_type(model)
     adapter = _ADAPTERS.get(model_type)
     if adapter is not None:

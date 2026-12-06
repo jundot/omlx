@@ -14,6 +14,7 @@ import mlx.core as mx
 import pytest
 from huggingface_hub.errors import LocalTokenNotFoundError
 
+from omlx import oq
 from omlx._version import __version__
 from omlx.admin import routes as admin_routes
 from omlx.admin.hf_uploader import (
@@ -237,6 +238,48 @@ class TestGenerateModelCard:
             "embedding table, or"
         ) in card
 
+    def test_current_verify_version_reports_checked_on_card(self, tmp_path):
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"),
+            {"model.norm.weight": mx.ones((64,), dtype=mx.bfloat16)},
+        )
+        record = {
+            "verified": True,
+            "mode": "toy",
+            "verify_version": oq.VERIFY_VERSION,
+        }
+        card = _generate_model_card(
+            "Llama-oQ4e", tmp_path, {"omlx_verification": record}
+        )
+        assert "verified by oQ's checks, version 1" in card
+        assert "does not check" not in card
+
+    def test_the_card_says_the_checks_a_format_s_layers_passed(self, tmp_path):
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"),
+            {"model.norm.weight": mx.ones((64,), dtype=mx.bfloat16)},
+        )
+        record = {"verified": True, "mode": "toy", "verify_version": 2}
+        card = _generate_model_card(
+            "Llama-oQ4e", tmp_path, {"omlx_verification": record}
+        )
+        assert (
+            "Its layers in quant format `toy` were verified by oQ's checks, version 2."
+        ) in card
+        # At version 0 nothing was checked.
+        unchecked = {**record, "verify_version": 0}
+        card = _generate_model_card(
+            "Llama-oQ4e", tmp_path, {"omlx_verification": unchecked}
+        )
+        assert (
+            "Written by oQ in quant format `toy`; this oMLX version does not check "
+            "format checkpoints yet."
+        ) in card
+        assert "verified by" not in card
+        for config in ({"omlx_verification": {**record, "verified": False}}, {}):
+            card = _generate_model_card("Llama-oQ4e", tmp_path, config)
+            assert "verified by" not in card and "Written by oQ" not in card
+
     def test_v41_fp8_engram_tables_keep_source_storage(self, tmp_path):
         engram = "language_model.layers.1.engram.embed"
         rows, width = 32, 256
@@ -385,6 +428,33 @@ def model_dirs(tmp_path):
 
 class TestHFUploaderListModels:
     """Test model listing functionality."""
+
+    @pytest.mark.asyncio
+    async def test_a_checkpoint_not_verified_is_not_offered(self, model_dirs):
+        """Neither a run's <name>.unverified folder nor a checkpoint whose
+        record says its checks failed, at the root or in an org folder."""
+        root = Path(model_dirs[0])
+        failed = {"omlx_verification": {"verified": False, "mode": "toy"}}
+        for path, config in (
+            (root / "Llama-3B-oQ2.unverified", {}),
+            (root / "Llama-3B-oQ3", failed),
+            (root / "org" / "Qwen-7B-oQ2.unverified", {}),
+            (root / "org" / "Qwen-7B-oQ4", failed),
+        ):
+            path.mkdir(parents=True)
+            (path / "config.json").write_text(json.dumps(config))
+            _write_safetensors_stub(path / "model.safetensors", 1024)
+        uploader = HFUploader(model_dirs=model_dirs)
+        for models in (
+            await uploader.list_oq_models(),
+            await uploader.list_all_models(),
+        ):
+            assert {m["name"] for m in models} & {
+                "Llama-3B-oQ2.unverified",
+                "Llama-3B-oQ3",
+                "Qwen-7B-oQ2.unverified",
+                "Qwen-7B-oQ4",
+            } == set()
 
     @pytest.mark.asyncio
     async def test_list_oq_models(self, model_dirs):

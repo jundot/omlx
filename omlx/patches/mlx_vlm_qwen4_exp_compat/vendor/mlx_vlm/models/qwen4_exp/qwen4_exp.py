@@ -14,7 +14,6 @@ from .language import (
     Qwen4ExpMTPModule,
     Qwen4ExpRMSNorm,
     compile_hyper_connections,
-    fuse_hyper_connection_projections,
     fuse_resident_ple_embeddings,
     get_mtp_runtime,
     get_ple_runtime_mode,
@@ -34,6 +33,10 @@ _MTP_PREFIXES = (
     "model.mtp.",
     "mtp.",
 )
+_MTP_QUANT_PREFIXES = (
+    *_MTP_PREFIXES,
+    "language_model.model.mtp.",
+)
 # mlx-lm: its Qwen4 conversion saves the text model at the top level.
 _MLX_LM_PREFIXES = (
     ("model.vision_tower.", "vision_tower."),
@@ -41,10 +44,13 @@ _MLX_LM_PREFIXES = (
     ("lm_head.", "language_model.lm_head."),
 )
 _MLX_LM_NGRAM_TABLE_RE = re.compile(r"\.ngram_embedding\.(\d+)\.")
-_PLE_ID_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+_PLE_ID_CONSTANTS = (
+    "layer_multipliers",
+    "ngram_heads_vocab_sizes",
+    "ngram_heads_offsets",
+)
 _RMSNORM_CENTER_ANCHOR_RE = re.compile(
-    r"^language_model\.model\.layers\.\d+"
-    r"\.attn_hyper_connection\.hc_norm\.weight$"
+    r"^language_model\.model\.layers\.\d+" r"\.attn_hyper_connection\.hc_norm\.weight$"
 )
 _RMSNORM_CENTER_MIN_ANCHORS = 8
 _RMSNORM_ONES_CENTERED_VOTE = 0.9
@@ -203,12 +209,23 @@ class Model(Qwen3_5Model):
             self.mtp = Qwen4ExpMTPModule(config.text_config)
             self.language_model.bind_mtp_owner(self)
 
-    def quantization_path_aliases(self, path):
-        if path not in self._renamed_module_paths:
-            return ()
-        source = path.replace("block_inject_weight", "input_mix_weight_down")
-        source = source.replace(".ngram_embedding.shards.", ".ngram_embedding.")
-        return source, source.removeprefix("language_model.")
+    def quantization_path_aliases(self, path: str) -> tuple[str, ...]:
+        """Every prefix/source a checkpoint's quantization map may name ``path``
+        under: mlx-vlm quantizes the head at ``mtp.``, while a checkpoint
+        keeps HF's ``model.language_model.mtp.`` and the sanitizer's
+        ``language_model.model.mtp.``; renamed injection/n-gram paths keep
+        their source module names."""
+        aliases: list[str] = []
+        if path.startswith("mtp."):
+            rest = path[len("mtp.") :]
+            aliases.extend(prefix + rest for prefix in _MTP_QUANT_PREFIXES)
+        if path in getattr(self, "_renamed_module_paths", ()):
+            source = path.replace("block_inject_weight", "input_mix_weight_down")
+            source = source.replace(".ngram_embedding.shards.", ".ngram_embedding.")
+            for candidate in (source, source.removeprefix("language_model.")):
+                if candidate not in aliases:
+                    aliases.append(candidate)
+        return tuple(aliases)
 
     def sanitize(self, weights):
         weights = _from_mlx_lm_layout(self, weights)
@@ -231,10 +248,7 @@ class Model(Qwen3_5Model):
             # add the raw-HF default as a second key: sanitize_key() maps both
             # spellings to runtime_scale_key, and the default would otherwise
             # overwrite a real shared FP8 PLE scale during normalization.
-            if (
-                source_scale_key not in weights
-                and runtime_scale_key not in weights
-            ):
+            if source_scale_key not in weights and runtime_scale_key not in weights:
                 weights[source_scale_key] = mx.ones((1,), dtype=mx.bfloat16)
         mtp_enabled = get_mtp_runtime().enabled
 
@@ -344,19 +358,11 @@ class Model(Qwen3_5Model):
 
     def load_weights(self, weights, strict=True):
         result = super().load_weights(weights, strict=strict)
-        mtp_enabled = get_mtp_runtime().enabled
-        hybrid = 0 if mtp_enabled else fuse_hyper_connection_projections(self)
         fused_ple = fuse_resident_ple_embeddings(self)
         compiled = compile_hyper_connections(self)
-        if mtp_enabled:
-            logger.info(
-                "Skipped Qwen4-Exp exact hybrid projections while "
-                "Lightning MTP target verification is enabled"
-            )
         logger.info(
             "Enabled Qwen4-Exp hyper-connection optimizations: "
-            "%d exact hybrid projection pairs, %d compiled decode paths",
-            hybrid,
+            "%d compiled decode paths",
             compiled,
         )
         if fused_ple:
