@@ -81,8 +81,8 @@ class _Predraft:
     """A block drafted before the host read how many verify rows committed."""
 
     uids: tuple
-    keys: list[mx.array]
-    values: list[mx.array]
+    keys: list[mx.array] | None
+    values: list[mx.array] | None
     pos: mx.array
     bases: list[int]
     unfed: list[int]
@@ -161,6 +161,36 @@ def _scatter_ring(ring: mx.array, ctx: mx.array, plan: tuple | None) -> mx.array
     # Fresh wrapper: index assignment rebinds the array in place.
     out = mx.stop_gradient(ring)
     out[kv_rows, kv_heads, kv_slots, :] = ctx[kv_rows, kv_heads, kv_src, :]
+    return out
+
+
+def _ensure_tail_buffers(cohort: _Cohort, capacity: int, block_alloc: int) -> None:
+    target = capacity + block_alloc
+    cur = int(cohort.keys[0].shape[2])
+    if cur >= target:
+        return
+    pad = ((0, 0), (0, 0), (0, target - cur), (0, 0))
+    cohort.keys = [mx.pad(layer, pad) for layer in cohort.keys]
+    cohort.values = [mx.pad(layer, pad) for layer in cohort.values]
+
+
+def _update_ring_with_tail(
+    ring: mx.array,
+    ctx: mx.array,
+    prop: mx.array,
+    plan: tuple | None,
+    capacity: int,
+    uniform_slots: mx.array | None = None,
+) -> mx.array:
+    if uniform_slots is not None:
+        return mx.put_along_axis(
+            ring, uniform_slots, mx.concatenate([ctx, prop], axis=2), axis=2
+        )
+    out = _scatter_ring(ring, ctx, plan)
+    if plan is None:
+        # Fresh wrapper: slice assignment rebinds the array in place.
+        out = mx.stop_gradient(out)
+    out[:, :, capacity : capacity + int(prop.shape[2]), :] = prop
     return out
 
 
@@ -671,7 +701,9 @@ class DFlashDrafter:
             raise RuntimeError("DFlash predraft does not match the drafting cohort")
         if len(states) != len(pre.uids):
             raise RuntimeError("DFlash predraft batch size mismatch")
-        cohort.keys, cohort.values, cohort.pos = pre.keys, pre.values, pre.pos
+        if pre.keys is not None:
+            cohort.keys, cohort.values = pre.keys, pre.values
+        cohort.pos = pre.pos
         for idx, (state, count) in enumerate(zip(states, counts)):
             row = self._row(state.uid)
             row.fed = pre.bases[idx] + pre.unfed[idx] + int(count)
@@ -693,11 +725,12 @@ class DFlashDrafter:
         cohort = self._cohort
         if cohort is None:
             return
+        cap = int(cohort.pos.shape[-1])
         for index, uid in enumerate(cohort.uids):
             row = self._rows.get(uid)
             if row is not None:
-                row.keys = [layer[index] for layer in cohort.keys]
-                row.values = [layer[index] for layer in cohort.values]
+                row.keys = [layer[index, :, :cap, :] for layer in cohort.keys]
+                row.values = [layer[index, :, :cap, :] for layer in cohort.values]
                 row.pos = cohort.pos[index]
         self._cohort = None
 
@@ -759,7 +792,8 @@ class DFlashDrafter:
 
         ``counts`` optionally gives each row's committed context rows as a lazy
         ``(1,)`` array; the rest of its context is written but never attended.
-        Without ``commit`` the new rings wait in ``self._predraft``.
+        Without ``commit`` the new positions wait in ``self._predraft`` (and
+        new rings do too when donation is unsafe).
         """
         model = self.model
         uids = [state.uid for state, *_ in rows]
@@ -924,6 +958,29 @@ class DFlashDrafter:
                 [ring_valid, mx.ones((batch, block), dtype=mx.bool_)], axis=1
             )[:, None, None, :]
 
+        _ensure_tail_buffers(cohort, capacity, self.block_size)
+        self._predraft = None
+        can_donate = commit or all(
+            b == row.fed and min(b, slots) + n <= capacity
+            for (_state, row, *_), b, n in zip(rows, bases, lengths)
+        )
+        active = capacity + block
+        uniform_slots = (
+            mx.concatenate(
+                [
+                    scatter[3],
+                    mx.broadcast_to(
+                        mx.arange(capacity, active, dtype=mx.int32)[
+                            None, None, :, None
+                        ],
+                        (batch, 1, block, 1),
+                    ),
+                ],
+                axis=2,
+            )
+            if scatter is not None and scatter[0] == "uniform"
+            else None
+        )
         new_keys, new_values = [], []
         for layer_index, layer in enumerate(model.layers):
             attn = layer.self_attn
@@ -953,11 +1010,6 @@ class DFlashDrafter:
                 ctx_values = ctx_values * self.value_scale
             ctx_keys = model.rope(ctx_keys, offset=base_arr)
 
-            ring_keys = _scatter_ring(cohort.keys[layer_index], ctx_keys, scatter)
-            ring_values = _scatter_ring(cohort.values[layer_index], ctx_values, scatter)
-            new_keys.append(ring_keys)
-            new_values.append(ring_values)
-
             queries = attn.q_norm(
                 queries.reshape(batch, block, attn.n_heads, -1)
             ).transpose(0, 2, 1, 3)
@@ -971,8 +1023,61 @@ class DFlashDrafter:
                 prop_values = prop_values * self.value_scale
             queries = model.rope(queries, offset=query_offsets)
             prop_keys = model.rope(prop_keys, offset=query_offsets)
-            keys = mx.concatenate([ring_keys, prop_keys], axis=2)
-            values = mx.concatenate([ring_values, prop_values], axis=2)
+
+            if can_donate:
+                orig_k = cohort.keys[layer_index]
+                orig_v = cohort.values[layer_index]
+                cohort.keys[layer_index] = None
+                cohort.values[layer_index] = None
+                try:
+                    ring_keys = _update_ring_with_tail(
+                        orig_k, ctx_keys, prop_keys, scatter, capacity, uniform_slots
+                    )
+                    ring_values = _update_ring_with_tail(
+                        orig_v,
+                        ctx_values,
+                        prop_values,
+                        scatter,
+                        capacity,
+                        uniform_slots,
+                    )
+                except BaseException:
+                    cohort.keys[layer_index] = orig_k
+                    cohort.values[layer_index] = orig_v
+                    raise
+                cohort.keys[layer_index] = ring_keys
+                cohort.values[layer_index] = ring_values
+                orig_k = orig_v = None
+            else:
+                ring_keys = _update_ring_with_tail(
+                    cohort.keys[layer_index],
+                    ctx_keys,
+                    prop_keys,
+                    scatter,
+                    capacity,
+                    uniform_slots,
+                )
+                ring_values = _update_ring_with_tail(
+                    cohort.values[layer_index],
+                    ctx_values,
+                    prop_values,
+                    scatter,
+                    capacity,
+                    uniform_slots,
+                )
+                new_keys.append(ring_keys)
+                new_values.append(ring_values)
+
+            keys = (
+                ring_keys
+                if int(ring_keys.shape[2]) == active
+                else ring_keys[:, :, :active, :]
+            )
+            values = (
+                ring_values
+                if int(ring_values.shape[2]) == active
+                else ring_values[:, :, :active, :]
+            )
             attended = mx.fast.scaled_dot_product_attention(
                 queries,
                 keys,
@@ -1001,8 +1106,6 @@ class DFlashDrafter:
                 h = residual + x
 
         if commit:
-            cohort.keys = new_keys
-            cohort.values = new_values
             cohort.pos = pos
             for index, ((_state, row, *_), b, n) in enumerate(
                 zip(rows, bases, lengths)
@@ -1075,8 +1178,8 @@ class DFlashDrafter:
         if not commit:
             self._predraft = _Predraft(
                 uids=tuple(uids),
-                keys=new_keys,
-                values=new_values,
+                keys=None if can_donate else new_keys,
+                values=None if can_donate else new_values,
                 pos=pos,
                 bases=bases,
                 unfed=[],

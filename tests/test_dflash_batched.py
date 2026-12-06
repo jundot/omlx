@@ -1769,7 +1769,7 @@ def test_batched_scatter_handles_uniform_ragged_zero_length_and_wrap():
         ]
     )
     row1_pos_before = mx.array(batched_r._cohort.pos[1])
-    row1_k0_before = mx.array(batched_r._cohort.keys[0][1])
+    row1_k0_before = mx.array(batched_r._cohort.keys[0][1, :, : batched_r.capacity, :])
     mx.eval(row1_pos_before, row1_k0_before)
     for s_idx, (lens, anchors) in enumerate(ragged_steps):
         props = batched_r._draft_batched(
@@ -1786,9 +1786,12 @@ def test_batched_scatter_handles_uniform_ragged_zero_length_and_wrap():
         )
         assert [p[0].tolist() for p in props] == alone_out[s_idx]
         if s_idx == 0:
-            # Zero-length row 1 must not be overwritten by neighboring rows.
+            # Zero-length row 1 ring slots must not be overwritten by neighboring rows.
             assert mx.array_equal(batched_r._cohort.pos[1], row1_pos_before).item()
-            assert mx.array_equal(batched_r._cohort.keys[0][1], row1_k0_before).item()
+            assert mx.array_equal(
+                batched_r._cohort.keys[0][1, :, : batched_r.capacity, :],
+                row1_k0_before,
+            ).item()
 
     # (c) window == 1 (ring_slots == 0, sum(lengths) == 0).
     w1_plan = [{0: (3, 1), 1: (2, 2)}, {0: (4, 5), 1: (4, 6)}]
@@ -1855,8 +1858,16 @@ def test_batched_scatter_handles_uniform_ragged_zero_length_and_wrap():
                 expected_drafts = [st.drafts.tolist() for st in plain_states]
 
                 pos_snap = mx.array(other._cohort.pos)
-                k0_snap = mx.array(other._cohort.keys[0])
-                mx.eval(pos_snap, k0_snap)
+                k0_snap = mx.array(other._cohort.keys[0][:, :, : other.capacity, :])
+                feds_snap = mx.array(
+                    [other._row(u).fed for u in range(4)], dtype=mx.int32
+                )
+                live_mask = (
+                    (pos_snap >= 0)
+                    & (pos_snap >= (feds_snap - other.ring_slots)[:, None])
+                    & (pos_snap < feds_snap[:, None])
+                )[:, None, :, None]
+                mx.eval(pos_snap, k0_snap, live_mask)
 
                 other_states = [
                     SimpleNamespace(
@@ -1875,16 +1886,18 @@ def test_batched_scatter_handles_uniform_ragged_zero_length_and_wrap():
                     for u in range(4)
                 ]
                 assert other.predraft_batch(items)
-                # commit=False must leave cohort pos and rings untouched.
+                # commit=False must leave cohort pos and live committed ring slots untouched.
                 assert mx.array_equal(other._cohort.pos, pos_snap).item()
-                assert mx.array_equal(other._cohort.keys[0], k0_snap).item()
+                k0_cur = other._cohort.keys[0][:, :, : other.capacity, :]
+                assert mx.all(mx.where(live_mask, k0_cur == k0_snap, True)).item()
 
                 if mode == "adopt":
                     other.adopt_predraft_batch(other_states, counts)
                 else:
                     other.discard_predraft()
                     assert mx.array_equal(other._cohort.pos, pos_snap).item()
-                    assert mx.array_equal(other._cohort.keys[0], k0_snap).item()
+                    k0_cur = other._cohort.keys[0][:, :, : other.capacity, :]
+                    assert mx.all(mx.where(live_mask, k0_cur == k0_snap, True)).item()
                     fallback_jobs = [
                         (
                             None,
@@ -1925,9 +1938,19 @@ def test_batched_scatter_uses_single_op_per_layer_not_per_row_loop(monkeypatch):
     assert pos_calls[0][:2] == ((4, drafter.capacity), (4, 4))
     assert len(kv_calls) == 2 * num_layers
     for arr_shape, idx_shape, val_shape, _ in kv_calls:
-        assert arr_shape == (4, attn.n_kv_heads, drafter.capacity, attn.head_dim)
-        assert idx_shape == (4, 1, 4, 1)
-        assert val_shape == (4, attn.n_kv_heads, 4, attn.head_dim)
+        assert arr_shape == (
+            4,
+            attn.n_kv_heads,
+            drafter.capacity + drafter.block_size,
+            attn.head_dim,
+        )
+        assert idx_shape == (4, 1, 4 + drafter.block_size, 1)
+        assert val_shape == (
+            4,
+            attn.n_kv_heads,
+            4 + drafter.block_size,
+            attn.head_dim,
+        )
 
     # Ragged B=4 step: 0 put_along_axis calls, 1 plan ("ragged"), 2*L ring scatters.
     put_calls.clear()
@@ -1963,3 +1986,555 @@ def test_batched_scatter_uses_single_op_per_layer_not_per_row_loop(monkeypatch):
     assert put_calls == []
     assert plan_modes == [None]
     assert ring_calls == [None] * (2 * num_layers)
+
+
+def test_draft_batched_uses_ring_plus_tail_without_full_ring_concat(monkeypatch):
+    """Active cohorts keep (B, n_kv, capacity + block_size, D) buffers and never
+    call mx.concatenate on ring-sized tensors (DFlash2 B=1/B=4 + DSpark anchor_slot)."""
+    orig_concat = mx.concatenate
+    orig_pad = mx.pad
+    forbidden_calls = []
+    pad_calls = []
+
+    def guarded_concat(arrays, axis=0, **kwargs):
+        for arr in arrays:
+            if arr.ndim == 4 and int(arr.shape[2]) >= cap_limit:
+                forbidden_calls.append((arr.shape, axis))
+                raise AssertionError(
+                    f"full-ring mx.concatenate forbidden: shape={arr.shape}, axis={axis}"
+                )
+        return orig_concat(arrays, axis=axis, **kwargs)
+
+    def guarded_pad(array, pad_width, mode="constant", **kwargs):
+        if array.ndim == 4:
+            pad_calls.append(array.shape)
+        return orig_pad(array, pad_width, mode=mode, **kwargs)
+
+    # (a) DFlash2 B=1 and B=4 multi-cycle draft + predraft across wrap boundary.
+    plans = [
+        (
+            1,
+            [{0: (5, 2)}, {0: (4, 5)}, {0: (4, 9)}, {0: (4, 13)}, {0: (4, 17)}],
+        ),
+        (
+            4,
+            [
+                {0: (5, 1), 1: (4, 2), 2: (6, 3), 3: (4, 4)},
+                {0: (4, 5), 1: (4, 6), 2: (4, 7), 3: (4, 8)},
+                {0: (4, 9), 1: (4, 10), 2: (4, 11), 3: (4, 12)},
+                {0: (4, 13), 1: (4, 14), 2: (4, 15), 3: (4, 16)},
+            ],
+        ),
+    ]
+    for batch, plan in plans:
+        expected = [{} for _ in plan]
+        for uid in range(batch):
+            alone = _tiny_drafter(seed=21 + batch)
+            for c, rows in enumerate(plan):
+                expected[c].update(
+                    _run_cycles(alone, [{uid: rows[uid]}], cycle_offset=c)[0]
+                )
+        drafter = _tiny_drafter(seed=21 + batch)
+        cap_limit = drafter.capacity
+        pad_calls.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(mx, "concatenate", guarded_concat)
+            mp.setattr(mx, "pad", guarded_pad)
+            got = _run_cycles(drafter, plan)
+            assert got == expected
+            assert drafter._cohort is not None
+            for layer_k, layer_v in zip(drafter._cohort.keys, drafter._cohort.values):
+                assert int(layer_k.shape[2]) == drafter.capacity + drafter.block_size
+                assert int(layer_v.shape[2]) == drafter.capacity + drafter.block_size
+            # Also exercise predraft_batch + adopt under the same concat guard.
+            st_list = [
+                SimpleNamespace(
+                    uid=u, drafts=None, draft_lps=None, draft_accept_lps=None
+                )
+                for u in range(batch)
+            ]
+            items = [
+                (
+                    None,
+                    st_list[u],
+                    _captured(BLOCK, seed=1100 + batch * 10 + u),
+                    mx.array([2], dtype=mx.int32),
+                    mx.array([30 + u], dtype=mx.int32),
+                )
+                for u in range(batch)
+            ]
+            assert drafter.predraft_batch(items)
+            drafter.adopt_predraft_batch(st_list, [2] * batch)
+            assert drafter._cohort.keys[0].shape[2] == (
+                drafter.capacity + drafter.block_size
+            )
+            assert len(pad_calls) == 2 * len(drafter.model.layers)
+    assert forbidden_calls == []
+
+    # (b) DSpark anchor_slot=True (local block == block_size - 1 < tail alloc).
+    dspark_plan = [
+        {0: (5, 2), 1: (4, 3)},
+        {0: (4, 6), 1: (4, 7)},
+        {0: (4, 10), 1: (4, 11)},
+        {0: (4, 14), 1: (4, 15)},
+    ]
+    expected_ds = [{} for _ in dspark_plan]
+    for uid in (0, 1):
+        alone = _tiny_dspark_drafter(seed=29)
+        for c, rows in enumerate(dspark_plan):
+            expected_ds[c].update(
+                _run_cycles(alone, [{uid: rows[uid]}], cycle_offset=c)[0]
+            )
+    dspark = _tiny_dspark_drafter(seed=29)
+    assert bool(getattr(dspark.model.config, "sample_from_anchor", False))
+    cap_limit = dspark.capacity
+    pad_calls.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(mx, "concatenate", guarded_concat)
+        mp.setattr(mx, "pad", guarded_pad)
+        assert _run_cycles(dspark, dspark_plan) == expected_ds
+        assert dspark._cohort is not None
+        assert int(dspark._cohort.keys[0].shape[2]) == (
+            dspark.capacity + dspark.block_size
+        )
+        assert int(dspark._cohort.values[0].shape[2]) == (
+            dspark.capacity + dspark.block_size
+        )
+        assert len(pad_calls) == 2 * len(dspark.model.layers)
+    assert forbidden_calls == []
+
+
+def test_predraft_discard_preserves_ring_on_both_donated_and_overflow_unfed(
+    monkeypatch,
+):
+    """Case A (unfed=0, can_donate=True): predraft donates in place, keeps cohort.pos
+    immutable, clears cohort slots before scatter, and discard+smaller/zero draft or
+    adopt matches plain oracle.
+    Case B (unfed=2 overflow on wrapped ring, can_donate=False): cohort.keys/values
+    stay bit-identical on predraft+discard, and commit=True clears stale _predraft."""
+
+    def _make_pair(seed):
+        plain = _tiny_drafter(seed=seed)
+        other = _tiny_drafter(seed=seed)
+        for d in (plain, other):
+            jobs = []
+            for uid in range(4):
+                # Fill past ring_slots so ring is wrapped (min(fed, slots) == slots).
+                d.seed(uid, _captured(WINDOW - 1, seed=310 + uid))
+                st = SimpleNamespace(
+                    uid=uid, drafts=None, draft_lps=None, draft_accept_lps=None
+                )
+                jobs.append((None, st, [], mx.array([uid + 1], dtype=mx.uint32), None))
+            d.draft(jobs)
+        return plain, other
+
+    # Case A: unfed=0, can_donate=True (adopt + discard -> smaller count + n=0).
+    plain_a, other_a = _make_pair(seed=31)
+    seen_slot_states = []
+    orig_put = mx.put_along_axis
+
+    def spy_put(arr, indices, values, axis=None):
+        # Verify cohort slots are cleared to None before KV ring scatter when donating.
+        if axis == 2 and other_a._cohort is not None:
+            seen_slot_states.append(
+                (
+                    any(k is None for k in other_a._cohort.keys),
+                    any(v is None for v in other_a._cohort.values),
+                )
+            )
+        return orig_put(arr, indices, values, axis=axis)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mx, "put_along_axis", spy_put)
+        caps = [_captured(BLOCK, seed=1200 + u) for u in range(4)]
+        pos_snap = mx.array(other_a._cohort.pos)
+        mx.eval(pos_snap)
+        states_a = [
+            SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+            for u in range(4)
+        ]
+        items_a = [
+            (
+                None,
+                states_a[u],
+                caps[u],
+                mx.array([2], dtype=mx.int32),
+                mx.array([40 + u], dtype=mx.int32),
+            )
+            for u in range(4)
+        ]
+        assert other_a.predraft_batch(items_a)
+        assert other_a._predraft is not None
+        assert other_a._predraft.keys is None
+        assert other_a._predraft.values is None
+        assert seen_slot_states and all(
+            k_none and v_none for k_none, v_none in seen_slot_states
+        )
+        assert mx.array_equal(other_a._cohort.pos, pos_snap).item()
+
+        # Discard, then draft with n=0 (direct _draft_batched) and compare to plain.
+        other_a.discard_predraft()
+        assert other_a._predraft is None
+        assert mx.array_equal(other_a._cohort.pos, pos_snap).item()
+        zero_ctx = mx.zeros((1, 0, HIDDEN * len(TARGET_LAYER_IDS)))
+        p_plain_0 = plain_a._draft_batched(
+            [
+                (
+                    SimpleNamespace(uid=u),
+                    plain_a._row(u),
+                    zero_ctx,
+                    mx.array([50 + u], dtype=mx.int32),
+                    None,
+                )
+                for u in range(4)
+            ]
+        )
+        p_other_0 = other_a._draft_batched(
+            [
+                (
+                    SimpleNamespace(uid=u),
+                    other_a._row(u),
+                    zero_ctx,
+                    mx.array([50 + u], dtype=mx.int32),
+                    None,
+                )
+                for u in range(4)
+            ]
+        )
+        assert [p[0].tolist() for p in p_other_0] == [p[0].tolist() for p in p_plain_0]
+
+        # Now draft with smaller counts [1, 2, 1, 3] after the discarded predraft.
+        small_counts = [1, 2, 1, 3]
+        plain_st = [
+            SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+            for u in range(4)
+        ]
+        other_st = [
+            SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+            for u in range(4)
+        ]
+        plain_a.draft(
+            [
+                (
+                    None,
+                    plain_st[u],
+                    [c[:, : small_counts[u]] for c in caps[u]],
+                    mx.array([20 + u], dtype=mx.uint32),
+                    None,
+                )
+                for u in range(4)
+            ]
+        )
+        other_a.draft(
+            [
+                (
+                    None,
+                    other_st[u],
+                    [c[:, : small_counts[u]] for c in caps[u]],
+                    mx.array([20 + u], dtype=mx.uint32),
+                    None,
+                )
+                for u in range(4)
+            ]
+        )
+        assert [s.drafts.tolist() for s in other_st] == [
+            s.drafts.tolist() for s in plain_st
+        ]
+
+        # Now adopt a donated predraft (pre.keys is None -> cohort.keys stays intact).
+        caps2 = [_captured(BLOCK, seed=1250 + u) for u in range(4)]
+        adopt_counts = [3, 1, 4, 2]
+        plain_st2 = [
+            SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+            for u in range(4)
+        ]
+        plain_a.draft(
+            [
+                (
+                    None,
+                    plain_st2[u],
+                    [c[:, : adopt_counts[u]] for c in caps2[u]],
+                    mx.array([25 + u], dtype=mx.uint32),
+                    None,
+                )
+                for u in range(4)
+            ]
+        )
+        other_st2 = [
+            SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+            for u in range(4)
+        ]
+        assert other_a.predraft_batch(
+            [
+                (
+                    None,
+                    other_st2[u],
+                    caps2[u],
+                    mx.array([adopt_counts[u]], dtype=mx.int32),
+                    mx.array([25 + u], dtype=mx.int32),
+                )
+                for u in range(4)
+            ]
+        )
+        assert other_a._predraft.keys is None
+        other_a.adopt_predraft_batch(other_st2, adopt_counts)
+        assert other_a._cohort.keys is not None and other_a._cohort.values is not None
+        assert [s.drafts.tolist() for s in other_st2] == [
+            s.drafts.tolist() for s in plain_st2
+        ]
+        # Follow-up draft after adopted donated predraft also matches oracle.
+        caps3 = [_captured(2, seed=1280 + u) for u in range(4)]
+        p_st3 = [
+            SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+            for u in range(4)
+        ]
+        o_st3 = [
+            SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+            for u in range(4)
+        ]
+        plain_a.draft(
+            [
+                (None, p_st3[u], caps3[u], mx.array([30 + u], dtype=mx.uint32), None)
+                for u in range(4)
+            ]
+        )
+        other_a.draft(
+            [
+                (None, o_st3[u], caps3[u], mx.array([30 + u], dtype=mx.uint32), None)
+                for u in range(4)
+            ]
+        )
+        assert [s.drafts.tolist() for s in o_st3] == [s.drafts.tolist() for s in p_st3]
+
+    # Case B: unfed=2 on wrapped ring (min(fed, slots) + unfed + block > capacity
+    # -> can_donate=False). Ring buffers must remain bit-identical on discard.
+    plain_b, other_b = _make_pair(seed=32)
+    extra = _captured(2, seed=1300)
+    plain_b.seed(0, extra)
+    other_b.seed(0, extra)
+    k0_snap = mx.array(other_b._cohort.keys[0])
+    v0_snap = mx.array(other_b._cohort.values[0])
+    pos_b_snap = mx.array(other_b._cohort.pos)
+    mx.eval(k0_snap, v0_snap, pos_b_snap)
+
+    caps_b = [_captured(BLOCK, seed=1310 + u) for u in range(4)]
+    states_b = [
+        SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+        for u in range(4)
+    ]
+    assert other_b.predraft_batch(
+        [
+            (
+                None,
+                states_b[u],
+                caps_b[u],
+                mx.array([2], dtype=mx.int32),
+                mx.array([35 + u], dtype=mx.int32),
+            )
+            for u in range(4)
+        ]
+    )
+    assert other_b._predraft is not None
+    assert other_b._predraft.keys is not None
+    assert other_b._predraft.values is not None
+    assert mx.array_equal(other_b._cohort.keys[0], k0_snap).item()
+    assert mx.array_equal(other_b._cohort.values[0], v0_snap).item()
+    assert mx.array_equal(other_b._cohort.pos, pos_b_snap).item()
+
+    other_b.discard_predraft()
+    assert mx.array_equal(other_b._cohort.keys[0], k0_snap).item()
+    assert mx.array_equal(other_b._cohort.values[0], v0_snap).item()
+    assert mx.array_equal(other_b._cohort.pos, pos_b_snap).item()
+
+    # Subsequent draft with 1 new row each matches plain oracle.
+    p_st_b = [
+        SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+        for u in range(4)
+    ]
+    o_st_b = [
+        SimpleNamespace(uid=u, drafts=None, draft_lps=None, draft_accept_lps=None)
+        for u in range(4)
+    ]
+    plain_b.draft(
+        [
+            (
+                None,
+                p_st_b[u],
+                [c[:, :1] for c in caps_b[u]],
+                mx.array([40 + u], dtype=mx.uint32),
+                None,
+            )
+            for u in range(4)
+        ]
+    )
+    other_b.draft(
+        [
+            (
+                None,
+                o_st_b[u],
+                [c[:, :1] for c in caps_b[u]],
+                mx.array([40 + u], dtype=mx.uint32),
+                None,
+            )
+            for u in range(4)
+        ]
+    )
+    assert [s.drafts.tolist() for s in o_st_b] == [s.drafts.tolist() for s in p_st_b]
+
+    # Case B stale _predraft cleared before scatter when commit=True runs without discard.
+    extra2 = _captured(2, seed=1350)
+    other_b.seed(0, extra2)
+    assert other_b.predraft_batch(
+        [
+            (
+                None,
+                states_b[u],
+                caps_b[u],
+                mx.array([2], dtype=mx.int32),
+                mx.array([45 + u], dtype=mx.int32),
+            )
+            for u in range(4)
+        ]
+    )
+    assert other_b._predraft is not None
+    predraft_during_scatter = []
+    orig_scatter = dflash_drafter._scatter_ring
+
+    def spy_predraft_cleared(ring, ctx, plan):
+        predraft_during_scatter.append(other_b._predraft)
+        return orig_scatter(ring, ctx, plan)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dflash_drafter, "_scatter_ring", spy_predraft_cleared)
+        other_b.draft(
+            [
+                (
+                    None,
+                    o_st_b[u],
+                    [c[:, :1] for c in caps_b[u]],
+                    mx.array([50 + u], dtype=mx.uint32),
+                    None,
+                )
+                for u in range(4)
+            ]
+        )
+    assert other_b._predraft is None
+    assert predraft_during_scatter and all(p is None for p in predraft_during_scatter)
+
+
+def test_detach_cohort_strips_proposal_tail_and_rejoin_matches_oracle():
+    """Detaching a cohort strips the proposal tail back to exact capacity so
+    rejoining with a new UID matches solo drafting bit-for-bit."""
+    plan = [
+        {0: (5, 1), 1: (4, 2)},
+        {0: (4, 3), 1: (4, 4)},
+    ]
+    rejoin_plan = [
+        {0: (4, 5), 5: (6, 6)},
+        {0: (4, 7), 5: (4, 8)},
+        {0: (4, 9), 5: (4, 10)},
+        {0: (4, 11), 5: (4, 12)},
+    ]
+
+    drafter = _tiny_drafter(seed=41)
+    got_init = _run_cycles(drafter, plan)
+    assert drafter._cohort is not None
+    assert int(drafter._cohort.keys[0].shape[2]) == (
+        drafter.capacity + drafter.block_size
+    )
+    assert int(drafter._cohort.values[0].shape[2]) == (
+        drafter.capacity + drafter.block_size
+    )
+
+    drafter.release([1])
+    assert drafter._cohort is None
+    row0 = drafter._rows[0]
+    assert row0.keys is not None and row0.values is not None
+    for layer_k, layer_v in zip(row0.keys, row0.values):
+        assert int(layer_k.shape[1]) == drafter.capacity
+        assert int(layer_v.shape[1]) == drafter.capacity
+
+    got_rejoin = _run_cycles(drafter, rejoin_plan, cycle_offset=len(plan))
+    assert drafter._cohort is not None and drafter._cohort.uids == (0, 5)
+    assert int(drafter._cohort.keys[0].shape[2]) == (
+        drafter.capacity + drafter.block_size
+    )
+
+    # Compare UID 0 and UID 5 against independent solo oracles.
+    solo0 = _tiny_drafter(seed=41)
+    solo5 = _tiny_drafter(seed=41)
+    for c, rows in enumerate(plan):
+        assert (
+            got_init[c][0] == _run_cycles(solo0, [{0: rows[0]}], cycle_offset=c)[0][0]
+        )
+    for c, rows in enumerate(rejoin_plan):
+        offset = len(plan) + c
+        exp0 = _run_cycles(solo0, [{0: rows[0]}], cycle_offset=offset)[0][0]
+        exp5 = _run_cycles(solo5, [{5: rows[5]}], cycle_offset=offset)[0][5]
+        assert got_rejoin[c][0] == exp0
+        assert got_rejoin[c][5] == exp5
+
+
+def test_exception_during_donated_update_restores_cohort_buffers(monkeypatch):
+    """An exception mid-layer during a donated update restores each overwritten
+    layer, so no None slots remain; recovery is bit-exact when
+    min(fed, ring_slots) + n stays within capacity."""
+    drafter = _tiny_drafter(seed=51)
+    oracle = _tiny_drafter(seed=51)
+    init = [{0: (5, 1), 1: (4, 2)}]
+    assert _run_cycles(drafter, init) == _run_cycles(oracle, init)
+
+    k1_before = mx.array(drafter._cohort.keys[1])
+    v1_before = mx.array(drafter._cohort.values[1])
+    pos_before = mx.array(drafter._cohort.pos)
+    mx.eval(k1_before, v1_before, pos_before)
+
+    orig_put = mx.put_along_axis
+    calls = 0
+    saw_cleared_on_fail = False
+
+    def fail_on_layer1(arr, indices, values, axis=None):
+        nonlocal calls, saw_cleared_on_fail
+        if axis == 2:
+            calls += 1
+            # Layer 0 uses calls 1 (K) and 2 (V); layer 1 K is call 3.
+            if calls == 3:
+                saw_cleared_on_fail = (
+                    drafter._cohort.keys[1] is None
+                    and drafter._cohort.values[1] is None
+                )
+                raise RuntimeError("boom")
+        return orig_put(arr, indices, values, axis=axis)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mx, "put_along_axis", fail_on_layer1)
+        with pytest.raises(RuntimeError, match="boom"):
+            drafter.draft(
+                [
+                    (
+                        None,
+                        SimpleNamespace(
+                            uid=u, drafts=None, draft_lps=None, draft_accept_lps=None
+                        ),
+                        _captured(2, seed=1400 + u),
+                        mx.array([20 + u], dtype=mx.uint32),
+                        None,
+                    )
+                    for u in (0, 1)
+                ]
+            )
+
+    assert saw_cleared_on_fail
+    assert drafter._cohort.keys[0] is not None
+    assert drafter._cohort.values[0] is not None
+    assert drafter._cohort.keys[1] is not None
+    assert drafter._cohort.values[1] is not None
+    assert mx.array_equal(drafter._cohort.keys[1], k1_before).item()
+    assert mx.array_equal(drafter._cohort.values[1], v1_before).item()
+    assert mx.array_equal(drafter._cohort.pos, pos_before).item()
+
+    # Subsequent draft succeeds and matches the oracle bit-for-bit.
+    followup = [{0: (4, 30), 1: (4, 31)}, {0: (4, 32), 1: (4, 33)}]
+    assert _run_cycles(drafter, followup, cycle_offset=1) == _run_cycles(
+        oracle, followup, cycle_offset=1
+    )
