@@ -90,6 +90,13 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var sourceType: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
+    /// Hugging Face repo id, for models found in the shared Hub cache.
+    var sourceRepoId: String? = nil
+    /// Hidden by the user; `/v1/models` leaves it out.
+    var isHidden: Bool? = nil
+    /// Speculative-decoding drafter (DFlash, MTP or assistant checkpoint),
+    /// or a model another model's settings use as a draft.
+    var isHelper: Bool? = nil
     /// True for builtin virtual entries (e.g. the MarkItDown document
     /// converter) that have no real load/unload lifecycle.
     let virtual: Bool?
