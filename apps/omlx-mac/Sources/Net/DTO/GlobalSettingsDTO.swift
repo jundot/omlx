@@ -155,6 +155,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     struct HuggingFaceDTO: Codable, Equatable, Sendable {
         let endpoint: String
         let hfCacheEnabled: Bool?
+        let tokenSet: Bool?
     }
 
     /// Mirrors `omlx.settings.SamplingSettings`. The full server surface
@@ -413,6 +414,9 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// HF_ENDPOINT env var to the HF default (huggingface.co). Patches in-
     /// place via `omlx/admin/routes.py:2804`.
     var hfEndpoint: String? = nil
+    /// Hugging Face access token. Empty string clears the stored token.
+    /// The server never returns it; `huggingface.token_set` reports presence.
+    var hfToken: String? = nil
     /// Discover MLX-compatible models from the standard Hugging Face Hub
     /// local cache. Server default is true.
     var hfCacheEnabled: Bool? = nil

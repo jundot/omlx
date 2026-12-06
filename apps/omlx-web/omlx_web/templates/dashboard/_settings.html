@@ -459,6 +459,26 @@
                                               class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                     </button>
                                 </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.model.hf_token') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.model.hf_token_hint') }}</p>
+                                    </div>
+                                    <div class="flex items-center gap-2">
+                                        <input type="password"
+                                               x-model="hfTokenInput"
+                                               @change="hfTokenInput && saveHfToken(hfTokenInput)"
+                                               autocomplete="off"
+                                               :placeholder="globalSettings.huggingface.token_set ? window.t('settings.model.hf_token_saved') : 'hf_...'"
+                                               class="w-full sm:w-64 px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                        <button type="button"
+                                                x-show="globalSettings.huggingface.token_set"
+                                                @click="saveHfToken('')"
+                                                class="flex-shrink-0 px-3 py-2 text-sm text-neutral-500 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors">
+                                            {{ t('settings.model.hf_token_clear') }}
+                                        </button>
+                                    </div>
+                                </div>
                             </div>
                         </div>
 

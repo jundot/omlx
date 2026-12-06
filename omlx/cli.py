@@ -282,6 +282,8 @@ def serve_command(args):
     # Apply HuggingFace endpoint if configured
     if settings.huggingface.endpoint:
         os.environ["HF_ENDPOINT"] = settings.huggingface.endpoint
+    if settings.huggingface.token:
+        os.environ["HF_TOKEN"] = settings.huggingface.token
 
     # Apply ModelScope endpoint if configured
     if settings.modelscope.endpoint:

@@ -189,7 +189,7 @@
                 sampling: { max_context_window: 32768, max_context_window_policy: null, max_tokens: 32768, temperature: 1.0, top_p: 0.95, top_k: 0, repetition_penalty: 1.0 },
                 mcp: { config_path: '', expose_tools: true },
                 usage: { usage_history: true },
-                huggingface: { endpoint: '', hf_cache_enabled: true, hf_cache_path: '' },
+                huggingface: { endpoint: '', hf_cache_enabled: true, hf_cache_path: '', token_set: false },
                 network: { http_proxy: '', https_proxy: '', no_proxy: '', ca_bundle: '' },
                 auth: { api_key_set: false, api_key: '', skip_api_key_verification: false, allow_unauthenticated_inference: false, sub_keys: [] },
                 claude_code: { mode: 'cloud', opus_model: null, sonnet_model: null, haiku_model: null, desktop_enabled: false },
@@ -510,6 +510,7 @@
             showHfMirrorModal: false,
             hfMirrorEndpoint: '',
             hfMirrorSaving: false,
+            hfTokenInput: '',
 
             // Update check state
             updateAvailable: false,
@@ -520,7 +521,6 @@
 
             // HF Downloader state
             hfRepoId: '',
-            hfToken: '',
             hfDownloading: false,
             hfTasks: [],
             hfModels: [],
@@ -658,12 +658,10 @@
             oqeStrictImatrix: false,
 
             // oQ Uploader state
-            uploadHfToken: localStorage.getItem('omlx-hf-upload-token') || '',
             uploadHfUsername: '',
             uploadHfOrgs: [],
             uploadHfNamespace: '',
             uploadTokenValidated: false,
-            uploadTokenValidating: false,
             uploadOqModels: [],
             uploadAllModels: [],
             uploadOqModelsLoaded: false,
@@ -832,6 +830,7 @@
                 // Apply theme
                 this.applyTheme();
                 this.applyTabStateFromUrl();
+                localStorage.removeItem('omlx-hf-upload-token');
 
                 await Promise.all([
                     this.loadGlobalSettings(),
@@ -944,6 +943,9 @@
                     }
                     if (this.modelsTab === 'quantizer') {
                         loads.push(this.loadOQModels());
+                    }
+                    if (this.modelsTab === 'uploader' && !this.uploadTokenValidated) {
+                        loads.push(this.validateUploadToken());
                     }
                     if (this.msInitialized && this.msAvailable) {
                         loads.push(this.loadMSTasks());
@@ -1203,6 +1205,7 @@
                     this.loadOQModels();
                 }
                 if (tab === 'uploader') {
+                    if (!this.uploadTokenValidated) this.validateUploadToken();
                     if (!this.uploadOqModelsLoaded) this.loadUploadOqModels();
                     this.loadUploadTasks();
                 }
@@ -4926,7 +4929,7 @@
                     const response = await fetch('/admin/api/hf/download', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ repo_id: repoId, hf_token: this.hfToken }),
+                        body: JSON.stringify({ repo_id: repoId }),
                     });
                     const data = await response.json().catch(() => ({}));
                     if (!response.ok) {
@@ -8236,6 +8239,28 @@
                 this.showHfMirrorModal = true;
             },
 
+            async saveHfToken(token) {
+                try {
+                    const response = await fetch('/admin/api/global-settings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ hf_token: token }),
+                    });
+                    if (response.ok) {
+                        this.globalSettings.huggingface.token_set = !!token;
+                        this.hfTokenInput = '';
+                        this.uploadTokenValidated = false;
+                    } else if (response.status === 401) {
+                        window.location.href = '/admin';
+                    } else {
+                        const data = await response.json();
+                        alert(this.formatApiError(data.detail) || window.t('js.error.save_failed'));
+                    }
+                } catch (err) {
+                    console.error('Failed to save HF token:', err);
+                }
+            },
+
             async saveHfMirrorEndpoint() {
                 this.hfMirrorSaving = true;
                 try {
@@ -8316,7 +8341,6 @@
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             repo_id: repoId,
-                            hf_token: this.hfToken,
                             files,
                         }),
                         signal: controller.signal,
@@ -8411,7 +8435,7 @@
                     const response = await fetch('/admin/api/hf/updates', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ repo_ids: this.hfUpdateRepoIds, hf_token: this.hfToken }),
+                        body: JSON.stringify({ repo_ids: this.hfUpdateRepoIds }),
                     });
                     if (response.status === 401) {
                         window.location.href = '/admin';
@@ -8464,8 +8488,6 @@
                 try {
                     const response = await fetch(`/admin/api/hf/retry/${taskId}`, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ hf_token: this.hfToken || '' }),
                     });
                     if (response.ok) {
                         await this.loadHFTasks();
@@ -8859,14 +8881,12 @@
             // =================================================================
 
             async validateUploadToken() {
-                if (!this.uploadHfToken || this.uploadTokenValidating) return;
-                this.uploadTokenValidating = true;
                 this.uploadError = '';
                 try {
                     const response = await fetch('/admin/api/upload/validate-token', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ hf_token: this.uploadHfToken }),
+                        body: '{}',
                     });
                     const data = await response.json().catch(() => ({}));
                     if (response.ok) {
@@ -8874,7 +8894,6 @@
                         this.uploadHfOrgs = data.orgs || [];
                         this.uploadHfNamespace = this.uploadHfUsername;
                         this.uploadTokenValidated = true;
-                        localStorage.setItem('omlx-hf-upload-token', this.uploadHfToken);
                         this.loadUploadOqModels();
                     } else {
                         this.uploadError = data.detail || window.t('models.uploader.invalid_token');
@@ -8882,8 +8901,6 @@
                     }
                 } catch (err) {
                     this.uploadError = window.t('js.error.connection_error');
-                } finally {
-                    this.uploadTokenValidating = false;
                 }
             },
 
@@ -8924,7 +8941,6 @@
                         body: JSON.stringify({
                             model_path: this.uploadModalModelPath,
                             repo_id: this.uploadModalRepoId,
-                            hf_token: this.uploadHfToken,
                             readme_source_path: this.uploadReadmeSource,
                             auto_readme: this.uploadAutoReadme,
                             redownload_notice: this.uploadRedownloadNotice && this.uploadReadmeSource === '',
@@ -9552,8 +9568,7 @@
                 };
                 try {
                     const params = new URLSearchParams({ repo_id: repoId });
-                    const headers = this.hfToken ? { 'X-HF-Token': this.hfToken } : {};
-                    const response = await fetch(`/admin/api/hf/model-info?${params}`, { headers, signal: controller.signal });
+                    const response = await fetch(`/admin/api/hf/model-info?${params}`, { signal: controller.signal });
                     if (response.ok) {
                         this.hfModelDetail = await response.json();
                         this.resetHfSelection();
