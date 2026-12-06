@@ -104,16 +104,23 @@ def apply_batched_decode_qmm_patch() -> bool:
             # Kernel build and launch errors surface at eval time.
             try:
                 mx.eval(y)
-            except Exception:
-                logger.warning(
-                    "Batched decode %s kernel failed for %s; using stock qmm",
-                    route,
-                    key[1:],
-                    exc_info=True,
-                )
-                _CHECKED[key] = False
-                return orig_call(self, x)
-            _CHECKED[key] = True
+            except Exception as exc:
+                if "function transformations" in str(exc):
+                    # mx.eval is illegal inside mx.compile/vmap; the
+                    # enclosing transform evaluates y with the outer
+                    # graph, so a broken kernel still fails loudly.
+                    _CHECKED[key] = True
+                else:
+                    logger.warning(
+                        "Batched decode %s kernel failed for %s; using stock qmm",
+                        route,
+                        key[1:],
+                        exc_info=True,
+                    )
+                    _CHECKED[key] = False
+                    return orig_call(self, x)
+            else:
+                _CHECKED[key] = True
         if hasattr(self, "bias"):
             y = y + self.bias
         if not _ENGAGED_LOGGED:
