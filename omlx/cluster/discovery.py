@@ -1218,7 +1218,7 @@ class DiscoveryService:
                     # log and burns CPU. Back off to at most one rebuild
                     # per 60s; the first success resets the schedule.
                     now_mono = time.monotonic()
-                    backoff = min(2.0**self._consecutive_socket_resets, 60.0)
+                    backoff = min(2.0 ** min(self._consecutive_socket_resets, 6), 60.0)
                     if now_mono - self._last_socket_reset_at < backoff:
                         self._stop.wait(1.0)
                         continue
