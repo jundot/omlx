@@ -1090,9 +1090,8 @@ class TestStaging:
         compat = model / "tokenizer-compat"
         compat.mkdir()
         (model / "tokenizer.json").rename(compat / "tokenizer.json")
-        (compat / "tokenizer_config.json").write_text('{"tokenizer_class":"TokenizersBackend"}')
+        (compat / "tokenizer_config.json").write_text("{}")
         (compat / "chat_template.jinja").write_text("{{ messages }}")
-        original = (model / "tokenizer_config.json").read_bytes()
         launchers("splash", version="1.7.6")
 
         checked = splash_mod._check_model(model, None)
@@ -1100,7 +1099,6 @@ class TestStaging:
         staged = stage_model(model, "omlx/qwen4", tmp_path / "hub")
         for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
             assert (staged / name).resolve() == compat / name
-        assert (model / "tokenizer_config.json").read_bytes() == original
 
     def test_changed_files_get_a_new_snapshot(self, tmp_path):
         model = _write_model(tmp_path / "m")

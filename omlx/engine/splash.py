@@ -987,7 +987,6 @@ def stage_model(model_path: Path, repo_id: str, hub_dir: Path) -> Path:
             link.symlink_to(path.resolve())
         for name, source in additions.items():
             entry = partial / name
-            # Replace the snapshot link without changing its source.
             entry.unlink(missing_ok=True)
             if isinstance(source, bytes):
                 entry.write_bytes(source)
