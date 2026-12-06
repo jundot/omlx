@@ -9,6 +9,7 @@ import gc
 import importlib.util
 import json
 import sys
+import threading
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -35,7 +36,7 @@ from omlx.patches.mlx_lm_mtp import (
     fused_batch,
     qwen35_model,
 )
-from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
+from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy, ParkMemory
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
@@ -4113,8 +4114,8 @@ def test_block_drafter_depth_controller_narrows_verify_window(adaptive, rows):
         # The singleton controller's warmup sweep measures every depth.
         assert widths[:7] == [8, 7, 6, 5, 4, 3, 2]
     else:
-        # The cohort policy measures each depth three times, deepest first.
-        assert widths[:6] == [8, 8, 8, 7, 7, 7]
+        # Deep multi-row cohorts probe mid (depth 3) then low (depth 1) three times.
+        assert widths[:6] == [4, 4, 4, 2, 2, 2]
 
 
 def test_block_drafter_clips_sampled_draft_distributions():
@@ -7194,3 +7195,343 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     actual, _ = generate(model, prompts, limits)
     assert fired
     assert actual == expected
+
+
+def test_batch_policy_shrink_inherits_surviving_uid_acceptance_without_finished_stream():
+    parent = BatchPolicy((0, 1, 2, 3), 4)
+    for cost in [100, 50, 10, 10, 10]:
+        parent.observe_standard(cost)
+    for step in range(40):
+        low = 1 if step % 4 == 0 else 0
+        parent.observe_mtp(4, [low, low, 4, low], 12.0, stable=True)
+    assert parent.acceptance[0] > 0.4
+
+    child = BatchPolicy((0, 1, 3), 4)
+    assert child.inherit_acceptance(parent) is True
+    assert abs(child.acceptance[0] - 0.25) < 0.08
+    assert child.acceptance[0] < 0.35
+    assert all(count <= 8 for count in child.reached)
+
+    wider = BatchPolicy((0, 1, 3), 6)
+    assert wider.inherit_acceptance(parent) is True
+    assert abs(wider.acceptance[0] - child.acceptance[0]) < 1e-12
+    assert all(abs(v - 0.8) < 1e-12 for v in wider.acceptance[4:])
+    assert wider.reached[4:] == [0, 0]
+
+    disjoint = BatchPolicy((10, 11), 4)
+    assert disjoint.inherit_acceptance(parent) is False
+    assert disjoint.acceptance == [0.8] * 4
+
+    fixed_child = BatchPolicy((0, 1, 3), 4, fixed=True)
+    assert fixed_child.inherit_acceptance(parent) is False
+    assert fixed_child.acceptance == [0.8] * 4
+
+    fixed_parent = BatchPolicy((0, 1, 2, 3), 4, fixed=True)
+    fixed_parent.observe_mtp(4, [0, 0, 4, 0], 12.0, stable=True)
+    from_fixed = BatchPolicy((0, 1, 3), 4)
+    assert from_fixed.inherit_acceptance(fixed_parent) is False
+    assert from_fixed.acceptance == [0.8] * 4
+
+    parent.park()
+    from_parked = BatchPolicy((0, 1, 3), 4)
+    assert from_parked.inherit_acceptance(parent) is False
+    assert from_parked.acceptance == [0.8] * 4
+
+
+def test_inherit_acceptance_excludes_unreached_prior_at_deeper_positions():
+    parent = BatchPolicy((0, 1, 2, 3), 7)
+    for _ in range(40):
+        parent.observe_mtp(7, [0, 0, 1, 7], None, stable=True)
+
+    child = BatchPolicy((0, 1, 2), 7)
+    assert child.inherit_acceptance(parent) is True
+    # Streams 0 and 1 never reached position 1; only stream 2 measured it.
+    assert child.acceptance[1] < 0.05
+
+
+def test_park_memory_reuses_fresh_per_batch_costs_and_evicts_on_ttl_or_park():
+    def _calibrated_depth_policy(rows, depth=3):
+        policy = calibrated(batch=rows, depth=depth)
+        for _ in range(depth * 3):
+            cur = policy.cur
+            policy.observe_mtp(cur, [cur] * rows, 10.0 + cur * 2.0, stable=True)
+        return policy
+
+    memory = ParkMemory()
+    for rows in (2, 3, 4):
+        memory.retired(_calibrated_depth_policy(rows))
+
+    fixed_b3 = BatchPolicy(range(3), 3, fixed=True)
+    memory.seed(fixed_b3)
+    assert fixed_b3.costs == {}
+    assert list(fixed_b3.standard) == []
+
+    for _ in range(256):
+        memory.tick()
+    fresh_b3 = BatchPolicy(range(3), 3)
+    memory.seed(fresh_b3)
+    assert not fresh_b3.needs_standard()
+    assert fresh_b3.standard_warmup == 0
+    assert list(fresh_b3.standard) == [10, 10, 10]
+    for d in (1, 2, 3):
+        assert len(fresh_b3.costs[d]) == 2
+        assert fresh_b3.last_seen[d] == 0.0
+    # Two seeded samples per depth still require one live confirmation cycle each.
+    for _ in range(2):
+        cur = fresh_b3.cur
+        fresh_b3.observe_mtp(cur, [cur] * 3, 10.0 + cur * 2.0, stable=True)
+        assert fresh_b3.decisions == 0
+    cur = fresh_b3.cur
+    fresh_b3.observe_mtp(cur, [cur] * 3, 10.0 + cur * 2.0, stable=True)
+    assert fresh_b3.decisions == 1
+
+    memory.tick()
+    stale_b3 = BatchPolicy(range(3), 3)
+    memory.seed(stale_b3)
+    assert stale_b3.needs_standard()
+    assert stale_b3.costs == {}
+
+    for rows in (2, 3, 4):
+        memory.retired(_calibrated_depth_policy(rows))
+    lost_b3 = BatchPolicy(range(3), 3)
+    lost_b3.park()
+    memory.parked(lost_b3)
+    for _ in range(128):
+        memory.tick()
+
+    after_b3 = BatchPolicy(range(3), 3)
+    memory.seed(after_b3)
+    assert after_b3.remaining == 0
+    assert after_b3.needs_standard()
+    assert after_b3.costs == {}
+
+    after_b4 = BatchPolicy(range(4), 3)
+    memory.seed(after_b4)
+    assert after_b4.remaining == 0
+    assert after_b4.needs_standard()
+    assert after_b4.costs == {}
+
+    after_b2 = BatchPolicy(range(2), 3)
+    memory.seed(after_b2)
+    assert not after_b2.needs_standard()
+    assert all(len(after_b2.costs[d]) == 2 for d in (1, 2, 3))
+
+
+def test_park_memory_seeded_standard_cost_does_not_renew_ttl():
+    memory = ParkMemory()
+    memory.retired(calibrated(batch=3, depth=3))
+    for _ in range(200):
+        memory.tick()
+
+    seeded = BatchPolicy(range(3), 3)
+    memory.seed(seeded)
+    assert not seeded.needs_standard()
+    memory.retired(seeded)
+
+    for _ in range(60):
+        memory.tick()
+    stale = BatchPolicy(range(3), 3)
+    memory.seed(stale)
+    assert stale.needs_standard()
+
+
+def test_park_memory_retired_does_not_resurrect_costs_under_active_park():
+    memory = ParkMemory()
+    p4 = calibrated(batch=4, depth=3)
+    for _ in range(3):
+        p4.observe_mtp(1, [1] * 4, 11.0, stable=True)
+    assert len(p4.costs[1]) == 3
+
+    p3 = calibrated(batch=3, depth=3)
+    p3.park()
+    memory.parked(p3)
+
+    memory.retired(p4)
+    memory.retired(p3)
+    for _ in range(128):
+        memory.tick()
+
+    after_b4 = BatchPolicy(range(4), 3)
+    memory.seed(after_b4)
+    assert after_b4.remaining == 0
+    assert after_b4.needs_standard()
+    assert after_b4.costs == {}
+
+    after_b3 = BatchPolicy(range(3), 3)
+    memory.seed(after_b3)
+    assert after_b3.remaining == 0
+    assert after_b3.needs_standard()
+    assert after_b3.costs == {}
+
+
+def test_batch_policy_for_next_handoff_preserves_acceptance_and_park_memory():
+    class _MockMtpModel:
+        def __init__(self, *, depth, fixed):
+            self._omlx_mtp_chain = True
+            self._omlx_mtp_depth = depth
+            self._omlx_mtp_depth_fixed = fixed
+
+    model = _MockMtpModel(depth=3, fixed=False)
+    gen_batch = SimpleNamespace(model=model, uids=[0, 1, 2, 3])
+    p4 = bg._batch_policy_for_next(gen_batch)
+    for cost in [100, 50, 10, 10, 10]:
+        p4.observe_standard(cost)
+    for step in range(40):
+        low = 1 if step % 4 == 0 else 0
+        p4.observe_mtp(p4.cur, [low, low, p4.cur, low], 12.0, stable=True)
+
+    gen_batch.uids = [0, 1, 3]
+    p3 = bg._batch_policy_for_next(gen_batch)
+    assert p3 is not p4
+    assert abs(p3.acceptance[0] - 0.25) < 0.08
+    assert p3.needs_standard()
+    for cost in [100, 50, 10, 10, 10]:
+        p3.observe_standard(cost)
+    for _ in range(9):
+        cur = p3.cur
+        p3.observe_mtp(cur, [0, 0, 0], 11.0 + cur, stable=True)
+
+    gen_batch.uids = [0, 1]
+    p2 = bg._batch_policy_for_next(gen_batch)
+    assert abs(p2.acceptance[0] - p3.acceptance[0]) < 0.05
+
+    gen_batch.uids = [4, 5, 6]
+    p3_repeat = bg._batch_policy_for_next(gen_batch)
+    assert not p3_repeat.needs_standard()
+    assert all(len(p3_repeat.costs[d]) == 2 for d in (1, 2, 3))
+    assert p3_repeat.acceptance == [0.8, 0.8, 0.8]
+
+    fixed_model = _MockMtpModel(depth=3, fixed=True)
+    fixed_batch = SimpleNamespace(model=fixed_model, uids=[0, 1, 2, 3])
+    fp4 = bg._batch_policy_for_next(fixed_batch)
+    for _ in range(20):
+        fp4.observe_mtp(3, [0, 0, 3, 0], 12.0, stable=True)
+    fixed_batch.uids = [0, 1, 3]
+    fp3 = bg._batch_policy_for_next(fixed_batch)
+    assert fp3.fixed is True
+    assert not fp3.needs_standard()
+    assert fp3.costs == {}
+    assert fp3.acceptance == [0.8, 0.8, 0.8]
+
+
+def test_park_memory_concurrent_seed_and_retire_is_thread_safe():
+    memory = ParkMemory()
+    barrier = threading.Barrier(4)
+    errors = []
+    seeded_hits = [0] * 4
+
+    def worker(worker_id):
+        try:
+            barrier.wait()
+            for step in range(200):
+                rows = 2 + (worker_id + step) % 3
+                memory.tick()
+                policy = BatchPolicy(range(rows), 3)
+                memory.seed(policy)
+                if not policy.needs_standard() and policy.costs:
+                    seeded_hits[worker_id] += 1
+                if step % 17 == 0 and not policy.remaining:
+                    policy.park()
+                    memory.parked(policy)
+                else:
+                    if not policy.remaining:
+                        if policy.needs_standard():
+                            for cost in (100.0, 50.0, 10.0, 10.0, 10.0):
+                                policy.observe_standard(cost)
+                        for _ in range(9):
+                            cur = policy.cur
+                            policy.observe_mtp(cur, [cur] * rows, 12.0, stable=True)
+                    memory.retired(policy)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not errors
+    assert memory.clock == 800
+    assert sum(seeded_hits) > 0
+
+
+def test_deep_batch_policy_starts_at_midpoint_and_parks_without_probing_max_depth():
+    policy = calibrated(batch=8, depth=7)
+    assert policy.cur == 3
+    seen = []
+    # score(0)=0.8, 0.9*score(0)=0.72; score(3)=0.533 > score(1)=0.400, both < 0.72.
+    costs = {3: 60.0, 1: 40.0}
+    for _ in range(12):
+        cur = policy.cur
+        seen.append(cur)
+        policy.observe_mtp(cur, [cur] * 8, costs.get(cur, 80.0), stable=True)
+        if policy.should_park():
+            break
+    assert policy.should_park()
+    assert len(seen) <= 12
+    assert seen[:6] == [3, 3, 3, 1, 1, 1]
+    assert all(d not in (5, 6, 7) for d in seen)
+
+    # When mid beats _CLEAR_LOSS but loses to low, high must still be skipped.
+    low_wins = calibrated(batch=4, depth=7)
+    assert low_wins.cur == 3
+    seen_low = []
+    # score(0)=0.4, 0.9*score(0)=0.36; score(3)=0.457 >= 0.36, score(1)=0.571 > score(3).
+    low_costs = {3: 35.0, 1: 14.0, 2: 20.0}
+    for _ in range(10):
+        cur = low_wins.cur
+        seen_low.append(cur)
+        low_wins.observe_mtp(cur, [cur] * 4, low_costs.get(cur, 50.0), stable=True)
+    assert seen_low[:6] == [3, 3, 3, 1, 1, 1]
+    assert all(d not in (5, 6, 7) for d in seen_low)
+    assert low_wins.cur == 1
+    assert not low_wins.should_park()
+
+
+def test_deep_batch_policy_climbs_when_high_depth_wins():
+    policy = calibrated(batch=2, depth=7)
+    assert policy.cur == 3
+    seen = []
+    for _ in range(9):
+        cur = policy.cur
+        seen.append(cur)
+        policy.observe_mtp(cur, [cur] * 2, 12.0, stable=True)
+    assert seen == [3, 3, 3, 1, 1, 1, 5, 5, 5]
+    assert policy.cur == 5
+    for _ in range(250):
+        cur = policy.cur
+        seen.append(cur)
+        policy.observe_mtp(cur, [cur] * 2, 12.0, stable=True)
+    assert 6 in seen
+    assert 7 in seen
+    assert policy.cur == 7
+    assert not policy.should_park()
+
+
+def test_deep_batch_policy_keeps_fixed_and_shallow_depth_behavior():
+    assert BatchPolicy(range(4), 7, fixed=True).cur == 7
+    assert BatchPolicy([0], 7).cur == 7
+
+    shallow = calibrated(batch=4, depth=3)
+    assert shallow.cur == 3
+    seen = []
+    for _ in range(9):
+        cur = shallow.cur
+        seen.append(cur)
+        shallow.observe_mtp(cur, [cur] * 4, 12.0, stable=True)
+    assert seen == [3, 3, 3, 2, 2, 2, 1, 1, 1]
+
+    deep = calibrated(batch=4, depth=7)
+    deep.park()
+    for _ in range(128):
+        deep.observe_standard(10.0)
+    assert deep.remaining == 0
+    assert deep.cur == 3
+
+    small = calibrated(batch=4, depth=2)
+    small.park()
+    for _ in range(128):
+        small.observe_standard(10.0)
+    assert small.remaining == 0
+    assert small.cur == 2
