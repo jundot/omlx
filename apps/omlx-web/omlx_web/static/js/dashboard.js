@@ -182,6 +182,7 @@
             globalSettings: {
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
+                tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
@@ -404,6 +405,7 @@
                 avg_prefill_tps: 0.0,
                 avg_generation_tps: 0.0,
                 total_requests: 0,
+                scheme: 'http',
                 host: '127.0.0.1',
                 port: 8000,
                 api_key_set: false,
@@ -1331,6 +1333,7 @@
                             ...this.globalSettings,
                             ...data,
                             server: { ...this.globalSettings.server, ...data.server },
+                            tls: { ...this.globalSettings.tls, ...data.tls },
                             model: { ...this.globalSettings.model, ...data.model, model_dirs: modelDirs },
                             memory: { ...this.globalSettings.memory, ...data.memory },
                             scheduler: { ...this.globalSettings.scheduler, ...data.scheduler },
@@ -1502,6 +1505,10 @@
                             gpu_keep_warm_idle_window: this.globalSettings.server.gpu_keep_warm_idle_window,
                             distributed_inference_enabled: this.globalSettings.server.distributed_inference_enabled,
                             max_audio_upload_size: this.globalSettings.server.max_audio_upload_size,
+                            tls_enabled: this.globalSettings.tls.enabled,
+                            tls_port: this.globalSettings.tls.port,
+                            tls_cert_file: this.globalSettings.tls.cert_file,
+                            tls_key_file: this.globalSettings.tls.key_file,
                             model_dirs: this.globalSettings.model.model_dirs.filter(d => d.trim()),
                             model_fallback: this.globalSettings.model.model_fallback,
                             hide_helper_models: this.globalSettings.model.hide_helper_models,
@@ -4357,7 +4364,7 @@
                 const sonnetModel = this.globalSettings.claude_code.sonnet_model || 'select-a-model';
                 const haikuModel = this.globalSettings.claude_code.haiku_model || 'select-a-model';
                 const parts = [];
-                parts.push(this.shellEnvAssign('ANTHROPIC_BASE_URL', `http://${this.displayHost}:${port}`));
+                parts.push(this.shellEnvAssign('ANTHROPIC_BASE_URL', `${this.stats.scheme}://${this.displayHost}:${port}`));
                 if (authToken) {
                     parts.push(this.shellEnvAssign('ANTHROPIC_AUTH_TOKEN', authToken));
                 }
