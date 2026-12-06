@@ -27,6 +27,7 @@ except ImportError:
     HAS_MLX = False
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
+from ..model_settings import is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
 
@@ -351,7 +352,8 @@ class OQManager:
                 Qwen3.5/3.6 mtp.* head (same-geometry, same-tokenizer
                 pairs only). Validated at submission.
             preserve_ngram_table: Keep DeepSeek V4.1 Engram tables in their
-                original FP8 storage instead of 4-bit affine.
+                original FP8 storage, or a Qwen4 checkpoint's n-gram PLE
+                table at checkpoint precision, instead of quantizing them.
 
         Returns:
             The created QuantTask.
@@ -386,10 +388,12 @@ class OQManager:
             config = json.load(f)
         if config.get("model_type") == "deepseek_v41":
             _validate_v41_oq_settings(oq_level, dtype, group_size)
-        elif preserve_ngram_table:
+        elif preserve_ngram_table and not is_qwen4_exp_model_type(
+            config.get("model_type")
+        ):
             raise ValueError(
                 "Keeping the original Engram tables is only available for "
-                "DeepSeek V4.1"
+                "DeepSeek V4.1 and Qwen4 models"
             )
         _validate_oq_dtype_for_model(config, dtype)
 

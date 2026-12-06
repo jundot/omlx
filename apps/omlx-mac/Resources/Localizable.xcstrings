@@ -27261,6 +27261,30 @@
         }
       }
     },
+    "quant.advanced.preserve_ngram_qwen4.label" : {
+      "comment" : "Toggle row label: keep the Qwen4 n-gram PLE table at full precision",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep original PLE table"
+          }
+        }
+      }
+    },
+    "quant.advanced.preserve_ngram_qwen4.sub" : {
+      "comment" : "Toggle row sublabel: effect of keeping the Qwen4 PLE table",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep the n-gram PLE table at full precision, read from SSD on demand (larger on disk)"
+          }
+        }
+      }
+    },
     "quant.advanced.text_only.label" : {
       "comment" : "Toggle row label: drop vision encoder weights when quantizing a VLM",
       "extractionState" : "manual",

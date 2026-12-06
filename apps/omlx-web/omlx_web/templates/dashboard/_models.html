@@ -1556,11 +1556,13 @@
                                                       class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                             </button>
                                         </div>
-                                        <!-- Keep the original DeepSeek V4.1 Engram tables (-ngram) -->
-                                        <div x-show="oqSelectedModelType() === 'deepseek_v41'" x-cloak class="flex items-center justify-between">
+                                        <!-- Keep the original DeepSeek V4.1 Engram / Qwen4 PLE tables (-ngram) -->
+                                        <div x-show="oqSelectedModelHasNgramTable()" x-cloak class="flex items-center justify-between">
                                             <div class="flex-1 min-w-0 pr-3">
-                                                <span class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram') }}</span>
-                                                <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_help') }}</p>
+                                                <span x-show="oqSelectedModelType() === 'deepseek_v41'" class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram') }}</span>
+                                                <p x-show="oqSelectedModelType() === 'deepseek_v41'" class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_help') }}</p>
+                                                <span x-show="oqSelectedModelType() !== 'deepseek_v41'" class="text-sm text-neutral-600">{{ t('models.oq.preserve_ngram_qwen4') }}</span>
+                                                <p x-show="oqSelectedModelType() !== 'deepseek_v41'" class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.preserve_ngram_qwen4_help') }}</p>
                                             </div>
                                             <button type="button"
                                                     role="switch"

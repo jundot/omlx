@@ -5544,6 +5544,23 @@ class TestEstimateBpwHeaderOnly:
             with_mtp["output_size_bytes"] - without["output_size_bytes"] == 64 * 64 * 2
         )
 
+    def test_preserve_ngram_table_prices_ple_shard_at_source_bytes(
+        self, tmp_path, monkeypatch
+    ):
+        config = {"model_type": "qwen4_moe", "num_hidden_layers": 2}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        shard_bytes = 128 * 32 * 2
+        tensors = {
+            "model.language_model.layers.1.ple.ple_embedding."
+            "ngram_embedding.shard_0.weight": (bytes(shard_bytes), [128, 32], "BF16"),
+        }
+        _write_safetensors(str(tmp_path / "model.safetensors"), tensors)
+        monkeypatch.setattr("omlx.oq._build_model_sanitizer", lambda *a, **kw: None)
+        kept = estimate_bpw_and_size(str(tmp_path), 4, preserve_ngram_table=True)
+        quantized = estimate_bpw_and_size(str(tmp_path), 4)
+        assert kept["output_size_bytes"] == shard_bytes
+        assert quantized["output_size_bytes"] < shard_bytes
+
     @pytest.mark.parametrize(
         "draft",
         [

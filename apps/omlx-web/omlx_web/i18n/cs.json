@@ -443,6 +443,8 @@
   "models.oq.preserve_mtp_help": "Zachová tensory mtp.* a konfigurační pole ve výsledném modelu, aby po kvantizaci fungoval přepínač Lightning MTP. Název výstupu dostane příponu -mtp.",
   "models.oq.preserve_ngram": "Keep original Engram tables",
   "models.oq.preserve_ngram_help": "Copy the Engram tables in their original FP8 storage instead of quantizing them to 4 bits. The output takes more disk space, but memory use stays the same with SSD N-gram Offload. Output name gets a -ngram suffix.",
+  "models.oq.preserve_ngram_qwen4": "Zachovat původní tabulku PLE",
+  "models.oq.preserve_ngram_qwen4_help": "Zkopírujte tabulku n-gramů PLE v její původní přesnosti namísto její kvantizace. Tabulka zůstává na disku SSD a je načítána na vyžádání; výsledný soubor tak zabírá více místa na disku, ale vyhledávání n-gramů zůstává přesné. K názvu výstupního souboru je přidána přípona „-ngram“.",
   "models.oq.preserve_mtp_unavailable": "Zdrojový model nemá hlavy MTP.",
   "models.oq.bundled_dspark": "Bundled DSpark drafter",
   "models.oq.bundled_dspark_help": "Automatically preserved during quantization.",

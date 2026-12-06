@@ -92,8 +92,25 @@ final class QuantizationScreenVM {
     }
 
     var selectedHasEngram: Bool {
+        Self.ngramTableModelTypes.contains(selectedModelTypeNormalized)
+    }
+
+    /// Toggle wording differs: V4.1 keeps FP8 Engram tables, Qwen4 its PLE table.
+    var selectedEngramIsV41: Bool {
         models.first(where: { $0.path == selectedModelPath })?.modelType == "deepseek_v41"
     }
+
+    private var selectedModelTypeNormalized: String {
+        let raw = models.first(where: { $0.path == selectedModelPath })?.modelType ?? ""
+        let normalized = raw.lowercased().replacingOccurrences(of: "-", with: "_")
+        return normalized.hasSuffix("_text")
+            ? String(normalized.dropLast("_text".count))
+            : normalized
+    }
+
+    private static let ngramTableModelTypes: Set<String> = [
+        "deepseek_v41", "qwen4_exp", "qwen4_moe",
+    ]
 
     /// Estimate strip — memory pill. Mirrors `oqEstimatedMemory` in JS:
     /// if a sensitivity model is picked memory ≈ sens.size × 1.5 + 5 GB,

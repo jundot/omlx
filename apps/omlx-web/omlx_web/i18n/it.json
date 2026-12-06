@@ -443,6 +443,8 @@
   "models.oq.preserve_mtp_help": "Mantiene i tensori mtp.* e i campi di configurazione nel modello di output, così l'interruttore Lightning MTP funziona dopo la quantizzazione. Al nome di output viene aggiunto il suffisso -mtp.",
   "models.oq.preserve_ngram": "Mantieni le tabelle Engram originali",
   "models.oq.preserve_ngram_help": "Copia le tabelle Engram nel loro formato FP8 originale invece di quantizzarle a 4 bit. L'output occupa più spazio su disco, ma l'uso della memoria resta lo stesso con SSD N-gram Offload. Al nome di output viene aggiunto il suffisso -ngram.",
+  "models.oq.preserve_ngram_qwen4": "Mantieni la tabella PLE originale",
+  "models.oq.preserve_ngram_qwen4_help": "Copia la tabella PLE degli n-grammi mantenendo la precisione originale, anziché quantizzarla. La tabella rimane su SSD e viene letta su richiesta; di conseguenza, l'output occupa più spazio su disco, ma le ricerche di n-grammi rimangono esatte. Al nome dell'output viene aggiunto il suffisso -ngram.",
   "models.oq.preserve_mtp_unavailable": "Il modello sorgente non ha head MTP.",
   "models.oq.bundled_dspark": "Bundled DSpark drafter",
   "models.oq.bundled_dspark_help": "Automatically preserved during quantization.",
