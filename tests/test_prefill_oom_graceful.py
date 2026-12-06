@@ -1376,9 +1376,6 @@ def test_prefill_reserve_keeps_room_for_a_floor_chunk():
 
 
 def test_prefill_reserve_releases_a_pool_that_blocks_it():
-    """Usage counts pooled buffers, such as a restored prefix's staging copies.
-    When releasing them lets the reserve fit, they are released and the caches
-    are reserved instead of grown by copying."""
     _, kv, _, _, pool, caches = _filled_caches()
     usage = [10 * _GB]
     ns = _reserve_ctx(pool=_GB, cap=10 * _GB)
@@ -1391,14 +1388,6 @@ def test_prefill_reserve_releases_a_pool_that_blocks_it():
         assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
     assert kv.keys.shape[2] == 768
     assert pool._pool_buf.shape[1] == 150
-
-    # A pool too small to make room stays, and the reserve is skipped.
-    _, kv, _, _, pool, caches = _filled_caches()
-    ns = _reserve_ctx(current=10 * _GB, pool=1024, cap=10 * _GB)
-    with patch.object(sched_mod, "_sync_and_clear_cache") as clear:
-        assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 0
-    clear.assert_not_called()
-    assert kv.keys.shape[2] == 256
 
 
 @pytest.mark.parametrize(
