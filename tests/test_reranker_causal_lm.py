@@ -10,6 +10,7 @@ from safetensors.numpy import save_file
 
 try:
     import mlx.core as mx
+    import mlx.nn as nn
 
     HAS_MLX = True
 except ImportError:
@@ -1362,7 +1363,7 @@ class TestCausalLMSharedPrefix:
             return {"input_ids": runs}
 
     @staticmethod
-    def _tiny_qwen3():
+    def _tiny_qwen3(tie_word_embeddings: bool = False):
         """A real Qwen3 CausalLM with tiny dimensions and random weights.
 
         Random weights are enough to exercise the genuine mlx-lm
@@ -1384,7 +1385,7 @@ class TestCausalLMSharedPrefix:
                 num_key_value_heads=2,
                 max_position_embeddings=512,
                 head_dim=8,
-                tie_word_embeddings=False,
+                tie_word_embeddings=tie_word_embeddings,
                 rope_theta=1_000_000.0,
             )
         )
@@ -1531,6 +1532,48 @@ class TestCausalLMSharedPrefix:
 
         assert (result.scores, result.indices, result.total_tokens) == ([], [], 0)
         assert model.runs == []
+
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    @pytest.mark.parametrize("tie_word_embeddings", [False, True])
+    def test_projects_only_last_position_and_clears_metal_cache(
+        self, tmp_path, tie_word_embeddings
+    ):
+        """Only the final hidden state is projected through the output head,
+        and transient Metal buffers are cleared after scoring."""
+        documents = ["a", "bbb", "ccccc", "ddddddd"]
+        model = self._tiny_qwen3(tie_word_embeddings=tie_word_embeddings)
+        runs = self._pair_runs(documents)
+        expected = self._per_document_scores(model, runs, 1, 0)
+
+        projected_lengths: list[int] = []
+        if tie_word_embeddings:
+            original_as_linear = model.model.embed_tokens.as_linear
+
+            def recording_as_linear(x):
+                projected_lengths.append(x.shape[1])
+                return original_as_linear(x)
+
+            model.model.embed_tokens.as_linear = recording_as_linear
+        else:
+            original_head = model.lm_head
+
+            class _RecordingHead(nn.Module):
+                def __call__(self, x):
+                    projected_lengths.append(x.shape[1])
+                    return original_head(x)
+
+            model.lm_head = _RecordingHead()
+
+        reranker = self._make_reranker(
+            tmp_path, model, self._PromptTokenizer(self._SHARED)
+        )
+        result = reranker._rerank_causal_lm("query", documents)
+
+        assert projected_lengths == [1] * len(documents)
+        assert [round(score, 4) for score in result.scores] == [
+            round(score, 4) for score in expected
+        ]
+        assert mx.get_cache_memory() == 0
 
 
 class TestCausalLMScorePrecision:
