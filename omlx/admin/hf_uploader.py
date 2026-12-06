@@ -20,6 +20,8 @@ from datetime import date
 from pathlib import Path
 from typing import Optional
 
+from huggingface_hub.errors import LocalTokenNotFoundError
+
 from ..model_discovery import (
     CLEF_HEAD_WEIGHTS,
     D3_READOUT_WEIGHTS,
@@ -430,11 +432,12 @@ class HFUploader:
         self._model_dirs = [Path(d) for d in model_dirs]
 
     @staticmethod
-    async def validate_token(token: str) -> dict:
+    async def validate_token(token: str | None) -> dict:
         """Validate a HuggingFace token and return user info.
 
         Args:
-            token: HuggingFace write-access token.
+            token: HuggingFace write-access token, or None to use the
+                stored token.
 
         Returns:
             Dict with 'username' and 'orgs' list.
@@ -447,6 +450,8 @@ class HFUploader:
         try:
             api = HfApi()
             info = await asyncio.to_thread(api.whoami, token=token)
+        except LocalTokenNotFoundError:
+            raise ValueError("No Hugging Face token is configured") from None
         except Exception as e:
             raise ValueError(f"Invalid token: {e}")
 
@@ -569,7 +574,7 @@ class HFUploader:
         self,
         model_path: str,
         repo_id: str,
-        token: str,
+        token: str | None,
         readme_source_path: str = "",
         auto_readme: bool = True,
         redownload_notice: bool = False,
@@ -580,7 +585,7 @@ class HFUploader:
         Args:
             model_path: Local path to the oQ model directory.
             repo_id: Target HuggingFace repository ID (e.g., 'user/model-oQ4').
-            token: HuggingFace write token.
+            token: HuggingFace write token, or None to use the stored token.
             readme_source_path: Optional path to model whose README.md to copy.
             auto_readme: If True and no readme_source_path, generate a basic README.
             private: If True, create a private repository.
@@ -701,7 +706,7 @@ class HFUploader:
     async def _run_upload(
         self,
         task_id: str,
-        token: str,
+        token: str | None,
         readme_source_path: str,
         auto_readme: bool,
         redownload_notice: bool,

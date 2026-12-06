@@ -20,6 +20,11 @@ import mlx.nn as nn
 import pytest
 from fastapi.testclient import TestClient
 from mlx.utils import tree_flatten
+from mlx_audio.stt.models.nemo.alignment import (
+    AlignedToken,
+    sentences_to_result,
+    tokens_to_sentences,
+)
 from mlx_audio.stt.models.qwen3_asr.config import ModelConfig
 from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Qwen3ASRModel
 
@@ -259,6 +264,29 @@ class TestSTTEngineLanguageForwarding:
         result = await engine.transcribe(str(audio_path))
 
         assert result["duration"] == pytest.approx(1.5)
+
+    @pytest.mark.asyncio
+    async def test_transcribe_reads_parakeet_sentences_as_segments(self, tmp_path):
+        tokens = [
+            AlignedToken(1, "hello", 0.0, 0.5),
+            AlignedToken(2, " world", 0.5, 0.5),
+        ]
+
+        class FakeModel:
+            def generate(self, audio_path, **kwargs):
+                return sentences_to_result(tokens_to_sentences(tokens))
+
+        audio_path = tmp_path / "sample.wav"
+        audio_path.write_bytes(TINY_WAV)
+        engine = STTEngine("parakeet")
+        engine._model = FakeModel()
+
+        result = await engine.transcribe(str(audio_path))
+
+        (segment,) = result["segments"]
+        assert segment["text"] == "hello world"
+        assert (segment["start"], segment["end"]) == (0.0, 1.0)
+        assert [token["text"] for token in segment["tokens"]] == ["hello", " world"]
 
 
 @pytest.fixture

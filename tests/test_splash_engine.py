@@ -692,9 +692,10 @@ def _qwen38_gguf(vocab: list[str]) -> dict:
 
 class TestGguf:
 
+    @pytest.mark.parametrize("projector", [False, True])
     @pytest.mark.parametrize("arch, layers", [("inkling2", 48), ("inkling2_loop", 24)])
     def test_inkling2_gguf_discovers_and_resolves(
-        self, tmp_path, launchers, write_gguf, arch, layers
+        self, tmp_path, launchers, write_gguf, arch, layers, projector
     ):
         vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
         metadata = {
@@ -718,6 +719,10 @@ class TestGguf:
         metadata.update({f"{arch}.{key}": value for key, value in fields.items()})
         metadata["general.architecture"] = arch
         source = write_gguf(tmp_path / "models" / "Inkling-2-Mini-Q4.gguf", metadata)
+        if projector:
+            write_gguf(
+                source.parent / "mmproj-BF16.gguf", {"general.architecture": "clip"}
+            )
         draft = _write_draft(tmp_path / "draft", INKLING2_TEXT, target_layers=48)
 
         models = discover_models(tmp_path / "models", tmp_path / "gguf")

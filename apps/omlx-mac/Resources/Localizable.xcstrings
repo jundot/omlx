@@ -30125,38 +30125,32 @@
         }
       }
     },
-    "quant.upload_modal.token.sub" : {
-      "comment" : "Row sublabel explaining where the HF token is stored",
+    "quant.upload_modal.token.set_in_settings" : {
+      "comment" : "Row sublabel explaining where the HF token is set",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wird im macOS-Schlüsselbund gespeichert. Benötigt Schreibzugriff auf Ihr Konto."
+            "value" : "In Einstellungen > Server festlegen. Benötigt Schreibzugriff auf Ihr Konto."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stored in macOS Keychain. Needs write access to your account."
+            "value" : "Set in Settings > Server. Needs write access to your account."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Salvato nel Portachiavi di macOS. Richiede l'accesso in scrittura al tuo account."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Хранится в macOS Keychain. Нужен доступ на запись в ваш аккаунт."
+            "value" : "Impostato in Impostazioni > Server. Richiede l'accesso in scrittura al tuo account."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "存储在 macOS 钥匙串中。需要对你账户的写入权限。"
+            "value" : "在“设置 > 服务器”中设置。需要对你账户的写入权限。"
           }
         }
       }
@@ -30508,42 +30502,6 @@
         }
       }
     },
-    "quant.upload.error.empty_token" : {
-      "comment" : "Validation error when the HF token field is empty before validation",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Token ist leer."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Token is empty"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Il token è vuoto"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Токен пуст"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "令牌为空"
-          }
-        }
-      }
-    },
     "quant.upload.error.remove_failed" : {
       "comment" : "Error when removing an upload task throws. Placeholder is the underlying error",
       "localizations" : {
@@ -30671,6 +30629,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "验证失败：%@"
+          }
+        }
+      }
+    },
+    "quant.upload.error.validate_hint" : {
+      "comment" : "Appended to the validation error to point at the screen where the HF token is set",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legen Sie das Hugging-Face-Token unter Einstellungen > Server fest."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set the Hugging Face token in Settings > Server."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Imposta il token Hugging Face in Impostazioni > Server."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在“设置 > 服务器”中设置 Hugging Face 令牌。"
           }
         }
       }
@@ -35226,6 +35214,126 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "从标准 Hugging Face Hub 缓存发现 MLX 兼容模型。"
+          }
+        }
+      }
+    },
+    "server.row.hf_token" : {
+      "comment" : "Row label for the write-only Hugging Face access token input",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hugging-Face-Token"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hugging Face token"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Token Hugging Face"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hugging Face 令牌"
+          }
+        }
+      }
+    },
+    "server.row.hf_token.sub" : {
+      "comment" : "Sublabel for the Hugging Face access token input",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird zum Herunterladen geschützter oder privater Modelle und zum Hochladen von Modellen verwendet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used to download gated or private models and to upload models."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usato per scaricare modelli con accesso limitato o privati e per caricare modelli."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于下载受限或私有模型，以及上传模型。"
+          }
+        }
+      }
+    },
+    "server.row.hf_token.saved" : {
+      "comment" : "Placeholder in the Hugging Face token input when a token is already stored",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gespeichert"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salvato"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保存"
+          }
+        }
+      }
+    },
+    "server.row.hf_token.clear" : {
+      "comment" : "Button that removes the stored Hugging Face token",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除"
           }
         }
       }

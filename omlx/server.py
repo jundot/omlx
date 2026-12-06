@@ -7101,7 +7101,8 @@ async def stream_chat_completion(
     if stream_content:
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
-            has_tool_calls=bool(last_output and last_output.tool_calls),
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
             if thinking_filter:
@@ -7724,7 +7725,8 @@ async def stream_anthropic_messages(
     # Flush remaining buffered content from thinking parser
     thinking_delta, content_delta = thinking_parser.finish(
         truncated=last_output is not None and last_output.finish_reason == "length",
-        has_tool_calls=bool(last_output and last_output.tool_calls),
+        has_tool_calls=bool(last_output and last_output.tool_calls)
+        or (thinking_filter is not None and thinking_filter.call_markup_seen),
     )
     if thinking_delta:
         if thinking_filter:
@@ -9736,7 +9738,8 @@ async def stream_responses_api(
     if stream_content:
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
-            has_tool_calls=bool(last_output and last_output.tool_calls),
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
             if thinking_filter:

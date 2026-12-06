@@ -868,6 +868,7 @@ class GlobalSettingsRequest(BaseModel):
 
     # HuggingFace settings
     hf_endpoint: str | None = None
+    hf_token: str | None = None
     hf_cache_enabled: bool | None = None
 
     # ModelScope settings
@@ -1022,7 +1023,7 @@ class HFUploadRequest(BaseModel):
 
     model_path: str
     repo_id: str
-    hf_token: str
+    hf_token: str = ""
     readme_source_path: str = ""
     auto_readme: bool = True
     redownload_notice: bool = False
@@ -1032,7 +1033,7 @@ class HFUploadRequest(BaseModel):
 class HFValidateTokenRequest(BaseModel):
     """Request model for validating a HuggingFace token."""
 
-    hf_token: str
+    hf_token: str = ""
 
 
 # =============================================================================
@@ -1456,7 +1457,9 @@ def _apply_log_level_runtime(level: str) -> None:
     logging.getLogger("uvicorn.access").setLevel(log_level)
 
 
-async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
+async def _apply_model_dirs_runtime(
+    model_dirs: list[str], *, writable: bool = True
+) -> tuple[bool, str]:
     """
     Apply model directories change at runtime by re-scanning models.
 
@@ -1484,9 +1487,13 @@ async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
         return False, "At least one model directory is required"
 
     primary_path = Path(model_dirs[0]).expanduser().resolve()
-    write_error = model_directory_write_error(primary_path, create=True)
-    if write_error is not None:
-        return False, write_error
+    dir_error = (
+        model_directory_write_error(primary_path, create=True)
+        if writable or not primary_path.exists()
+        else model_directory_access_error(primary_path)
+    )
+    if dir_error is not None:
+        return False, dir_error
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
@@ -1577,7 +1584,7 @@ async def _reload_models() -> tuple[bool, str]:
     model_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Unload all, re-discover, re-apply overrides
-    success, msg = await _apply_model_dirs_runtime(model_dirs)
+    success, msg = await _apply_model_dirs_runtime(model_dirs, writable=False)
     if not success:
         return False, msg
 
@@ -5268,6 +5275,7 @@ def _global_settings_response(global_settings):
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
+            "token_set": bool(global_settings.huggingface.token),
             "hf_cache_path": str(global_settings.get_hf_cache_dir()),
         },
         "modelscope": {
@@ -6055,13 +6063,25 @@ async def update_global_settings(
         logger.info(
             f"HuggingFace endpoint updated to: " f"{request.hf_endpoint or '(default)'}"
         )
+    if request.hf_token is not None:
+        global_settings.huggingface.token = request.hf_token
+        if request.hf_token:
+            os.environ["HF_TOKEN"] = request.hf_token
+        elif "HF_TOKEN" in os.environ:
+            del os.environ["HF_TOKEN"]
+        runtime_applied.append("hf_token")
+        logger.info(
+            "HuggingFace token %s", "set" if request.hf_token else "cleared"
+        )
     if request.hf_cache_enabled is not None:
         if global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled:
             global_settings.huggingface.hf_cache_enabled = request.hf_cache_enabled
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs()
             ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
+            success, msg = await _apply_model_dirs_runtime(
+                effective_dirs, writable=False
+            )
             if not success:
                 raise HTTPException(
                     status_code=400,
@@ -10555,7 +10575,7 @@ async def validate_upload_token(
     if _hf_uploader is None:
         raise HTTPException(status_code=503, detail="HF Uploader not initialized")
     try:
-        result = await _hf_uploader.validate_token(request.hf_token)
+        result = await _hf_uploader.validate_token(request.hf_token or None)
         return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -10583,7 +10603,7 @@ async def start_upload(
         task = await _hf_uploader.start_upload(
             model_path=request.model_path,
             repo_id=request.repo_id,
-            token=request.hf_token,
+            token=request.hf_token or None,
             readme_source_path=request.readme_source_path,
             auto_readme=request.auto_readme,
             redownload_notice=request.redownload_notice,
