@@ -1429,9 +1429,7 @@ def warm_model_dispatch(model, *, mtp_enabled: bool = False) -> None:
                 dtype = mod.conv1d.weight.dtype
                 in_qmv, out_qmv = dec_plan[-3], dec_plan[-2]
                 if in_qmv is not None:
-                    in_qmv(
-                        mx.zeros((1, 1, qwen35_gdn_prework._QWEN4_HIDDEN_SIZE), dtype)
-                    )
+                    in_qmv(mx.zeros((1, 1, mod.hidden_size), dtype))
                 if out_qmv is not None:
                     out_qmv(mx.zeros((1, 1, mod.num_v_heads * mod.head_v_dim), dtype))
             if mtp_enabled:
@@ -1439,9 +1437,7 @@ def warm_model_dispatch(model, *, mtp_enabled: bool = False) -> None:
                 if ver_plan is not None:
                     dtype = mod.conv1d.weight.dtype
                     in_rows, out_rows = ver_plan[0], ver_plan[1]
-                    in_rows(
-                        mx.zeros((1, 1, qwen35_gdn_prework._QWEN4_HIDDEN_SIZE), dtype)
-                    )
+                    in_rows(mx.zeros((1, 1, mod.hidden_size), dtype))
                     out_rows(mx.zeros((1, 1, mod.num_v_heads * mod.head_v_dim), dtype))
             continue
 

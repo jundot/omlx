@@ -412,6 +412,69 @@ inline T hcn_sigmoid(T x) {
   auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
   return (x < 0) ? y : 1 - y;
 }
+
+// BaseNAXFrag::mma with K=32 for dense BF16/FP16 matmul (matches MLX gemm_nax).
+template <typename T>
+inline void hcn_mma32(
+    thread hcn_acc& c0,
+    thread hcn_acc& c1,
+    thread const vec<T, 8>& a0,
+    thread const vec<T, 8>& a1,
+    thread const vec<T, 8>& b00,
+    thread const vec<T, 8>& b01,
+    thread const vec<T, 8>& b10,
+    thread const vec<T, 8>& b11) {
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16,
+      32,
+      32,
+      false,
+      true,
+      true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
+  auto ct_a = gemm_op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto ct_b = gemm_op.template get_right_input_cooperative_tensor<T, T, float>();
+  auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>,
+      metal::remove_addrspace_t<decltype(ct_b)>,
+      float>();
+  _Pragma("clang loop unroll(full)")
+  for (short i = 0; i < 8; i++) {
+    ct_a[i] = a0[i];
+    ct_a[8 + i] = a1[i];
+  }
+  _Pragma("clang loop unroll(full)")
+  for (short i = 0; i < 8; i++) {
+    ct_b[i] = b00[i];
+    ct_b[8 + i] = b01[i];
+    ct_b[16 + i] = b10[i];
+    ct_b[24 + i] = b11[i];
+  }
+  _Pragma("clang loop unroll(full)")
+  for (short i = 0; i < 8; i++) {
+    ct_c[i] = c0[i];
+    ct_c[8 + i] = c1[i];
+  }
+  gemm_op.run(ct_a, ct_b, ct_c);
+  _Pragma("clang loop unroll(full)")
+  for (short i = 0; i < 8; i++) {
+    c0[i] = ct_c[i];
+    c1[i] = ct_c[8 + i];
+  }
+}
+
+inline half hcn_sigmoid_exact(half x) {
+  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+  return (x < 0) ? y : 1 - y;
+}
+
+inline bfloat hcn_sigmoid_exact(bfloat x) {
+  const float g = float(x);
+  const bfloat e = bfloat(1.0f + float(bfloat(metal::precise::exp(metal::abs(g)))));
+  const bfloat sy = bfloat(metal::precise::divide(1.0f, float(e)));
+  return g < 0.0f ? sy : bfloat(1.0f - float(sy));
+}
 """
 
 # hc_projection's hc_load_vector reading from threadgroup memory (same

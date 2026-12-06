@@ -1150,9 +1150,12 @@ EXPECTED = {
         "class_predicate",
         "quantize-call " "quantize",
     ),
-    ("omlx/patches/mlx_lm_mtp/batch_generator.py", "_CoarseDraftHead.candidates"): (
-        "read " "bits",
-        "read " "group_size",
+    (
+        "omlx/patches/mlx_lm_mtp/batch_generator.py",
+        "_CoarseDraftHead._candidate_logits",
+    ): (
+        "read bits",
+        "read group_size",
     ),
     ("omlx/patches/mlx_lm_mtp/batch_generator.py", "_coarse_draft_head"): (
         "QuantizedLinear",
@@ -1251,6 +1254,10 @@ EXPECTED = {
     ),
     (
         "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py",
+        "_check_dense_static_layout",
+    ): ("getattr group_size",),
+    (
+        "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py",
         "_nax_prefill",
     ): ("read " "bits",),
     (
@@ -1289,10 +1296,6 @@ EXPECTED = {
         "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py",
         "ShardedEmbedding._uniform_affine_layout",
     ): ("read " "bits", "read " "group_size", "read " "scales"),
-    (
-        "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py",
-        "ShardedEmbedding._windowed_lookup",
-    ): ("read " "scales",),
     (
         "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py",
         "_affine_rows",
@@ -1397,10 +1400,6 @@ EXPECTED = {
     ("omlx/patches/qwen35_fa256_attention.py", "_has_quantized_cache"): (
         "hasattr bits",
     ),
-    ("omlx/patches/qwen35_gdn_prework.py", "_canonical_projection"): (
-        "read bits",
-        "read group_size",
-    ),
     ("omlx/patches/qwen35_gdn_prework.py", "_format_projection"): (
         "read bits",
         "read group_size",
@@ -1435,6 +1434,14 @@ EXPECTED = {
     ),
     ("omlx/patches/qwen35_moe_routed_decode.py", "_build_plan"): (
         "QuantizedSwitchLinear",
+    ),
+    ("omlx/patches/qwen35_moe_routed_decode.py", "_mxfp8_dot_for"): (
+        "read bits",
+        "read group_size",
+    ),
+    ("omlx/patches/qwen35_moe_routed_decode.py", "_mxfp8_ok"): (
+        "read bits",
+        "read group_size",
     ),
     ("omlx/patches/qwen35_moe_routed_decode.py", "_shared_formats"): (
         "QuantizedLinear",

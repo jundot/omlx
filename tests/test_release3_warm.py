@@ -1784,8 +1784,12 @@ def make_gdn():
     c_dim = 2 * hk * dk + hv * dv
     mod = Qwen4ExpGatedDeltaNet.__new__(Qwen4ExpGatedDeltaNet)
     nn.Module.__init__(mod)
+    mod.hidden_size = 2560
     mod.num_k_heads, mod.num_v_heads = hk, hv
     mod.head_k_dim, mod.head_v_dim = dk, dv
+    mod.key_dim = hk * dk
+    mod.value_dim = hv * dv
+    mod.conv_dim = c_dim
     mod.conv_kernel_size = 4
     mod.conv1d = nn.Conv1d(c_dim, c_dim, 4, groups=c_dim, bias=False)
     mod.conv1d.weight = mx.zeros((c_dim, 4, 1), dtype=dtype)

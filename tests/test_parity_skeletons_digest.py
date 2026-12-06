@@ -59,7 +59,7 @@ A13_DIGEST = "fd884b476cbabb5772730282d87b344412c95c853b007f7ba1ed51d665e02f9d"
 # eae63b6c (spec, grid, threadgroup, template, input_shapes, output_shapes,
 # output_dtypes); the 7 deleted unrolled qwen4 verify shapes are dropped.
 A13_LAUNCH_12_DIGEST = (
-    "c59d5323c38644ea3e8a89bb7d17b1bbff85401a117fadc30155446cdbcb7e44"
+    "a662177354fd4464922f85267bb9c70d088039f276759f34e1ec3c6a79976da6"
 )
 
 
