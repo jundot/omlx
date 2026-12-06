@@ -788,7 +788,7 @@ class _FakeBenchEnginePool:
 
 
 class TestBenchmarkEngineSelection:
-    async def _run(self, *, settings=None, force_lm_engine=False):
+    async def _run(self, *, settings=None, force_lm_engine=False, engine=None):
         run = BenchmarkRun(
             bench_id="bench-test",
             request=BenchmarkRequest(
@@ -798,7 +798,7 @@ class TestBenchmarkEngineSelection:
                 force_lm_engine=force_lm_engine,
             ),
         )
-        pool = _FakeBenchEnginePool(settings)
+        pool = _FakeBenchEnginePool(settings, engine)
         with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
             await run_benchmark(run, pool)
         return run, pool
@@ -809,8 +809,10 @@ class TestBenchmarkEngineSelection:
             vlm_mtp_enabled=True,
             vlm_mtp_draft_model="draft-model",
         )
+        engine = _FakeBenchEngine()
+        engine.vlm_mtp_drafter = SimpleNamespace(source_path="/models/draft-model")
 
-        run, pool = await self._run(settings=settings)
+        run, pool = await self._run(settings=settings, engine=engine)
 
         assert pool.force_lm_values == [False]
         assert run.experimental_features == ["vlm_mtp"]
@@ -829,11 +831,15 @@ class TestBenchmarkEngineSelection:
     @pytest.mark.asyncio
     async def test_auto_uses_vlm_engine_for_dflash(self):
         settings = SimpleNamespace(dflash_enabled=True, dflash_draft_model="draft")
+        engine = _FakeBenchEngine()
+        engine.dflash_drafter = SimpleNamespace(source_path="/models/draft/")
 
-        run, pool = await self._run(settings=settings)
+        run, pool = await self._run(settings=settings, engine=engine)
 
         assert pool.force_lm_values == [False]
         assert run.experimental_features == ["dflash"]
+        features = next(e for e in run.events if e["type"] == "features")
+        assert features["drafter"] == "draft"
         assert run.status == "completed"
 
     @pytest.mark.asyncio
@@ -846,7 +852,9 @@ class TestBenchmarkEngineSelection:
         run, pool = await self._run(settings=settings, force_lm_engine=True)
 
         assert pool.force_lm_values == [True]
-        assert run.experimental_features == ["vlm_mtp"]
+        assert run.experimental_features == []
+        features = next(e for e in run.events if e["type"] == "features")
+        assert features["unattached"] == ["VLM MTP"]
         assert run.status == "completed"
 
     @pytest.mark.asyncio
@@ -869,7 +877,7 @@ class TestBenchmarkEngineSelection:
         run, pool = await self._run(settings=settings)
 
         assert pool.force_lm_values == [True]
-        assert run.experimental_features == ["vlm_mtp"]
+        assert run.experimental_features == []
         assert run.status == "completed"
 
     @pytest.mark.asyncio

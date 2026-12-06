@@ -1807,6 +1807,7 @@
   "bench.confirm.body.context": "上下文基準會卸載所有已載入的模型、中斷進行中的請求，並把測得的值寫入該模型的上下文視窗設定。",
   "bench.progress.starting": "正在啟動基準測試...",
   "bench.results.single.section_label": "單一請求結果",
+  "bench.results.drafter_not_attached": "設定中啟用的 {features} 草稿模型未能掛載，本次執行將在沒有它的情況下測量。",
   "bench.results.single.test": "測試",
   "bench.results.single.ttft": "TTFT (ms)",
   "bench.results.single.tpot": "TPOT (ms/tok)",

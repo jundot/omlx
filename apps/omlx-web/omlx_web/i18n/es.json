@@ -1807,6 +1807,7 @@
   "bench.confirm.body.context": "La prueba de contexto descarga todos los modelos residentes, interrumpe las peticiones en curso y aplica el valor medido a la ventana de contexto del modelo.",
   "bench.progress.starting": "Iniciando benchmark...",
   "bench.results.single.section_label": "Resultados de Solicitud Individual",
+  "bench.results.drafter_not_attached": "{features} está activado en la configuración, pero no se cargó ningún drafter. Esta ejecución mide sin él.",
   "bench.results.single.test": "Prueba",
   "bench.results.single.ttft": "TTFT (ms)",
   "bench.results.single.tpot": "TPOT (ms/tok)",

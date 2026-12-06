@@ -715,6 +715,8 @@
             benchUploading: false,
             benchUploadSkipped: null,  // { reason, features } from the upload_skipped event
             benchUploadFlags: [],      // [{key, label}] acceleration active during the run
+            benchDrafter: null,
+            benchUnattached: [],
             // { bench_id, model_id } when the server reports a running bench
             // that is NOT the one this tab is displaying. Drives the "another
             // bench is running" banner.
@@ -5716,6 +5718,8 @@
                 this.benchUploading = false;
                 this.benchUploadSkipped = null;
                 this.benchUploadFlags = [];
+                this.benchDrafter = null;
+                this.benchUnattached = [];
                 this.benchRunExternal = this.benchExternalEnabled
                     ? { base_url: this.externalBaseUrl.trim(), model: this.externalModel.trim() }
                     : null;
@@ -5836,6 +5840,10 @@
                                 current: data.current,
                                 total: data.total,
                             };
+                        } else if (data.type === 'features') {
+                            this.benchUploadFlags = data.features || [];
+                            this.benchDrafter = data.drafter || null;
+                            this.benchUnattached = data.unattached || [];
                         } else if (data.type === 'result') {
                             // SSE replay-on-subscribe re-delivers every event on
                             // every reconnect (incl. page refresh), so append-only
@@ -5877,7 +5885,6 @@
                             }
                         } else if (data.type === 'upload_done') {
                             this.benchUploadDone = data.data;
-                            this.benchUploadFlags = data.data.feature_flags || [];
                             this.benchUploading = false;
                             this.benchRunning = false;
                             this.benchProgress = null;
@@ -6449,6 +6456,8 @@
                 this.benchUploadDone = null;
                 this.benchUploadSkipped = null;
                 this.benchUploadFlags = [];
+                this.benchDrafter = null;
+                this.benchUnattached = [];
                 this.benchProgress = null;
                 this.benchError = '';
                 this.connectBenchSSE(other.bench_id);
