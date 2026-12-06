@@ -17,6 +17,7 @@ from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qsa_fast = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_fast")
+qsa_batch_rows = importlib.import_module("mlx_vlm.models.qwen4_exp.qsa_batch_rows")
 
 
 @pytest.fixture(autouse=True)
@@ -1787,3 +1788,90 @@ def test_two_pass_blocks_rows_uses_64_at_1024_keys_on_s_class(monkeypatch):
         assert mx.array_equal(aligned.view(mx.uint16), expected.view(mx.uint16)).item()
     else:
         assert mx.allclose(aligned, expected, rtol=1e-2, atol=1e-2).item()
+
+
+ROWS_HEADS, ROWS_KV_HEADS, ROWS_DIM, ROWS_INDEX_HEADS = 16, 2, 256, 4
+
+
+def _rows_inputs(batch, length, width, seed):
+    keys = mx.random.split(mx.random.key(seed), 5)
+    shapes = (
+        (batch, ROWS_INDEX_HEADS, length, HEAD_DIM),
+        (batch, width // RATIO, HEAD_DIM),
+        (batch, ROWS_HEADS, length, ROWS_DIM),
+        (batch, ROWS_KV_HEADS, width, ROWS_DIM),
+        (batch, ROWS_KV_HEADS, width, ROWS_DIM),
+    )
+    return [
+        mx.random.normal(shape, key=key).astype(mx.bfloat16)
+        for shape, key in zip(shapes, keys)
+    ]
+
+
+def _rows_reference(inputs, paddings, width, topk):
+    iq, pk, q, kk, vv = (
+        np.array(a.astype(mx.float32), dtype=np.float64) for a in inputs
+    )
+    batch, _, length, _ = q.shape
+    group = ROWS_HEADS // ROWS_KV_HEADS
+    out = np.zeros((batch, length, ROWS_HEADS, ROWS_DIM))
+    for b, pad in enumerate(paddings):
+        for row in range(length):
+            key_len = width - pad - length + 1 + row
+            blocks = key_len // RATIO
+            scores = np.maximum(iq[b, :, row] @ pk[b, :blocks].T, 0).sum(0)
+            top = np.sort(np.argsort(-scores / np.sqrt(HEAD_DIM), kind="stable")[:topk])
+            tokens = pad + np.concatenate(
+                [
+                    (top[:, None] * RATIO + np.arange(RATIO)).ravel(),
+                    np.arange(blocks * RATIO, key_len),
+                ]
+            )
+            for h in range(ROWS_HEADS):
+                s = kk[b, h // group, tokens] @ q[b, h, row] / np.sqrt(ROWS_DIM)
+                e = np.exp(s - s.max())
+                out[b, row, h] = (e / e.sum()) @ vv[b, h // group, tokens]
+    return out
+
+
+def _assert_rows_match(out, inputs, paddings, width, topk):
+    ref = _rows_reference(inputs, paddings, width, topk)
+    got = np.array(out.astype(mx.float32))
+    assert got.shape == ref.shape
+    assert np.max(np.abs(got - ref) / (np.abs(ref) + 2.0**-6)) <= 2.0**-7
+
+
+def _rows_attention(inputs, paddings, width, topk):
+    return qsa_batch_rows.batched_rows_attention(
+        *inputs,
+        paddings,
+        width,
+        compress_ratio=RATIO,
+        block_topk=topk,
+        scale=ROWS_DIM**-0.5
+    )
+
+
+@pytest.mark.parametrize(
+    ("length", "paddings", "width"), [(1, [0, 37, 120], 400), (3, [9, 0], 333)]
+)
+def test_batched_rows_attention_matches_fp64_reference(length, paddings, width):
+    inputs = _rows_inputs(len(paddings), length, width, seed=length)
+    out = _rows_attention(inputs, paddings, width, 16)
+    assert out is not None
+    _assert_rows_match(out, inputs, paddings, width, 16)
+
+
+def test_batched_rows_attention_skips_selection_past_the_gpu_pipeline_limit():
+    paddings, width = [0, 37], 40000
+    inputs = _rows_inputs(len(paddings), 1, width, seed=4)
+    out = _rows_attention(inputs, paddings, width, TOPK)
+    if out is None:
+        assert (TOPK, RATIO, 16) in qsa_batch_rows._SELECT_FAILED
+        return
+    _assert_rows_match(out, inputs, paddings, width, TOPK)
+
+
+def test_batched_rows_attention_leaves_rows_within_the_block_budget():
+    inputs = _rows_inputs(2, 1, 400, seed=3)
+    assert _rows_attention(inputs, [0, 400 - 16 * RATIO], 400, 16) is None

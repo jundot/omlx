@@ -1807,6 +1807,7 @@
   "bench.confirm.body.context": "컨텍스트 벤치마크는 상주 중인 모든 모델을 해제하고 진행 중인 요청을 중단한 뒤, 측정값을 이 모델의 컨텍스트 창 설정에 반영합니다.",
   "bench.progress.starting": "벤치마크 시작 중...",
   "bench.results.single.section_label": "단일 요청 결과",
+  "bench.results.drafter_not_attached": "설정에서 켠 {features} drafter가 붙지 않아, 이번 실행은 drafter 없이 측정합니다.",
   "bench.results.single.test": "테스트",
   "bench.results.single.ttft": "TTFT (ms)",
   "bench.results.single.tpot": "TPOT (ms/tok)",

@@ -224,6 +224,7 @@ dev = [
     "mypy>=1.0.0",
     "mcp>=2.0.0,<3",
     "venvstacks>=0.7.0",
+    "pbs-installer>=2026.10.26",
     # The torch-stub smoke test (tests/test_torch_stub.py) gates
     # xgrammar / tvm-ffi version bumps. It skips when these aren't
     # importable, which silently hides regressions — install no-deps

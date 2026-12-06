@@ -30,6 +30,7 @@ from ..model_settings import (
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
+from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
@@ -2221,8 +2222,11 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         lightning_mtp_active = model_settings is not None and getattr(
             model_settings, "mtp_enabled", False
         )
+        dflash_active = dflash_draft_for(
+            model_settings, getattr(entry, "model_path", None)
+        )
         force_lm = request.force_lm_engine or not (
-            external_vlm_mtp_active or lightning_mtp_active
+            external_vlm_mtp_active or lightning_mtp_active or dflash_active
         )
         # Splash fixes its context window at launch and rejects longer
         # requests, so grow a saved window that this run outgrows.
@@ -2269,6 +2273,24 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
 
         chat = _ChatBenchmark.for_engine(engine, request.context_profile)
+        drafter = None
+        unattached = []
+        if chat is None:
+            drafters = {
+                "dflash": getattr(engine, "dflash_drafter", None),
+                "vlm_mtp": getattr(engine, "vlm_mtp_drafter", None),
+            }
+            drafter = drafters["dflash"] or drafters["vlm_mtp"]
+            detached = {key for key, value in drafters.items() if value is None}
+            unattached = [flag for flag in run.feature_flags if flag["key"] in detached]
+            run.feature_flags = [
+                flag for flag in run.feature_flags if flag["key"] not in detached
+            ]
+            run.experimental_features = [
+                feature
+                for feature in run.experimental_features
+                if feature not in detached
+            ]
 
         # Generate prompts for all needed lengths
         tokenizer = engine.tokenizer
@@ -2442,6 +2464,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             getattr(effective_scheduler, "max_num_batched_tokens", None),
         )
         del runtime_scheduler
+        await _send_event(
+            run,
+            {
+                "type": "features",
+                "features": run.feature_flags,
+                "drafter": (
+                    os.path.basename(drafter.source_path.rstrip("/"))
+                    if drafter is not None
+                    else None
+                ),
+                "unattached": [flag["label"] for flag in unattached],
+            },
+        )
 
         for pp_len in single_prompt_lengths:
             current_test += 1
