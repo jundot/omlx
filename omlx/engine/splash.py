@@ -281,6 +281,9 @@ _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
+# Families whose PLE n-gram table Splash streams from the SSD (--ple-memory).
+_PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
+_PLE_SAFETENSORS_MARKER = ".ple_embedding.ngram_embedding."
 _REQUIRED_MODEL_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -809,24 +812,48 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     """Bytes of the weights Splash loads: the safetensors, or for a GGUF its
     file and the projector Splash pairs it with."""
     config = _read_config(path) or {}
+    version = _version_tuple(splash_version or "")
+    streams_ple = (
+        version is not None
+        and version >= PLE_STREAM_VERSION
+        and splash_family(config) in _PLE_STREAM_FAMILIES
+    )
     source = _gguf_source(config)
     if source is None:
         nested = sum((path / name).stat().st_size for name in _nested_shards(path))
-        return _safetensors_bytes(path) + nested
-    projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
-    # A family without a vision tower never loads the projector.
-    loaded = projectors[:1] if splash_has_vision(config) else []
-    parts = source.get("parts") or []
-    size = sum((path / name).stat().st_size for name in [*parts, *loaded])
-    version = _version_tuple(splash_version or "")
-    if (
-        version is not None
-        and version >= PLE_STREAM_VERSION
-        and splash_family(config) == "Qwen3.8-Flash-Next"
-    ):
-        table = sum(tensor_bytes(path / part, _PLE_TENSOR) for part in parts)
-        size -= table - min(table, PLE_ROW_CACHE_BYTES)
-    return size
+        size = _safetensors_bytes(path) + nested
+        table = (
+            sum(
+                _safetensors_tensor_bytes(shard, _PLE_SAFETENSORS_MARKER)
+                for shard in path.glob("*.safetensors")
+            )
+            if streams_ple
+            else 0
+        )
+    else:
+        projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
+        # A family without a vision tower never loads the projector.
+        loaded = projectors[:1] if splash_has_vision(config) else []
+        parts = source.get("parts") or []
+        size = sum((path / name).stat().st_size for name in [*parts, *loaded])
+        table = (
+            sum(tensor_bytes(path / part, _PLE_TENSOR) for part in parts)
+            if streams_ple
+            else 0
+        )
+    return size - (table - min(table, PLE_ROW_CACHE_BYTES))
+
+
+def _safetensors_tensor_bytes(path: Path, marker: str) -> int:
+    with open(path, "rb") as stream:
+        length = int.from_bytes(stream.read(8), "little")
+        header = json.loads(stream.read(length))
+    return sum(
+        end - start
+        for name, spec in header.items()
+        if marker in name
+        for start, end in [spec["data_offsets"]]
+    )
 
 
 def _kv_bytes_per_token(text: dict, kv_format: str) -> int:

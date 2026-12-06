@@ -18,9 +18,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import numpy as np
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from safetensors.numpy import save_file
 from tokenizers import pre_tokenizers
 from transformers import AutoTokenizer
 
@@ -2591,6 +2593,74 @@ class TestMemoryEstimate:
         monkeypatch.setattr(splash_mod, "get_phys_footprint", lambda pid: 0)
         parts = sum(path.stat().st_size for path in source.iterdir())
         assert engine.process_memory_bytes() == parts + streamed
+
+    def test_qwen4_gguf_counts_ple_table_as_row_cache(
+        self, tmp_path, monkeypatch, write_gguf
+    ):
+        vocab = ["a", "b", "c"]
+        fields = {
+            "block_count": 41,
+            "nextn_predict_layers": 1,
+            "context_length": 1048576,
+            "embedding_length": 2048,
+            "attention.head_count": 16,
+            "attention.head_count_kv": 2,
+            "attention.key_length": 256,
+            "full_attention_interval": 4,
+            "expert_count": 256,
+            "expert_used_count": 8,
+        }
+        metadata = {f"qwen4exp.{key}": value for key, value in fields.items()}
+        metadata["general.architecture"] = "qwen4exp"
+        metadata["tokenizer.ggml.tokens"] = vocab
+        source = tmp_path / "models" / "Qwen4"
+        write_gguf(source / "Qwen4-00001-of-00002.gguf", metadata)
+        write_gguf(
+            source / "Qwen4-00002-of-00002.gguf",
+            {},
+            tensors=[
+                ("output_norm.weight", (8,)),
+                ("per_layer_token_embd.weight", (1024, 64)),
+            ],
+        )
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        folder = Path(models["Qwen4"].model_path)
+        monkeypatch.setitem(
+            splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"], "vocab_size", len(vocab)
+        )
+        monkeypatch.setattr(splash_mod, "PLE_ROW_CACHE_BYTES", 64 * 1024)
+        text = {**splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"]}
+        draft = _write_draft(tmp_path / "draft", text)
+
+        full = splash_memory_estimate(folder, draft, 1024, "int8", "1.6.0")
+        streamed = 64 * 1024 - 1024 * 64 * 4
+        assert (
+            splash_memory_estimate(folder, draft, 1024, "int8", "1.7.6")
+            == full + streamed
+        )
+
+    def test_qwen4_mlx_counts_ple_table_as_row_cache(self, tmp_path, monkeypatch):
+        family = splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"]
+        text = {**family, "model_type": "qwen4_moe_text"}
+        model = _write_model(tmp_path / "Qwen4", text)
+        table = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+        save_file(
+            {
+                f"{table}.shards.0.weight": np.zeros((256, 64), dtype=np.uint32),
+                f"{table}.shards.0.scales": np.zeros((256, 8), dtype=np.float16),
+                "language_model.lm_head.weight": np.zeros((8, 8), dtype=np.uint32),
+            },
+            str(model / "model.safetensors"),
+        )
+        monkeypatch.setattr(splash_mod, "PLE_ROW_CACHE_BYTES", 1024)
+        draft = _write_draft(tmp_path / "draft", text)
+
+        full = splash_memory_estimate(model, draft, 1024, "int8", "1.6.0")
+        streamed = 1024 - (256 * 64 * 4 + 256 * 8 * 2)
+        assert (
+            splash_memory_estimate(model, draft, 1024, "int8", "1.7.6")
+            == full + streamed
+        )
 
 
 class TestProcessMemory:
