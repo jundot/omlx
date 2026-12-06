@@ -53,6 +53,8 @@ from omlx.patches.hy_v4.processor import (  # noqa: E402
 from omlx.patches.hy_v4.rope import rope_index  # noqa: E402
 from omlx.patches.hy_v4.tool_parser import parse_tool_call  # noqa: E402
 from omlx.patches.hy_v4.vision import VisionModel  # noqa: E402
+from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch  # noqa: E402
+from omlx.patches.mlx_lm_mtp import batch_generator as bg  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
 from omlx.patches.qwen35_verify_qmm import apply_verify_qmm_patch  # noqa: E402
 
@@ -659,6 +661,22 @@ def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
     drafts.clear()
     assert _generate(model, prompts, 10, use_mtp=True) == expected
     assert len(drafts) > 2
+
+
+def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
+    assert apply_mlx_lm_mtp_patch()
+    model = _quantized_model("flash", None, dfly=True, calm=True, dtype=mx.float32)
+    widths = []
+    verify = bg._run_verify_cycle
+
+    def tracked(row, state):
+        verify(row, state)
+        widths.append(row.prompt_cache[0].caches[0].keys.shape[2])
+
+    monkeypatch.setattr(bg, "_run_verify_cycle", tracked)
+    _generate(model, [_ids(11, n=26), _ids(12, n=19)], 10, use_mtp=True)
+    assert len(widths) > 4
+    assert set(widths) == {768}
 
 
 def _checkpoint(path, cfg, model):
