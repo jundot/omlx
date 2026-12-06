@@ -53,6 +53,7 @@ from omlx.scheduler import (
     _PreflightRejection,
     _StoreCacheGate,
     _VLMMTPDecodeState,
+    select_boundary_terminal,
 )
 from omlx.utils import metal_sync
 
@@ -4314,6 +4315,236 @@ class TestSchedulerBoundarySnapshots:
 
         assert request.request_id in scheduler._boundary_cache_snapshots
         assert 4 in scheduler._boundary_cache_snapshots[request.request_id]
+
+    def test_decode_end_snapshot_captured_off_grid(
+        self, mock_model, mock_tokenizer
+    ):
+        """A finished request's decode-end state records as a tail snapshot.
+
+        In-flight decode only emits at block-grid positions, so without this
+        capture a finished reply's exact end never becomes a store point and
+        the next turn re-prefills the reply tail.
+        """
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler._boundary_snapshot_required = True
+
+        mock_layer_cache = MagicMock()
+        type(mock_layer_cache).__name__ = "ArraysCache"
+        mock_layer_cache.offset = 6
+
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.extract_cache.return_value = {
+            123: ([mock_layer_cache], [10, 11, 12, 13, 14, 15])
+        }
+
+        request = Request(
+            request_id="req-decode-end",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = [10, 11, 12, 13]
+        request.num_prompt_tokens = 4
+        request.output_token_ids = [14, 15]  # Total = 6, off the grid
+
+        scheduler._maybe_capture_decode_end_snapshot(request, 123)
+
+        assert 6 in scheduler._boundary_cache_snapshots["req-decode-end"]
+
+    def test_decode_end_snapshot_covers_finish_on_grid(
+        self, mock_model, mock_tokenizer
+    ):
+        """A request finishing exactly on a boundary still gets captured.
+
+        The in-flight emit only runs while ``not is_finished``, so a finish
+        landing on the grid used to produce no snapshot at all.
+        """
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler._boundary_snapshot_required = True
+
+        mock_layer_cache = MagicMock()
+        type(mock_layer_cache).__name__ = "ArraysCache"
+        mock_layer_cache.offset = 8
+
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.extract_cache.return_value = {
+            123: ([mock_layer_cache], [10, 11, 12, 13, 14, 15, 16, 17])
+        }
+
+        request = Request(
+            request_id="req-decode-grid",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = [10, 11, 12, 13]
+        request.num_prompt_tokens = 4
+        request.output_token_ids = [14, 15, 16, 17]  # Total = 8, on the grid
+
+        scheduler._maybe_capture_decode_end_snapshot(request, 123)
+
+        assert 8 in scheduler._boundary_cache_snapshots["req-decode-grid"]
+
+    def test_decode_end_snapshot_falls_back_to_fed_count(
+        self, mock_model, mock_tokenizer
+    ):
+        """A finish token never fed back leaves the cache one token short;
+        the snapshot records at the position the state actually covers."""
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler._boundary_snapshot_required = True
+
+        mock_layer_cache = MagicMock()
+        type(mock_layer_cache).__name__ = "ArraysCache"
+        mock_layer_cache.offset = 5  # finish token was never fed back
+
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.extract_cache.return_value = {
+            123: ([mock_layer_cache], [10, 11, 12, 13, 14])
+        }
+
+        request = Request(
+            request_id="req-decode-unfed",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = [10, 11, 12, 13]
+        request.num_prompt_tokens = 4
+        request.output_token_ids = [14, 15]  # Total = 6; fed = 5
+
+        scheduler._maybe_capture_decode_end_snapshot(request, 123)
+
+        assert 5 in scheduler._boundary_cache_snapshots["req-decode-unfed"]
+
+    def test_decode_end_snapshot_skipped_on_speculative_skew(
+        self, mock_model, mock_tokenizer
+    ):
+        """A cache ahead of the emitted count must not be snapshotted."""
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler._boundary_snapshot_required = True
+
+        mock_layer_cache = MagicMock()
+        type(mock_layer_cache).__name__ = "ArraysCache"
+        mock_layer_cache.offset = 7  # cache ran ahead of the emitted count
+
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.extract_cache.return_value = {
+            123: ([mock_layer_cache], [10, 11, 12, 13, 14, 15])
+        }
+
+        request = Request(
+            request_id="req-decode-skew",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = [10, 11, 12, 13]
+        request.num_prompt_tokens = 4
+        request.output_token_ids = [14, 15]
+
+        scheduler._maybe_capture_decode_end_snapshot(request, 123)
+
+        assert "req-decode-skew" not in scheduler._boundary_cache_snapshots
+
+    def test_decode_end_snapshot_skipped_when_output_not_cacheable(
+        self, mock_model, mock_tokenizer
+    ):
+        """A <think> output the next turn strips can never prefix-match."""
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler._boundary_snapshot_required = True
+
+        request = Request(
+            request_id="req-decode-think",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = [10, 11, 12, 13]
+        request.num_prompt_tokens = 4
+        request.output_token_ids = [14, 15]
+        request.needs_think_prefix = True
+        request.preserve_reasoning = False
+        scheduler.batch_generator = MagicMock()
+
+        scheduler._maybe_capture_decode_end_snapshot(request, 123)
+
+        assert "req-decode-think" not in scheduler._boundary_cache_snapshots
+        scheduler.batch_generator.extract_cache.assert_not_called()
+
+    def test_decode_end_snapshot_skipped_past_nonpersistent_gen_prompt(
+        self, mock_model, mock_tokenizer
+    ):
+        """The store stops at a non-persistent generation prompt, so a tail
+        past it can never be selected and must not be captured."""
+        config = SchedulerConfig(paged_cache_block_size=4)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler._boundary_snapshot_required = True
+
+        request = Request(
+            request_id="req-decode-genprompt",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        request.prompt_token_ids = [10, 11, 12, 13, 14, 15]
+        request.num_prompt_tokens = 6
+        request.output_token_ids = [16]
+        request.generation_prompt_start = 5
+        request.generation_prompt_persists = False
+
+        scheduler._maybe_capture_decode_end_snapshot(request, 123)
+
+        assert "req-decode-genprompt" not in scheduler._boundary_cache_snapshots
+
+    def test_decode_end_tail_wins_store_terminal_over_prefill_tail(
+        self, mock_model, mock_tokenizer
+    ):
+        """The decode-end tail is the newest snapshot, so the store ends on it
+        and covers prompt plus output instead of stopping at the prompt tail."""
+        terminal = select_boundary_terminal(
+            {3, 6},  # prefill tail at 3, decode-end tail at 6
+            total_tokens=6,
+            block_size=4,
+            stop_at=0,
+            shared_ends=set(),
+            system_tail=False,
+        )
+        assert terminal is not None
+        latest_tc, is_tail, _ = terminal
+        assert latest_tc == 6
+        assert is_tail
+
+    def test_decode_end_snapshot_source_allowed_off_grid(
+        self, mock_model, mock_tokenizer
+    ):
+        """The decode_end source may record a snapshot off the block grid."""
+        scheduler = Scheduler(
+            model=mock_model,
+            tokenizer=mock_tokenizer,
+            config=SchedulerConfig(paged_cache_block_size=4),
+        )
+        scheduler.block_aware_cache = MagicMock()
+
+        request = Request(
+            request_id="req-decode-source",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+        scheduler.requests[request.request_id] = request
+        scheduler.running[request.request_id] = request
+
+        RotatingStub = type("RotatingKVCache", (), {})
+        snapshot_cache = [RotatingStub()]
+        scheduler._on_prefill_boundary_snapshot(
+            request.request_id, snapshot_cache, 6, source="decode_end"
+        )
+
+        assert 6 in scheduler._boundary_cache_snapshots[request.request_id]
 
 
 class TestSchedulerRotatingBlockAlignment:
