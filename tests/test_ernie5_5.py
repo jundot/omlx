@@ -1207,6 +1207,31 @@ def test_requests_verified_together_match_their_own_decode(overrides):
 
 
 @_needs_sparse_kernels
+@pytest.mark.parametrize("heads", [32, 64])
+def test_index_scores_kernel_has_the_bits_of_the_dense_chain(heads):
+    mx.random.seed(heads)
+    total, older = 4301, 4173
+    dots = mx.random.normal((1, heads, 1, total))
+    dots = mx.where(mx.random.uniform(shape=dots.shape) < 0.5, -mx.abs(dots), dots)
+    dots = dots.astype(mx.bfloat16)
+    weights = 0.01 * mx.random.normal((1, heads))
+    chain = language._index_scores(dots, weights[..., None, None])[0, 0]
+    expected = mx.where(mx.arange(total) < older, chain, -mx.inf)
+    scores = language.kernels.index_scores(dots, weights, older)
+    assert mx.array_equal(scores.view(mx.uint32), expected.view(mx.uint32)).item()
+
+
+@pytest.mark.parametrize("total,topk", [(100, 16), (40000, 2048)])
+def test_top_indices_keep_the_order_of_argpartition_on_ties(total, topk):
+    mx.random.seed(total)
+    scores = mx.random.randint(-3, 4, (3, total)).astype(mx.float32)
+    scores = mx.where(mx.random.uniform(shape=scores.shape) < 0.1, -0.0, scores)
+    scores = mx.where(mx.arange(total) < total - 20, scores, -mx.inf)
+    expected = mx.argpartition(-scores, kth=topk - 1, axis=-1)[:, :topk]
+    top = language.kernels.top_indices(scores, topk)
+    assert mx.array_equal(top, expected).item()
+
+
 def test_mla_verify_rows_match_their_decode_at_real_shape():
     mx.random.seed(4)
     attn = _real_shape_layer(MLAAttention(ModelConfig()))
