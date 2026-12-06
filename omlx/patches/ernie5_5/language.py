@@ -389,13 +389,20 @@ class VirtualHeads(nn.Module):
         super().__init__()
         self.U = mx.zeros((heads, rank))
         self.V = mx.zeros((heads, rank))
+        self._folded = None
 
     def __call__(self, o, groups):
-        mix = (
-            mx.eye(self.U.shape[0])
-            + self.V.astype(mx.float32) @ self.U.astype(mx.float32).T
-        )
-        return kernels.vha(o, mix.astype(o.dtype), groups)
+        u, v = self.U, self.V
+        folded = self._folded
+        if (
+            folded is None
+            or folded[0] is not u
+            or folded[1] is not v
+            or folded[2].dtype != o.dtype
+        ):
+            mix = mx.eye(u.shape[0]) + v.astype(mx.float32) @ u.astype(mx.float32).T
+            folded = self._folded = (u, v, mix.astype(o.dtype))
+        return kernels.vha(o, folded[2], groups)
 
 
 class HCACompressor(Compressor):
