@@ -28,6 +28,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 |---|---|
 | `dflash_enabled`, `dflash_draft_model` | Turn DFlash on with a draft checkpoint (local path or discovered model id). Without a draft model, a draft bundled in the target's `dflash/` directory (MiMo V2) is used. |
 | `dflash_draft_quant_enabled`, `dflash_draft_quant_weight_bits`, `dflash_draft_quant_group_size` | Affine-quantize a bf16 draft at load. |
+| `dflash_draft_head_bits` | Inkling 2 drafters only. Bits of the drafter's own copy of the target's lm_head, quantized at `dflash_draft_quant_group_size`. Default: the drafter's quantization bits when draft quantization is on, else the drafter uses the target's head. `0` always uses the target's head. A copy is made only when it has fewer bits than the target's head. Verify keeps the target's head, so only the proposals change. |
 | `dflash_block_size` | Block size (anchor plus proposals); clamped to the trained block and to the Lightning MTP verify limit (9). |
 | `dflash_verify_mode` | `adaptive` (default) lets the Lightning MTP depth controllers choose how many drafts of each block to verify from measured cost and acceptance; `dflash` and `off` verify the whole block. A stored `ddtree` loads as `adaptive`. |
 | `dflash_draft_window_size` | Context tokens the drafter attends to (default: the draft's `sliding_window`, else 2048). |

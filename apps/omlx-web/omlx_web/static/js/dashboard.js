@@ -60,6 +60,7 @@
         'dflash_draft_quant_enabled',
         'dflash_draft_quant_weight_bits',
         'dflash_draft_quant_group_size',
+        'dflash_draft_head_bits',
         'dflash_draft_window_size',
         'dflash_block_size',
         'dflash_verify_mode',
@@ -2362,6 +2363,7 @@
                     dflash_draft_quant_enabled: s.dflash_draft_quant_enabled || false,
                     dflash_draft_quant_weight_bits: s.dflash_draft_quant_weight_bits || 4,
                     dflash_draft_quant_group_size: s.dflash_draft_quant_group_size || 64,
+                    dflash_draft_head_bits: String(s.dflash_draft_head_bits ?? ''),
                     dflash_draft_window_size: s.dflash_draft_window_size ?? null,
                     dflash_block_size: s.dflash_block_size ?? null,
                     dflash_verify_mode: s.dflash_verify_mode || 'adaptive',
@@ -3730,6 +3732,11 @@
                     dflash_draft_quant_group_size: ms.dflash_enabled && ms.dflash_draft_quant_enabled
                         ? parseInt(ms.dflash_draft_quant_group_size)
                         : null,
+                    dflash_draft_head_bits: ms.dflash_enabled
+                        && ms.dflash_draft_head_bits !== ''
+                        && ms.dflash_draft_head_bits != null
+                        ? parseInt(ms.dflash_draft_head_bits)
+                        : null,
                     // Long-context tuning. Empty → oMLX default.
                     dflash_draft_window_size: ms.dflash_enabled
                         && ms.dflash_draft_window_size
@@ -3815,6 +3822,7 @@
                         dflash_draft_quant_enabled: false,
                         dflash_draft_quant_weight_bits: null,
                         dflash_draft_quant_group_size: null,
+                        dflash_draft_head_bits: null,
                         dflash_draft_window_size: null,
                         dflash_block_size: null,
                         dflash_verify_mode: null,
@@ -4129,6 +4137,7 @@
                         this.modelSettings.dflash_draft_quant_enabled = false;
                         this.modelSettings.dflash_draft_quant_weight_bits = null;
                         this.modelSettings.dflash_draft_quant_group_size = null;
+                        this.modelSettings.dflash_draft_head_bits = '';
                         this.modelSettings.dflash_draft_window_size = null;
                         this.modelSettings.dflash_block_size = null;
                         this.modelSettings.dflash_verify_mode = 'adaptive';
