@@ -146,6 +146,11 @@ class SamplingParams:
     # Thinking budget (None = unlimited thinking)
     thinking_budget: Optional[int] = None
 
+    # Temperature applied inside the thinking phase. None = the request
+    # temperature governs every token. Requires a base temperature > 0 to
+    # have any effect.
+    thinking_temperature: Optional[float] = None
+
     # Compiled grammar for constrained decoding (xgrammar CompiledGrammar).
     # Typed as Any to avoid a hard dependency on xgrammar at import time.
     compiled_grammar: Any = None
