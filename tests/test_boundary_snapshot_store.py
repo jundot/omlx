@@ -49,7 +49,7 @@ def _make_extracted(num_layers: int = 4) -> List[Dict[str, Any]]:
             })
         else:
             # ArraysCache with small tensors (conv_state + recurrent_state)
-            conv_state = mx.ones((1, 3, 16), dtype=mx.float16)
+            conv_state = mx.ones((1, 3, 64), dtype=mx.float16)
             recurrent_state = mx.ones((1, 4, 8, 12), dtype=mx.bfloat16)
             result.append({
                 "state": (conv_state, recurrent_state),
@@ -111,7 +111,7 @@ class TestBoundarySnapshotSSDStore:
         assert loaded[1]["class_name"] == "ArraysCache"
         state = loaded[1]["state"]
         assert len(state) == 2
-        assert state[0].shape == (1, 3, 16)
+        assert state[0].shape == (1, 3, 64)
         assert state[1].shape == (1, 4, 8, 12)
 
     def test_has_returns_true_after_save(self):
@@ -1176,13 +1176,13 @@ class TestSidecarTensorDedup:
 
         result = self.store._deserialize(tensors_raw, metadata)
         assert result is not None
-        assert result[1]["state"][0].shape == (1, 3, 16)
+        assert result[1]["state"][0].shape == (1, 3, 64)
         assert mx.array_equal(result[1]["state"][0], result[3]["state"][0])
         assert mx.array_equal(result[1]["state"][1], result[3]["state"][1])
 
     def test_serialize_distinct_tensors_keeps_v2(self):
         extracted = _make_extracted()
-        conv = mx.full((1, 3, 16), 3.0, dtype=mx.float16)
+        conv = mx.full((1, 3, 64), 3.0, dtype=mx.float16)
         rec = mx.full((1, 4, 8, 12), 4.0, dtype=mx.bfloat16)
         extracted[3] = {
             "state": (conv, rec),
@@ -1206,6 +1206,6 @@ class TestSidecarTensorDedup:
         loaded = self.store.load("req-dup", 1024)
         assert loaded is not None
         assert len(loaded) == 4
-        assert loaded[1]["state"][0].shape == (1, 3, 16)
+        assert loaded[1]["state"][0].shape == (1, 3, 64)
         assert mx.array_equal(loaded[1]["state"][0], loaded[3]["state"][0])
         assert mx.array_equal(loaded[1]["state"][1], loaded[3]["state"][1])
