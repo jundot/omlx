@@ -688,7 +688,6 @@
             benchPromptLengths: { 1024: true, 4096: true, 8192: false, 16384: false, 32768: false, 65536: false, 131072: false, 200000: false },
             benchBatchSizes: { 2: true, 4: true, 8: false },
             benchForceLmEngine: false,
-            benchSpeculativeMode: 'current',
             benchAdvancedOptionsOpen: false,
             benchExternalEnabled: false,
             // Shared external endpoint settings (persisted in localStorage,
@@ -5661,12 +5660,6 @@
                     this.loadBenchDeviceInfo();
                 }
 
-                const speculativeMode = !this.benchExternalEnabled
-                    && this.benchSpeculativeModes().includes(this.benchSpeculativeMode)
-                    ? this.benchSpeculativeMode : 'current';
-                const forceLmEngine = !this.benchExternalEnabled
-                    && !['dspark', 'dflash2'].includes(speculativeMode)
-                    && this.benchForceLmEngine;
                 const body = JSON.stringify({
                     model_id: this.benchExternalEnabled ? this.externalModel.trim() : this.benchModelId,
                     context_profile: this.benchContextProfile,
@@ -5674,8 +5667,7 @@
                     prompt_lengths: promptLengths,
                     generation_length: 128,
                     batch_sizes: batchSizes,
-                    force_lm_engine: forceLmEngine,
-                    speculative_mode: speculativeMode,
+                    force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
                     external: this.benchExternalEnabled ? this.externalRequestBody() : null,
                 });
 
@@ -5700,8 +5692,7 @@
                                 bench_id: data.bench_id,
                                 model_id: this.benchExternalEnabled ? this.externalModel.trim() : this.benchModelId,
                                 context_profile: this.benchContextProfile,
-                                force_lm_engine: forceLmEngine,
-                                speculative_mode: speculativeMode,
+                                force_lm_engine: this.benchExternalEnabled ? false : this.benchForceLmEngine,
                                 external: this.benchExternalEnabled,
                             };
                             this.acceptOtherBench(true);
@@ -5730,8 +5721,7 @@
                     : null;
                 this.benchRun = {
                     model_id: this.benchModelId,
-                    force_lm_engine: forceLmEngine,
-                    speculative_mode: speculativeMode,
+                    force_lm_engine: this.benchForceLmEngine,
                     context_profile: this.benchContextProfile,
                 };
 
@@ -5846,8 +5836,6 @@
                                 current: data.current,
                                 total: data.total,
                             };
-                        } else if (data.type === 'speculative_mode') {
-                            if (this.benchRun) this.benchRun.speculative_result = data;
                         } else if (data.type === 'result') {
                             // SSE replay-on-subscribe re-delivers every event on
                             // every reconnect (incl. page refresh), so append-only
@@ -6376,7 +6364,6 @@
                             model_id: data.model_id,
                             context_profile: data.context_profile || 'code_python',
                             force_lm_engine: !!data.force_lm_engine,
-                            speculative_mode: data.speculative_mode || 'current',
                             external: !!data.external,
                         };
                         return;
@@ -6401,7 +6388,6 @@
                 this.benchRun = {
                     model_id: data.model_id,
                     force_lm_engine: !!data.force_lm_engine,
-                    speculative_mode: data.speculative_mode || 'current',
                     context_profile: profile,
                 };
                 this.benchRunExternal = data.external
@@ -6419,40 +6405,8 @@
                 } else {
                     this.benchModelId = data.model_id;
                     this.benchForceLmEngine = !!data.force_lm_engine;
-                    this.benchSpeculativeMode = this.benchRun.speculative_mode;
                     this.benchExternalEnabled = false;
                 }
-            },
-
-            benchSpeculativeModes() {
-                const model = this.models.find(model => model.id === this.benchModelId);
-                const modes = ['current'];
-                if (!model || model.settings?.external_engine) return modes;
-                modes.push('none');
-                if (['inkling2', 'inkling2_loop'].includes(model.config_model_type) && model.mtp_compatible) {
-                    modes.push('dspark');
-                }
-                if (model.dflash_compatible && model.settings?.dflash_draft_model) {
-                    modes.push('dflash2');
-                }
-                return modes;
-            },
-
-            benchSpeculativeLabel(mode) {
-                return window.t('bench.config.speculative_mode.' + mode);
-            },
-
-            benchSpeculativeResultLabel() {
-                const result = this.benchRun?.speculative_result;
-                if (!result || result.attachment_status === 'configured') return '';
-                if (!result.effective_features?.length) return this.benchSpeculativeLabel('none');
-                if (result.effective_features.includes('dflash')) {
-                    return result.mode === 'dflash2'
-                        ? this.benchSpeculativeLabel('dflash2')
-                        : window.t('bench.results.speculative_mode.dflash');
-                }
-                if (result.effective_features.includes('lightning_mtp')) return this.benchSpeculativeLabel('dspark');
-                return '';
             },
 
             benchContextLabel(profile) {

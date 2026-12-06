@@ -10007,8 +10007,6 @@ async def get_active_benchmark(is_admin: bool = Depends(require_admin)):
         "model_id": run.request.model_id,
         "context_profile": run.request.context_profile.value,
         "force_lm_engine": run.request.force_lm_engine,
-        "speculative_mode": run.request.speculative_mode.value,
-        "speculative_mode_result": run.speculative_mode_result,
         # Reconnecting tabs need this to restore the disabled-dropdown UI
         # state. Never expose base_url/api_key here — model_id already
         # carries the external model name.
@@ -10030,8 +10028,6 @@ async def start_benchmark(
     """
     from .benchmark import (
         BenchmarkRequest,
-        BenchmarkSpeculativeMode,
-        _validate_speculative_mode,
         add_to_queue,
         cleanup_old_runs,
         create_run,
@@ -10076,15 +10072,6 @@ async def start_benchmark(
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    if (
-        bench_request.external is not None
-        and bench_request.speculative_mode is not BenchmarkSpeculativeMode.CURRENT
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Speculative modes are only available for local models.",
-        )
-
     # Validate model exists and is an LLM. External runs target a remote
     # model — nothing to validate locally.
     if bench_request.external is None:
@@ -10106,22 +10093,6 @@ async def start_benchmark(
                     "throughput benchmark runs only on models served by this Mac."
                 ),
             )
-        if bench_request.speculative_mode is not BenchmarkSpeculativeMode.CURRENT:
-            settings_manager = getattr(engine_pool, "_settings_manager", None)
-            try:
-                model_settings = (
-                    settings_manager.get_settings(bench_request.model_id)
-                    if settings_manager is not None
-                    else None
-                )
-                _validate_speculative_mode(
-                    bench_request.speculative_mode,
-                    entry,
-                    model_settings,
-                    force_lm_engine=bench_request.force_lm_engine,
-                )
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
 
     if queue_busy() or get_active_run() is not None:
         queue_id = add_to_queue(bench_request)
@@ -10273,8 +10244,6 @@ async def get_benchmark_results(
         "bench_id": run.bench_id,
         "status": run.status,
         "context_profile": run.request.context_profile.value,
-        "speculative_mode": run.request.speculative_mode.value,
-        "speculative_mode_result": run.speculative_mode_result,
         "results": run.results,
         "error": run.error_message if run.error_message else None,
         "upload_state": run.upload_state,
