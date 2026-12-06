@@ -5143,7 +5143,6 @@ class TestEnginePoolInUseLease:
     async def test_immediate_unload_fails_waiting_request(
         self, mock_model, mock_tokenizer
     ):
-        """Rescan and eviction unloads end the requests clients still wait on."""
         pool = _make_pool(ceiling=0)
         entry = self._loaded_entry("model-a")
         entry.engine = BatchedEngine("model-a")

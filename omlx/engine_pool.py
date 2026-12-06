@@ -2789,7 +2789,6 @@ class EnginePool:
                 error_code="model_unloading",
             )
         except TypeError:
-            # Non-batched engines may expose the older no-argument hook.
             await abort_all()
         except Exception:
             logger.warning(
