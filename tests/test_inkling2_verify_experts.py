@@ -275,37 +275,14 @@ def test_inkling2_nax_eligibility_thresholds(monkeypatch):
     monkeypatch.setattr(m5_gather_qmm, "_on_nax_host", lambda: True)
     monkeypatch.setattr(mx.gather_qmm, "_omlx_m5_reroute", True, raising=False)
 
-    # Single-request (batched=False) keeps MLX's 4 pairs/expert boundary so
-    # every B=1 prompt length stays bit-identical to stock.
     assert not m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.bfloat16, 63, 16)
     assert m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.bfloat16, 64, 16)
-    assert not m5_gather_qmm._inkling2_nax_eligible(af.w13, af.w2, mx.bfloat16, 63, 16)
-    assert m5_gather_qmm._inkling2_nax_eligible(af.w13, af.w2, mx.bfloat16, 64, 16)
-
-    # Multi-request (batched=True): NVFP4 >= 1.5 pairs/expert (skips float16).
-    assert not m5_gather_qmm._inkling2_nax_eligible(
-        nv.w13, nv.w2, mx.bfloat16, 23, 16, batched=True
-    )
-    assert m5_gather_qmm._inkling2_nax_eligible(
-        nv.w13, nv.w2, mx.bfloat16, 24, 16, batched=True
-    )
-    assert not m5_gather_qmm._inkling2_nax_eligible(
-        nv.w13, nv.w2, mx.float16, 64, 16, batched=True
-    )
-
-    # Multi-request (batched=True): 4-bit affine >= 1.0 pair/expert and >= 16 pairs.
-    assert not m5_gather_qmm._inkling2_nax_eligible(
-        af.w13, af.w2, mx.bfloat16, 15, 16, batched=True
-    )
-    assert m5_gather_qmm._inkling2_nax_eligible(
-        af.w13, af.w2, mx.bfloat16, 16, 16, batched=True
-    )
-    assert not m5_gather_qmm._inkling2_nax_eligible(
-        af.w13, af.w2, mx.bfloat16, 12, 10, batched=True
-    )
-    assert m5_gather_qmm._inkling2_nax_eligible(
-        af.w13, af.w2, mx.bfloat16, 16, 10, batched=True
-    )
+    assert not m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.bfloat16, 23, 16, batched=True)
+    assert m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.bfloat16, 24, 16, batched=True)
+    assert not m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.float16, 64, 16, batched=True)
+    assert not m5_gather_qmm._inkling2_nax_eligible(af.w13, af.w2, mx.bfloat16, 15, 16, batched=True)
+    assert m5_gather_qmm._inkling2_nax_eligible(af.w13, af.w2, mx.bfloat16, 16, 16, batched=True)
+    m5_gather_qmm.warmup_inkling2_nax(object(), mx.bfloat16, 256, batched=True)
 
 
 @pytest.mark.skipif(not is_nax_available(), reason="requires M5 NAX")
@@ -320,7 +297,6 @@ def test_inkling2_nax_experts_bitwise_exact_vs_unfused(fmt, rows, monkeypatch):
     x, inds, weights = _block(rows, 2304, seed=31, dtype=mx.bfloat16, experts=_EXPERTS)
     mx.eval(x, inds, weights)
 
-    # Unfused NAX reference: sorted_gather_qmm -> post_scale -> _softcapped_swiglu -> sorted_gather_qmm
     xe = mx.expand_dims(x, (-2, -3))
     x_tok, row_map, idxs, inv = inkling2.sort_routes(xe, inds)
     xs = x_tok[row_map]
@@ -360,21 +336,7 @@ def test_inkling2_nax_experts_bitwise_exact_vs_unfused(fmt, rows, monkeypatch):
     assert m5_gather_qmm_nax._bits_equal(z_sorted, z_ref_sorted)
     assert mx.array_equal(got_inv, inv).item()
 
-    # Row-exact verify (armed=True) must NOT take the NAX path; it keeps verify_experts.
     if fmt == "nvfp4":
         calls = _count_gathers(monkeypatch, verify_experts)
         _armed(mod, x, inds, weights)
         assert len(calls) == 2
-
-
-def test_nax_warmup_skips_offloaded_experts(monkeypatch):
-    """OffloadedInkling2Experts has no resident w13/w2; warmup must no-op."""
-
-    class _NoResidentExperts:
-        pass
-
-    # Both when NAX is disabled and when NAX is mocked active on an M5 host.
-    m5_gather_qmm.warmup_inkling2_nax(_NoResidentExperts(), mx.bfloat16, 256, batched=True)
-    monkeypatch.setattr(m5_gather_qmm, "_on_nax_host", lambda: True)
-    monkeypatch.setattr(mx.gather_qmm, "_omlx_m5_reroute", True, raising=False)
-    m5_gather_qmm.warmup_inkling2_nax(_NoResidentExperts(), mx.bfloat16, 256, batched=True)

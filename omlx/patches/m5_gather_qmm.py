@@ -413,21 +413,16 @@ def _inkling2_nax_eligible(
         return False
     for proj in (w13, w2):
         w, scales = proj.get("weight"), proj.get("scales")
-        if not isinstance(w, mx.array) or not isinstance(scales, mx.array):
-            return False
-        if not all(hasattr(proj, a) for a in ("group_size", "bits", "mode")):
-            return False
-        if proj.mode not in ("affine", "nvfp4", "mxfp4"):
-            return False
-        if proj.scales_in_kernel(dtype):
+        if (
+            not isinstance(w, mx.array)
+            or not isinstance(scales, mx.array)
+            or proj.mode not in ("affine", "nvfp4", "mxfp4")
+            or proj.scales_in_kernel(dtype)
+        ):
             return False
     if not batched:
-        # Single-request calls keep MLX's 4 pairs/expert boundary so every
-        # B=1 prompt length and decode step stays bit-identical to stock.
+        # Invariant: B=1 stays at MLX's 4 pairs/expert boundary for solo parity.
         return pairs >= 4 * experts
-    # Multi-request verify crossover measured on M5 Ultra (real code tokens):
-    # NAX beats scalar verify_experts from 1.5 pairs/expert on NVFP4 (24 rows
-    # at E=128) and from 1.0 pair/expert on 4-bit affine (16 rows at E=128).
     if w13.mode == "nvfp4":
         return pairs * 2 >= 3 * experts
     return pairs >= experts
@@ -437,42 +432,25 @@ def warmup_inkling2_nax(
     experts_mod, dtype, pairs: int, *, batched: bool = False
 ) -> None:
     """Populate the NAX canary cache outside ``mx.compile`` before tracing."""
-    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
-        return
     w13 = getattr(experts_mod, "w13", None)
     w2 = getattr(experts_mod, "w2", None)
     if w13 is None or w2 is None:
         return
-    experts = int(w13.weight.shape[0]) if isinstance(w13.get("weight"), mx.array) else 0
+    w = w13.get("weight")
+    experts = int(w.shape[0]) if isinstance(w, mx.array) else 0
     if not _inkling2_nax_eligible(w13, w2, dtype, pairs, experts, batched=batched):
         return
-    for proj, is_w13 in ((w13, True), (w2, False)):
-        w = proj.get("weight")
-        if not isinstance(w, mx.array) or w.ndim != 3:
-            continue
-        n = int(w.shape[1])
-        k = int(w.shape[2]) * 32 // int(proj.bits)
-        if n % _nax._BN or k % 32:
-            continue
-        plan = _nax._plan(pairs, int(w.shape[0]), k, n)
-        if plan.sched == _nax._SCHED_DB and (k % 64 or plan.bk != 64):
-            plan = plan._replace(sched=_nax._SCHED_SEG)
-        key = (
+    caps = (float(experts_mod._gcap_f), float(experts_mod._ucap_f))
+    for proj, proj_caps in ((w13, caps), (w2, None)):
+        _nax.warmup_inkling(
+            proj.get("weight"),
             dtype,
-            proj.mode,
-            int(proj.bits),
-            int(proj.group_size),
-            plan,
-            True,
-            k % plan.bk == 0,
+            pairs,
+            group_size=int(proj.group_size),
+            bits=int(proj.bits),
+            mode=proj.mode,
+            caps=proj_caps,
         )
-        _nax._checked(key, _nax._self_test)
-        if is_w13:
-            consts = (float(experts_mod._gcap_f), float(experts_mod._ucap_f))
-            _nax._checked(key + (_nax._EPI_INKLING, consts), _nax._self_test_act)
-            _nax._checked(
-                key + (_nax._EPI_INKLING, consts, "map"), _nax._self_test_act_map
-            )
 
 
 def inkling2_nax_experts(
@@ -488,13 +466,7 @@ def inkling2_nax_experts(
     batched: bool = False,
     sorted_rows: bool = False,
 ):
-    """Run Inkling 2's routed experts (w13 + softcapped SwiGLU + w2) on M5 NAX.
-
-    Uses ``sort_routes`` + ``sorted_gather_qmm_inkling(..., row_map=...)`` to
-    eliminate the replicated ``x[order // k]`` gather and separate SwiGLU pass,
-    followed by ``sorted_gather_qmm`` for ``w2``. Bit-identical to unfused NAX
-    ``gather_qmm + _softcapped_swiglu``. Returns None when unsupported.
-    """
+    """Run Inkling 2's routed experts (w13 + softcapped SwiGLU + w2) on M5 NAX, or None."""
     size, _rows, experts = call
     if not _inkling2_nax_eligible(w13, w2, x.dtype, size, experts, batched=batched):
         return None

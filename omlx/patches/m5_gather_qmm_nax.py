@@ -1494,8 +1494,6 @@ def _get_act_kernel(kind: str):
 
 
 def _get_kernel(kind: str):
-    """Build (once) the ``scan``, ``affine`` or ``fp`` kernel object (and
-    the ``*_act`` / ``fp_oai`` / ``*_ink`` epilogue variants)."""
     global _header_failed
     if kind.removesuffix("_map").endswith(("_act", "_oai", "_ink")):
         return _get_act_kernel(kind)
@@ -2426,6 +2424,37 @@ def split_affine_swiglu(x, gate, up, indices, row_map, limit, *, bits, group_siz
     )
 
 
+def _inkling_plan_key(dtype, mode: str, bits: int, group_size: int, M: int, E: int, K: int, N: int, plan: Optional[Plan] = None):
+    if plan is None:
+        plan = _plan(M, E, K, N)
+    if plan.sched == _SCHED_DB and (K % 64 or plan.bk != 64):
+        plan = plan._replace(sched=_SCHED_SEG)
+    return plan, (dtype, mode, bits, group_size, plan, True, K % plan.bk == 0)
+
+
+def warmup_inkling(
+    w: mx.array,
+    dtype,
+    pairs: int,
+    *,
+    group_size: int,
+    bits: int,
+    mode: str,
+    caps: Optional[tuple[float, float]] = None,
+) -> None:
+    if not isinstance(w, mx.array) or w.ndim != 3:
+        return
+    E, N = int(w.shape[0]), int(w.shape[1])
+    K = int(w.shape[2]) * 32 // bits
+    if N % _BN or K % 32:
+        return
+    _, key = _inkling_plan_key(dtype, mode, bits, group_size, pairs, E, K, N)
+    _checked(key, _self_test)
+    if caps is not None:
+        _checked(key + (_EPI_INKLING, caps), _self_test_act)
+        _checked(key + (_EPI_INKLING, caps, "map"), _self_test_act_map)
+
+
 def sorted_gather_qmm_inkling(
     x: mx.array,
     w: mx.array,
@@ -2444,13 +2473,7 @@ def sorted_gather_qmm_inkling(
     verify: bool = True,
     row_map: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
-    """Inkling 2's interleaved w13 projection + softcapped SwiGLU in one NAX kernel.
-
-    ``w`` holds interleaved ``[gate0, up0, gate1, up1, ...]`` rows ``[E, 2 * n, K]``.
-    ``expert_scale`` is an optional per-expert ``[E]`` post-scale in ``x.dtype``
-    (NVFP4 tensor scale); None uses 1.0 (affine layers). With ``row_map``, reads
-    token rows in place without materialising ``x[row_map]``.
-    """
+    """Inkling 2's interleaved w13 projection + softcapped SwiGLU in one NAX kernel."""
     if mode not in ("affine", "nvfp4", "mxfp4") or not supports(
         x, w, scales, biases, indices, group_size, bits, mode, row_map
     ):
@@ -2460,18 +2483,12 @@ def sorted_gather_qmm_inkling(
     if N % _BN:
         return None
     consts = (float(gcap), float(ucap))
-    if not all(math.isfinite(c) and c > 0.0 for c in consts):
-        return None
     if expert_scale is None:
         expert_scale = mx.ones((E,), dtype=x.dtype)
     elif expert_scale.shape != (E,):
         return None
-    if plan is None:
-        plan = _plan(M, E, K, N)
-    if plan.sched == _SCHED_DB and (K % 64 or plan.bk != 64):
-        plan = plan._replace(sched=_SCHED_SEG)
+    plan, key = _inkling_plan_key(x.dtype, mode, bits, group_size, M, E, K, N, plan)
     if verify:
-        key = (x.dtype, mode, bits, group_size, plan, True, K % plan.bk == 0)
         if not _checked(key, _self_test) or not _checked(
             key + (_EPI_INKLING, consts), _self_test_act
         ):
