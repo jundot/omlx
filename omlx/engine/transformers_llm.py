@@ -40,6 +40,7 @@ from transformers import (
 from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
 
 from ..adapter.output_parser import detect_output_parser, repair_tool_parser
+from ..api.thinking import final_turn_start
 from ..api.tool_calling import convert_tools_for_template
 from ..cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from ..cache.paged_cache import PagedCacheManager
@@ -599,7 +600,11 @@ class _TorchRunner:
                 request, self.prefix_cache.block_size
             )
         think_end = opened_think_end(
-            tokens, self._think_start, self._think_end, self._think_pairs
+            tokens,
+            self._think_start,
+            self._think_end,
+            self._think_pairs,
+            turn_start=final_turn_start(self._tokenizer, tokens),
         )
         request.needs_think_prefix = think_end is not None
         seq = _Sequence(

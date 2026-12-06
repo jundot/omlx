@@ -117,8 +117,7 @@ def final_turn_start(tokenizer, prompt_token_ids: Sequence[int]) -> int | None:
     """Return the index of the last chat turn marker, or None.
 
     None also covers a tokenizer that resolves no marker, so a caller can fall
-    back to its own tail rule. The scan stops at the first marker it finds, so
-    its cost tracks the final turn rather than the whole prompt.
+    back to its own tail rule.
     """
     markers = {
         token_id
