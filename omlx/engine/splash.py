@@ -1445,6 +1445,10 @@ class SplashEngine(BaseEngine):
 
     def _load_tokenizer(self) -> None:
         config = _read_config(self._path) or {}
+        if config.get("model_type") in ("inkling2", "inkling2_loop"):
+            from ..patches.inkling2 import apply_inkling2_transformers_patch
+
+            apply_inkling2_transformers_patch()
         tokenizer = _tokenizer_dir(self._path, splash_family(config))
         self._tokenizer = AutoTokenizer.from_pretrained(str(tokenizer))
         self._model_type = config.get("model_type")
