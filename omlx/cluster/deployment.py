@@ -15,10 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from .coordinator_route import (
-    COORDINATOR_ADDRESSES_ENV,
-    encode_coordinator_addresses,
-)
+from .coordinator_route import COORDINATOR_ADDRESSES_ENV
 from .performance import (
     ExecutionSettings,
     NodePerformanceProfile,
@@ -142,7 +139,6 @@ def _hostfile_ips(host: ClusterHost) -> list[str]:
 def _validate_coordinator_ip(value: str) -> str:
     value = value.strip()
     try:
-        # Rank zero's bootstrap listeners are IPv4 sockets.
         return str(ipaddress.IPv4Address(value))
     except ValueError as exc:
         raise ValueError(f"invalid coordinator IP: {value!r}") from exc
@@ -217,9 +213,6 @@ class ClusterHost:
     ips: tuple[str, ...]
     rdma: tuple[RDMAPath, ...] = ()
     python_executable: str | None = None
-    # Where this rank reaches rank zero, when that is not the address the
-    # launcher announces for rank zero. Macs cabled as a mesh share a different
-    # subnet with rank zero on every cable. Never set on rank zero itself.
     coordinator_ip: str | None = None
 
     def __post_init__(self) -> None:
@@ -508,13 +501,7 @@ class ClusterDeployment:
 
     @property
     def coordinator_addresses(self) -> tuple[str, ...]:
-        """Where each rank reaches rank zero, indexed by rank.
-
-        Empty while one address serves every rank: the first IP of rank
-        zero's hostfile entry, which ``mlx.launch`` announces to all of them.
-        A rank given no address of its own uses that one, and it fills rank
-        zero's own entry.
-        """
+        """Each rank's address for rank zero, or empty when one serves all."""
 
         if not any(host.coordinator_ip for host in self.hosts):
             return ()
@@ -527,8 +514,7 @@ class ClusterDeployment:
         )
         if self.coordinator_addresses:
             envs.append(
-                f"{COORDINATOR_ADDRESSES_ENV}="
-                f"{encode_coordinator_addresses(self.coordinator_addresses)}"
+                f"{COORDINATOR_ADDRESSES_ENV}={','.join(self.coordinator_addresses)}"
             )
         return {
             "backend": self.backend,

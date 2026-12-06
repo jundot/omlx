@@ -93,8 +93,6 @@ class RankControlPlane(AbstractContextManager["RankControlPlane"]):
         self.world_size = int(world_size)
         self.host = str(host)
         self.port = int(port)
-        # Macs cabled as a mesh reach rank zero on a different address each,
-        # so rank zero listens wherever a worker was told to connect.
         self._listen_hosts = tuple(str(item) for item in listen_hosts) or (self.host,)
         self._token = encoded_token.ljust(64, b"\0")
         self._connect_timeout = float(connect_timeout)
@@ -134,10 +132,6 @@ class RankControlPlane(AbstractContextManager["RankControlPlane"]):
         ).digest()
 
     def _accept_one(self, timeout: float) -> tuple[socket.socket, Any] | None:
-        """The next worker connection on any listen address, if one arrives in time."""
-
-        # selectors rather than select(): a rank that holds many open files can
-        # hand these sockets descriptors select() cannot address.
         with selectors.DefaultSelector() as selector:
             for listener in self._listeners:
                 selector.register(listener, selectors.EVENT_READ)

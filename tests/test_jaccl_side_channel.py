@@ -100,18 +100,11 @@ def test_sidecar_orders_ranks_without_using_parent_network(monkeypatch, tmp_path
 
 @pytest.fixture
 def second_local_ipv4() -> str:
-    """A local IPv4 address besides 127.0.0.1, for rank zero's second listener.
-
-    Linux answers on all of 127.0.0.0/8. macOS answers on 127.0.0.1 alone, so
-    the address of its default-route interface stands in.
-    """
-
     candidates = ["127.0.0.2"]
     with (
         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe,
         contextlib.suppress(OSError),
     ):
-        # Connecting a datagram socket picks a route and sends nothing.
         probe.connect(("192.0.2.1", 9))
         candidates.append(probe.getsockname()[0])
     for candidate in candidates:
@@ -125,14 +118,6 @@ def second_local_ipv4() -> str:
 
 
 def _mesh(monkeypatch, rank_two_address: str, *, timeout: float) -> SimpleNamespace:
-    """Announce rank zero where no rank reaches it, and give each rank a route.
-
-    mlx.launch names rank zero by one address for every rank; 192.0.2.1
-    (TEST-NET-1) stands in for it. Rank one is sent to 127.0.0.1 and rank two
-    to another local address, so rank zero has to accept on both. Returns
-    the rank-control arguments every rank is launched with.
-    """
-
     monkeypatch.setenv("MLX_JACCL_COORDINATOR", f"192.0.2.1:{_free_loopback_port()}")
     monkeypatch.setenv(
         "OMLX_COORDINATOR_ADDRESSES", f"192.0.2.1,127.0.0.1,{rank_two_address}"
@@ -159,8 +144,6 @@ def test_every_rank_bootstraps_on_its_own_route_to_rank_zero(
     monkeypatch, second_local_ipv4, transport
 ):
     if transport == "direct" and sys.platform == "darwin":
-        # A rank can connect between rank zero's bind() and listen(), and macOS
-        # drops that SYN instead of refusing it (about 1 run in 600).
         pytest.skip("macOS bootstraps through the sidecar")
     args = _mesh(monkeypatch, second_local_ipv4, timeout=5.0)
     monkeypatch.setattr(
@@ -170,7 +153,6 @@ def test_every_rank_bootstraps_on_its_own_route_to_rank_zero(
     errors: list[BaseException] = []
 
     def rank(index: int) -> None:
-        # Both bootstrap channels, in the order run_worker opens them.
         try:
             gather = jaccl_all_gather_factory(index, 3)
             gathered = gather(str(index).encode(), 1)
@@ -181,7 +163,7 @@ def test_every_rank_bootstraps_on_its_own_route_to_rank_zero(
                 results[index] = (gathered, control.broadcast_object(sent))
             if transport == "sidecar":
                 gather.close()
-        except BaseException as exc:  # propagate thread failures to pytest
+        except BaseException as exc:
             errors.append(exc)
 
     threads = [
@@ -208,7 +190,6 @@ def test_rank_zero_on_two_addresses_still_gives_up_at_its_deadline(
     waited: list[float] = []
 
     def rank_zero() -> None:
-        # Neither rank one nor rank two ever arrives.
         started = time.monotonic()
         with contextlib.suppress(RuntimeError, TimeoutError):
             if channel == "rank-control":

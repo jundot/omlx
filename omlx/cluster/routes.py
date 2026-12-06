@@ -856,11 +856,10 @@ def _resolve_fabric(
             verified_links[key] = verify(link)
         return verified_links[key]
 
-    # Each host is described by its link to the first host that is not itself.
-    # For every host but the first that is its link to rank zero, so the peer
-    # end of it is where that host reaches rank zero. Backend readiness is
-    # stricter: a collective is a full graph, so every pair must also answer
-    # before any fast backend is named or activation is allowed.
+    # Each host is described by its link to the first host that is not itself:
+    # that is the address the rest of the cluster reaches it on. Backend
+    # readiness is stricter: a collective is a full graph, so every pair must
+    # also answer before any fast backend is named or activation is allowed.
     links = [
         resolve_link_addresses(
             host,
@@ -925,10 +924,6 @@ def _resolve_fabric(
         reason = blocker
     backend = "ring" if blocker else proposed
 
-    # mlx.launch announces rank zero by the first address of its entry, which
-    # is on its link to rank one. Macs cabled as a mesh share a different
-    # subnet with rank zero on every cable, so a rank that reaches rank zero
-    # elsewhere is told where.
     announced = links[0].source.address if links[0].source else None
     described = []
     for index, (host, link) in enumerate(zip(hosts, links)):

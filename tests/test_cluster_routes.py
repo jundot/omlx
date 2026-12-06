@@ -995,8 +995,6 @@ def test_a_thunderbolt_cable_the_cluster_cannot_use_is_named_before_activation(
 def test_autoconfigure_gives_the_third_mac_of_a_mesh_its_own_route_to_rank_zero(
     monkeypatch,
 ):
-    # A Thunderbolt cable with RDMA between every pair of Macs, each cable
-    # its own subnet.
     hosts = {
         "127.0.0.1": ["10.0.1.1", "10.0.2.1"],
         "studio.local": ["10.0.1.2", "10.0.3.2"],
@@ -1035,8 +1033,6 @@ def test_autoconfigure_gives_the_third_mac_of_a_mesh_its_own_route_to_rank_zero(
     )
 
     assert proposal["activation"]["backend"] == "jaccl"
-    # mlx.launch announces 10.0.1.1, rank zero's end of its cable to rank one.
-    # Rank one reaches it there; rank two only on the cable it shares with zero.
     routes_by_rank = [
         host.get("coordinator_ip") for host in proposal["activation"]["hosts"]
     ]

@@ -179,13 +179,6 @@ def _coordinator_endpoint() -> tuple[str, int]:
 
 
 def _coordinator_route(rank: int, size: int) -> tuple[tuple[str, ...], int]:
-    """Where rank zero listens, or the one address another rank connects to.
-
-    ``MLX_JACCL_COORDINATOR`` is the same for every rank. Macs cabled as a mesh
-    reach rank zero on a different address each, and rank zero then listens on
-    all of them.
-    """
-
     host, port = _coordinator_endpoint()
     addresses = coordinator_addresses(size, host)
     if rank == 0:
@@ -194,10 +187,6 @@ def _coordinator_route(rank: int, size: int) -> tuple[tuple[str, ...], int]:
 
 
 def _accept(listeners: Sequence[socket.socket], timeout: float) -> socket.socket | None:
-    """The next connection on any of ``listeners``, if one arrives in time."""
-
-    # selectors rather than select(): a rank that holds many open files can
-    # hand these sockets descriptors select() cannot address.
     with selectors.DefaultSelector() as selector:
         for listener in listeners:
             selector.register(listener, selectors.EVENT_READ)

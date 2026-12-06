@@ -1411,13 +1411,6 @@ def _apply_rank_wired_limit(budget_bytes: int) -> int:
 def _rank_control_plane(
     args: argparse.Namespace, *, rank: int, world_size: int
 ) -> RankControlPlane | None:
-    """This rank's end of the rank-control channel, when the launch has one.
-
-    ``--control-host`` is the same for every rank. Macs cabled as a mesh reach
-    rank zero on a different address each, so a rank connects to its own and
-    rank zero listens on all of them.
-    """
-
     if not (args.control_host and args.control_port and args.control_token):
         return None
     addresses = coordinator_addresses(world_size, args.control_host)

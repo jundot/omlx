@@ -31,7 +31,7 @@ from typing import Any
 
 from omlx.utils import hardware
 
-from .coordinator_route import COORDINATOR_ADDRESSES_ENV, listen_addresses
+from .coordinator_route import listen_addresses
 from .deployment import ClusterDeployment, validate_ssh_target
 from .liveness import (
     _LOOPBACK_TARGETS,
@@ -1001,15 +1001,9 @@ def _available_launch_ports(
     )
 
 
-def _available_control_port(hosts: str | Sequence[str]) -> int:
-    """Reserve a rank-zero TCP control port on the verified cluster addresses.
+def _available_control_port(hosts: Sequence[str]) -> int:
+    """Reserve a rank-zero TCP control port on the verified cluster address."""
 
-    Rank zero listens on one address per route a rank takes to it, so the port
-    has to be free on every one of them.
-    """
-
-    if isinstance(hosts, str):
-        hosts = (hosts,)
     try:
         addresses = [str(ipaddress.ip_address(host)) for host in hosts]
     except ValueError as exc:
@@ -1027,7 +1021,6 @@ def _available_control_port(hosts: str | Sequence[str]) -> int:
             return port
         except OSError as exc:
             error = exc
-            # Only a port taken on a later address is worth another draw.
             if len(listeners) < 2 or exc.errno != errno.EADDRINUSE:
                 break
         finally:
@@ -1036,26 +1029,6 @@ def _available_control_port(hosts: str | Sequence[str]) -> int:
     raise DistributedLaunchError(
         f"could not reserve rank-control port on {', '.join(addresses)}: {error}"
     ) from error
-
-
-def _launcher_environment(ssh_wrapper_directory: str | Path) -> dict[str, str]:
-    """The environment for ``mlx.launch`` and the local rank it starts.
-
-    ``mlx.launch`` runs rank zero as its own child process, so rank zero sees
-    this environment as well as what the hostfile exports.
-    """
-
-    environment = os.environ.copy()
-    environment["PATH"] = (
-        f"{ssh_wrapper_directory}{os.pathsep}{environment.get('PATH', '')}"
-    )
-    environment["SSH_ASKPASS_REQUIRE"] = "never"
-    environment["PYTHONUNBUFFERED"] = "1"
-    # Only the hostfile names where ranks reach rank zero. A value left in this
-    # process's environment would reach rank zero alone, and would name rank
-    # zero for a launch that may have a different number of ranks.
-    environment.pop(COORDINATOR_ADDRESSES_ENV, None)
-    return environment
 
 
 def _package_version(name: str) -> str:
@@ -1479,7 +1452,10 @@ def run_cluster_performance_probe(
                 ),
             ]
         )
-        environment = _launcher_environment(temporary)
+        environment = os.environ.copy()
+        environment["PATH"] = f"{temporary}{os.pathsep}{environment.get('PATH', '')}"
+        environment["SSH_ASKPASS_REQUIRE"] = "never"
+        environment["PYTHONUNBUFFERED"] = "1"
         try:
             completed = runner(argv, timeout=timeout, env=environment)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -2518,7 +2494,7 @@ class DistributedJobSupervisor:
         self.port, self.collective_port = _available_launch_ports(self.deployment)
         control_host = self.deployment.hosts[0].ips[0]
         self.control_port = _available_control_port(
-            listen_addresses(self.deployment.coordinator_addresses) or control_host
+            listen_addresses(self.deployment.coordinator_addresses) or (control_host,)
         )
         # The plan hash is public deployment identity, not authentication.
         # Mint a fresh launch-scoped secret so an unauthenticated peer on the
@@ -2539,7 +2515,12 @@ class DistributedJobSupervisor:
         )
         self._phase = "loading"
         try:
-            environment = _launcher_environment(self._temporary.name)
+            environment = os.environ.copy()
+            environment["PATH"] = (
+                f"{self._temporary.name}{os.pathsep}{environment.get('PATH', '')}"
+            )
+            environment["SSH_ASKPASS_REQUIRE"] = "never"
+            environment["PYTHONUNBUFFERED"] = "1"
             self.process = subprocess.Popen(
                 argv,
                 stdin=subprocess.DEVNULL,
