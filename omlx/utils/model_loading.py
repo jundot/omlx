@@ -1095,6 +1095,15 @@ def maybe_apply_pre_load_patches(
     dflash_batched = dflash_batched_supported(
         model_type, "vlm" if for_vlm else "batched"
     ) and dflash_batched_requested(model_settings, model_name)
+    # llama served on the VLM engine (e.g. MiniCPM5-2B with an external
+    # DFlash drafter): keep the capture-convention guards active.
+    if model_type == "llama" and for_vlm:
+        try:
+            from ..patches import minicpm5_dspark as _m5d_compat
+            _m5d_compat.install_compat()
+        except Exception as exc:
+            logger.warning("DFlash capture compat install failed: %s", exc)
+
     minimax_dspark = None
     if for_vlm and (
         model_type in minimax_m3_types or text_model_type in minimax_m3_types
@@ -1107,28 +1116,10 @@ def maybe_apply_pre_load_patches(
 
         # Inkling 2 bundles its DSpark draft as mtp.safetensors.
         minimax_dspark = bundled_inkling2_dspark_path(model_name)
-    # MiniCPM5: text-only llama served on the VLM engine with a bundled
-    # DSpark drafter.  Its llama LanguageModel needs capture/rollback hooks,
-    # provided by the single-file monkey-patch; without those the DFlash
-    # block-drafter path cannot attach.
-    minicpm5_dspark = None
-    if model_type == "llama" and for_vlm:
-        try:
-            from ..patches.minicpm5_dspark import (
-                apply as minicpm5_apply,
-                bundled_dspark_path as bundled_minicpm5_path,
-            )
-
-            if bundled_minicpm5_path(model_name) is not None:
-                if minicpm5_apply():
-                    minicpm5_dspark = bundled_minicpm5_path(model_name)
-        except Exception as exc:
-            logger.warning("MiniCPM5 DSpark apply failed: %s", exc)
     if (
         _is_mtp_compatible(config, model_type)
         or dflash_batched
         or minimax_dspark
-        or minicpm5_dspark
     ):
         mtp_enabled = bool(
             model_settings is not None and getattr(model_settings, "mtp_enabled", False)
@@ -1192,7 +1183,7 @@ def maybe_apply_pre_load_patches(
             else:
                 set_mtp_depth(3)
             if mtp_enabled:
-                if minimax_dspark is not None or minicpm5_dspark is not None:
+                if minimax_dspark is not None:
                     backend = "bundled DSpark"
                 elif _has_dspark_heads(config):
                     backend = "embedded DSpark"
@@ -1522,6 +1513,10 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
 
 
 # Model types whose engine runs DFlash as a block drafter, by engine type.
+# Model types whose engine runs Lightning MTP for SenseNova-Loop.
+_SENSENOVA_LOOP_MODEL_TYPES = ("sensenova_loop",)
+
+
 _DFLASH_BATCHED_MODEL_TYPES = {
     "vlm": (
         "qwen3_5",
@@ -1539,6 +1534,9 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "llama",
         "inkling2",
         "inkling2_loop",
+        # Spark X2.5/X2.6 text-only loaded via mlx-vlm with its own
+        # SparkDSpark batched drafter (capture_layer_ids patched).
+        "spark2_5",
     ),
     "batched": (
         "qwen3_5",
@@ -1548,6 +1546,7 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "laguna",
         "mimo_v2",
         "mimo_v2_flash",
+        "spark2_5",
     ),
 }
 
@@ -1634,6 +1633,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type == "bailing_hybrid"
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
+        or model_type in _SENSENOVA_LOOP_MODEL_TYPES
     )
 
 

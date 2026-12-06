@@ -9,7 +9,7 @@ source files byte-identical and puts every change here.
 Why llama needs this module
 ---------------------------
 The MiniCPM5 target is a plain text-only ``llama`` model served through
-mlx-vlm's VLM engine (``omlx_force_engine: "vlm"``).  Its ``LanguageModel``
+mlx-vlm's VLM engine (`model_type_override: "vlm"` in model_settings).  Its ``LanguageModel``
 does NOT expose the speculative-decoding hooks that the oMLX batch generator
 expects from a block-drafter target:
 
@@ -58,6 +58,8 @@ import mlx.core as mx
 import mlx.nn as nn
 
 logger = logging.getLogger(__name__)
+
+_SEED_GUARDED = "_omlx_dflash_seed_prefill_guarded"
 
 # Marker placed on the patched llama classes so re-apply is a no-op.
 _LLAMA_PATCHED = "_omlx_minicpm5_llama_patched"
@@ -664,8 +666,64 @@ def apply() -> bool:
     return llama_ok and depth_ok and post_ok and attach_ok
 
 
+def _patch_scheduler_seed() -> bool:
+    """Guard Scheduler._dflash_seed_prefill against N+1 capture lists.
+
+    Runtime llama wrappers (this module) order hidden_states as the
+    requested captures followed by the head's last-layer hidden, while
+    native llama builds return exactly the requested captures.  The seed
+    path slices the whole list; only the first len(target_layer_ids)
+    entries are the per-layer captures the DFlash context projection
+    expects, so slice to the drafter's layer count before seeding.
+    """
+    try:
+        sched = importlib.import_module("omlx.scheduler")
+    except Exception:
+        return False
+    cls = getattr(sched, "Scheduler", None)
+    if cls is None or getattr(cls, _SEED_GUARDED, False):
+        return True
+
+    def _seed_prefill_guarded(self, request, output, keep_from, position):
+        drafter = sched._block_drafter_for(self.model)
+        hidden = getattr(output, "hidden_states", None)
+        if drafter is None or not hidden:
+            return
+        ids = list(getattr(drafter, "target_layer_ids", None) or ())
+        if ids and len(hidden) > len(ids):
+            hidden = hidden[: len(ids)]
+        drafter.seed_request(
+            request.request_id,
+            [layer[:, keep_from :] for layer in hidden],
+            position,
+        )
+
+    cls._dflash_seed_prefill = _seed_prefill_guarded
+    setattr(cls, _SEED_GUARDED, True)
+    logger.info("DFlash seed-prefill layer-count guard installed")
+    return True
+
+
+def install_compat() -> bool:
+    """Install the capture-convention guards for external-draft llama loads.
+
+    The bundled-drafter gate in utils.model_loading only calls
+    :func: when a bundled drafter directory is present; targets that
+    load an external dflash_draft_model skip it and would otherwise hit
+    the native-vs-wrapper capture convention mismatch.  Idempotent.
+    """
+    seed_ok = _patch_scheduler_seed()
+    llama_ok = _patch_llama_language()
+    if seed_ok and llama_ok:
+        logger.info(
+            "DFlash capture compat installed (seed-prefill guard + llama hooks)"
+        )
+    return seed_ok and llama_ok
+
+
 __all__ = [
     "apply",
+    "install_compat",
     "bind_dspark_drafter",
     "bundled_dspark_path",
     "dspark_initial_depth",
