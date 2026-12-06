@@ -70,6 +70,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from omlx._version import __version__
 
+from .cache.vision_feature_cache import configure_vision_ssd_directory
+from .config import parse_size
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -2684,6 +2686,18 @@ def init_server(
                 logger.warning(f"Model directory unavailable, skipping: {md} ({e})")
                 continue
             logger.warning(f"Model directory created (empty): {md}")
+
+    if global_settings is not None:
+        cache = global_settings.cache
+        if parse_size(cache.vision_ssd_cache_max_size) == 0:
+            try:
+                configure_vision_ssd_directory(
+                    cache.get_ssd_cache_dir(global_settings.base_path) / "vision_features",
+                    0,
+                    cache.vision_ssd_cache_ttl_seconds,
+                )
+            except OSError as exc:
+                logger.warning("Unable to clear disabled vision SSD cache: %s", exc)
 
     # Create engine pool. The pool consults enforcer.get_final_ceiling()
     # for pre-load admission — wired up later in startup once the enforcer
