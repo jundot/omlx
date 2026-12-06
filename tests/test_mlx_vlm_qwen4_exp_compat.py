@@ -13,6 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx_vlm.prompt_utils as vlm_prompt_utils
 import mlx_vlm.utils as vlm_utils
+import numpy as np
 import pytest
 from mlx.utils import tree_flatten, tree_map
 from mlx_lm.models.rope_utils import initialize_rope
@@ -2610,6 +2611,94 @@ def test_ngram_prefetch_computes_the_next_chunks_indices():
     assert seen["prefetch"].shape == seen["call"].shape
     assert mx.array_equal(seen["prefetch"], seen["call"]).item()
 
+
+
+@pytest.mark.parametrize("previous", [None, [[7, 0], [0, 0], [3, 9]]])
+def test_host_ngram_indices_match_the_device_hash(previous):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+
+    config = _tiny_config()
+    config = getattr(config, "text_config", config)
+    embedding = Qwen4ExpNGramEmbedding(config, config.ple_embed_dim, 1, 0)
+    eos = embedding.eos_token_id
+    rng = np.random.default_rng(0)
+    tokens = rng.integers(0, config.vocab_size, size=(3, 9))
+    tokens[0, 2] = tokens[1, 0] = tokens[2, 7] = tokens[2, 8] = eos
+    tokens[0, -1] = config.vocab_size - 1
+    context = (
+        np.full((3, embedding.context_len), eos)
+        if previous is None
+        else np.asarray(previous)
+    )
+    history = np.concatenate([context, tokens], axis=1).astype(np.int64)
+    for length in (1, 3, tokens.shape[1]):
+        device = embedding._ngram_indices(mx.array(history), length)
+        host = embedding._host_ngram_indices(history, length)
+        assert host.dtype == np.int64 and host.shape == tuple(device.shape)
+        assert np.array_equal(host, np.array(device))
+
+
+@pytest.mark.parametrize(("bits", "dtype"), [(5, mx.bfloat16), (None, mx.bfloat16), (None, mx.float16)])
+def test_disk_backed_ple_small_gathers_copy_the_same_rows(tmp_path, bits, dtype):
+    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
+    host = np.array([3, 17, 5, 22, 3, 9, 0, 23], dtype=np.int64)
+    plan = embedding._plan(host)
+    small = embedding._assemble_small(host, plan)
+    reference = embedding._assemble(host, plan)
+    assert small is not None and small.keys() == reference.keys()
+    for family in small:
+        assert small[family].dtype == reference[family].dtype
+        assert np.array_equal(small[family], reference[family])
+    values = embedding.gather_host(host, (2, 4))
+    assert mx.array_equal(values, mx.take(table, mx.array(host), axis=0).reshape(2, 4, 64)).item()
+    embedding.close()
+
+
+def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
+    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=5)
+    indices = np.array([[3, 17, 5], [22, 3, 9]], dtype=np.int64)
+    embedding.prefetch(mx.array(indices))
+    values = embedding.gather_host(indices.reshape(-1), indices.shape)
+    mx.eval(values)
+    assert embedding.last_prefetch_hit is True
+    assert values.shape == (2, 3, 64)
+    assert mx.array_equal(values, embedding(mx.array(indices))).item()
+    assert embedding.last_prefetch_hit is False
+    with pytest.raises(IndexError):
+        embedding.gather_host(np.array([24], dtype=np.int64), (1,))
+    with pytest.raises(IndexError):
+        embedding.gather_host(np.array([-1], dtype=np.int64), (1,))
+    embedding.close()
+
+
+def test_tiny_model_forward_is_unchanged_with_host_hashed_ple():
+    from mlx_vlm.models.qwen4_exp.language import LanguageModel
+
+    config = _tiny_config()
+    model = LanguageModel(config.text_config, config)
+    mx.eval(model.parameters())
+    ple = next(layer.ple for layer in model.model.layers if getattr(layer, "ple", None) is not None)
+    embedding = ple.ple_embedding
+    inner = embedding.ngram_embedding
+    used = []
+
+    class HostTable:
+        def gather_host(self, host, shape):
+            used.append(host.size)
+            return inner(mx.array(host).reshape(shape), embedding._head_row_ranges)
+
+    outputs = []
+    for table in (inner, HostTable()):
+        embedding.ngram_embedding = table
+        cache = model.make_cache()
+        steps = [model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=cache).logits]
+        for token in (5, 6, 7):
+            steps.append(model(mx.array([[token]], dtype=mx.int32), cache=cache).logits)
+        mx.eval(steps)
+        outputs.append(steps)
+    assert len(used) == 4
+    for a, b in zip(*outputs):
+        assert mx.array_equal(a, b).item()
 
 
 def test_ple_gathers_ahead_only_with_a_prefetching_table():
