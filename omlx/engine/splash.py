@@ -47,6 +47,7 @@ from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
+from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
@@ -281,9 +282,7 @@ _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
-# Families whose PLE n-gram table Splash streams from the SSD (--ple-memory).
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
-_PLE_SAFETENSORS_MARKER = ".ple_embedding.ngram_embedding."
 _REQUIRED_MODEL_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -822,17 +821,9 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     if source is None:
         nested = sum((path / name).stat().st_size for name in _nested_shards(path))
         size = _safetensors_bytes(path) + nested
-        table = (
-            sum(
-                _safetensors_tensor_bytes(shard, _PLE_SAFETENSORS_MARKER)
-                for shard in path.glob("*.safetensors")
-            )
-            if streams_ple
-            else 0
-        )
+        table = qwen4_exp_residency_estimate(path).ple_bytes if streams_ple else 0
     else:
         projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
-        # A family without a vision tower never loads the projector.
         loaded = projectors[:1] if splash_has_vision(config) else []
         parts = source.get("parts") or []
         size = sum((path / name).stat().st_size for name in [*parts, *loaded])
@@ -842,18 +833,6 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
             else 0
         )
     return size - (table - min(table, PLE_ROW_CACHE_BYTES))
-
-
-def _safetensors_tensor_bytes(path: Path, marker: str) -> int:
-    with open(path, "rb") as stream:
-        length = int.from_bytes(stream.read(8), "little")
-        header = json.loads(stream.read(length))
-    return sum(
-        end - start
-        for name, spec in header.items()
-        if marker in name
-        for start, end in [spec["data_offsets"]]
-    )
 
 
 def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
@@ -2014,14 +1993,7 @@ class SplashEngine(BaseEngine):
 
     def _weights_bytes(self) -> int:
         if self._weights_size is None:
-            if _gguf_source(_read_config(self._path) or {}) is not None:
-                self._weights_size = _weight_bytes(
-                    self._path, self._target.binary.version
-                )
-            else:
-                self._weights_size = sum(
-                    f.stat().st_size for f in _model_files(self._path)
-                )
+            self._weights_size = _weight_bytes(self._path, self._target.binary.version)
         return self._weights_size
 
     def _reported_memory(self, key: str) -> int:
