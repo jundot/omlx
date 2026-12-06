@@ -11,12 +11,7 @@ from ...patches.mlx_lm_mtp import batch_generator as bg
 
 
 class AcceptanceRates:
-    """Rate at which the target accepts a draft row whose earlier rows it accepted.
-
-    Rows are told apart by position and by whether the block before them was
-    accepted through its first unverified row. Each rate counts its newest
-    labels on top of a prior worth a few labels.
-    """
+    """Acceptance rate per position, apart after a block accepted in full."""
 
     LABELS = 512
     PRIOR_LABELS = 8.0
@@ -51,14 +46,9 @@ class AcceptanceRates:
         labels.append(1 if accepted else 0)
         self._accepted[key] += labels[-1]
 
-    @property
-    def count(self) -> int:
-        return sum(len(labels) for labels in self._labels.values())
-
 
 class CostTable:
-    """Cycle time of each verify depth over one context range, plus the extra
-    time a cycle pays after its predecessor rejected a row."""
+    """Cycle time per verify depth over one context range."""
 
     def __init__(self, costs: dict | None = None, rollback: float = 0.0):
         self.clean: dict[int, float] = dict(costs or {})
@@ -70,8 +60,7 @@ class CostTable:
 
     @property
     def costs(self) -> dict:
-        """Each measured depth's time without a rollback in it, weighing the
-        cycles after a clean block and after a rejection by their counts."""
+        """Each measured depth's time without the rollback a rejection adds."""
         rollback = max(0.0, self.rollback)
         costs = {}
         for d in set(self.clean) | set(self.after_reject):
@@ -102,11 +91,7 @@ class DepthStats:
         self.acceptance = AcceptanceRates(self.positions, *self.RATES)
 
     def table(self, context: int, batched: bool = False) -> CostTable:
-        """The cost table of ``context``'s range: each range is 4x wider.
-
-        A verify shared by several requests prices its rows differently, so
-        it keeps its own.
-        """
+        """The cost table of ``context``'s range; each range is 4x wider."""
         index = 0
         while (
             index < self.CONTEXT_RANGES - 1
@@ -133,30 +118,14 @@ class DepthStats:
 class DraftDepthController:
     """Lightning MTP depth controller for a block drafter's greedy requests.
 
-    Each depth's cycle time is shared by the drafter's requests in one
-    context range, so a request starts from what earlier requests measured
-    instead of sweeping every depth. Once a request settles, depths its
-    range never measured are swept from the deepest down, so every block
-    already holds the rows its verify needs. Later a shallower depth, or a
-    deeper one that could still win at the cost of a shallower one, is
-    probed while it has fewer than three samples, has gone unmeasured for
-    a while, or is shallower than the current depth yet priced above it.
-    A sample counts only when the depth repeats: the cycle after a switch
-    still drafts and rolls back for the old depth. A cycle after a
-    rejection pays a rollback, which is learned apart and charged to the
-    depth by its chance of a rejection. Probe samples replace half of the
-    old estimate, so one slow cycle cannot price a depth out for good.
-
-    A row's acceptance chance is a shared rate per position, split by
-    whether the target accepted the last block through its first unverified
-    row. A request weighs its own recent labels per position against that
-    shared rate, so the content at hand sets how deep its rows hold. The
-    unverified row is drafted for its free label.
+    Per-depth cycle times and per-position acceptance rates are shared by the
+    drafter's requests, so a request does not sweep every depth; a depth is
+    probed only while it could still win or its estimate has gone stale.
     """
 
-    TAU_MS = 400.0
-    SPIKE_RATIO = 2.0
-    SPIKE_DAMP = 0.25
+    TAU_MS = bg._DepthController.TAU_MS
+    SPIKE_RATIO = bg._DepthController.SPIKE_RATIO
+    SPIKE_DAMP = bg._DepthController.SPIKE_DAMP
     ROW_COST = 0.15
     SETTLE_CYCLES = 16
     MIN_SAMPLES = 3
@@ -166,9 +135,9 @@ class DraftDepthController:
     ROLLBACK_RATE = 0.02
     REQUEST_PRIOR = 8.0
     REQUEST_MEMORY = 0.97
-    EXIT_MARGIN = 1.15
-    EXIT_STREAK = 16
-    EXIT_CONFIRM = 16
+    EXIT_MARGIN = bg._DepthController.EXIT_MARGIN
+    EXIT_STREAK = bg._DepthController.EXIT_STREAK
+    EXIT_CONFIRM = bg._DepthController.EXIT_CONFIRM
 
     def __init__(
         self,
@@ -379,16 +348,4 @@ class DraftDepthController:
         return (
             self.exit_streak >= self.EXIT_STREAK
             and self._streak_spec >= self.EXIT_CONFIRM
-        )
-
-    def describe(self) -> str:
-        costs = ", ".join(
-            f"{d}:{c:.2f}/{self.table.samples.get(d, 0)}"
-            for d, c in sorted(self.table.costs.items())
-        )
-        return (
-            f"cur={self.cur} cycles={self.cycles} context={self.context} "
-            f"cost_ms={{{costs}}} labels={self.rates.count} "
-            f"after_full={self.after_full} "
-            f"exit_streak={self.exit_streak}"
         )

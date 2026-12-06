@@ -589,7 +589,7 @@ def test_full_block_deepens_the_next_verify_and_labels_its_unverified_row():
     stats.acceptance = AcceptanceRates(4, (0.6, 0.69), (0.88,))
     c = DraftDepthController(stats, 4)
     _note_block(c, 1, 1, [5, 6, 7], emitted=6)
-    assert c.after_full and c.rates.count == 2
+    assert c.after_full and sum(map(len, c.rates._labels.values())) == 2
     c.observe(1, 1, 10.0)
     assert c.cur == 4
     _note_block(c, 4, 0, [5, 6, 7, 8, 9], emitted=3)

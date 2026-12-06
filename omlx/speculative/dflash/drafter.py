@@ -196,12 +196,7 @@ class DFlashDrafter:
         return count
 
     def depth_controller_factory(self, gen_batch):
-        """Depth controller maker shared by this drafter's greedy requests.
-
-        Only a causal DFlash2 checkpoint drafts the rows its next verify uses
-        plus the first unverified one; sampled requests and other drafters
-        keep Lightning MTP's own controller.
-        """
+        """Depth controller maker for greedy requests of a causal DFlash2 checkpoint."""
         causal = getattr(self.model.config, "is_causal", False)
         if not (self.kind == "dflash2" and causal and bg._is_greedy(gen_batch)):
             return None
