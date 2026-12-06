@@ -472,6 +472,7 @@ class ModelSettingsRequest(BaseModel):
     preserve_thinking: bool | None = None
     cache_reasoning_output: bool | None = None
     qwen4_ple_ssd_offload: bool | None = None
+    qwen4_qsa_kv_bits: int | None = None
     deepseek_v41_engram_ssd_offload: bool | None = None
     hy4_engram_ssd_offload: bool | None = None
     deepseek_v41_ced_prefill_enabled: bool | None = None
@@ -3331,6 +3332,15 @@ async def update_model_settings(
         current_settings.qwen4_ple_ssd_offload = bool(
             request.qwen4_ple_ssd_offload
             and is_qwen4_exp_model_type(entry.config_model_type)
+        )
+    if "qwen4_qsa_kv_bits" in sent:
+        bits = request.qwen4_qsa_kv_bits
+        if bits is not None and (isinstance(bits, bool) or bits != 8):
+            raise HTTPException(
+                status_code=400, detail="qwen4_qsa_kv_bits must be null or 8"
+            )
+        current_settings.qwen4_qsa_kv_bits = (
+            bits if is_qwen4_exp_model_type(entry.config_model_type) else None
         )
     if "deepseek_v41_engram_ssd_offload" in sent:
         is_deepseek_v41 = (entry.config_model_type or "").replace(

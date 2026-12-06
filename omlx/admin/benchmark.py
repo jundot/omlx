@@ -392,6 +392,7 @@ _UPLOADED_SETTING_FIELDS = (
     "deepseek_v41_ced_prefill_enabled",
     "deepseek_v41_engram_ssd_offload",
     "qwen4_ple_ssd_offload",
+    "qwen4_qsa_kv_bits",
     "moe_expert_offload_enabled",
     "moe_expert_offload_resident_fraction",
     "specprefill_enabled",
