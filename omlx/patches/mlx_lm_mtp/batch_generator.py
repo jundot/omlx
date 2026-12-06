@@ -1848,6 +1848,21 @@ _COARSE_HEAD_BITS = 3
 _COARSE_HEAD_GROUP = 128
 _COARSE_CANDIDATES = 64
 _COARSE_MIN_VOCAB = 65536
+# Qwen's tokenizer (the same ids in Qwen3.6, Qwen3.8 and Qwen4) numbers its BPE merges
+# in merge order, so ids below this are the common English and code tokens
+# (99.4-99.97% of generated text, code and English notes); most text ids from it
+# on are other languages' merges (Spanish/French 3-4% of tokens, German/Italian
+# 12-13%, CJK 11-26%). While the request's recent text is almost all below it,
+# drafts score only these leading coarse rows (40% of the bytes). Drafts only
+# steer acceptance: verification decides every token.
+_COARSE_PREFIX_ROWS = 100352
+# Ids from here on are chat template and other special tokens, not text.
+_COARSE_PREFIX_TEXT_END = 248044
+# The recent tokens checked, and how many of their text ids may be at or above
+# the prefix. In windows that pass, at most 0.5% of tokens fall outside the
+# prefix for every language measured, so few drafts are lost.
+_COARSE_PREFIX_WINDOW = 256
+_COARSE_PREFIX_MAX_ABOVE = 3
 _COARSE_HEADS: Dict[int, Any] = {}
 _DENSE_RESCORE_KERNEL: Any = None
 
@@ -1924,11 +1939,19 @@ def _dense_rescore(h_row: Any, head: Any, ids: Any, w_view: Any) -> Any:
 class _CoarseDraftHead:
     """MTP chain head that rescores a few coarse candidates per step."""
 
-    def __init__(self, lang, mtp, coarse, w_view=None):
+    def __init__(self, lang, mtp, coarse, w_view=None, prefix=None):
         self.lang = lang
         self.mtp = mtp
         self.coarse = coarse
         self._w_view = w_view
+        # The head over the leading ``_COARSE_PREFIX_ROWS`` coarse rows, if any.
+        self._prefix = prefix
+
+    def narrowed(self):
+        """This head scoring only the leading vocabulary rows, or itself."""
+        if self._prefix is None:
+            return self
+        return _CoarseDraftHead(self.lang, self.mtp, self._prefix, w_view=self._w_view)
 
     def hidden(self, hidden_states, tokens, cache):
         """The head's ``(logits source, chain hidden)``.
@@ -2201,13 +2224,44 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
             mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
         )
         mx.eval(coarse.parameters())
+        prefix = None
+        if rows > _COARSE_PREFIX_ROWS:
+            prefix = nn.QuantizedLinear(
+                int(weight.shape[1]),
+                _COARSE_PREFIX_ROWS,
+                bias=False,
+                group_size=_COARSE_HEAD_GROUP,
+                bits=_COARSE_HEAD_BITS,
+            )
+            # Leading rows of the coarse copy: views, not a second copy.
+            prefix.weight, prefix.scales, prefix.biases = (
+                t[:_COARSE_PREFIX_ROWS]
+                for t in (coarse.weight, coarse.scales, coarse.biases)
+            )
         w_view = _leading_row_view(head.weight) if is_dense else None
-        cached = (coarse, w_view)
+        cached = (coarse, w_view, prefix)
         _COARSE_HEADS[id(head)] = cached
         # The copy lives as long as its model.
         weakref.finalize(head, _COARSE_HEADS.pop, id(head), None)
-    coarse, w_view = cached
-    return _CoarseDraftHead(lang, mtp, coarse, w_view=w_view)
+    coarse, w_view, prefix = cached
+    return _CoarseDraftHead(lang, mtp, coarse, w_view=w_view, prefix=prefix)
+
+
+def _draft_vocab_is_narrow(gen_batch: Any) -> bool:
+    """Whether this request's last ``_COARSE_PREFIX_WINDOW`` tokens (prompt and
+    output) hold at most ``_COARSE_PREFIX_MAX_ABOVE`` text ids at or above
+    ``_COARSE_PREFIX_ROWS``. False when the request's tokens are not available.
+    """
+    tokens = getattr(gen_batch, "tokens", None)
+    if not tokens:
+        return False
+    recent = tokens[0][-_COARSE_PREFIX_WINDOW:]
+    above = sum(
+        1
+        for token in recent
+        if _COARSE_PREFIX_ROWS <= token < _COARSE_PREFIX_TEXT_END
+    )
+    return above <= _COARSE_PREFIX_MAX_ABOVE
 
 
 def _trim_token_buffer(gen_batch: Any, n: int) -> None:
@@ -3522,6 +3576,8 @@ def _chain_next_drafts(
         if (is_greedy_draft or 0 < sparse_k <= 32)
         else None
     )
+    if coarse is not None and _draft_vocab_is_narrow(gen_batch):
+        coarse = coarse.narrowed()
     n = committed.shape[0]
     if coarse is None:
         logits, head_hidden = model.mtp_forward(

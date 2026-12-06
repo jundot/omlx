@@ -7039,6 +7039,128 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
     assert state.hist_offset == 2
 
 
+def _coarse_language(seed):
+    class Mtp(nn.Module):
+        def __call__(self, hidden_states, tokens, embed_tokens, cache):
+            return hidden_states, hidden_states
+
+    class Language(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.model = SimpleNamespace(embed_tokens=None)
+            self.mtp = Mtp()
+            self.lm_head = nn.QuantizedLinear(256, 1 << 16, bias=False, bits=4)
+
+        def mtp_forward(self, *args, **kwargs):
+            raise AssertionError("greedy coarse path must not call mtp_forward")
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    mx.random.seed(seed)
+    lang = Language()
+    mx.eval(lang.parameters())
+    return lang
+
+
+def test_narrowed_coarse_head_scores_only_the_leading_rows(monkeypatch):
+    monkeypatch.setattr(bg, "_COARSE_PREFIX_ROWS", 1 << 15)
+    lang = _coarse_language(15)
+    head = bg._coarse_draft_head(lang)
+    narrow = head.narrowed()
+    assert narrow.coarse.weight.shape[0] == 1 << 15
+    assert head.coarse.weight.shape[0] == 1 << 16
+    # The leading rows of the same coarse copy.
+    assert mx.array_equal(narrow.coarse.weight, head.coarse.weight[: 1 << 15]).item()
+
+    h = mx.random.normal((1, 1, 256))
+    ids, lp = narrow.candidates(h)
+    assert max(ids.tolist()[0]) < 1 << 15
+    exact = lang.lm_head(h[:, -1, :]).astype(mx.float32)
+    picked = mx.take_along_axis(exact, ids, axis=-1)
+    assert mx.allclose(lp, picked - mx.logsumexp(picked), atol=1e-4).item()
+    leading = exact[:, : 1 << 15]
+    assert narrow.greedy_token(h).item() == mx.argmax(leading).item()
+
+
+def test_coarse_head_below_the_prefix_has_no_narrow_copy():
+    lang = _coarse_language(16)
+    head = bg._coarse_draft_head(lang)
+    assert head.narrowed() is head
+
+
+def test_draft_vocab_narrows_while_recent_text_stays_below_the_prefix(monkeypatch):
+    monkeypatch.setattr(bg, "_COARSE_PREFIX_ROWS", 100)
+    monkeypatch.setattr(bg, "_COARSE_PREFIX_TEXT_END", 200)
+    monkeypatch.setattr(bg, "_COARSE_PREFIX_WINDOW", 10)
+    monkeypatch.setattr(bg, "_COARSE_PREFIX_MAX_ABOVE", 2)
+    tokens = [5, 99, 7]
+    gen_batch = SimpleNamespace(tokens=[tokens])
+    assert bg._draft_vocab_is_narrow(gen_batch)
+    # A few text ids at or above the prefix keep it narrow; special ids never count.
+    tokens += [100, 150, 200, 250, 250]
+    assert bg._draft_vocab_is_narrow(gen_batch)
+    tokens += [101]
+    assert not bg._draft_vocab_is_narrow(gen_batch)
+    # Only the last window counts: once they scroll out, it narrows again.
+    tokens += [1] * 4
+    assert not bg._draft_vocab_is_narrow(gen_batch)
+    tokens += [1]
+    assert bg._draft_vocab_is_narrow(gen_batch)
+    assert not bg._draft_vocab_is_narrow(SimpleNamespace())
+
+
+@pytest.mark.parametrize("high", [False, True])
+def test_chain_next_drafts_narrows_the_coarse_head_by_request_tokens(monkeypatch, high):
+    monkeypatch.setattr(bg, "_COARSE_PREFIX_ROWS", 1 << 15)
+    lang = _coarse_language(17)
+    rows = []
+    real_greedy = bg._CoarseDraftHead.greedy_token
+
+    def spy_greedy(self, source):
+        rows.append(self.coarse.weight.shape[0])
+        return real_greedy(self, source)
+
+    monkeypatch.setattr(bg._CoarseDraftHead, "greedy_token", spy_greedy)
+    hidden = mx.random.normal((1, 2, 256)).astype(mx.bfloat16)
+    committed = mx.array([1, 2], dtype=mx.uint32)
+    state = bg._MtpState(uid=0, mtp_cache=[], depth=2)
+    gen_batch = SimpleNamespace(
+        model=lang,
+        samplers=[lambda lp: mx.argmax(lp, -1)],
+        logits_processors=None,
+        tokens=[[3, 4] + [(1 << 15) if high else 9] * 4],
+    )
+    bg._chain_next_drafts(gen_batch, state, hidden, committed, None)
+    mx.eval(state.drafts)
+    assert rows == [1 << 16 if high else 1 << 15] * 2
+
+
+def test_sampled_drafts_from_the_narrowed_head_keep_the_whole_vocabulary_q(monkeypatch):
+    """Sampled candidates come from the prefix, but q still spans the exact head's vocabulary."""
+    monkeypatch.setattr(bg, "_COARSE_PREFIX_ROWS", 1 << 15)
+    lang = _coarse_language(18)
+    hidden = mx.random.normal((1, 2, 256)).astype(mx.bfloat16)
+    committed = mx.array([1, 2], dtype=mx.uint32)
+    state = bg._MtpState(uid=0, mtp_cache=[], depth=2)
+    gen_batch = SimpleNamespace(
+        model=lang,
+        samplers=[make_sampler(temp=0.7, top_k=20)],
+        logits_processors=None,
+        tokens=[[3, 4, 9]],
+    )
+    mx.random.seed(19)
+    bg._chain_next_drafts(gen_batch, state, hidden, committed, None)
+    q = state.draft_accept_lps
+    assert isinstance(q, bg.SparseDraftQ)
+    assert q.vocab == 1 << 16
+    assert max(q.ids.reshape(-1).tolist()) < 1 << 15
+    assert all(token < 1 << 15 for token in state.drafts.tolist())
+    # Each step's density is normalized over the candidates it was drawn from.
+    assert mx.allclose(mx.logsumexp(q.logq, axis=-1), mx.zeros((2,)), atol=1e-4).item()
+
+
 def test_batch_park_verdict_outlives_its_cohort():
     """MTP parked at k rows keeps new cohorts of k or more rows parked for what
     is left of the park, until a cohort where MTP holds up clears it."""
