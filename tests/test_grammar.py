@@ -30,6 +30,7 @@ from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.server import (
     _compile_bare_grammar,
+    _compile_grammar_for_request,
     _compile_with_structural_tag,
     _grammar_reasoning_parser,
     _patch_output_format,
@@ -1371,6 +1372,82 @@ class TestGrammarThinkingBudget:
             xgr.TokenizerInfo(
                 _BUDGET_VOCAB, xgr.VocabType.RAW, stop_token_ids=[_BUDGET_STOP]
             )
+        )
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {},
+            {
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"],
+                "additionalProperties": False,
+            },
+        ],
+    )
+    @pytest.mark.parametrize(
+        "kwargs, reasoning",
+        [
+            ({}, "Check."),
+            ({"reasoning_effort": "high"}, ""),
+            ({"enable_thinking": False}, None),
+            ({"reasoning_effort": "off"}, None),
+            ({"enable_thinking": False, "reasoning_effort": "high"}, "Check."),
+            ({"reasoning_effort": "none"}, None),
+        ],
+    )
+    def test_qwen4_answer_starts_without_padding(self, compiler, schema, kwargs, reasoning):
+        engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
+        response_format = (
+            {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
+            if schema
+            else {"type": "json_object"}
+        )
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format=response_format,
+            chat_template_kwargs=kwargs,
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        if reasoning is not None:
+            assert matcher.accept_string(reasoning)
+            assert matcher.accept_token(_THINK_END)
+        assert matcher.accept_string('{"n":')
+        assert not matcher.accept_string("not JSON")
+        if schema:
+            assert not matcher.accept_string('"wrong type"')
+        assert matcher.accept_string("791}")
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+        assert getattr(compiled, "_omlx_has_thinking_phase", False) is (
+            reasoning is not None
+        )
+        assert not getattr(compiled, "_omlx_thinking_phase_optional", False)
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert not matcher.accept_token(_THINK_START)
+        if reasoning is not None:
+            assert matcher.accept_token(_THINK_END)
+        assert matcher.accept_string('\n\n{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_qwen4_budget_close_needs_no_padding(self, compiler, thinking):
+        engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            structured_outputs={"regex": "abc"},
+            chat_template_kwargs={"enable_thinking": thinking},
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        prefix = [_THINK_END] if thinking else []
+        _sample_through(
+            _budget_processors(compiled),
+            [*prefix, *b"abc", _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _THINK_END else token,
         )
 
     @pytest.mark.parametrize(

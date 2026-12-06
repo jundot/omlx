@@ -110,6 +110,7 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
+from .api.grammar import compile_qwen4_grammar
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -222,7 +223,7 @@ from .api.utils import (
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
-from .engine.vlm import MINIMAX_M3_MODEL_TYPES
+from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
@@ -5939,6 +5940,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "harmony"
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
+    if reasoning_parser is None and engine.model_type == "qwen4_moe":
+        return "qwen4"
     return reasoning_parser
 
 
@@ -5957,6 +5960,18 @@ def _compile_with_structural_tag(
     import xgrammar as xgr
 
     ct_kwargs = chat_template_kwargs or {}
+    if reasoning_parser == "qwen4":
+        template_kwargs = dict(ct_kwargs)
+        _apply_qwen4_moe_reasoning_mode("qwen4_moe", template_kwargs)
+        return compile_qwen4_grammar(
+            compiler,
+            fmt,
+            thinking=(
+                template_kwargs.get("enable_thinking") is not False
+                and template_kwargs.get("reasoning_effort") != "off"
+            ),
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
