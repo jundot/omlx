@@ -3339,7 +3339,7 @@ class VLMBatchedEngine(BaseEngine):
                     remaining_videos,
                 )
                 remaining_videos -= msg_num_videos
-            if role == "user":
+            if role in ("user", "tool"):
                 explicit_images = self._count_content_parts(
                     raw_content, image_part_types
                 )
@@ -3350,7 +3350,8 @@ class VLMBatchedEngine(BaseEngine):
                     msg_num_images = min(explicit_images, remaining_images)
                     remaining_images -= msg_num_images
                 elif (
-                    not has_explicit_images
+                    role == "user"
+                    and not has_explicit_images
                     and remaining_images > 0
                     and not assigned_fallback_images
                 ):
@@ -3362,13 +3363,17 @@ class VLMBatchedEngine(BaseEngine):
                     msg_num_audios = min(explicit_audios, remaining_audios)
                     remaining_audios -= msg_num_audios
                 elif (
-                    not has_explicit_audio
+                    role == "user"
+                    and not has_explicit_audio
                     and remaining_audios > 0
                     and not assigned_fallback_audios
                 ):
                     msg_num_audios = remaining_audios
                     remaining_audios = 0
                     assigned_fallback_audios = True
+            else:
+                explicit_images = 0
+                explicit_audios = 0
 
             if msg_num_images > 0:
                 image_message_ranges.append((idx, msg_num_images))
@@ -3387,6 +3392,44 @@ class VLMBatchedEngine(BaseEngine):
                     or msg.get("reasoning_content")
                 )
             ):
+                if role == "tool" and (explicit_images > 0 or explicit_audios > 0):
+                    # Vision templates only emit pad tokens for canonical
+                    # {"type": "image"/"audio"} parts; raw image_url parts in a
+                    # verbatim tool message render nothing, so the extracted
+                    # media would have no pad to pair with. Markers are bounded
+                    # by the assigned count and surplus parts are dropped —
+                    # an unpaired pad would misalign every later image.
+                    marker_content: list[Any] = []
+                    marked_images = 0
+                    marked_audios = 0
+                    for item in raw_content if isinstance(raw_content, list) else []:
+                        if isinstance(item, dict):
+                            item_type = item.get("type", "")
+                        else:
+                            item_type = getattr(item, "type", "")
+                        if item_type in image_part_types:
+                            if marked_images < msg_num_images:
+                                marker_content.append({"type": "image"})
+                                marked_images += 1
+                        elif item_type in audio_part_types:
+                            if marked_audios < msg_num_audios:
+                                marker_content.append({"type": "audio"})
+                                marked_audios += 1
+                        elif isinstance(item, dict):
+                            marker_content.append(item)
+                        elif isinstance(item, str):
+                            marker_content.append({"type": "text", "text": item})
+                        else:
+                            marker_content.append(
+                                {
+                                    "type": item_type or "text",
+                                    "text": getattr(item, "text", ""),
+                                }
+                            )
+                    if not marker_content:
+                        marker_content.append({"type": "text", "text": content})
+                    msg = dict(msg)
+                    msg["content"] = marker_content
                 formatted_messages.append(msg)
             elif model_type == "glm5_next" and (
                 msg_num_images > 0 or msg_num_audios > 0

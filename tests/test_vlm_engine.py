@@ -2786,6 +2786,150 @@ class TestFormatMessagesForVLMTemplate:
 
         assert "reasoning_content" not in formatted[0]
 
+    def test_tool_message_image_gets_image_marker(self):
+        """An image in a role:"tool" result gets a pad marker, not a verbatim
+        image_url part the template cannot see (#6056)."""
+        engine = _make_loaded_engine(model_type="qwen4_exp")
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,abc"},
+        }
+        messages = [
+            {"role": "user", "content": "What color is the cap?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "vision_analyze",
+                            "arguments": '{"image_url": "/tmp/photo.png"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "Image loaded."},
+                    image,
+                ],
+            },
+        ]
+
+        formatted, image_ranges = engine._format_messages_for_vlm_template(
+            messages, num_images=1
+        )
+
+        tool_msg = formatted[2]
+        assert tool_msg["role"] == "tool"
+        assert tool_msg["tool_call_id"] == "c1"
+        assert [p.get("type") for p in tool_msg["content"]] == ["text", "image"]
+        assert image_ranges == [(2, 1)]
+        # The raw data URI part must not reach the template.
+        assert not any(p.get("type") == "image_url" for p in tool_msg["content"])
+        # The caller's message list is untouched.
+        assert messages[2]["content"][1] is image
+
+    def test_tool_message_media_assignments_follow_message_order(self):
+        """A tool image ahead of a user image consumes image slots in order."""
+        engine = _make_loaded_engine(model_type="qwen4_exp")
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,abc"},
+        }
+        messages = [
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [image],
+            },
+            {
+                "role": "user",
+                "content": [image, {"type": "text", "text": "same?"}],
+            },
+        ]
+
+        formatted, image_ranges = engine._format_messages_for_vlm_template(
+            messages, num_images=2
+        )
+
+        assert image_ranges == [(0, 1), (1, 1)]
+        assert self._count_image_placeholders(formatted) == 2
+
+    def test_tool_message_media_beyond_extracted_count_is_dropped(self):
+        """Media parts with no extracted pixel never emit unpaired markers."""
+        engine = _make_loaded_engine(model_type="qwen4_exp")
+        messages = [
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "Image loaded."},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,abc"},
+                    },
+                ],
+            },
+        ]
+
+        formatted, image_ranges = engine._format_messages_for_vlm_template(
+            messages, num_images=0
+        )
+
+        tool_msg = formatted[0]
+        assert all(
+            p.get("type") not in {"image", "image_url", "input_image"}
+            for p in tool_msg["content"]
+            if isinstance(p, dict)
+        )
+        assert image_ranges == []
+
+    def test_tool_message_audio_gets_audio_marker(self):
+        """An input_audio part in a tool result becomes an audio marker."""
+        engine = _make_loaded_engine(model_type="qwen4_exp")
+        messages = [
+            {
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": "abc", "format": "wav"},
+                    },
+                ],
+            },
+        ]
+
+        formatted, image_ranges = engine._format_messages_for_vlm_template(
+            messages, num_images=0, num_audios=1
+        )
+
+        assert [p.get("type") for p in formatted[0]["content"]] == ["audio"]
+
+    def test_text_only_tool_message_stays_verbatim(self):
+        """A tool message without media parts is appended untouched."""
+        engine = _make_loaded_engine(model_type="qwen4_exp")
+        tool_msg = {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "42",
+        }
+        messages = [
+            {"role": "user", "content": "meaning?"},
+            tool_msg,
+        ]
+
+        formatted, _ = engine._format_messages_for_vlm_template(
+            messages, num_images=0
+        )
+
+        assert formatted[1] is tool_msg
+
 
 # ---------------------------------------------------------------------------
 # TestCountChatTokens
