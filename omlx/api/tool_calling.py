@@ -2855,7 +2855,6 @@ class ToolCallStreamFilter:
         return self._tail_is_payload(self._recovery_candidate)
 
     def _tail_is_payload(self, tail: str) -> bool:
-        """Whether ``tail`` starting at an opener holds call payload, not prose."""
         if not tail:
             return False
         if self._opens_payload_at(tail, 0):
@@ -2921,12 +2920,7 @@ class ToolCallStreamFilter:
 
     @property
     def call_markup_seen(self) -> bool:
-        """Whether withheld markup is call evidence, not quoted prose.
-
-        A completed or in-flight envelope counts only when its tail looks like
-        a call; a quoted marker in prose must not read as a tool call.
-        """
-
+        """Whether withheld markup is a tool call, not a marker quoted in prose."""
         if self._saw_tool_call_envelope:
             return True
         if self._suppressing or self._ifm_pending_parts is not None:
