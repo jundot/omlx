@@ -1651,13 +1651,17 @@ _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3),
 _QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
 _QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2)}
+_M5_PRO_VERIFY_IN_TILES = {7: (2, 7), 12: (4, 4), 14: (2, 7), 16: (4, 4)}
+_M5_PRO_VERIFY_OUT_TILES = {7: (2, 7), 12: (4, 4), 14: (2, 7), 16: (4, 4)}
 
 
 def _qwen4_verify_in_tile(rows):
     return _QWEN4_VERIFY_IN_TILES.get(rows) or _qwen4_verify_in_geometry(rows)
 
 
-def _qwen4_verify_in_tile_8bit(rows):
+def _qwen4_verify_in_tile_8bit(rows, m5_pro=False):
+    if m5_pro and rows in _M5_PRO_VERIFY_IN_TILES:
+        return _M5_PRO_VERIFY_IN_TILES[rows]
     return _QWEN4_VERIFY_IN_TILES_8BIT.get(rows) or _qwen4_verify_in_geometry(rows)
 
 
@@ -1665,7 +1669,9 @@ def _qwen4_verify_out_tile(rows):
     return _QWEN4_VERIFY_OUT_TILES.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
-def _qwen4_verify_out_tile_8bit(rows):
+def _qwen4_verify_out_tile_8bit(rows, m5_pro=False):
+    if m5_pro and rows in _M5_PRO_VERIFY_OUT_TILES:
+        return _M5_PRO_VERIFY_OUT_TILES[rows]
     return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
@@ -1699,6 +1705,17 @@ def _build_qwen4_verify_plan(module):
         weights, scales, biases, _, group_size, bits, mode = fused
         in_tile = _qwen4_verify_in_tile_8bit if bits == 8 else _qwen4_verify_in_tile
         out_tile = _qwen4_verify_out_tile_8bit if out.bits == 8 else _qwen4_verify_out_tile
+        m5_pro = (
+            module.hidden_size == 2048
+            and module.value_dim == 4096
+            and dtype == mx.bfloat16
+            and bits == out.bits == 8
+            and group_size == out.group_size == 64
+            and mx.device_info().get("device_name") == "Apple M5 Pro"
+        )
+        if m5_pro:
+            in_tile = functools.partial(_qwen4_verify_in_tile_8bit, m5_pro=True)
+            out_tile = functools.partial(_qwen4_verify_out_tile_8bit, m5_pro=True)
         in_rows = rows_qmv(
             weights,
             scales,
@@ -1709,6 +1726,7 @@ def _build_qwen4_verify_plan(module):
             dtype,
             in_tile,
             unrolled=True,
+            pad_rows=(11, 13) if m5_pro else (),
         )
         out_rows = rows_qmv(
             out.weight,
@@ -1720,6 +1738,7 @@ def _build_qwen4_verify_plan(module):
             dtype,
             out_tile,
             unrolled=True,
+            pad_rows=(11, 13) if m5_pro else (),
         )
         if in_rows is None or out_rows is None:
             return None
