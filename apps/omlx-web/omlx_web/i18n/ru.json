@@ -2176,6 +2176,7 @@
   "chat.allow_svg": "Разрешить SVG",
   "chat.allow_svg_warning": "Осторожно: возможно внедрение вредоносного кода.",
   "chat.close_sidebar": "Закрыть боковую панель",
+  "chat.go_to_admin": "Вернуться к админу",
   "chat.drawer_title": "Настройки модели и профиль",
   "chat.stop_generating_tooltip": "Остановить генерацию",
   "chat.show_settings_tooltip": "Показать настройки",

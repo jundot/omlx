@@ -48870,6 +48870,42 @@
         }
       }
     },
+    "status.updates.channel.installed_sub" : {
+      "comment" : "Update channel sublabel when the installed build widens the selected channel; placeholder is the channel name",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enthält %@-Updates für die installierte Version"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Includes %@ updates for the installed build"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Include gli aggiornamenti %@ per la versione installata"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Включает обновления %@ для установленной версии"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包含已安装版本对应的%@更新"
+          }
+        }
+      }
+    },
     "status.updates.check" : {
       "extractionState" : "manual",
       "localizations" : {

@@ -1137,6 +1137,7 @@ def test_prefill_is_bit_identical_to_mlx_path(monkeypatch, bits, rows, write):
     mx.eval(out)
     assert spies["up_tail"].call_count == 1
     assert spies["down_silu"].call_count == (1 if rows >= 3265 else 0)
+    assert spies["norm_inject"].call_args.kwargs.get("inv", False) == (rows >= 3265)
     mixed, passthrough, injection = out
     assert mixed.shape == (1, rows, HIDDEN) and injection.shape == (1, rows, HC)
     if not write:

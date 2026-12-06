@@ -885,6 +885,62 @@ def _mlx_lm_layout(model, params):
     return saved
 
 
+def test_qwen4_mlx_lm_renamed_modules_inherit_quantization(monkeypatch, tmp_path):
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
+    config = _tiny_config()
+    config.text_config.ple_embed_dim = 256
+    model = qwen4.Model(config)
+    params = dict(tree_flatten(model.parameters()))
+    weights = _mlx_lm_layout(model, params)
+    inject_source = "model.layers.0.attn_hyper_connection.input_mix_weight_down"
+    table_source = "model.layers.0.ple.ple_embedding.ngram_embedding.0"
+    overrides = {
+        inject_source: {"bits": 8, "group_size": 32, "mode": "affine"},
+        table_source: {"bits": 5, "group_size": 64, "mode": "affine"},
+    }
+    packed = {}
+    for source, override in overrides.items():
+        packed[source] = mx.quantize(weights.pop(f"{source}.weight"), **override)
+        for suffix, value in zip(("weight", "scales", "biases"), packed[source]):
+            weights[f"{source}.{suffix}"] = value
+    raw = {
+        "model_type": "qwen4_moe",
+        "text_config": vars(config.text_config),
+        "vision_config": vars(config.vision_config),
+        "quantization": {"bits": 4, "group_size": 64, **overrides},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), weights, metadata={"format": "mlx"}
+    )
+    language.configure_ple_runtime(tmp_path, mode="resident")
+    with _force_qwen4_exp_sanitize_on_load(tmp_path):
+        loaded = vlm_utils.load_model(tmp_path, lazy=True, strict=True)
+
+    layer = loaded.language_model.model.layers[0]
+    for module, source, rows in (
+        (
+            layer.attn_hyper_connection.block_inject_weight,
+            inject_source,
+            slice(config.text_config.hc_lowrank, None),
+        ),
+        (layer.ple.ple_embedding.ngram_embedding.shards[0], table_source, slice(None)),
+    ):
+        got = mx.dequantize(
+            module.weight,
+            module.scales,
+            module.biases,
+            group_size=module.group_size,
+            bits=module.bits,
+            mode=module.mode,
+        )
+        expected = mx.dequantize(*packed[source], **overrides[source])[rows]
+        assert mx.array_equal(got, expected).item()
+
+
 @pytest.mark.parametrize("vision", [False, True])
 @pytest.mark.parametrize("mode", ["resident", "mmap"])
 def test_qwen4_mlx_lm_conversion_loads_like_the_runtime_layout(

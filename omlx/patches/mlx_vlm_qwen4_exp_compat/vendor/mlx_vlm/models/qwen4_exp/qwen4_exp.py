@@ -165,7 +165,10 @@ def _from_mlx_lm_layout(model, weights):
             if key.startswith(old):
                 key = new + key[len(old) :]
                 break
-        renamed[_MLX_LM_NGRAM_TABLE_RE.sub(r".ngram_embedding.shards.\1.", key)] = value
+        table = _MLX_LM_NGRAM_TABLE_RE.sub(r".ngram_embedding.shards.\1.", key)
+        if table != key:
+            model._renamed_module_paths.add(table.rpartition(".")[0])
+        renamed[table] = value
     # mlx-lm: appends each block's injection rows to its mix-down projection.
     for key in [k for k in renamed if "_hyper_connection.input_mix_weight_down." in k]:
         stacked = renamed[key]
@@ -173,6 +176,7 @@ def _from_mlx_lm_layout(model, weights):
             inject = key.replace("input_mix_weight_down", "block_inject_weight")
             renamed[key] = stacked[: text.hc_lowrank]
             renamed[inject] = stacked[text.hc_lowrank :]
+            model._renamed_module_paths.add(inject.rpartition(".")[0])
     # mlx-lm: drops the n-gram id constants, which the config determines.
     for path, module in model.named_modules():
         if path.endswith("ple.ple_embedding"):
@@ -197,6 +201,7 @@ class Model(Qwen3_5Model):
     def __init__(self, config: ModelConfig):
         nn.Module.__init__(self)
         self.config = config
+        self._renamed_module_paths = set()
         if config.vision_config is not None:
             self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
@@ -205,14 +210,22 @@ class Model(Qwen3_5Model):
             self.language_model.bind_mtp_owner(self)
 
     def quantization_path_aliases(self, path: str) -> tuple[str, ...]:
-        """Every prefix a checkpoint's quantization map may name ``path``
+        """Every prefix/source a checkpoint's quantization map may name ``path``
         under: mlx-vlm quantizes the head at ``mtp.``, while a checkpoint
         keeps HF's ``model.language_model.mtp.`` and the sanitizer's
-        ``language_model.model.mtp.``."""
+        ``language_model.model.mtp.``; renamed injection/n-gram paths keep
+        their source module names."""
+        aliases: list[str] = []
         if path.startswith("mtp."):
             rest = path[len("mtp.") :]
-            return tuple(prefix + rest for prefix in _MTP_QUANT_PREFIXES)
-        return ()
+            aliases.extend(prefix + rest for prefix in _MTP_QUANT_PREFIXES)
+        if path in self._renamed_module_paths:
+            source = path.replace("block_inject_weight", "input_mix_weight_down")
+            source = source.replace(".ngram_embedding.shards.", ".ngram_embedding.")
+            for candidate in (source, source.removeprefix("language_model.")):
+                if candidate not in aliases:
+                    aliases.append(candidate)
+        return tuple(aliases)
 
     def sanitize(self, weights):
         weights = _from_mlx_lm_layout(self, weights)
