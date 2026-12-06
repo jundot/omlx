@@ -346,10 +346,14 @@ def think_tag_marker(
     """Build a marker for ``tokenizer``, or None when no think ids resolve."""
     if tokenizer is None:
         return None
+    # The piece probe is cheap (attribute lookup); resolving ids can call
+    # tokenizer.encode twice, so only spend that when a marker can exist.
+    piece_of = _piece_decoder(tokenizer)
+    if piece_of is None:
+        return None
     open_ids = _think_start_token_ids(tokenizer)
     close_ids = _think_end_token_ids(tokenizer)
-    piece_of = _piece_decoder(tokenizer)
-    if piece_of is None or (not open_ids and not close_ids):
+    if not open_ids and not close_ids:
         return None
     marker = ThinkTagMarker(open_ids, close_ids, piece_of)
     if start_in_thinking:
