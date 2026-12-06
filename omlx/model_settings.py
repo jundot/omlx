@@ -448,7 +448,8 @@ class ModelSettings:
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
         dflash_draft_window_size: Context tokens the drafter attends to
             (None = the draft checkpoint's sliding_window, else 2048).
-        dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default).
+        dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default,
+            at most 4 for a causal DFlash2 checkpoint).
         dflash_verify_mode: "adaptive", "dflash" or "off" (None = "adaptive").
             "adaptive" verifies the number of drafts per cycle that the
             Lightning MTP depth controllers pick from measured cost and

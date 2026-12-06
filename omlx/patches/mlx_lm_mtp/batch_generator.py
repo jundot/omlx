@@ -5169,13 +5169,7 @@ def _run_verify_cycle_chain(
         finish_t0 = time.perf_counter()
         note_block = getattr(state.controller, "note_block", None)
         if note_block is not None and not copy_cycle:
-            note_block(
-                state,
-                k,
-                m_gpu if m == m_gpu else None,
-                emit_last_id,
-                verify_result is not None,
-            )
+            note_block(state, k, m_gpu if m == m_gpu else None, emit_last_id)
         # --- commit: queue emits + cache rollback ---
         for j in range(m):
             # Report the target row each accepted draft was verified against.

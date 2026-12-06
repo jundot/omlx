@@ -86,11 +86,11 @@ class DepthStats:
 
     def __init__(self, positions: int):
         self.positions = int(positions)
-        self.tables: dict[tuple, CostTable] = {}
+        self.tables: dict[int, CostTable] = {}
         self.clock_ms = 0.0
         self.acceptance = AcceptanceRates(self.positions, *self.RATES)
 
-    def table(self, context: int, batched: bool = False) -> CostTable:
+    def table(self, context: int) -> CostTable:
         """The cost table of ``context``'s range; each range is 4x wider."""
         index = 0
         while (
@@ -98,20 +98,15 @@ class DepthStats:
             and context >= self.CONTEXT_STEP * 4**index
         ):
             index += 1
-        key = (bool(batched), index)
-        table = self.tables.get(key)
+        table = self.tables.get(index)
         if table is None:
-            near = min(
-                (k for k in self.tables if k[0] == key[0]),
-                key=lambda k: abs(k[1] - index),
-                default=None,
-            )
+            near = min(self.tables, key=lambda k: abs(k - index), default=None)
             table = (
                 CostTable()
                 if near is None
                 else CostTable(self.tables[near].costs, self.tables[near].rollback)
             )
-            self.tables[key] = table
+            self.tables[index] = table
         return table
 
 
@@ -156,7 +151,7 @@ class DraftDepthController:
         self.cycles = 0
         self.exit_streak = 0
         self._streak_spec = 0
-        self._warmup: list = []
+        self._warmup: list = [self.max_depth]
         self._plan: list = []
         self._last_probe = 0
         self._last_used = -1
@@ -172,10 +167,10 @@ class DraftDepthController:
     def t(self) -> dict:
         return dict(self.table.costs)
 
-    def note_block(self, state, k: int, accepted, emitted: int, batched: bool = False) -> None:
+    def note_block(self, state, k: int, accepted, emitted: int) -> None:
         """Label the verified rows and the first unverified one."""
         self.context += 1 + (int(k) if accepted is None else accepted)
-        self.table = self.stats.table(self.context, batched)
+        self.table = self.stats.table(self.context)
         drafts = getattr(state, "block_drafts", None)
         full = False
         if drafts is not None and accepted is not None:
@@ -228,6 +223,8 @@ class DraftDepthController:
             self._plan = self._probe_plan()
             if self._plan:
                 self.cur = self._plan[0]
+        if not self._plan and self.cycles >= self.SETTLE_CYCLES:
+            self._warmup = []
 
     def _probe_plan(self) -> list:
         table = self.table
@@ -346,6 +343,7 @@ class DraftDepthController:
 
     def should_exit(self) -> bool:
         return (
-            self.exit_streak >= self.EXIT_STREAK
+            not self._warmup
+            and self.exit_streak >= self.EXIT_STREAK
             and self._streak_spec >= self.EXIT_CONFIRM
         )

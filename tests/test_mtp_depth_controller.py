@@ -568,7 +568,6 @@ def test_draft_depth_explores_after_settling_and_reprices_a_slow_sample():
     stats = DepthStats(3)
     stats.acceptance = AcceptanceRates(3, (0.38,), (0.38,))
     first = DraftDepthController(stats, 3)
-    assert first._warmup == []
     ms = {0: 9.0, 1: 9.5, 2: 10.8, 3: 12.2}
     for _ in range(80):
         first.observe(first.cur, 0, ms[first.cur])
@@ -610,3 +609,19 @@ def test_probe_past_the_drafted_rows_runs_until_a_steady_sample():
     c.cur = c._best()
     c._last_used = 2
     assert c.cur == 6 and c._probe_plan() == [4, 4, 4]
+
+
+def test_draft_depth_checks_shared_costs_before_parking():
+    stats = DepthStats(3)
+    stats.acceptance = AcceptanceRates(3, (0.7,), (0.7,))
+    table = stats.table(0)
+    for d, ms in {0: 9.0, 1: 30.0, 2: 33.0, 3: 36.0}.items():
+        table.clean[d] = ms
+        table.samples[d] = 20
+        table.counts[(d, False)] = 20
+        table.measured_at[d] = 0.0
+    c = DraftDepthController(stats, 3)
+    ms = {0: 9.0, 1: 10.0, 2: 11.0, 3: 12.0}
+    for _ in range(c.SETTLE_CYCLES):
+        c.observe(c.cur, 1, ms[c.cur])
+    assert c._warmup and not c.should_exit()
