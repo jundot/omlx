@@ -30,6 +30,9 @@ from jsonschema import Draft202012Validator, SchemaError, ValidationError, valid
 from jsonschema.exceptions import UndefinedTypeCheck
 
 from ..utils.tokenizer import is_mimo_tool_template
+from .deepseek_v41_orphans import CALL_START as _DSV41_CALL_START
+from .deepseek_v41_orphans import ORPHAN_START as _DSV41_ORPHAN_START
+from .deepseek_v41_orphans import DeepSeekV41OrphanFilter
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import extract_thinking, leading_thinking_only
 
@@ -2513,6 +2516,21 @@ def parse_qwen_tool_calls(
     return "".join(prose).strip(), calls or None, tuple(errors)
 
 
+def strip_dsv41_orphans(
+    text: str, tokenizer: object, *, tools_enabled: bool
+) -> tuple[str, int]:
+    """Remove orphaned V4.1 tool markup without interpreting it as a call."""
+    if (
+        not tools_enabled
+        or getattr(tokenizer, "tool_call_start", None) != _DSV41_CALL_START
+        or _DSV41_ORPHAN_START not in text
+    ):
+        return text, 0
+    prose = DeepSeekV41OrphanFilter()
+    cleaned = prose.feed(text) + prose.finish()
+    return cleaned, prose.removed
+
+
 def extract_tool_calls_with_thinking(
     thinking_content: str,
     regular_content: str,
@@ -2557,14 +2575,22 @@ def extract_tool_calls_with_thinking(
         )
 
     dsml_start = getattr(tokenizer, "tool_call_start", None)
+    if tools:
+        cleaned_text, orphans = strip_dsv41_orphans(
+            cleaned_text, tokenizer, tools_enabled=True
+        )
+        if orphans:
+            cleaned_text = cleaned_text.strip()
+            if not tool_calls:
+                parse_errors = ("malformed",)
     if (
         tools
         and not tool_calls
-        and dsml_start == "<｜DSML｜ calls>"
+        and dsml_start == _DSV41_CALL_START
         and dsml_start in regular_content
     ):
         # V4.1's output parser returns rejected envelopes as text.
-        errors = []
+        errors = list(parse_errors)
         if any(
             payload.lstrip().startswith("<｜DSML｜ invoke")
             for payload in _marker_payloads(
@@ -2589,7 +2615,7 @@ def extract_tool_calls_with_thinking(
     if (
         not tool_calls
         and thinking_content
-        and getattr(tokenizer, "tool_call_start", None) != "<｜DSML｜ calls>"
+        and dsml_start != _DSV41_CALL_START
     ):
         _, tool_calls = parse_tool_calls(thinking_content, tokenizer, tools)
         tool_calls_from_thinking = bool(tool_calls)
@@ -2734,7 +2760,12 @@ class ToolCallStreamFilter:
         marker = getattr(tokenizer, "tool_call_start", None)
         marker_end = getattr(tokenizer, "tool_call_end", None)
         self._opaque_reasoning = (
-            not consume_dsml_separator and marker == "<｜DSML｜ calls>"
+            not consume_dsml_separator and marker == _DSV41_CALL_START
+        )
+        self._dsv41_orphans = (
+            DeepSeekV41OrphanFilter()
+            if tools and marker == _DSV41_CALL_START and not self._opaque_reasoning
+            else None
         )
         # Normalize None-like values but preserve empty strings.
         if marker is None:
@@ -2915,7 +2946,13 @@ class ToolCallStreamFilter:
             or self._ifm_pending_parts is not None
         )
 
-    def _record_content(self, out: List[str], text: str) -> None:
+    def _record_content(
+        self, out: List[str], text: str, *, envelope_boundary: bool = False
+    ) -> None:
+        if self._dsv41_orphans is not None:
+            text = self._dsv41_orphans.feed(text)
+            if envelope_boundary:
+                text += self._dsv41_orphans.finish()
         if not text:
             return
         out.append(text)
@@ -3636,12 +3673,13 @@ class ToolCallStreamFilter:
                     self._buffer = candidate[pos:]
                     break
                 idx, consume_len, close = nxt
-                if idx > pos:
-                    out.append(
-                        self._sanitize_prefix_before_suppression(
-                            candidate[pos:idx]
-                        )
+                prose = self._sanitize_prefix_before_suppression(candidate[pos:idx])
+                if self._dsv41_orphans is not None:
+                    prose = (
+                        self._dsv41_orphans.feed(prose) + self._dsv41_orphans.finish()
                     )
+                if prose:
+                    out.append(prose)
                 env_start = idx
                 pos = idx + consume_len
                 if close is not None:
@@ -3678,7 +3716,7 @@ class ToolCallStreamFilter:
             and self._marker_trigger_chars.isdisjoint(text)
         ):
             self._record_content(out, text)
-            return text
+            return out[0] if out else ""
 
         self._buffer += text
 
@@ -3738,6 +3776,13 @@ class ToolCallStreamFilter:
                     "".join(self._pending_envelope_parts)
                     + self._buffer[: end_idx + len(self._suppressing_until)]
                 )
+                if (
+                    self._pending_start_marker == "<tool_call>"
+                    and self._dsv41_orphans is not None
+                    and self._dsv41_orphans.candidate_open
+                    and _parse_xml_tool_calls(completed)[1]
+                ):
+                    self._record_content(out, "", envelope_boundary=True)
                 if self._pending_start_marker == _XML_FUNCTION_OPEN:
                     self._after_naked_function = True
                 self._record_completed_envelope(completed)
@@ -3750,11 +3795,18 @@ class ToolCallStreamFilter:
             if start:
                 idx, consume_len, close_marker = start
                 opening_marker = self._buffer[idx : idx + consume_len]
-                if idx > 0:
+                if idx > 0 or self._dsv41_orphans is not None:
                     self._record_content(
                         out,
-                        self._sanitize_prefix_before_suppression(self._buffer[:idx])
+                        self._sanitize_prefix_before_suppression(self._buffer[:idx]),
+                        envelope_boundary=opening_marker != "<tool_call>",
                     )
+                    if (
+                        opening_marker == "<tool_call>"
+                        and self._dsv41_orphans is not None
+                        and not self._dsv41_orphans.candidate_open
+                    ):
+                        self._record_content(out, "", envelope_boundary=True)
                 self._buffer = self._buffer[idx + consume_len :]
                 if close_marker == "</ifm|tool_calls>":
                     self._ifm_pending_parts = [opening_marker, self._buffer]
@@ -3787,6 +3839,13 @@ class ToolCallStreamFilter:
                 result = result.replace(close, "")
         return result
 
+    def _finish_content(self, prefix: str, remaining: str) -> str:
+        if self._dsv41_orphans is not None:
+            remaining = (
+                self._dsv41_orphans.feed(remaining) + self._dsv41_orphans.finish()
+            )
+        return prefix + remaining
+
     def finish(self) -> str:
         """Flush remaining safe buffer content.
 
@@ -3804,12 +3863,12 @@ class ToolCallStreamFilter:
             raw = "".join(self._ifm_pending_parts)
             self._ifm_pending_parts = None
             cleaned, _ = _parse_k2_tool_calls(raw)
-            return cleaned
+            return self._finish_content("", cleaned)
         if self._suppressing:
             self._buffer = ""
             self._suppressing_until = None
             self._clear_pending_envelope()
-            return ""
+            return self._finish_content("", "")
 
         # An envelope still suppressing at EOF means the payload scan never
         # confirmed where the value ends.  A literal close marker is then the
@@ -3822,20 +3881,30 @@ class ToolCallStreamFilter:
             self._pending_envelope_parts.append(self._buffer)
             candidate = "".join(self._pending_envelope_parts)
             start_marker = self._pending_start_marker or ""
+            if (
+                start_marker == "<tool_call>"
+                and self._dsv41_orphans is not None
+                and self._dsv41_orphans.candidate_open
+                and _parse_xml_tool_calls(candidate)[1]
+            ):
+                recovered = self._dsv41_orphans.finish()
             self._buffer = ""
             self._suppressing_until = None
             self._clear_pending_envelope()
-            recovered = self._unwind_withheld_at_eof(candidate, marker, start_marker)
+            recovered += self._unwind_withheld_at_eof(candidate, marker, start_marker)
             if self._suppressing:
-                return recovered
+                return self._finish_content(recovered, "")
 
+        if self._dsv41_orphans is not None and self._dsv41_orphans.in_literal:
+            remaining, self._buffer = self._buffer, ""
+            return self._finish_content(recovered, remaining)
         keep = self._partial_suffix_len(self._buffer)
         if keep >= len(self._buffer):
             tail = self._buffer
             self._buffer = ""
             if self._should_drop_tail_at_finish(tail):
-                return recovered
-            return recovered + tail
+                return self._finish_content(recovered, "")
+            return self._finish_content(recovered, tail)
 
         if keep:
             buf = self._buffer[:-keep]
@@ -3848,7 +3917,7 @@ class ToolCallStreamFilter:
         for close in self._stray_close_markers:
             if close in buf:
                 buf = buf.replace(close, "")
-        return recovered + buf
+        return self._finish_content(recovered, buf)
 
 
 def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:

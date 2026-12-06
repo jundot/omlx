@@ -207,6 +207,7 @@ from .api.tool_calling import (
     parse_qwen_tool_calls,
     restore_gemma4_param_names,
     sanitize_tool_call_markup,
+    strip_dsv41_orphans,
 )
 from .api.utils import (
     clean_special_tokens,
@@ -5538,7 +5539,11 @@ async def create_chat_completion(
             # Protocol parsers can return structured tool_calls directly.
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                cleaned_text = regular_content
+                cleaned_text, _ = strip_dsv41_orphans(
+                    regular_content,
+                    engine.tokenizer,
+                    tools_enabled=bool(tools_for_template),
+                )
             else:
                 extraction = extract_tool_calls_with_thinking(
                     thinking_content,
@@ -8373,7 +8378,11 @@ async def create_anthropic_message(
             # Protocol parsers can return structured tool_calls directly.
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                cleaned_text = regular_content
+                cleaned_text, _ = strip_dsv41_orphans(
+                    regular_content,
+                    engine.tokenizer,
+                    tools_enabled=bool(internal_tools),
+                )
             else:
                 extraction = extract_tool_calls_with_thinking(
                     thinking_content,
@@ -9202,7 +9211,11 @@ async def create_response(
             # Parse tool calls
             if output.tool_calls:
                 tool_calls = _convert_parser_tool_calls(output.tool_calls)
-                cleaned_text = regular_content
+                cleaned_text, _ = strip_dsv41_orphans(
+                    regular_content,
+                    engine.tokenizer,
+                    tools_enabled=bool(tools_for_template),
+                )
                 cleaned_thinking = sanitize_tool_call_markup(
                     thinking_content, engine.tokenizer
                 )
