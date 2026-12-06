@@ -347,6 +347,8 @@ Point `--model-dir` at a directory containing MLX-format model subdirectories. T
 
 Models are auto-detected by type. You can also download models directly from the admin dashboard.
 
+The text-only [MiniCPM5-15B-A2.5B MLX checkpoint](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-MLX) is also supported. Download its model folder into your model directory; no model-type override is needed.
+
 | Type | Models |
 |------|--------|
 | LLM | Any model supported by [mlx-lm](https://github.com/ml-explore/mlx-lm) |
