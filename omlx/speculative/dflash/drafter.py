@@ -106,6 +106,64 @@ def _concat_captured(captured: Sequence[mx.array]) -> mx.array:
     return mx.concatenate(list(captured), axis=-1)
 
 
+def _scatter_plan(
+    bases: Sequence[int],
+    lengths: Sequence[int],
+    capacity: int,
+    width: int,
+    n_kv: int,
+    base_arr: mx.array,
+) -> tuple | None:
+    if not any(lengths):
+        return None
+    if all(n == width for n in lengths):
+        pos_vals = base_arr[:, None] + mx.arange(width, dtype=mx.int32)[None, :]
+        slots_2d = pos_vals % capacity
+        return ("uniform", slots_2d, pos_vals, slots_2d[:, None, :, None])
+    row_list: list[int] = []
+    src_list: list[int] = []
+    pos_list: list[int] = []
+    for row_index, (base, length) in enumerate(zip(bases, lengths)):
+        if not length:
+            continue
+        row_list.extend([row_index] * length)
+        src_list.extend(range(length))
+        pos_list.extend(range(base, base + length))
+    row_ids = mx.array(row_list, dtype=mx.int32)
+    src_pos = mx.array(src_list, dtype=mx.int32)
+    pos_vals = mx.array(pos_list, dtype=mx.int32)
+    slot_ids = pos_vals % capacity
+    k_ids = mx.arange(n_kv, dtype=mx.int32)
+    shape = (len(row_list), n_kv)
+    # MLX setitem rejects slices between advanced indices; flatten axes 0..2.
+    kv_rows = mx.broadcast_to(row_ids[:, None], shape).reshape(-1)
+    kv_heads = mx.broadcast_to(k_ids[None, :], shape).reshape(-1)
+    kv_slots = mx.broadcast_to(slot_ids[:, None], shape).reshape(-1)
+    kv_src = mx.broadcast_to(src_pos[:, None], shape).reshape(-1)
+    return (
+        "ragged",
+        row_ids,
+        slot_ids,
+        pos_vals,
+        kv_rows,
+        kv_heads,
+        kv_slots,
+        kv_src,
+    )
+
+
+def _scatter_ring(ring: mx.array, ctx: mx.array, plan: tuple | None) -> mx.array:
+    if plan is None:
+        return ring
+    if plan[0] == "uniform":
+        return mx.put_along_axis(ring, plan[3], ctx, axis=2)
+    _, _, _, _, kv_rows, kv_heads, kv_slots, kv_src = plan
+    # Fresh wrapper: index assignment rebinds the array in place.
+    out = mx.stop_gradient(ring)
+    out[kv_rows, kv_heads, kv_slots, :] = ctx[kv_rows, kv_heads, kv_src, :]
+    return out
+
+
 class DFlashDrafter:
     """Row-wise DFlash drafting against per-request context caches."""
 
@@ -826,17 +884,22 @@ class DFlashDrafter:
         else:
             totals = base_arr + mx.concatenate(counts).astype(mx.int32)
         query_offsets = totals
-        write_slots = [
-            mx.array([(b + j) % capacity for j in range(n)], dtype=mx.int32)
-            for b, n in zip(bases, lengths)
-        ]
-        # Fresh wrappers: an index assignment rebinds the wrapped array, and a
-        # predraft must leave the cohort's rings untouched.
-        pos = mx.stop_gradient(cohort.pos)
-        for index, (b, n, slots_b) in enumerate(zip(bases, lengths, write_slots)):
-            if not n:
-                continue
-            pos[index, slots_b] = mx.arange(b, b + n, dtype=mx.int32)
+        scatter = _scatter_plan(
+            bases,
+            lengths,
+            capacity,
+            width,
+            int(cohort.keys[0].shape[1]),
+            base_arr,
+        )
+        pos = cohort.pos
+        if scatter is not None:
+            if scatter[0] == "uniform":
+                pos = mx.put_along_axis(pos, scatter[1], scatter[2], axis=1)
+            else:
+                # Fresh wrapper: index assignment rebinds the array in place.
+                pos = mx.stop_gradient(pos)
+                pos[scatter[1], scatter[2]] = scatter[3]
         # Attend the newest ``slots`` committed positions; block keys always.
         # Unwritten slots hold position -1 until the ring fills.
         ring_valid = (
@@ -890,13 +953,8 @@ class DFlashDrafter:
                 ctx_values = ctx_values * self.value_scale
             ctx_keys = model.rope(ctx_keys, offset=base_arr)
 
-            ring_keys = mx.stop_gradient(cohort.keys[layer_index])
-            ring_values = mx.stop_gradient(cohort.values[layer_index])
-            for index, (n, slots_b) in enumerate(zip(lengths, write_slots)):
-                if not n:
-                    continue
-                ring_keys[index, :, slots_b, :] = ctx_keys[index, :, :n, :]
-                ring_values[index, :, slots_b, :] = ctx_values[index, :, :n, :]
+            ring_keys = _scatter_ring(cohort.keys[layer_index], ctx_keys, scatter)
+            ring_values = _scatter_ring(cohort.values[layer_index], ctx_values, scatter)
             new_keys.append(ring_keys)
             new_values.append(ring_values)
 

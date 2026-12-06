@@ -39,6 +39,7 @@ from omlx.model_settings import ModelSettings
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.speculative import dflash as dd
+from omlx.speculative.dflash import drafter as dflash_drafter
 from omlx.speculative.dflash import kernels, selection, variants
 
 VOCAB = 64
@@ -1659,3 +1660,306 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     assert drafter.post_softcap == 30.0
     assert drafter.model.lm_head is head
     assert head.weight.dtype == mx.bfloat16
+
+
+def test_batched_scatter_handles_uniform_ragged_zero_length_and_wrap():
+    """Batched scatter matches per-row drafting across uniform, ragged, zero-length,
+    wrap-around, window=1, and predraft adopt/discard paths."""
+    cap = WINDOW - 1 + BLOCK
+    base_arr_zero = mx.array([0, 0], dtype=mx.int32)
+    assert (
+        dflash_drafter._scatter_plan([0, 0], [0, 0], cap, 1, 2, base_arr_zero) is None
+    )
+
+    u_bases = [10, 12, 14, 0]
+    u_plan = dflash_drafter._scatter_plan(
+        u_bases, [4, 4, 4, 4], cap, 4, 2, mx.array(u_bases, dtype=mx.int32)
+    )
+    assert u_plan is not None and u_plan[0] == "uniform"
+    assert u_plan[1].tolist() == [[(b + j) % cap for j in range(4)] for b in u_bases]
+    assert u_plan[2].tolist() == [[b + j for j in range(4)] for b in u_bases]
+    assert u_plan[3].shape == (4, 1, 4, 1)
+
+    r_bases = [12, 3, 14, 11]
+    r_lens = [5, 0, 2, 7]
+    r_plan = dflash_drafter._scatter_plan(
+        r_bases, r_lens, cap, 7, 2, mx.array(r_bases, dtype=mx.int32)
+    )
+    assert r_plan is not None and r_plan[0] == "ragged"
+    _, r_rows, r_slots, r_pos, kv_rows, kv_heads, kv_slots, kv_src = r_plan
+    assert r_rows.tolist() == [0] * 5 + [2] * 2 + [3] * 7
+    assert r_slots.tolist() == (
+        [(12 + j) % cap for j in range(5)]
+        + [(14 + j) % cap for j in range(2)]
+        + [(11 + j) % cap for j in range(7)]
+    )
+    assert r_pos.tolist() == (
+        list(range(12, 17)) + list(range(14, 16)) + list(range(11, 18))
+    )
+    assert len(kv_rows) == sum(r_lens) * 2
+    assert set(kv_heads.tolist()) == {0, 1}
+    assert kv_slots.shape == kv_src.shape == (sum(r_lens) * 2,)
+
+    # (a) B=4 uniform lengths wrapping past capacity.
+    uniform_plan = [
+        {0: (4, 3), 1: (4, 5), 2: (4, 7), 3: (4, 9)},
+        {0: (4, 11), 1: (4, 13), 2: (4, 15), 3: (4, 17)},
+        {0: (4, 19), 1: (4, 21), 2: (4, 23), 3: (4, 25)},
+        {0: (4, 27), 1: (4, 29), 2: (4, 31), 3: (4, 33)},
+        {0: (4, 35), 1: (4, 37), 2: (4, 39), 3: (4, 41)},
+    ]
+    expected_u = [{} for _ in uniform_plan]
+    for uid in range(4):
+        alone = _tiny_drafter(seed=11)
+        for c, rows in enumerate(uniform_plan):
+            expected_u[c].update(
+                _run_cycles(alone, [{uid: rows[uid]}], cycle_offset=c)[0]
+            )
+    batched_u = _tiny_drafter(seed=11)
+    assert _run_cycles(batched_u, uniform_plan) == expected_u
+    assert batched_u.context_length(0) == 20
+
+    # (b) B=4 ragged lengths [5, 0, 2, 7] (with a zero-length row) across wrap boundary.
+    def make_ctx(n, seed):
+        if n == 0:
+            return mx.zeros((1, 0, HIDDEN * len(TARGET_LAYER_IDS)))
+        return mx.concatenate(_captured(n, seed=seed), axis=-1)
+
+    seed_lens = [12, 13, 14, 11]
+    ragged_steps = [([5, 0, 2, 7], [2, 4, 6, 8]), ([0, 3, 6, 1], [10, 12, 14, 16])]
+    alone_out = [[None] * 4 for _ in ragged_steps]
+    for uid in range(4):
+        alone = _tiny_drafter(seed=12)
+        alone._draft_batched(
+            [
+                (
+                    SimpleNamespace(uid=uid),
+                    alone._row(uid),
+                    make_ctx(seed_lens[uid], seed=800 + uid),
+                    mx.array([uid + 1], dtype=mx.int32),
+                    None,
+                )
+            ]
+        )
+        for s_idx, (lens, anchors) in enumerate(ragged_steps):
+            prop = alone._draft_batched(
+                [
+                    (
+                        SimpleNamespace(uid=uid),
+                        alone._row(uid),
+                        make_ctx(lens[uid], seed=900 + s_idx * 10 + uid),
+                        mx.array([anchors[uid]], dtype=mx.int32),
+                        None,
+                    )
+                ]
+            )
+            alone_out[s_idx][uid] = prop[0][0].tolist()
+
+    batched_r = _tiny_drafter(seed=12)
+    batched_r._draft_batched(
+        [
+            (
+                SimpleNamespace(uid=uid),
+                batched_r._row(uid),
+                make_ctx(seed_lens[uid], seed=800 + uid),
+                mx.array([uid + 1], dtype=mx.int32),
+                None,
+            )
+            for uid in range(4)
+        ]
+    )
+    row1_pos_before = mx.array(batched_r._cohort.pos[1])
+    row1_k0_before = mx.array(batched_r._cohort.keys[0][1])
+    mx.eval(row1_pos_before, row1_k0_before)
+    for s_idx, (lens, anchors) in enumerate(ragged_steps):
+        props = batched_r._draft_batched(
+            [
+                (
+                    SimpleNamespace(uid=uid),
+                    batched_r._row(uid),
+                    make_ctx(lens[uid], seed=900 + s_idx * 10 + uid),
+                    mx.array([anchors[uid]], dtype=mx.int32),
+                    None,
+                )
+                for uid in range(4)
+            ]
+        )
+        assert [p[0].tolist() for p in props] == alone_out[s_idx]
+        if s_idx == 0:
+            # Zero-length row 1 must not be overwritten by neighboring rows.
+            assert mx.array_equal(batched_r._cohort.pos[1], row1_pos_before).item()
+            assert mx.array_equal(batched_r._cohort.keys[0][1], row1_k0_before).item()
+
+    # (c) window == 1 (ring_slots == 0, sum(lengths) == 0).
+    w1_plan = [{0: (3, 1), 1: (2, 2)}, {0: (4, 5), 1: (4, 6)}]
+    expected_w1 = [{} for _ in w1_plan]
+    for uid in (0, 1):
+        alone = _tiny_drafter(seed=13)
+        alone._window_size = 1
+        for c, rows in enumerate(w1_plan):
+            expected_w1[c].update(
+                _run_cycles(alone, [{uid: rows[uid]}], cycle_offset=c)[0]
+            )
+    batched_w1 = _tiny_drafter(seed=13)
+    batched_w1._window_size = 1
+    assert _run_cycles(batched_w1, w1_plan) == expected_w1
+    assert mx.all(batched_w1._cohort.pos == -1).item()
+
+    # (d) predraft_batch (commit=False) with adopt and discard across wrap,
+    # covering both uniform (unfed=[0,0,0,0]) and ragged (unfed=[2,0,1,0]).
+    step_counts = [[2, 4, 1, 3], [3, 1, 4, 2], [4, 2, 3, 1]]
+    for ragged in (False, True):
+        unfed_init = [2, 0, 1, 0] if ragged else [0, 0, 0, 0]
+        for mode in ("adopt", "discard"):
+            plain = _tiny_drafter(seed=14)
+            other = _tiny_drafter(seed=14)
+            for d in (plain, other):
+                init_jobs = []
+                for uid in range(4):
+                    d.seed(uid, _captured(WINDOW - 3, seed=70 + uid))
+                    st = SimpleNamespace(
+                        uid=uid, drafts=None, draft_lps=None, draft_accept_lps=None
+                    )
+                    init_jobs.append(
+                        (None, st, [], mx.array([uid + 2], dtype=mx.uint32), None)
+                    )
+                d.draft(init_jobs)
+
+            for step, counts in enumerate(step_counts):
+                caps = [_captured(BLOCK, seed=600 + step * 10 + u) for u in range(4)]
+                anchors = [step * 4 + u + 3 for u in range(4)]
+                if step == 0 and ragged:
+                    for u, extra in enumerate(unfed_init):
+                        if extra:
+                            extra_cap = _captured(extra, seed=650 + u)
+                            plain.seed(u, extra_cap)
+                            other.seed(u, extra_cap)
+
+                plain_states = []
+                plain_jobs = []
+                for u in range(4):
+                    st = SimpleNamespace(
+                        uid=u, drafts=None, draft_lps=None, draft_accept_lps=None
+                    )
+                    plain_states.append(st)
+                    plain_jobs.append(
+                        (
+                            None,
+                            st,
+                            [c[:, : counts[u]] for c in caps[u]],
+                            mx.array([anchors[u]], dtype=mx.uint32),
+                            None,
+                        )
+                    )
+                plain.draft(plain_jobs)
+                expected_drafts = [st.drafts.tolist() for st in plain_states]
+
+                pos_snap = mx.array(other._cohort.pos)
+                k0_snap = mx.array(other._cohort.keys[0])
+                mx.eval(pos_snap, k0_snap)
+
+                other_states = [
+                    SimpleNamespace(
+                        uid=u, drafts=None, draft_lps=None, draft_accept_lps=None
+                    )
+                    for u in range(4)
+                ]
+                items = [
+                    (
+                        None,
+                        other_states[u],
+                        caps[u],
+                        mx.array([counts[u]], dtype=mx.int32),
+                        mx.array([anchors[u]], dtype=mx.int32),
+                    )
+                    for u in range(4)
+                ]
+                assert other.predraft_batch(items)
+                # commit=False must leave cohort pos and rings untouched.
+                assert mx.array_equal(other._cohort.pos, pos_snap).item()
+                assert mx.array_equal(other._cohort.keys[0], k0_snap).item()
+
+                if mode == "adopt":
+                    other.adopt_predraft_batch(other_states, counts)
+                else:
+                    other.discard_predraft()
+                    assert mx.array_equal(other._cohort.pos, pos_snap).item()
+                    assert mx.array_equal(other._cohort.keys[0], k0_snap).item()
+                    fallback_jobs = [
+                        (
+                            None,
+                            other_states[u],
+                            [c[:, : counts[u]] for c in caps[u]],
+                            mx.array([anchors[u]], dtype=mx.uint32),
+                            None,
+                        )
+                        for u in range(4)
+                    ]
+                    other.draft(fallback_jobs)
+                assert [st.drafts.tolist() for st in other_states] == expected_drafts
+            for u in range(4):
+                assert other.context_length(u) == plain.context_length(u)
+
+
+def test_batched_scatter_uses_single_op_per_layer_not_per_row_loop(monkeypatch):
+    """Uniform B=4 issues 1 pos + 2*L KV put_along_axis ops; ragged builds one plan
+    and issues 1 scatter per ring tensor (never B per-row scatters)."""
+    drafter = _tiny_drafter(seed=15)
+    num_layers = len(drafter.model.layers)
+    attn = drafter.model.layers[0].self_attn
+    put_calls = []
+    orig_put = mx.put_along_axis
+
+    def spy_put(arr, indices, values, axis=None):
+        put_calls.append((arr.shape, indices.shape, values.shape, axis))
+        return orig_put(arr, indices, values, axis=axis)
+
+    monkeypatch.setattr(mx, "put_along_axis", spy_put)
+
+    # Uniform B=4 step: 1 pos call (axis=1) + 2*num_layers KV calls (axis=2).
+    _run_cycles(drafter, [{0: (4, 1), 1: (4, 2), 2: (4, 3), 3: (4, 4)}])
+    assert len(put_calls) == 1 + 2 * num_layers
+    pos_calls = [c for c in put_calls if c[3] == 1]
+    kv_calls = [c for c in put_calls if c[3] == 2]
+    assert len(pos_calls) == 1
+    assert pos_calls[0][:2] == ((4, drafter.capacity), (4, 4))
+    assert len(kv_calls) == 2 * num_layers
+    for arr_shape, idx_shape, val_shape, _ in kv_calls:
+        assert arr_shape == (4, attn.n_kv_heads, drafter.capacity, attn.head_dim)
+        assert idx_shape == (4, 1, 4, 1)
+        assert val_shape == (4, attn.n_kv_heads, 4, attn.head_dim)
+
+    # Ragged B=4 step: 0 put_along_axis calls, 1 plan ("ragged"), 2*L ring scatters.
+    put_calls.clear()
+    plan_modes = []
+    ring_calls = []
+    orig_plan = dflash_drafter._scatter_plan
+    orig_ring = dflash_drafter._scatter_ring
+
+    def spy_plan(*args, **kwargs):
+        res = orig_plan(*args, **kwargs)
+        plan_modes.append(None if res is None else res[0])
+        return res
+
+    def spy_ring(ring, ctx, plan):
+        ring_calls.append(None if plan is None else plan[0])
+        return orig_ring(ring, ctx, plan)
+
+    monkeypatch.setattr(dflash_drafter, "_scatter_plan", spy_plan)
+    monkeypatch.setattr(dflash_drafter, "_scatter_ring", spy_ring)
+
+    _run_cycles(drafter, [{0: (5, 2), 1: (1, 3), 2: (2, 4), 3: (7, 5)}])
+    assert put_calls == []
+    assert plan_modes == ["ragged"]
+    assert ring_calls == ["ragged"] * (2 * num_layers)
+
+    # window == 1 (all-zero lengths): 0 put_along_axis calls, plan is None.
+    put_calls.clear()
+    plan_modes.clear()
+    ring_calls.clear()
+    w1 = _tiny_drafter(seed=15)
+    w1._window_size = 1
+    _run_cycles(w1, [{0: (3, 1), 1: (2, 2)}])
+    assert put_calls == []
+    assert plan_modes == [None]
+    assert ring_calls == [None] * (2 * num_layers)
