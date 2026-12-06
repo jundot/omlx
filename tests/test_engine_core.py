@@ -1325,7 +1325,6 @@ class TestEngineCoreAbortAllRequests:
     async def test_abort_all_requests_keeps_request_that_finished_generating(
         self, mock_model, mock_tokenizer
     ):
-        """A bulk abort leaves a request that already finished generating."""
         with patch("omlx.engine_core.get_registry") as mock_registry:
             mock_registry.return_value.acquire.return_value = True
 

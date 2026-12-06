@@ -1007,8 +1007,6 @@ class EngineCore:
                 getattr(sched_for_filter, "_pending_abort_ids", None) or ()
             )
             requests = sched_for_filter.requests
-        # The scheduler frees a finished request only after its cache store,
-        # so aborting it just discards the answer.
         request_ids = [
             rid
             for rid in self._output_collectors
