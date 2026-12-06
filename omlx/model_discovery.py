@@ -2235,8 +2235,8 @@ def discover_models_from_dirs(
 
 def format_size(size_bytes: int) -> str:
     """Format byte size as human-readable string."""
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"]:
         if abs(size_bytes) < 1024.0:
             return f"{size_bytes:.2f}{unit}"
         size_bytes /= 1024.0
-    return f"{size_bytes:.2f}PB"
+    return f"{size_bytes:.2f}PiB"
