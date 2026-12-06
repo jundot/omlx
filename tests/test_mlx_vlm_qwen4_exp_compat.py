@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import json
 import mmap
@@ -15,6 +16,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx_vlm.prompt_utils as vlm_prompt_utils
 import mlx_vlm.utils as vlm_utils
+import numpy as np
 import pytest
 from mlx.utils import tree_flatten, tree_map
 from mlx_lm.models.rope_utils import initialize_rope
@@ -2203,6 +2205,102 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
     embedding.close()
 
 
+@pytest.mark.parametrize("short_reads", [False, True])
+def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
+    tmp_path, monkeypatch, short_reads
+):
+    ple = qwen4_language
+    rows = 2048
+    embedding, table = _disk_ple(tmp_path, shards=4, rows=rows, dims=160, bits=4)
+    reads = []
+    original_pread = ple.os.pread
+
+    def record_pread(fd, size, offset):
+        data = original_pread(fd, min(size, 37) if short_reads else size, offset)
+        reads.append((offset, len(data)))
+        return data
+
+    def gather(local):
+        indices = mx.array(
+            [[s * rows + r for s in range(4) for r in local]], dtype=mx.int32
+        )
+        out = embedding(indices)
+        assert mx.array_equal(
+            out, mx.take(table, indices.reshape(-1), axis=0)[None]
+        ).item()
+
+    monkeypatch.setattr(ple.os, "pread", record_pread)
+    monkeypatch.setattr(
+        ple,
+        "time",
+        SimpleNamespace(perf_counter=lambda: 0.0, monotonic=ple.time.monotonic),
+    )
+    try:
+        local_cold = [0, 0, 1, 2, 10, 11, 20, 40, 100, 101, 200, 201]
+        gather(local_cold)
+        assert reads
+        if not short_reads:
+            assert len(reads) == 4 * 3
+
+        reads.clear()
+        gather(local_cold)
+        assert reads == []
+
+        reader = next(iter(embedding._readers.values()))
+        w0_key = (
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            ".shard_0.weight"
+        )
+        w0_lo, w0_hi = reader._header[w0_key]["data_offsets"]
+        w0_start = reader._data_start + w0_lo
+        reads.clear()
+        gather([0, 1, 2, 10, 11, 20, 1800, 1801, 1900, 1950, 2000, 2047])
+        assert reads
+        assert not any(off <= w0_start < off + ln for off, ln in reads)
+
+        address = ple.np.frombuffer(reader._mapping, dtype=ple.np.uint8, count=1)
+        row_bytes = (w0_hi - w0_lo) // rows
+        evicted_page = (w0_start + 201 * row_bytes) // ple._PLE_PAGE_SIZE
+        evicted_va = address.ctypes.data + evicted_page * ple._PLE_PAGE_SIZE
+        del address
+        real_mincore = ple._PLE_MINCORE
+
+        def fake_mincore(addr, length, vec):
+            if addr == evicted_va:
+                ctypes.cast(vec, ctypes.POINTER(ctypes.c_ubyte))[0] = 0
+                return 0
+            return real_mincore(addr, length, vec)
+
+        monkeypatch.setattr(ple, "_PLE_MINCORE", fake_mincore)
+        reads.clear()
+        gather(local_cold)
+        assert reads
+        assert set(reader._row_reads_until) == {w0_key}
+        assert all(w0_start <= off < reader._data_start + w0_hi for off, _ in reads)
+    finally:
+        embedding.close()
+
+
+def test_disk_backed_ple_batched_assemble_handles_mixed_small_large_and_dense(
+    tmp_path,
+):
+    embedding, table = _disk_ple(tmp_path, shards=4, rows=512, dims=83, bits=None)
+    try:
+        raw = (
+            [r for r in range(0, 240, 20)]
+            + [512 + 3, 512 + 400]
+            + [2 * 512 + r for r in range(5, 245, 20)]
+            + [3 * 512 + 10, 3 * 512 + 511]
+        )
+        indices = mx.array([raw], dtype=mx.int32)
+        out = embedding(indices)
+        expected = mx.take(table, indices.reshape(-1), axis=0)[None]
+        assert mx.array_equal(out, expected).item()
+        assert mx.array_equal(embedding(indices), expected).item()
+    finally:
+        embedding.close()
+
+
 # ---------------------------------------------------------------------------
 # Continuous-batching join regressions (issue #3245, PR #3246)
 # ---------------------------------------------------------------------------
@@ -2594,6 +2692,94 @@ def test_ngram_prefetch_computes_the_next_chunks_indices():
     mx.eval(embedding(chunk2, cache))
     assert seen["prefetch"].shape == seen["call"].shape
     assert mx.array_equal(seen["prefetch"], seen["call"]).item()
+
+
+@pytest.mark.parametrize("previous", [None, [[7, 0], [0, 0], [3, 9]]])
+def test_host_ngram_indices_match_the_device_hash(previous):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+
+    config = _tiny_config()
+    config = getattr(config, "text_config", config)
+    embedding = Qwen4ExpNGramEmbedding(config, config.ple_embed_dim, 1, 0)
+    eos = embedding.eos_token_id
+    rng = np.random.default_rng(0)
+    tokens = rng.integers(0, config.vocab_size, size=(3, 9))
+    tokens[0, 2] = tokens[1, 0] = tokens[2, 7] = tokens[2, 8] = eos
+    tokens[0, -1] = config.vocab_size - 1
+    context = (
+        np.full((3, embedding.context_len), eos)
+        if previous is None
+        else np.asarray(previous)
+    )
+    history = np.concatenate([context, tokens], axis=1).astype(np.int64)
+    for length in (1, 3, tokens.shape[1]):
+        device = embedding._ngram_indices(mx.array(history), length)
+        host = embedding._host_ngram_indices(history, length)
+        assert host.dtype == np.int64 and host.shape == tuple(device.shape)
+        assert np.array_equal(host, np.array(device))
+
+
+@pytest.mark.parametrize(("bits", "dtype"), [(5, mx.bfloat16), (None, mx.bfloat16), (None, mx.float16)])
+def test_disk_backed_ple_small_gathers_copy_the_same_rows(tmp_path, bits, dtype):
+    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
+    host = np.array([3, 17, 5, 22, 3, 9, 0, 23], dtype=np.int64)
+    plan = embedding._plan(host)
+    small = embedding._assemble_small(host, plan)
+    reference = embedding._assemble(host, plan)
+    assert small is not None and small.keys() == reference.keys()
+    for family in small:
+        assert small[family].dtype == reference[family].dtype
+        assert np.array_equal(small[family], reference[family])
+    values = embedding.gather_host(host, (2, 4))
+    assert mx.array_equal(values, mx.take(table, mx.array(host), axis=0).reshape(2, 4, 64)).item()
+    embedding.close()
+
+
+def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
+    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=5)
+    indices = np.array([[3, 17, 5], [22, 3, 9]], dtype=np.int64)
+    embedding.prefetch(mx.array(indices))
+    values = embedding.gather_host(indices.reshape(-1), indices.shape)
+    mx.eval(values)
+    assert embedding.last_prefetch_hit is True
+    assert values.shape == (2, 3, 64)
+    assert mx.array_equal(values, embedding(mx.array(indices))).item()
+    assert embedding.last_prefetch_hit is False
+    with pytest.raises(IndexError):
+        embedding.gather_host(np.array([24], dtype=np.int64), (1,))
+    with pytest.raises(IndexError):
+        embedding.gather_host(np.array([-1], dtype=np.int64), (1,))
+    embedding.close()
+
+
+def test_tiny_model_forward_is_unchanged_with_host_hashed_ple():
+    from mlx_vlm.models.qwen4_exp.language import LanguageModel
+
+    config = _tiny_config()
+    model = LanguageModel(config.text_config, config)
+    mx.eval(model.parameters())
+    ple = next(layer.ple for layer in model.model.layers if getattr(layer, "ple", None) is not None)
+    embedding = ple.ple_embedding
+    inner = embedding.ngram_embedding
+    used = []
+
+    class HostTable:
+        def gather_host(self, host, shape):
+            used.append(host.size)
+            return inner(mx.array(host).reshape(shape), embedding._head_row_ranges)
+
+    outputs = []
+    for table in (inner, HostTable()):
+        embedding.ngram_embedding = table
+        cache = model.make_cache()
+        steps = [model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=cache).logits]
+        for token in (5, 6, 7):
+            steps.append(model(mx.array([[token]], dtype=mx.int32), cache=cache).logits)
+        mx.eval(steps)
+        outputs.append(steps)
+    assert len(used) == 4
+    for a, b in zip(*outputs):
+        assert mx.array_equal(a, b).item()
 
 
 def test_ple_gathers_ahead_only_with_a_prefetching_table():
