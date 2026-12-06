@@ -1221,6 +1221,8 @@
   "settings.advanced.burst_decode_aggressive": "Agresivní (nejrychlejší)",
   "settings.advanced.preserve_mid_system_cache": "Zachovat prefix cache pro systémové poznámky uprostřed konverzace",
   "settings.advanced.preserve_mid_system_cache_hint": "Když šablona chatu modelu nedokáže vykreslit systémové nebo vývojářské zprávy po prvním kole, oMLX bezpečné poznámky na konci přepíše do nejbližší uživatelské zprávy, aby dlouhá historie konverzace zůstala prefixově cachovatelná. Posloupnosti tool call a tool result se zůstanou zachovány.",
+  "settings.advanced.batched_decode_small_rows": "Small-Batch Decode Kernels",
+  "settings.advanced.batched_decode_small_rows_hint": "On supported Apple GPUs, decode batches of 4 or 5 requests run through kernels that read each weight once for the whole batch instead of once per request. With this on, the requests sharing a decode step affect each other's output, so identical requests may not produce identical text. Off by default. Applies on the next model load.",
   "settings.advanced.gpu_keep_warm_idle_window": "Udržet GPU vzhůru po požadavcích",
   "settings.advanced.gpu_keep_warm_idle_window_hint": "Po posledním požadavku oMLX po tuto dobu nedovolí GPU přejít do nečinnosti, takže další požadavek začne bez zpoždění kvůli probouzení. Delší doba znamená o něco vyšší spotřebu při nečinnosti. Použije se okamžitě, bez restartu.",
   "settings.advanced.gpu_keep_warm_idle_window_off": "Vypnuto",
