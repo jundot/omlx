@@ -2765,24 +2765,8 @@ class EnginePool:
                 abort_requested=abort_active,
                 allow_pinned=True,
             )
-            abort_all = getattr(entry.engine, "abort_all_requests", None)
-            if abort_active and callable(abort_all):
-                try:
-                    await abort_all(
-                        reason=(
-                            f"Request aborted because model '{model_id}' is being unloaded"
-                        ),
-                        error_code="model_unloading",
-                    )
-                except TypeError:
-                    # Non-batched engines may expose the older no-argument hook.
-                    await abort_all()
-                except Exception:
-                    logger.warning(
-                        "Failed to request abort before unloading '%s'",
-                        model_id,
-                        exc_info=True,
-                    )
+            if abort_active:
+                await self._abort_requests_for_unload(entry, model_id)
 
             if await self._unload_pending_if_idle_locked(model_id):
                 return True
@@ -2792,6 +2776,26 @@ class EnginePool:
                 model_id,
             )
             return False
+
+    async def _abort_requests_for_unload(
+        self, entry: EngineEntry, model_id: str
+    ) -> None:
+        abort_all = getattr(entry.engine, "abort_all_requests", None)
+        if not callable(abort_all):
+            return
+        try:
+            await abort_all(
+                reason=f"Request aborted because model '{model_id}' is being unloaded",
+                error_code="model_unloading",
+            )
+        except TypeError:
+            await abort_all()
+        except Exception:
+            logger.warning(
+                "Failed to request abort before unloading '%s'",
+                model_id,
+                exc_info=True,
+            )
 
     def is_abort_requested(self, model_id: str | None) -> bool:
         if model_id is None:
@@ -3972,6 +3976,14 @@ class EnginePool:
         )
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
+
+        if self._entry_has_active_requests(entry):
+            await self._abort_requests_for_unload(entry, model_id)
+            deadline = time.monotonic() + 5.0
+            while (
+                self._entry_has_active_requests(entry) and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.1)
 
         try:
             await entry.engine.stop(

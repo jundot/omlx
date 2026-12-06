@@ -359,6 +359,42 @@ def _apply_ernie5_5_reasoning_mode(
         )
 
 
+_QWEN4_MOE_EFFORT_ALIASES: dict[str, str] = {
+    "off": "off",
+    "none": "off",
+    "no_think": "off",
+    "minimal": "low",
+    "low": "low",
+    "moderate": "high",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+    "maximum": "xhigh",
+    "ultra": "xhigh",
+}
+
+
+def _apply_qwen4_moe_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    if model_type != "qwen4_moe":
+        return
+    effort = template_kwargs.get("reasoning_effort")
+    if not isinstance(effort, str):
+        return
+    normalized = effort.strip().lower()
+    if not normalized:
+        template_kwargs.pop("reasoning_effort", None)
+        return
+    mapped = _QWEN4_MOE_EFFORT_ALIASES.get(normalized)
+    if mapped is not None:
+        # Qwen4ChatEncoder rejects enable_thinking alongside a differing reasoning_effort.
+        template_kwargs.pop("enable_thinking", None)
+        template_kwargs["reasoning_effort"] = mapped
+
+
 def _apply_template_thinking_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
@@ -368,6 +404,7 @@ def _apply_template_thinking_mode(
     _apply_hy_v4_reasoning_mode(model_type, template_kwargs)
     _apply_inkling2_reasoning_mode(model_type, template_kwargs)
     _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
+    _apply_qwen4_moe_reasoning_mode(model_type, template_kwargs)
 
 
 def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id: Any):

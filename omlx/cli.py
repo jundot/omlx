@@ -15,6 +15,8 @@ Usage:
 """
 
 import argparse
+import asyncio
+import contextlib
 import errno
 import faulthandler
 import math
@@ -79,6 +81,9 @@ def _has_cli_overrides(args) -> bool:
         "https_proxy",
         "no_proxy",
         "ca_bundle",
+        "tls_port",
+        "tls_cert",
+        "tls_key",
     )
     if any(getattr(args, field, None) is not None for field in persisted_fields):
         return True
@@ -191,6 +196,36 @@ def _is_local_address(host: str) -> bool:
     return True
 
 
+def _with_https_listener(http_config, https_config, https_sockets):
+    import uvicorn
+
+    class HTTPSListener(uvicorn.Server):
+        # uvicorn: serve() installs SIGINT/SIGTERM handlers and re-raises them on exit
+        @contextlib.contextmanager
+        def capture_signals(self):
+            yield
+
+    https = HTTPSListener(https_config)
+
+    class ServerWithHTTPS(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if not self.started:
+                return
+            self.https_task = asyncio.create_task(https.serve(https_sockets))
+            self.https_task.add_done_callback(
+                lambda _: setattr(self, "should_exit", True)
+            )
+
+        async def shutdown(self, sockets=None):
+            https.should_exit = True
+            await asyncio.wait({self.https_task})
+            await super().shutdown(sockets=sockets)
+            self.https_task.result()
+
+    return ServerWithHTTPS(http_config)
+
+
 def serve_command(args):
     """Start the OpenAI-compatible multi-model server."""
     import logging
@@ -282,6 +317,8 @@ def serve_command(args):
     # Apply HuggingFace endpoint if configured
     if settings.huggingface.endpoint:
         os.environ["HF_ENDPOINT"] = settings.huggingface.endpoint
+    if settings.huggingface.token:
+        os.environ["HF_TOKEN"] = settings.huggingface.token
 
     # Apply ModelScope endpoint if configured
     if settings.modelscope.endpoint:
@@ -361,7 +398,9 @@ def serve_command(args):
         if not _is_local_address(h):
             print(f"Warning: skipping {h}, it is not assigned to any local interface")
             bind_hosts.remove(h)
-    for h in bind_hosts:
+    tls_enabled = settings.tls.enabled
+    http_hosts = ["127.0.0.1"] if tls_enabled else bind_hosts
+    for h in http_hosts:
         print(f"Binding server at http://{bracket_host(h)}:{settings.server.port}")
     # uvicorn does not support "trace" — map to "debug" for its internal logging
     uvicorn_level = (
@@ -369,26 +408,41 @@ def serve_command(args):
     )
     # Only show access logs at trace level
     show_access_log = settings.server.log_level == "trace"
-    uvicorn_config = uvicorn.Config(
-        "omlx.server:app",
-        host=bind_hosts[0],
-        port=settings.server.port,
-        log_level=uvicorn_level,
-        access_log=show_access_log,
-        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
-    )
-    # Bind a socket per host so an occupied port fails fast before model preload.
-    # uvicorn.Server.run(sockets=[...]) accepts a list and listens on all of them.
-    serve_sockets = [uvicorn_config.bind_socket()]
-    for h in bind_hosts[1:]:
-        extra_cfg = uvicorn.Config(
+
+    def bind_listener(hosts, port, **options):
+        config = uvicorn.Config(
             "omlx.server:app",
-            host=h,
-            port=settings.server.port,
+            host=hosts[0],
+            port=port,
             log_level=uvicorn_level,
             access_log=show_access_log,
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
+            **options,
         )
-        serve_sockets.append(extra_cfg.bind_socket())
+        sockets = [config.bind_socket()]
+        for h in hosts[1:]:
+            extra_cfg = uvicorn.Config(
+                "omlx.server:app",
+                host=h,
+                port=port,
+                log_level=uvicorn_level,
+                access_log=show_access_log,
+            )
+            sockets.append(extra_cfg.bind_socket())
+        return config, sockets
+
+    uvicorn_config, serve_sockets = bind_listener(http_hosts, settings.server.port)
+    https_config, https_sockets = None, []
+    if tls_enabled:
+        for h in bind_hosts:
+            print(f"Binding HTTPS at https://{bracket_host(h)}:{settings.tls.port}")
+        https_config, https_sockets = bind_listener(
+            bind_hosts,
+            settings.tls.port,
+            ssl_certfile=str(Path(settings.tls.cert_file).expanduser()),
+            ssl_keyfile=str(Path(settings.tls.key_file).expanduser()),
+            lifespan="off",
+        )
 
     # Read by omlx.server at import time.
     if getattr(args, "headless", False):
@@ -493,16 +547,23 @@ def serve_command(args):
         )
         latest_transformers(settings.base_path).finish_boot()
 
-        for h in bind_hosts:
+        for h in http_hosts:
             print(f"Starting server at http://{bracket_host(h)}:{settings.server.port}")
+        server = uvicorn.Server(uvicorn_config)
+        if https_config is not None:
+            for h in bind_hosts:
+                print(
+                    f"Starting HTTPS at https://{bracket_host(h)}:{settings.tls.port}"
+                )
+            server = _with_https_listener(uvicorn_config, https_config, https_sockets)
         try:
-            uvicorn.Server(uvicorn_config).run(sockets=serve_sockets)
+            server.run(sockets=serve_sockets)
         except KeyboardInterrupt:
             pass
     finally:
         # Uvicorn closes sockets during normal shutdown; this covers failures
         # after bind succeeds but before the server takes ownership.
-        for sock in serve_sockets:
+        for sock in serve_sockets + https_sockets:
             sock.close()
 
 
@@ -545,9 +606,10 @@ def launch_command(args, extra_args: list[str] | None = None):
     # for connecting. Wildcard addresses (0.0.0.0, ::) are valid bind targets
     # but not connectable — fall back to localhost in that case.
     first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
-    connect_host = (
-        first_bind if first_bind not in ("", "0.0.0.0", "::") else "127.0.0.1"
-    )
+    if settings.tls.enabled or first_bind in ("", "0.0.0.0", "::"):
+        connect_host = "127.0.0.1"
+    else:
+        connect_host = first_bind
     base_url = f"http://{bracket_host(connect_host)}:{port}"
 
     # Claude Desktop resolves tier aliases server-side, so it needs no
@@ -1399,6 +1461,25 @@ Example directory structure:
         type=str,
         default=None,
         help="Path to CA bundle PEM file for TLS interception environments",
+    )
+    serve_parser.add_argument(
+        "--tls-port",
+        type=int,
+        default=None,
+        help="HTTPS port on the configured host (default: 8443)",
+    )
+    serve_parser.add_argument(
+        "--tls-cert",
+        type=str,
+        default=None,
+        help="Path to the PEM certificate chain for HTTPS. The server "
+        "certificate comes first, followed by any intermediates",
+    )
+    serve_parser.add_argument(
+        "--tls-key",
+        type=str,
+        default=None,
+        help="Path to the PEM private key for HTTPS. Must match --tls-cert",
     )
 
     # Base path and auth

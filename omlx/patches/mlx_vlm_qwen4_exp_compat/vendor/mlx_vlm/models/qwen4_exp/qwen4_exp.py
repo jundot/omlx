@@ -84,10 +84,10 @@ def _normalize_ones_centered_rmsnorm_weights(model, weights):
 
     means = mx.stack([mx.mean(value.astype(mx.float32)) for value in anchors])
     median = mx.median(means)
-    ones_vote = mx.mean((means > 0.5).astype(mx.float32))
-    mx.eval(median, ones_vote)
+    ones_count = mx.sum((means > 0.5).astype(mx.int32))
+    mx.eval(median, ones_count)
     median_value = float(median.item())
-    ones_vote_value = float(ones_vote.item())
+    ones_vote_value = int(ones_count.item()) / len(anchors)
 
     ones_centered = (
         ones_vote_value >= _RMSNORM_ONES_CENTERED_VOTE
@@ -159,7 +159,10 @@ def _from_mlx_lm_layout(model, weights):
             if key.startswith(old):
                 key = new + key[len(old) :]
                 break
-        renamed[_MLX_LM_NGRAM_TABLE_RE.sub(r".ngram_embedding.shards.\1.", key)] = value
+        table = _MLX_LM_NGRAM_TABLE_RE.sub(r".ngram_embedding.shards.\1.", key)
+        if table != key:
+            model._renamed_module_paths.add(table.rpartition(".")[0])
+        renamed[table] = value
     # mlx-lm: appends each block's injection rows to its mix-down projection.
     for key in [k for k in renamed if "_hyper_connection.input_mix_weight_down." in k]:
         stacked = renamed[key]
@@ -167,6 +170,7 @@ def _from_mlx_lm_layout(model, weights):
             inject = key.replace("input_mix_weight_down", "block_inject_weight")
             renamed[key] = stacked[: text.hc_lowrank]
             renamed[inject] = stacked[text.hc_lowrank :]
+            model._renamed_module_paths.add(inject.rpartition(".")[0])
     # mlx-lm: drops the n-gram id constants, which the config determines.
     for path, module in model.named_modules():
         if path.endswith("ple.ple_embedding"):
@@ -191,12 +195,20 @@ class Model(Qwen3_5Model):
     def __init__(self, config: ModelConfig):
         nn.Module.__init__(self)
         self.config = config
+        self._renamed_module_paths = set()
         if config.vision_config is not None:
             self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
         if get_mtp_runtime().enabled:
             self.mtp = Qwen4ExpMTPModule(config.text_config)
             self.language_model.bind_mtp_owner(self)
+
+    def quantization_path_aliases(self, path):
+        if path not in self._renamed_module_paths:
+            return ()
+        source = path.replace("block_inject_weight", "input_mix_weight_down")
+        source = source.replace(".ngram_embedding.shards.", ".ngram_embedding.")
+        return source, source.removeprefix("language_model.")
 
     def sanitize(self, weights):
         weights = _from_mlx_lm_layout(self, weights)

@@ -310,6 +310,7 @@ class TestCodexIntegration:
             "PYTHONHOME": "/bundle/python",
             "PYTHONPATH": "/bundle/lib",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
         }
         with (
             patch("omlx.integrations.codex.write_codex_config") as writer,
@@ -342,6 +343,7 @@ class TestCodexIntegration:
         assert "PYTHONHOME" not in captured["env"]
         assert "PYTHONPATH" not in captured["env"]
         assert "PYTHONDONTWRITEBYTECODE" not in captured["env"]
+        assert "PYTHONNOUSERSITE" not in captured["env"]
         writer.assert_not_called()
 
 

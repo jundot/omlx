@@ -14,6 +14,8 @@ import mlx.core as mx
 import pytest
 
 import omlx.engine_pool as engine_pool_module
+from omlx.engine.batched import BatchedEngine
+from omlx.engine_core import AsyncEngineCore
 from omlx.engine_pool import (
     EngineEntry,
     EnginePool,
@@ -27,6 +29,7 @@ from omlx.exceptions import (
     ModelNotFoundError,
     ModelTooLargeError,
     ModelUnavailableError,
+    RequestAbortedError,
     is_metal_out_of_memory,
 )
 from omlx.model_settings import ModelSettings, ModelSettingsManager
@@ -5135,6 +5138,37 @@ class TestEnginePoolInUseLease:
         assert unloaded is True
         pool._unload_engine.assert_awaited_once_with("idle")
         assert entry.engine.abort_all_requests.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_immediate_unload_fails_waiting_request(
+        self, mock_model, mock_tokenizer
+    ):
+        pool = _make_pool(ceiling=0)
+        entry = self._loaded_entry("model-a")
+        entry.engine = BatchedEngine("model-a")
+        pool._entries = {"model-a": entry}
+        with (
+            patch("omlx.engine_core.get_registry") as registry,
+            patch("omlx.engine_pool.mx") as pool_mx,
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            registry.return_value.acquire.return_value = True
+            pool_mx.get_active_memory.return_value = 0
+            entry.engine._engine = AsyncEngineCore(mock_model, mock_tokenizer)
+            core = entry.engine._engine.engine
+            await core.start()
+            core.scheduler.has_requests = lambda: False
+            request_id = await core.add_request(prompt="Hello")
+
+            async def consume():
+                async for _ in core.stream_outputs(request_id):
+                    pass
+
+            consumer = asyncio.create_task(consume())
+            await pool._stop_and_unload_engine("model-a")
+
+            with pytest.raises(RequestAbortedError, match="being unloaded"):
+                await asyncio.wait_for(consumer, timeout=5)
 
     @pytest.mark.asyncio
     async def test_unload_without_abort_waits_for_lease_release(self):
