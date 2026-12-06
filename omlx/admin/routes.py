@@ -2472,6 +2472,8 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
+    if model_type == "qwen4_moe":
+        return ["off", "low", "high", "xhigh"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(

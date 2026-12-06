@@ -1332,6 +1332,7 @@ class TestExposedProfileModels:
                         {"id": "dsv41", "config_model_type": "deepseek_v41"},
                         {"id": "oss", "config_model_type": "gpt_oss"},
                         {"id": "k2", "config_model_type": "k2_horizon"},
+                        {"id": "qwen4", "config_model_type": "qwen4_moe"},
                     ]
                 }
 
@@ -1343,6 +1344,7 @@ class TestExposedProfileModels:
             "dsv41": ["off", "low", "high", "max"],
             "oss": ["low", "medium", "high"],
             "k2": ["low", "medium", "high"],
+            "qwen4": ["off", "low", "high", "xhigh"],
         }
 
     @pytest.mark.asyncio
