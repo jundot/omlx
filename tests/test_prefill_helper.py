@@ -2137,6 +2137,12 @@ def test_qwen4_split_matches_whole_model(k, prefix):
     _split_matches(QWEN4, lambda: _qwen4(4), ids, [9, 6, 7], k, prefix, _qwen4_state)
 
 
+def test_qwen4_adapter_declines_a_loop_sidecar(tmp_path):
+    assert QWEN4.serves("vlm", tmp_path) and QWEN4.serves(None, None)
+    (tmp_path / "loop_adapter_mlx.json").write_text("{}")
+    assert not QWEN4.serves("vlm", tmp_path)
+
+
 def test_qwen4_prefix_of_a_decoded_cache_sends_text_positions():
     lm = _qwen4(4)
     cache = lm.make_cache()
