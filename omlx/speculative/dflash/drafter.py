@@ -926,10 +926,9 @@ class DFlashDrafter:
             attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
             attended = attn.o_proj(variants.gate_output(attn, x, attended))
             if attention_conv is not None:
-                if wide:
-                    attended = attended.astype(mx.float32)
-                attended = kernels.conv_finish(attention_conv, attended, kernel)
-            h = residual + attended
+                h = kernels.conv_finish_add(attention_conv, attended, kernel, residual)
+            else:
+                h = residual + attended
 
             residual = h
             x = layer.post_attention_layernorm(h)
@@ -939,10 +938,9 @@ class DFlashDrafter:
                 x, kernel = kernels.conv_prepare(mlp_conv, x)
             x = variants.gated_mlp(layer.mlp, x)
             if mlp_conv is not None:
-                if wide:
-                    x = x.astype(mx.float32)
-                x = kernels.conv_finish(mlp_conv, x, kernel)
-            h = residual + x
+                h = kernels.conv_finish_add(mlp_conv, x, kernel, residual)
+            else:
+                h = residual + x
 
         if commit:
             cohort.keys = new_keys

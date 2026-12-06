@@ -12,7 +12,10 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
-from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+from mlx_vlm.speculative.drafters.dflash2.dflash2 import (
+    DFlash2DraftModel,
+    GroupedDynamicCausalConv,
+)
 from mlx_vlm.speculative.drafters.dspark.config import DSparkConfig
 from mlx_vlm.speculative.drafters.dspark.dspark import DSparkDraftModel
 from mlx_vlm.speculative.drafters.laguna_dflash import (
@@ -971,6 +974,227 @@ def test_conv_kernel_matches_grouped_dynamic_convolve():
     assert mx.array_equal(
         kernels.conv_finish(conv, y, packed), conv.finish(y, dynamic)
     ).item()
+
+
+def _bit_view(arr: mx.array) -> mx.array:
+    return (
+        arr.view(mx.uint16)
+        if arr.dtype in (mx.bfloat16, mx.float16)
+        else arr.view(mx.uint32)
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype, res_dtype, hidden_size, group_size",
+    [
+        (mx.bfloat16, mx.bfloat16, 256, 16),
+        (mx.float16, mx.float16, 256, 16),
+        (mx.float16, mx.float32, 256, 16),
+        (mx.float32, mx.float32, 32, 8),
+        (mx.bfloat16, mx.bfloat16, 30, 6),
+        (mx.float16, mx.float32, 30, 6),
+        (mx.bfloat16, mx.bfloat16, 24, 6),
+    ],
+    ids=[
+        "vec4-bf16",
+        "vec4-fp16",
+        "vec4-wide-fp16-fp32",
+        "vec4-fp32",
+        "scalar-bf16-h30",
+        "scalar-wide-fp16-fp32-h30",
+        "scalar-bf16-h24-gs6",
+    ],
+)
+def test_conv_finish_add_is_bit_exact_across_dtypes_and_wide_fp16(
+    dtype, res_dtype, hidden_size, group_size
+):
+    mx.random.seed(17)
+    kernel_size = 2
+    groups = hidden_size // group_size
+    wide = dtype == mx.float16 and res_dtype == mx.float32
+    conv = GroupedDynamicCausalConv(hidden_size, kernel_size, group_size)
+    conv.base_kernel = (
+        mx.random.normal((2, kernel_size, hidden_size)) * (8.0 if wide else 0.5)
+    ).astype(dtype)
+    conv.kernel_projection.weight = (
+        mx.random.normal((2 * kernel_size * groups, hidden_size)) * 0.05
+    ).astype(dtype)
+
+    x = mx.random.normal((3, BLOCK, hidden_size)).astype(dtype)
+    expected_prep, dynamic = conv.prepare(x)
+    got_prep, packed = kernels.conv_prepare(conv, x)
+    assert got_prep.dtype == dtype
+    assert mx.array_equal(got_prep, expected_prep).item()
+    assert mx.array_equal(_bit_view(got_prep), _bit_view(expected_prep)).item()
+
+    if wide:
+        y = mx.clip(
+            mx.random.normal((3, BLOCK, hidden_size)) * 12000.0, -30000.0, 30000.0
+        ).astype(dtype)
+        residual = (mx.random.normal((3, BLOCK, hidden_size)) * 40000.0).astype(
+            res_dtype
+        )
+    else:
+        y = (mx.random.normal((3, BLOCK, hidden_size)) * 0.5).astype(dtype)
+        residual = mx.random.normal((3, BLOCK, hidden_size)).astype(res_dtype)
+
+    expected = residual + conv.finish(y.astype(res_dtype), dynamic)
+    got = kernels.conv_finish_add(conv, y, packed, residual)
+    mx.eval(expected, got)
+    assert got.dtype == res_dtype
+    if wide:
+        assert mx.all(mx.isfinite(got)).item()
+        assert mx.max(mx.abs(got)).item() > 65504.0
+    assert mx.array_equal(got, expected).item()
+    assert mx.array_equal(_bit_view(got), _bit_view(expected)).item()
+
+
+@pytest.mark.parametrize("kernel_size", [1, 2, 4])
+@pytest.mark.parametrize("length", [1, 4, 8])
+@pytest.mark.parametrize("batch", [1, 4, 8])
+def test_conv_vec4_and_scalar_paths_match_bit_for_bit(kernel_size, length, batch):
+    hidden_size, group_size = 32, 8
+    groups = hidden_size // group_size
+    scalar_no_add = kernels._conv_kernel(False, False)
+    scalar_add = kernels._conv_kernel(False, True)
+
+    for dtype, res_dtype in ((mx.bfloat16, mx.bfloat16), (mx.float16, mx.float32)):
+        mx.random.seed(100 * kernel_size + 10 * length + batch)
+        conv = GroupedDynamicCausalConv(hidden_size, kernel_size, group_size)
+        conv.base_kernel = (
+            mx.random.normal((2, kernel_size, hidden_size)) * 0.5
+        ).astype(dtype)
+        conv.kernel_projection.weight = (
+            mx.random.normal((2 * kernel_size * groups, hidden_size)) * 0.05
+        ).astype(dtype)
+        x = mx.random.normal((batch, length, hidden_size)).astype(dtype)
+        y = mx.random.normal((batch, length, hidden_size)).astype(dtype)
+        residual = mx.random.normal((batch, length, hidden_size)).astype(res_dtype)
+
+        vec4_prep, packed = kernels.conv_prepare(conv, x)
+        vec4_fin = kernels.conv_finish(conv, y, packed)
+        vec4_add = kernels.conv_finish_add(conv, y, packed, residual)
+
+        total = batch * length * hidden_size
+        tg = (min(256, total), 1, 1)
+        (scalar_prep,) = scalar_no_add(
+            inputs=[x, packed, conv.base_kernel],
+            template=[
+                ("XT", x.dtype),
+                ("BT", conv.base_kernel.dtype),
+                ("OT", x.dtype),
+                ("H", hidden_size),
+                ("L", length),
+                ("GS", group_size),
+                ("G", groups),
+                ("KS", kernel_size),
+                ("SET", 0),
+            ],
+            grid=(total, 1, 1),
+            threadgroup=tg,
+            output_shapes=[x.shape],
+            output_dtypes=[x.dtype],
+        )
+        (scalar_fin,) = scalar_no_add(
+            inputs=[y, packed, conv.base_kernel],
+            template=[
+                ("XT", y.dtype),
+                ("BT", conv.base_kernel.dtype),
+                ("OT", y.dtype),
+                ("H", hidden_size),
+                ("L", length),
+                ("GS", group_size),
+                ("G", groups),
+                ("KS", kernel_size),
+                ("SET", 1),
+            ],
+            grid=(total, 1, 1),
+            threadgroup=tg,
+            output_shapes=[y.shape],
+            output_dtypes=[y.dtype],
+        )
+        (scalar_res,) = scalar_add(
+            inputs=[y, packed, conv.base_kernel, residual],
+            template=[
+                ("XT", y.dtype),
+                ("BT", conv.base_kernel.dtype),
+                ("OT", residual.dtype),
+                ("H", hidden_size),
+                ("L", length),
+                ("GS", group_size),
+                ("G", groups),
+                ("KS", kernel_size),
+                ("SET", 1),
+            ],
+            grid=(total, 1, 1),
+            threadgroup=tg,
+            output_shapes=[residual.shape],
+            output_dtypes=[residual.dtype],
+        )
+        mx.eval(vec4_prep, scalar_prep, vec4_fin, scalar_fin, vec4_add, scalar_res)
+        assert mx.array_equal(_bit_view(vec4_prep), _bit_view(scalar_prep)).item()
+        assert mx.array_equal(_bit_view(vec4_fin), _bit_view(scalar_fin)).item()
+        assert mx.array_equal(_bit_view(vec4_add), _bit_view(scalar_res)).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16], ids=["fp32", "wide-fp16"])
+def test_drafter_uses_conv_finish_add_for_attention_and_mlp(dtype, monkeypatch):
+    drafter = _as_dtype(_tiny_drafter(seed=2), dtype)
+    add_calls = []
+    finish_calls = []
+    orig_add = kernels.conv_finish_add
+    orig_finish = kernels.conv_finish
+
+    def spy_add(conv, hidden, dynamic, residual):
+        add_calls.append((hidden.dtype, residual.dtype))
+        return orig_add(conv, hidden, dynamic, residual)
+
+    def spy_finish(conv, hidden, dynamic):
+        finish_calls.append(hidden.dtype)
+        return orig_finish(conv, hidden, dynamic)
+
+    monkeypatch.setattr(kernels, "conv_finish_add", spy_add)
+    monkeypatch.setattr(kernels, "conv_finish", spy_finish)
+
+    _run_cycles(drafter, [{0: (3, 1), 1: (2, 4)}])
+    assert len(add_calls) == 2 * len(drafter.model.layers)
+    assert finish_calls == []
+    if dtype == mx.float16:
+        assert all(
+            hidden_dt == mx.float16 and res_dt == mx.float32
+            for hidden_dt, res_dt in add_calls
+        )
+
+
+def test_conv_launch_selects_vec4_and_preserves_mixed_base_dtype():
+    assert kernels._conv_launch(
+        (2, 4, 32), 8, 2, mx.bfloat16, mx.bfloat16, mx.bfloat16, 0, False
+    )[0] is kernels._conv_kernel(True, False)
+    assert kernels._conv_launch(
+        (2, 4, 24), 6, 2, mx.bfloat16, mx.bfloat16, mx.bfloat16, 0, False
+    )[0] is kernels._conv_kernel(False, False)
+
+    mx.random.seed(23)
+    conv = GroupedDynamicCausalConv(32, 2, 8)
+    conv.base_kernel = (mx.random.normal((2, 2, 32)) * 0.5).astype(mx.float16)
+    conv.kernel_projection.weight = (mx.random.normal((16, 32)) * 0.05).astype(
+        mx.float16
+    )
+    x = mx.random.normal((2, 4, 32)).astype(mx.float16)
+    y = mx.random.normal((2, 4, 32)).astype(mx.float16)
+    _, dynamic = conv.prepare(x)
+    _, packed = kernels.conv_prepare(conv, x)
+    expected = conv.finish(y.astype(mx.float32), dynamic)
+    got = kernels.conv_finish(conv, y.astype(mx.float32), packed)
+    mx.eval(expected, got)
+    assert mx.array_equal(_bit_view(got), _bit_view(expected)).item()
+
+
+def test_conv_launch_template_omits_redundant_add_res():
+    template = kernels._conv_launch(
+        (1, 4, 32), 8, 2, mx.bfloat16, mx.bfloat16, mx.bfloat16, 1, True
+    )[1]
+    assert "ADD_RES" not in dict(template)
 
 
 def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():
