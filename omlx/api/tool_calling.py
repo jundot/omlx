@@ -956,6 +956,90 @@ def _strip_marker_spans(text: str, start_marker: str, end_marker: str) -> str:
     return "".join(out)
 
 
+_DROPPED_LT_CONTAINER_RE = re.compile(
+    r"(<tool_call>\s*)(?=(?:function_calls|function_results|function)[\w.-]*[>=])"
+)
+_CONTAINER_OPENS_RE = re.compile(
+    r"<(?:function_calls|function_results)[\w.-]*>"
+)
+_CONTAINER_CLOSES_RE = re.compile(
+    r"</(?:function_calls|function_results)[\w.-]*>"
+)
+
+
+def _repair_dropped_container_opens(text: str) -> str:
+    """Repair ``<tool_call>function_calls>...``-style envelopes (#5972).
+
+    Some Qwen4-35B-A3B builds drop the ``<`` on the inner container when they
+    emit a follow-up call, writing ``<tool_call>function_calls>`` and closing
+    the envelope with ``</function_calls>`` instead of ``</tool_call>``.
+    Restoring the angle bracket and appending the missing envelope close lets
+    the ordinary marker machinery bound the payload.
+    """
+    text = _DROPPED_LT_CONTAINER_RE.sub(r"\g<1><", text)
+    if "<tool_call>" not in text:
+        return text
+    # A container close standing in for the envelope close leaves the
+    # <tool_call> span unbounded; append the missing </tool_call> right after
+    # it. Envelopes that already carry a real </tool_call> keep their inner
+    # container closes untouched.
+    out: List[str] = []
+    pos = 0
+    while True:
+        open_at = text.find("<tool_call>", pos)
+        if open_at < 0:
+            break
+        # A </tool_call> past the next opener belongs to that envelope, so it
+        # cannot close this one.
+        next_open = text.find("<tool_call>", open_at + len("<tool_call>"))
+        bound = len(text) if next_open < 0 else next_open
+        close_at = text.find("</tool_call>", open_at)
+        if 0 <= close_at < bound:
+            pos = close_at + len("</tool_call>")
+            continue
+        container_close = _CONTAINER_CLOSES_RE.search(text, open_at, bound)
+        if container_close is None:
+            break
+        out.append(text[pos : container_close.end()])
+        out.append("</tool_call>")
+        pos = container_close.end()
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _parse_invoke_tool_call_body(
+    content: str, tools: Optional[List]
+) -> Optional[List[ToolCall]]:
+    """Parse MiniMax-style ``<invoke name="f"><parameter name="k">v`` bodies.
+
+    Covers the ``function_calls``/``function_results`` container dialects a
+    Qwen4 follow-up call falls back to (#5972), with or without the container
+    tag itself. Returns ``None`` when no invoke element is present.
+    """
+    tool_calls = []
+    for invoke_match in re.finditer(
+        r'<invoke\s+name="([^"]+)">(.*?)</invoke>', content, re.DOTALL
+    ):
+        func_name = invoke_match.group(1)
+        params_text = invoke_match.group(2)
+        props = _tool_param_properties(func_name, tools)
+        arguments = {}
+        for pm in re.finditer(
+            r'<parameter\s+name="([^"]+)">(.*?)</parameter>',
+            params_text,
+            re.DOTALL,
+        ):
+            key = pm.group(1)
+            val = pm.group(2).strip()
+            arguments[key] = _coerce_param_value(val, key, props, func_name)
+        _built = _build_tool_call(func_name, arguments)
+        if _built is not None:
+            tool_calls.append(_built)
+    return tool_calls or None
+
+
 def _parse_xml_tool_calls(
     text: str, tools: Optional[List] = None
 ) -> Tuple[str, Optional[List[ToolCall]]]:
@@ -966,6 +1050,7 @@ def _parse_xml_tool_calls(
     - GLM format: <tool_call>func<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
     - Qwen/Llama format: <tool_call><function=name><parameter=key>value</parameter></function></tool_call>
     - Attribute style: <tool_call><function name="name"><param name="key">value</param></function></tool_call>
+    - Invoke/container style: <tool_call><function_calls><invoke name="f">...</invoke></function_calls></tool_call>
     - Generic JSON: <tool_call>{"name": ..., "arguments": ...}</tool_call>
 
     When ``tools`` is provided, parameter values are coerced to their
@@ -974,11 +1059,17 @@ def _parse_xml_tool_calls(
     Returns:
         Tuple of (cleaned_text, tool_calls or None)
     """
+    repaired = _repair_dropped_container_opens(text)
     tool_calls = []
-    matches = _marker_payloads(text, "<tool_call>", "</tool_call>")
+    matches = _marker_payloads(repaired, "<tool_call>", "</tool_call>")
 
     for match in matches:
         content = match.strip()
+        # Unwrap <function_calls>/<function_results> containers (#5972): the
+        # envelope is <tool_call>, so the inner wrapper only shifts the
+        # payload's dialect, which the branches below already tolerate.
+        content = _CONTAINER_OPENS_RE.sub("", content)
+        content = _CONTAINER_CLOSES_RE.sub("", content).strip()
         try:
             # Try JSON format first: {"name": "func", "arguments": {...}}
             parsed = json.loads(content, strict=False)
@@ -1040,6 +1131,70 @@ def _parse_xml_tool_calls(
                     tool_calls.append(_built)
                 continue
 
+        # MiniMax-style invoke without the namespace (#5972):
+        # <invoke name="name"><parameter name="key">value</parameter></invoke>
+        if "<invoke" in content:
+            built = _parse_invoke_tool_call_body(content, tools)
+            if built:
+                tool_calls.extend(built)
+                continue
+
+        # Element-named function (#5972): <name><parameter=key>v</parameter>
+        # </name>, or <name>{json}</name>, or bare name>{json}, or
+        # <function_name>n</function_name><parameters>{json}</parameters>.
+        element_match = re.match(
+            r"<function_name>([\w.-]+)</function_name>\s*"
+            r"<parameters>(.*?)</parameters>\s*$",
+            content,
+            re.DOTALL,
+        ) or re.match(r"<([\w.-]+)>(.*)</\1>\s*$", content, re.DOTALL)
+        bare_json_match = (
+            None
+            if element_match
+            else re.match(r"([\w.-]+)>\s*(\{.*)$", content, re.DOTALL)
+        )
+        if element_match or bare_json_match:
+            func_name = (element_match or bare_json_match).group(1)
+            body = (element_match or bare_json_match).group(2)
+            # Prose wrappers like <result>...</result> must not become calls:
+            # require a declared tool name when tools are known.
+            registered = _extract_tool_names(tools) if tools else set()
+            if registered and func_name not in registered:
+                continue
+            props = _tool_param_properties(func_name, tools)
+            arguments = None
+            try:
+                parsed_args = json.loads(body.strip(), strict=False)
+                if isinstance(parsed_args, dict):
+                    arguments = {
+                        k: _coerce_param_value(v, k, props, func_name)
+                        for k, v in parsed_args.items()
+                    }
+            except (json.JSONDecodeError, *_DEEP_NEST_ERRORS):
+                pass
+            if arguments is None:
+                arguments = {}
+                for key, val in _iter_xml_parameters(
+                    repair_parameter_open_tags(body)
+                ):
+                    arguments[key] = _coerce_param_value(
+                        val, key, props, func_name
+                    )
+                if not arguments:
+                    # Generic element-per-parameter form: <k>v</k>.
+                    for pm in re.finditer(
+                        r"<([\w.-]+)>(.*?)</\1>", body, re.DOTALL
+                    ):
+                        arguments[pm.group(1)] = _coerce_param_value(
+                            pm.group(2).strip(), pm.group(1), props, func_name
+                        )
+            if not registered and not arguments:
+                continue
+            _built = _build_tool_call(func_name, arguments)
+            if _built is not None:
+                tool_calls.append(_built)
+                continue
+
         # GLM XML format: func_name<arg_key>k</arg_key><arg_value>v</arg_value>...
         arg_keys = re.findall(r"<arg_key>(.*?)</arg_key>", content)
         arg_values = re.findall(r"<arg_value>(.*?)</arg_value>", content, re.DOTALL)
@@ -1063,7 +1218,9 @@ def _parse_xml_tool_calls(
         return text, None
 
     # Remove tool call tags from text
-    cleaned = _strip_marker_spans(text, "<tool_call>", "</tool_call>").strip()
+    cleaned = _strip_marker_spans(
+        repaired, "<tool_call>", "</tool_call>"
+    ).strip()
     return cleaned, tool_calls
 
 

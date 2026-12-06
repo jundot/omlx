@@ -6165,3 +6165,165 @@ def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
+
+
+class TestDroppedContainerDialect5972:
+    """#5972: Qwen4-35B-A3B follow-up tool calls drop the `<` on the inner
+    container (`<tool_call>function_calls>...`) and close the envelope with
+    `</function_calls>` instead of `</tool_call>`. The XML fallback must
+    repair the dropped bracket, treat the container close as the envelope
+    close, and parse the invoke/element dialects inside.
+    """
+
+    CRON_TOOL = {
+        "type": "function",
+        "function": {
+            "name": "cron",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "job_id": {"type": "string"},
+                },
+            },
+        },
+    }
+
+    def test_issue_replay_payload(self):
+        """The verbatim most-common form from the issue report."""
+        text = (
+            '<tool_call>function_calls><invoke name="cron">'
+            '<parameter name="action">disable</parameter>\n'
+            '<parameter name="job_id">JOB_ID_HERE</parameter>\n'
+            "</invoke></function_calls>"
+        )
+        cleaned, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls is not None
+        assert len(calls) == 1
+        assert calls[0].function.name == "cron"
+        assert json.loads(calls[0].function.arguments) == {
+            "action": "disable",
+            "job_id": "JOB_ID_HERE",
+        }
+        assert cleaned == ""
+
+    def test_function_results_container_variant(self):
+        text = (
+            '<tool_call>function_results><invoke name="cron">'
+            '<parameter name="action">disable</parameter>'
+            "</invoke></function_results>"
+        )
+        _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls[0].function.name == "cron"
+
+    def test_wellformed_container_inside_envelope(self):
+        """Container present but properly tagged and closed."""
+        text = (
+            "<tool_call>\n<function_calls>\n"
+            '<invoke name="cron"><parameter name="action">on</parameter>'
+            "</invoke>\n</function_calls>\n</tool_call>"
+        )
+        _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls is not None
+        assert calls[0].function.name == "cron"
+        assert json.loads(calls[0].function.arguments) == {"action": "on"}
+
+    def test_dropped_function_equals_recovers(self):
+        """`<tool_call>function=cron>` — the missing `<` on the function tag
+        that currently 500s the request."""
+        text = (
+            "<tool_call>function=cron>\n"
+            "<parameter=action>disable</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls is not None
+        assert calls[0].function.name == "cron"
+        assert json.loads(calls[0].function.arguments) == {"action": "disable"}
+
+    def test_element_named_function_with_parameter_tags(self):
+        text = (
+            "<tool_call>function_calls><cron>"
+            "<parameter=action>disable</parameter>"
+            "</cron></function_calls>"
+        )
+        _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls[0].function.name == "cron"
+        assert json.loads(calls[0].function.arguments) == {"action": "disable"}
+
+    def test_element_named_function_with_generic_params(self):
+        text = (
+            "<tool_call>function_calls><cron>"
+            "<action>disable</action><job_id>42</job_id>"
+            "</cron></function_calls>"
+        )
+        _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls[0].function.name == "cron"
+        assert json.loads(calls[0].function.arguments) == {
+            "action": "disable",
+            "job_id": "42",
+        }
+
+    def test_bare_name_json_args_variant(self):
+        text = (
+            '<tool_call>function_calls>cron>{"action": "disable"}'
+            "</function_calls>"
+        )
+        _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls[0].function.name == "cron"
+        assert json.loads(calls[0].function.arguments) == {"action": "disable"}
+
+    def test_json_body_inside_container(self):
+        text = (
+            '<tool_call>function_calls>{"name": "cron", '
+            '"arguments": {"action": "disable"}}</function_calls>'
+        )
+        _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls[0].function.name == "cron"
+
+    def test_function_name_parameters_elements_variant(self):
+        text = (
+            "<tool_call>function_calls><function_name>cron</function_name>"
+            '<parameters>{"action": "disable"}</parameters>'
+            "</function_calls>"
+        )
+        _, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls[0].function.name == "cron"
+        assert json.loads(calls[0].function.arguments) == {"action": "disable"}
+
+    def test_prose_around_repaired_envelope_survives(self):
+        text = (
+            'intro <tool_call>function_calls><invoke name="cron">'
+            '<parameter name="action">x</parameter></invoke></function_calls>'
+            " outro"
+        )
+        cleaned, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls[0].function.name == "cron"
+        assert "intro" in cleaned and "outro" in cleaned
+
+    def test_registered_tool_gate_blocks_prose_wrapper(self):
+        """An element-named payload whose tag is not a declared tool stays
+        text (e.g. <result>done</result>)."""
+        text = "<tool_call><result>done</result></tool_call>"
+        cleaned, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls is None
+        assert "<result>" in cleaned
+
+    def test_unclosed_envelope_without_container_stays_text(self):
+        """A bare unclosed <tool_call> is still not parsed (no envelope)."""
+        _, calls = _parse_xml_tool_calls(
+            "answer <tool_call><invoke name='x'>", [self.CRON_TOOL]
+        )
+        assert calls is None
+
+    def test_wellformed_envelope_regression(self):
+        """Regression guard: ordinary Qwen payload still parses."""
+        text = (
+            "<tool_call>\n<function=cron>\n"
+            "<parameter=action>\ndisable\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        cleaned, calls = _parse_xml_tool_calls(text, [self.CRON_TOOL])
+        assert calls[0].function.name == "cron"
+        assert json.loads(calls[0].function.arguments) == {"action": "disable"}
+        assert cleaned == ""
