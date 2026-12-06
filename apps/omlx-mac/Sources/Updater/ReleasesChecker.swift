@@ -121,20 +121,29 @@ enum ReleasesChecker {
     ) -> GitHubRelease? {
         let allowed = releases.filter { r in
             let version = String(r.tagName.trimmingPrefix("v").trimmingPrefix("V"))
-            if r.draft { return false }
-            switch channel {
-            case .stable:
-                return !r.prerelease && !isPrereleaseVersion(version)
-            case .releaseCandidate:
-                return !isDevVersion(version) && !isAlphaBetaVersion(version)
-            case .dev:
-                return true
-            }
+            return !r.draft && allows(channel, version: version, prerelease: r.prerelease)
         }
         return allowed.max { lhs, rhs in
             let l = String(lhs.tagName.trimmingPrefix("v").trimmingPrefix("V"))
             let r = String(rhs.tagName.trimmingPrefix("v").trimmingPrefix("V"))
             return compareVersions(l, r) == .orderedAscending
+        }
+    }
+
+    static func effectiveChannel(_ channel: UpdateChannel, currentVersion: String) -> UpdateChannel {
+        UpdateChannel.allCases
+            .drop { $0 != channel }
+            .first { allows($0, version: currentVersion, prerelease: false) } ?? .dev
+    }
+
+    private static func allows(_ channel: UpdateChannel, version: String, prerelease: Bool) -> Bool {
+        switch channel {
+        case .stable:
+            return !prerelease && !isPrereleaseVersion(version)
+        case .releaseCandidate:
+            return !isDevVersion(version) && !isAlphaBetaVersion(version)
+        case .dev:
+            return true
         }
     }
 
