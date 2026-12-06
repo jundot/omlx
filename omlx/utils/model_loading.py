@@ -99,8 +99,106 @@ def _patch_mlx_vlm_model_file_trust() -> None:
     mlx_vlm_utils.load_model = load_model_with_trust
 
 
+def _derive_affine_recipe(in_features: int, packed_cols: int, scales_cols: int):
+    """Recover ``(group_size, bits)`` for an affine-quantized linear from the
+    checkpoint's packed tensor widths, or ``None`` when they do not decode.
+
+    Affine packing stores ``in_features * bits // 32`` uint32 columns in
+    ``weight`` and ``in_features // group_size`` columns in ``scales``, so a
+    layer packed at a different bit-width than the global recipe identifies
+    itself by shape alone. ``bits`` outside MLX's supported set decode to a
+    value the caller must ignore.
+    """
+    if in_features <= 0 or packed_cols <= 0 or scales_cols <= 0:
+        return None
+    if packed_cols * 32 % in_features:
+        return None
+    bits = packed_cols * 32 // in_features
+    if bits not in {2, 3, 4, 6, 8}:
+        return None
+    if in_features % scales_cols:
+        return None
+    group_size = in_features // scales_cols
+    if group_size < 8 or group_size > in_features:
+        return None
+    return {"group_size": group_size, "bits": bits, "mode": "affine"}
+
+
+def _inject_derived_affine_recipes(model, quant: dict, weights: dict) -> None:
+    """Fill per-path recipes for modules packed off the global spec (#6062).
+
+    mlx-vlm's ``get_class_predicate`` quantizes any module whose checkpoint
+    tensors carry ``.scales`` at the *global* ``group_size``/``bits`` when no
+    per-path override exists. Checkpoints that pack a layer at a different
+    bit-width without declaring it — Qwen4-35B-A3B MLX conversions keep
+    hyper-connection projections 8-bit under a 4-bit global recipe — are then
+    constructed at the wrong packed width and strict loading fails with a
+    shape mismatch (``Expected (4, 1024) but received (4, 2048)``). Inserting
+    the shape-derived recipe lets the existing per-path lookup construct the
+    module correctly. Mutates ``quant`` in place.
+    """
+    global_recipe = {
+        "group_size": quant.get("group_size"),
+        "bits": quant.get("bits"),
+        "mode": quant.get("mode", "affine"),
+    }
+    if not isinstance(global_recipe["bits"], int):
+        return
+    modules = {
+        name: module
+        for name, module in model.named_modules()
+        if getattr(module, "weight", None) is not None
+    }
+    for key, tensor in weights.items():
+        if not key.endswith(".weight"):
+            continue
+        path = key[: -len(".weight")]
+        scales = weights.get(f"{path}.scales")
+        if scales is None:
+            continue
+        stripped = path.removeprefix("language_model.")
+        if path in quant or stripped in quant:
+            # An explicit per-path spec already governs this module.
+            continue
+        module = modules.get(path) or modules.get(stripped)
+        if module is None:
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is None or getattr(weight, "ndim", 0) < 2:
+            continue
+        recipe = _derive_affine_recipe(
+            weight.shape[-1], tensor.shape[-1], scales.shape[-1]
+        )
+        if recipe is None:
+            continue
+        if recipe != global_recipe:
+            quant[path] = recipe
+
+
+def _patch_mlx_vlm_mixed_affine_quant() -> None:
+    """Wrap ``mlx_vlm.utils.load_model_weights`` to derive per-module affine
+    recipes from the checkpoint's packed tensor widths (#6062, #6093)."""
+    original = mlx_vlm_utils.load_model_weights
+
+    def load_model_weights_with_recipes(model, config, weights, *args, **kwargs):
+        quant = config.get("quantization")
+        if isinstance(quant, dict) and quant.get("mode", "affine") == "affine":
+            try:
+                _inject_derived_affine_recipes(model, quant, weights)
+            except Exception:  # noqa: BLE001 - recipe recovery must not block a load
+                logger.debug(
+                    "Could not derive per-module affine recipes; "
+                    "continuing with declared quantization",
+                    exc_info=True,
+                )
+        return original(model, config, weights, *args, **kwargs)
+
+    mlx_vlm_utils.load_model_weights = load_model_weights_with_recipes
+
+
 if mlx_vlm_utils is not None:
     _patch_mlx_vlm_model_file_trust()
+    _patch_mlx_vlm_mixed_affine_quant()
 
 
 def preflight_text_remote_code(

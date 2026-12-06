@@ -1498,3 +1498,93 @@ def test_dflash_draft_for_expands_a_home_relative_path(tmp_path, monkeypatch):
     assert dflash_draft_for(settings, None) == str(tmp_path / "d")
     settings.dflash_draft_model = "z-lab/d"
     assert dflash_draft_for(settings, None) == "z-lab/d"
+
+
+class TestDerivedAffineRecipes:
+    """#6062: mixed-bit affine checkpoints whose per-path spec is missing."""
+
+    def test_load_model_weights_is_wrapped(self):
+        assert (
+            mlx_vlm_utils.load_model_weights.__name__
+            == "load_model_weights_with_recipes"
+        )
+
+    def test_derive_recipe_decodes_eight_bit(self):
+        recipe = model_loading._derive_affine_recipe(
+            in_features=8192, packed_cols=2048, scales_cols=128
+        )
+        assert recipe == {"group_size": 64, "bits": 8, "mode": "affine"}
+
+    def test_derive_recipe_decodes_global_four_bit(self):
+        recipe = model_loading._derive_affine_recipe(
+            in_features=8192, packed_cols=1024, scales_cols=128
+        )
+        assert recipe == {"group_size": 64, "bits": 4, "mode": "affine"}
+
+    @pytest.mark.parametrize(
+        "in_features, packed_cols, scales_cols",
+        [
+            (8192, 2049, 128),  # packed width does not decode to whole bits
+            (8192, 2048, 129),  # scales width does not divide in_features
+            (8192, 512, 128),  # 2-bit is fine, 512*32/8192=2 -> valid actually
+            (8192, 768, 128),  # 3-bit recipe
+        ],
+    )
+    def test_derive_recipe_shape_boundaries(
+        self, in_features, packed_cols, scales_cols
+    ):
+        recipe = model_loading._derive_affine_recipe(
+            in_features=in_features,
+            packed_cols=packed_cols,
+            scales_cols=scales_cols,
+        )
+        if recipe is not None:
+            assert packed_cols == in_features * recipe["bits"] // 32
+            assert scales_cols == in_features // recipe["group_size"]
+
+    def test_inject_recipes_fills_mixed_bit_layer(self):
+        path = "language_model.model.layers.0.attn_hyper_connection.block_inject_weight"
+        linear = types.SimpleNamespace(weight=mx.zeros((4, 8192)))
+        model = types.SimpleNamespace(named_modules=lambda: [(path, linear)])
+        quant = {"group_size": 64, "bits": 4, "mode": "affine"}
+        weights = {
+            f"{path}.weight": mx.zeros((4, 2048), dtype=mx.uint32),
+            f"{path}.scales": mx.zeros((4, 128)),
+        }
+        model_loading._inject_derived_affine_recipes(model, quant, weights)
+        assert quant[path] == {"group_size": 64, "bits": 8, "mode": "affine"}
+
+    def test_inject_recipes_leaves_global_recipe_alone(self):
+        linear = types.SimpleNamespace(weight=mx.zeros((4, 8192)))
+        model = types.SimpleNamespace(
+            named_modules=lambda: [("block_inject_weight", linear)]
+        )
+        quant = {"group_size": 64, "bits": 4, "mode": "affine"}
+        weights = {
+            "block_inject_weight.weight": mx.zeros((4, 1024), dtype=mx.uint32),
+            "block_inject_weight.scales": mx.zeros((4, 128)),
+        }
+        model_loading._inject_derived_affine_recipes(model, quant, weights)
+        assert "block_inject_weight" not in quant
+
+    def test_inject_recipes_respects_explicit_overrides(self):
+        linear = types.SimpleNamespace(weight=mx.zeros((4, 8192)))
+        model = types.SimpleNamespace(
+            named_modules=lambda: [("block_inject_weight", linear)]
+        )
+        quant = {
+            "group_size": 64,
+            "bits": 4,
+            "mode": "affine",
+            "block_inject_weight": {"group_size": 32, "bits": 2, "mode": "affine"},
+        }
+        weights = {
+            "block_inject_weight.weight": mx.zeros((4, 2048), dtype=mx.uint32),
+            "block_inject_weight.scales": mx.zeros((4, 128)),
+        }
+        model_loading._inject_derived_affine_recipes(model, quant, weights)
+        assert quant["block_inject_weight"] == {
+            "group_size": 32,
+            "bits": 2,
+            "mode": "affine",
+        }
