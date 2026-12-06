@@ -290,40 +290,14 @@ def _write_tls_pair(directory: Path, name: str) -> tuple[Path, Path]:
 
 
 class TestTLSSettings:
-    """TLS listener paths and pairing rules."""
-
-    def test_defaults_are_disabled(self):
-        assert TLSSettings().to_dict() == {
-            "enabled": False,
-            "port": 8443,
-            "cert_file": "",
-            "key_file": "",
-            "ca_bundle": "",
-        }
-
     def test_one_sided_paths_are_rejected(self, tmp_path):
         settings = GlobalSettings(base_path=tmp_path)
-        settings.tls = TLSSettings(cert_file="/tmp/chain.pem")
+        settings.tls = TLSSettings(enabled=True, cert_file="/tmp/chain.pem")
         errors = settings.validate()
         assert any(
             "TLS requires both a certificate chain and a private key" in error
             for error in errors
         )
-
-    def test_enabled_without_paths_is_rejected(self, tmp_path):
-        settings = GlobalSettings(base_path=tmp_path)
-        settings.tls = TLSSettings(enabled=True)
-        errors = settings.validate()
-        assert any(
-            "TLS is enabled but no certificate chain and private key" in error
-            for error in errors
-        )
-
-    def test_valid_pair_is_accepted(self, tmp_path):
-        cert, key = _write_tls_pair(tmp_path, "server")
-        settings = GlobalSettings(base_path=tmp_path)
-        settings.tls = TLSSettings(enabled=True, cert_file=str(cert), key_file=str(key))
-        assert not any("TLS" in error for error in settings.validate())
 
     def test_mismatched_pair_is_rejected(self, tmp_path):
         cert, _ = _write_tls_pair(tmp_path, "server")
@@ -333,30 +307,7 @@ class TestTLSSettings:
             enabled=True, cert_file=str(cert), key_file=str(other_key)
         )
         errors = settings.validate()
-        assert any("do not match or are invalid" in error for error in errors)
-
-    def test_missing_ca_bundle_is_rejected(self, tmp_path):
-        cert, key = _write_tls_pair(tmp_path, "server")
-        settings = GlobalSettings(base_path=tmp_path)
-        settings.tls = TLSSettings(
-            enabled=True,
-            cert_file=str(cert),
-            key_file=str(key),
-            ca_bundle=str(tmp_path / "missing-ca.pem"),
-        )
-        errors = settings.validate()
-        assert any("TLS CA bundle file not found" in error for error in errors)
-
-    def test_ca_bundle_is_accepted(self, tmp_path):
-        cert, key = _write_tls_pair(tmp_path, "server")
-        settings = GlobalSettings(base_path=tmp_path)
-        settings.tls = TLSSettings(
-            enabled=True,
-            cert_file=str(cert),
-            key_file=str(key),
-            ca_bundle=str(cert),
-        )
-        assert not any("TLS" in error for error in settings.validate())
+        assert any("KEY_VALUES_MISMATCH" in error for error in errors)
 
     def test_missing_files_are_ignored_while_disabled(self, tmp_path):
         settings = GlobalSettings(base_path=tmp_path)
@@ -367,43 +318,55 @@ class TestTLSSettings:
         )
         assert not any("TLS" in error for error in settings.validate())
 
-    def test_public_endpoint_follows_tls(self, tmp_path):
-        settings = GlobalSettings(base_path=tmp_path)
-        assert settings.public_port == settings.server.port
-
-        settings.tls.enabled = True
-        assert settings.public_port == settings.tls.port
-
     def test_tls_port_must_differ_from_local_http_port(self, tmp_path):
-        cert, key = _write_tls_pair(tmp_path, "server")
         settings = GlobalSettings(base_path=tmp_path)
-        settings.tls = TLSSettings(
-            enabled=True,
-            port=settings.server.port,
-            cert_file=str(cert),
-            key_file=str(key),
-        )
+        settings.tls = TLSSettings(enabled=True, port=settings.server.port)
 
         assert any(
             "TLS port must differ from the local HTTP port" in error
             for error in settings.validate()
         )
 
-    def test_tls_section_round_trips(self, tmp_path):
-        cert, key = _write_tls_pair(tmp_path, "server")
+    def test_tls_rejects_distributed_inference(self, tmp_path):
         settings = GlobalSettings(base_path=tmp_path)
-        settings.tls = TLSSettings(
-            enabled=True,
-            cert_file=str(cert),
-            key_file=str(key),
-            ca_bundle=str(cert),
-        )
-        (tmp_path / "settings.json").write_text(
-            json.dumps(settings.to_dict()), encoding="utf-8"
+        settings.server.distributed_inference_enabled = True
+        settings.tls = TLSSettings(enabled=True)
+
+        assert (
+            "TLS cannot be enabled together with distributed inference"
+            in settings.validate()
         )
 
-        loaded = GlobalSettings.load(base_path=tmp_path)
-        assert loaded.tls == settings.tls
+    def test_admin_update_persists_tls_section(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        cert, key = _write_tls_pair(tmp_path, "server")
+        gs = GlobalSettings(base_path=tmp_path)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        request = admin_routes.GlobalSettingsRequest(
+            tls_enabled=True,
+            tls_port=9443,
+            tls_cert_file=str(cert),
+            tls_key_file=str(key),
+        )
+
+        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+
+        assert GlobalSettings.load(base_path=tmp_path).tls == TLSSettings(
+            enabled=True, port=9443, cert_file=str(cert), key_file=str(key)
+        )
+
+    def test_cli_paths_enable_tls(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings._apply_cli_overrides(
+            Namespace(tls_cert="/certs/chain.pem", tls_key="/certs/key.pem")
+        )
+
+        assert settings.tls == TLSSettings(
+            enabled=True, cert_file="/certs/chain.pem", key_file="/certs/key.pem"
+        )
 
 
 class TestModelSettings:

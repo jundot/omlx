@@ -54,11 +54,9 @@ import uuid
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import Any
 
-from ..utils.tls import client_ssl_context, url_scheme
 from .registry import SSH_USER_PATTERN
 
 logger = logging.getLogger(__name__)
@@ -724,33 +722,20 @@ class _NoPairingRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _pairing_opener(url: str, ca_bundle: str = "") -> urllib.request.OpenerDirector:
-    handlers: list[urllib.request.BaseHandler] = [_NoPairingRedirects()]
-    if url.startswith("https://"):
-        handlers.append(
-            urllib.request.HTTPSHandler(context=client_ssl_context(ca_bundle))
-        )
-    return urllib.request.build_opener(*handlers)
-
-
-def _default_http_post(
-    url: str,
-    payload: dict[str, Any],
-    timeout: float,
-    ca_bundle: str = "",
-) -> Any:
+def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any:
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with _pairing_opener(url, ca_bundle).open(request, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoPairingRedirects())
+    with opener.open(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
-def _default_http_get(url: str, timeout: float, ca_bundle: str = "") -> Any:
-    with _pairing_opener(url, ca_bundle).open(url, timeout=timeout) as response:
+def _default_http_get(url: str, timeout: float) -> Any:
+    with urllib.request.urlopen(url, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -880,8 +865,6 @@ class PairingManager:
         caps_provider: Callable[[], dict[str, Any]] | None = None,
         address_provider: Callable[[], list[str]] | None = None,
         http_port: int = 8000,
-        tls_enabled: bool = False,
-        ca_bundle: str = "",
         ssh_key_provider: Callable[[], str | None] | None = None,
         ssh_host_key_provider: Callable[[], str | None] | None = None,
         enrollment_driver: Callable[[dict[str, Any]], Any] | None = None,
@@ -908,16 +891,14 @@ class PairingManager:
         self._caps_provider = caps_provider
         self._address_provider = address_provider
         self.http_port = http_port
-        self.tls_enabled = tls_enabled
-        self.ca_bundle = ca_bundle
         self._ssh_key_provider = ssh_key_provider or _local_ssh_public_key
         self._ssh_host_key_provider = (
             ssh_host_key_provider or _local_ssh_host_public_key
         )
         self._enrollment_driver = enrollment_driver or default_enrollment_driver
         self._revocation_driver = revocation_driver or default_revocation_driver
-        self._http_post = http_post or partial(_default_http_post, ca_bundle=ca_bundle)
-        self._http_get = http_get or partial(_default_http_get, ca_bundle=ca_bundle)
+        self._http_post = http_post or _default_http_post
+        self._http_get = http_get or _default_http_get
         self._clock = clock
         if audit is None:
             audit = PairingAuditLog(self.base_path / "cluster" / "pairing-audit.jsonl")
@@ -935,10 +916,6 @@ class PairingManager:
     @property
     def node_id(self) -> str:
         return self._identity["node_id"]
-
-    @property
-    def scheme(self) -> str:
-        return url_scheme(self.tls_enabled)
 
     @property
     def friendly_name(self) -> str:
@@ -1090,7 +1067,7 @@ class PairingManager:
         """POST ``/api/cluster/pair/request`` to the coordinator."""
 
         payload = self.build_join_request(code)
-        url = f"{self.scheme}://{coordinator_addr}/api/cluster/pair/request"
+        url = f"http://{coordinator_addr}/api/cluster/pair/request"
         response = self._http_post(url, payload, timeout)
         self._record_audit(
             "join_requested",
@@ -1104,10 +1081,7 @@ class PairingManager:
     ) -> dict[str, Any]:
         """GET the coordinator's view of this node's pairing status."""
 
-        url = (
-            f"{self.scheme}://{coordinator_addr}"
-            f"/api/cluster/pair/status/{self.node_id}"
-        )
+        url = f"http://{coordinator_addr}/api/cluster/pair/status/{self.node_id}"
         return self._http_get(url, timeout)
 
     def complete_join(

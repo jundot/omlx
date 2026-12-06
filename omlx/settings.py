@@ -832,7 +832,6 @@ class TLSSettings:
     port: int = 8443
     cert_file: str = ""
     key_file: str = ""
-    ca_bundle: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -841,7 +840,6 @@ class TLSSettings:
             "port": self.port,
             "cert_file": self.cert_file,
             "key_file": self.key_file,
-            "ca_bundle": self.ca_bundle,
         }
 
     @classmethod
@@ -852,7 +850,6 @@ class TLSSettings:
             port=data.get("port", 8443),
             cert_file=data.get("cert_file") or "",
             key_file=data.get("key_file") or "",
-            ca_bundle=data.get("ca_bundle") or "",
         )
 
 
@@ -1624,16 +1621,12 @@ class GlobalSettings:
         if hasattr(args, "tls_port") and args.tls_port is not None:
             self.tls.port = args.tls_port
 
-        # TLS listener settings. Passing a path turns the listener on; an
-        # incomplete pair is rejected by validate().
         if hasattr(args, "tls_cert") and args.tls_cert is not None:
             self.tls.cert_file = normalize_tls_path(args.tls_cert)
             self.tls.enabled = True
         if hasattr(args, "tls_key") and args.tls_key is not None:
             self.tls.key_file = normalize_tls_path(args.tls_key)
             self.tls.enabled = True
-        if hasattr(args, "tls_ca_bundle") and args.tls_ca_bundle is not None:
-            self.tls.ca_bundle = normalize_tls_path(args.tls_ca_bundle)
 
     def get_hf_cache_dir(self) -> Path:
         """Return the standard HuggingFace Hub cache directory."""
@@ -1907,12 +1900,11 @@ class GlobalSettings:
         if self.server.max_image_side_length < 0:
             errors.append("max_image_side_length must be non-negative")
         if tls_error := tls_config_error(
-            self.tls.enabled,
-            self.tls.cert_file,
-            self.tls.key_file,
-            self.tls.ca_bundle,
+            self.tls.enabled, self.tls.cert_file, self.tls.key_file
         ):
             errors.append(tls_error)
+        if self.tls.enabled and self.server.distributed_inference_enabled:
+            errors.append("TLS cannot be enabled together with distributed inference")
         if not math.isfinite(self.server.gpu_keep_warm_interval):
             errors.append("gpu_keep_warm_interval must be finite")
         if not math.isfinite(self.server.gpu_keep_warm_idle_window):
@@ -2186,11 +2178,6 @@ class GlobalSettings:
             "usage": self.usage.to_dict(),
             "idle_timeout": self.idle_timeout.to_dict(),
         }
-
-    @property
-    def public_port(self) -> int:
-        """Port clients use for the externally reachable endpoint."""
-        return self.tls.port if self.tls.enabled else self.server.port
 
 
 # Global singleton instance

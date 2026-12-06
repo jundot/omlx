@@ -594,7 +594,7 @@ async def lifespan(app: FastAPI):
     # is best-effort: inference remains available if Bonjour is disabled.
     if _server_state.global_settings is not None and distributed_inference_enabled():
         bonjour_publisher = BonjourPublisher(
-            port=_server_state.global_settings.public_port,
+            port=_server_state.global_settings.server.port,
             version=__version__,
         )
         bonjour_publisher.start()
@@ -635,20 +635,10 @@ async def lifespan(app: FastAPI):
                 DiscoveryConfig(
                     cluster_name=load_cluster_name(cluster_base),
                     http_port=(
-                        _server_state.global_settings.public_port
+                        _server_state.global_settings.server.port
                         if _server_state.global_settings is not None
                         else 8000
-                    ),
-                    tls_enabled=(
-                        _server_state.global_settings.tls.enabled
-                        if _server_state.global_settings is not None
-                        else False
-                    ),
-                    ca_bundle=(
-                        _server_state.global_settings.tls.ca_bundle
-                        if _server_state.global_settings is not None
-                        else ""
-                    ),
+                    )
                 ),
             )
             bind_host = _server_state.bind_host
@@ -2746,9 +2736,7 @@ def init_server(
         registry=device_registry,
         caps_provider=announced_caps,
         address_provider=announced_addrs,
-        http_port=global_settings.public_port if global_settings else 8000,
-        tls_enabled=global_settings.tls.enabled if global_settings else False,
-        ca_bundle=global_settings.tls.ca_bundle if global_settings else "",
+        http_port=global_settings.server.port if global_settings else 8000,
     )
 
     # Discover models (use pinned models from settings file)

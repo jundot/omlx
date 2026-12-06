@@ -412,47 +412,11 @@ def test_http_probe_falls_back_to_system_python_carrier(monkeypatch):
     monkeypatch.setattr(
         discovery,
         "_system_proxy_probe_node_id",
-        lambda ip, port, timeout, **_kwargs: (
-            calls.append((ip, port, timeout)) or expected
-        ),
+        lambda ip, port, timeout: calls.append((ip, port, timeout)) or expected,
     )
 
     assert _http_probe_node_id("10.0.0.1", 8000, 3.0) == expected
     assert calls == [("10.0.0.1", 8000, 3.0)]
-
-
-def test_http_probe_uses_https_and_system_context(monkeypatch):
-    from omlx.cluster import discovery
-
-    captured = {}
-
-    class Response:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def read(self, _limit):
-            return json.dumps(
-                {
-                    "node_id": "peer-node",
-                    "version": "0.6.4.dev1",
-                    "cluster_name": "omlx",
-                }
-            ).encode("utf-8")
-
-    def fake_urlopen(url, timeout, context):
-        captured.update(url=url, timeout=timeout, context=context)
-        return Response()
-
-    monkeypatch.setattr(discovery.urllib.request, "urlopen", fake_urlopen)
-
-    payload = _http_probe_node_id("10.0.0.1", 8000, 3.0, tls_enabled=True)
-
-    assert payload["node_id"] == "peer-node"
-    assert captured["url"] == "https://10.0.0.1:8000/api/cluster/node_id"
-    assert captured["context"] is not None
 
 
 def test_tailscale_probe_failure_does_not_spawn_direct_subnet_proxy(monkeypatch):

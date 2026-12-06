@@ -198,11 +198,9 @@ class PairingSession:
     def _begin(self, address: str) -> dict[str, Any]:
         raw = address.strip()
         try:
-            parsed = urlsplit(
-                raw if "://" in raw else f"{self.manager.scheme}://" + raw
-            )
+            parsed = urlsplit(raw if "://" in raw else "http://" + raw)
             valid = (
-                parsed.scheme == self.manager.scheme
+                parsed.scheme == "http"
                 and parsed.hostname
                 and not parsed.username
                 and not parsed.password
@@ -257,9 +255,7 @@ class PairingSession:
                 raise
         try:
             self.manager._http_post(
-                f"{self.manager.scheme}://{normalized}/api/cluster/pair/request",
-                payload,
-                10.0,
+                f"http://{normalized}/api/cluster/pair/request", payload, 10.0
             )
         except Exception as exc:
             connection_error = _connection_failure_message(exc)
@@ -465,7 +461,7 @@ class PairingSession:
                 self.retry_after[target] = now + 5.0
             try:
                 self.manager._http_post(
-                    f"{self.manager.scheme}://{target}/api/cluster/pair/request/cancel",
+                    f"http://{target}/api/cluster/pair/request/cancel",
                     {"node_id": self.manager.node_id, "token": pending["cancel_token"]},
                     2.0,
                 )

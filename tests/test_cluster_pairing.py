@@ -110,7 +110,6 @@ def _manager(
     revocation_calls=None,
     enrollment_driver=None,
     revocation_driver=None,
-    tls_enabled=False,
 ):
     """A PairingManager with every side effect faked or sandboxed."""
 
@@ -141,7 +140,6 @@ def _manager(
         revocation_driver=revocation_driver or revocation,
         clock=clock or _Clock(),
         audit=audit if audit is not None else _Audit(),
-        tls_enabled=tls_enabled,
     )
 
 
@@ -237,23 +235,6 @@ def test_wrap_rejects_oversized_iteration_counts():
 
 
 # --- Loopback happy path -------------------------------------------------------
-
-
-def test_pairing_urls_use_https_when_tls_enabled(tmp_path):
-    joiner = _manager(
-        tmp_path,
-        node_id="join-node",
-        name="Joiner",
-        tls_enabled=True,
-    )
-    calls = []
-    joiner._http_get = lambda url, timeout: calls.append(url) or {}
-
-    joiner.poll_join("coordinator.local:8080")
-
-    assert calls == [
-        f"https://coordinator.local:8080/api/cluster/pair/status/{joiner.node_id}"
-    ]
 
 
 def test_two_manager_loopback_happy_path(tmp_path):
