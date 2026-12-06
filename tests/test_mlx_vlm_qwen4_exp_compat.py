@@ -936,6 +936,45 @@ def _mlx_lm_layout(model, params):
     return saved
 
 
+def test_qwen4_mlx_lm_split_projection_inherits_quantization(tmp_path):
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    config = _tiny_config()
+    config.text_config.ple_layer_ids = []
+    model = qwen4.Model(config)
+    params = dict(tree_flatten(model.parameters()))
+    weights = _mlx_lm_layout(model, params)
+    source = "model.layers.0.attn_hyper_connection.input_mix_weight_down"
+    override = {"bits": 8, "group_size": 32, "mode": "affine"}
+    packed = mx.quantize(weights.pop(f"{source}.weight"), **override)
+    for suffix, value in zip(("weight", "scales", "biases"), packed):
+        weights[f"{source}.{suffix}"] = value
+    raw = {
+        "model_type": "qwen4_moe",
+        "text_config": vars(config.text_config),
+        "vision_config": vars(config.vision_config),
+        "quantization": {"bits": 4, "group_size": 64, source: override},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), weights, metadata={"format": "mlx"}
+    )
+    with _force_qwen4_exp_sanitize_on_load(tmp_path):
+        loaded = vlm_utils.load_model(tmp_path, lazy=True, strict=True)
+
+    hc = loaded.language_model.model.layers[0].attn_hyper_connection
+    inject = hc.block_inject_weight
+    got = mx.dequantize(
+        inject.weight,
+        inject.scales,
+        inject.biases,
+        group_size=inject.group_size,
+        bits=inject.bits,
+        mode=inject.mode,
+    )
+    expected = mx.dequantize(*packed, **override)[config.text_config.hc_lowrank :]
+    assert mx.array_equal(got, expected).item()
+
+
 @pytest.mark.parametrize("vision", [False, True])
 @pytest.mark.parametrize("mode", ["resident", "mmap"])
 def test_qwen4_mlx_lm_conversion_loads_like_the_runtime_layout(
