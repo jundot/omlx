@@ -137,7 +137,11 @@ from ..utils.hardware import (
 )
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind
-from ..utils.release_check import normalize_update_channel, select_latest_release
+from ..utils.release_check import (
+    effective_update_channel,
+    normalize_update_channel,
+    select_latest_release,
+)
 from ..websearch import (
     DDGS_TEXT_BACKENDS,
     DEFAULT_MAX_RESULTS,
@@ -10307,7 +10311,7 @@ async def check_update(
     global _update_cache, _update_cache_time
 
     now = time.time()
-    channel = _read_update_channel()
+    channel = effective_update_channel(_read_update_channel(), _omlx_version)
 
     if not isinstance(_update_cache, dict) or _update_cache is None:
         _update_cache = {}
