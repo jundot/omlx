@@ -8058,6 +8058,19 @@ class TestTextOnlyMultimodalMetadata:
 
         assert (out / "audio_tokenizer" / "config.json").is_file()
 
+    def test_keeps_tokenizer_compat_folder(self, tmp_path):
+        from omlx.oq import _copy_model_sidecars
+
+        src = self._make_source(tmp_path)
+        (src / "tokenizer-compat").mkdir()
+        (src / "tokenizer-compat" / "tokenizer.json").write_text("compat")
+        out = tmp_path / "out"
+        out.mkdir()
+
+        _copy_model_sidecars(src, out, text_only=True)
+
+        assert (out / "tokenizer-compat" / "tokenizer.json").read_text() == "compat"
+
     def test_multimodal_keeps_processor_sidecars(self, tmp_path):
         from omlx.oq import _copy_model_sidecars
 
