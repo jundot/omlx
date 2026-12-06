@@ -1401,6 +1401,23 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         self.index_position_ids = None
         self.index_offset = 0
 
+    def is_compact_singleton(self) -> bool:
+        """A single row whose logical positions match its stored positions."""
+        return (
+            self.left_padding.shape == (1,)
+            and self.kv_cache._right_padding is None
+            and self.left_padding.item() == 0
+        )
+
+    def make_mask(self, length: int, return_array: bool = False, **kwargs):
+        if (
+            not return_array
+            and all(value is None for value in kwargs.values())
+            and self.is_compact_singleton()
+        ):
+            return None if length == 1 else "causal"
+        return super().make_mask(length, return_array=return_array, **kwargs)
+
     def extend(self, other):
         if type(other) is not type(self):
             raise TypeError(f"Cannot extend {type(self).__name__} with {type(other)}")
@@ -2280,6 +2297,28 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         # which one-row decode steps, never routed here, must not pay.
         return self._batch_one_text_position_ids(position_ids, x.shape[1])
 
+    def _singleton_text_cache_width(self, cache: Any | None) -> int | None:
+        if self._is_qsa_text_cache(cache) and isinstance(cache.offset, int):
+            return cache.offset
+        if self._is_q8_batch_qsa_cache(cache) and cache.is_compact_singleton():
+            return cache._idx
+        return None
+
+    def _singleton_pooled_keys(self, cache, ratio: int) -> mx.array:
+        indexer = self.indexer
+        if self._is_q8_batch_qsa_cache(cache):
+            return cache.row_pooled_indexer_keys(
+                0,
+                [0],
+                ratio,
+                indexer.k_layernorm,
+                indexer._apply_rope,
+                cache_tag=indexer,
+            )
+        return cache.pooled_indexer_keys(
+            ratio, indexer.k_layernorm, indexer._apply_rope, cache_tag=indexer
+        )
+
     def _gathered_text_decode_eligible(
         self,
         x: mx.array,
@@ -2296,38 +2335,43 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         parity coverage.
         """
 
-        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
+        causal_mask = mask is None or (
+            isinstance(mask, str)
+            and (
+                mask == "causal"
+                or (mask == "left_padded_decode" and self._is_q8_batch_qsa_cache(cache))
+            )
+        )
         if not (
             x.ndim == 3
             and x.shape[:2] == (1, 1)
             and causal_mask
-            and self._is_qsa_text_cache(cache)
-            and isinstance(cache.offset, int)
             and position_embeddings is None
             and not target_verify
-            and (
-                position_ids is None
-                or (
-                    position_ids.ndim == 2
-                    and tuple(position_ids.shape) == (1, 1)
-                )
-            )
         ):
             return False
 
         # A restored/foreign cache without aligned auxiliary indexer state must
         # stay on the official path.  The gathered arm cannot safely discover
         # that mismatch after it has appended the new main K/V row.
-        if cache.offset:
+        width = self._singleton_text_cache_width(cache)
+        if width is None:
+            return False
+        if not _rank_two_text_position_ids(position_ids, 1) and not (
+            self._is_q8_batch_qsa_cache(cache)
+            and self._batch_one_text_position_ids(position_ids, 1)
+        ):
+            return False
+        if width:
             if cache.index_keys is None or cache.index_position_ids is None:
                 return False
             if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
+                cache.index_keys.shape[1] != width
+                or cache.index_position_ids.shape[-1] != width
             ):
                 return False
 
-        prospective_blocks = (cache.offset + 1) // self.indexer.compress_ratio
+        prospective_blocks = (width + 1) // self.indexer.compress_ratio
         return prospective_blocks > self.indexer.block_topk
 
     def _gathered_text_verify_eligible(
@@ -2484,7 +2528,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     def _gathered_text_decode(
         self,
         x: mx.array,
-        cache: QSAKVCache,
+        cache: QSAKVCache | QSAQuantizedKVCache | BatchQSAQuantizedKVCache,
         position_ids: Optional[mx.array] = None,
     ) -> mx.array:
         """Append one token and attend only to QSA-selected cached K/V rows."""
@@ -2495,7 +2539,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             self.k_proj(x),
             self.v_proj(x),
         )
-        past_len = cache.offset
+        past_len = (
+            cache._idx if isinstance(cache, BatchQSAQuantizedKVCache) else cache.offset
+        )
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
@@ -2514,11 +2560,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         ).transpose(0, 2, 1, 3)
         raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
         cache.update_indexer(raw_index_keys, text_position_ids)
-        pooled_index_keys = cache.pooled_indexer_keys(
-            self.indexer.compress_ratio,
-            self.indexer.k_layernorm,
-            self.indexer._apply_rope,
-            cache_tag=self.indexer,
+        pooled_index_keys = self._singleton_pooled_keys(
+            cache, self.indexer.compress_ratio
         )
         index_queries = self.indexer._apply_rope(
             index_queries,
@@ -2561,26 +2604,32 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x.ndim == 3
             and x.shape[0] == 1
             and causal_mask
-            and self._is_qsa_text_cache(cache)
-            and isinstance(cache.offset, int)
             and position_embeddings is None
-            and _rank_two_text_position_ids(position_ids, x.shape[1])
         ):
             return False
-        if cache.offset:
+        width = self._singleton_text_cache_width(cache)
+        if width is None:
+            return False
+        length = x.shape[1]
+        if not _rank_two_text_position_ids(position_ids, length) and not (
+            self._is_q8_batch_qsa_cache(cache)
+            and self._batch_one_text_position_ids(position_ids, length)
+        ):
+            return False
+        if width:
             if cache.index_keys is None or cache.index_position_ids is None:
                 return False
             if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
+                cache.index_keys.shape[1] != width
+                or cache.index_position_ids.shape[-1] != width
             ):
                 return False
-        return cache.offset + x.shape[1] > self.indexer.token_budget
+        return width + length > self.indexer.token_budget
 
     def _row_exact_gathered_verify(
         self,
         x: mx.array,
-        cache: QSAKVCache,
+        cache: QSAKVCache | QSAQuantizedKVCache | BatchQSAQuantizedKVCache,
         position_ids: Optional[mx.array] = None,
     ) -> mx.array:
         """Attend every verify row exactly as its serial decode step would.
@@ -2593,7 +2642,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         q_proj_output, new_keys, new_values = _target_verify_linears(
             (self.q_proj, self.k_proj, self.v_proj), x
         )
-        past_len = cache.offset
+        past_len = (
+            cache._idx if isinstance(cache, BatchQSAQuantizedKVCache) else cache.offset
+        )
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
@@ -2620,12 +2671,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         grouped_scores = None
         if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
             cache.update_indexer(raw_index_keys, text_position_ids)
-            bank = cache.pooled_indexer_keys(
-                ratio,
-                self.indexer.k_layernorm,
-                self.indexer._apply_rope,
-                cache_tag=self.indexer,
-            )
+            bank = self._singleton_pooled_keys(cache, ratio)
             grouped_scores = _portable_indexer_head_scores(
                 index_queries, bank, self.indexer.head_dim
             )
@@ -2646,12 +2692,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
                 row_scores = None
                 if grouped_scores is None:
-                    pooled_index_keys = cache.pooled_indexer_keys(
-                        ratio,
-                        self.indexer.k_layernorm,
-                        self.indexer._apply_rope,
-                        cache_tag=self.indexer,
-                    )
+                    pooled_index_keys = self._singleton_pooled_keys(cache, ratio)
                 else:
                     complete = key_tokens // ratio
                     pooled_index_keys = bank[:, :complete]
@@ -2937,8 +2978,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         batch, length = x.shape[:2]
         if batch < 2 or not 1 <= length <= _GATHERED_BATCH_MAX_QUERY:
             return None
-        if target_verify:
-            if length < 2 or _row_exact_verify_armed():
+        if target_verify and length > 1:
+            if _row_exact_verify_armed():
                 return None
             if not (
                 mask is None
@@ -2950,8 +2991,17 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
             ):
                 return None
-        elif length != 1 or not (
-            mask is None or (isinstance(mask, str) and mask == "left_padded_decode")
+        elif (
+            length != 1
+            or (
+                target_verify
+                and (
+                    not self._is_q8_batch_qsa_cache(cache) or _row_exact_verify_armed()
+                )
+            )
+            or not (
+                mask is None or (isinstance(mask, str) and mask == "left_padded_decode")
+            )
         ):
             return None
         if position_ids is not None and not (

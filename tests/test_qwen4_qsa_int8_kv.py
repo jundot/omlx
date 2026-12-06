@@ -468,6 +468,232 @@ def test_qwen4_attention_all_paths_zero_unfused_qsdpa():
 # ---------------------------------------------------------------------------
 
 
+def test_quantized_batch_one_token_verify_uses_packed_attention():
+    mx.random.seed(58)
+    config = _make_small_text_config()
+    attention = Qwen4ExpAttention(config)
+    attention.set_dtype(mx.bfloat16)
+
+    rows = [QSAQuantizedKVCache(), QSAQuantizedKVCache()]
+    lengths = (2101, 55)
+    for length, cache in zip(lengths, rows, strict=True):
+        prompt = (mx.random.normal((1, length, config.hidden_size)) * 0.08).astype(
+            mx.bfloat16
+        )
+        mx.eval(attention(prompt, mask="causal", cache=cache))
+    sparse_cache = BatchQSAQuantizedKVCache.merge(rows)
+    dense_cache = BatchQSAQuantizedKVCache.merge(rows)
+    x = (mx.random.normal((2, 1, config.hidden_size)) * 0.08).astype(mx.bfloat16)
+    position_ids = mx.broadcast_to(mx.array(lengths)[None, :, None], (3, 2, 1))
+    mask = q4_language._create_qwen3_5_attention_mask(x, sparse_cache)
+    assert mask == "left_padded_decode"
+
+    with patch.object(q4_language, "_row_exact_verify_armed", return_value=False):
+        with patch.object(q4_language, "_GATHERED_BATCH_DISABLED", True):
+            dense = attention(
+                x,
+                mask=mask,
+                cache=dense_cache,
+                position_ids=position_ids,
+                target_verify=True,
+            )
+            mx.eval(dense)
+        with patch.object(
+            attention,
+            "_quantized_dequant_fallback",
+            side_effect=AssertionError("one-token batch verify dequantized full KV"),
+        ):
+            sparse = attention(
+                x,
+                mask=mask,
+                cache=sparse_cache,
+                position_ids=position_ids,
+                target_verify=True,
+            )
+            mx.eval(sparse)
+
+    assert mx.allclose(sparse, dense, atol=0.002, rtol=0.01).item()
+    assert sparse_cache.offset.tolist() == [2102, 56]
+    assert sparse_cache.index_offset == sparse_cache._idx == 2102
+
+
+@pytest.mark.parametrize(("width", "verify"), [(1, False), (3, True)])
+def test_quantized_batch_survivor_matches_singleton_attention(width, verify):
+    mx.random.seed(47)
+    config = _make_small_text_config()
+    attention = Qwen4ExpAttention(config)
+    attention.set_dtype(mx.bfloat16)
+
+    long_cache = QSAQuantizedKVCache()
+    short_cache = QSAQuantizedKVCache()
+    for length, cache in ((2101, long_cache), (29, short_cache)):
+        prompt = (mx.random.normal((1, length, config.hidden_size)) * 0.08).astype(
+            mx.bfloat16
+        )
+        mx.eval(attention(prompt, mask="causal", cache=cache))
+    survivor = BatchQSAQuantizedKVCache.merge([long_cache, short_cache])
+    survivor.filter(mx.array([0]))
+    assert survivor.left_padding.tolist() == [0]
+
+    x = (mx.random.normal((1, width, config.hidden_size)) * 0.08).astype(mx.bfloat16)
+    positions = mx.arange(2101, 2101 + width, dtype=mx.int32)[None, :]
+    mask = q4_language._create_qwen3_5_attention_mask(x, survivor)
+    with (
+        patch.object(q4_language, "_row_exact_verify_armed", return_value=verify),
+        patch.object(
+            attention,
+            "_quantized_dequant_fallback",
+            side_effect=AssertionError("compact row dequantized full KV"),
+        ),
+    ):
+        single_result = attention(
+            x,
+            mask="causal",
+            cache=long_cache,
+            position_ids=positions,
+            target_verify=verify,
+        )
+        batch_result = attention(
+            x,
+            mask=mask,
+            cache=survivor,
+            position_ids=mx.broadcast_to(positions, (3, 1, width)),
+            target_verify=verify,
+        )
+        mx.eval(single_result, batch_result)
+
+    assert mx.array_equal(single_result, batch_result).item()
+    assert long_cache.offset == survivor._idx == 2101 + width
+    assert survivor.index_offset == survivor._idx
+    assert isinstance(survivor.make_mask(3, return_array=True), mx.array)
+    assert isinstance(long_cache.to_batch([16]).make_mask(3), mx.array)
+
+
+def test_quantized_shorter_survivor_rejoins_with_aligned_positions():
+    mx.random.seed(701)
+    config = _make_small_text_config()
+    attention = Qwen4ExpAttention(config)
+    attention.set_dtype(mx.bfloat16)
+
+    lengths = (2173, 2101, 47)
+    original, shorter, newcomer = (QSAQuantizedKVCache() for _ in lengths)
+    for length, cache in zip(lengths, (original, shorter, newcomer), strict=True):
+        prompt = (mx.random.normal((1, length, config.hidden_size)) * 0.08).astype(
+            mx.bfloat16
+        )
+        mx.eval(attention(prompt, mask="causal", cache=cache))
+
+    batch = BatchQSAQuantizedKVCache.merge([original, shorter])
+    assert batch.left_padding.tolist() == [0, 72]
+    x = (mx.random.normal((2, 1, config.hidden_size)) * 0.08).astype(mx.bfloat16)
+    mask = q4_language._create_qwen3_5_attention_mask(x, batch)
+    positions = mx.broadcast_to(mx.array(lengths[:2])[None, :, None], (3, 2, 1))
+    mx.eval(attention(x, mask=mask, cache=batch, position_ids=positions))
+
+    reference = batch.extract(1)
+    batch.filter(mx.array([1]))
+    assert batch.left_padding.tolist() == [0]
+    assert batch.offset.tolist() == [2102]
+    assert batch._idx == batch.index_offset == reference.offset == 2102
+
+    verify = (mx.random.normal((1, 3, config.hidden_size)) * 0.08).astype(mx.bfloat16)
+    positions = mx.arange(2102, 2105, dtype=mx.int32)[None, :]
+    with (
+        patch.object(q4_language, "_row_exact_verify_armed", return_value=True),
+        patch.object(
+            attention,
+            "_quantized_dequant_fallback",
+            side_effect=AssertionError("shorter survivor dequantized full KV"),
+        ),
+    ):
+        expected = attention(
+            verify,
+            mask="causal",
+            cache=reference,
+            position_ids=positions,
+            target_verify=True,
+        )
+        actual = attention(
+            verify,
+            mask=q4_language._create_qwen3_5_attention_mask(verify, batch),
+            cache=batch,
+            position_ids=mx.broadcast_to(positions, (3, 1, 3)),
+            target_verify=True,
+        )
+        mx.eval(expected, actual)
+    assert mx.array_equal(actual, expected).item()
+    assert batch._idx == batch.index_offset == reference.offset == 2105
+
+    batch.extend(newcomer.to_batch([0]))
+    assert batch.offset.tolist() == [2105, 47]
+    assert batch.left_padding.tolist() == [0, 2058]
+    capacity = batch.kv_cache.keys[0].shape[2]
+    x = (mx.random.normal((2, 1, config.hidden_size)) * 0.08).astype(mx.bfloat16)
+    positions = mx.broadcast_to(mx.array([2105, 47])[None, :, None], (3, 2, 1))
+    with (
+        patch.object(q4_language, "_row_exact_verify_armed", return_value=False),
+        patch.object(
+            attention,
+            "_quantized_dequant_fallback",
+            side_effect=AssertionError("rejoined batch dequantized full KV"),
+        ),
+    ):
+        mx.eval(
+            attention(
+                x,
+                mask=q4_language._create_qwen3_5_attention_mask(x, batch),
+                cache=batch,
+                position_ids=positions,
+                target_verify=True,
+            )
+        )
+    assert batch.kv_cache.keys[0].shape[2] == capacity
+    assert batch.offset.tolist() == [2106, 48]
+    assert batch._idx == batch.index_offset == 2106
+    for index, length in enumerate((2106, 48)):
+        extracted = batch.extract(index)
+        positions = extracted.index_position_ids
+        assert extracted.offset == length
+        assert mx.array_equal(
+            positions, mx.broadcast_to(mx.arange(length), positions.shape)
+        ).item()
+
+
+def test_quantized_batch_join_has_capacity_for_first_append():
+    mx.random.seed(124)
+    lengths = (2101, 73)
+    rows = [QSAQuantizedKVCache(), QSAQuantizedKVCache()]
+    for length, row in zip(lengths, rows, strict=True):
+        keys = mx.random.normal((1, 2, length, 256)).astype(mx.bfloat16)
+        values = mx.random.normal((1, 2, length, 256)).astype(mx.bfloat16)
+        row.update_and_fetch(keys, values)
+
+    host = rows[0].to_batch([0]).kv_cache
+    donor = rows[1].to_batch([0]).kv_cache
+    host.extend(donor)
+    before = host.keys[0].shape[2]
+    assert host.offset.tolist() == list(lengths)
+    assert host.left_padding.tolist() == [0, lengths[0] - lengths[1]]
+    assert host.state[0][0].shape[2] == lengths[0]
+
+    keys = mx.random.normal((2, 2, 1, 256)).astype(mx.bfloat16)
+    values = mx.random.normal((2, 2, 1, 256)).astype(mx.bfloat16)
+    host.update_and_fetch(keys, values)
+    assert host.keys[0].shape[2] == before
+    assert host.state[0][0].shape[2] == lengths[0] + 1
+
+    for index, row in enumerate(rows):
+        row.update_and_fetch(keys[index : index + 1], values[index : index + 1])
+        survivor = host.extract(index)
+        assert survivor.offset == lengths[index] + 1
+        actual = (*survivor.state[0], *survivor.state[1])
+        expected = (*row.state[0], *row.state[1])
+        assert all(
+            mx.array_equal(left, right).item()
+            for left, right in zip(actual, expected, strict=True)
+        )
+
+
 def test_batch_qsa_quantized_kv_cache_lifecycle():
     mx.random.seed(9)
     kvh, dim, idx_dim = 2, 256, 128
