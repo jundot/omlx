@@ -2176,6 +2176,7 @@
   "chat.allow_svg": "Povolit SVG",
   "chat.allow_svg_warning": "Pozor na injekci škodlivého kódu.",
   "chat.close_sidebar": "Zavřít postranní panel",
+  "chat.go_to_admin": "Zpět na Admin",
   "chat.drawer_title": "Nastavení modelu a profil",
   "chat.stop_generating_tooltip": "Zastavit generování",
   "chat.show_settings_tooltip": "Zobrazit nastavení",

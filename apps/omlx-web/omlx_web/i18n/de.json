@@ -2176,6 +2176,7 @@
   "chat.allow_svg": "SVG erlauben",
   "chat.allow_svg_warning": "Vorsicht vor dem Einschleusen von Schadcode.",
   "chat.close_sidebar": "Seitenleiste schließen",
+  "chat.go_to_admin": "Zurück zur Administration",
   "chat.drawer_title": "Modelleinstellungen und Profil",
   "chat.stop_generating_tooltip": "Generierung stoppen",
   "chat.show_settings_tooltip": "Einstellungen anzeigen",
