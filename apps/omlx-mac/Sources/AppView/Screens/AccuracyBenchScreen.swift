@@ -641,7 +641,10 @@ private struct ResultsSection: View {
             }
 
             ListGroup {
-                ForEach(Array(results.enumerated()), id: \.element.id) { idx, result in
+                // Server order is append-only and repeats (benchmark, model)
+                // across runs, so position — not the DTO — is the identity
+                // (#6072).
+                ForEach(Array(results.enumerated()), id: \.offset) { idx, result in
                     FreeRow(isLast: idx == results.count - 1) {
                         ResultCard(result: result)
                     }
