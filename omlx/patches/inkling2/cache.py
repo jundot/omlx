@@ -241,10 +241,11 @@ def append(state, keys: mx.array, values: mx.array):
     # write below happen in place.
     state.cache[KEYS] = state.cache[VALUES] = buffer.view = None
     if buffer.tails:
-        for row, tail in enumerate(buffer.tails):
-            start = buffer.n - tail
-            buffer.keys[row, :, start : start + length] = keys[row]
-            buffer.values[row, :, start : start + length] = values[row]
+        starts = mx.array([buffer.n - tail for tail in buffer.tails], dtype=mx.int32)
+        slots = starts[:, None, None, None] + mx.arange(length, dtype=mx.int32)[:, None]
+        slots = mx.broadcast_to(slots, keys.shape)
+        buffer.keys = mx.put_along_axis(buffer.keys, slots, keys, axis=2)
+        buffer.values = mx.put_along_axis(buffer.values, slots, values, axis=2)
     else:
         buffer.keys[:, :, buffer.n : buffer.n + length] = keys
         buffer.values[:, :, buffer.n : buffer.n + length] = values

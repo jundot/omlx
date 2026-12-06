@@ -46,12 +46,6 @@ const TLDR_CLOSE_TAIL =
   `Fix the description with the [PR template](${TEMPLATE_URL}) and this PR reopens automatically ` +
   "(GitHub can't reopen it if you force-push the branch while it's closed). " +
   'The TL;DR and the tick must come from you, not from an AI. See #5646.';
-const GITHUB_OPEN_PR_LIMIT = 10;
-const ENTERS_REVIEW_ACTIONS = new Set(['opened', 'reopened', 'ready_for_review']);
-const prLimitMessage = (others) =>
-  `This PR has been moved to draft because you already have ${others} other PRs open for review here, ` +
-  `and the limit is ${GITHUB_OPEN_PR_LIMIT}. Drafts aren't reviewed.\n\n` +
-  `Mark it ready for review once you have fewer than ${GITHUB_OPEN_PR_LIMIT} open for review.`;
 const CHECKLIST_BOXES = [
   ['CONTRIBUTING.md', '"I read CONTRIBUTING.md"'],
   ['I understand every change', '"I understand every change in this PR and can explain it in review"'],
@@ -102,9 +96,6 @@ query($owner: String!, $repo: String!, $number: Int!) {
     }
   }
 }`;
-
-const OPEN_PRS_BY_AUTHOR_QUERY =
-  'query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on PullRequest { number } } } }';
 
 const DRAFT_MUTATION =
   'mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } } }';
@@ -249,19 +240,6 @@ module.exports = async ({ github, context, core }) => {
       });
       return;
     }
-
-    const reopenedForTldr = pr.state === 'CLOSED';
-    if (!reopenedForTldr && !ENTERS_REVIEW_ACTIONS.has(context.payload.action)) return;
-    // A deleted account is reported as a null author, and there is no login to query by.
-    if (!pr.author) return;
-    const q = `repo:${owner}/${repo} is:pr is:open draft:false author:${pr.author.login}`;
-    const { nodes } = (await github.graphql(OPEN_PRS_BY_AUTHOR_QUERY, { q })).search;
-    const others = nodes.filter((n) => n.number !== pr.number).length;
-    if (others < GITHUB_OPEN_PR_LIMIT) return;
-    await scheduledWrite('draft PR (limit)', `move PR #${pr.number} to draft (${others} others open for review)`, async () => {
-      await github.graphql(DRAFT_MUTATION, { id: pr.id });
-      await comment(pr.number, prLimitMessage(others));
-    });
   }
 
   function prIdleDays(pr, now) {

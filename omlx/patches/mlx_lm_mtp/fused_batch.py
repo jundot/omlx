@@ -20,6 +20,7 @@ except ImportError:
     vlm_cache = None
     SpeculativeCacheTransaction = ()
 
+from ..kv_roll import reserve_append_room
 from . import batch_generator as bg
 from . import batched_head
 
@@ -264,6 +265,7 @@ def advance(batch, batch_state):
             continue
         row = bg._make_row_batch(batch, index, state=state)
         if not state.chain or _independent_verify(batch.model):
+            reserve_append_room(row.prompt_cache)
             bg._set_singleton_mrope_delta(row)
             bg._run_verify_cycle(row, state)
             replacements[index] = row.prompt_cache
@@ -387,7 +389,13 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         drafter is not None
         and captured is not None
         and callable(getattr(drafter, "predraft_batch", None))
-        and not getattr(drafter, "context_copy", False)
+        and (
+            not getattr(drafter, "context_copy", False)
+            or not any(
+                state.copy_drafts or 0 < bg._tokens_to_commit_boundary(row) <= depth + 1
+                for _, row, state in rows
+            )
+        )
     )
     if depth > 0 and all(
         bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
@@ -421,7 +429,6 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                     lps[index],
                     state.drafts,
                     state.draft_accept_lps,
-                    allow_nucleus=not can_batch_predraft,
                 )
                 for index, (_, _, state) in enumerate(rows)
             ]
@@ -441,6 +448,9 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 drafter, rows, captured, host_arr, m_arr + 1, anchors
             )
         stochastic_results = host_arr.tolist()
+        if batch_predrafted and not all(host[-1] for host in stochastic_results):
+            drafter.discard_predraft()
+            batch_predrafted = False
         stochastic_results = [
             bg._settled_verify(
                 host, samplers[index], lps[index], state.drafts, state.draft_accept_lps

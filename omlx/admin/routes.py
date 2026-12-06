@@ -138,7 +138,12 @@ from ..utils.hardware import (
 )
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind
-from ..utils.release_check import normalize_update_channel, select_latest_release
+from ..utils.release_check import (
+    effective_update_channel,
+    normalize_update_channel,
+    select_latest_release,
+)
+from ..utils.tls import normalize_tls_path
 from ..websearch import (
     DDGS_TEXT_BACKENDS,
     DEFAULT_MAX_RESULTS,
@@ -816,6 +821,11 @@ class GlobalSettingsRequest(BaseModel):
     distributed_inference_enabled: bool | None = None
     max_audio_upload_size: str | None = None
 
+    tls_enabled: bool | None = None
+    tls_port: int | None = None
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+
     # Model settings
     model_dirs: list[str] | None = None
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
@@ -863,6 +873,7 @@ class GlobalSettingsRequest(BaseModel):
 
     # HuggingFace settings
     hf_endpoint: str | None = None
+    hf_token: str | None = None
     hf_cache_enabled: bool | None = None
 
     # ModelScope settings
@@ -1025,7 +1036,7 @@ class HFUploadRequest(BaseModel):
 
     model_path: str
     repo_id: str
-    hf_token: str
+    hf_token: str = ""
     readme_source_path: str = ""
     auto_readme: bool = True
     redownload_notice: bool = False
@@ -1035,7 +1046,7 @@ class HFUploadRequest(BaseModel):
 class HFValidateTokenRequest(BaseModel):
     """Request model for validating a HuggingFace token."""
 
-    hf_token: str
+    hf_token: str = ""
 
 
 # =============================================================================
@@ -1459,7 +1470,9 @@ def _apply_log_level_runtime(level: str) -> None:
     logging.getLogger("uvicorn.access").setLevel(log_level)
 
 
-async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
+async def _apply_model_dirs_runtime(
+    model_dirs: list[str], *, writable: bool = True
+) -> tuple[bool, str]:
     """
     Apply model directories change at runtime by re-scanning models.
 
@@ -1487,9 +1500,13 @@ async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
         return False, "At least one model directory is required"
 
     primary_path = Path(model_dirs[0]).expanduser().resolve()
-    write_error = model_directory_write_error(primary_path, create=True)
-    if write_error is not None:
-        return False, write_error
+    dir_error = (
+        model_directory_write_error(primary_path, create=True)
+        if writable or not primary_path.exists()
+        else model_directory_access_error(primary_path)
+    )
+    if dir_error is not None:
+        return False, dir_error
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
@@ -1580,7 +1597,7 @@ async def _reload_models() -> tuple[bool, str]:
     model_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Unload all, re-discover, re-apply overrides
-    success, msg = await _apply_model_dirs_runtime(model_dirs)
+    success, msg = await _apply_model_dirs_runtime(model_dirs, writable=False)
     if not success:
         return False, msg
 
@@ -2481,6 +2498,8 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
+    if model_type == "qwen4_moe":
+        return ["off", "low", "high", "xhigh"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
@@ -3012,7 +3031,7 @@ async def load_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None:
+    if entry.engine is not None and not entry.pending_unload_reason:
         return {
             "status": "ok",
             "model_id": model_id,
@@ -5270,6 +5289,7 @@ def _global_settings_response(global_settings):
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
+            "token_set": bool(global_settings.huggingface.token),
             "hf_cache_path": str(global_settings.get_hf_cache_dir()),
         },
         "modelscope": {
@@ -5280,6 +5300,12 @@ def _global_settings_response(global_settings):
             "https_proxy": global_settings.network.https_proxy,
             "no_proxy": global_settings.network.no_proxy,
             "ca_bundle": global_settings.network.ca_bundle,
+        },
+        "tls": {
+            "enabled": global_settings.tls.enabled,
+            "port": global_settings.tls.port,
+            "cert_file": global_settings.tls.cert_file,
+            "key_file": global_settings.tls.key_file,
         },
         "sampling": {
             "max_context_window": global_settings.sampling.max_context_window,
@@ -6057,13 +6083,25 @@ async def update_global_settings(
         logger.info(
             f"HuggingFace endpoint updated to: " f"{request.hf_endpoint or '(default)'}"
         )
+    if request.hf_token is not None:
+        global_settings.huggingface.token = request.hf_token
+        if request.hf_token:
+            os.environ["HF_TOKEN"] = request.hf_token
+        elif "HF_TOKEN" in os.environ:
+            del os.environ["HF_TOKEN"]
+        runtime_applied.append("hf_token")
+        logger.info(
+            "HuggingFace token %s", "set" if request.hf_token else "cleared"
+        )
     if request.hf_cache_enabled is not None:
         if global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled:
             global_settings.huggingface.hf_cache_enabled = request.hf_cache_enabled
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs()
             ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
+            success, msg = await _apply_model_dirs_runtime(
+                effective_dirs, writable=False
+            )
             if not success:
                 raise HTTPException(
                     status_code=400,
@@ -6581,6 +6619,15 @@ async def update_global_settings(
         global_settings.otel.sample_ratio = request.otel_sample_ratio
     if request.otel_capture_content is not None:
         global_settings.otel.capture_content = request.otel_capture_content
+
+    if request.tls_enabled is not None:
+        global_settings.tls.enabled = request.tls_enabled
+    if request.tls_port is not None:
+        global_settings.tls.port = request.tls_port
+    if request.tls_cert_file is not None:
+        global_settings.tls.cert_file = normalize_tls_path(request.tls_cert_file)
+    if request.tls_key_file is not None:
+        global_settings.tls.key_file = normalize_tls_path(request.tls_key_file)
     # Validate settings
     errors = global_settings.validate()
     if errors:
@@ -7581,6 +7628,10 @@ async def get_server_stats(
     global_settings = _get_global_settings()
     host = global_settings.server.host if global_settings else "127.0.0.1"
     port = global_settings.server.port if global_settings else 8000
+    scheme = "http"
+    if global_settings and global_settings.tls.enabled:
+        scheme = "https"
+        port = global_settings.tls.port
     api_key_set = bool(global_settings and global_settings.auth.api_key)
 
     from ..utils.install import get_cli_prefix
@@ -7594,6 +7645,7 @@ async def get_server_stats(
 
     return {
         **snapshot,
+        "scheme": scheme,
         "host": host,
         "port": port,
         "api_key_set": api_key_set,
@@ -10366,7 +10418,7 @@ async def check_update(
     global _update_cache, _update_cache_time
 
     now = time.time()
-    channel = _read_update_channel()
+    channel = effective_update_channel(_read_update_channel(), _omlx_version)
 
     if not isinstance(_update_cache, dict) or _update_cache is None:
         _update_cache = {}
@@ -10601,7 +10653,7 @@ async def validate_upload_token(
     if _hf_uploader is None:
         raise HTTPException(status_code=503, detail="HF Uploader not initialized")
     try:
-        result = await _hf_uploader.validate_token(request.hf_token)
+        result = await _hf_uploader.validate_token(request.hf_token or None)
         return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -10629,7 +10681,7 @@ async def start_upload(
         task = await _hf_uploader.start_upload(
             model_path=request.model_path,
             repo_id=request.repo_id,
-            token=request.hf_token,
+            token=request.hf_token or None,
             readme_source_path=request.readme_source_path,
             auto_readme=request.auto_readme,
             redownload_notice=request.redownload_notice,

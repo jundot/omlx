@@ -6078,7 +6078,22 @@ class Scheduler:
             )
             floor = chunk if Scheduler._prefill_shares_memory(self, request_id) else 0
             if current + total + chunk > target:
-                plans, total = plan(False)
+                exact_plans, exact_total = plan(False)
+                pool = self._last_mlx_cache_memory_bytes
+                if (
+                    current + exact_total + floor > target
+                    and current - pool + exact_total + floor <= target
+                ):
+                    _sync_and_clear_cache(self._stream)
+                    logger.info(
+                        "Cleared %.2fGB of pooled Metal buffers to reserve "
+                        "prefill capacity for %d tokens",
+                        pool / 1024**3,
+                        int(tokens),
+                    )
+                    current = self._current_usage_bytes()
+                if current + total + chunk > target:
+                    plans, total = exact_plans, exact_total
             if current + total + floor > target:
                 # Once per prompt; the check repeats every chunk.
                 if getattr(self, "_reserve_skip_logged", None) == id(cache_list):

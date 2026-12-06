@@ -279,6 +279,20 @@
                         </div>
                     </div>
 
+                    <div x-show="benchUploadFlags.length || benchUnattached.length" x-cloak
+                         class="bg-white rounded-2xl border border-neutral-200 px-6 py-4 mb-6 space-y-2">
+                        <div x-show="benchUploadFlags.length" class="flex flex-wrap items-center gap-2">
+                            <span class="text-xs text-neutral-500" x-text="t('bench.upload.flags_label')"></span>
+                            <template x-for="f in benchUploadFlags" :key="f.key">
+                                <span class="badge bg-emerald-50 text-emerald-700"
+                                      x-text="f.label"></span>
+                            </template>
+                            <span x-show="benchDrafter" class="text-xs text-neutral-500" x-text="benchDrafter"></span>
+                        </div>
+                        <p x-show="benchUnattached.length" class="text-sm text-amber-700"
+                           x-text="t('bench.results.drafter_not_attached').replace('{features}', benchUnattached.join(', '))"></p>
+                    </div>
+
                     <!-- Single Request Results -->
                     <div x-show="benchSingleResults.length > 0" x-cloak class="bg-white rounded-2xl border border-neutral-200 overflow-hidden mb-6">
                         <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
@@ -412,13 +426,6 @@
                             </div>
                         </div>
                         <div class="px-6 py-4 space-y-2">
-                            <div x-show="benchUploadFlags.length" x-cloak class="flex flex-wrap items-center gap-2 pb-2">
-                                <span class="text-xs text-neutral-500" x-text="t('bench.upload.flags_label')"></span>
-                                <template x-for="f in benchUploadFlags" :key="f.key">
-                                    <span class="badge bg-emerald-50 text-emerald-700"
-                                          x-text="f.label"></span>
-                                </template>
-                            </div>
                             <template x-for="r in benchUploadResults" :key="r.context_length">
                                 <div class="flex items-center justify-between py-2 border-b border-neutral-100 last:border-0">
                                     <span class="text-sm font-medium text-neutral-700" x-text="'PP' + r.context_length"></span>

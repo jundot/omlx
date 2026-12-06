@@ -372,6 +372,10 @@ class TestCheckUpdate:
             "/tmp/omlx-test-missing-update-prefs.json"
         )
 
+    @pytest.fixture(autouse=True)
+    def _stable_install(self, monkeypatch):
+        monkeypatch.setattr(admin_routes, "_omlx_version", "0.4.0")
+
     @pytest.mark.asyncio
     async def test_prerelease_not_shown(self):
         """Dev/pre-release GitHub releases should not trigger update notification."""
