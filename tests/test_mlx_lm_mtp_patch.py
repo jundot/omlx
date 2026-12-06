@@ -4019,7 +4019,6 @@ def test_shared_block_drafts_with_context_copy(monkeypatch, align):
     model._omlx_mtp_commit_align = align
     drafter = model._omlx_drafter
     drafter.context_copy = True
-    drafter.predraft_between_copies = True
     cohorts = []
 
     def predraft_batch(items):
@@ -4033,26 +4032,6 @@ def test_shared_block_drafts_with_context_copy(monkeypatch, align):
     assert all(len(group) == 2 for group in cohorts)
     if align:
         assert all(n // align == (n + 3) // align for group in cohorts for n in group)
-
-
-def test_context_copy_drafter_skips_batched_predraft_without_opt_in(monkeypatch):
-    prompts, limits = [[1, 2], [10, 11]], [30, 30]
-    standard = CapturingCountingModel()
-    standard._omlx_mtp_decode_enabled = False
-    expected, _ = generate(standard, prompts, limits)
-    model = _drafted_counting_model(2)
-    drafter = model._omlx_drafter
-    drafter.context_copy = True
-    cohorts = []
-
-    def predraft_batch(items):
-        cohorts.append(len(items))
-        return False
-
-    monkeypatch.setattr(drafter, "predraft_batch", predraft_batch, raising=False)
-    output, _ = generate(model, prompts, limits)
-    assert output == expected
-    assert not cohorts
 
 
 class IllegalThenLegalDrafter(TableDrafter):
@@ -4151,6 +4130,34 @@ def test_block_drafter_clips_sampled_draft_distributions():
     assert output[1] == list(range(12, 42))
     assert {r.finish_reason for r in terminal.values()} == {"length"}
     assert min(width for _, width in _verify_widths(model)) < 6
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
+    verify = bg._verify_stochastic
+
+    def redrawn(*args, **kwargs):
+        packet = verify(*args, **kwargs)
+        return mx.concatenate([packet[:-1], mx.zeros((1,), dtype=mx.int32)])
+
+    monkeypatch.setattr(bg, "_verify_stochastic", redrawn)
+    model = _drafted_counting_model(2)
+    drafter = model._omlx_drafter
+    calls = []
+    drafter.predraft = lambda *args: calls.append("predraft") or True
+    drafter.predraft_batch = lambda items: calls.append("predraft") or True
+    drafter.adopt_predraft = lambda *args: calls.append("adopt")
+    drafter.adopt_predraft_batch = lambda *args: calls.append("adopt")
+    drafter.discard_predraft = lambda: calls.append("discard")
+    prompts = [[1, 2], [10, 11]][:rows]
+    generate(
+        model,
+        prompts,
+        [12] * rows,
+        samplers=[make_sampler(temp=0.7, top_p=0.9) for _ in prompts],
+    )
+    assert "predraft" in calls
+    assert "adopt" not in calls
 
 
 def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):

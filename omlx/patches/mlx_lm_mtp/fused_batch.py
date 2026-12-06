@@ -391,15 +391,9 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         and callable(getattr(drafter, "predraft_batch", None))
         and (
             not getattr(drafter, "context_copy", False)
-            # A predrafting step gives up the nucleus verify fast path, which
-            # costs Inkling 2 more than the predraft saves at 16+ requests.
-            or (
-                getattr(drafter, "predraft_between_copies", False)
-                and not any(
-                    state.copy_drafts
-                    or 0 < bg._tokens_to_commit_boundary(row) <= depth + 1
-                    for _, row, state in rows
-                )
+            or not any(
+                state.copy_drafts or 0 < bg._tokens_to_commit_boundary(row) <= depth + 1
+                for _, row, state in rows
             )
         )
     )
@@ -435,7 +429,6 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                     lps[index],
                     state.drafts,
                     state.draft_accept_lps,
-                    allow_nucleus=not can_batch_predraft,
                 )
                 for index, (_, _, state) in enumerate(rows)
             ]
@@ -455,6 +448,9 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 drafter, rows, captured, host_arr, m_arr + 1, anchors
             )
         stochastic_results = host_arr.tolist()
+        if batch_predrafted and not all(host[-1] for host in stochastic_results):
+            drafter.discard_predraft()
+            batch_predrafted = False
         stochastic_results = [
             bg._settled_verify(
                 host, samplers[index], lps[index], state.drafts, state.draft_accept_lps
