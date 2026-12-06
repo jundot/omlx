@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import json
 import mmap
@@ -2067,144 +2068,74 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
 def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
     tmp_path, monkeypatch, short_reads
 ):
-    """Multi-shard large gathers coalesce nearby cold rows, reuse warm rows,
-    and fall back per-tensor when mincore reports eviction."""
-    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-    from mlx_vlm.models.qwen4_exp import language as ple
-
-    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
-    shards, rows, dims, bits = 4, 2048, 160, 4
-    file_tensors = {
-        "model-00001-of-00002.safetensors": {},
-        "model-00002-of-00002.safetensors": {},
-    }
-    weight_map = {}
-    dense_rows = []
-    for shard_index in range(shards):
-        dense = (mx.random.normal((rows, dims)) * (shard_index + 1)).astype(
-            mx.bfloat16
-        )
-        weight, scales, biases = mx.quantize(
-            dense, group_size=32, bits=bits, mode="affine"
-        )
-        base = f"{prefix}.shard_{shard_index}"
-        filename = (
-            "model-00001-of-00002.safetensors"
-            if shard_index < 2
-            else "model-00002-of-00002.safetensors"
-        )
-        for suffix, tensor in (
-            ("weight", weight),
-            ("scales", scales),
-            ("biases", biases),
-        ):
-            key = f"{base}.{suffix}"
-            file_tensors[filename][key] = tensor
-            weight_map[key] = filename
-        dense_rows.append(
-            mx.dequantize(
-                weight, scales, biases, group_size=32, bits=bits, mode="affine"
-            ).astype(mx.bfloat16)
-        )
-    mx.eval(*dense_rows, *(t for d in file_tensors.values() for t in d.values()))
-    for filename, tensors in file_tensors.items():
-        mx.save_safetensors(
-            str(tmp_path / filename), tensors, metadata={"format": "mlx"}
-        )
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": weight_map}), encoding="utf-8"
-    )
-    table = mx.concatenate(dense_rows)
-    embedding = ple.DiskBackedShardedEmbedding(
-        tmp_path, prefix, (rows,) * shards, dims=dims
-    )
-    embedding.weight_scale = mx.ones((1,), dtype=mx.bfloat16)
-
+    ple = qwen4_language
+    rows = 2048
+    embedding, table = _disk_ple(tmp_path, shards=4, rows=rows, dims=160, bits=4)
     reads = []
     original_pread = ple.os.pread
 
     def record_pread(fd, size, offset):
-        limit = min(size, 37) if short_reads else size
-        data = original_pread(fd, limit, offset)
-        reads.append((fd, offset, len(data)))
+        data = original_pread(fd, min(size, 37) if short_reads else size, offset)
+        reads.append((offset, len(data)))
         return data
 
-    monkeypatch.setattr(ple.os, "pread", record_pread)
-    try:
-        # 12 rows per shard (> _PLE_POOL_PREFETCH_ROWS) with duplicates & gaps.
-        local_cold = [0, 0, 1, 2, 10, 11, 20, 40, 100, 101, 200, 201]
-        indices_1 = mx.array(
-            [[s * rows + r for s in range(shards) for r in local_cold]],
-            dtype=mx.int32,
+    def gather(local):
+        indices = mx.array(
+            [[s * rows + r for s in range(4) for r in local]], dtype=mx.int32
         )
-        out_1 = embedding(indices_1)
-        expected_1 = mx.take(table, indices_1.reshape(-1), axis=0)[None]
-        assert mx.array_equal(out_1, expected_1).item()
-        assert len(reads) > 0
-        if not short_reads:
-            # 4 shards * 3 families * 12 rows = 144 row lookups; coalescing
-            # merges nearby rows into far fewer pread calls.
-            assert len(reads) < shards * 3 * len(local_cold) // 2
+        out = embedding(indices)
+        assert mx.array_equal(
+            out, mx.take(table, indices.reshape(-1), axis=0)[None]
+        ).item()
 
-        # Warm replay: zero preads, bit-identical output.
+    monkeypatch.setattr(ple.os, "pread", record_pread)
+    monkeypatch.setattr(
+        ple,
+        "time",
+        SimpleNamespace(perf_counter=lambda: 0.0, monotonic=ple.time.monotonic),
+    )
+    try:
+        local_cold = [0, 0, 1, 2, 10, 11, 20, 40, 100, 101, 200, 201]
+        gather(local_cold)
+        assert reads
+        if not short_reads:
+            assert len(reads) == 4 * 3
+
         reads.clear()
-        out_warm = embedding(indices_1)
-        assert mx.array_equal(out_warm, expected_1).item()
+        gather(local_cold)
         assert reads == []
 
-        # Mixed cold + warm: warm rows stay on mmap, only cold rows pread.
-        local_mixed = [0, 1, 2, 10, 11, 20, 1800, 1801, 1900, 1950, 2000, 2047]
-        indices_mixed = mx.array(
-            [[s * rows + r for s in range(shards) for r in local_mixed]],
-            dtype=mx.int32,
+        reader = next(iter(embedding._readers.values()))
+        w0_key = (
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            ".shard_0.weight"
         )
+        w0_lo, w0_hi = reader._header[w0_key]["data_offsets"]
+        w0_start = reader._data_start + w0_lo
         reads.clear()
-        out_mixed = embedding(indices_mixed)
-        expected_mixed = mx.take(table, indices_mixed.reshape(-1), axis=0)[None]
-        assert mx.array_equal(out_mixed, expected_mixed).item()
-        assert len(reads) > 0
-        # Verify reads target the newly cold upper-row offsets, not row 0.
-        r0 = embedding._readers["model-00001-of-00002.safetensors"]
-        w0_key = f"{prefix}.shard_0.weight"
-        w0_start = r0._data_start + r0._header[w0_key]["data_offsets"][0]
-        assert not any(
-            fd == r0._file.fileno() and off <= w0_start < off + ln
-            for fd, off, ln in reads
-        )
+        gather([0, 1, 2, 10, 11, 20, 1800, 1801, 1900, 1950, 2000, 2047])
+        assert reads
+        assert not any(off <= w0_start < off + ln for off, ln in reads)
 
-        # Per-tensor eviction: report shard_0.weight evicted while scales/biases
-        # remain resident. Only shard_0.weight should fall back to pread.
-        import ctypes
+        address = ple.np.frombuffer(reader._mapping, dtype=ple.np.uint8, count=1)
+        row_bytes = (w0_hi - w0_lo) // rows
+        evicted_page = (w0_start + 201 * row_bytes) // ple._PLE_PAGE_SIZE
+        evicted_va = address.ctypes.data + evicted_page * ple._PLE_PAGE_SIZE
+        del address
+        real_mincore = ple._PLE_MINCORE
 
-        w0_lo, w0_hi = r0._header[w0_key]["data_offsets"]
-        r0_addr = ple.np.frombuffer(
-            r0._mapping, dtype=ple.np.uint8, count=1
-        ).ctypes.data
-        w0_row_bytes = (w0_hi - w0_lo) // rows
-        evicted_page = (
-            r0._data_start + w0_lo + local_cold[-1] * w0_row_bytes
-        ) // ple._PLE_PAGE_SIZE
-        evicted_va = r0_addr + evicted_page * ple._PLE_PAGE_SIZE
-        _, real_mincore = ple._ple_mincore()
-
-        def fake_mincore(addr, length, vec_ptr):
+        def fake_mincore(addr, length, vec):
             if addr == evicted_va:
-                ctypes.cast(vec_ptr, ctypes.POINTER(ctypes.c_ubyte))[0] = 0
+                ctypes.cast(vec, ctypes.POINTER(ctypes.c_ubyte))[0] = 0
                 return 0
-            return real_mincore(addr, length, vec_ptr)
+            return real_mincore(addr, length, vec)
 
-        monkeypatch.setattr(ple, "_ple_mincore", lambda: (ctypes, fake_mincore))
+        monkeypatch.setattr(ple, "_PLE_MINCORE", fake_mincore)
         reads.clear()
-        out_evicted = embedding(indices_1)
-        assert mx.array_equal(out_evicted, expected_1).item()
-        assert len(reads) > 0
-        assert w0_key in r0._row_reads_until
-        assert f"{prefix}.shard_0.scales" not in r0._row_reads_until
-        assert all(
-            fd == r0._file.fileno()
-            and r0._data_start + w0_lo <= off < r0._data_start + w0_hi
-            for fd, off, _ in reads
-        )
+        gather(local_cold)
+        assert reads
+        assert set(reader._row_reads_until) == {w0_key}
+        assert all(w0_start <= off < reader._data_start + w0_hi for off, _ in reads)
     finally:
         embedding.close()
 
@@ -2212,11 +2143,8 @@ def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
 def test_disk_backed_ple_batched_assemble_handles_mixed_small_large_and_dense(
     tmp_path,
 ):
-    """A chunk mixing <=8-row shards and >8-row shards across page-straddling
-    dense BF16 rows matches the reference table bit-for-bit."""
     embedding, table = _disk_ple(tmp_path, shards=4, rows=512, dims=83, bits=None)
     try:
-        # Shards 0 and 2 have 12 rows (>8); shards 1 and 3 have 2 rows (<=8).
         raw = (
             [r for r in range(0, 240, 20)]
             + [512 + 3, 512 + 400]
@@ -2227,7 +2155,6 @@ def test_disk_backed_ple_batched_assemble_handles_mixed_small_large_and_dense(
         out = embedding(indices)
         expected = mx.take(table, indices.reshape(-1), axis=0)[None]
         assert mx.array_equal(out, expected).item()
-        # Replay warm to verify steady-state path matches too.
         assert mx.array_equal(embedding(indices), expected).item()
     finally:
         embedding.close()

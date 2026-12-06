@@ -1,6 +1,7 @@
 """Host-only real-fork regressions for the vendored runtime PLE reader."""
 
 import ast
+import ctypes
 import json
 import logging
 import math
@@ -53,6 +54,7 @@ def load_runtime():
         ):
             selected.append(node)
     namespace = dict(
+        ctypes=ctypes,
         os=os,
         Lock=threading.Lock,
         RLock=threading.RLock,
@@ -424,9 +426,7 @@ class RuntimePLEForkTests(unittest.TestCase):
                 }
             }
         ).encode()
-        path2.write_bytes(
-            struct.pack("<Q", len(header2)) + header2 + values2.tobytes()
-        )
+        path2.write_bytes(struct.pack("<Q", len(header2)) + header2 + values2.tobytes())
         reader2 = NS["_SafeTensorMMap"](path2)
         e = self.embedding()
         e._readers = {"a": self.reader, "b": reader2}
@@ -458,7 +458,7 @@ class RuntimePLEForkTests(unittest.TestCase):
         def run():
             try:
                 e._assemble(host, plan)
-            except BaseException as exc:
+            except OSError as exc:
                 errors.append(exc)
             finally:
                 finished.set()
@@ -491,6 +491,26 @@ class RuntimePLEForkTests(unittest.TestCase):
             reader2.close()
             e._readers.clear()
             e.close()
+
+    def test_batched_assemble_rearms_seen_pages_after_a_slow_warm_gather(self):
+        e = self.embedding()
+        e._shard_specs = {
+            0: ("weight", None, None, None, None),
+            1: ("weight", None, None, None, None),
+        }
+        e.shard_offsets = (0, 16, 32)
+        host = np.array(list(range(10)) + list(range(16, 26)), dtype=np.int64)
+        e._assemble(host, e._plan(host))
+        ticks = iter([0.0, 1.0] * 2)
+        slow = types.SimpleNamespace(
+            perf_counter=lambda: next(ticks), monotonic=time.monotonic
+        )
+        with patch.dict(NS, {"time": slow}):
+            buffers = e._assemble(host, e._plan(host))
+        np.testing.assert_array_equal(buffers[0], self.values[host % 16])
+        self.assertEqual(self.reader._rearm_count, 1)
+        e._readers.clear()
+        e.close()
 
 
 if __name__ == "__main__":
