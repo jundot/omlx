@@ -18,9 +18,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import numpy as np
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from safetensors.numpy import save_file
 from tokenizers import pre_tokenizers
 from transformers import AutoTokenizer
 
@@ -2618,6 +2620,39 @@ class TestMemoryEstimate:
         parts = sum(path.stat().st_size for path in source.iterdir())
         assert engine.process_memory_bytes() == parts + streamed
 
+    def test_qwen4_mlx_counts_ple_table_as_row_cache(self, tmp_path, monkeypatch):
+        family = splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"]
+        text = {**family, "model_type": "qwen4_moe_text"}
+        model = _write_model(tmp_path / "Qwen4", text)
+        table = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+        save_file(
+            {f"{table}.shards.0.weight": np.zeros((256, 64), dtype=np.uint32)},
+            str(model / "model.safetensors"),
+        )
+        monkeypatch.setattr(splash_mod, "PLE_ROW_CACHE_BYTES", 1024)
+        draft = _write_draft(tmp_path / "draft", text)
+
+        full = splash_memory_estimate(model, draft, 1024, "int8", "1.6.0")
+        streamed = 1024 - 256 * 64 * 4
+        assert (
+            splash_memory_estimate(model, draft, 1024, "int8", "1.7.6")
+            == full + streamed
+        )
+
+        engine = SplashEngine(
+            model_name=str(model),
+            model_id="Qwen4",
+            target=SplashTarget(_binary("1.7.6"), "Qwen4-35B-A3B", draft),
+            hub_dir=tmp_path / "hub",
+            log_dir=tmp_path / "logs",
+            options=SplashOptions(),
+        )
+        engine._process = MagicMock(pid=4200, **{"poll.return_value": None})
+        monkeypatch.setattr(splash_mod, "list_process_group_pids", lambda pgid: [4200])
+        monkeypatch.setattr(splash_mod, "get_phys_footprint", lambda pid: 0)
+        weights = (model / "model.safetensors").stat().st_size
+        assert engine.process_memory_bytes() == weights + streamed
+
 
 class TestProcessMemory:
     def test_list_process_group_pids(self):
@@ -2638,8 +2673,10 @@ class TestProcessMemory:
         monkeypatch.setattr(splash_mod, "get_phys_footprint", lambda pid: 100)
 
         # Before the first status snapshot, the weights on disk stand in.
-        weights = sum(f.stat().st_size for f in model.iterdir())
-        assert engine.process_memory_bytes() == weights
+        assert (
+            engine.process_memory_bytes()
+            == (model / "model.safetensors").stat().st_size
+        )
 
         engine._status = {
             "memory_actual": {"current_bytes": 5 * GIB, "peak_bytes": 6 * GIB},
