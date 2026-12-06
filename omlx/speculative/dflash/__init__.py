@@ -263,6 +263,7 @@ def load_dflash_drafter(
     quant_bits: int = 4,
     quant_group_size: int = 64,
     verify_mode: str | None = None,
+    draft_vocab_limit: int | None = None,
     window_size: int | None = None,
 ) -> DFlashDrafter:
     """Load a DFlash checkpoint through mlx-vlm and bind it to ``target_model``.
@@ -377,6 +378,27 @@ def load_dflash_drafter(
         drafter.adaptive,
         drafter.target_layer_ids,
     )
+    head = getattr(model, "lm_head", None)
+    if (
+        draft_vocab_limit is not None
+        and type(model) is DFlash2DraftModel
+        and isinstance(head, nn.QuantizedLinear)
+        and head.mode == "affine"
+        and "bias" not in head
+        and model.candidate_selector.top_k <= draft_vocab_limit < head.weight.shape[0]
+        and valid_vocab_size is None
+        and tokenizer is not None
+    ):
+        drafter.draft_vocab_limit = draft_vocab_limit
+        tok = getattr(tokenizer, "tokenizer", tokenizer)
+        special = set(getattr(tok, "all_special_ids", None) or ())
+        # Some Qwen tokenizers omit chat delimiters from all_special_ids and
+        # register the two reasoning tags as ordinary added tokens.
+        for token_id, token in (getattr(tok, "added_tokens_decoder", None) or {}).items():
+            if getattr(token, "special", False) or str(token) in ("<think>", "</think>"):
+                special.add(token_id)
+        drafter.draft_special_ids = frozenset(special)
+        logger.info("DFlash2 greedy draft vocabulary limit: %d", draft_vocab_limit)
     return drafter
 
 

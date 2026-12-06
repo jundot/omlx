@@ -75,6 +75,7 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "dflash_draft_quant_weight_bits",
     "dflash_draft_quant_group_size",
     "dflash_draft_window_size",
+    "dflash_draft_vocab_limit",
     "dflash_block_size",
     "dflash_verify_mode",
     "mtp_enabled",

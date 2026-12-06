@@ -517,6 +517,54 @@ def _draft_one(drafter, uid, captured, anchor):
     return state.drafts.tolist()
 
 
+def test_greedy_draft_vocab_follows_each_requests_committed_tokens(monkeypatch):
+    drafter = _tiny_drafter()
+    model = drafter.model
+    model.lm_head = model.lm_head.to_quantized(group_size=32, bits=4)
+    drafter.draft_vocab_limit = 32
+    drafter.draft_special_ids = {VOCAB - 1}
+    widths = []
+    cls = type(model.candidate_selector)
+    select = cls.select
+
+    def check_logits(selector, hidden, logits, *args):
+        width = logits.shape[-1]
+        expected = model._logits(hidden)[..., :width]
+        assert mx.allclose(logits, expected, atol=1e-5).item()
+        widths.append(width)
+        return select(selector, hidden, logits, *args)
+
+    monkeypatch.setattr(cls, "select", check_logits)
+    batch = SimpleNamespace(tokens=[[VOCAB - 1, 3]], samplers=[], fallback_sampler=None)
+    def job(uid, token):
+        state = SimpleNamespace(
+            uid=uid, drafts=None, draft_lps=None, draft_accept_lps=None, draft_sampler=None
+        )
+        return batch, state, _captured(1, seed=uid), mx.array([token]), None
+
+    for uid, token in [(1, 3), (1, 45), (1, 4), (2, 5)]:
+        if uid == 2:
+            batch.tokens = [[]]
+        batch.tokens[0].append(token)
+        drafter.draft([job(uid, token)])
+    drafter.draft([job(2, 5), job(3, 6)])
+    assert widths == [32, VOCAB, VOCAB, 32, VOCAB]
+
+    from omlx.utils.sampling import make_sampler
+
+    sampled = selection.select_sampled
+
+    def check_sampled(selector, hidden, logits, *args, **kwargs):
+        assert mx.allclose(logits, model._logits(hidden), atol=1e-5).item()
+        widths.append(logits.shape[-1])
+        return sampled(selector, hidden, logits, *args, **kwargs)
+
+    monkeypatch.setattr(selection, "select_sampled", check_sampled)
+    batch.fallback_sampler = make_sampler(temp=0.8)
+    drafter.draft([job(2, 5)])
+    assert widths == [32, VOCAB, VOCAB, 32, VOCAB, VOCAB]
+
+
 def test_prefix_hit_restores_context_kept_from_finished_request():
     """Cached tokens never reach the drafter; their projected context comes
     from a finished request with the same tokens and drafts like the raw one."""
