@@ -15,10 +15,12 @@ import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 hc_fused = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_fused")
+language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 
 
 @pytest.fixture(autouse=True)
@@ -1833,3 +1835,81 @@ def test_prefill_chunks_match_eager_writes(monkeypatch):
         return [first, second, model(ids(1, 1), cache=cache).logits]
 
     _assert_identical(monkeypatch, 40 + chunk, prefill)
+
+
+@needs_metal
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("shape", [(5, 4), (8, 6)])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_verify_forward_matches_reference_across_batched_shapes(
+    bits, shape, with_write
+):
+    mx.random.seed(20261205 + bits * 100 + shape[0] * shape[1] + int(with_write))
+    module = _module(bits, use_combine=True, hidden=2048, group_size=64)
+    width = HC * 2048
+    x = (mx.random.normal((*shape, width)) * 0.5).astype(mx.bfloat16)
+    write = None
+    expected_x = x
+    if with_write:
+        branch = (mx.random.normal((*shape, 2048)) * 0.2).astype(mx.bfloat16)
+        gate = mx.random.uniform(0.0, 2.0, (*shape, HC)).astype(mx.bfloat16)
+        write = (branch, gate)
+        expected_x = language._hc_write(x, branch, gate)
+    mx.eval(x, expected_x)
+
+    out = hc_fused.verify_forward(module, x, write)
+    assert out is not None
+    assert not hc_fused._NAX_BROKEN
+    mixed, passthrough, inj = out
+    canon_mixed, _, canon_inj = module._forward(expected_x, target_verify=True)
+    ref_mixed, ref_inj = _reference_fp32(module, expected_x)
+    mx.eval(mixed, passthrough, inj, canon_mixed, canon_inj, ref_mixed, ref_inj)
+
+    if with_write:
+        assert mx.array_equal(
+            passthrough.view(mx.uint16), expected_x.view(mx.uint16)
+        ).item()
+    else:
+        assert passthrough is x
+    assert mixed.shape == (*shape, 2048) and mixed.dtype == mx.bfloat16
+    assert inj.shape == (*shape, HC) and inj.dtype == mx.bfloat16
+    assert _ulps(inj, canon_inj)[0] <= 8
+    assert _ulps(inj, ref_inj)[0] <= max(2 * _ulps(canon_inj, ref_inj)[0], 6)
+    max_vs_canon, mean_vs_canon = _ulps(mixed, canon_mixed)
+    assert max_vs_canon <= 16 and mean_vs_canon <= 0.5
+
+
+@needs_metal
+def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
+    module = _module(8, use_combine=True, hidden=2048, group_size=64)
+    width = HC * 2048
+    x = mx.zeros((6, 4, width), dtype=mx.bfloat16)
+    branch = mx.zeros((6, 4, 2048), dtype=mx.bfloat16)
+    gate = mx.ones((6, 4, HC), dtype=mx.bfloat16)
+    calls = []
+
+    def spy_verify(mod, h, w=None):
+        calls.append((h.shape, w is not None))
+        return "verify"
+
+    monkeypatch.setattr(hc_fused, "verify_forward", spy_verify)
+
+    set_verify_qmm_armed(False)
+    assert module(x, target_verify=True) != "verify"
+    assert not calls
+
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        assert module(x, target_verify=True) != "verify"
+        assert module(x, target_verify=True, write=(branch, gate)) != "verify"
+        assert not calls
+    finally:
+        set_verify_qmm_armed(False)
+
+    set_verify_qmm_armed(True, row_exact=False)
+    try:
+        assert module(x, target_verify=True) == "verify"
+        assert module(x, target_verify=True, write=(branch, gate)) == "verify"
+        assert calls == [((6, 4, width), False), ((6, 4, width), True)]
+    finally:
+        set_verify_qmm_armed(False)
