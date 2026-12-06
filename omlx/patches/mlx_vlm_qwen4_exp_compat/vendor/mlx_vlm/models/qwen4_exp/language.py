@@ -76,9 +76,6 @@ install_capacity_methods(BatchKVCache)
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
-# SSD-backed PLE rows are hashed on the host, so their gather waits only for
-# the token ids, not for the layers queued before the PLE layer.
-_PLE_HOST_INDICES = True
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 
 
@@ -3956,7 +3953,7 @@ class DiskBackedShardedEmbedding(nn.Module):
         evicted pages are read together rather than faulted one by one."""
         shard, local, _, _, families, dtypes, _, _ = plan
         np_types = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "U32": "<u4", "F8_E4M3": "u1"}
-        buffers: dict[int, np.ndarray] = {}
+        reads = []
         for family in families:
             readers, reader_ids, bases, widths = self._row_table(family)
             row_widths = widths[shard]
@@ -3965,36 +3962,40 @@ class DiskBackedShardedEmbedding(nn.Module):
             if np_type is None or (row_widths != width).any() or width % np.dtype(np_type).itemsize:
                 return None
             offsets = bases[shard] + local * width
-            out = np.empty((host.size, width), dtype=np.uint8)
             row_readers = reader_ids[shard]
             for reader_id in np.unique(row_readers):
-                reader = readers[int(reader_id)]
                 mask = row_readers == reader_id
-                row_offsets = offsets[mask]
-                with reader._resource_lock:
-                    if reader._mapping is None:
-                        raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
-                    pages = np.unique(
-                        np.concatenate(
-                            (
-                                row_offsets // _PLE_PAGE_SIZE,
-                                (row_offsets + width - 1) // _PLE_PAGE_SIZE,
-                            )
+                reads.append((family, readers[int(reader_id)], mask, offsets[mask], width))
+        for _, reader, _, row_offsets, width in reads:
+            with reader._resource_lock:
+                if reader._mapping is None:
+                    raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
+                pages = np.unique(
+                    np.concatenate(
+                        (
+                            row_offsets // _PLE_PAGE_SIZE,
+                            (row_offsets + width - 1) // _PLE_PAGE_SIZE,
                         )
                     )
-                    for page in pages.tolist():
-                        reader._mapping.madvise(
-                            mmap.MADV_WILLNEED, page * _PLE_PAGE_SIZE, _PLE_PAGE_SIZE
-                        )
-                    mapped = np.frombuffer(reader._mapping, dtype=np.uint8)
-                    try:
-                        out[mask] = mapped[
-                            row_offsets[:, None] + np.arange(width, dtype=np.int64)
-                        ]
-                    finally:
-                        del mapped
-            buffers[family] = out.view(np_type)
-        return buffers
+                )
+                for page in pages.tolist():
+                    reader._mapping.madvise(
+                        mmap.MADV_WILLNEED, page * _PLE_PAGE_SIZE, _PLE_PAGE_SIZE
+                    )
+        buffers: dict[int, np.ndarray] = {}
+        for family, reader, mask, row_offsets, width in reads:
+            out = buffers.setdefault(family, np.empty((host.size, width), dtype=np.uint8))
+            with reader._resource_lock:
+                if reader._mapping is None:
+                    raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
+                mapped = np.frombuffer(reader._mapping, dtype=np.uint8)
+                try:
+                    out[mask] = mapped[
+                        row_offsets[:, None] + np.arange(width, dtype=np.int64)
+                    ]
+                finally:
+                    del mapped
+        return {family: out.view(np_types[dtypes[family]]) for family, out in buffers.items()}
 
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
@@ -4905,7 +4906,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         prefetch(self._ngram_indices(history, next_ids.shape[1]))
 
     def __call__(self, input_ids: mx.array, cache: Optional[ArraysCache]):
-        if _PLE_HOST_INDICES and hasattr(self.ngram_embedding, "gather_host"):
+        if hasattr(self.ngram_embedding, "gather_host"):
             return self._call_host(input_ids, cache)
         input_ids = input_ids.astype(mx.int64)
         previous_context = self._previous_context(input_ids, cache)
@@ -5266,7 +5267,7 @@ class Qwen4ExpModel(nn.Module):
             and hidden_states.shape[0] * hidden_states.shape[1]
             <= _EAGER_DISPATCH_MAX_ROWS
         )
-        if _PLE_HOST_INDICES and inputs is not None:
+        if inputs is not None:
             for index in self._ple_layer_ids:
                 self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
                     inputs, cache[index]
