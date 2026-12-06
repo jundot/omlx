@@ -4570,9 +4570,19 @@ class Scheduler:
                 for cache in prompt_cache
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
-            # Runtime gathers only on the exact float QSAKVCache type.
+            # Runtime gathers on float QSAKVCache and affine 8-bit (gs=64) QSAQuantizedKVCache.
+            def _gathered_qsa_cache_ok(cache: Any) -> bool:
+                name = type(cache).__name__
+                if name == "QSAKVCache":
+                    return True
+                return (
+                    name == "QSAQuantizedKVCache"
+                    and getattr(cache, "group_size", None) == 64
+                    and getattr(cache, "bits", None) == 8
+                )
+
             if not qsa_caches or any(
-                type(cache).__name__ != "QSAKVCache" for cache in qsa_caches
+                not _gathered_qsa_cache_ok(cache) for cache in qsa_caches
             ):
                 return False
         monitor = getattr(self, "memory_monitor", None)

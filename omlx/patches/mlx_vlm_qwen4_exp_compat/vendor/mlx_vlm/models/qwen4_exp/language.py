@@ -39,7 +39,12 @@ from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
 
-from .cache import BatchKVCache, KVCache, QuantizedKVCache, dynamic_roll
+from .cache import (
+    BatchKVCache,
+    BatchQuantizedKVCache,
+    KVCache,
+    QuantizedKVCache,
+)
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops.linear import _target_verify_linear, _target_verify_linears
@@ -55,6 +60,8 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
+    _gather_dequant_q8_kv_rows,
+    _is_quantized_kv,
     _portable_indexer_head_scores,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
@@ -79,7 +86,21 @@ install_capacity_methods(BatchKVCache)
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
+_QSA_KV_BITS_RUNTIME: int | None = None
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
+
+
+def configure_qsa_kv_runtime(bits: int | None = None) -> int | None:
+    """Configure default QSA KV quantization bit-width for subsequent models."""
+    global _QSA_KV_BITS_RUNTIME
+    if bits is not None and bits != 8:
+        raise ValueError(f"Unsupported Qwen4 QSA KV bit-width: {bits!r} (expected None or 8)")
+    _QSA_KV_BITS_RUNTIME = bits
+    return _QSA_KV_BITS_RUNTIME
+
+
+def get_qsa_kv_bits() -> int | None:
+    return _QSA_KV_BITS_RUNTIME
 
 
 def _rank_two_text_position_ids(
@@ -1121,8 +1142,8 @@ class BatchQSAKVCache:
         return keys, positions
 
     def extend(self, other):
-        if not isinstance(other, BatchQSAKVCache):
-            raise TypeError(f"Cannot extend BatchQSAKVCache with {type(other)}")
+        if type(other) is not type(self):
+            raise TypeError(f"Cannot extend {type(self).__name__} with {type(other)}")
 
         for cache in (self, other):
             if (cache.index_keys is None) != (cache.index_position_ids is None):
@@ -1226,7 +1247,7 @@ class BatchQSAKVCache:
     def merge(cls, caches):
         rows = []
         for cache in caches:
-            if isinstance(cache, cls):
+            if type(cache) is cls:
                 batch_size = int(cache.offset.shape[0])
                 if cache.kv_cache.keys is None:
                     if cache.index_keys is not None:
@@ -1236,7 +1257,7 @@ class BatchQSAKVCache:
                     rows.extend(QSAKVCache() for _ in range(batch_size))
                 else:
                     rows.extend(cache.extract(idx) for idx in range(batch_size))
-            elif isinstance(cache, QSAKVCache):
+            elif type(cache) is QSAKVCache:
                 rows.append(cache)
             else:
                 raise TypeError(f"Cannot merge QSA cache with {type(cache)}")
@@ -1364,9 +1385,170 @@ class BatchQSAKVCache:
         return self.kv_cache.nbytes + extra
 
 
+class BatchQSAQuantizedKVCache(BatchQSAKVCache):
+    """Batch quantized QSA KV cache that preserves packed K/V without BF16 promotion."""
+
+    _omlx_mtp_batch_rollback_cache = True
+    _omlx_mtp_verify_attention_cache = True
+
+    def __init__(self, left_padding, group_size: int = 64, bits: int = 8):
+        self.kv_cache = BatchQuantizedKVCache(
+            left_padding, group_size=group_size, bits=bits
+        )
+        self.group_size = group_size
+        self.bits = bits
+        self.index_keys = None
+        self.index_position_ids = None
+        self.index_offset = 0
+
+    def extend(self, other):
+        if type(other) is not type(self):
+            raise TypeError(f"Cannot extend {type(self).__name__} with {type(other)}")
+        if self.group_size != other.group_size or self.bits != other.bits:
+            raise ValueError(
+                "Cannot extend BatchQSAQuantizedKVCache with mismatched (group_size, bits)"
+            )
+        super().extend(other)
+
+    def extract(self, idx):
+        cache = QSAQuantizedKVCache(group_size=self.group_size, bits=self.bits)
+        base = self.kv_cache.extract(idx)
+        cache.keys, cache.values, cache.offset = base.keys, base.values, base.offset
+        cache._geometric_capacity_managed = False
+        if self.index_keys is not None:
+            padding = int(self.left_padding[idx].item())
+            cache.index_keys = mx.contiguous(
+                self.index_keys[idx : idx + 1, padding : self.index_offset]
+            )
+            if self.index_position_ids.ndim == 3:
+                cache.index_position_ids = mx.contiguous(
+                    self.index_position_ids[
+                        :, idx : idx + 1, padding : self.index_offset
+                    ]
+                )
+            else:
+                cache.index_position_ids = mx.contiguous(
+                    self.index_position_ids[idx : idx + 1, padding : self.index_offset]
+                )
+        return cache
+
+    def dequantize_for_apc(self):
+        return self.kv_cache.dequantize_for_apc()
+
+    @property
+    def meta_state(self):
+        return self.kv_cache.meta_state
+
+    @meta_state.setter
+    def meta_state(self, value):
+        self.kv_cache.meta_state = value
+        self.group_size = self.kv_cache.group_size
+        self.bits = self.kv_cache.bits
+
+    @classmethod
+    def merge(cls, caches):
+        rows = []
+        group_size = None
+        bits = None
+        for cache in caches:
+            if type(cache) is cls:
+                if group_size is None:
+                    group_size, bits = cache.group_size, cache.bits
+                elif cache.group_size != group_size or cache.bits != bits:
+                    raise ValueError(
+                        "Cannot merge BatchQSAQuantizedKVCache with mismatched (group_size, bits)"
+                    )
+                batch_size = int(cache.offset.shape[0])
+                if cache.kv_cache.keys is None:
+                    if cache.index_keys is not None:
+                        raise ValueError(
+                            "Cannot merge a quantized QSA batch with indexer state but no KV state"
+                        )
+                    rows.extend(
+                        QSAQuantizedKVCache(group_size=group_size, bits=bits)
+                        for _ in range(batch_size)
+                    )
+                else:
+                    rows.extend(cache.extract(idx) for idx in range(batch_size))
+            elif type(cache) is QSAQuantizedKVCache:
+                if group_size is None:
+                    group_size, bits = cache.group_size, cache.bits
+                elif cache.group_size != group_size or cache.bits != bits:
+                    raise ValueError(
+                        "Cannot merge QSAQuantizedKVCache with mismatched (group_size, bits)"
+                    )
+                rows.append(cache)
+            else:
+                raise TypeError(f"Cannot merge quantized QSA cache with {type(cache)}")
+
+        if group_size is None:
+            group_size, bits = 64, 8
+        out = cls([0] * len(rows), group_size=group_size, bits=bits)
+        if not rows:
+            return out
+
+        lengths = []
+        for row in rows:
+            kv_length = int(row.offset)
+            if row.keys is None:
+                if kv_length:
+                    raise ValueError("QSA cache has a non-zero offset without KV state")
+            elif kv_length > row.keys[0].shape[2]:
+                raise ValueError("QSA cache offset exceeds its KV storage")
+
+            if (row.index_keys is None) != (row.index_position_ids is None):
+                raise ValueError("QSA raw keys and positions must be merged together")
+            index_length = 0 if row.index_keys is None else row.index_keys.shape[1]
+            if row.index_position_ids is not None and (
+                row.index_position_ids.ndim not in {2, 3}
+                or row.index_position_ids.shape[-1] != index_length
+            ):
+                raise ValueError("QSA raw keys and positions are misaligned")
+            if index_length != kv_length:
+                raise ValueError(
+                    "QSA merge requires aligned KV and indexer lengths, got "
+                    f"kv={kv_length} and indexer={index_length}"
+                )
+            lengths.append(index_length)
+
+        out.kv_cache = BatchQuantizedKVCache.merge(rows)
+        sample = next((row for row in rows if row.index_keys is not None), None)
+        if sample is None:
+            return out
+        widest_positions = sample.index_position_ids
+        for row in rows:
+            pos = row.index_position_ids
+            if pos is not None and pos.ndim > widest_positions.ndim:
+                widest_positions = pos
+        target = out.kv_cache.size()
+        if target != max(lengths):
+            raise ValueError(
+                "QSA merge produced different KV and indexer widths, got "
+                f"kv={target} and indexer={max(lengths)}"
+            )
+        padded_rows = [
+            cls._pad_index(
+                row,
+                target,
+                sample.index_keys,
+                widest_positions,
+            )
+            for row in rows
+        ]
+        out.index_keys = mx.concatenate([row[0] for row in padded_rows], axis=0)
+        position_axis = 1 if widest_positions.ndim == 3 else 0
+        out.index_position_ids = mx.concatenate(
+            [row[1] for row in padded_rows], axis=position_axis
+        )
+        out.index_offset = target
+        return out
+
+
 class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     """Uniformly quantized QSA cache that retains float indexer state."""
 
+    _omlx_mtp_verify_attention_cache = True
+    _omlx_mtp_batched_head_cache = True
     preserve_auxiliary_kv_state = True
     step = 8192
     geometric_growth = True
@@ -1432,6 +1614,91 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
                 self.index_position_ids = self.index_position_ids[:, batch_indices]
             else:
                 self.index_position_ids = self.index_position_ids[batch_indices]
+
+    def to_batch(self, left_padding):
+        """Convert a singleton quantized QSA cache without BF16 promotion."""
+
+        batch = BatchQSAQuantizedKVCache(
+            left_padding, group_size=self.group_size, bits=self.bits
+        )
+        padding = mx.array(left_padding)
+        if self.empty() and self.index_keys is None:
+            return batch
+        if padding.size != 1:
+            raise ValueError(
+                "A warm QSA cache can only seed one batch row, got "
+                f"left_padding={padding.tolist()}"
+            )
+        pad = int(padding.item())
+        if not self.empty():
+            keys, values = self.state[:2]
+            if pad:
+                keys = tuple(mx.pad(k, [(0, 0), (0, 0), (pad, 0), (0, 0)]) for k in keys)
+                values = tuple(
+                    mx.pad(v, [(0, 0), (0, 0), (pad, 0), (0, 0)]) for v in values
+                )
+            batch.kv_cache.state = (
+                keys,
+                values,
+                mx.array([self.offset], dtype=mx.int32),
+                padding.astype(mx.int32),
+            )
+        if self.index_keys is not None:
+            index_keys = self.index_keys[:, : self.offset]
+            positions = self.index_position_ids[..., : self.offset]
+            if pad:
+                index_keys = mx.pad(index_keys, [(0, 0), (pad, 0), (0, 0)])
+                positions = mx.pad(
+                    positions,
+                    (
+                        [(0, 0), (0, 0), (pad, 0)]
+                        if positions.ndim == 3
+                        else [(0, 0), (pad, 0)]
+                    ),
+                )
+            batch.index_keys = index_keys
+            batch.index_position_ids = positions
+            batch.index_offset = index_keys.shape[1]
+        return batch
+
+    @classmethod
+    def merge(cls, caches):
+        return BatchQSAQuantizedKVCache.merge(caches)
+
+    def _kv_bytes_per_token(self) -> int:
+        seq_cap = max(1, int(self.keys[0].shape[2]))
+        total = sum(x.nbytes for x in self.keys) + sum(x.nbytes for x in self.values)
+        return total // seq_cap
+
+    def _reserved_capacity(self, tokens: int) -> int:
+        return (-(-int(tokens) // self.step) + 1) * self.step
+
+    def prefill_capacity_bytes(self, tokens: int) -> int:
+        if self.keys is None:
+            return 0
+        added = self._reserved_capacity(tokens) - int(self.keys[0].shape[2])
+        return added * self._kv_bytes_per_token() if added > 0 else 0
+
+    def prefill_spare_bytes(self) -> int:
+        if self.keys is None:
+            return 0
+        return (int(self.keys[0].shape[2]) - self.offset) * self._kv_bytes_per_token()
+
+    def reserve_prefill_capacity(self, tokens: int) -> list:
+        if not self.prefill_capacity_bytes(tokens):
+            return []
+        capacity = self._reserved_capacity(tokens)
+        for name in ("keys", "values"):
+            old_tuple = getattr(self, name)
+            resized = []
+            for old in old_tuple:
+                new = mx.zeros((*old.shape[:2], capacity, old.shape[3]), dtype=old.dtype)
+                if self.offset:
+                    new[..., : self.offset, :] = old[..., : self.offset, :]
+                resized.append(new)
+            setattr(self, name, tuple(resized))
+        self.geometric_growth = False
+        return [*self.keys, *self.values]
 
     @property
     def nbytes(self):
@@ -1937,6 +2204,43 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
         return _broadcast_text_mrope_position_ids(position_ids, length)
 
+    @staticmethod
+    def _is_q8_qsa_cache(cache: Any | None) -> bool:
+        return (
+            type(cache) is QSAQuantizedKVCache
+            and getattr(cache, "group_size", None) == 64
+            and getattr(cache, "bits", None) == 8
+        )
+
+    @staticmethod
+    def _is_qsa_text_cache(cache: Any | None) -> bool:
+        return type(cache) is QSAKVCache or Qwen4ExpAttention._is_q8_qsa_cache(cache)
+
+    @staticmethod
+    def _is_q8_batch_qsa_cache(cache: Any | None) -> bool:
+        return (
+            type(cache) is BatchQSAQuantizedKVCache
+            and getattr(cache, "group_size", None) == 64
+            and getattr(cache, "bits", None) == 8
+        )
+
+    @staticmethod
+    def _slice_kv(kv, end: int):
+        if _is_quantized_kv(kv):
+            return tuple(part[..., :end, :] for part in kv)
+        return kv[..., :end, :]
+
+    @staticmethod
+    def _dequantize_kv(
+        kv: tuple[mx.array, mx.array, mx.array],
+        *,
+        group_size: int,
+        bits: int,
+        dtype: mx.Dtype,
+    ) -> mx.array:
+        deq = mx.dequantize(*kv, group_size=group_size, bits=bits, mode="affine")
+        return deq if deq.dtype == dtype else deq.astype(dtype)
+
     def _gathered_text_prefill_eligible(
         self,
         x: mx.array,
@@ -1953,14 +2257,24 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x.ndim == 3
             and x.shape[0] == 1
             and causal_mask
-            and type(cache) is QSAKVCache
+            and self._is_qsa_text_cache(cache)
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and not target_verify
-            and qwen4_gathered_prefill_route(
+        ):
+            return False
+        if self._is_q8_qsa_cache(cache):
+            # Quantized QSA routes short multi-turn continuations (2..15 tokens)
+            # past the crossover here as well so they never drop to unfused SDPA.
+            route_ok = (
+                x.shape[1] >= 2
+                and cache.offset + x.shape[1] > self.indexer.token_budget
+            )
+        else:
+            route_ok = qwen4_gathered_prefill_route(
                 x.shape[1], cache.offset, self.indexer.token_budget
             )
-        ):
+        if not route_ok:
             return False
         # Last: rank-three positions are compared on the host (a GPU sync),
         # which one-row decode steps, never routed here, must not pay.
@@ -1987,7 +2301,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x.ndim == 3
             and x.shape[:2] == (1, 1)
             and causal_mask
-            and type(cache) is QSAKVCache
+            and self._is_qsa_text_cache(cache)
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and not target_verify
@@ -2036,7 +2350,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and x.shape[0] == 1
             and x.shape[1] > 1
             and causal_mask
-            and type(cache) is QSAKVCache
+            and self._is_qsa_text_cache(cache)
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and _rank_two_text_position_ids(position_ids, x.shape[1])
@@ -2114,11 +2428,27 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             dense_rows -= 1  # Gathered QSA needs at least two query rows.
         outputs = []
         if dense_rows:
+            dense_end = past_len + dense_rows
+            dense_keys = self._slice_kv(keys, dense_end)
+            dense_values = self._slice_kv(values, dense_end)
+            if _is_quantized_kv(dense_keys):
+                dense_keys = self._dequantize_kv(
+                    dense_keys,
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=queries.dtype,
+                )
+                dense_values = self._dequantize_kv(
+                    dense_values,
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=queries.dtype,
+                )
             outputs.append(
                 mx.fast.scaled_dot_product_attention(
                     queries[:, :, :dense_rows],
-                    keys[:, :, : past_len + dense_rows],
-                    values[:, :, : past_len + dense_rows],
+                    dense_keys,
+                    dense_values,
                     scale=self.scale,
                     mask="causal",
                 ).transpose(0, 2, 1, 3)
@@ -2231,7 +2561,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x.ndim == 3
             and x.shape[0] == 1
             and causal_mask
-            and type(cache) is QSAKVCache
+            and self._is_qsa_text_cache(cache)
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and _rank_two_text_position_ids(position_ids, x.shape[1])
@@ -2311,8 +2641,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     raw_index_keys[:, row : row + 1],
                     text_position_ids[..., row : row + 1],
                 )
-            row_keys = keys[..., :key_tokens, :]
-            row_values = values[..., :key_tokens, :]
+            row_keys = self._slice_kv(keys, key_tokens)
+            row_values = self._slice_kv(values, key_tokens)
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
                 row_scores = None
                 if grouped_scores is None:
@@ -2340,6 +2670,26 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     token_budget=self.indexer.token_budget,
                     head_scores=row_scores,
                 )
+            elif _is_quantized_kv(row_keys):
+                row_keys_f = self._dequantize_kv(
+                    row_keys,
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=row_queries.dtype,
+                )
+                row_values_f = self._dequantize_kv(
+                    row_values,
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=row_queries.dtype,
+                )
+                output = mx.fast.scaled_dot_product_attention(
+                    row_queries,
+                    row_keys_f,
+                    row_values_f,
+                    scale=self.scale,
+                    mask=None,
+                ).transpose(0, 2, 1, 3)
             else:
                 output = q35_language.scaled_dot_product_attention(
                     row_queries,
@@ -2580,7 +2930,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return None
         if not (
             x.ndim == 3
-            and type(cache) is BatchQSAKVCache
+            and (type(cache) is BatchQSAKVCache or self._is_q8_batch_qsa_cache(cache))
             and position_embeddings is None
         ):
             return None
@@ -2686,17 +3036,21 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             q_proj_output, keys, values, cache, position_ids, None, None
         )
 
-        output = batched_rows_attention(
-            index_queries,
-            pooled,
-            queries,
-            keys,
-            values,
-            paddings,
-            cache.index_offset,
-            compress_ratio=ratio,
-            block_topk=indexer.block_topk,
-            scale=self.scale,
+        output = (
+            None
+            if _is_quantized_kv(keys)
+            else batched_rows_attention(
+                index_queries,
+                pooled,
+                queries,
+                keys,
+                values,
+                paddings,
+                cache.index_offset,
+                compress_ratio=ratio,
+                block_topk=indexer.block_topk,
+                scale=self.scale,
+            )
         )
         if output is not None:
             output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
@@ -2722,9 +3076,18 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         # Row-relative tokens -> columns of the left-padded bank.
         tokens = tokens + mx.array(paddings, dtype=mx.int32)[:, None, None]
         selected = tokens.shape[-1]
-        gather = tokens.reshape(batch, 1, length * selected, 1)
-        selected_keys = mx.take_along_axis(keys, gather, axis=2)
-        selected_values = mx.take_along_axis(values, gather, axis=2)
+        if _is_quantized_kv(keys):
+            flat_tokens = tokens.reshape(batch, length * selected)
+            selected_keys = _gather_dequant_q8_kv_rows(
+                keys, flat_tokens, out_dtype=queries.dtype
+            )
+            selected_values = _gather_dequant_q8_kv_rows(
+                values, flat_tokens, out_dtype=queries.dtype
+            )
+        else:
+            gather = tokens.reshape(batch, 1, length * selected, 1)
+            selected_keys = mx.take_along_axis(keys, gather, axis=2)
+            selected_values = mx.take_along_axis(values, gather, axis=2)
         kv_heads, head_dim = selected_keys.shape[1], selected_keys.shape[-1]
         if length == 1:
             output = mx.fast.scaled_dot_product_attention(
@@ -2755,6 +3118,109 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
             if target_verify
             else self.o_proj(output * mx.sigmoid(gate))
+        )
+
+    def _quantized_dequant_fallback(
+        self,
+        x: mx.array,
+        mask: mx.array | None,
+        cache: Any,
+        position_ids: mx.array | None,
+        position_embeddings: tuple[mx.array, mx.array] | None,
+        target_verify: bool,
+    ) -> mx.array:
+        """Dequantize this layer's K/V and run fused SDPA instead of unfused Q-SDPA.
+
+        Used for dense contexts (<= 2,051 tokens, including short MTP verify and
+        left-padded batched decode) and rare non-fast-path fallbacks (multimodal
+        3-D non-broadcast MRoPE or wide batched prefill). Matches
+        TurboQuantKVCache's fallback pattern and keeps transient memory O(B*T)
+        instead of materializing O(B*H*L*T) FP32 attention score sheets.
+        """
+
+        batch, length, _ = x.shape
+        q_proj_output, new_keys, new_values = (
+            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+            if target_verify
+            else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+        )
+        queries, keys, values, gate, mask = self._prepare_projected_qkv(
+            q_proj_output,
+            new_keys,
+            new_values,
+            cache,
+            position_ids,
+            position_embeddings,
+            mask,
+        )
+        if _is_quantized_kv(keys):
+            keys = self._dequantize_kv(
+                keys, group_size=cache.group_size, bits=cache.bits, dtype=queries.dtype
+            )
+            values = self._dequantize_kv(
+                values,
+                group_size=cache.group_size,
+                bits=cache.bits,
+                dtype=queries.dtype,
+            )
+
+        if isinstance(mask, str) and mask == "left_padded_decode":
+            key_len = int(keys.shape[2])
+            mask = (
+                mx.arange(key_len, dtype=mx.int32)[None, None, None, :]
+                >= cache.left_padding[:, None, None, None]
+            )
+
+        if target_verify and length > 1:
+            key_length = int(keys.shape[2])
+            prefix_length = key_length - length
+            if length == 2 and isinstance(mask, str) and mask == "causal":
+                causal_mask = (
+                    mx.arange(key_length)[None, None, None, :]
+                    < (prefix_length + mx.arange(length) + 1)[None, None, :, None]
+                )
+                output = mx.fast.scaled_dot_product_attention(
+                    queries, keys, values, scale=self.scale, mask=causal_mask
+                )
+            elif length == 2:
+                output = mx.fast.scaled_dot_product_attention(
+                    queries, keys, values, scale=self.scale, mask=mask
+                )
+            else:
+                output = mx.concatenate(
+                    [
+                        mx.fast.scaled_dot_product_attention(
+                            queries[:, :, index : index + 1, :],
+                            keys[:, :, : prefix_length + index + 1, :],
+                            values[:, :, : prefix_length + index + 1, :],
+                            scale=self.scale,
+                            mask=(
+                                mask[
+                                    ...,
+                                    index : index + 1,
+                                    : prefix_length + index + 1,
+                                ]
+                                if isinstance(mask, mx.array) and mask.ndim >= 4
+                                else None
+                            ),
+                        )
+                        for index in range(length)
+                    ],
+                    axis=2,
+                )
+        else:
+            if isinstance(mask, str) and mask == "causal" and length == 1:
+                mask = None
+            output = mx.fast.scaled_dot_product_attention(
+                queries, keys, values, scale=self.scale, mask=mask
+            )
+
+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        gated = output * mx.sigmoid(gate)
+        return (
+            _target_verify_linear(self.o_proj, gated)
+            if target_verify
+            else self.o_proj(gated)
         )
 
     def __call__(
@@ -2853,6 +3319,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             elif isinstance(mask, str) and mask == "left_padded_decode":
                 # The indexer mask already includes each row's left padding.
                 mask = qsa_mask
+        if isinstance(cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)):
+            return self._quantized_dequant_fallback(
+                x, mask, cache, position_ids, position_embeddings, target_verify
+            )
         if target_verify:
             return _VERIFIER._attention(
                 self, x, mask, cache, position_ids, position_embeddings
@@ -5729,6 +6199,7 @@ class LanguageModel(Qwen3_5LanguageModel):
         self.model_type = args.model_type
         self.model = Qwen4ExpModel(args)
         self.model._omlx_mtp_prime_host = weakref.ref(self)
+        self._qsa_kv_bits = get_qsa_kv_bits()
         self._position_ids = None
         self._rope_deltas = None
         if not args.tie_word_embeddings:
@@ -5888,9 +6359,14 @@ class LanguageModel(Qwen3_5LanguageModel):
     # The head reads only its own cache, so it can draft before the backbone commit.
     mtp_forward._omlx_head_cache_only = True
 
+    def _make_qsa_cache(self):
+        if getattr(self, "_qsa_kv_bits", None) == 8:
+            return QSAQuantizedKVCache(group_size=64, bits=8)
+        return QSAKVCache()
+
     def make_mtp_cache(self):
         mtp = self.get_mtp_module()
-        return [QSAKVCache() for _ in mtp.layers] if mtp is not None else []
+        return [self._make_qsa_cache() for _ in mtp.layers] if mtp is not None else []
 
     def make_cache(self):
         caches = []
@@ -5898,7 +6374,7 @@ class LanguageModel(Qwen3_5LanguageModel):
             if layer.is_linear:
                 caches.append(ArraysCache(size=4 if "ple" in layer else 2))
             else:
-                caches.append(QSAKVCache())
+                caches.append(self._make_qsa_cache())
         return caches
 
     @staticmethod

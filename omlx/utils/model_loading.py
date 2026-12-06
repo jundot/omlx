@@ -1032,6 +1032,11 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
+            qsa_kv_bits=(
+                getattr(model_settings, "qwen4_qsa_kv_bits", None)
+                if model_settings is not None
+                else None
+            ),
         )
 
     if for_vlm and model_type == "glm5_next":

@@ -1302,8 +1302,8 @@ def test_qwen4_pricing_tracks_execution_route():
     assert route(query_tokens=n, cache_tokens=2048, position_ids=equal) is True
     assert route(query_tokens=n, cache_tokens=2048, position_ids=differing) is False
 
-    # Runtime requires the exact floating-point QSA cache type. Quantized QSA
-    # caches use the official dense path and must be priced that way before it runs.
+    # Runtime gathers on float QSAKVCache and affine 8-bit (group_size=64)
+    # QSAQuantizedKVCache; unsupported quantized bit-widths stay dense-priced.
     assert route(
         query_tokens=n,
         cache_tokens=2048,
@@ -1314,7 +1314,13 @@ def test_qwen4_pricing_tracks_execution_route():
         query_tokens=n,
         cache_tokens=2048,
         position_ids=equal,
-        prompt_cache=[QSAQuantizedKVCache()],
+        prompt_cache=[QSAQuantizedKVCache(group_size=64, bits=8)],
+    ) is True
+    assert route(
+        query_tokens=n,
+        cache_tokens=2048,
+        position_ids=equal,
+        prompt_cache=[QSAQuantizedKVCache(group_size=64, bits=4)],
     ) is False
 
 
