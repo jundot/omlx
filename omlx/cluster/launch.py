@@ -2428,6 +2428,7 @@ class DistributedJobSupervisor:
         self.ready_event: dict[str, Any] | None = None
         self.rank_ready_events: dict[int, dict[str, Any]] = {}
         self.failure_event: dict[str, Any] | None = None
+        self._stopping = False
         self._phase = "stopped"
         self._temporary: tempfile.TemporaryDirectory[str] | None = None
         self._stdout = deque(maxlen=_LOG_HISTORY)
@@ -2689,10 +2690,14 @@ class DistributedJobSupervisor:
         raise TimeoutError("rank-zero inference endpoint did not start listening")
 
     def stop(self, *, local_only: bool = False) -> None:
-        if local_only:
-            self._terminate(local_only=True)
-        else:
-            self._terminate()
+        self._stopping = True
+        try:
+            if local_only:
+                self._terminate(local_only=True)
+            else:
+                self._terminate()
+        finally:
+            self._stopping = False
 
     def _write_launch_manifest(self) -> None:
         process = self.process
@@ -3123,7 +3128,9 @@ class DistributedJobSupervisor:
         returncode = process.poll() if process is not None else None
         phase = self._phase
         failure_reason = self._failure_reason()
-        if phase != "stopped" and (failure_reason or returncode is not None):
+        if phase != "stopped" and (
+            failure_reason or (returncode is not None and not self._stopping)
+        ):
             phase = "failed"
             if failure_reason is None:
                 failure_reason = self._runtime_failure_reason()

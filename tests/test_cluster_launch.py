@@ -523,6 +523,39 @@ def test_supervisor_stop_reaps_group_when_launcher_already_exited(
     assert supervisor.process is None
 
 
+def test_supervisor_status_treats_teardown_in_progress_as_not_failed(
+    tmp_path, mock_cluster_ssh
+):
+    class Launcher:
+        pid = 43213
+        returncode = -15
+
+        def poll(self):
+            return self.returncode
+
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        state_dir=str(tmp_path),
+    )
+    supervisor.process = Launcher()
+    supervisor._phase = "ready"
+
+    assert supervisor.status().phase == "failed"
+
+    supervisor._stopping = True
+    status = supervisor.status()
+    assert status.phase == "ready" and status.failure_reason is None
+
+    supervisor.failure_event = {"reason": "rank 1 died"}
+    assert supervisor.status().phase == "failed"
+
+    # A teardown that could not be verified still reports the dead launcher.
+    supervisor._stopping = False
+    supervisor.failure_event = None
+    assert supervisor.status().phase == "failed"
+
+
 def test_supervisor_stop_handles_reused_group_permission_error(
     tmp_path, monkeypatch, mock_cluster_ssh
 ):

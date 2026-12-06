@@ -325,7 +325,11 @@ class DistributedBatchedEngine(BatchedEngine):
         if self._runtime_failed_reason is None and getattr(self, "_supervisor", None) is not None:
             status = self._supervisor.status()
             reason = status.failure_reason
-            if reason is None and status.returncode is not None:
+            if (
+                reason is None
+                and status.returncode is not None
+                and not getattr(self._supervisor, "_stopping", False)
+            ):
                 reason = f"distributed job exited with code {status.returncode}"
             if reason:
                 self._mark_runtime_failed(reason)
@@ -608,9 +612,12 @@ raise SystemExit(2)
             if tail and tail not in detail:
                 detail = f"{detail} · Worker log: {tail}" if detail else tail
             suffix = f": {detail}" if detail else ""
-            self._mark_runtime_failed(
-                detail or f"distributed job exited with code {status.returncode}"
-            )
+            if status.failure_reason or not getattr(
+                self._supervisor, "_stopping", False
+            ):
+                self._mark_runtime_failed(
+                    detail or f"distributed job exited with code {status.returncode}"
+                )
             raise DistributedInferenceError(
                 f"distributed job exited with code {status.returncode}{suffix}"
             )

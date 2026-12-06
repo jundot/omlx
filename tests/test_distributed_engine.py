@@ -1472,6 +1472,35 @@ async def test_local_stop_passes_scope_to_supervisor(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_requested_stop_does_not_mark_the_runtime_failed(monkeypatch):
+    engine = _ready_engine(lambda request: httpx.Response(200, json={}))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-15,
+            failure_reason=None,
+            phase="stopped",
+            stderr_tail=(),
+        ),
+    )
+    engine._supervisor._stopping = True
+    assert engine.runtime_failed_reason is None
+
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-15,
+            failure_reason="rank 0 exited with code 75",
+            phase="failed",
+            stderr_tail=(),
+        ),
+    )
+    assert "code 75" in engine.runtime_failed_reason
+
+
+@pytest.mark.asyncio
 async def test_distributed_chat_recovers_reasoning_only_reply_as_content():
     def handler(request):
         return httpx.Response(
