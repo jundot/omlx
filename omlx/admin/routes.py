@@ -1462,10 +1462,6 @@ async def _apply_model_dirs_runtime(
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
 
-    With ``writable=False`` (a rescan of unchanged directories) the primary
-    directory only needs read access; the write check stays for directory
-    changes, where the dir becomes the download target.
-
     Returns:
         Tuple of (success, message)
     """
@@ -1486,7 +1482,7 @@ async def _apply_model_dirs_runtime(
     primary_path = Path(model_dirs[0]).expanduser().resolve()
     dir_error = (
         model_directory_write_error(primary_path, create=True)
-        if writable
+        if writable or not primary_path.exists()
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:
