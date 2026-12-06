@@ -48,8 +48,8 @@ class HCWorkspaceEntry(nn.Module):
         self.rank = rank
         residual_width = hc_count * hidden_size  # 8192
         # Low-rank projection: input is concat of two residual_width vectors = 16384
-        self.entry_a = nn.Linear(2 * residual_width, rank, bias=False, dtype=mx.bfloat16)
-        self.entry_b = nn.Linear(rank, residual_width, bias=False, dtype=mx.bfloat16)
+        self.entry_a = nn.Linear(2 * residual_width, rank, bias=False)
+        self.entry_b = nn.Linear(rank, residual_width, bias=False)
         # Per-stream RMS norms (F32)
         self.norm_a = nn.RMSNorm(hidden_size, eps=1e-6)
         self.norm_s = nn.RMSNorm(hidden_size, eps=1e-6)
@@ -118,8 +118,8 @@ class HCCrossPassMixer(nn.Module):
         self.hidden_size = hidden_size
         self.rank = rank
         residual_width = hc_count * hidden_size
-        self.mix_a = nn.Linear(residual_width, rank, bias=False, dtype=mx.bfloat16)
-        self.mix_b = nn.Linear(rank, residual_width, bias=False, dtype=mx.bfloat16)
+        self.mix_a = nn.Linear(residual_width, rank, bias=False)
+        self.mix_b = nn.Linear(rank, residual_width, bias=False)
         self.norm = nn.RMSNorm(hidden_size, eps=1e-6)
         # Per-pass gates
         self.gamma = mx.zeros((hc_count, hidden_size), dtype=mx.float32)
