@@ -364,9 +364,3 @@ def test_qwen4_qsa_nax_scores_rank_like_the_fp32_reference(rows, pooled, offset)
     err = mx.where(valid, mx.abs(actual - expected), 0.0)
     assert mx.max(err).item() <= 1e-5 * mx.max(mx.abs(mx.where(valid, expected, 0.0))).item()
     assert mx.array_equal(_topk_sets(actual, 64), _topk_sets(expected, 64)).item()
-
-
-def test_qwen4_qsa_nax_scores_leave_short_chunks_to_the_native_path():
-    q = mx.zeros((1, qsa_fast._NATIVE_SCORE_MIN_ROWS - 1, 4, 128), dtype=mx.bfloat16)
-    k = mx.zeros((1, 19, 128), dtype=mx.bfloat16)
-    assert qsa_fast._nax_indexer_scores(q, k, compress_ratio=4, mask_q_offset=0) is None

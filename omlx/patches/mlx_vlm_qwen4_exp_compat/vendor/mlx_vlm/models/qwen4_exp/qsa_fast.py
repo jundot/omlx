@@ -1574,24 +1574,7 @@ def _nax_indexer_scores(
     compress_ratio: int,
     mask_q_offset: int,
 ) -> mx.array | None:
-    """Prefill block scores on the tensor units, or None off NAX.
-
-    Takes the rows the native kernel would (``_NATIVE_SCORE_MIN_ROWS`` and up).
-    Head-summed ReLU scores without the ``1/sqrt(128)`` scale (they only rank
-    blocks), fp32 ``[1, M, N]``, masked blocks -1e30. Only the fp32 summation
-    order of each 128-wide dot product differs from the native kernel.
-    """
-    if (
-        not nax_indexer_available()
-        or queries.ndim != 4
-        or queries.shape[1] < _NATIVE_SCORE_MIN_ROWS
-        or queries.shape[0] != 1
-        or queries.shape[-1] != 128
-        or pooled_keys.ndim != 3
-        or pooled_keys.shape[0] != 1
-        or queries.dtype != mx.bfloat16
-        or pooled_keys.dtype != mx.bfloat16
-    ):
+    if not nax_indexer_available() or queries.shape[1] < _NATIVE_SCORE_MIN_ROWS:
         return None
     q = mx.contiguous(queries[0])
     weights = mx.ones(q.shape[:2], dtype=mx.bfloat16)

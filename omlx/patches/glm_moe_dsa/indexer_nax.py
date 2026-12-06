@@ -241,7 +241,6 @@ def indexer_scores_nax(
         or q.dtype != mx.bfloat16
         or pool_keys.dtype != mx.bfloat16
         or weights.dtype != (mx.float32 if rounded else mx.bfloat16)
-        or out_dtype not in (mx.bfloat16, mx.float32)
         or ratio < 1
     ):
         return None
