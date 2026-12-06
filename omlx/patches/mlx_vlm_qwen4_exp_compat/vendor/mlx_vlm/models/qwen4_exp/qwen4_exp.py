@@ -167,8 +167,7 @@ def _from_mlx_lm_layout(model, weights):
             inject = key.replace("input_mix_weight_down", "block_inject_weight")
             renamed[key] = stacked[: text.hc_lowrank]
             renamed[inject] = stacked[text.hc_lowrank :]
-            if key.endswith(".weight"):
-                model._split_injection_paths.add(inject.removesuffix(".weight"))
+            model._split_injection_paths.add(inject.rpartition(".")[0])
     # mlx-lm: drops the n-gram id constants, which the config determines.
     for path, module in model.named_modules():
         if path.endswith("ple.ple_embedding"):
@@ -202,7 +201,6 @@ class Model(Qwen3_5Model):
             self.language_model.bind_mtp_owner(self)
 
     def quantization_path_aliases(self, path):
-        """Resolve split injection rows to their checkpoint's fused projection."""
         if path not in self._split_injection_paths:
             return ()
         source = path.removesuffix("block_inject_weight") + "input_mix_weight_down"
