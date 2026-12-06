@@ -53,6 +53,8 @@ from omlx.patches.hy_v4.processor import (  # noqa: E402
 from omlx.patches.hy_v4.rope import rope_index  # noqa: E402
 from omlx.patches.hy_v4.tool_parser import parse_tool_call  # noqa: E402
 from omlx.patches.hy_v4.vision import VisionModel  # noqa: E402
+from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch  # noqa: E402
+from omlx.patches.mlx_lm_mtp import batch_generator as bg  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
 from omlx.patches.qwen35_verify_qmm import apply_verify_qmm_patch  # noqa: E402
 
@@ -662,10 +664,6 @@ def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
 
 
 def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
-    """Each cycle verifies a row in the same ladder-sized buffer of 768 columns."""
-    from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
-    from omlx.patches.mlx_lm_mtp import batch_generator as bg
-
     assert apply_mlx_lm_mtp_patch()
     model = _quantized_model("flash", None, dfly=True, calm=True, dtype=mx.float32)
     widths = []

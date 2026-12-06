@@ -20,7 +20,7 @@ except ImportError:
     vlm_cache = None
     SpeculativeCacheTransaction = ()
 
-from ..vlm_batch_kv_capacity import reserve_append_room
+from ..kv_roll import reserve_append_room
 from . import batch_generator as bg
 from . import batched_head
 

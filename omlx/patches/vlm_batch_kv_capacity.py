@@ -19,19 +19,7 @@ from mlx_lm.models.cache import BatchKVCache as LMBatchKVCache
 from mlx_lm.models.cache import KVCache as LMKVCache
 from mlx_vlm.models.cache import BatchKVCache, KVCache
 
-from .kv_roll import _roll_logical_prefix
-
-
-def _ladder_capacity(needed: int, step: int, fraction: int = 16) -> int:
-    """Capacity for ``needed`` columns with spare in ``[g, 2g)``.
-
-    ``g`` is ``1/fraction`` of the largest power of two <= ``needed``, at least one ``step``.
-    Sizes are piecewise constant, so MLX's pool can reuse a released bank.
-    """
-    needed = max(int(needed), 1)
-    grain = max(step, (1 << (needed.bit_length() - 1)) // fraction)
-    grain = ((grain + step - 1) // step) * step
-    return ((needed + 2 * grain - 1) // grain) * grain
+from .kv_roll import _ladder_capacity, _roll_logical_prefix
 
 
 # A batch bank regrow copies every row, so batch banks keep twice the spare.
@@ -618,21 +606,6 @@ def _own_rows(caches) -> None:
         if hasattr(c, "_own_views"):
             c._own_views()
         _own_rows(getattr(c, "caches", ()))
-
-
-def reserve_append_room(caches) -> None:
-    """Move extracted mlx-lm rows into ladder-sized buffers that MLX's pool can reuse."""
-    for c in caches:
-        if type(c) is not LMKVCache:
-            reserve_append_room(getattr(c, "caches", ()))
-            continue
-        length = c.offset
-        capacity = _ladder_capacity(length + c.step, c.step)
-        for name in ("keys", "values"):
-            old = getattr(c, name)
-            buffer = mx.zeros((*old.shape[:2], capacity, old.shape[3]), old.dtype)
-            buffer[..., :length, :] = old[..., :length, :]
-            setattr(c, name, buffer)
 
 
 def _install_refill_order() -> None:
