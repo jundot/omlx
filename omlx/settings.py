@@ -74,7 +74,10 @@ def resolve_default_base_path() -> Path:
     if raw:
         return Path(raw).expanduser().resolve()
 
-    return DEFAULT_BASE_PATH
+    # Resolve the home directory at call time: DEFAULT_BASE_PATH is bound at
+    # import, so a process (or test) that changes HOME after import would
+    # otherwise write state under the old home (#6057 CI).
+    return Path.home() / ".omlx"
 
 
 def get_system_memory() -> int:
