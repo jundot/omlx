@@ -534,14 +534,11 @@ def derive_config(
     config: dict[str, Any] = {"model_type": hf_type or arch, "text_config": text}
     if projector is not None:
         if inkling:
-            # transformers validates vision_config.text_hidden_size here.
             vision = {"model_type": "inkling2_vision"}
             if text.get("hidden_size") is not None:
                 vision["text_hidden_size"] = text["hidden_size"]
         else:
-            vision = {
-                "model_type": projector.get("general.architecture") or "clip"
-            }
+            vision = {"model_type": projector.get("general.architecture") or "clip"}
             if isinstance(projector.get("clip.projector_type"), str):
                 vision["projector_type"] = projector["clip.projector_type"]
         config["vision_config"] = vision

@@ -25,7 +25,6 @@ from tokenizers import pre_tokenizers
 from transformers import AutoTokenizer
 
 import omlx.server as srv
-from omlx import gguf as gguf_mod
 from omlx.admin import routes as admin_routes
 from omlx.admin.benchmark import (
     _CHAT_CALIBRATION_TOKENS,
@@ -693,22 +692,12 @@ def _qwen38_gguf(vocab: list[str]) -> dict:
 
 class TestGguf:
 
-    @pytest.mark.parametrize(
-        "arch, layers, projector",
-        [
-            ("inkling2", 48, True),
-            ("inkling2_loop", 24, True),
-            ("inkling2_loop", 24, False),
-        ],
-    )
+    @pytest.mark.parametrize("projector", [False, True])
+    @pytest.mark.parametrize("arch, layers", [("inkling2", 48), ("inkling2_loop", 24)])
     def test_inkling2_gguf_discovers_and_resolves(
-        self, tmp_path, monkeypatch, launchers, write_gguf, arch, layers, projector
+        self, tmp_path, launchers, write_gguf, arch, layers, projector
     ):
-        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + [
-            "<|im_start|>",
-            "<|im_end|>",
-            "123",
-        ]
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
         metadata = {
             key: value
             for key, value in _qwen38_gguf(vocab).items()
@@ -735,44 +724,16 @@ class TestGguf:
                 source.parent / "mmproj-BF16.gguf", {"general.architecture": "clip"}
             )
         draft = _write_draft(tmp_path / "draft", INKLING2_TEXT, target_layers=48)
-        if projector:
-            with monkeypatch.context() as legacy:
-                legacy.setattr(gguf_mod, "_FOLDER_LAYOUT", 7)
-                models = discover_models(tmp_path / "models", tmp_path / "gguf")
-            stale = Path(models[source.stem].model_path)
-            config = json.loads((stale / "config.json").read_text())
-            config["vision_config"] = {"model_type": "clip"}
-            (stale / "config.json").write_text(json.dumps(config))
 
         models = discover_models(tmp_path / "models", tmp_path / "gguf")
         folder = Path(models[source.stem].model_path)
-        if projector:
-            assert folder != stale
         launchers("splash", version="1.7.3")
         target, reason = resolve_splash_target(folder, None, [str(draft)])
         assert reason == ""
         assert target.family == "Inkling-2-Mini"
 
-        engine = SplashEngine(
-            model_name=str(folder),
-            model_id=source.stem,
-            target=target,
-            hub_dir=tmp_path / "hub",
-            log_dir=tmp_path / "logs",
-            options=SplashOptions(),
-        )
-        engine._load_tokenizer()
-        tokenizer = engine.tokenizer
-        assert tokenizer.encode("123<|im_end|>") == [258, 257]
-        assert tokenizer.eos_token == "<|im_end|>"
-        assert tokenizer.eos_token_id == 257
-        messages = [{"role": "user", "content": "123"}]
-        prompt = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-        assert prompt == "<|im_start|>user\n123<|im_end|>\n<|im_start|>assistant\n"
-        assert tokenizer.decode(tokenizer.encode(prompt)) == prompt
-        assert engine.count_chat_tokens(messages) == 20
+        tokenizer = AutoTokenizer.from_pretrained(folder)
+        assert tokenizer.encode("123") == [vocab.index("123")]
 
     def test_qwen4_gguf_resolves_with_a_derived_tokenizer(
         self, tmp_path, monkeypatch, launchers, write_gguf

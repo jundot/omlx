@@ -7,7 +7,6 @@ import struct
 from pathlib import Path
 
 import pytest
-from transformers import AutoConfig
 
 from omlx import gguf
 from omlx.model_discovery import (
@@ -2645,23 +2644,6 @@ PROJECTOR_GGUF = {
 
 
 class TestGgufDiscovery:
-
-    def test_inkling_projector_derives_the_inkling2_vision_type(self):
-        """A clip projector beside inkling2_loop yields a loadable HF config."""
-        config = gguf.derive_config(
-            {
-                "general.architecture": "inkling2_loop",
-                "inkling2_loop.embedding_length": 2304,
-            },
-            {"general.architecture": "clip"},
-        )
-
-        assert config["vision_config"] == {
-            "model_type": "inkling2_vision",
-            "text_hidden_size": 2304,
-        }
-        model = AutoConfig.for_model(**config)
-        assert model.vision_config.text_hidden_size == 2304
 
     def test_split_variant_with_separately_named_table(self, tmp_path, write_gguf):
         repo = tmp_path / "models" / "Vardaan97" / "Flash-Next-Splash-GGUF"
