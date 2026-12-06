@@ -4837,6 +4837,9 @@ async def create_completion(
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
+            thinking_temperature = getattr(request, "thinking_temperature", None)
+            if thinking_temperature is not None:
+                gen_kwargs["thinking_temperature"] = thinking_temperature
             # A list prompt runs one engine request per prompt, so no single id.
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
@@ -5366,6 +5369,9 @@ async def create_chat_completion(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
+        thinking_temperature = getattr(request, "thinking_temperature", None)
+        if thinking_temperature is not None:
+            chat_kwargs["thinking_temperature"] = thinking_temperature
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
@@ -6279,6 +6285,9 @@ async def stream_completion(
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
+    thinking_temperature = getattr(request, "thinking_temperature", None)
+    if thinking_temperature is not None:
+        gen_kwargs["thinking_temperature"] = thinking_temperature
     if inference_request_id is not None:
         gen_kwargs["_request_id"] = inference_request_id
     progress_request_id = None
@@ -9081,6 +9090,9 @@ async def create_response(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
+        thinking_temperature = getattr(request, "thinking_temperature", None)
+        if thinking_temperature is not None:
+            chat_kwargs["thinking_temperature"] = thinking_temperature
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt

@@ -720,3 +720,103 @@ class ThinkingBudgetProcessor:
             # A re-entry into thinking restarts the count at zero.
             return positions < self._budget
         return self._thinking_tokens + positions < self._budget
+
+
+class ThinkingTemperatureProcessor:
+    """Logits processor that applies a second temperature inside thinking.
+
+    While the model is in the thinking phase the logits are multiplied by
+    ``temperature / thinking_temperature``, so the request ``temperature``
+    governs the answer and ``thinking_temperature`` governs the reasoning.
+    A ``thinking_temperature`` near zero sharpens the phase toward argmax.
+
+    Phase detection mirrors ThinkingBudgetProcessor: a sliding window
+    accepts single- and multi-token close markers, and the open marker
+    re-enters thinking.
+
+    Args:
+        think_end_token_ids: Token ID(s) for the close-think tag.
+        temperature: Request temperature, used for the answer.
+        thinking_temperature: Temperature applied inside thinking.
+        think_start_token_id: Token ID for the open-think tag (re-entry).
+        start_in_thinking: False when the model, not the prompt, opens
+            thinking.
+    """
+
+    _SNAPSHOT_ATTRS = (
+        "_in_thinking",
+        "_recent_tokens",
+        "_accepted_up_to",
+    )
+
+    def __init__(
+        self,
+        think_end_token_ids: List[int],
+        temperature: float,
+        thinking_temperature: float,
+        think_start_token_id: Optional[int] = None,
+        start_in_thinking: bool = True,
+    ):
+        self._think_end_ids = list(think_end_token_ids)
+        self._scale = temperature / max(thinking_temperature, 1e-3)
+        self._think_start_id = think_start_token_id
+        self._in_thinking = start_in_thinking
+        self._recent_tokens: List[int] = []
+
+    def __call__(self, tokens, logits):
+        """mlx-lm logits processor: (tokens, logits) -> logits."""
+        n = len(tokens)
+        if not hasattr(self, "_accepted_up_to"):
+            self._accepted_up_to = n  # skip prompt tokens
+        elif n > self._accepted_up_to:
+            for i in range(self._accepted_up_to, n):
+                self._update_state(int(tokens[i]))
+            self._accepted_up_to = n
+
+        if logits is None or not self._in_thinking:
+            return logits
+        return logits * self._scale
+
+    def _update_state(self, token_id: int) -> None:
+        """Update thinking state based on the last generated token."""
+        if self._in_thinking:
+            if len(self._think_end_ids) == 1:
+                if token_id == self._think_end_ids[0]:
+                    self._in_thinking = False
+            else:
+                self._recent_tokens.append(token_id)
+                if len(self._recent_tokens) > len(self._think_end_ids):
+                    self._recent_tokens.pop(0)
+                if self._recent_tokens == self._think_end_ids:
+                    self._in_thinking = False
+            return
+        if self._think_start_id is not None and token_id == self._think_start_id:
+            self._in_thinking = True
+            self._recent_tokens = []
+
+    def snapshot_state(self) -> dict:
+        """Checkpoint mutable state for position-keyed rewind (vlm_mtp)."""
+        state: dict = {}
+        for name in self._SNAPSHOT_ATTRS:
+            if not hasattr(self, name):
+                continue
+            value = getattr(self, name)
+            if isinstance(value, list):
+                value = list(value)
+            state[name] = value
+        return state
+
+    def restore_state(self, state: dict) -> None:
+        """Restore a checkpoint produced by :meth:`snapshot_state`."""
+        for name in self._SNAPSHOT_ATTRS:
+            if name in state:
+                value = state[name]
+                if isinstance(value, list):
+                    value = list(value)
+                setattr(self, name, value)
+            elif name == "_accepted_up_to" and hasattr(self, name):
+                delattr(self, name)
+
+    def inert_for(self, positions: int) -> bool:
+        """Whether the next ``positions`` calls leave every logit unchanged."""
+        return not self._in_thinking
