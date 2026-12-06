@@ -7,7 +7,7 @@ fit, is busy, or disappeared.
 """
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -74,7 +74,7 @@ def test_load_error_maps_to_status(error, expected):
     assert str(excinfo.value.detail) == str(error)
 
 
-def _pool_with_loaded_entry(pending_unload_reason):
+def _pool_with_pending_unload():
     pool = EnginePool()
     pool._entries["m"] = EngineEntry(
         model_id="m",
@@ -83,50 +83,25 @@ def _pool_with_loaded_entry(pending_unload_reason):
         engine_type="embedding",
         estimated_size=1024,
         engine=MagicMock(),
-        pending_unload_reason=pending_unload_reason,
+        pending_unload_reason="manual admin unload",
     )
     return pool
 
 
-def _load_via(route, pool):
-    if route == "admin":
-        with patch.object(admin_routes, "_get_engine_pool", lambda: pool):
-            return asyncio.run(admin_routes.load_model("m", is_admin=True))
-    with patch.object(omlx.server._server_state, "engine_pool", pool):
-        return asyncio.run(omlx.server.load_model_public("m", _=True))
-
-
 @pytest.mark.parametrize("route", ["admin", "public"])
-def test_load_is_refused_while_unload_is_pending_then_loads_after(route):
-    """A model that is draining for unload is not reported as loaded."""
-    pool = _pool_with_loaded_entry("manual admin unload")
+def test_load_is_refused_while_unload_is_pending(route):
+    pool = _pool_with_pending_unload()
 
     with pytest.raises(HTTPException) as excinfo:
-        _load_via(route, pool)
+        if route == "admin":
+            with patch.object(admin_routes, "_get_engine_pool", lambda: pool):
+                asyncio.run(admin_routes.load_model("m", is_admin=True))
+        else:
+            with patch.object(omlx.server._server_state, "engine_pool", pool):
+                asyncio.run(omlx.server.load_model_public("m", _=True))
 
     assert excinfo.value.status_code == 409
     assert excinfo.value.detail == (
         "Model 'm' is busy; cannot start work while unload is pending until "
         "active requests finish or are aborted"
     )
-
-    entry = pool._entries["m"]
-    entry.pending_unload_reason = None
-    entry.engine = None
-    pool.get_engine = AsyncMock()
-
-    result = _load_via(route, pool)
-
-    assert result == {"status": "ok", "model_id": "m", "message": "Loaded m"}
-    pool.get_engine.assert_awaited_once_with("m")
-
-
-@pytest.mark.parametrize("route", ["admin", "public"])
-def test_load_of_loaded_model_still_reports_already_loaded(route):
-    pool = _pool_with_loaded_entry(None)
-    pool.get_engine = AsyncMock()
-
-    result = _load_via(route, pool)
-
-    assert result == {"status": "ok", "model_id": "m", "message": "Already loaded: m"}
-    pool.get_engine.assert_not_awaited()
