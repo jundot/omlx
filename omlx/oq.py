@@ -5550,6 +5550,10 @@ def _copy_model_sidecars(
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(sidecar, destination)
 
+    compat = source / "tokenizer-compat"
+    if compat.is_dir():
+        _copy_sidecar_tree(compat, output / compat.name)
+
     # LFM3 speech decoding loads its codec separately from the model weights.
     if not text_only and model_type == "lfm3_omni":
         for name in ("audio_tokenizer", "audio_detokenizer"):

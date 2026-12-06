@@ -321,25 +321,34 @@ class TestUniversalQuantPredicate:
         }
 
     def test_qwen4_hyper_connection_spec_fits_fused_projection(self):
+        from omlx.formats import linear as formats_linear
+        from omlx.formats import testing as formats_testing
+
         mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-        hc_projection = importlib.import_module(
-            "mlx_vlm.models.qwen4_exp.hc_projection"
-        )
+        hc_fused = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_fused")
         config = self._qwen4_config()
-        banks = {"input_mix_weight_down": 320, "block_inject_weight": 4}
-        quantized = {}
-        for bank, rows in banks.items():
+        banks = {
+            "input_mix_weight_down": (320, False),
+            "block_inject_weight": (4, True),
+        }
+        for bank, (rows, is_inject) in banks.items():
             layer = nn.Linear(512, rows, bias=False)
             layer.set_dtype(mx.bfloat16)
             spec = universal_quant_predicate(
                 f"{self._QWEN4_HC}.{bank}", layer, config, 3.5
             )
-            quantized[bank] = nn.QuantizedLinear.from_linear(
+            q = nn.QuantizedLinear.from_linear(
                 layer, spec["group_size"], spec["bits"], mode=spec["mode"]
             )
-        assert hc_projection.compatible_projections(
-            quantized["input_mix_weight_down"], quantized["block_inject_weight"]
-        )
+            tensors = {"weight": q.weight, "scales": q.scales, "biases": q.biases}
+            with formats_testing.verified("qwen4_exp"):
+                proj = formats_linear.FormatLinear(
+                    spec["mode"], spec["bits"], spec["group_size"], 512, tensors
+                )
+            assert (
+                hc_fused._projection_face(proj, 512, rows, mx.bfloat16, is_inject)
+                is not None
+            )
 
     def test_qwen35_linear_attn_in_proj_qkv_quantized(self, dense_config, module):
         # Regression guard: existing behavior should still return a quant dict/True, not skip.
@@ -8108,6 +8117,19 @@ class TestTextOnlyMultimodalMetadata:
         _copy_model_sidecars(src, out, model_type="lfm3_omni")
 
         assert (out / "audio_tokenizer" / "config.json").is_file()
+
+    def test_keeps_tokenizer_compat_folder(self, tmp_path):
+        from omlx.oq import _copy_model_sidecars
+
+        src = self._make_source(tmp_path)
+        (src / "tokenizer-compat").mkdir()
+        (src / "tokenizer-compat" / "tokenizer.json").write_text("compat")
+        out = tmp_path / "out"
+        out.mkdir()
+
+        _copy_model_sidecars(src, out, text_only=True)
+
+        assert (out / "tokenizer-compat" / "tokenizer.json").read_text() == "compat"
 
     def test_multimodal_keeps_processor_sidecars(self, tmp_path):
         from omlx.oq import _copy_model_sidecars

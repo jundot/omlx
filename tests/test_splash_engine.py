@@ -1079,6 +1079,27 @@ class TestStaging:
         assert linked == sorted(p.name for p in model.iterdir() if p.is_file())
         assert (snapshot / "config.json").resolve() == (model / "config.json").resolve()
 
+    def test_qwen4_uses_release_tokenizer_for_admission_and_staging(
+        self, tmp_path, launchers
+    ):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "qwen4", text)
+        compat = model / "tokenizer-compat"
+        compat.mkdir()
+        (model / "tokenizer.json").rename(compat / "tokenizer.json")
+        (compat / "tokenizer_config.json").write_text("{}")
+        (compat / "chat_template.jinja").write_text("{{ messages }}")
+        launchers("splash", version="1.7.6")
+
+        checked = splash_mod._check_model(model, None)
+        assert isinstance(checked, tuple) and checked[1] == "Qwen4-35B-A3B"
+        staged = stage_model(model, "omlx/qwen4", tmp_path / "hub")
+        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+            assert (staged / name).resolve() == compat / name
+
     def test_changed_files_get_a_new_snapshot(self, tmp_path):
         model = _write_model(tmp_path / "m")
         first = stage_model(model, "omlx/m", tmp_path / "hub")
