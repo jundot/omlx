@@ -32,7 +32,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
-from .. import row_exact_gemv
+from .. import m5_gather_qmm, row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from ..moe_verify_gather import pair_order
@@ -418,6 +418,8 @@ class Inkling2Experts(nn.Module):
         e, h, i = args.n_routed_experts, args.hidden_size, args.intermediate_size
         self.w13 = ExpertProj(e, 2 * i, h, w13_spec)
         self.w2 = ExpertProj(e, h, i, w2_spec)
+        self._gcap_f = float(args.mlp_gate_softcap)
+        self._ucap_f = float(args.mlp_up_softcap)
         self._gcap = mx.array(args.mlp_gate_softcap, dtype=mx.float32)
         self._ucap = mx.array(args.mlp_up_softcap, dtype=mx.float32)
 
@@ -432,12 +434,14 @@ class Inkling2Experts(nn.Module):
         inds: mx.array,
         weights: mx.array,
         sorted_rows: bool = False,
+        *,
+        batched: bool = False,
     ):
         """The routed expert outputs [N, K, H] and their FP32 weights [N, K]
         (NVFP4 tensor scale included), before ``moe_sum``. With
         ``sorted_rows`` also the row of each route in the outputs (see
         ``routes``)."""
-        z = self.routes(x, inds, sorted_rows=sorted_rows)
+        z = self.routes(x, inds, sorted_rows=sorted_rows, batched=batched)
         rows = None
         if sorted_rows:
             z, rows = z
@@ -452,6 +456,8 @@ class Inkling2Experts(nn.Module):
         inds: mx.array,
         call: tuple[int, int, int] | None = None,
         sorted_rows: bool = False,
+        *,
+        batched: bool = False,
     ):
         """Unweighted per-route outputs ``[..., k, H]`` (before the w2 post-scale).
 
@@ -471,6 +477,21 @@ class Inkling2Experts(nn.Module):
         # sorted kernel (four pairs per expert). Shared experts are read once.
         call = call or (inds.size, inds.shape[0], self.w13.weight.shape[0])
         size, rows, experts = call
+        if not armed:
+            nax_out = m5_gather_qmm.inkling2_nax_experts(
+                self.w13,
+                self.w2,
+                x,
+                inds,
+                gcap=self._gcap_f,
+                ucap=self._ucap_f,
+                scale_denom=_NVFP4_DENOMINATOR,
+                call=call,
+                batched=batched,
+                sorted_rows=sorted_rows,
+            )
+            if nax_out is not None:
+                return nax_out
         per_pair = size < verify_experts.PAIRS_PER_EXPERT * experts
         fused = (
             (per_pair or (armed and rows <= verify_experts.MAX_ROWS))
@@ -567,7 +588,10 @@ class Inkling2MoE(nn.Module):
         if x32 is not None:
             x32 = x32.reshape(-1, shape[-1])
         inds, w = self.route(flat, x32)
-        out = self.experts.unreduced(flat, inds, w, sorted_rows=sorted_rows)
+        batched = len(shape) >= 3 and shape[0] > 1
+        out = self.experts.unreduced(
+            flat, inds, w, sorted_rows=sorted_rows, batched=batched
+        )
         z, w = out[:2]
         w = w.reshape(*shape[:-1], -1)
         if sorted_rows and out[2] is not None:
@@ -1298,6 +1322,10 @@ class Inkling2Layer(nn.Module):
         if bank is not None:
             _bf16_loop_weights(self)
         compiled = length <= _COMPILED_MAX_TOKENS
+        if compiled and not is_row_exact_armed():
+            m5_gather_qmm.warmup_inkling2_nax(
+                self.mlp.experts, h.dtype, b * length * self.mlp.top_k, batched=b > 1
+            )
         if compiled and length > 1 and is_row_exact_armed():
             pre, post = self._pre_exact, self._post_exact
         elif compiled:

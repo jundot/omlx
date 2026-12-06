@@ -404,6 +404,141 @@ def split_gate_up_swiglu_oai(
     return None if hidden is None else (hidden, idx, inv_order)
 
 
+def _inkling2_nax_eligible(
+    w13, w2, dtype, pairs: int, experts: int, *, batched: bool = False
+) -> bool:
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return False
+    if pairs < 16 or experts <= 0:
+        return False
+    for proj in (w13, w2):
+        w, scales = proj.get("weight"), proj.get("scales")
+        if not isinstance(w, mx.array) or not isinstance(scales, mx.array):
+            return False
+        if not all(hasattr(proj, a) for a in ("group_size", "bits", "mode")):
+            return False
+        if proj.mode not in ("affine", "nvfp4", "mxfp4"):
+            return False
+        if proj.scales_in_kernel(dtype):
+            return False
+    if not batched:
+        # Single-request calls keep MLX's 4 pairs/expert boundary so every
+        # B=1 prompt length and decode step stays bit-identical to stock.
+        return pairs >= 4 * experts
+    # Multi-request verify crossover measured on M5 Ultra (real code tokens):
+    # NAX beats scalar verify_experts from 1.5 pairs/expert on NVFP4 (24 rows
+    # at E=128) and from 1.0 pair/expert on 4-bit affine (16 rows at E=128).
+    if w13.mode == "nvfp4":
+        return pairs * 2 >= 3 * experts
+    return pairs >= experts
+
+
+def warmup_inkling2_nax(
+    experts_mod, dtype, pairs: int, *, batched: bool = False
+) -> None:
+    """Populate the NAX canary cache outside ``mx.compile`` before tracing."""
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return
+    w13 = getattr(experts_mod, "w13", None)
+    w2 = getattr(experts_mod, "w2", None)
+    if w13 is None or w2 is None:
+        return
+    experts = int(w13.weight.shape[0]) if isinstance(w13.get("weight"), mx.array) else 0
+    if not _inkling2_nax_eligible(w13, w2, dtype, pairs, experts, batched=batched):
+        return
+    for proj, is_w13 in ((w13, True), (w2, False)):
+        w = proj.get("weight")
+        if not isinstance(w, mx.array) or w.ndim != 3:
+            continue
+        n = int(w.shape[1])
+        k = int(w.shape[2]) * 32 // int(proj.bits)
+        if n % _nax._BN or k % 32:
+            continue
+        plan = _nax._plan(pairs, int(w.shape[0]), k, n)
+        if plan.sched == _nax._SCHED_DB and (k % 64 or plan.bk != 64):
+            plan = plan._replace(sched=_nax._SCHED_SEG)
+        key = (
+            dtype,
+            proj.mode,
+            int(proj.bits),
+            int(proj.group_size),
+            plan,
+            True,
+            k % plan.bk == 0,
+        )
+        _nax._checked(key, _nax._self_test)
+        if is_w13:
+            consts = (float(experts_mod._gcap_f), float(experts_mod._ucap_f))
+            _nax._checked(key + (_nax._EPI_INKLING, consts), _nax._self_test_act)
+            _nax._checked(
+                key + (_nax._EPI_INKLING, consts, "map"), _nax._self_test_act_map
+            )
+
+
+def inkling2_nax_experts(
+    w13,
+    w2,
+    x: mx.array,
+    indices: mx.array,
+    *,
+    gcap: float,
+    ucap: float,
+    scale_denom: float,
+    call: tuple[int, int, int],
+    batched: bool = False,
+    sorted_rows: bool = False,
+):
+    """Run Inkling 2's routed experts (w13 + softcapped SwiGLU + w2) on M5 NAX.
+
+    Uses ``sort_routes`` + ``sorted_gather_qmm_inkling(..., row_map=...)`` to
+    eliminate the replicated ``x[order // k]`` gather and separate SwiGLU pass,
+    followed by ``sorted_gather_qmm`` for ``w2``. Bit-identical to unfused NAX
+    ``gather_qmm + _softcapped_swiglu``. Returns None when unsupported.
+    """
+    size, _rows, experts = call
+    if not _inkling2_nax_eligible(w13, w2, x.dtype, size, experts, batched=batched):
+        return None
+    x_tok, row_map, idx, inv_order = sort_routes(mx.expand_dims(x, (-2, -3)), indices)
+    idx32 = idx.astype(mx.uint32)
+    rmap32 = row_map.astype(mx.uint32)
+    expert_scale = (
+        (w13.global_scale * (1.0 / scale_denom)).astype(x.dtype)
+        if w13.mode == "nvfp4"
+        else None
+    )
+    act = _nax.sorted_gather_qmm_inkling(
+        x_tok,
+        w13.weight,
+        w13.scales,
+        w13.get("biases"),
+        idx32,
+        group_size=int(w13.group_size),
+        bits=int(w13.bits),
+        mode=w13.mode,
+        gcap=gcap,
+        ucap=ucap,
+        expert_scale=expert_scale,
+        row_map=rmap32,
+    )
+    if act is None:
+        return None
+    z = _nax.sorted_gather_qmm(
+        act,
+        w2.weight,
+        w2.scales,
+        w2.get("biases"),
+        idx32,
+        group_size=int(w2.group_size),
+        bits=int(w2.bits),
+        mode=w2.mode,
+    )
+    if z is None:
+        return None
+    if sorted_rows:
+        return z, inv_order
+    return mx.unflatten(z[inv_order], 0, indices.shape).squeeze(-2)
+
+
 def apply_m5_gather_qmm_workaround() -> bool:
     """Install the reroute wrapper on ``mx.gather_qmm``.
 

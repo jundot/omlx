@@ -431,12 +431,16 @@ struct Fp8Q {
 };
 
 // Gate/up pairing (activation epilogue): weight rows [gate; up] of one
-// expert, half_n rows each. Row r of a paired kBN x BK weight tile loads
-// weight row pair_row(r) past the tile's first gate row: 16-row blocks
-// alternate the gate and the up rows of the same 16 output columns, so the
-// two 16-column fragments of every simdgroup's 32-column block accumulate
-// gate and up of the same output columns in the same lanes.
+// expert, half_n rows each (or interleaved [gate0, up0, ...] when half_n < 0).
+// Row r of a paired kBN x BK weight tile loads weight row pair_row(r) past the
+// tile's first gate row: 16-row blocks alternate the gate and the up rows of
+// the same 16 output columns, so the two 16-column fragments of every
+// simdgroup's 32-column block accumulate gate and up of the same output
+// columns in the same lanes.
 METAL_FUNC int pair_row(const int r, const int half_n) {
+  if (half_n < 0) {
+    return ((((r >> 5) << 4) + (r & 15)) << 1) + ((r >> 4) & 1);
+  }
   return ((r >> 4) & 1) * half_n + ((r >> 5) << 4) + (r & 15);
 }
 
@@ -853,10 +857,15 @@ METAL_FUNC void gather_seg(
   const int w_col = kPair ? y_col / 2 : y_col;
   const int ldy = kPair ? half_n : N;
 
-  const size_t w_row = size_t(expert) * (SPLIT ? half_n : N) + w_col;
+  const size_t w_row =
+      size_t(expert) * (SPLIT ? half_n : N) + (EPI == 4 ? y_col : w_col);
   q.advance(w_row * K_g);
   TileLoader<Q, G, kPair> loader(
-      w + w_row * K_w, K, q, sgid * 32 + lane, SPLIT ? 0 : half_n);
+      w + w_row * K_w,
+      K,
+      q,
+      sgid * 32 + lane,
+      EPI == 4 ? -1 : (SPLIT ? 0 : half_n));
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
   const bool row_live = ALIGN_N || loader.row < tgp_bn;
 
@@ -993,10 +1002,15 @@ METAL_FUNC void gather_db(
   const int half_n = N / 2;
   const int w_col = kPair ? y_col / 2 : y_col;
 
-  const size_t w_row = size_t(expert) * (SPLIT ? half_n : N) + w_col;
+  const size_t w_row =
+      size_t(expert) * (SPLIT ? half_n : N) + (EPI == 4 ? y_col : w_col);
   q.advance(w_row * K_g);
   TileLoader<Q, G, kPair> loader(
-      w + w_row * K_w, K, q, sgid * 32 + lane, SPLIT ? 0 : half_n);
+      w + w_row * K_w,
+      K,
+      q,
+      sgid * 32 + lane,
+      EPI == 4 ? -1 : (SPLIT ? 0 : half_n));
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
 
   const int m0 = kSM * int(sgid / kWN);
@@ -1208,9 +1222,19 @@ namespace omlx_gqmm {
 // EPI == 3 is MiniMax's scaled SwiGLU-OAI, every intermediate in float.
 // Gate and up are scaled per expert and clipped as above.
 // The result is gate * sigmoid(alpha * gate) * (up + beta).
+// EPI == 4 is Inkling 2's interleaved softcapped SwiGLU with optional
+// per-expert post-scale in T (a.limit = T(1) when unscaled):
+//   g = float(g * scale); u = float(u * scale)
+//   out = T(tanh(g / gcap) * gcap * sigmoid(g) * (tanh(u / ucap) * ucap))
 template <typename T, int EPI>
 METAL_FUNC T act(T g, T u, thread const ActArgs<T>& a) {
-  if constexpr (EPI == 3) {
+  if constexpr (EPI == 4) {
+    const float fg = float(Multiply()(g, a.limit));
+    const float fu = float(Multiply()(u, a.limit));
+    const float gc = Multiply()(Tanh()(Divide()(fg, a.alpha)), a.alpha);
+    const float uc = Multiply()(Tanh()(Divide()(fu, a.bound)), a.bound);
+    return static_cast<T>(Multiply()(Multiply()(gc, Sigmoid()(fg)), uc));
+  } else if constexpr (EPI == 3) {
     const float fg = Minimum()(Multiply()(float(g), a.gate_scale), a.bound);
     const float fu = Minimum()(
         Maximum()(Multiply()(float(u), a.up_scale), -a.bound), a.bound);
@@ -1301,18 +1325,23 @@ _FP_SPLIT_INIT = """const bool up_row = omlx_gqmm::loads_up<G>(
     const device uint8_t* w_sel = (const device uint8_t*)(up_row ? wu : w);"""
 
 
-def _act_source(q_type: str, q_init: str, mapped: bool, oai: bool = False) -> str:
+def _act_source(
+    q_type: str, q_init: str, mapped: bool, oai: bool = False, ink: bool = False
+) -> str:
     # Mapped kernels read the sorted rows through the ``rmap`` input; the
     # others pass ``tiles`` as the (unread) row map.
     # ``oai`` selects the split gate/up and SwiGLU-OAI operands.
+    # ``ink`` selects Inkling 2's interleaved softcapped SwiGLU with per-expert scale.
+    if oai:
+        args = "T(0), oai[0], oai[1], oai[2], gsc[desc.y], usc[desc.y]"
+    elif ink:
+        args = "gsc[desc.y], caps[0], caps[1], 0.0f, 0.0f, 0.0f"
+    else:
+        args = "lim[0]"
     return _ACT_SOURCE_TMPL.format(
         q_type=q_type,
         q_init=_FP_SPLIT_INIT if oai else q_init,
-        args=(
-            "T(0), oai[0], oai[1], oai[2], gsc[desc.y], usc[desc.y]"
-            if oai
-            else "lim[0]"
-        ),
+        args=args,
         mapped="true" if mapped else "false",
         split="true" if oai else "false",
         rmap="rmap" if mapped else "tiles",
@@ -1333,6 +1362,10 @@ _FP_ACT_MAP_SOURCE = _act_source(*_FP_Q, mapped=True)
 _FP8_ACT_MAP_SOURCE = _act_source(*_FP8_MM_Q, mapped=True)
 _FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, oai=True)
 _FP_OAI_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, oai=True)
+_AFFINE_INK_SOURCE = _act_source(*_AFFINE_Q, mapped=False, ink=True)
+_AFFINE_INK_MAP_SOURCE = _act_source(*_AFFINE_Q, mapped=True, ink=True)
+_FP_INK_SOURCE = _act_source(*_FP_Q, mapped=False, ink=True)
+_FP_INK_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, ink=True)
 
 _AFFINE_SPLIT_ACT = _ACT_SOURCE_TMPL.format(
     q_type=_AFFINE_Q[0],
@@ -1349,9 +1382,11 @@ _AFFINE_SPLIT_ACT = _ACT_SOURCE_TMPL.format(
 
 # Epilogue kinds (the kernel's EPI): silu(gate) * up, and the clamped form.
 # _EPI_OAI is the scaled SwiGLU-OAI of split gate/up operands.
+# _EPI_INKLING is Inkling 2's interleaved softcapped SwiGLU with per-expert scale.
 _EPI_SWIGLU = 1
 _EPI_CLAMPED = 2
 _EPI_OAI = 3
+_EPI_INKLING = 4
 
 _SCHED_SEG = 0
 _SCHED_DB = 1
@@ -1417,11 +1452,17 @@ def _get_act_kernel(kind: str):
         inputs = ["x", "w", "scales"]
         inputs += {
             "affine_act": ["biases"],
+            "affine_ink": ["biases"],
             "affine_split_act": ["biases", "wu", "su", "bu"],
             "fp_oai": ["wu", "su"],
         }.get(family, [])
         inputs += ["tiles", "tile_count", "params"]
-        inputs += ["oai", "gsc", "usc"] if family == "fp_oai" else ["lim"]
+        if family == "fp_oai":
+            inputs += ["oai", "gsc", "usc"]
+        elif family.endswith("_ink"):
+            inputs += ["caps", "gsc"]
+        else:
+            inputs += ["lim"]
         if mapped:
             inputs.append("rmap")
         source = {
@@ -1429,11 +1470,15 @@ def _get_act_kernel(kind: str):
             "fp_act": _FP_ACT_SOURCE,
             "fp8_act": _FP8_ACT_SOURCE,
             "fp_oai": _FP_OAI_SOURCE,
+            "affine_ink": _AFFINE_INK_SOURCE,
+            "fp_ink": _FP_INK_SOURCE,
             "affine_act_map": _AFFINE_ACT_MAP_SOURCE,
             "affine_split_act_map": _AFFINE_SPLIT_ACT,
             "fp_act_map": _FP_ACT_MAP_SOURCE,
             "fp8_act_map": _FP8_ACT_MAP_SOURCE,
             "fp_oai_map": _FP_OAI_MAP_SOURCE,
+            "affine_ink_map": _AFFINE_INK_MAP_SOURCE,
+            "fp_ink_map": _FP_INK_MAP_SOURCE,
         }[kind]
         name = {
             "affine_act": "omlx_gqmm_affine_swiglu",
@@ -1441,6 +1486,8 @@ def _get_act_kernel(kind: str):
             "fp_act": "omlx_gqmm_mxfp4_swiglu",
             "fp8_act": "omlx_gqmm_mxfp8_swiglu",
             "fp_oai": "omlx_gqmm_fp4_swiglu_oai",
+            "affine_ink": "omlx_gqmm_affine_inkling_swiglu",
+            "fp_ink": "omlx_gqmm_fp4_inkling_swiglu",
         }[family]
         kernel = mx.fast.metal_kernel(
             name=name + ("_map" if mapped else ""),
@@ -1454,8 +1501,10 @@ def _get_act_kernel(kind: str):
 
 
 def _get_kernel(kind: str):
+    """Build (once) the ``scan``, ``affine`` or ``fp`` kernel object (and
+    the ``*_act`` / ``fp_oai`` / ``*_ink`` epilogue variants)."""
     global _header_failed
-    if kind.removesuffix("_map").endswith(("_act", "_oai")):
+    if kind.removesuffix("_map").endswith(("_act", "_oai", "_ink")):
         return _get_act_kernel(kind)
     kernel = _kernels.get(kind)
     if kernel is not None or _header_failed:
@@ -1643,8 +1692,12 @@ def _launch(
     if epi:
         if mode == "affine" and up is not None:
             kind = "affine_split_act"
+        elif epi == _EPI_OAI:
+            kind += "_oai"
+        elif epi == _EPI_INKLING:
+            kind += "_ink"
         else:
-            kind += "_oai" if epi == _EPI_OAI else "_act"
+            kind += "_act"
     if row_map is not None:
         kind += "_map"
     mm = _get_kernel(kind)
@@ -1679,6 +1732,9 @@ def _launch(
     if epi == _EPI_OAI:
         inputs.append(mx.array(limit, dtype=mx.float32))
         inputs += [scale.astype(mx.float32) for scale in expert_scales]
+    elif epi == _EPI_INKLING:
+        inputs.append(mx.array(limit, dtype=mx.float32))
+        inputs.append(expert_scales.astype(x.dtype))
     elif epi:
         # The clip bound converts like the unfused path's Python-float
         # operand of mx.clip (float, then the activation dtype).
@@ -1834,6 +1890,8 @@ def _describe(key: tuple) -> str:
         limit = key[8]
         if key[7] == _EPI_OAI:
             epi = " + scaled SwiGLU-OAI, split gate/up"
+        elif key[7] == _EPI_INKLING:
+            epi = " + Inkling 2 softcapped SwiGLU, interleaved"
         elif limit is None:
             epi = " + silu(gate) * up"
         else:
@@ -1875,6 +1933,22 @@ def _ref_scaled_swiglu_oai(
     return (x_glu * mx.sigmoid(alpha * x_glu) * (x_linear + beta)).astype(dtype)
 
 
+@partial(mx.compile, shapeless=True)
+def _ref_inkling_swiglu(
+    x_gate: mx.array,
+    x_up: mx.array,
+    scale: mx.array,
+    gcap: float,
+    ucap: float,
+):
+    # Inkling 2's _softcapped_swiglu (inkling2/model.py).
+    dtype = x_gate.dtype
+    g = (x_gate * scale).astype(mx.float32)
+    u = (x_up * scale).astype(mx.float32)
+    out = mx.tanh(g / gcap) * gcap * mx.sigmoid(g) * (mx.tanh(u / ucap) * ucap)
+    return out.astype(dtype)
+
+
 def reference_activation(
     x_up: mx.array, x_gate: mx.array, limit: Optional[float] = None
 ) -> mx.array:
@@ -1890,6 +1964,11 @@ def _canary_epilogue(wq, scales, biases, epi, limit):
     fused ``[E, 2 * _BN, K]`` problem: as is, or split into gate and up with
     per-expert scales for the scaled SwiGLU-OAI."""
     kw = dict(epi=epi, limit=limit)
+    if epi == _EPI_INKLING:
+        kw["expert_scales"] = mx.random.uniform(
+            0.5, 2.0, (wq.shape[0],), key=mx.random.key(0x14B)
+        )
+        return (wq, scales, biases), kw
     if epi != _EPI_OAI:
         return (wq, scales, biases), kw
     kw["up"] = (wq[:, _BN:], scales[:, _BN:])
@@ -1927,11 +2006,17 @@ def _self_test_act(key: tuple) -> Optional[bool]:
         gate_up = _launch(x, wq, scales, biases, *tail)
         if out is None or gate_up is None:
             return False
-        x_gate, x_up = mx.split(gate_up, 2, axis=-1)
-        if epi == _EPI_OAI:
+        if epi == _EPI_INKLING:
+            scale = kw["expert_scales"].astype(dtype)[idx][:, None, None]
+            ref = _ref_inkling_swiglu(
+                gate_up[..., 0::2], gate_up[..., 1::2], scale, *limit
+            )
+        elif epi == _EPI_OAI:
+            x_gate, x_up = mx.split(gate_up, 2, axis=-1)
             gate_scale, up_scale = (s[idx][:, None, None] for s in kw["expert_scales"])
             ref = _ref_scaled_swiglu_oai(x_up, x_gate, up_scale, gate_scale, *limit)
         else:
+            x_gate, x_up = mx.split(gate_up, 2, axis=-1)
             ref = reference_activation(x_up, x_gate, limit)
         ok = _bits_equal(out, ref)
     except Exception as e:  # noqa: BLE001
@@ -2346,4 +2431,76 @@ def split_affine_swiglu(x, gate, up, indices, row_map, limit, *, bits, group_siz
         limit=limit,
         row_map=row_map,
         up=up,
+    )
+
+
+def sorted_gather_qmm_inkling(
+    x: mx.array,
+    w: mx.array,
+    scales: mx.array,
+    biases: Optional[mx.array],
+    indices: mx.array,
+    *,
+    group_size: int,
+    bits: int,
+    mode: str,
+    gcap: float,
+    ucap: float,
+    expert_scale: Optional[mx.array] = None,
+    stream=None,
+    plan: Optional[Plan] = None,
+    verify: bool = True,
+    row_map: Optional[mx.array] = None,
+) -> Optional[mx.array]:
+    """Inkling 2's interleaved w13 projection + softcapped SwiGLU in one NAX kernel.
+
+    ``w`` holds interleaved ``[gate0, up0, gate1, up1, ...]`` rows ``[E, 2 * n, K]``.
+    ``expert_scale`` is an optional per-expert ``[E]`` post-scale in ``x.dtype``
+    (NVFP4 tensor scale); None uses 1.0 (affine layers). With ``row_map``, reads
+    token rows in place without materialising ``x[row_map]``.
+    """
+    if mode not in ("affine", "nvfp4", "mxfp4") or not supports(
+        x, w, scales, biases, indices, group_size, bits, mode, row_map
+    ):
+        return None
+    M, K = int(indices.shape[0]), int(x.shape[2])
+    E, N = int(w.shape[0]), int(w.shape[1])
+    if N % _BN:
+        return None
+    consts = (float(gcap), float(ucap))
+    if not all(math.isfinite(c) and c > 0.0 for c in consts):
+        return None
+    if expert_scale is None:
+        expert_scale = mx.ones((E,), dtype=x.dtype)
+    elif expert_scale.shape != (E,):
+        return None
+    if plan is None:
+        plan = _plan(M, E, K, N)
+    if plan.sched == _SCHED_DB and (K % 64 or plan.bk != 64):
+        plan = plan._replace(sched=_SCHED_SEG)
+    if verify:
+        key = (x.dtype, mode, bits, group_size, plan, True, K % plan.bk == 0)
+        if not _checked(key, _self_test) or not _checked(
+            key + (_EPI_INKLING, consts), _self_test_act
+        ):
+            return None
+        if row_map is not None and not _checked(
+            key + (_EPI_INKLING, consts, "map"), _self_test_act_map
+        ):
+            return None
+    return _launch(
+        x,
+        w,
+        scales,
+        biases,
+        indices,
+        group_size,
+        bits,
+        mode,
+        plan,
+        stream,
+        epi=_EPI_INKLING,
+        limit=consts,
+        row_map=row_map,
+        expert_scales=expert_scale,
     )
