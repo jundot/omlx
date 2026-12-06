@@ -848,6 +848,9 @@ def universal_quant_predicate(
     if "shared_expert_gate" in path and "gate_proj" not in path:
         return {"bits": 8, "group_size": 64, "mode": "affine"}
 
+    if _is_qwen4_exp_config(config) and "hyper_connection" in path:
+        return {"bits": 8, "group_size": 64, "mode": "affine"}
+
     # Shared experts run for every token and must keep their precision floor
     # even when the byte-budgeted plan is active. Keeping this before the
     # budget-plan fast path also lets native MXFP8 shared weights be recognized
