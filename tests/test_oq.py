@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from safetensors.numpy import save_file as np_save
 
 try:
     import mlx.core as mx
@@ -5715,8 +5716,6 @@ class TestQuantizeOqStreamingPassthroughDtypes:
             )
 
     def test_unindexed_safetensors_file_is_not_read_as_a_shard(self, tmp_path):
-        from safetensors.numpy import save_file as np_save
-
         src = tmp_path / "src"
         src.mkdir()
         hidden = 64
