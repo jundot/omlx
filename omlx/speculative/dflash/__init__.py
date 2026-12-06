@@ -175,7 +175,12 @@ def match_target_dtype(model: nn.Module, target_model: Any) -> int:
     narrower mantissa than the target produced them. Parameters that do not
     fit fp16 leave the drafter unchanged. Returns the number of cast arrays.
     """
-    if _target_float_dtype(target_model) != mx.float16:
+    target_dtype = _target_float_dtype(target_model)
+    # A None here — a target whose embedding exposes no floating tensor, an
+    # MXFP4 QuantizedEmbedding with uint8 scales, for example — must not be
+    # compared with mx.float16: mx.Dtype.__ne__(None) raises TypeError and
+    # the drafter load aborts behind the fail-soft toggle handler.
+    if target_dtype is None or target_dtype != mx.float16:
         return 0
     params = [
         p for _, p in tree_flatten(model.parameters()) if p.dtype == mx.bfloat16
