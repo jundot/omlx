@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+1# SPDX-License-Identifier: Apache-2.0
 """Benchmark: sequential vs batched grammar bitmask filling.
 
 Compares three approaches for filling bitmasks across a batch of
