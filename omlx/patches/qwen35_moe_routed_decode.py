@@ -88,6 +88,7 @@ import numpy as np
 
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
+from .qwen35_moe_dedup_nax import moe_dedup_nax_verify
 from .moe_verify_gather import _HEADER as _QMV_HEADER
 from .qwen35_moe_router import (
     TOPK_HEADER,
@@ -1297,6 +1298,10 @@ def _ensure_verify_window_patch(cls) -> None:
     def verify_window(self, feed_forward, x):
         armed = is_row_exact_armed() or is_verify_armed()
         if armed and isinstance(feed_forward, cls):
+            if not is_row_exact_armed():
+                y = moe_dedup_nax_verify(feed_forward, x)
+                if y is not None:
+                    return y
             y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
@@ -1329,8 +1334,10 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
         global _DISABLED, _PROVEN
         plan = routed_decode_plan(self, x)
         if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
-            # Batched one-token decode: every row runs the one-token
-            # arithmetic of its own stream in the window launches.
+            # Batched one-token decode: prefer NAX expert-dedup for 5..16 rows.
+            y = moe_dedup_nax_verify(self, x)
+            if y is not None:
+                return y
             y = routed_verify_window(self, x)
             if y is not None:
                 return y.reshape(x.shape)
