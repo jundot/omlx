@@ -5561,11 +5561,31 @@ class Qwen4ExpModel(nn.Module):
         )
         hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
         if cache is None:
-            cache = [None] * len(self.layers)
+            if self._loop_schedule is not None:
+                cache = [None] * len(self._loop_schedule)
+            else:
+                cache = [None] * len(self.layers)
 
-        fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[self.fa_idx])
+        # fa_idx/ssm_idx name the first QSA/GDN layer. With a loop schedule the
+        # cache is visit-ordered, so resolve the first visit of each kind.
+        if self._loop_schedule is not None:
+            fa_visit = next(
+                (v for v, (idx, _) in enumerate(self._loop_schedule)
+                 if not self.layers[idx].is_linear),
+                self.fa_idx,
+            )
+            ssm_visit = next(
+                (v for v, (idx, _) in enumerate(self._loop_schedule)
+                 if self.layers[idx].is_linear),
+                self.ssm_idx,
+            )
+        else:
+            fa_visit = self.fa_idx
+            ssm_visit = self.ssm_idx
+
+        fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[fa_visit])
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(
-            hidden_states, cache[self.ssm_idx]
+            hidden_states, cache[ssm_visit]
         )
         if mask is not None and isinstance(mask, mx.array) and mask.ndim == 2:
             ssm_mask = mask
@@ -5598,12 +5618,14 @@ class Qwen4ExpModel(nn.Module):
             # Looped recurrent-depth: iterate over the layer schedule (visits).
             # Each visit maps to (layer_idx, pass_idx). The bridge applies
             # cross-pass mixing at core boundaries and mixer layers.
+            # Cache is visit-aware: one entry per visit (make_cache builds it
+            # in schedule order).
             loop_bridge = self._loop_bridge
             prelude_output = None  # hidden state at core_start of pass 0
             prev_pass_state = None  # hidden state from the previous pass
             for visit_idx, (layer_idx, pass_idx) in enumerate(self._loop_schedule):
                 layer = self.layers[layer_idx]
-                layer_cache = cache[layer_idx] if layer_idx < len(cache) else None
+                layer_cache = cache[visit_idx] if visit_idx < len(cache) else None
                 layer_mask = ssm_mask if layer.is_linear else fa_mask
 
                 # At the start of each pass after the first, blend the previous
@@ -6043,11 +6065,24 @@ class LanguageModel(Qwen3_5LanguageModel):
 
     def make_cache(self):
         caches = []
-        for layer in self.layers:
-            if layer.is_linear:
-                caches.append(ArraysCache(size=4 if "ple" in layer else 2))
-            else:
-                caches.append(QSAKVCache())
+        if self.model._loop_schedule is not None:
+            # Looped: every layer visit gets its own cache entry.
+            # GDN layers need ArraysCache (conv + recurrent state),
+            # QSA layers need QSAKVCache. The bridge manages per-pass
+            # state externally; the cache holds one entry per visit.
+            for layer_idx, _pass_idx in self.model._loop_schedule:
+                layer = self.layers[layer_idx]
+                if layer.is_linear:
+                    caches.append(ArraysCache(size=4 if "ple" in layer else 2))
+                else:
+                    caches.append(QSAKVCache())
+        else:
+            # Stock: one cache entry per layer.
+            for layer in self.layers:
+                if layer.is_linear:
+                    caches.append(ArraysCache(size=4 if "ple" in layer else 2))
+                else:
+                    caches.append(QSAKVCache())
         return caches
 
     @staticmethod
