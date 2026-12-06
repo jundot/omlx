@@ -219,7 +219,7 @@ class Model(Qwen3_5Model):
         if path.startswith("mtp."):
             rest = path[len("mtp.") :]
             aliases.extend(prefix + rest for prefix in _MTP_QUANT_PREFIXES)
-        if path in self._renamed_module_paths:
+        if path in getattr(self, "_renamed_module_paths", ()):
             source = path.replace("block_inject_weight", "input_mix_weight_down")
             source = source.replace(".ngram_embedding.shards.", ".ngram_embedding.")
             for candidate in (source, source.removeprefix("language_model.")):
