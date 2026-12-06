@@ -2273,6 +2273,24 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
 
         chat = _ChatBenchmark.for_engine(engine, request.context_profile)
+        drafter = None
+        unattached = []
+        if chat is None:
+            drafters = {
+                "dflash": getattr(engine, "dflash_drafter", None),
+                "vlm_mtp": getattr(engine, "vlm_mtp_drafter", None),
+            }
+            drafter = drafters["dflash"] or drafters["vlm_mtp"]
+            detached = {key for key, value in drafters.items() if value is None}
+            unattached = [flag for flag in run.feature_flags if flag["key"] in detached]
+            run.feature_flags = [
+                flag for flag in run.feature_flags if flag["key"] not in detached
+            ]
+            run.experimental_features = [
+                feature
+                for feature in run.experimental_features
+                if feature not in detached
+            ]
 
         # Generate prompts for all needed lengths
         tokenizer = engine.tokenizer
@@ -2446,6 +2464,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             getattr(effective_scheduler, "max_num_batched_tokens", None),
         )
         del runtime_scheduler
+        await _send_event(
+            run,
+            {
+                "type": "features",
+                "features": run.feature_flags,
+                "drafter": (
+                    os.path.basename(drafter.source_path.rstrip("/"))
+                    if drafter is not None
+                    else None
+                ),
+                "unattached": [flag["label"] for flag in unattached],
+            },
+        )
 
         for pp_len in single_prompt_lengths:
             current_test += 1

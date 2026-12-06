@@ -89,7 +89,7 @@ float32 with the per-expert gate and up scales.
 
 Supported: ``transpose=True``, rhs-indices only, ``x`` of shape
 ``[M, 1, K]`` with a flat sorted ``uint32`` index of length ``M``, bf16/fp16
-activations, N a multiple of 32, affine 4/8-bit with group 32/64/128
+activations, N a multiple of 32, affine 4/5/6/8-bit with group 32/64/128
 (scales and biases in the activation dtype), MXFP4 and MXFP8 (group 32) and
 NVFP4 (group 16, no global scale); the epilogue additionally needs
 ``2 * n % 64 == 0``, the row map a uint32 ``[M]`` map and fewer than 2**32
@@ -2021,7 +2021,7 @@ def supports(
         return False
     k = int(x.shape[2])
     if mode == "affine":
-        if bits not in (4, 5, 8) and not (allow_low_bit_affine and bits in (2, 3)):
+        if bits not in (4, 5, 6, 8) and not (allow_low_bit_affine and bits in (2, 3)):
             return False
         if group_size not in (32, 64, 128):
             return False

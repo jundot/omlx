@@ -1910,7 +1910,7 @@ def test_qwen4_batch_decode_uses_verify_out_proj_shape(qwen4_verify, monkeypatch
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("rows", [2, 5, 8, 16])
+@pytest.mark.parametrize("rows", [2, 5, 8, 16, 24, 32, 64])
 def test_qwen4_batched_decode_step_equals_one_row_steps(rows):
     """Each row of the batched step launch (outputs, next conv and recurrent
     states) equals the B1 decode step on that row's inputs and states."""
@@ -2536,3 +2536,37 @@ def test_qwen4_verify_plan_selects_8bit_tiles_and_matches_serial(qwen4_verify):
         assert _close(expected[t], got[:, t], 2e-2), t
     assert _close(serial[0], cache[0], 2e-2) and _close(serial[1], cache[1], 1e-3)
     transaction.abort()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [24, 32, 64])
+def test_qwen4_batched_decode_engages_above_16_rows(monkeypatch, qwen4_verify, rows):
+    from mlx_vlm.models.cache import ArraysCache
+
+    module = _real_qwen4_decode_module(((4, 64),) * 4, 41, mx.bfloat16, 2048, 32)
+    mx.random.seed(rows)
+    inputs = (mx.random.normal((rows, 1, 2048)) * 0.3).astype(mx.bfloat16)
+    conv_state = (mx.random.normal((rows, 3, module.conv_dim)) * 0.3).astype(mx.bfloat16)
+    recurrent_state = mx.random.normal((rows, 32, DV, DK)) * 0.05
+    cache = ArraysCache(size=2)
+    cache[0], cache[1] = conv_state, recurrent_state
+    engaged = []
+    launch = prework_mod.qwen4_batch_decode_step_fused
+
+    def counted(*args):
+        engaged.append(args[0].shape[0])
+        return launch(*args)
+
+    monkeypatch.setattr(prework_mod, "qwen4_batch_decode_step_fused", counted)
+    out = module(inputs, cache=cache)
+    mx.eval(out, cache[0], cache[1])
+    assert engaged == [rows]
+    assert out.shape == (rows, 1, 2048)
+
+    over = prework_mod._QWEN4_BATCH_DECODE_MAX_ROWS + 1
+    assert not prework_mod._qwen4_batch_decode_state_eligible(
+        module,
+        mx.zeros((over, 1, 2048), dtype=mx.bfloat16),
+        cache,
+        mx.bfloat16,
+    )

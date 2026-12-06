@@ -1807,6 +1807,7 @@
   "bench.confirm.body.context": "Тест контекста выгружает все загруженные модели, прерывает текущие запросы и записывает измеренное значение в настройку окна контекста модели.",
   "bench.progress.starting": "Запуск бенчмарка...",
   "bench.results.single.section_label": "Результаты одиночного запроса",
+  "bench.results.drafter_not_attached": "{features} включён в настройках, но драфтер не подключён. Этот запуск измеряет без него.",
   "bench.results.single.test": "Тест",
   "bench.results.single.ttft": "TTFT (мс)",
   "bench.results.single.tpot": "TPOT (мс/ток)",

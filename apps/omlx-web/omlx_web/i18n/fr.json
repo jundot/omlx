@@ -1807,6 +1807,7 @@
   "bench.confirm.body.context": "Le test de contexte décharge tous les modèles résidents, interrompt les requêtes en cours et applique la valeur mesurée à la fenêtre de contexte du modèle.",
   "bench.progress.starting": "Démarrage du benchmark...",
   "bench.results.single.section_label": "Résultats de requête unique",
+  "bench.results.drafter_not_attached": "{features} est activé dans les réglages, mais aucun drafter n'est attaché. Cette exécution mesure sans lui.",
   "bench.results.single.test": "Test",
   "bench.results.single.ttft": "TTFT (ms)",
   "bench.results.single.tpot": "TPOT (ms/tok)",

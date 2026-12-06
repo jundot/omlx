@@ -52,6 +52,7 @@ from ..qwen3_5.language import (
 from ..qwen3_5 import language as q35_language
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
+from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
     _portable_indexer_head_scores,
     batched_causal_block_selection,
@@ -2708,6 +2709,26 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output, keys, values, cache, position_ids, None, None
         )
+
+        output = batched_rows_attention(
+            index_queries,
+            pooled,
+            queries,
+            keys,
+            values,
+            paddings,
+            cache.index_offset,
+            compress_ratio=ratio,
+            block_topk=indexer.block_topk,
+            scale=self.scale,
+        )
+        if output is not None:
+            output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
+            return (
+                _target_verify_linear(self.o_proj, output)
+                if target_verify
+                else self.o_proj(output)
+            )
 
         # Each query sees its row's tokens up to itself.
         width = cache.index_offset

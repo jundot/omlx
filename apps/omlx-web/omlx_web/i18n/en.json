@@ -1807,6 +1807,7 @@
   "bench.confirm.body.context": "The context benchmark unloads every resident model, interrupts in-flight requests, and writes the measured value into the model's Context Window.",
   "bench.progress.starting": "Starting benchmark...",
   "bench.results.single.section_label": "Single Request Results",
+  "bench.results.drafter_not_attached": "{features} is on in settings, but no drafter attached. This run measures without it.",
   "bench.results.single.test": "Test",
   "bench.results.single.ttft": "TTFT (ms)",
   "bench.results.single.tpot": "TPOT (ms/tok)",

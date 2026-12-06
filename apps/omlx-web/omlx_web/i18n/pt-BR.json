@@ -1807,6 +1807,7 @@
   "bench.confirm.body.context": "O teste de contexto descarrega todos os modelos residentes, interrompe as requisições em andamento e aplica o valor medido à janela de contexto do modelo.",
   "bench.progress.starting": "Iniciando benchmark...",
   "bench.results.single.section_label": "Resultados de Requisição Única",
+  "bench.results.drafter_not_attached": "{features} está ativado nas configurações, mas nenhum drafter foi carregado. Esta execução mede sem ele.",
   "bench.results.single.test": "Teste",
   "bench.results.single.ttft": "TTFT (ms)",
   "bench.results.single.tpot": "TPOT (ms/tok)",
