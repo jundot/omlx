@@ -13,6 +13,7 @@ from omlx.cluster.planner import (
     NodeBudget,
     PipelineAssignment,
     PlanningError,
+    _tensor_parallel_divisors,
     apply_pipeline_assignment,
     inspect_safetensors_layout,
     install_unequal_pipeline_plan,
@@ -683,6 +684,19 @@ def test_nemotron_h_quant_group_divisors_cap_tp_degree():
     assert 29 not in divisors, divisors  # routed fc2 handled by the uneven path
     assert all(v % 2 == 0 for v in divisors)  # TP=2 stays viable
     assert not all(v % 4 == 0 for v in divisors)  # TP=4 rejected (58 % 4 != 0)
+
+
+def test_kimi_k31_tensor_degree_divides_the_kda_heads():
+    config = {
+        "model_type": "kimi_k31",
+        "text_config": {
+            "num_attention_heads": 96,
+            "num_key_value_heads": 96,
+            "linear_attn_config": {"num_heads": 64},
+        },
+    }
+
+    assert set(_tensor_parallel_divisors(config)) == {96, 64}
 
 
 def test_nemotron_h_divisors_omit_quant_groups_when_unquantized():
