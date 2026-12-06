@@ -1376,8 +1376,7 @@ class ProcessMemoryEnforcer:
         running and so cannot recover a busy server from hard pressure.
 
         Fires before destructive hard-pressure enforcement when the MLX buffer
-        pool alone holds a meaningful amount or ``relieves`` says clearing it
-        brings usage under the hard watermark, or after a hot-cache shrink just
+        pool alone holds a meaningful amount, or after a hot-cache shrink just
         freed references so those newly pooled buffers can return to the OS.
         """
         # A non-numeric reading (e.g. a wholesale-mocked mx in unit tests)
@@ -1767,15 +1766,14 @@ class ProcessMemoryEnforcer:
             self._pressure_reclaim_grace_polls = 0
             return
 
-        # Read before the usage: an engine thread can clear the pool at any
-        # time, and a clear between the two reads only lowers the usage.
-        pool = self._pool_bytes()
         current = self._current_usage_bytes()
         soft = int(ceiling * self._soft_threshold)
         hard = int(ceiling * self._hard_threshold)
         # Reclaim decoded CPU images before pausing admission or evicting
         # models. Request-owned references may remain, so remeasure usage.
+        pool = 0
         if current >= soft:
+            pool = self._pool_bytes()
             dropped_images = await asyncio.to_thread(clear_image_decode_cache)
             if dropped_images:
                 pool = self._pool_bytes()

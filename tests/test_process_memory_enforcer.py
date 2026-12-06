@@ -3304,8 +3304,6 @@ class TestPressureReclaimGrace:
     async def test_pool_below_floor_that_covers_the_overage_defers_abort(
         self, enforcer
     ):
-        """A pool under the floor is still drained first when clearing it
-        alone brings usage back under the hard watermark."""
         gb = 1024**3
         engine = self._busy_setup(enforcer)
         with (
@@ -3330,8 +3328,6 @@ class TestPressureReclaimGrace:
     async def test_pool_cleared_after_the_usage_reading_does_not_abort(
         self, mock_engine_pool
     ):
-        """An engine thread can return the pool to the OS while the enforcer
-        awaits the image-cache reclaim; the usage read before it counted it."""
         gb = 1024**3
         enforcer = _make_enforcer(
             mock_engine_pool, ceiling=10 * gb, soft_threshold=0.85, hard_threshold=0.95
