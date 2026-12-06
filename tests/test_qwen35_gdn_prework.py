@@ -1776,7 +1776,6 @@ def test_qwen4_verify_plan_selects_8bit_tiles_and_matches_serial(qwen4_verify):
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("rows", [24, 32, 64])
 def test_qwen4_batched_decode_engages_above_16_rows(monkeypatch, qwen4_verify, rows):
-    """Batched decode engages the fused step up to 64 rows and falls back past it."""
     from mlx_vlm.models.cache import ArraysCache
 
     module = _real_qwen4_decode_module(((4, 64),) * 4, 41, mx.bfloat16, 2048, 32)
