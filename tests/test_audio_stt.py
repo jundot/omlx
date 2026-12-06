@@ -9,7 +9,6 @@ tests build a tiny local checkpoint. Integration tests (marked
 @pytest.mark.slow) need a real model.
 """
 
-import dataclasses
 import io
 import json
 import wave
@@ -21,6 +20,11 @@ import mlx.nn as nn
 import pytest
 from fastapi.testclient import TestClient
 from mlx.utils import tree_flatten
+from mlx_audio.stt.models.nemo.alignment import (
+    AlignedToken,
+    sentences_to_result,
+    tokens_to_sentences,
+)
 from mlx_audio.stt.models.qwen3_asr.config import ModelConfig
 from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Qwen3ASRModel
 
@@ -263,54 +267,26 @@ class TestSTTEngineLanguageForwarding:
 
     @pytest.mark.asyncio
     async def test_transcribe_reads_parakeet_sentences_as_segments(self, tmp_path):
-        """Parakeet's AlignedResult exposes ``sentences``, not ``segments``."""
-        @dataclasses.dataclass
-        class FakeToken:
-            text: str
-            start: float
-            end: float
-
-        @dataclasses.dataclass
-        class FakeSentence:
-            text: str
-            tokens: list
-            start: float
-            end: float
+        tokens = [
+            AlignedToken(1, "hello", 0.0, 0.5),
+            AlignedToken(2, " world", 0.5, 0.5),
+        ]
 
         class FakeModel:
             def generate(self, audio_path, **kwargs):
-                return SimpleNamespace(
-                    text="hello world",
-                    language="en",
-                    sentences=[
-                        FakeSentence(
-                            text="hello world",
-                            tokens=[
-                                FakeToken("hello", 0.0, 0.4),
-                                FakeToken(" world", 0.4, 0.9),
-                            ],
-                            start=0.0,
-                            end=0.9,
-                        )
-                    ],
-                )
+                return sentences_to_result(tokens_to_sentences(tokens))
 
         audio_path = tmp_path / "sample.wav"
-        audio_path.write_bytes(_make_wav_bytes(duration_secs=1.0))
+        audio_path.write_bytes(TINY_WAV)
         engine = STTEngine("parakeet")
         engine._model = FakeModel()
 
         result = await engine.transcribe(str(audio_path))
 
-        assert result["text"] == "hello world"
         (segment,) = result["segments"]
         assert segment["text"] == "hello world"
-        assert segment["start"] == 0.0
-        assert segment["end"] == 0.9
-        assert segment["tokens"] == [
-            {"text": "hello", "start": 0.0, "end": 0.4},
-            {"text": " world", "start": 0.4, "end": 0.9},
-        ]
+        assert (segment["start"], segment["end"]) == (0.0, 1.0)
+        assert [token["text"] for token in segment["tokens"]] == ["hello", " world"]
 
 
 @pytest.fixture

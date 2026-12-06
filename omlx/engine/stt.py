@@ -878,7 +878,6 @@ class STTEngine(BaseNonStreamingEngine):
                 if raw_lang is None:
                     raw_lang = language
 
-                # Parakeet exposes its aligned sentences, not a segments list.
                 raw_segs = getattr(result, "segments", None) or getattr(
                     result, "sentences", None
                 )
