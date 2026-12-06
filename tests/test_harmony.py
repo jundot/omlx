@@ -355,7 +355,6 @@ class TestParseToolCallsFromTokens:
         assert isinstance(tool_calls, list)
 
     def test_extracts_first_message_tool_call_with_recipient(self, encoding):
-        """A tool call with no preceding analysis keeps its functions.* recipient."""
         tokens = encoding.encode(
             "<|channel|>commentary to=functions.centerMap <|constrain|>json"
             '<|message|>{"lat":41.9786,"lon":-87.9048}<|call|>',
