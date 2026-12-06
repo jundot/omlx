@@ -32,6 +32,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from ...prefill.packed import packed_batch_of
 from .. import row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
@@ -831,11 +832,7 @@ class Inkling2Attention(nn.Module):
         sidecar = getattr(self, "lora_" + name, None)
         return base if sidecar is None else sidecar(x, base)
 
-    def project(self, xq, xk, xv, ks, vs, tau):
-        """Projections, short convs and clips. Returns head-major q/k/v, the
-        relative bias [B, L, H, R], gate, sink and the next conv states."""
-        b, length, _ = xq.shape
-        dkv = self.dkv
+    def _project_linear(self, xq, xk, xv):
         if self.sliding:
             if xk is None:
                 q, k, v, r, gate, sink = mx.split(
@@ -844,7 +841,8 @@ class Inkling2Attention(nn.Module):
                 q = self._lora("q_proj", xq, q)
                 k = self._lora("k_proj", xq, k)
                 v = self._lora("v_proj", xq, v)
-            elif type(self.in_proj) in (nn.Linear, nn.QuantizedLinear):
+                return q, k, v, r, gate, sink
+            if type(self.in_proj) in (nn.Linear, nn.QuantizedLinear):
                 # Looped passes give q, k and v their own inputs; project only
                 # the row slices of ``in_proj`` that each input uses.
                 c0, c1, c2 = self._cuts[:3]
@@ -853,41 +851,24 @@ class Inkling2Attention(nn.Module):
                 v = self._lora("v_proj", xv, _project_slice(self.in_proj, xv, c1, c2))
                 tail = _project_slice(self.in_proj, xq, c2, None)
                 r, gate, sink = mx.split(tail, self._tail_cuts, axis=-1)
-            else:
-                # Wrapped projections (e.g. LoRALinear) fall back to the full
-                # stacked call so the wrapper's forward is preserved.
-                pq, pk, pv = mx.split(
-                    self.in_proj(mx.concatenate([xq, xk, xv], axis=0)), 3, axis=0
-                )
-                q, _, _, r, gate, sink = mx.split(pq, self._cuts, axis=-1)
-                k = pk[..., self._cuts[0] : self._cuts[1]]
-                v = pv[..., self._cuts[1] : self._cuts[2]]
-            k, ks = kernels.short_conv(k, self.k_conv, ks, self._sconv_scale)
-            v, vs = kernels.short_conv(
-                v, self.v_conv, vs, self._sconv_scale, out_dtype=mx.float32
+                return q, k, v, r, gate, sink
+            # Wrapped projections (e.g. LoRALinear) fall back to the full
+            # stacked call so the wrapper's forward is preserved.
+            pq, pk, pv = mx.split(
+                self.in_proj(mx.concatenate([xq, xk, xv], axis=0)), 3, axis=0
             )
-        else:
-            q, r, gate, sink = mx.split(_linear(self.q_proj, xq), self._cuts, axis=-1)
-            kp = _linear(self.k_proj, xk)
-            vp = _linear(self.v_proj, xv)
-            q = self._lora("q_proj", xq, q)
-            k, ks = kernels.dynamic_conv(
-                self._lora("k_proj", xk, kp[..., :dkv]),
-                kp[..., dkv:],
-                self.k_static,
-                ks,
-                self.n_kv,
-                self._dconv_scale,
-            )
-            v, vs = kernels.dynamic_conv(
-                self._lora("v_proj", xv, vp[..., :dkv]),
-                vp[..., dkv:],
-                self.v_static,
-                vs,
-                self.n_kv,
-                self._dconv_scale,
-                out_dtype=mx.float32,
-            )
+            q, _, _, r, gate, sink = mx.split(pq, self._cuts, axis=-1)
+            k = pk[..., self._cuts[0] : self._cuts[1]]
+            v = pv[..., self._cuts[1] : self._cuts[2]]
+            return q, k, v, r, gate, sink
+        q, r, gate, sink = mx.split(_linear(self.q_proj, xq), self._cuts, axis=-1)
+        kp = _linear(self.k_proj, xk)
+        vp = _linear(self.v_proj, xv)
+        q = self._lora("q_proj", xq, q)
+        return q, kp, vp, r, gate, sink
+
+    def _finish_project(self, q, k, v, r, gate, sink, ks, vs, tau, dtype):
+        b, length, _ = q.shape
         fused = kernels.qkv_post(
             q,
             k,
@@ -914,7 +895,7 @@ class Inkling2Attention(nn.Module):
         )
         # The convs hand v over in FP32 (rounded to the activation dtype first).
         v = _unit_rms(v.reshape(b, length, self.n_kv, self.head_dim))
-        v = v.astype(xq.dtype)
+        v = v.astype(dtype)
         r = _l2_clip(
             r.reshape(b, length, self.n_heads, self.d_rel), self.r_scale, self._r_clip
         )
@@ -922,6 +903,147 @@ class Inkling2Attention(nn.Module):
             q = (q.astype(mx.float32) * tau).astype(q.dtype)
             r = (r.astype(mx.float32) * tau).astype(r.dtype)
         return self._head_major(q, k, v, r, gate, sink, ks, vs)
+
+    def project(self, xq, xk, xv, ks, vs, tau):
+        """Projections, short convs and clips. Returns head-major q/k/v, the
+        relative bias [B, L, H, R], gate, sink and the next conv states."""
+        dkv = self.dkv
+        q, k_in, v_in, r, gate, sink = self._project_linear(xq, xk, xv)
+        if self.sliding:
+            k, ks = kernels.short_conv(k_in, self.k_conv, ks, self._sconv_scale)
+            v, vs = kernels.short_conv(
+                v_in, self.v_conv, vs, self._sconv_scale, out_dtype=mx.float32
+            )
+        else:
+            k, ks = kernels.dynamic_conv(
+                self._lora("k_proj", xk, k_in[..., :dkv]),
+                k_in[..., dkv:],
+                self.k_static,
+                ks,
+                self.n_kv,
+                self._dconv_scale,
+            )
+            v, vs = kernels.dynamic_conv(
+                self._lora("v_proj", xv, v_in[..., :dkv]),
+                v_in[..., dkv:],
+                self.v_static,
+                vs,
+                self.n_kv,
+                self._dconv_scale,
+                out_dtype=mx.float32,
+            )
+        return self._finish_project(q, k, v, r, gate, sink, ks, vs, tau, xq.dtype)
+
+    def _project_linear_packed(self, xq, xk, xv, spans):
+        # MLX quantized_matmul switches split-K by (M, N) on wide GPUs (M5 Ultra):
+        # narrow projections (k/v slices of width 256 up to M=512, and q/k/v/tail
+        # of width <=2048 below M=256) run per row when any row falls below the
+        # threshold so every packed row matches its single-row projection bit for bit.
+        min_row = min(e - b for b, e in spans)
+        if self.sliding:
+            if xk is None:
+                q, k, v, r, gate, sink = mx.split(
+                    _linear(self.in_proj, xq), self._cuts, axis=-1
+                )
+                q = self._lora("q_proj", xq, q)
+                k = self._lora("k_proj", xq, k)
+                v = self._lora("v_proj", xq, v)
+                return q, k, v, r, gate, sink
+            if type(self.in_proj) in (nn.Linear, nn.QuantizedLinear):
+                c0, c1, c2 = self._cuts[:3]
+                if min_row >= 256:
+                    q = _project_slice(self.in_proj, xq, 0, c0)
+                    tail = _project_slice(self.in_proj, xq, c2, None)
+                else:
+                    q = mx.concatenate(
+                        [_project_slice(self.in_proj, xq[:, b:e], 0, c0) for b, e in spans],
+                        axis=1,
+                    )
+                    tail = mx.concatenate(
+                        [_project_slice(self.in_proj, xq[:, b:e], c2, None) for b, e in spans],
+                        axis=1,
+                    )
+                if min_row > 512:
+                    k = _project_slice(self.in_proj, xk, c0, c1)
+                    v = _project_slice(self.in_proj, xv, c1, c2)
+                else:
+                    k = mx.concatenate(
+                        [_project_slice(self.in_proj, xk[:, b:e], c0, c1) for b, e in spans],
+                        axis=1,
+                    )
+                    v = mx.concatenate(
+                        [_project_slice(self.in_proj, xv[:, b:e], c1, c2) for b, e in spans],
+                        axis=1,
+                    )
+                q = self._lora("q_proj", xq, q)
+                k = self._lora("k_proj", xk, k)
+                v = self._lora("v_proj", xv, v)
+                r, gate, sink = mx.split(tail, self._tail_cuts, axis=-1)
+                return q, k, v, r, gate, sink
+            return self._project_linear(xq, xk, xv)
+        q, r, gate, sink = mx.split(_linear(self.q_proj, xq), self._cuts, axis=-1)
+        q = self._lora("q_proj", xq, q)
+        if min_row >= 256:
+            kp = _linear(self.k_proj, xk)
+            vp = _linear(self.v_proj, xv)
+        else:
+            kp = mx.concatenate(
+                [_linear(self.k_proj, xk[:, b:e]) for b, e in spans], axis=1
+            )
+            vp = mx.concatenate(
+                [_linear(self.v_proj, xv[:, b:e]) for b, e in spans], axis=1
+            )
+        return q, kp, vp, r, gate, sink
+
+    def project_packed(self, xq, xk, xv, ks_rows, vs_rows, spans, tau):
+        """Packed projections and clips with per-row causal convs."""
+        dkv = self.dkv
+        q, k_in, v_in, r, gate, sink = self._project_linear_packed(xq, xk, xv, spans)
+        k_parts, v_parts, ks_out, vs_out = [], [], [], []
+        if self.sliding:
+            for (b, e), ks_r, vs_r in zip(spans, ks_rows, vs_rows):
+                kr, ks_n = kernels.short_conv(
+                    k_in[:, b:e], self.k_conv, ks_r, self._sconv_scale
+                )
+                vr, vs_n = kernels.short_conv(
+                    v_in[:, b:e],
+                    self.v_conv,
+                    vs_r,
+                    self._sconv_scale,
+                    out_dtype=mx.float32,
+                )
+                k_parts.append(kr)
+                v_parts.append(vr)
+                ks_out.append(ks_n)
+                vs_out.append(vs_n)
+        else:
+            for (b, e), ks_r, vs_r in zip(spans, ks_rows, vs_rows):
+                kp = k_in[:, b:e]
+                vp = v_in[:, b:e]
+                kr, ks_n = kernels.dynamic_conv(
+                    self._lora("k_proj", xk[:, b:e], kp[..., :dkv]),
+                    kp[..., dkv:],
+                    self.k_static,
+                    ks_r,
+                    self.n_kv,
+                    self._dconv_scale,
+                )
+                vr, vs_n = kernels.dynamic_conv(
+                    self._lora("v_proj", xv[:, b:e], vp[..., :dkv]),
+                    vp[..., dkv:],
+                    self.v_static,
+                    vs_r,
+                    self.n_kv,
+                    self._dconv_scale,
+                    out_dtype=mx.float32,
+                )
+                k_parts.append(kr)
+                v_parts.append(vr)
+                ks_out.append(ks_n)
+                vs_out.append(vs_n)
+        k = mx.concatenate(k_parts, axis=1)
+        v = mx.concatenate(v_parts, axis=1)
+        return self._finish_project(q, k, v, r, gate, sink, ks_out, vs_out, tau, xq.dtype)
 
     def _head_major(self, q, k, v, r, gate, sink, ks, vs):
         rel = r @ self.rel_proj.astype(r.dtype)
@@ -1109,7 +1231,7 @@ class Inkling2Layer(nn.Module):
         self._pre_exact = mx.compile(lambda *a: Inkling2Layer._pre(layer, *a))
         self._post_exact = mx.compile(lambda *a: Inkling2Layer._post(layer, *a))
 
-    def _pre(self, h, blocks, ks, vs, tau=None, messages=None):
+    def _pre_inputs(self, h, blocks, messages=None):
         dtype = h.dtype
         attn_w = self._omlx_norm_w[0]
         fused = None
@@ -1130,7 +1252,7 @@ class Inkling2Layer(nn.Module):
             if messages is None and attn_w is not None:
                 parts = [_part(mixed, i) for i in range(mixed.shape[0])]
                 xq, xk, xv = (parts[0], None, None) if self.sliding else parts
-                return (*self.attn.project(xq, xk, xv, ks, vs, tau), h_n)
+                return xq, xk, xv, h_n
         else:
             h_n = _unit_rms(h.astype(mx.float32))
             if self.layer_idx > 0:
@@ -1152,7 +1274,7 @@ class Inkling2Layer(nn.Module):
             )
             if normed is not None:
                 xq, xk, xv = (_part(normed[0], i) for i in range(3))
-                return (*self.attn.project(xq, xk, xv, ks, vs, tau), h_n)
+                return xq, xk, xv, h_n
         if self.layer_idx == 0:
             xq = xk = xv = h
         elif self.sliding:
@@ -1175,6 +1297,10 @@ class Inkling2Layer(nn.Module):
             xq = _norm(self.q_input_norm, xq).astype(dtype)
             xk = _norm(self.k_input_norm, xk).astype(dtype)
             xv = _norm(self.v_input_norm, xv).astype(dtype)
+        return xq, xk, xv, h_n
+
+    def _pre(self, h, blocks, ks, vs, tau=None, messages=None):
+        xq, xk, xv, h_n = self._pre_inputs(h, blocks, messages)
         return (*self.attn.project(xq, xk, xv, ks, vs, tau), h_n)
 
     def _post(self, out, gate, h, mlp_blocks, s2, s3, messages=None):
@@ -1182,6 +1308,53 @@ class Inkling2Layer(nn.Module):
         z, zw, rows = self.mlp.unreduced(x, x32, sorted_rows=True)
         h, s3 = self._post_mlp(residual, z, zw, s3, h, rows)
         return h, s2, s3
+
+    def _mlp_inputs(self, residual, mlp_blocks, messages, dtype):
+        norm_w = None if messages is not None else self._omlx_norm_w[1]
+        fused = kernels.attn_res_fused(
+            mlp_blocks,
+            residual,
+            self.mlp_input.query,
+            self.mlp_input.scale,
+            unit_eps=_UNIT_EPS,
+            norm_weight=norm_w,
+            norm_eps=self.mlp_norm.eps,
+            out_dtype=dtype,
+            want_f32=True,
+        )
+        if fused is not None and norm_w is not None:
+            return _part(fused[0], 0), _part(fused[1], 0)
+        if fused is not None:
+            y = fused[0][:, :, 0]
+        else:
+            y = self.mlp_input(mlp_blocks, _unit_rms(residual))[:, :, 0]
+        normed = None
+        if messages is not None:
+            cached_loop = self.__dict__.get("_omlx_loop_bf16")
+            loop_bf16 = cached_loop[2] if cached_loop is not None else None
+            normed = _mix_messages_normed(
+                fused[0] if fused is not None else y[:, :, None],
+                messages,
+                3,
+                1,
+                self.loop_down[3:],
+                self.loop_gain_forget[3:],
+                self._omlx_norm_w[1],
+                self.mlp_norm.eps,
+                dtype,
+                want_f32=True,
+                bf16_weights=loop_bf16[1] if loop_bf16 is not None else None,
+            )
+        if normed is not None:
+            return _part(normed[0], 0), _part(normed[1], 0)
+        if messages is not None:
+            y = _mix_messages(
+                y[None],
+                messages[None, :, :, 3],
+                self.loop_down[3:],
+                self.loop_gain_forget[3:],
+            ).squeeze(0)
+        return _norm(self.mlp_norm, y).astype(dtype), None
 
     def _post_attn(self, out, gate, h, mlp_blocks, s2, messages=None):
         a = self.attn.output(out, gate)
@@ -1195,53 +1368,7 @@ class Inkling2Layer(nn.Module):
             residual=None if self.is_boundary else h,
             out_dtype=mx.float32,
         )
-        norm_w = None if messages is not None else self._omlx_norm_w[1]
-        fused = kernels.attn_res_fused(
-            mlp_blocks,
-            residual,
-            self.mlp_input.query,
-            self.mlp_input.scale,
-            unit_eps=_UNIT_EPS,
-            norm_weight=norm_w,
-            norm_eps=self.mlp_norm.eps,
-            out_dtype=h.dtype,
-            want_f32=True,
-        )
-        if fused is not None and norm_w is not None:
-            x, x32 = _part(fused[0], 0), _part(fused[1], 0)
-        else:
-            if fused is not None:
-                y = fused[0][:, :, 0]
-            else:
-                y = self.mlp_input(mlp_blocks, _unit_rms(residual))[:, :, 0]
-            normed = None
-            if messages is not None:
-                cached_loop = self.__dict__.get("_omlx_loop_bf16")
-                loop_bf16 = cached_loop[2] if cached_loop is not None else None
-                normed = _mix_messages_normed(
-                    fused[0] if fused is not None else y[:, :, None],
-                    messages,
-                    3,
-                    1,
-                    self.loop_down[3:],
-                    self.loop_gain_forget[3:],
-                    self._omlx_norm_w[1],
-                    self.mlp_norm.eps,
-                    h.dtype,
-                    want_f32=True,
-                    bf16_weights=loop_bf16[1] if loop_bf16 is not None else None,
-                )
-            if normed is not None:
-                x, x32 = _part(normed[0], 0), _part(normed[1], 0)
-            else:
-                if messages is not None:
-                    y = _mix_messages(
-                        y[None],
-                        messages[None, :, :, 3],
-                        self.loop_down[3:],
-                        self.loop_gain_forget[3:],
-                    ).squeeze(0)
-                x, x32 = _norm(self.mlp_norm, y).astype(h.dtype), None
+        x, x32 = self._mlp_inputs(residual, mlp_blocks, messages, h.dtype)
         return residual, x, x32, s2
 
     def _post_mlp(self, residual, z, zw, s3, h, rows=None):
@@ -1325,6 +1452,153 @@ class Inkling2Layer(nn.Module):
                 conv[base + slot] = tail if compiled else tail * 1.0
         return h
 
+    def _packed_call(self, h, blocks, row_caches, spans, bank=None, tau=None):
+        """Packed prefill layer visit: token-wise projections and MoE run
+        across all rows together; causal convs and attention run per row."""
+        _, _, hidden = h.shape
+        dkv = self.attn.dkv
+        keep = self._conv_k - 1
+        if self.sliding:
+            norms = (self.attn_norm, self.mlp_norm)
+        else:
+            norms = (self.q_input_norm, self.k_input_norm, self.v_input_norm)
+            norms += (self.mlp_norm,)
+        for norm in norms:
+            _keep_fp32_weight(norm)
+        object.__setattr__(
+            self,
+            "_omlx_norm_w",
+            (
+                _fp32_norm_stack(self, norms[:-1], "attn"),
+                _fp32_norm_stack(self, norms[-1:], "mlp"),
+            ),
+        )
+        if bank is not None:
+            _bf16_loop_weights(self)
+
+        # Gather per-row conv states for this visit.
+        ks_rows, vs_rows, s2_rows, s3_rows, bases = [], [], [], [], []
+        for kv_r, conv_r in row_caches:
+            base = windows.CONV if kv_r is None else 0
+            bases.append(base)
+            s0 = conv_r[base + 0]
+            s1 = conv_r[base + 1]
+            s2 = conv_r[base + 2]
+            s3 = conv_r[base + 3]
+            ks_rows.append(
+                mx.zeros((1, keep, dkv), dtype=mx.float32) if s0 is None else s0
+            )
+            vs_rows.append(
+                mx.zeros((1, keep, dkv), dtype=mx.float32) if s1 is None else s1
+            )
+            s2_rows.append(
+                mx.zeros((1, keep, hidden), dtype=mx.float32) if s2 is None else s2
+            )
+            s3_rows.append(
+                mx.zeros((1, keep, hidden), dtype=mx.float32) if s3 is None else s3
+            )
+
+        messages = self.loop_message(*bank) if bank is not None else None
+        xq, xk, xv, h_n = self._pre_inputs(h, blocks, messages)
+        q, k, v, rel, gate, sink, ks_out, vs_out = self.attn.project_packed(
+            xq, xk, xv, ks_rows, vs_rows, spans, tau
+        )
+        out = mx.concatenate(
+            [
+                self.attn.attend(
+                    q[:, :, b:e],
+                    k[:, :, b:e],
+                    v[:, :, b:e],
+                    rel[:, b:e],
+                    sink[:, b:e],
+                    kv_r,
+                    conv_r,
+                )
+                for (b, e), (kv_r, conv_r) in zip(spans, row_caches)
+            ],
+            axis=2,
+        )
+        if self.is_boundary:
+            blocks.append(h_n)
+
+        if min(e - b for b, e in spans) >= 256:
+            a = self.attn.output(out, gate)
+        else:
+            a = mx.concatenate(
+                [self.attn.output(out[:, :, b:e], gate[:, b:e]) for b, e in spans],
+                axis=1,
+            )
+        res_parts, s2_out = [], []
+        for (b, e), s2_r in zip(spans, s2_rows):
+            res_r, s2_n = kernels.short_conv(
+                a[:, b:e],
+                self.attn_conv,
+                s2_r,
+                self._conv_scale,
+                residual=None if self.is_boundary else h[:, b:e],
+                out_dtype=mx.float32,
+            )
+            res_parts.append(res_r)
+            s2_out.append(s2_n)
+        residual = mx.concatenate(res_parts, axis=1)
+
+        x, x32 = self._mlp_inputs(residual, blocks, messages, h.dtype)
+        experts = self.mlp.experts
+        n_experts = experts.w13.weight.shape[0]
+        exact_min = max(
+            1, -(-verify_experts.PAIRS_PER_EXPERT * n_experts // self.mlp.top_k)
+        )
+        total_pairs = x.shape[1] * self.mlp.top_k
+        use_expert_mma = expert_mma.supported(
+            experts.w13, x.dtype
+        ) and expert_mma.supported(experts.w2, x.dtype)
+        split_for_mma = (
+            use_expert_mma
+            and total_pairs > expert_mma.MAX_PAIRS
+            and any((e - b) * self.mlp.top_k <= expert_mma.MAX_PAIRS for b, e in spans)
+        )
+        if all(e - b >= exact_min for b, e in spans) and not split_for_mma:
+            # Route each row independently so FP32 router matmul stays exact
+            # across row counts, then run all routed experts packed.
+            routes = [
+                self.mlp.route(
+                    x[:, b:e].reshape(-1, hidden),
+                    None if x32 is None else x32[:, b:e].reshape(-1, hidden),
+                )
+                for b, e in spans
+            ]
+            inds = mx.concatenate([rt[0] for rt in routes], axis=0)
+            weights = mx.concatenate([rt[1] for rt in routes], axis=0)
+            z_flat, zw_flat = experts.unreduced(x.reshape(-1, hidden), inds, weights)
+            z = z_flat.reshape(1, x.shape[1], *z_flat.shape[-2:])
+            zw = zw_flat.reshape(1, x.shape[1], -1)
+        else:
+            z_parts, zw_parts = [], []
+            for b, e in spans:
+                zr, zwr = self.mlp.unreduced(
+                    x[:, b:e], None if x32 is None else x32[:, b:e]
+                )
+                z_parts.append(zr)
+                zw_parts.append(zwr)
+            z = mx.concatenate(z_parts, axis=1)
+            zw = mx.concatenate(zw_parts, axis=1)
+
+        h_parts, s3_out = [], []
+        for (b, e), s3_r in zip(spans, s3_rows):
+            h_r, s3_n = self._post_mlp(
+                residual[:, b:e], z[:, b:e], zw[:, b:e], s3_r, h[:, b:e]
+            )
+            h_parts.append(h_r)
+            s3_out.append(s3_n)
+        h = mx.concatenate(h_parts, axis=1)
+
+        for r, ((_, conv_r), base) in enumerate(zip(row_caches, bases)):
+            for slot, window in enumerate(
+                (ks_out[r], vs_out[r], s2_out[r], s3_out[r])
+            ):
+                conv_r[base + slot] = window[:, -keep:] * 1.0
+        return h
+
 
 class Inkling2TextModel(nn.Module):
     def __init__(self, args: TextArgs, quant: dict | None = None):
@@ -1387,10 +1661,15 @@ class Inkling2TextModel(nn.Module):
             for kv, state in layout
         ]
 
-    def __call__(self, inputs, cache, input_embeddings, capture):
+    def __call__(self, inputs, cache, input_embeddings, capture, *, skip_logits=False):
         """``capture`` maps draft feature ids to fill: ``i`` < num visits is
         the partial block sum entering layer visit ``i``; ``num visits`` is
         the final-norm output."""
+        batch = packed_batch_of(cache)
+        if batch is not None:
+            return self._forward_packed(
+                inputs, cache, batch, capture, skip_logits=skip_logits
+            )
         if input_embeddings is not None:
             h = input_embeddings
         else:
@@ -1401,6 +1680,11 @@ class Inkling2TextModel(nn.Module):
         last = len(visits) - 1
         blocks: list = []
         prelude = bank = tau = first_pass = None
+        need_readout = (
+            not skip_logits
+            or self.num_visits in capture
+            or bool(self._reference_visits)
+        )
         for visit, ((idx, loop_pass), c) in enumerate(zip(order, visits)):
             layer = self.layers[idx]
             if visit == self.num_visits:
@@ -1435,11 +1719,63 @@ class Inkling2TextModel(nn.Module):
                 mx.async_eval(h)
         if self._reference_visits:
             capture[loopcd.REFERENCE] = self._readout(h, blocks)
-        else:
+        elif need_readout:
             out = self._readout(h, blocks)
+        else:
+            out = h
         if self.num_visits in capture:
             capture[self.num_visits] = out
         return out
+
+    def _forward_packed(self, inputs, cache, batch, capture, *, skip_logits=True):
+        if self._reference_visits:
+            raise ValueError("Packed prefill does not support loopcd reference visits")
+        if not skip_logits:
+            raise ValueError("Packed prefill requires skip_logits=True")
+        num_rows = len(batch.rows)
+        spans = batch.spans
+        row_visits = [
+            self.visit_caches([entry.caches[r] for entry in cache])
+            for r in range(num_rows)
+        ]
+        h = self.embed_norm(self.embed(inputs))
+        order = self._visit_order()
+        blocks: list = []
+        prelude = bank = tau = None
+        for visit, (idx, loop_pass) in enumerate(order):
+            layer = self.layers[idx]
+            if idx == self._core_start and prelude is None:
+                prelude = (h, list(blocks))
+            elif idx == self._core_start:
+                bank = (
+                    blocks[len(prelude[1]) + 1 :],
+                    _unit_rms(h.astype(mx.float32)),
+                )
+                h, blocks = prelude[0], list(prelude[1])
+            if visit in capture:
+                capture[visit] = h
+            visit_rows = [row_visits[r][visit] for r in range(num_rows)]
+            if not layer.sliding and tau is None:
+                tau = mx.concatenate(
+                    [
+                        layer.attn.log_tau(visit_rows[r][0], e - b)
+                        for r, (b, e) in enumerate(spans)
+                    ],
+                    axis=1,
+                )
+            h = layer._packed_call(
+                h,
+                blocks,
+                visit_rows,
+                spans,
+                bank=bank if loop_pass else None,
+                tau=None if layer.sliding else tau,
+            )
+        if self.num_visits in capture:
+            out = self._readout(h, blocks)
+            capture[self.num_visits] = out
+            return out
+        return h
 
     def _readout(self, h, blocks):
         _keep_fp32_weight(self.norm)
@@ -1579,6 +1915,7 @@ class Model(nn.Module):
         input_embeddings=None,
         pixel_values=None,
         image_grid_thw=None,
+        skip_lm_head: bool = False,
         **kwargs,
     ):
         if pixel_values is not None:
@@ -1588,6 +1925,7 @@ class Model(nn.Module):
             cache,
             input_embeddings,
             drafter=getattr(self, "_omlx_drafter", None),
+            skip_lm_head=skip_lm_head,
             **kwargs,
         )
 
@@ -1600,10 +1938,13 @@ class Model(nn.Module):
         drafter=None,
         return_hidden: bool = False,
         capture_layer_ids=None,
+        skip_logits: bool = False,
+        skip_lm_head: bool = False,
         **kwargs,
     ):
         """Text forward; ``drafter`` is the block drafter attached to whichever
         object the generator calls (this model or its VLM language model)."""
+        skip_logits = bool(skip_logits or skip_lm_head)
         scope = getattr(drafter, "scope_uids", None)
         # An ordinary decode step keeps the committed token in the drafter
         # context.
@@ -1618,8 +1959,23 @@ class Model(nn.Module):
         if observe:
             capture_layer_ids = list(drafter.target_layer_ids)
         capture = {int(i): None for i in capture_layer_ids or ()}
-        h = self.model(inputs, cache, input_embeddings, capture=capture)
-        if self.model._reference_visits:
+        h = self.model(
+            inputs,
+            cache,
+            input_embeddings,
+            capture=capture,
+            skip_logits=skip_logits and not return_hidden,
+        )
+        if skip_logits and not return_hidden:
+            if self.model._caches_thinking_flags and cache is not None:
+                before = cache[-1][0]
+                thinking = loopcd.thinking_flags(
+                    inputs, False if before is None else before
+                )
+                cache[-1][0] = thinking[:, -1:]
+                cache[-1]._omlx_verify_xp = thinking
+            logits = mx.zeros((h.shape[0], h.shape[1], h.shape[2]), h.dtype)
+        elif self.model._reference_visits:
             reference = capture[loopcd.REFERENCE]
             logits = self._loopcd_logits(h, reference, inputs, cache)
         else:
