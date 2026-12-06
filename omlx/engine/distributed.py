@@ -303,6 +303,7 @@ class DistributedBatchedEngine(BatchedEngine):
         self._next_request_seq = 0
         self._last_cancel_epoch = 0
         self._runtime_failed_reason: str | None = None
+        self._stop_requested = False
         self._vision_checkpoint = vision_checkpoint
 
     @property
@@ -325,7 +326,13 @@ class DistributedBatchedEngine(BatchedEngine):
         if self._runtime_failed_reason is None and getattr(self, "_supervisor", None) is not None:
             status = self._supervisor.status()
             reason = status.failure_reason
-            if reason is None and status.returncode is not None:
+            if (
+                reason is None
+                and not self._stop_requested
+                and status.returncode is not None
+            ):
+                # _terminate kills the launcher group before it marks the
+                # supervisor stopped, so that exit code is oMLX's own.
                 reason = f"distributed job exited with code {status.returncode}"
             if reason:
                 self._mark_runtime_failed(reason)
@@ -579,6 +586,7 @@ raise SystemExit(2)
             )
 
     async def stop(self, *, local_only: bool = False) -> None:
+        self._stop_requested = True
         client, self._client = self._client, None
         try:
             if client is not None:
@@ -590,6 +598,7 @@ raise SystemExit(2)
                     **({"local_only": True} if local_only else {}),
                 )
             finally:
+                self._stop_requested = False
                 self._tokenizer = None
                 self._model_type = None
                 self._loaded = False

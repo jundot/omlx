@@ -10,6 +10,7 @@ import pytest
 
 from omlx.api.thinking import ThinkingParser, extract_thinking
 from omlx.cluster.deployment import ClusterDeployment, ClusterHost
+from omlx.cluster.launch import DistributedTeardownError
 from omlx.cluster.performance import execution_profile
 from omlx.cluster.planner import PipelineAssignment
 from omlx.cluster.strategy_benchmarks import configure_strategy_benchmark_store
@@ -1268,6 +1269,75 @@ def test_runtime_failure_reconciles_supervisor_terminal_state(monkeypatch):
 
     assert engine.runtime_failed_reason is not None
     assert "rank 0 exited with code 75" in engine.runtime_failed_reason
+
+
+@pytest.mark.asyncio
+async def test_a_reader_during_the_teardown_does_not_see_a_failure(monkeypatch):
+    """Unloading kills the launcher group, so -15 is not a rank death (#6064)."""
+
+    engine = _ready_engine(lambda request: httpx.Response(200, json={}))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(returncode=-15, failure_reason=None),
+    )
+    # A coordinator reader fires while the launcher group is being killed.
+    observed = []
+    monkeypatch.setattr(
+        engine._supervisor,
+        "stop",
+        lambda **kwargs: observed.append(engine.runtime_failed_reason),
+    )
+
+    await engine.stop()
+
+    assert observed == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_rank_crash_during_a_stop_is_still_reported(monkeypatch):
+    """Suppressing oMLX's own SIGTERM must not also hide a failure event."""
+
+    engine = _ready_engine(lambda request: httpx.Response(200, json={}))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-15, failure_reason="rank 1 exited with code 75"
+        ),
+    )
+    observed = []
+    monkeypatch.setattr(
+        engine._supervisor,
+        "stop",
+        lambda **kwargs: observed.append(engine.runtime_failed_reason),
+    )
+
+    await engine.stop()
+
+    assert observed == ["rank 1 exited with code 75"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_teardown_does_not_blind_the_engine(monkeypatch):
+    """The engine stays registered for retry, so the flag must not outlive stop()."""
+
+    engine = _ready_engine(lambda request: httpx.Response(200, json={}))
+
+    def unverifiable_stop(**kwargs):
+        raise DistributedTeardownError("process group survived SIGKILL twice")
+
+    monkeypatch.setattr(engine._supervisor, "stop", unverifiable_stop)
+    with pytest.raises(DistributedTeardownError):
+        await engine.stop()
+
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(returncode=-15, failure_reason=None),
+    )
+
+    assert engine.runtime_failed_reason == "distributed job exited with code -15"
 
 
 @pytest.mark.asyncio
