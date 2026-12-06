@@ -64,8 +64,8 @@ _SOURCE = """
                 brow[f][i] = bi + tile * GROUPS * TILE_N + col * 4;
             } else {
                 wrow[f][i] = (const device uchar*)w + ulong(n) * (K / 8 * BITS) + 2 * BITS * q4;
-                srow[f][i] = sc + ulong(n) * GROUPS;
-                brow[f][i] = bi + ulong(n) * GROUPS;
+                srow[f][i] = sc + ulong(n) * (K / GS);
+                brow[f][i] = bi + ulong(n) * (K / GS);
             }
         }
     }
@@ -117,7 +117,9 @@ _SOURCE = """
                         wv[f][i][h] = lo | (hi << 16);
                     }
                 }
-                const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g;
+                const int at = PACKED
+                    ? (g >> 2) * TILE_N * 4 + (g & 3)
+                    : (GS == 128 ? (g >> 1) : g);
                 s[f][i] = float(srow[f][i][at]);
                 b[f][i] = float(brow[f][i][at]);
             }
@@ -249,11 +251,15 @@ def gpu_cores() -> int:
 
 
 @functools.cache
-def split(N: int) -> int:
+def split(N: int, bits: int = 4, skinny_rows: bool = False) -> int:
     """Simdgroups splitting K: the largest power of two up to 8 that keeps 32-column
     threadgroups x split within the per-core budget. At least 2, since one is slower on
-    wide outputs, and at least 4 for vocabulary-size outputs, which exceed the budget.
+    wide outputs, at least 4 for vocabulary-size outputs, and 8 for 8-bit vocabulary
+    outputs at <= 8 rows to saturate DRAM bandwidth without extra reduction cost at
+    higher row counts.
     """
+    if bits == 8 and skinny_rows and N >= _WIDE_N:
+        return 8
     budget = _SIMDGROUPS_PER_CORE * gpu_cores()
     s = 2
     while s < 8 and (N // 32) * s * 2 <= budget:
@@ -270,12 +276,13 @@ def skinny_qmm(
     N: int,
     *,
     bits: int,
+    group_size: int = 64,
     packed: bool = False,
     tile_n: int = 128,
 ) -> mx.array:
-    """``x2`` (M, K) times affine group-64 weights (N, K) -> (M, N) in x2's dtype."""
+    """``x2`` (M, K) times affine group-64/128 weights (N, K) -> (M, N) in x2's dtype."""
     M = int(x2.shape[0])
-    s = split(N)
+    s = min(split(N, bits, M <= 8), max(1, K // 64))
     (y,) = _kernel()(
         inputs=[mx.contiguous(x2), w, scales, biases],
         template=[
@@ -283,6 +290,7 @@ def skinny_qmm(
             ("K", K),
             ("N", N),
             ("BITS", bits),
+            ("GS", group_size),
             ("PACKED", int(packed)),
             ("TILE_N", tile_n),
             ("RF", -(-M // 16)),

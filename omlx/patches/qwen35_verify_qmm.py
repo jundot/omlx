@@ -1552,28 +1552,39 @@ def _m1_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
 
 
 def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bool:
-    """NAX skinny kernel (``nax_skinny_qmm``) for a 9..48-row verify projection.
+    """NAX skinny kernel (``nax_skinny_qmm``) for verify projections.
 
-    It rounds each dequantized weight to the row dtype like ``mma`` and stock's
-    multi-row qmm, so it replaces only those: stock from 17 rows, ``mma`` at 9..16.
-    Other 9..16-row calls keep stock's exact-code path, which rounds less. Outputs
-    under 1024 columns are not faster.
+    Covers 9..48 rows on 4/5/6/8-bit group-64 weights, plus 8-bit group-64 at
+    7..8 rows and 8-bit group-128 at 9..16 rows (6..16 for wide lm_head) where
+    ``sg8`` is unavailable and ``nax_skinny_qmm`` beats ``vk_mma`` on M5.
     """
-    if not nax_skinny_qmm.MIN_ROWS <= int(M) <= nax_skinny_qmm.MAX_ROWS:
+    m, k, n, b, gs = int(M), int(K), int(N), int(bits), int(group_size)
+    if m > nax_skinny_qmm.MAX_ROWS:
         return False
     import mlx.core as mx
 
     if not (
-        int(bits) in nax_skinny_qmm.BITS
-        and int(group_size) == 64
+        b in nax_skinny_qmm.BITS
         and dtype in (mx.bfloat16, mx.float16)
-        and int(K) % 64 == 0
-        and int(N) % 32 == 0
-        and int(N) >= 1024
+        and gs in (64, 128)
+        and k % gs == 0
+        and n % 32 == 0
+        and n >= 1024
         and is_nax_available()
     ):
         return False
-    return int(M) > _NAX_MMA_MAX_ROWS or mma_eligible(M, K, N, bits, group_size, dtype)
+    if b == 8 and gs == 128:
+        if m > _NAX_MMA_MAX_ROWS:
+            return False
+        if n >= 65536 and m >= 6:
+            return True
+        return m >= nax_skinny_qmm.MIN_ROWS and n >= 4096
+    if gs != 64:
+        return False
+    min_rows = 7 if b == 8 else nax_skinny_qmm.MIN_ROWS
+    if m < min_rows:
+        return False
+    return m > _NAX_MMA_MAX_ROWS or mma_eligible(M, K, N, bits, group_size, dtype)
 
 
 def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
@@ -1615,7 +1626,9 @@ def run_route(layer, x2, route: str, *, sums=None):
         )
     if route == "skinny":
         K, N = int(x2.shape[1]), int(layer.scales.shape[0])
-        return nax_skinny_qmm.skinny_qmm(*args, K, N, bits=layer.bits)
+        return nax_skinny_qmm.skinny_qmm(
+            *args, K, N, bits=layer.bits, group_size=layer.group_size
+        )
     if route == "mma":
         return vk_qmm_mma(*args, group_size=layer.group_size, bits=layer.bits)
     return vk_qmm(*args, bits=layer.bits, group_size=layer.group_size)
