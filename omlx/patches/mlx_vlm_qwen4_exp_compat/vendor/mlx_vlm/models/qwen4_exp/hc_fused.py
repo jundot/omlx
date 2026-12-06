@@ -1174,23 +1174,33 @@ def _nax_prefill(
             return None
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
     try:
-        written, normed, inj_part = hc_prefill_nax.norm_inject(
-            module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
-        )
         fused_down = hc_prefill_nax.plain_qmm_nax(rows, module.hc_lowrank)
         if fused_down:
-            act = hc_prefill_nax.down_silu(normed, down, rows, hc)
-        elif bitwise_validate:
-            # MLX splits K for this few row tiles: keep its kernel.
-            act = nn.silu(down(normed) / hc)
-        else:
-            down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
-                rows, module.hc_lowrank
+            written, inv, inj_part = hc_prefill_nax.norm_inject(
+                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module),
+                inject, inv=True,
             )
-            act = _act(hc)(down_out)
-        mixed, injection = hc_prefill_nax.up_tail(
-            act, up, normed, inj_part, rows, hc, hidden
-        )
+            residual = flat if written is None else written
+            norm_w = module.hc_norm.weight
+            act = hc_prefill_nax.down_silu(residual, down, rows, hc, inv, norm_w)
+            mixed, injection = hc_prefill_nax.up_tail(
+                act, up, residual, inj_part, rows, hc, hidden, inv, norm_w
+            )
+        else:
+            written, normed, inj_part = hc_prefill_nax.norm_inject(
+                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
+            )
+            if bitwise_validate:
+                # MLX splits K for this few row tiles: keep its kernel.
+                act = nn.silu(down(normed) / hc)
+            else:
+                down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
+                    rows, module.hc_lowrank
+                )
+                act = _act(hc)(down_out)
+            mixed, injection = hc_prefill_nax.up_tail(
+                act, up, normed, inj_part, rows, hc, hidden
+            )
         passthrough = (
             hyper_input if written is None else written.reshape(hyper_input.shape)
         )
