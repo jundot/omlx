@@ -79,6 +79,12 @@ class TestAudioToWavBytes:
             assert wf.getnchannels() == 2
             assert wf.getnframes() == 6
 
+    def test_empty_stereo_writes_empty_wav(self):
+        wav = audio_to_wav_bytes(np.zeros((0, 2), dtype=np.float32), 48000)
+        with wave.open(io.BytesIO(wav), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getnframes() == 0
+
     def test_clipping(self):
         audio = np.array([2.0, -2.0], dtype=np.float32)
         wav = audio_to_wav_bytes(audio, 24000)
