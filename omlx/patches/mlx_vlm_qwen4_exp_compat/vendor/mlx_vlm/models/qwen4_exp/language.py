@@ -2589,7 +2589,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         windows keep the path below, which already selects with the decode
         kernel and runs MLX's SDPA (same bits, faster below ~16K keys)."""
 
-        if not (target_verify and _row_exact_verify_armed()):
+        if not (target_verify and (_row_exact_verify_armed() or is_verify_armed())):
             return False
         causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
         if not (
@@ -3458,28 +3458,46 @@ class Qwen4ExpGatedResidual(nn.Module):
         # block_inject_weight) then returns (mixed, written).
         if write is not None:
             fused = None
-            if hc_fused.write_enabled() and hc_fused.compatible(self, hyper_input):
-                fused = hc_fused.fused_forward(self, hyper_input, write)
-            elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
-                fused = hc_fused.prefill_forward(self, hyper_input, write)
-            elif (
+            if (
                 target_verify
                 and is_verify_armed()
+                and not _row_exact_verify_armed()
                 and hc_fused.write_enabled()
-                and hc_fused.prefill_compatible(self, hyper_input)
+                and hc_fused.nax_verify_compatible(self, hyper_input)
             ):
-                fused = hc_fused.verify_forward(self, hyper_input, write)
-            elif hc_fused.write_enabled() and hc_fused.dense_compatible(
-                self, hyper_input
-            ):
-                fused = hc_fused.dense_forward(
-                    self, hyper_input, write, target_verify=target_verify
-                )
+                fused = hc_fused.nax_verify_forward(self, hyper_input, write)
+            if fused is None:
+                if hc_fused.write_enabled() and hc_fused.compatible(self, hyper_input):
+                    fused = hc_fused.fused_forward(self, hyper_input, write)
+                elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
+                    fused = hc_fused.prefill_forward(self, hyper_input, write)
+                elif (
+                    target_verify
+                    and is_verify_armed()
+                    and hc_fused.write_enabled()
+                    and hc_fused.prefill_compatible(self, hyper_input)
+                ):
+                    fused = hc_fused.verify_forward(self, hyper_input, write)
+                elif hc_fused.write_enabled() and hc_fused.dense_compatible(
+                    self, hyper_input
+                ):
+                    fused = hc_fused.dense_forward(
+                        self, hyper_input, write, target_verify=target_verify
+                    )
             if fused is not None:
                 return fused
             hyper_input = _hc_write(hyper_input, *write)
             out = self(hyper_input, target_verify=target_verify)
             return out if "block_inject_weight" in self else (out, hyper_input)
+        if (
+            target_verify
+            and is_verify_armed()
+            and not _row_exact_verify_armed()
+            and hc_fused.nax_verify_compatible(self, hyper_input)
+        ):
+            fused = hc_fused.nax_verify_forward(self, hyper_input)
+            if fused is not None:
+                return fused
         if hc_fused.compatible(self, hyper_input):
             fused = hc_fused.fused_forward(self, hyper_input)
             if fused is not None:
@@ -5954,9 +5972,19 @@ class Qwen4ExpMTPModule(nn.Module):
 class LanguageModel(Qwen3_5LanguageModel):
     _omlx_mtp_multi_request = True
     _omlx_mtp_batch_rollback = True
-    # Lightning MTP verify rows reproduce one-row decode arithmetic, so
-    # greedy MTP output equals MTP-off output (batch_generator._row_exact_verify).
-    _omlx_mtp_row_exact_verify = True
+    _omlx_mtp_max_verify_rows = 16
+
+    @property
+    def _omlx_mtp_row_exact_verify(self) -> bool:
+        # Lightning MTP verify rows reproduce one-row decode arithmetic, so
+        # greedy MTP output equals MTP-off output (batch_generator._row_exact_verify).
+        # When an external DFlash drafter runs on an M5 NAX GPU, allow the
+        # multi-row NAX verify kernels (HC, MoE dedup, skinny_qmm) instead of
+        # scalar one-row qmv.
+        return (
+            getattr(self, "_omlx_drafter", None) is None
+            or not hc_fused._nax_available()
+        )
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)

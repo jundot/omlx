@@ -36,7 +36,7 @@ from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 
-from . import hc_prefill_nax
+from . import hc_nax_verify, hc_prefill_nax
 from .hc_projection import _HEADER
 
 logger = logging.getLogger(__name__)
@@ -1251,6 +1251,22 @@ def _nax_prefill(
         )
         return None
     return out
+
+
+def nax_verify_compatible(module, hyper_input: mx.array) -> bool:
+    """Whether an armed non-row-exact verify window (M = 2..32) can use the
+    3-launch Metal 4 NAX HC verify kernels."""
+    return (
+        enabled()
+        and not _NAX_DISABLED
+        and not _NAX_BROKEN
+        and hc_nax_verify.compatible(module, hyper_input)
+    )
+
+
+def nax_verify_forward(module, hyper_input: mx.array, write=None):
+    """Run the 3-launch Metal 4 NAX HC verify pipeline; returns None on fallback."""
+    return hc_nax_verify.forward(module, hyper_input, write)
 
 
 def verify_forward(module, hyper_input, write=None):
