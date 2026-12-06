@@ -2581,6 +2581,18 @@ class TestTextOnlySizeEstimation:
         (tmp_path / "model.safetensors").write_bytes(b"0" * 1024)
         assert estimate_text_only_model_size(tmp_path) == 0
 
+    def test_non_object_header_shard_is_skipped(self, tmp_path):
+        # A header that parses as a JSON non-object must be skipped, not
+        # crash the scan with AttributeError (#5377's shape).
+        bad = struct.pack("<Q", 6) + b"[1, 2]" + b"\0" * 8
+        (tmp_path / "model.safetensors").write_bytes(bad)
+        assert _vision_weight_bytes(tmp_path) == 0
+        _write_safetensors(
+            tmp_path / "vision.safetensors",
+            {"model.visual.blocks.0.w": ("F16", [10, 256])},
+        )
+        assert _vision_weight_bytes(tmp_path) == 5120
+
     def test_discovery_populates_text_only_size_for_vlm(self, tmp_path):
         model = tmp_path / "qwen-vlm"
         model.mkdir()
