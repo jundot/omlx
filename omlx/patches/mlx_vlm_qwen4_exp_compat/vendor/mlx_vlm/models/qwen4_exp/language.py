@@ -2684,26 +2684,25 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             q_proj_output, keys, values, cache, position_ids, None, None
         )
 
-        if length == 1 or target_verify:
-            output = batched_rows_attention(
-                index_queries,
-                pooled,
-                queries,
-                keys,
-                values,
-                paddings,
-                cache.index_offset,
-                compress_ratio=ratio,
-                block_topk=indexer.block_topk,
-                scale=self.scale,
+        output = batched_rows_attention(
+            index_queries,
+            pooled,
+            queries,
+            keys,
+            values,
+            paddings,
+            cache.index_offset,
+            compress_ratio=ratio,
+            block_topk=indexer.block_topk,
+            scale=self.scale,
+        )
+        if output is not None:
+            output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
+            return (
+                _target_verify_linear(self.o_proj, output)
+                if target_verify
+                else self.o_proj(output)
             )
-            if output is not None:
-                output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
-                return (
-                    _target_verify_linear(self.o_proj, output)
-                    if target_verify
-                    else self.o_proj(output)
-                )
 
         # Each query sees its row's tokens up to itself.
         width = cache.index_offset

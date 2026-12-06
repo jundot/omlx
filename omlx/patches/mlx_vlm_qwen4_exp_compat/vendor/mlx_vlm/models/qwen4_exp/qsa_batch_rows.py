@@ -31,6 +31,8 @@ import mlx.core as mx
 from . import qsa_fast
 
 _KERNELS: dict[str, object] = {}
+_SELECT_VALIDATED: set[tuple[int, int, int]] = set()
+_SELECT_FAILED: set[tuple[int, int, int]] = set()
 _SCORE_SIMDS = 8  # pooled blocks (simdgroups) per threadgroup
 _SELECT_THREADS = 1024
 _PARTS = 16  # parts of each row's token list, combined in order
@@ -239,7 +241,8 @@ def batched_rows_attention(
     per = 1
     while per * _SELECT_THREADS < nmax:
         per *= 2
-    if per > qsa_fast._DECODE_SELECT_MAX_PER_THREAD:
+    signature = (block_topk, compress_ratio, per)
+    if per > qsa_fast._DECODE_SELECT_MAX_PER_THREAD or signature in _SELECT_FAILED:
         return None
     rows = batch * length
     index_heads, index_dim = index_queries.shape[1], index_queries.shape[-1]
@@ -291,6 +294,14 @@ def batched_rows_attention(
         output_dtypes=[mx.int32],
         init_value=0,
     )[0]
+    if signature not in _SELECT_VALIDATED:
+        # Metal: register use of larger PER caps some GPUs below 1024 threads.
+        try:
+            mx.eval(tokens)
+        except ValueError:
+            _SELECT_FAILED.add(signature)
+            return None
+        _SELECT_VALIDATED.add(signature)
     counts = [
         block_topk * compress_ratio + k - b * compress_ratio
         for b, k in zip(blocks, key_lens)
