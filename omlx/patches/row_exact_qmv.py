@@ -200,15 +200,19 @@ def _resolve_geometry(
         else:
             # The padding rule is affine's: a format layer of the built-in
             # mode keeps it.
-            pad = getattr(first, "mode", "affine") == "affine" and _padded(
-                bits, qmv_fast_layout(k, max(sizes), bits), max(sizes), k
+            is_affine = getattr(first, "mode", "affine") == "affine"
+            fast = (
+                qmv_fast_layout(k, max(sizes), bits)
+                if is_affine
+                else (k % (32 * vpt) == 0)
             )
+            pad = is_affine and _padded(bits, fast, max(sizes), k)
             per_group, rps = kernels.shared_geometry(vpt, max(sizes), rows, pad)
             if bits == 6 and rows % per_group:
                 # Three inputs share a 6-bit decode. Four pads a five-row
                 # window to eight and regresses the 27B head on the M5 Max.
                 per_group = 3
-            unrolled = False
+            unrolled = (not grouped) and fast and per_group > 1
     else:
         per_group, rps, unrolled = geometry
         if per_group < 1 or rps < 1 or rows % per_group:

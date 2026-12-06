@@ -79,6 +79,7 @@ from omlx.model_discovery import (
     decision_kind,
     detect_model_type,
 )
+from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,7 @@ def _is_qwen4_exp_config(config: dict) -> bool:
     if not isinstance(text_config, dict):
         text_config = {}
     return any(
-        str(model_type or "").lower().startswith("qwen4_exp")
+        is_qwen4_exp_model_type(model_type)
         for model_type in (config.get("model_type"), text_config.get("model_type"))
     )
 
@@ -5394,6 +5395,7 @@ _SIDECAR_PATTERNS = (
     "tokenizer_config.json",
     "special_tokens_map.json",
     "tokenizer.model",
+    "tiktoken.model",
     "generation_config.json",
     "chat_template.json",
     "chat_template.jinja",
@@ -5408,6 +5410,7 @@ _SIDECAR_PATTERNS = (
 _MULTIMODAL_SIDECAR_PATTERNS = (
     "preprocessor_config.json",
     "processor_config.json",
+    "video_preprocessor_config.json",
 )
 
 
@@ -8913,7 +8916,7 @@ def _plan_oq_run(run: _OQRun) -> None:
         "Preparing quantization plan",
     )
     # --- Sanitize-plan discovery ------------------------------------------
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         # The write path may reach here without any collection having run
         # (imatrix cache hit + sensitivity override), so the vendored
         # mlx_vlm.models.qwen4_exp package may not be exposed yet. Without
@@ -8928,7 +8931,9 @@ def _plan_oq_run(run: _OQRun) -> None:
         preserve_mtp=preserve_mtp,
     )
     source_model_type = _stream_source_model_type(config)
-    if sanitize_fn is None and source_model_type in {"qwen4_exp", "glm5_next"}:
+    if sanitize_fn is None and (
+        is_qwen4_exp_model_type(source_model_type) or source_model_type == "glm5_next"
+    ):
         raise RuntimeError(
             f"no model sanitizer for {source_model_type}: refusing to quantize on raw "
             "checkpoint keys (the recipe's tensor rules would not match)"
@@ -9732,7 +9737,9 @@ def quantize_oq_streaming(
         try:
             from transformers import AutoTokenizer
 
-            _tok = AutoTokenizer.from_pretrained(str(source))
+            _tok = AutoTokenizer.from_pretrained(
+                str(source), trust_remote_code=trust_remote_code
+            )
             if hasattr(_tok, "eos_token_id") and _tok.eos_token_id is not None:
                 # Some models have multiple EOS tokens
                 eos_ids = getattr(_tok, "additional_special_tokens_ids", [])
@@ -10382,7 +10389,7 @@ def _prepare_qwen4_exp_layer_inputs(model, layers, calib_data, inputs):
         return None
     args = getattr(layer_model, "args", None)
     model_type = str(getattr(args, "model_type", "")).lower()
-    if not model_type.startswith("qwen4_exp"):
+    if not is_qwen4_exp_model_type(model_type):
         return None
 
     hc_count = _object_config_int(args, "hc_count")
@@ -11918,7 +11925,8 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "qwen4_exp", "glm5_next", "muse_spark", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint"}
+    | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
 )
@@ -11954,7 +11962,7 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         from omlx.patches.hy_v4.language import DecoderLayer
 
         return ModelConfig.from_dict(config).text_config, DecoderLayer
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         from mlx_vlm.models.qwen4_exp.config import TextConfig
         from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
 
@@ -12075,7 +12083,7 @@ def _iter_streamed_layer_blocks(
     the block; the generator drops its own reference before popping the
     next layer so at most one layer's weights are ever resident here.
     """
-    is_qwen4_exp = _stream_source_model_type(config) == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(_stream_source_model_type(config))
     args, layer_cls = _streamed_text_args(
         source, config, trust_remote_code=trust_remote_code
     )
@@ -12390,7 +12398,7 @@ def _streamed_sensitivity_state(
             "position_ids": {"kind": _GLM5_NEXT_LAYER_STATE_KIND},
             "scores": {},
         }
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         inputs, layer_masks, position_ids = _streamed_qwen4_exp_state(
             config, calib_data, inputs
         )
@@ -12717,7 +12725,8 @@ def _collect_imatrix_streaming(
     collect_mtp = (
         require_mtp_entries
         and (
-            _stream_source_model_type(config) in ("qwen4_exp", "glm5_next")
+            is_qwen4_exp_model_type(_stream_source_model_type(config))
+            or _stream_source_model_type(config) == "glm5_next"
             or _is_qwen3_5_stream(config)
         )
         and _has_mtp_heads(config)
@@ -12755,7 +12764,7 @@ def _collect_imatrix_streaming(
     # per-family masks. Each round re-sources it and embeds only its own rows,
     # so one round of layer-0 inputs is resident, not the whole adaptive draw.
     calib_data = calib_data[:max_samples]
-    is_qwen4_exp = _stream_source_model_type(config) == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(_stream_source_model_type(config))
     if is_qwen4_exp:
         # Must precede stage 0: the sanitize-plan discovery inside
         # _streamed_embed_weight needs mlx_vlm.models.qwen4_exp resolvable.
@@ -13919,7 +13928,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         logger.warning("oQe refine: no calibration data, skipped")
         return
     model_type = _stream_source_model_type(config)
-    is_qwen4_exp = model_type == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(model_type)
     is_glm5_next = model_type == "glm5_next"
     if is_qwen4_exp:
         _qwen4_exp_apply_compat_patch()
@@ -14640,7 +14649,9 @@ def _calibration_model(model_path, config, *, trust_remote_code=False):
                 check_loaded(model)
                 from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-                tokenizer = load_tokenizer(Path(model_path))
+                tokenizer = load_tokenizer(
+                    Path(model_path), {"trust_remote_code": trust_remote_code}
+                )
             else:
                 from omlx.utils.model_loading import lm_load_compat as lm_load
 
@@ -14777,7 +14788,11 @@ def _load_or_collect_imatrix(
         # indirection below does not apply: it calibrates the real weights.
         from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-        tokenizer = load_tokenizer(Path(model_path))
+        if is_qwen4_exp_model_type(_stream_source_model_type(config)):
+            _qwen4_exp_apply_compat_patch()
+        tokenizer = load_tokenizer(
+            Path(model_path), {"trust_remote_code": trust_remote_code}
+        )
         entries, collection_metadata = _collect_imatrix_streaming(
             model_path,
             tokenizer,
@@ -15035,7 +15050,9 @@ def _measure_sensitivity(
             check_loaded(model)
             from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             from omlx.utils.model_loading import lm_load_compat as lm_load
 
@@ -15096,9 +15113,9 @@ def _measure_sensitivity_streaming(
     source = Path(model_path)
     from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-    tokenizer = load_tokenizer(source)
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         _qwen4_exp_apply_compat_patch()
+    tokenizer = load_tokenizer(source, {"trust_remote_code": trust_remote_code})
     embed_weight = _streamed_embed_weight(source, config)
     state = _streamed_sensitivity_state(
         tokenizer,
@@ -15530,7 +15547,9 @@ def _measure_sensitivity_from_quantized_model(
                 strict=False,
             )
             check_loaded(model)
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             # Mirror the main quantize path's MTP patch sequence so an
             # MTP-bearing quantized proxy (e.g. a Qwen3.5 LLM oQ output with

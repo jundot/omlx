@@ -471,7 +471,6 @@ def _make_vlm_patched_call(original, fused_call_factory=_make_patched_call):
             fused_format = type(self.gate_up_proj) in _SWITCH_CLASSES
             if x.shape[0] * indices.shape[-1] >= 64 and not fused_format:
                 return original(self, x, indices, weights, shared, residual)
-            # The upstream kernel would copy the strided gate/up views.
             routed = _fused_verify_switch(self, x, indices)
             return self._combine(routed, weights, shared, residual)
         if indices.size < 64:

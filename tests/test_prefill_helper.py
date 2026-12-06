@@ -2025,6 +2025,7 @@ def test_only_a_model_that_gets_a_helper_has_an_adapter(tmp_path):
     assert adapter_for_model("qwen3_5", "vlm", path) is QWEN35
     # The other families keep their adapter on every engine.
     assert adapter_for_model("qwen4-exp", "batched", path) is QWEN4
+    assert adapter_for_model("qwen4_moe", "vlm", path) is QWEN4
 
 
 def test_qwen35_keeps_a_yarn_prompt_off_the_helpers_attention_layers():

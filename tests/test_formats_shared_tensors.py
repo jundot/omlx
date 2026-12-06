@@ -351,14 +351,14 @@ def test_qwen4_ple_fuse_format_shards_keeps_shared_tensors():
         with testing.verified("example"):
             return FormatEmbedding(oqh.OQH_AFFINE, 4, 128, 128, tensors)
 
-    holder = ShardedEmbedding(16, 128, 2)
+    holder = ShardedEmbedding((8, 8), 128)
     holder.shards = [shard(0), shard(0)]
     expected_signs = holder.shards[0]["oqh_signs"]
     assert holder.fuse_quantized_shards() is True
     assert holder.fused["oqh_signs"].shape == (1, 128)
     assert mx.array_equal(holder.fused["oqh_signs"], expected_signs).item()
 
-    bad = ShardedEmbedding(16, 128, 2)
+    bad = ShardedEmbedding((8, 8), 128)
     a, b = shard(0), shard(0)
     b["oqh_signs"] = mx.random.normal(b["oqh_signs"].shape).astype(mx.bfloat16)
     bad.shards = [a, b]

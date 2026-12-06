@@ -754,8 +754,8 @@ def test_shared_rows_run_the_unrolled_tile_this_gpu_computes_right():
     assert _bit_equal(got, _serial(linear, x))
     assert row_exact_qmv._group_plan((linear,), x, 4, (4, 4, True)).shape is not None
     assert list(row_exact_qmv._UNROLLED_VERDICTS.values()) == [True]
-    # Default quantized_linear keeps eae63b6c's rolled policy.
-    assert row_exact_qmv._plan(linear, x, 4).shape is None
+    # Default quantized_linear unrolls wide shared-row fast layouts (#5953).
+    assert row_exact_qmv._plan(linear, x, 4).shape is not None
     # Past the envelope (8 rows of 4 values on qmv's traversal: 32
     # accumulators): rolled even when unrolled=True is asked.
     wide = _linear(2624, 16384, 8, 64, seed=10)
@@ -1294,3 +1294,23 @@ def test_quantized_linears_falls_back_above_four_projections(monkeypatch):
     outputs = row_exact_qmv.quantized_linears(layers, x)
     for linear, got in zip(layers, outputs):
         assert _bit_equal(got, _serial(linear, x))
+
+
+def test_shared_row_plan_unrolls_and_falls_back_when_miscompiled(monkeypatch):
+    n_shared = 8 * row_exact_qmv.kernels.SHARED_ROWS_MIN_TILES
+    linear = _linear(2048, n_shared, 6, 64, seed=11)
+    x = mx.random.normal((1, 4, 2048)).astype(mx.bfloat16)
+    expected = _serial(linear, x)
+    assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), expected)
+    assert list(row_exact_qmv._UNROLLED_VERDICTS.values()) == [True]
+
+    row_exact_qmv._UNROLLED_VERDICTS.clear()
+    linear2 = _linear(2048, n_shared, 6, 64, seed=12)
+    expected2 = _serial(linear2, x)
+    monkeypatch.setattr(
+        row_exact_skeleton,
+        "compile_kernel",
+        _miscompiled(row_exact_skeleton.compile_kernel),
+    )
+    assert _bit_equal(row_exact_qmv.quantized_linear(linear2, x), expected2)
+    assert list(row_exact_qmv._UNROLLED_VERDICTS.values()) == [False]

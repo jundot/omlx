@@ -29,6 +29,7 @@ def _write_fake_python(path: Path) -> None:
         "#!/bin/sh\n"
         'printf "PYTHONHOME=%s\\n" "$PYTHONHOME"\n'
         'printf "PYTHONPATH=%s\\n" "$PYTHONPATH"\n'
+        'printf "PYTHONNOUSERSITE=%s\\n" "$PYTHONNOUSERSITE"\n'
         'printf "ARGS=%s\\n" "$*"\n'
     )
     path.chmod(0o755)
@@ -78,11 +79,13 @@ def test_app_bundle_cli_wrapper_resolves_symlinked_invocation(tmp_path):
     assert direct.stdout.splitlines() == [
         expected_home,
         expected_path,
+        "PYTHONNOUSERSITE=1",
         expected_args,
     ]
     assert linked.stdout.splitlines() == [
         expected_home,
         expected_path,
+        "PYTHONNOUSERSITE=1",
         expected_args,
     ]
 
@@ -119,6 +122,7 @@ def test_app_bundle_ships_a_cluster_interpreter_next_to_the_cli(tmp_path):
         f"PYTHONHOME={app_root}/Resources/Python/cpython-3.11",
         f"PYTHONPATH={app_root}/Resources:"
         f"{app_root}/Resources/Python/framework-mlx-base/lib/python3.11/site-packages",
+        "PYTHONNOUSERSITE=1",
         # No injected "-m omlx.cli": argv reaches the interpreter verbatim.
         "ARGS=-c import omlx",
     ]

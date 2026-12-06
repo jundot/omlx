@@ -29,10 +29,7 @@ from ...patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
 from ...patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
 from ...patches.qwen35_fa256_attention import apply_qwen35_fa256_attention_patch
 from ...patches.qwen35_gdn_chunked import apply_qwen35_gdn_prefill_patch
-from ...patches.qwen35_gdn_prework import (
-    apply_qwen35_gdn_prework_patch,
-    configure_qwen4_decode,
-)
+from ...patches.qwen35_gdn_prework import apply_qwen35_gdn_prework_patch
 from ...patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 from ...patches.qwen35_q4_mlp import (
     apply_qwen35_q4_mlp_patch,
@@ -275,7 +272,7 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
 
 
 class Qwen4ExpAdapter(StageAdapter):
-    model_types = ("qwen4_exp",)
+    model_types = ("qwen4_exp", "qwen4_moe")
     contract = 2
 
     def layer_count(self, lm: Any) -> int:
@@ -332,7 +329,6 @@ class Qwen4ExpAdapter(StageAdapter):
         # The server's engine start installs these prefill kernels.
         apply_sdpa256_attention_patch()
         apply_qwen35_fa256_attention_patch()
-        configure_qwen4_decode(model, wide_projections=False)
         apply_qwen35_gdn_prework_patch()
         apply_qwen35_gdn_prefill_patch()
         apply_qwen35_q4_mlp_patch()

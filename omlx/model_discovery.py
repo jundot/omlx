@@ -104,6 +104,7 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
     # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
     "hy_v4_vl",
     "hy_v4_flash",
+    "qwen4_moe",
     "minimax_m3",
     # The VLM engine's loader also reads the earlier oMLX layout of text-only
     # Muse Spark conversions.

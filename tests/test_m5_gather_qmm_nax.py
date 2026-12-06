@@ -876,6 +876,7 @@ def test_self_test_passes_for_supported_instantiations(plan):
 _EPI_FORMATS = [
     ("affine", 4, 64, mx.bfloat16),  # GLM-5.3, Qwen3.8
     ("mxfp4", 4, 32, mx.bfloat16),  # MiMo-V2.6
+    ("mxfp8", 8, 32, mx.bfloat16),  # Qwen4-35B-A3B-FP8
     ("affine", 4, 32, mx.bfloat16),
     ("affine", 8, 64, mx.float16),
     ("nvfp4", 4, 16, mx.bfloat16),
@@ -1255,19 +1256,22 @@ def test_row_map_bit_identical_to_materialised_rows(case):
 
 
 @needs_nax
-@pytest.mark.parametrize("mode,gs,limit", [("affine", 64, 10.0), ("mxfp4", 32, None)])
+@pytest.mark.parametrize(
+    "mode,bits,gs,limit",
+    [("affine", 4, 64, 10.0), ("mxfp4", 4, 32, None), ("mxfp8", 8, 32, None)],
+)
 @pytest.mark.parametrize("tokens,top_k,E", [(300, 8, 16), (1100, 10, 64)])
-def test_row_map_of_routed_tokens(mode, gs, limit, tokens, top_k, E):
+def test_row_map_of_routed_tokens(mode, bits, gs, limit, tokens, top_k, E):
     """SwitchGLU routing through sort_routes, default plans."""
     K, n = 256, 64
-    wq, scales, biases, _ = _quantized(E, 2 * n, K, mode, 4, gs, mx.bfloat16)
+    wq, scales, biases, _ = _quantized(E, 2 * n, K, mode, bits, gs, mx.bfloat16)
     scores = mx.random.uniform(shape=(1, tokens, E), key=mx.random.key(tokens))
     inds = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
     h = (mx.random.normal((1, tokens, K), key=mx.random.key(1)) * 4.0).astype(
         mx.bfloat16
     )
     x_tok, row_map, idx, _ = sort_routes(mx.expand_dims(h, (-2, -3)), inds)
-    kw = dict(group_size=gs, bits=4, mode=mode, limit=limit)
+    kw = dict(group_size=gs, bits=bits, mode=mode, limit=limit)
     got = nax.sorted_gather_qmm_swiglu(
         x_tok, wq, scales, biases, idx, row_map=row_map, **kw
     )
@@ -1277,18 +1281,20 @@ def test_row_map_of_routed_tokens(mode, gs, limit, tokens, top_k, E):
 
 
 @needs_nax
-@pytest.mark.parametrize("mode,gs", [("affine", 64), ("nvfp4", 16)])
+@pytest.mark.parametrize(
+    "mode,bits,gs", [("affine", 4, 64), ("nvfp4", 4, 16), ("mxfp8", 8, 32)]
+)
 @pytest.mark.parametrize("tokens,top_k,E", [(300, 8, 16), (2048, 8, 128)])
-def test_plain_row_map_of_routed_tokens(mode, gs, tokens, top_k, E):
+def test_plain_row_map_of_routed_tokens(mode, bits, gs, tokens, top_k, E):
     K, N = 256, 128
-    wq, scales, biases, _ = _quantized(E, N, K, mode, 4, gs, mx.bfloat16)
+    wq, scales, biases, _ = _quantized(E, N, K, mode, bits, gs, mx.bfloat16)
     scores = mx.random.uniform(shape=(1, tokens, E), key=mx.random.key(tokens))
     inds = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
     h = (mx.random.normal((1, tokens, K), key=mx.random.key(1)) * 4.0).astype(
         mx.bfloat16
     )
     x_tok, row_map, idx, _ = sort_routes(mx.expand_dims(h, (-2, -3)), inds)
-    kw = dict(group_size=gs, bits=4, mode=mode)
+    kw = dict(group_size=gs, bits=bits, mode=mode)
     got = nax.sorted_gather_qmm(x_tok, wq, scales, biases, idx, row_map=row_map, **kw)
     ref = nax.sorted_gather_qmm(x_tok[row_map], wq, scales, biases, idx, **kw)
     assert got is not None and ref is not None
@@ -1332,7 +1338,7 @@ def test_row_map_unsupported_calls_return_none():
     assert nax.supports(x_tok, w, s, s, idx, 64, 4, "affine", rmap)
 
 
-def test_oqh_swiglu_and_mapped_mxfp8_oqh_return_none():
+def test_oqh_swiglu_and_mapped_oqh_return_none():
     e, k, n, t = 4, 128, 64, 40
     idx = mx.zeros((64,), dtype=mx.uint32)
     x_tok = mx.zeros((t, 1, k), dtype=mx.bfloat16)
@@ -1350,7 +1356,7 @@ def test_oqh_swiglu_and_mapped_mxfp8_oqh_return_none():
         is None
     )
     assert not nax.supports(x_tok, w4, s_oqh, None, idx, 64, 4, "oqh", rmap)
-    assert not nax.supports(x_tok, w8, s_fp8, None, idx, 32, 8, "mxfp8", rmap)
+    assert nax.supports(x_tok, w8, s_fp8, None, idx, 32, 8, "mxfp8", rmap)
     assert (
         nax.sorted_gather_qmm(
             x_tok,
@@ -1361,21 +1367,6 @@ def test_oqh_swiglu_and_mapped_mxfp8_oqh_return_none():
             group_size=64,
             bits=4,
             mode="oqh",
-            verify=False,
-            row_map=rmap,
-        )
-        is None
-    )
-    assert (
-        nax.sorted_gather_qmm(
-            x_tok,
-            w8,
-            s_fp8,
-            None,
-            idx,
-            group_size=32,
-            bits=8,
-            mode="mxfp8",
             verify=False,
             row_map=rmap,
         )

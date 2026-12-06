@@ -28,11 +28,12 @@ clear returns without publishing.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from itertools import chain
 from operator import is_
 from typing import Any
 
+import mlx.core as mx
 import mlx.nn as nn
 
 _SLOTS_LOCK = threading.Lock()
@@ -128,4 +129,36 @@ def clear_cached(module: nn.Module) -> None:
         d[_EPOCH_SLOT] = d.get(_EPOCH_SLOT, 0) + 1
 
 
-__all__ = ["cached_per_module", "clear_cached", "register_slot"]
+def stacked_weights(
+    linears: Sequence[nn.Module], slot: str
+) -> tuple[mx.array, list[int]]:
+    """The ``linears``' weights stacked by rows, and the row offsets to split them.
+
+    The stack is built once and each linear's weight becomes a view of it, so
+    the projections hold their weights once. It is cached in the first linear's
+    ``__dict__[slot]`` until any of those weights is replaced.
+    """
+    first = linears[0]
+    current = tuple(linear.weight for linear in linears)
+    entry = first.__dict__.get(slot)
+    if entry is not None and all(map(is_, entry[0], current)):
+        return entry[1], entry[2]
+    since = epoch(first)
+    stacked = mx.concatenate(current, axis=0)
+    mx.eval(stacked)
+    offsets = []
+    offset = 0
+    for linear in linears:
+        rows = linear.weight.shape[0]
+        linear.weight = stacked[offset : offset + rows]
+        offset += rows
+        offsets.append(offset)
+    offsets.pop()
+    views = tuple(linear.weight for linear in linears)
+    mx.eval(views)
+    mx.clear_cache()
+    publish(first, slot, since, (views, stacked, offsets))
+    return stacked, offsets
+
+
+__all__ = ["cached_per_module", "clear_cached", "register_slot", "stacked_weights"]

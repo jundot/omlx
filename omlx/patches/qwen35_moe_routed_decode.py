@@ -106,7 +106,19 @@ import mlx.nn as nn
 import numpy as np
 
 from .. import formats
-from ..formats import Dot, kernels, transforms, tuning
+from ..formats import (
+    Dot,
+    ApplyRead,
+    DotReads,
+    LoadRead,
+    MaddRead,
+    Pointer,
+    TypeParam,
+    kernels,
+    transforms,
+    tuning,
+)
+from ..formats.affine import qmv_fast_layout
 from ..formats.linear import (
     _LINEAR_CLASSES,
     _SWITCH_CLASSES,
@@ -170,6 +182,296 @@ def _down_rows(rows: int) -> int:
     return 2 if rows == 1 else _DOWN_ROWS
 
 
+_DOT_READS = DotReads(
+    load=LoadRead(
+        input=TypeParam("XP"),
+        scratch=Pointer("thread", "float", const=False),
+        returns="float",
+        params=("x", "x_thread"),
+    ),
+    madd=MaddRead(
+        scratch=Pointer("thread", "float", const=True, const_first=True),
+        params=("acc", "r", "x_thread", "sum"),
+    ),
+)
+
+_MXFP8_DOT_READS = DotReads(
+    load=_DOT_READS.load,
+    madd=_DOT_READS.madd,
+    apply=ApplyRead(
+        scratch=Pointer("thread", "float", const=True, const_first=True),
+        params=("acc", "d", "x_thread", "sum"),
+    ),
+)
+
+# MXFP8 (E4M3 weights, E8M0 group-32 scales) dot face matching MLX 0.32.5
+# fp_qmv_fast_impl (VPT=8, K % 256 == 0) and fp_qmv_impl (VPT=4).
+_MXFP8_DOT_SOURCE = r"""
+namespace __NS__ {
+inline float omlx_e8m0_to_float(uint8_t bits) {
+  uint32_t out = (bits == 0)
+      ? 0x400000u
+      : (bits == 0xFFu ? 0x7FC00000u : (uint32_t(bits) << 23));
+  return as_type<float>(out);
+}
+
+inline float omlx_e4m3_to_float(uint8_t bits) {
+  uint16_t v = bits & 127;
+  uint16_t sign_bit = ((uint16_t)((bits >> 7) & 1)) << 15;
+  uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
+  half scaled = as_type<half>(u) * 256.0;
+  return static_cast<float>(scaled);
+}
+
+struct Dot {
+  static constant constexpr int CONTRACT = 1;
+  const device uint8_t* codes;
+  const device uint8_t* scales;
+
+  template <int K>
+  struct Lanes {
+    static constant constexpr int VPT = __VPT__;
+    static constant constexpr int BLOCK = 32 * VPT;
+    static constant constexpr int ROW_W = K;
+    static constant constexpr int ROW_G = K / 32;
+    static constant constexpr int SCALE_STEP = 32 / VPT;
+
+    const device uint8_t* w;
+    const device uint8_t* s;
+
+    Lanes(Dot m, size_t row, uint lane)
+        : w(m.codes + row * size_t(ROW_W) + int(lane) * VPT),
+          s(m.scales + row * size_t(ROW_G) + int(lane) / SCALE_STEP) {}
+
+    struct Row {
+      const device uint8_t* w;
+      float s;
+    };
+
+    Row row(int r) const {
+      return {w + size_t(r) * ROW_W, omlx_e8m0_to_float(s[size_t(r) * ROW_G])};
+    }
+
+    void step() {
+      w += BLOCK;
+      s += BLOCK / 32;
+    }
+
+    __OMLX_READ_LOAD__ {
+      for (int i = 0; i < VPT; i++) {
+        x_thread[i] = float(x[i]);
+      }
+      return 0.0f;
+    }
+
+    __OMLX_READ_MADD__ {
+      (void)sum;
+      float accum = 0.0f;
+      for (int i = 0; i < VPT; i++) {
+        accum += x_thread[i] * omlx_e4m3_to_float(r.w[i]);
+      }
+      return acc + r.s * accum;
+    }
+
+    struct Decoded {
+      float w[VPT];
+      float s;
+    };
+
+    static Decoded decode(Row r) {
+      Decoded d;
+      for (int i = 0; i < VPT; i++) {
+        d.w[i] = omlx_e4m3_to_float(r.w[i]);
+      }
+      d.s = r.s;
+      return d;
+    }
+
+    __OMLX_READ_APPLY__ {
+      (void)sum;
+      float accum = 0.0f;
+      for (int i = 0; i < VPT; i++) {
+        accum += x_thread[i] * d.w[i];
+      }
+      return acc + d.s * accum;
+    }
+
+    float finish(int, float sum) const { return sum; }
+  };
+};
+}  // namespace __NS__
+"""
+
+# Dense bf16/fp16 rows matching MLX gemv_t (BN=1, SN=32, TN=4, K % 128 == 0).
+# Uses a specialized qmv_rows overload to preserve gemv_t's simd_shuffle_down
+# reduction order bit for bit.
+_DENSE_DOT_SOURCE = r"""
+namespace omlx_dense_dot {
+template <typename T>
+struct Dot {
+  static constant constexpr int CONTRACT = 1;
+  const device uint8_t* codes;
+
+  template <int K>
+  struct Lanes {
+    static constant constexpr int VPT = 4;
+    static constant constexpr int BLOCK = 128;
+    struct Row {};
+    __OMLX_READ_LOAD__ { (void)x; (void)x_thread; return 0.0f; }
+    __OMLX_READ_MADD__ { (void)r; (void)x_thread; (void)sum; return acc; }
+  };
+};
+}  // namespace omlx_dense_dot
+
+template <typename T, int K, int NA, int NB, typename XP>
+METAL_FUNC void qmv_rows(
+    omlx_dense_dot::Dot<T> ma,
+    size_t row_a,
+    omlx_dense_dot::Dot<T> mb,
+    size_t row_b,
+    XP x,
+    uint simd_lid,
+    thread float* result) {
+  const device T* wa = ((const device T*)ma.codes) + row_a * size_t(K);
+  const device T* wb = ((const device T*)mb.codes) + row_b * size_t(K);
+  for (int row = 0; row < NA + NB; row++) {
+    result[row] = 0.0f;
+  }
+  for (int i = 0; i < K / 128; i++) {
+    const int bn = int(simd_lid) * 4 + i * 128;
+    float v_coeff[4];
+    for (int tn = 0; tn < 4; tn++) {
+      v_coeff[tn] = static_cast<float>(x[bn + tn]);
+    }
+    for (int row = 0; row < NA + NB; row++) {
+      const bool a = row < NA;
+      const int r = a ? row : row - NA;
+      const device T* wl = (a ? wa : wb) + r * size_t(K) + bn;
+      T inter[4];
+      for (int tn = 0; tn < 4; tn++) {
+        inter[tn] = wl[tn];
+      }
+      for (int tn = 0; tn < 4; tn++) {
+        result[row] += inter[tn] * v_coeff[tn];
+      }
+    }
+  }
+  for (int row = 0; row < NA + NB; row++) {
+    for (ushort sn = 16; sn >= 1; sn >>= 1) {
+      result[row] += metal::simd_shuffle_down(result[row], sn);
+    }
+  }
+}
+"""
+
+# Dense bf16/fp16 rows matching MLX gemv_t split-K (BN=8, SN=32, TN=4,
+# K >= 16 * N and K % 1024 == 0) used for shared_expert_gate (N=1).
+_DENSE_SPLIT8_DOT_SOURCE = r"""
+namespace omlx_dense_split8_dot {
+template <typename T>
+struct Dot {
+  static constant constexpr int CONTRACT = 1;
+  const device uint8_t* codes;
+
+  template <int K>
+  struct Lanes {
+    static constant constexpr int VPT = 4;
+    static constant constexpr int BLOCK = 128;
+    struct Row {};
+    __OMLX_READ_LOAD__ { (void)x; (void)x_thread; return 0.0f; }
+    __OMLX_READ_MADD__ { (void)r; (void)x_thread; (void)sum; return acc; }
+  };
+};
+}  // namespace omlx_dense_split8_dot
+
+template <typename T, int K, int NA, int NB, typename XP>
+METAL_FUNC void qmv_rows(
+    omlx_dense_split8_dot::Dot<T> ma,
+    size_t row_a,
+    omlx_dense_split8_dot::Dot<T> mb,
+    size_t row_b,
+    XP x,
+    uint simd_lid,
+    thread float* result) {
+  (void)mb;
+  (void)row_b;
+  const device T* wa = ((const device T*)ma.codes) + row_a * size_t(K);
+  for (int row = 0; row < NA; row++) {
+    const device T* wl = wa + row * size_t(K);
+    float acc[8];
+    for (int sgn = 0; sgn < 8; sgn++) {
+      acc[sgn] = 0.0f;
+    }
+    for (int i = 0; i < K / 1024; i++) {
+      for (int sgn = 0; sgn < 8; sgn++) {
+        const int bn = i * 1024 + (sgn * 32 + int(simd_lid)) * 4;
+        float v_coeff[4];
+        for (int tn = 0; tn < 4; tn++) {
+          v_coeff[tn] = static_cast<float>(x[bn + tn]);
+        }
+        T inter[4];
+        for (int tn = 0; tn < 4; tn++) {
+          inter[tn] = wl[bn + tn];
+        }
+        for (int tn = 0; tn < 4; tn++) {
+          acc[sgn] += inter[tn] * v_coeff[tn];
+        }
+      }
+    }
+    for (int sgn = 0; sgn < 8; sgn++) {
+      for (ushort sn = 16; sn >= 1; sn >>= 1) {
+        acc[sgn] += metal::simd_shuffle_down(acc[sgn], sn);
+      }
+    }
+    float total = acc[0];
+    for (int sgn = 1; sgn < 8; sgn++) {
+      total += acc[sgn];
+    }
+    result[row] = total;
+  }
+}
+"""
+
+
+@cache
+def _mxfp8_dot(fast: bool) -> Dot:
+    ns = "omlx_mxfp8_fast" if fast else "omlx_mxfp8_slow"
+    vpt = 8 if fast else 4
+    return Dot(
+        key=f"mxfp8_b8g32{'f' if fast else 's'}",
+        source=_MXFP8_DOT_SOURCE.replace("__NS__", ns).replace("__VPT__", str(vpt)),
+        type=f"{ns}::Dot",
+        tensors=("scales",),
+        dtypes=(mx.bfloat16, mx.float16),
+        vpt=vpt,
+        reads=_MXFP8_DOT_READS,
+    )
+
+
+@cache
+def _dense_dot() -> Dot:
+    return Dot(
+        key="dense",
+        source=_DENSE_DOT_SOURCE,
+        type="omlx_dense_dot::Dot<T>",
+        tensors=(),
+        dtypes=(mx.bfloat16, mx.float16),
+        vpt=0,
+        reads=_DOT_READS,
+    )
+
+
+@cache
+def _dense_split8_dot() -> Dot:
+    return Dot(
+        key="dense_split8",
+        source=_DENSE_SPLIT8_DOT_SOURCE,
+        type="omlx_dense_split8_dot::Dot<T>",
+        tensors=(),
+        dtypes=(mx.bfloat16, mx.float16),
+        vpt=0,
+        reads=_DOT_READS,
+    )
 _COMMON = r"""
 using namespace metal;
 
@@ -1386,6 +1688,40 @@ class _Plan(NamedTuple):
     window_miss: object = None  # bound once at _build_plan: plain / tx
 
 
+def _mxfp8_ok(layer, cls) -> bool:
+    return (
+        type(layer) is cls
+        and layer.bits == 8
+        and layer.group_size == 32
+        and layer.mode == "mxfp8"
+        and layer.get("biases") is None
+        and "bias" not in layer
+        and "global_scale" not in layer
+        and layer["scales"].dtype == mx.uint8
+    )
+
+
+def _mxfp8_dot_for(layer, k: int, n: int) -> Dot | None:
+    if (
+        layer["weight"].shape[-2:] != (n, k * layer.bits // 32)
+        or k % layer.group_size
+        or layer["scales"].shape[-2:] != (n, k // layer.group_size)
+    ):
+        return None
+    return _mxfp8_dot(
+        qmv_fast_layout(k, n, layer.bits, gathered=layer["weight"].ndim == 3)
+    )
+
+
+def _dense_linear_ok(layer, dtype: mx.Dtype) -> bool:
+    return (
+        type(layer) is nn.Linear
+        and "bias" not in layer
+        and layer["weight"].ndim == 2
+        and layer["weight"].dtype == dtype
+    )
+
+
 def _bind_with_key(layer):
     bound = formats.input_transform(layer)
     if bound is None:
@@ -1421,7 +1757,13 @@ def _projection_dot(layer, k: int, n: int) -> Dot | None:
 
 
 def _shared_formats(
-    block, hidden: int, dtype: mx.Dtype, gate_up=None, gu_has_tx: bool = False
+    block,
+    hidden: int,
+    dtype: mx.Dtype,
+    gate_up=None,
+    gu_has_tx: bool = False,
+    *,
+    allow_dense: bool = False,
 ):
     """(width, gate+up, down, gate) dot faces, operands and whether shared
     gate/up share the routed ``rx`` of a foldable shared expert and gate, or
@@ -1437,52 +1779,80 @@ def _shared_formats(
         shared.get("down_proj"),
         gate,
     )
-    if not all(_plain(layer, nn.QuantizedLinear, *_LINEAR_CLASSES) for layer in layers):
-        return None
     gate_proj, up_proj, down_proj, _ = layers
+    if all(_plain(layer, nn.QuantizedLinear, *_LINEAR_CLASSES) for layer in layers):
+        if (
+            formats.input_transform(down_proj) is not None
+            or formats.input_transform(gate) is not None
+        ):
+            return None
+        s_gate_tx = formats.input_transform(gate_proj)
+        s_up_tx = formats.input_transform(up_proj)
+        if s_gate_tx is None and s_up_tx is None:
+            shared_uses_rx = False
+        elif (
+            gu_has_tx
+            and gate_up is not None
+            and s_gate_tx is not None
+            and s_up_tx is not None
+            and transforms.same_transform(gate_proj, gate_up)
+            and transforms.same_transform(up_proj, gate_up)
+        ):
+            shared_uses_rx = True
+        else:
+            return None
+        width = gate_proj[formats.tensor_names(gate_proj)[0]].shape[0]
+        gu_fmt = _projection_dot(gate_proj, hidden, width)
+        d_fmt = _projection_dot(down_proj, width, hidden)
+        g_fmt = _projection_dot(gate, hidden, 1)
+        if (
+            gu_fmt is None
+            or d_fmt is None
+            or g_fmt is None
+            or _projection_dot(up_proj, hidden, width) != gu_fmt
+            or not all(face.exact_for(dtype) for face in (gu_fmt, d_fmt, g_fmt))
+            or width % (_GATE_UP_ROWS * _GATE_UP_SIMDGROUPS)
+        ):
+            return None
+        return (
+            width,
+            gu_fmt,
+            d_fmt,
+            g_fmt,
+            _operands(gate_proj, gu_fmt)
+            + _operands(up_proj, gu_fmt)
+            + _operands(gate, g_fmt),
+            _operands(down_proj, d_fmt),
+            shared_uses_rx,
+        )
     if (
-        formats.input_transform(down_proj) is not None
-        or formats.input_transform(gate) is not None
+        not allow_dense
+        or gu_has_tx
+        or not all(_dense_linear_ok(layer, dtype) for layer in layers)
     ):
         return None
-    s_gate_tx = formats.input_transform(gate_proj)
-    s_up_tx = formats.input_transform(up_proj)
-    if s_gate_tx is None and s_up_tx is None:
-        shared_uses_rx = False
-    elif (
-        gu_has_tx
-        and gate_up is not None
-        and s_gate_tx is not None
-        and s_up_tx is not None
-        and transforms.same_transform(gate_proj, gate_up)
-        and transforms.same_transform(up_proj, gate_up)
-    ):
-        shared_uses_rx = True
-    else:
-        return None
-    width = gate_proj[formats.tensor_names(gate_proj)[0]].shape[0]
-    gu_fmt = _projection_dot(gate_proj, hidden, width)
-    d_fmt = _projection_dot(down_proj, width, hidden)
-    g_fmt = _projection_dot(gate, hidden, 1)
+    width = gate_proj["weight"].shape[0]
     if (
-        gu_fmt is None
-        or d_fmt is None
-        or g_fmt is None
-        or _projection_dot(up_proj, hidden, width) != gu_fmt
-        or not all(face.exact_for(dtype) for face in (gu_fmt, d_fmt, g_fmt))
+        gate_proj["weight"].shape != (width, hidden)
+        or up_proj["weight"].shape != (width, hidden)
+        or down_proj["weight"].shape != (hidden, width)
+        or gate["weight"].shape != (1, hidden)
         or width % (_GATE_UP_ROWS * _GATE_UP_SIMDGROUPS)
+        or not (64 < hidden < 16 * width and hidden % 128 == 0)
+        or not (64 < width < 16 * hidden and width % 128 == 0)
+        or not (hidden >= 16 and hidden % 1024 == 0)
     ):
         return None
+    dense_fmt = _dense_dot()
+    gate_fmt = _dense_split8_dot()
     return (
         width,
-        gu_fmt,
-        d_fmt,
-        g_fmt,
-        _operands(gate_proj, gu_fmt)
-        + _operands(up_proj, gu_fmt)
-        + _operands(gate, g_fmt),
-        _operands(down_proj, d_fmt),
-        shared_uses_rx,
+        dense_fmt,
+        dense_fmt,
+        gate_fmt,
+        (gate_proj["weight"], up_proj["weight"], gate["weight"]),
+        (down_proj["weight"],),
+        False,
     )
 
 
@@ -1662,7 +2032,10 @@ def _build_plan(block, dtype: mx.Dtype = mx.bfloat16) -> _Plan | None:
         return None
     gate_up = switch_mlp.get("gate_up_proj")
     down = switch_mlp.get("down_proj")
-    if not (
+    is_mxfp8 = _mxfp8_ok(gate_up, QuantizedSwitchLinear) and _mxfp8_ok(
+        down, QuantizedSwitchLinear
+    )
+    if not is_mxfp8 and not (
         _plain(gate_up, QuantizedSwitchLinear, *_SWITCH_CLASSES)
         and _plain(down, QuantizedSwitchLinear, *_SWITCH_CLASSES)
     ):
@@ -1672,8 +2045,12 @@ def _build_plan(block, dtype: mx.Dtype = mx.bfloat16) -> _Plan | None:
     if width % 2:
         return None
     inter = width // 2
-    gu_fmt = _projection_dot(gate_up, hidden, width)
-    d_fmt = _projection_dot(down, inter, hidden)
+    if is_mxfp8:
+        gu_fmt = _mxfp8_dot_for(gate_up, hidden, width)
+        d_fmt = _mxfp8_dot_for(down, inter, hidden)
+    else:
+        gu_fmt = _projection_dot(gate_up, hidden, width)
+        d_fmt = _projection_dot(down, inter, hidden)
     rows = _GATE_UP_ROWS * _GATE_UP_SIMDGROUPS
     if (
         gu_fmt is None
@@ -1704,7 +2081,14 @@ def _build_plan(block, dtype: mx.Dtype = mx.bfloat16) -> _Plan | None:
     transformed = routed_x or d_tx is not None
     gate_up_operands = tuple(_expert_view(a) for a in _operands(gate_up, gu_fmt))
     down_operands = tuple(_expert_view(a) for a in _operands(down, d_fmt))
-    shared = _shared_formats(block, hidden, dtype, gate_up=gate_up, gu_has_tx=routed_x)
+    shared = _shared_formats(
+        block,
+        hidden,
+        dtype,
+        gate_up=gate_up,
+        gu_has_tx=routed_x,
+        allow_dense=is_mxfp8,
+    )
     if shared is not None and (
         kernels.table_bytes(gu_fmt, shared[1], shared[3]) > formats.TABLE_BYTES
         or kernels.table_bytes(d_fmt, shared[2]) > formats.TABLE_BYTES

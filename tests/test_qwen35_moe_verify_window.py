@@ -1752,3 +1752,41 @@ def test_transformed_format_router_uses_row_exact_and_verify_window(
     block.gate["bias"] = mx.zeros((experts,), dtype=mx.bfloat16)
     assert not _window_router_ok(block.gate, mx.bfloat16)
     _BLOCKS.clear()
+
+
+def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
+    from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
+
+    from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
+
+    hidden, inter, experts = 2048, 512, 256
+    mx.random.seed(123)
+    args = SimpleNamespace(
+        hidden_size=hidden,
+        moe_intermediate_size=inter,
+        shared_expert_intermediate_size=inter,
+        num_experts=experts,
+        num_experts_per_tok=8,
+        norm_topk_prob=True,
+    )
+    block = Qwen3_5MoeSparseMoeBlock(args)
+    block.set_dtype(mx.bfloat16)
+    sm = block.switch_mlp
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        setattr(sm, name, getattr(sm, name).to_quantized(32, 8, mode="mxfp8"))
+    block.eval()
+    model = _FakeQwen4Model()
+    model.named_modules = lambda: [("mlp.switch_mlp", sm)]
+    assert apply_qwen35_moe_gate_up_fusion(model) == 1
+    mx.eval(block.parameters())
+
+    for rows in (1, 3, 4, 8):
+        x = _inputs(rows, 1, hidden=hidden)
+        _check(block, x, engaged)
+
+    batched = _inputs(4, 0, hidden=hidden).reshape(4, 1, hidden)
+    count = len(engaged)
+    got = block(batched)
+    ref = _serial(block, batched)
+    assert engaged[count:] == [True]
+    assert _same_bits(got, ref.reshape(got.shape))

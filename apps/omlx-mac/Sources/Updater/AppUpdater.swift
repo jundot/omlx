@@ -411,10 +411,11 @@ final class AppUpdater {
 
     // MARK: - Mount / unmount
 
-    private nonisolated static func mountDMG(at dmg: URL) throws -> URL {
+    nonisolated static func mountDMG(at dmg: URL) throws -> URL {
         // macOS: hdiutil is deprecated in 27; diskutil image attach exists since 13
-        let mountDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("omlx-mount-\(UUID().uuidString)", isDirectory: true)
+        // macOS 26: diskutil image attach needs the --mountPoint directory to exist
+        let mountDir = dmg.deletingLastPathComponent().appendingPathComponent("mount", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
         let result = try UpdateInstaller.runProcess(
             "/usr/sbin/diskutil",
             arguments: ["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mountDir.path, dmg.path]
@@ -425,7 +426,7 @@ final class AppUpdater {
         return mountDir
     }
 
-    private nonisolated static func unmountDMG(at mountPoint: URL) throws {
+    nonisolated static func unmountDMG(at mountPoint: URL) throws {
         let result = try UpdateInstaller.runProcess(
             "/usr/sbin/diskutil",
             arguments: ["eject", "force", mountPoint.path]
@@ -490,12 +491,6 @@ final class AppUpdater {
 
     // MARK: - Swap + relaunch (called from outside, right before terminate)
 
-    /// Registers a one-shot launchd worker that:
-    ///   1. waits for our PID to exit
-    ///   2. replaces the running .app with the staged one
-    ///   3. strips com.apple.quarantine
-    ///   4. `open`s the replaced .app
-    /// Must be called immediately before `NSApp.terminate(nil)`.
     @discardableResult
     static func performSwapAndRelaunch() -> Bool {
         if swapScheduled { return true }
@@ -504,19 +499,11 @@ final class AppUpdater {
         let staged = app.deletingLastPathComponent().appendingPathComponent(stagedAppName)
         guard FileManager.default.fileExists(atPath: staged.path) else { return false }
 
-        guard let executable = Bundle.main.executableURL else {
-            NSLog("oMLX: failed to locate executable for updater worker")
-            return false
-        }
         do {
-            try UpdateInstaller.submitWorker(
+            try UpdateInstaller.startWorker(
                 parentPID: ProcessInfo.processInfo.processIdentifier,
                 liveApp: app,
-                stagedApp: staged,
-                executable: executable,
-                jobsDirectory: AppConfig.appSupportURL().appendingPathComponent(
-                    UpdateInstaller.jobsDirectoryName
-                )
+                stagedApp: staged
             )
             swapScheduled = true
         } catch {

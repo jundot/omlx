@@ -53,6 +53,9 @@ from typing import NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_vlm.speculative.ops.linear import _target_verify_linear
+
+from omlx.patches.module_cache import cached_per_module, stacked_weights
 
 from omlx import formats
 from omlx.formats import affine, kernels
@@ -1875,6 +1878,7 @@ def _decode_launch(
 
 _TAILS: dict[tuple[int, int], object] = {}
 _ACTS: dict[int, object] = {}
+_INJ_ACTS: dict[int, object] = {}
 
 
 def _act(hc: int):
@@ -1882,6 +1886,15 @@ def _act(hc: int):
     fn = _ACTS.get(hc)
     if fn is None:
         fn = _ACTS.setdefault(hc, mx.compile(lambda y: nn.silu(y / hc), shapeless=True))
+    return fn
+
+
+def _inj_act(hc: int):
+    """Compiled 2 * sigmoid(inj / hc): one launch that rounds like the eager ops."""
+    fn = _INJ_ACTS.get(hc)
+    if fn is None:
+        fn = mx.compile(lambda y: 2 * mx.sigmoid(y / hc), shapeless=True)
+        _INJ_ACTS[hc] = fn
     return fn
 
 
@@ -2426,10 +2439,437 @@ def warm_model_dispatch(model, *, prefill_lengths: tuple[int, ...] = ()) -> None
                     mx.eval(_tail(plan.hc, plan.hidden)(z, z))
 
 
+_FAILURE_LOGGED = False
+
+
+def _rows_of(hyper_input) -> int | None:
+    if not (
+        isinstance(hyper_input, mx.array)
+        and hyper_input.ndim == 3
+        and hyper_input.dtype in _DTYPES
+    ):
+        return None
+    return hyper_input.shape[0] * hyper_input.shape[1]
+
+
+def _dense_ok(linear, dtype) -> bool:
+    return (
+        type(linear) is nn.Linear
+        and isinstance(getattr(linear, "weight", None), mx.array)
+        and linear.weight.dtype == dtype
+        and "bias" not in linear
+    )
+
+
+def _check_dense_static_layout(module):
+    hidden = getattr(module, "hidden_size", None)
+    lowrank = getattr(module, "hc_lowrank", None)
+    hc_count = getattr(module, "hc_count", None)
+    if not (
+        isinstance(hidden, int)
+        and isinstance(lowrank, int)
+        and isinstance(hc_count, int)
+        and hidden > 0
+        and lowrank > 0
+        and hc_count > 0
+        and hidden % 64 == 0
+        and lowrank % 64 == 0
+    ):
+        return False
+    norm = getattr(module, "hc_norm", None)
+    if not (
+        norm is not None
+        and getattr(norm, "group_size", None) == hidden
+        and isinstance(getattr(norm, "weight", None), mx.array)
+        and norm.weight.dtype in _DTYPES
+        and norm.weight.shape == (hc_count * hidden,)
+    ):
+        return False
+    dtype = norm.weight.dtype
+    if not (
+        _dense_ok(getattr(module, "input_mix_weight_down", None), dtype)
+        and _dense_ok(getattr(module, "input_mix_weight_up", None), dtype)
+    ):
+        return False
+    if "block_inject_weight" in module and not _dense_ok(
+        module.block_inject_weight, dtype
+    ):
+        return False
+    return dtype
+
+
+def dense_compatible(module, hyper_input: mx.array) -> bool:
+    rows = _rows_of(hyper_input)
+    if not enabled() or hyper_input.ndim != 3 or rows is None or rows <= 0:
+        return False
+    if mx.default_device() != mx.gpu:
+        return False
+    dtype = cached_per_module(
+        module, "_omlx_hc_dense_layout", _check_dense_static_layout
+    )
+    return (
+        hyper_input.dtype == dtype
+        and hyper_input.shape[-1] == module.hc_count * module.hidden_size
+    )
+
+
+_DENSE_V2_MAX_ROWS = MAX_ROWS
+_DENSE_UP_HPS = 2
+
+# Exact MLX 0.32 Sigmoid in T (verified across all 65,536 bf16 and fp16 values).
+_DENSE_V2_HEADER = r"""
+inline half omlx_hc_sigmoid(half x) {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+}
+
+inline bfloat omlx_hc_sigmoid(bfloat x) {
+    const float g = float(x);
+    const bfloat e = bfloat(1.0f + float(bfloat(metal::precise::exp(metal::abs(g)))));
+    const bfloat sy = bfloat(metal::precise::divide(1.0f, float(e)));
+    return g < 0.0f ? sy : bfloat(1.0f - float(sy));
+}
+"""
+
+# Dense BF16/FP16 down/inject + activation (MLX gemv_t BN=8, K >= 16*R,
+# K % 1024 == 0) and up + stream mix (MLX gemv_t BN=1 + _tail), bit-identical
+# to canonical dense_forward across 1..16 decode/verify rows.
+# Threadgroup (y=row, z=g) keeps consecutive verify rows on the same weight
+# rows back to back for L1/L2 reuse without templating M or dividing gy.
+_DENSE_DOWN_SOURCE = r"""
+    const int row = int(threadgroup_position_in_grid.y);
+    const int g = int(threadgroup_position_in_grid.z);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr int NDG = R / RPS;
+    constexpr int MAXR = RPS > HC ? RPS : HC;
+    static_assert(K % 1024 == 0 && R % RPS == 0 && MAXR <= 32, "dense HC down geometry");
+    threadgroup float tgp_res[8 * MAXR];
+    const bool is_down = g < NDG;
+    if (!is_down && INJ == 0) return;
+    const int out_row = g * RPS;
+    const device T* xrow = xn + (size_t)row * K;
+    const device T* wbase = is_down ? (down_w + (size_t)out_row * K) : inject_w;
+    const int nrows = is_down ? RPS : HC;
+    float res[MAXR];
+    for (int r = 0; r < MAXR; ++r) res[r] = 0.0f;
+    for (int i = 0; i < K / 1024; ++i) {
+        const int bn = i * 1024 + (int(sg) * 32 + int(lane)) * 4;
+        float vc[4];
+        for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(xrow[bn + tn]);
+        for (int r = 0; r < nrows; ++r) {
+            const device T* wl = wbase + (size_t)r * K + bn;
+            T inter[4];
+            for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+            for (int tn = 0; tn < 4; ++tn) res[r] += inter[tn] * vc[tn];
+        }
+    }
+    for (int r = 0; r < nrows; ++r) {
+        for (ushort sn = 16; sn >= 1; sn >>= 1) {
+            res[r] += simd_shuffle_down(res[r], sn);
+        }
+    }
+    if (lane == 0) {
+        for (int r = 0; r < nrows; ++r) tgp_res[sg * MAXR + r] = res[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && int(lane) < nrows) {
+        const int r = int(lane);
+        float total = tgp_res[r];
+        for (int sgn = 1; sgn < 8; ++sgn) total += tgp_res[sgn * MAXR + r];
+        const T d = static_cast<T>(total);
+        const T q = static_cast<T>(float(d) / float(HC));
+        if (is_down) {
+            act[(size_t)row * R + out_row + r] = q * omlx_hc_sigmoid(q);
+        } else {
+            inj[(size_t)row * HC + r] = static_cast<T>(2.0f * float(omlx_hc_sigmoid(q)));
+        }
+    }
+"""
+
+_DENSE_U2_SOURCE = r"""
+    constexpr int NSG = 4;
+    const int row = int(threadgroup_position_in_grid.y);
+    const int hb = int(threadgroup_position_in_grid.z);
+    const uint t = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup T acts[R];
+    const device T* act_row = act + (size_t)row * R;
+    for (int i = int(t); i < R; i += NSG * 32) {
+        acts[i] = act_row[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int h0 = (hb * NSG + int(sg)) * HPS;
+    float acc[HPS][HC];
+    for (int j = 0; j < HPS; ++j) {
+        for (int s = 0; s < HC; ++s) acc[j][s] = 0.0f;
+    }
+    for (int i = 0; i < R / 128; ++i) {
+        const int bn = i * 128 + int(lane) * 4;
+        float vc[4];
+        for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(acts[bn + tn]);
+        for (int j = 0; j < HPS; ++j) {
+            const int h = h0 + j;
+            for (int s = 0; s < HC; ++s) {
+                const device T* wl = up_w + ((size_t)s * H + h) * R + bn;
+                T inter[4];
+                for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+                for (int tn = 0; tn < 4; ++tn) acc[j][s] += inter[tn] * vc[tn];
+            }
+        }
+    }
+    if (R % 128 != 0) {
+        const int bn = (R / 128) * 128 + int(lane) * 4;
+        if (bn < R) {
+            float vc[4];
+            for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(acts[bn + tn]);
+            for (int j = 0; j < HPS; ++j) {
+                const int h = h0 + j;
+                for (int s = 0; s < HC; ++s) {
+                    const device T* wl = up_w + ((size_t)s * H + h) * R + bn;
+                    T inter[4];
+                    for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+                    for (int tn = 0; tn < 4; ++tn) acc[j][s] += inter[tn] * vc[tn];
+                }
+            }
+        }
+    }
+    for (int j = 0; j < HPS; ++j) {
+        for (int s = 0; s < HC; ++s) {
+            for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                acc[j][s] += simd_shuffle_down(acc[j][s], sn);
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int j = 0; j < HPS; ++j) {
+            const int h = h0 + j;
+            const device T* xnr = xn + (size_t)row * K + h;
+            T mix_acc = T(0.0f);
+            for (int s = 0; s < HC; ++s) {
+                const T g = omlx_hc_sigmoid(static_cast<T>(acc[j][s]));
+                const T p = T(float(g) * float(xnr[(size_t)s * H]));
+                mix_acc = (s == 0) ? p : T(float(mix_acc) + float(p));
+            }
+            mixed[(size_t)row * H + h] = T(float(mix_acc) * (1.0f / float(HC)));
+        }
+    }
+"""
+
+
+_DENSE_DOWN_RPS = 4
+
+
+def _dense_decode_v2(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
+    width = hc * hidden
+    return (
+        _DECODE_V2
+        and 1 <= rows <= _DENSE_V2_MAX_ROWS
+        and hc == 4
+        and width % 1024 == 0
+        and width >= 16 * lowrank
+        and lowrank % _DENSE_DOWN_RPS == 0
+        and 64 < lowrank < 16 * width
+        and lowrank % 4 == 0
+        and lowrank * 2 <= _TG_MEMORY_BYTES
+        and hidden % (4 * _DENSE_UP_HPS) == 0
+    )
+
+
+def _kernel_dense_down(normed, rows, hc, hidden, lowrank, dtype, down, inject):
+    width = hc * hidden
+    ndg = lowrank // _DENSE_DOWN_RPS
+    inj_w = inject["weight"] if inject is not None else down["weight"]  # omlx-audit: allow[unguarded-weight] -- dense_compatible verifies type(linear) is nn.Linear
+    return _kernel(
+        "omlx_qwen4_hc_dense_decode_down",
+        ["xn", "down_w", "inject_w"],
+        ["act", "inj"],
+        _DENSE_DOWN_SOURCE,
+        header=_DENSE_V2_HEADER,
+    )(
+        inputs=[normed, down["weight"], inj_w],  # omlx-audit: allow[unguarded-weight] -- dense_compatible verifies type(linear) is nn.Linear
+        template=[
+            ("T", dtype),
+            ("K", width),
+            ("R", lowrank),
+            ("HC", hc),
+            ("INJ", 1 if inject is not None else 0),
+            ("RPS", _DENSE_DOWN_RPS),
+        ],
+        grid=(256, rows, ndg + int(inject is not None)),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, lowrank), (rows, hc)],
+        output_dtypes=[dtype, dtype],
+    )
+
+
+def _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up):
+    return _kernel(
+        "omlx_qwen4_hc_dense_decode_up",
+        ["xn", "act", "up_w"],
+        ["mixed"],
+        _DENSE_U2_SOURCE,
+        header=_DENSE_V2_HEADER,
+    )(
+        inputs=[normed, act, up["weight"]],  # omlx-audit: allow[unguarded-weight] -- dense_compatible verifies type(linear) is nn.Linear
+        template=[
+            ("T", dtype),
+            ("K", hc * hidden),
+            ("H", hidden),
+            ("R", lowrank),
+            ("HC", hc),
+            ("HPS", _DENSE_UP_HPS),
+        ],
+        grid=(128, rows, hidden // (4 * _DENSE_UP_HPS)),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )[0]
+
+
+def _nax_dense_prefill_ok(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
+    return (
+        not _NAX_DISABLED
+        and not _NAX_BROKEN
+        and hc == 4
+        and hidden % hc_prefill_nax.UP_COLS == 0
+        and lowrank % 32 == 0
+        and hc_prefill_nax.plain_qmm_nax(rows, hc * hidden)
+        and _nax_available()
+    )
+
+
+def _nax_dense_up_tail(mix, up, normed, rows: int, hc: int, hidden: int):
+    global _NAX_BROKEN
+    dtype = mix.dtype
+    lowrank = mix.shape[-1]
+    width = hc * hidden
+    try:
+        mixed = hc_prefill_nax.up_tail_dense(
+            mix.reshape(rows, lowrank),
+            up,
+            normed.reshape(rows, width),
+            rows,
+            hc,
+            hidden,
+        ).reshape(*mix.shape[:-1], hidden)
+        signature = ("dense_prefill_nax", dtype, hc, hidden, lowrank)
+        if signature not in _VALIDATED:
+            reference = _tail(hc, hidden)(up(mix), normed)
+            mx.eval(mixed, reference)
+            if not mx.array_equal(
+                mixed.view(mx.uint16), reference.view(mx.uint16)
+            ).item():
+                _NAX_BROKEN = True
+                logger.warning(
+                    "Qwen4 tensor-unit dense hyper-connection prefill kernel "
+                    "differs from this MLX's matmul; using the MLX matmul path"
+                )
+                return reference
+            _VALIDATED.add(signature)
+        return mixed
+    except Exception as exc:
+        _NAX_BROKEN = True
+        logger.warning(
+            "Qwen4 tensor-unit dense hyper-connection prefill kernel failed; "
+            "using the MLX matmul path: %s",
+            exc,
+        )
+        return None
+
+
+def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True):
+    global _FAILURE_LOGGED
+    try:
+        hc, hidden, lowrank = module.hc_count, module.hidden_size, module.hc_lowrank
+        width = hc * hidden
+        dtype = hyper_input.dtype
+        rows = _rows_of(hyper_input)
+        flat = hyper_input.reshape(rows, width)
+        inject = module.block_inject_weight if "block_inject_weight" in module else None
+        norm_weight = module.hc_norm.weight
+        eps = _eps_array(module)
+        if write is None:
+            normed = _kernel_norm(
+                norm_weight, eps, flat, rows, hc, hidden, dtype, precise=True
+            )
+        else:
+            operands = _write_operands(hyper_input, write, rows, hidden, hc)
+            if operands is None:
+                return None
+            written, normed = _kernel_write_norm(
+                norm_weight, eps, flat, *operands, rows, hc, hidden, dtype, precise=True
+            )
+            hyper_input = written.reshape(hyper_input.shape)
+        down, up = module.input_mix_weight_down, module.input_mix_weight_up
+        if (rows == 1 or target_verify) and _dense_decode_v2(
+            rows, hc, hidden, lowrank
+        ):
+            act, inj = _kernel_dense_down(
+                normed, rows, hc, hidden, lowrank, dtype, down, inject
+            )
+            mixed = _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up)
+            signature = (
+                "dense_v2",
+                dtype,
+                hc,
+                hidden,
+                lowrank,
+                inject is not None,
+            )
+            if signature not in _VALIDATED:
+                mx.eval(mixed) if inject is None else mx.eval(mixed, inj)
+                _VALIDATED.add(signature)
+            lead = hyper_input.shape[:-1]
+            mixed = mixed.reshape(*lead, hidden)
+            if inject is None:
+                return mixed if write is None else (mixed, hyper_input)
+            return mixed, hyper_input, inj.reshape(*lead, hc)
+        normed = normed.reshape(hyper_input.shape)
+        if target_verify:
+            down_out = _target_verify_linear(down, normed)
+            mix = _act(hc)(down_out)
+            up_out = _target_verify_linear(up, mix)
+            inj_out = None if inject is None else _target_verify_linear(inject, normed)
+            mixed = _tail(hc, hidden)(up_out, normed)
+        else:
+            if inject is not None:
+                combined_w, (d_rows,) = stacked_weights(
+                    (down, inject), "_omlx_hc_dense_down_inject"
+                )
+                combined = mx.matmul(normed, combined_w.swapaxes(-1, -2))
+                mix = _act(hc)(combined[..., :d_rows])
+                inj_out = combined[..., d_rows:]
+            else:
+                mix = _act(hc)(down(normed))
+                inj_out = None
+            mixed = None
+            if nax and _nax_dense_prefill_ok(rows, hc, hidden, lowrank):
+                mixed = _nax_dense_up_tail(mix, up, normed, rows, hc, hidden)
+            if mixed is None:
+                mixed = _tail(hc, hidden)(up(mix), normed)
+        if inj_out is None:
+            return mixed if write is None else (mixed, hyper_input)
+        injection = _inj_act(hc)(inj_out)
+        return mixed, hyper_input, injection
+    except Exception as exc:  # noqa: BLE001
+        if not _FAILURE_LOGGED:
+            _FAILURE_LOGGED = True
+            logger.warning(
+                "Qwen4 fused hyper-connection kernels failed closed; using the "
+                "canonical path: %s",
+                exc,
+            )
+        return None
+
+
 __all__ = [
     "FaceKernelError",
     "MAX_ROWS",
     "compatible",
+    "dense_compatible",
+    "dense_forward",
     "enabled",
     "fused_forward",
     "prefill_compatible",

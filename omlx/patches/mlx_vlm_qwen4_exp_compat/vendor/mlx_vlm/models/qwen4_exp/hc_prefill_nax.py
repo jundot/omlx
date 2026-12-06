@@ -321,6 +321,69 @@ inline T hcn_sigmoid(T x) {
   auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
   return (x < 0) ? y : 1 - y;
 }
+
+// BaseNAXFrag::mma with K=32 for dense BF16/FP16 matmul (matches MLX gemm_nax).
+template <typename T>
+inline void hcn_mma32(
+    thread hcn_acc& c0,
+    thread hcn_acc& c1,
+    thread const vec<T, 8>& a0,
+    thread const vec<T, 8>& a1,
+    thread const vec<T, 8>& b00,
+    thread const vec<T, 8>& b01,
+    thread const vec<T, 8>& b10,
+    thread const vec<T, 8>& b11) {
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16,
+      32,
+      32,
+      false,
+      true,
+      true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
+  auto ct_a = gemm_op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto ct_b = gemm_op.template get_right_input_cooperative_tensor<T, T, float>();
+  auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>,
+      metal::remove_addrspace_t<decltype(ct_b)>,
+      float>();
+  _Pragma("clang loop unroll(full)")
+  for (short i = 0; i < 8; i++) {
+    ct_a[i] = a0[i];
+    ct_a[8 + i] = a1[i];
+  }
+  _Pragma("clang loop unroll(full)")
+  for (short i = 0; i < 8; i++) {
+    ct_b[i] = b00[i];
+    ct_b[8 + i] = b01[i];
+    ct_b[16 + i] = b10[i];
+    ct_b[24 + i] = b11[i];
+  }
+  _Pragma("clang loop unroll(full)")
+  for (short i = 0; i < 8; i++) {
+    ct_c[i] = c0[i];
+    ct_c[8 + i] = c1[i];
+  }
+  gemm_op.run(ct_a, ct_b, ct_c);
+  _Pragma("clang loop unroll(full)")
+  for (short i = 0; i < 8; i++) {
+    c0[i] = ct_c[i];
+    c1[i] = ct_c[8 + i];
+  }
+}
+
+inline half hcn_sigmoid_exact(half x) {
+  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+  return (x < 0) ? y : 1 - y;
+}
+
+inline bfloat hcn_sigmoid_exact(bfloat x) {
+  const float g = float(x);
+  const bfloat e = bfloat(1.0f + float(bfloat(metal::precise::exp(metal::abs(g)))));
+  const bfloat sy = bfloat(metal::precise::divide(1.0f, float(e)));
+  return g < 0.0f ? sy : bfloat(1.0f - float(sy));
+}
 """
 
 # hc_fused's hc_load_vector reading from threadgroup memory (same
@@ -619,6 +682,98 @@ _UP_SOURCE = r"""
     }
 """
 
+# Dense BF16/FP16 up projection fused with the four-stream sigmoid-mix tail.
+# Each of two simdgroups owns 32 rows x 16 hidden columns across all 4 streams
+# so no threadgroup exchange or barrier is needed; matches MLX gemm_nax + _tail
+# bit for bit.
+_UP_DENSE_SOURCE = r"""
+    constexpr int WIDTH = HC * H;
+    const int M = int(act_shape[0]);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const ushort lane = ushort(thread_index_in_simdgroup);
+    const int y_row = int(threadgroup_position_in_grid.y) * 64;
+    const int h0 = int(threadgroup_position_in_grid.x) * 16;
+    const short tm = 32 * short(sg);
+    const short2 fc = hcn_frag_coord(lane);
+    const int rows = M - (y_row + tm);
+    const device T* xa = act + (size_t)(y_row + tm) * R;
+    const device T* w0 = w + (size_t)(0 * H + h0) * R;
+    const device T* w1 = w + (size_t)(1 * H + h0) * R;
+    const device T* w2 = w + (size_t)(2 * H + h0) * R;
+    const device T* w3 = w + (size_t)(3 * H + h0) * R;
+    hcn_acc C[2][4];
+    _Pragma("clang loop unroll(full)")
+    for (short m = 0; m < 2; m++) {
+        C[m][0] = hcn_acc(0);
+        C[m][1] = hcn_acc(0);
+        C[m][2] = hcn_acc(0);
+        C[m][3] = hcn_acc(0);
+    }
+    if (y_row + 64 <= M) {
+        for (int k = 0; k < R; k += 32) {
+            vec<T, 8> A00 = hcn_load_a<T, true>(xa + k, R, fc, rows);
+            vec<T, 8> A01 = hcn_load_a<T, true>(xa + k + 16, R, fc, rows);
+            vec<T, 8> A10 = hcn_load_a<T, true>(xa + 16 * R + k, R, fc, rows - 16);
+            vec<T, 8> A11 = hcn_load_a<T, true>(xa + 16 * R + k + 16, R, fc, rows - 16);
+            vec<T, 8> B00 = hcn_load_a<T, true>(w0 + k, R, fc, 16);
+            vec<T, 8> B01 = hcn_load_a<T, true>(w1 + k, R, fc, 16);
+            vec<T, 8> B10 = hcn_load_a<T, true>(w0 + k + 16, R, fc, 16);
+            vec<T, 8> B11 = hcn_load_a<T, true>(w1 + k + 16, R, fc, 16);
+            hcn_mma32<T>(C[0][0], C[0][1], A00, A01, B00, B01, B10, B11);
+            hcn_mma32<T>(C[1][0], C[1][1], A10, A11, B00, B01, B10, B11);
+            vec<T, 8> B20 = hcn_load_a<T, true>(w2 + k, R, fc, 16);
+            vec<T, 8> B21 = hcn_load_a<T, true>(w3 + k, R, fc, 16);
+            vec<T, 8> B30 = hcn_load_a<T, true>(w2 + k + 16, R, fc, 16);
+            vec<T, 8> B31 = hcn_load_a<T, true>(w3 + k + 16, R, fc, 16);
+            hcn_mma32<T>(C[0][2], C[0][3], A00, A01, B20, B21, B30, B31);
+            hcn_mma32<T>(C[1][2], C[1][3], A10, A11, B20, B21, B30, B31);
+        }
+    } else {
+        for (int k = 0; k < R; k += 32) {
+            vec<T, 8> A00 = hcn_load_a<T, false>(xa + k, R, fc, rows);
+            vec<T, 8> A01 = hcn_load_a<T, false>(xa + k + 16, R, fc, rows);
+            vec<T, 8> A10 = hcn_load_a<T, false>(xa + 16 * R + k, R, fc, rows - 16);
+            vec<T, 8> A11 = hcn_load_a<T, false>(xa + 16 * R + k + 16, R, fc, rows - 16);
+            vec<T, 8> B00 = hcn_load_a<T, true>(w0 + k, R, fc, 16);
+            vec<T, 8> B01 = hcn_load_a<T, true>(w1 + k, R, fc, 16);
+            vec<T, 8> B10 = hcn_load_a<T, true>(w0 + k + 16, R, fc, 16);
+            vec<T, 8> B11 = hcn_load_a<T, true>(w1 + k + 16, R, fc, 16);
+            hcn_mma32<T>(C[0][0], C[0][1], A00, A01, B00, B01, B10, B11);
+            hcn_mma32<T>(C[1][0], C[1][1], A10, A11, B00, B01, B10, B11);
+            vec<T, 8> B20 = hcn_load_a<T, true>(w2 + k, R, fc, 16);
+            vec<T, 8> B21 = hcn_load_a<T, true>(w3 + k, R, fc, 16);
+            vec<T, 8> B30 = hcn_load_a<T, true>(w2 + k + 16, R, fc, 16);
+            vec<T, 8> B31 = hcn_load_a<T, true>(w3 + k + 16, R, fc, 16);
+            hcn_mma32<T>(C[0][2], C[0][3], A00, A01, B20, B21, B30, B31);
+            hcn_mma32<T>(C[1][2], C[1][3], A10, A11, B20, B21, B30, B31);
+        }
+    }
+    for (short mm = 0; mm < 2; mm++) {
+        for (short r = 0; r < 2; r++) {
+            const int lr = mm * 16 + fc.y + r * 8;
+            if (lr >= rows) continue;
+            const device T* xr = xn + (size_t)(y_row + tm + lr) * WIDTH + h0 + fc.x;
+            const vec<T, 4> x0 = *(const device vec<T, 4>*)(xr + 0 * H);
+            const vec<T, 4> x1 = *(const device vec<T, 4>*)(xr + 1 * H);
+            const vec<T, 4> x2 = *(const device vec<T, 4>*)(xr + 2 * H);
+            const vec<T, 4> x3 = *(const device vec<T, 4>*)(xr + 3 * H);
+            vec<T, 4> outv;
+            for (short c = 0; c < 4; c++) {
+                const int e = r * 4 + c;
+                const T p0 = T(float(hcn_sigmoid_exact(static_cast<T>(C[mm][0][e]))) * float(x0[c]));
+                const T p1 = T(float(hcn_sigmoid_exact(static_cast<T>(C[mm][1][e]))) * float(x1[c]));
+                const T p2 = T(float(hcn_sigmoid_exact(static_cast<T>(C[mm][2][e]))) * float(x2[c]));
+                const T p3 = T(float(hcn_sigmoid_exact(static_cast<T>(C[mm][3][e]))) * float(x3[c]));
+                float acc = float(T(float(p0) + float(p1)));
+                acc = float(T(acc + float(p2)));
+                acc = float(T(acc + float(p3)));
+                outv[c] = T(acc * (1.0f / float(HC)));
+            }
+            *(device vec<T, 4>*)(mixed + (size_t)(y_row + tm + lr) * H + h0 + fc.x) = outv;
+        }
+    }
+"""
+
 
 def _kernel(name, input_names, output_names, source, header):
     kernel = _KERNELS.get(name)
@@ -738,3 +893,28 @@ def up_tail(act, up, normed, inj_part, rows, hc, hidden):
         output_shapes=[(rows, hidden), (rows, hc)],
         output_dtypes=[dtype, dtype],
     )
+
+
+def up_tail_dense(act, up, normed, rows, hc, hidden):
+    """Mixed input [rows, hidden] for dense BF16/FP16 up projection + tail."""
+    lowrank = act.shape[-1]
+    dtype = act.dtype
+    return _kernel(
+        "omlx_qwen4_hc_prefill_up_tail_dense",
+        ["act", "w", "xn"],
+        ["mixed"],
+        _UP_DENSE_SOURCE,
+        _NAX_HEADER,
+    )(
+        inputs=[act, up.weight, normed],
+        template=[
+            ("T", dtype),
+            ("R", lowrank),
+            ("H", hidden),
+            ("HC", hc),
+        ],
+        grid=(64 * (hidden // UP_COLS), -(-rows // _BM), 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )[0]

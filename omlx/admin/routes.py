@@ -100,6 +100,7 @@ from ..model_settings import (
     validate_ane_prefill,
     validate_moe_expert_offload,
     MOE_OFFLOAD_MTP_MODEL_TYPES,
+    is_qwen4_exp_model_type,
     merge_chat_template_kwargs,
     oq_a8_model_supported,
     validate_kv_compression_settings,
@@ -468,7 +469,6 @@ class ModelSettingsRequest(BaseModel):
     preserve_thinking: bool | None = None
     cache_reasoning_output: bool | None = None
     qwen4_ple_ssd_offload: bool | None = None
-    qwen4_gdn_decode_wide_proj: bool | None = None
     deepseek_v41_engram_ssd_offload: bool | None = None
     hy4_engram_ssd_offload: bool | None = None
     deepseek_v41_ced_prefill_enabled: bool | None = None
@@ -1381,7 +1381,9 @@ def _mtp_compat_for_model(
     # text-model patch. Mirroring the runtime, the admin gate accepts
     # qwen4_exp and relies on the embedded ``mtp.*`` weight check below —
     # the same condition the runtime path uses.
-    if model_type != "qwen4_exp" and not _is_mtp_compatible(cfg, model_type):
+    if not is_qwen4_exp_model_type(model_type) and not _is_mtp_compatible(
+        cfg, model_type
+    ):
         return False, (
             f"model_type={model_type!r} is not on the MTP whitelist "
             "(supported: qwen3_5*, qwen3_6*, deepseek_v4*, glm_moe_dsa, "
@@ -1397,7 +1399,7 @@ def _mtp_compat_for_model(
                 "MTPLX side-car detected but not imported. Import it to "
                 "merge the MTP head into the checkpoint index."
             )
-        if model_type == "qwen4_exp":
+        if is_qwen4_exp_model_type(model_type):
             return False, (
                 "Qwen4-Exp Lightning MTP requires embedded mtp.* tensors; "
                 "native nextn layers are not supported by its dedicated runtime."
@@ -2634,9 +2636,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         qwen4_ple_ssd_offload_forced = False
         qwen4_resident_bytes = 0
         qwen4_mmap_bytes = 0
-        if (model_info.get("config_model_type") or "").replace(
-            "-", "_"
-        ).lower() == "qwen4_exp":
+        if is_qwen4_exp_model_type(model_info.get("config_model_type")):
             try:
                 from ..patches.mlx_vlm_qwen4_exp_compat.residency import (
                     qwen4_exp_residency_estimate,
@@ -3318,18 +3318,9 @@ async def update_model_settings(
             )
         current_settings.prefill_helper_layers = layers
     if "qwen4_ple_ssd_offload" in sent:
-        is_qwen4_exp = (entry.config_model_type or "").replace(
-            "-", "_"
-        ).lower() == "qwen4_exp"
         current_settings.qwen4_ple_ssd_offload = bool(
-            request.qwen4_ple_ssd_offload and is_qwen4_exp
-        )
-    if "qwen4_gdn_decode_wide_proj" in sent:
-        is_qwen4_exp = (entry.config_model_type or "").replace(
-            "-", "_"
-        ).lower() == "qwen4_exp"
-        current_settings.qwen4_gdn_decode_wide_proj = bool(
-            request.qwen4_gdn_decode_wide_proj and is_qwen4_exp
+            request.qwen4_ple_ssd_offload
+            and is_qwen4_exp_model_type(entry.config_model_type)
         )
     if "deepseek_v41_engram_ssd_offload" in sent:
         is_deepseek_v41 = (entry.config_model_type or "").replace(
@@ -10481,6 +10472,13 @@ async def start_oq_quantization(
                 "oQ re-quantization is not supported"
             ),
         )
+    settings_manager = _get_settings_manager()
+    source = Path(request.model_path).resolve()
+    trust_remote_code = any(
+        settings_manager.get_settings(model_id).trust_remote_code
+        for model_id, entry in _get_engine_pool()._entries.items()
+        if Path(entry.model_path).resolve() == source
+    )
     try:
         task = await _oq_manager.start_quantization(
             model_path=request.model_path,
@@ -10500,6 +10498,7 @@ async def start_oq_quantization(
             mtp_assistant_model_path=request.mtp_assistant_model_path,
             preserve_ngram_table=request.preserve_ngram_table,
             hadamard=request.hadamard,
+            trust_remote_code=trust_remote_code,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:

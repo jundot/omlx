@@ -492,6 +492,23 @@ def test_prefix_hit_restores_context_kept_from_finished_request():
     assert restored_drafts == _draft_one(reference, 9, rows(11, 12), 7)
 
 
+def test_prefix_hit_restores_context_kept_quantized():
+    context = mx.random.normal((1, 10, 64))
+    tokens = list(range(50, 70))
+    drafter = _tiny_drafter()
+    drafter.bind_uid("a", 1)
+    row = drafter._row(1)
+    row.history, row.history_end = [context], 10
+    drafter.release_request("a", tokens)
+
+    assert drafter.prepare_request("b", tokens, 9) == 9
+    restored, _ = drafter._request_restored["b"]
+    expected = mx.dequantize(
+        *mx.quantize(context, group_size=64, bits=4), group_size=64, bits=4
+    )
+    assert mx.array_equal(restored, expected[:, :9]).item()
+
+
 def test_finished_request_keeps_context_at_its_fed_end():
     """Rows queued while the batch decodes without drafting are not part of
     the kept context, so its end is the last fed position."""

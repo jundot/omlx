@@ -37,6 +37,18 @@ _MTP_QUANT_PREFIXES = (
     *_MTP_PREFIXES,
     "language_model.model.mtp.",
 )
+# mlx-lm: its Qwen4 conversion saves the text model at the top level.
+_MLX_LM_PREFIXES = (
+    ("model.vision_tower.", "vision_tower."),
+    ("model.", "language_model.model."),
+    ("lm_head.", "language_model.lm_head."),
+)
+_MLX_LM_NGRAM_TABLE_RE = re.compile(r"\.ngram_embedding\.(\d+)\.")
+_PLE_ID_CONSTANTS = (
+    "layer_multipliers",
+    "ngram_heads_vocab_sizes",
+    "ngram_heads_offsets",
+)
 _RMSNORM_CENTER_ANCHOR_RE = re.compile(
     r"^language_model\.model\.layers\.\d+" r"\.attn_hyper_connection\.hc_norm\.weight$"
 )
@@ -78,10 +90,10 @@ def _normalize_ones_centered_rmsnorm_weights(model, weights):
 
     means = mx.stack([mx.mean(value.astype(mx.float32)) for value in anchors])
     median = mx.median(means)
-    ones_vote = mx.mean((means > 0.5).astype(mx.float32))
-    mx.eval(median, ones_vote)
+    ones_count = mx.sum((means > 0.5).astype(mx.int32))
+    mx.eval(median, ones_count)
     median_value = float(median.item())
-    ones_vote_value = float(ones_vote.item())
+    ones_vote_value = int(ones_count.item()) / len(anchors)
 
     ones_centered = (
         ones_vote_value >= _RMSNORM_ONES_CENTERED_VOTE
@@ -107,9 +119,19 @@ def _normalize_ones_centered_rmsnorm_weights(model, weights):
             )
         return
 
+    logger.info(
+        "Canonicalized %d ones-centered Qwen4-Exp RMSNorm tensors "
+        "(%d anchors, median %.4f)",
+        _recenter_rmsnorm_weights(model, weights),
+        len(anchors),
+        median_value,
+    )
+
+
+def _recenter_rmsnorm_weights(model, weights) -> int:
     target_keys = {
         f"{path}.weight"
-        for path, module in named_modules()
+        for path, module in model.named_modules()
         if isinstance(module, Qwen4ExpRMSNorm)
     }
     normalized = 0
@@ -129,21 +151,54 @@ def _normalize_ones_centered_rmsnorm_weights(model, weights):
         exact = mx.array_equal(narrow.astype(mx.float32), residual).item()
         weights[key] = narrow if exact else residual
         normalized += 1
+    return normalized
 
-    logger.info(
-        "Canonicalized %d ones-centered Qwen4-Exp RMSNorm tensors "
-        "(%d anchors, median %.4f)",
-        normalized,
-        len(anchors),
-        median_value,
-    )
+
+def _from_mlx_lm_layout(model, weights):
+    """Runtime names and splits for a checkpoint saved by mlx-lm's Qwen4 port."""
+    if not any(key.startswith("model.layers.") for key in weights):
+        return weights
+    text = model.config.text_config
+    renamed = {}
+    for key, value in weights.items():
+        for old, new in _MLX_LM_PREFIXES:
+            if key.startswith(old):
+                key = new + key[len(old) :]
+                break
+        renamed[_MLX_LM_NGRAM_TABLE_RE.sub(r".ngram_embedding.shards.\1.", key)] = value
+    # mlx-lm: appends each block's injection rows to its mix-down projection.
+    for key in [k for k in renamed if "_hyper_connection.input_mix_weight_down." in k]:
+        stacked = renamed[key]
+        if stacked.shape[0] > text.hc_lowrank:
+            inject = key.replace("input_mix_weight_down", "block_inject_weight")
+            renamed[key] = stacked[: text.hc_lowrank]
+            renamed[inject] = stacked[text.hc_lowrank :]
+    # mlx-lm: drops the n-gram id constants, which the config determines.
+    for path, module in model.named_modules():
+        if path.endswith("ple.ple_embedding"):
+            for name in _PLE_ID_CONSTANTS:
+                renamed.setdefault(f"{path}.{name}", getattr(module, name))
+    # mlx-lm: stores each Qwen4ExpRMSNorm weight as 1 + weight.
+    _recenter_rmsnorm_weights(model, renamed)
+    patch_key = "vision_tower.patch_embed.proj.weight"
+    if patch_key in renamed and renamed[patch_key].ndim == 2:
+        vision = model.config.vision_config
+        renamed[patch_key] = renamed[patch_key].reshape(
+            -1,
+            vision.in_channels,
+            vision.temporal_patch_size,
+            vision.patch_size,
+            vision.patch_size,
+        )
+    return renamed
 
 
 class Model(Qwen3_5Model):
     def __init__(self, config: ModelConfig):
         nn.Module.__init__(self)
         self.config = config
-        self.vision_tower = VisionModel(config.vision_config)
+        if config.vision_config is not None:
+            self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
         if get_mtp_runtime().enabled:
             self.mtp = Qwen4ExpMTPModule(config.text_config)
@@ -160,6 +215,7 @@ class Model(Qwen3_5Model):
         return ()
 
     def sanitize(self, weights):
+        weights = _from_mlx_lm_layout(self, weights)
         if get_ple_runtime_mode() == "mmap" and not getattr(
             self, "_omlx_preserve_qwen4_ple_for_quantization", False
         ):

@@ -39,7 +39,7 @@ final class ModelSettingsScreenVM {
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
         case enableThinking, ssdNgramOffload
-        case deepseekV41CedPrefill, qwen4GdnDecodeWideProj, activationFp16
+        case deepseekV41CedPrefill, activationFp16
         case prefillHelper
         case thinkingBudgetEnabled, thinkingBudgetTokens
         case limitToolResults, toolResultLimitTokens
@@ -278,7 +278,6 @@ final class ModelSettingsScreenVM {
     var prefillHelperAvailable: Bool = true
     var prefillHelperStatus: PrefillHelperStatusDTO? = nil
     var prefillHelperBusy: Bool = false
-    var qwen4GdnDecodeWideProj: Bool = false
     var activationFp16Enabled: Bool = false
     var thinkingBudgetEnabled: Bool = false
     var thinkingBudgetTokens: String = "8192"
@@ -524,13 +523,13 @@ final class ModelSettingsScreenVM {
         model?.reasoningEffortOptions ?? []
     }
 
-    var isQwen4Exp: Bool { normalizedConfigModelType == "qwen4_exp" }
+    var isQwen4Exp: Bool { ["qwen4_exp", "qwen4_moe"].contains(normalizedConfigModelType) }
 
     var isDeepseekV41: Bool { normalizedConfigModelType == "deepseek_v41" }
 
     /// One SSD N-gram Offload switch serves Qwen4 PLE and DeepSeek V4.1
     /// Engram. Qwen4 is checked first, as in the web admin.
-    private var usesQwen4PleOffload: Bool { isQwen4Exp && qwen4PleSsdOffloadSupported }
+    private var usesQwen4PleOffload: Bool { qwen4PleSsdOffloadSupported }
 
     var ssdNgramOffloadSupported: Bool {
         usesQwen4PleOffload || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)
@@ -585,7 +584,7 @@ final class ModelSettingsScreenVM {
         case .topP, .topK, .minP, .repetitionPenalty, .presencePenalty:
             return true
         case .enableThinking, .ssdNgramOffload,
-             .deepseekV41CedPrefill, .qwen4GdnDecodeWideProj, .activationFp16,
+             .deepseekV41CedPrefill, .activationFp16,
              .prefillHelper,
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
             return true
@@ -769,7 +768,6 @@ final class ModelSettingsScreenVM {
                 self.prefillHelperNodeID = s?.prefillHelperNodeId ?? ""
                 self.prefillHelperLayers = s?.prefillHelperLayers
                 self.prefillHelperStatus = m.prefillHelper
-                self.qwen4GdnDecodeWideProj = s?.qwen4GdnDecodeWideProj ?? false
                 self.activationFp16Enabled = s?.activationFp16Enabled ?? false
                 self.thinkingBudgetEnabled = s?.thinkingBudgetEnabled ?? false
                 self.thinkingBudgetTokens = s?.thinkingBudgetTokens.map(String.init) ?? "8192"
@@ -938,9 +936,6 @@ final class ModelSettingsScreenVM {
         case .deepseekV41CedPrefill:
             guard isDeepseekV41 else { return }
             patch.deepseekV41CedPrefillEnabled = deepseekV41CedPrefillEnabled
-        case .qwen4GdnDecodeWideProj:
-            guard isQwen4Exp else { return }
-            patch.qwen4GdnDecodeWideProj = qwen4GdnDecodeWideProj
         case .prefillHelper:
             guard prefillHelperSupported else { return }
             let off = prefillHelperNodeID.isEmpty
@@ -1673,11 +1668,6 @@ final class ModelSettingsScreenVM {
                 items.append(String(localized: "settings.summary.ced_prefill",
                                     defaultValue: "CED Prefill",
                                     comment: "Short name of DeepSeek V4.1 CED prefill in the Acceleration row value"))
-            }
-            if isQwen4Exp && qwen4GdnDecodeWideProj {
-                items.append(String(localized: "settings.summary.qwen4_wide_decode",
-                                    defaultValue: "Extended Fused Decode",
-                                    comment: "Short name of Qwen4 extended fused decode in the Acceleration row value"))
             }
             if showsA8Prefill && a8PrefillEnabled {
                 items.append(String(localized: "settings.summary.qwen_oq_a8",
