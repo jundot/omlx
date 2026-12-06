@@ -5528,6 +5528,16 @@ class Qwen4ExpModel(nn.Module):
         self._ple_layer_ids = tuple(
             i for i, layer in enumerate(self.layers) if "ple" in layer
         )
+        # Looped recurrent-depth: schedule and bridge (None = stock single-pass).
+        self._loop_bridge = None
+        self._loop_schedule = None
+        if config.loop_config is not None:
+            from omlx.patches.mlx_vlm_qwen4_exp_compat.loop_bridge import LoopBridge
+
+            bridge = LoopBridge(config, config.loop_config)
+            bridge.set_num_layers(config.num_hidden_layers)
+            self._loop_bridge = bridge
+            self._loop_schedule = bridge.layer_schedule()
 
     def __call__(
         self,
@@ -5584,37 +5594,109 @@ class Qwen4ExpModel(nn.Module):
                     inputs, cache[index]
                 )
         write = None
-        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            layer_mask = ssm_mask if layer.is_linear else fa_mask
-            hidden_states = layer(
-                hidden_states,
-                inputs,
-                mask=layer_mask,
-                cache=layer_cache,
-                position_ids=position_ids,
-                gdn_sink=gdn_sink,
-                target_verify=target_verify,
-                write=write,
-                defer_write=defer_write,
-                attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
-            )
-            if defer_write:
-                hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
-            ):
-                mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and not draft_capture and index in capture:
-                if write is None:
-                    mixed = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify
+        if self._loop_schedule is not None:
+            # Looped recurrent-depth: iterate over the layer schedule (visits).
+            # Each visit maps to (layer_idx, pass_idx). The bridge applies
+            # cross-pass mixing at core boundaries and mixer layers.
+            loop_bridge = self._loop_bridge
+            prelude_output = None  # hidden state at core_start of pass 0
+            prev_pass_state = None  # hidden state from the previous pass
+            for visit_idx, (layer_idx, pass_idx) in enumerate(self._loop_schedule):
+                layer = self.layers[layer_idx]
+                layer_cache = cache[layer_idx] if layer_idx < len(cache) else None
+                layer_mask = ssm_mask if layer.is_linear else fa_mask
+
+                # At the start of each pass after the first, blend the previous
+                # pass output into the current hidden state via workspace entry.
+                if pass_idx > 0 and layer_idx == loop_bridge.core_start:
+                    if prev_pass_state is not None and prelude_output is not None:
+                        hidden_states = loop_bridge.apply_workspace_entry(
+                            prelude_output, prev_pass_state, pass_idx
+                        )
+
+                hidden_states = layer(
+                    hidden_states,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                    attention_sink=hidden_sink if draft_capture and layer_idx - 1 in capture else None,
+                )
+                if defer_write:
+                    hidden_states, write = hidden_states[0], hidden_states[1:]
+
+                # Apply cross-pass mixer at mixer layers (L15/19/23/27) for
+                # passes after the first.
+                if (
+                    pass_idx > 0
+                    and layer_idx in loop_bridge.mixer_layers
+                ):
+                    hidden_states = loop_bridge.apply_mixer(
+                        hidden_states, layer_idx, pass_idx
                     )
-                else:
-                    mixed, hidden_states = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify, write=write
-                    )
-                    write = None
-                hidden_sink.append(mixed)
+
+                # Record the hidden state at core_start for workspace entry blending.
+                if layer_idx == loop_bridge.core_start and pass_idx == 0:
+                    prelude_output = hidden_states
+
+                if eager and (
+                    visit_idx < _EAGER_DISPATCH_WARMUP
+                    or visit_idx % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    mx.async_eval(hidden_states, *(write or ()))
+
+                if hidden_sink is not None and not draft_capture and layer_idx in capture:
+                    if write is None:
+                        mixed = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify
+                        )
+                    else:
+                        mixed, hidden_states = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    hidden_sink.append(mixed)
+
+                # Save the state at core_end for the next pass's workspace entry.
+                if layer_idx == loop_bridge.core_end - 1:
+                    prev_pass_state = hidden_states
+        else:
+            # Stock single-pass: iterate layers linearly.
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                layer_mask = ssm_mask if layer.is_linear else fa_mask
+                hidden_states = layer(
+                    hidden_states,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                    attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
+                )
+                if defer_write:
+                    hidden_states, write = hidden_states[0], hidden_states[1:]
+                if eager and (
+                    index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    mx.async_eval(hidden_states, *(write or ()))
+                if hidden_sink is not None and not draft_capture and index in capture:
+                    if write is None:
+                        mixed = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify
+                        )
+                    else:
+                        mixed, hidden_states = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    hidden_sink.append(mixed)
 
         mixed = None
         if write is not None:
