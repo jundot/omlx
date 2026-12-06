@@ -13,6 +13,7 @@ from omlx.cluster.planner import (
     NodeBudget,
     PipelineAssignment,
     PlanningError,
+    _tensor_parallel_divisors,
     apply_pipeline_assignment,
     inspect_safetensors_layout,
     install_unequal_pipeline_plan,
@@ -661,8 +662,6 @@ def test_nemotron_h_quant_group_divisors_cap_tp_degree():
 
 
 def test_kimi_k31_tensor_degree_divides_the_kda_heads():
-    from omlx.cluster.planner import _tensor_parallel_divisors
-
     config = {
         "model_type": "kimi_k31",
         "text_config": {

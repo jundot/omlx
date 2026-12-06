@@ -864,7 +864,6 @@ def _shard_kimi_k31(
     mx: Any,
     progress: ProgressCallback | None,
 ) -> None:
-    # MLX-LM's shard() only touches the layers it is given.
     def shard_layer(layer: Any) -> None:
         type(model).shard(SimpleNamespace(layers=[layer]), group)
 

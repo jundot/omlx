@@ -11,16 +11,15 @@ from __future__ import annotations
 import importlib
 import sys
 
+from . import model
+
 _QUALNAME = "mlx_lm.models.kimi_k31"
 
 
 def apply_kimi_k31_patch() -> bool:
     """Make ``kimi_k31`` loadable by mlx-lm. Safe to call repeatedly."""
 
-    from . import model
-
     sys.modules[_QUALNAME] = model
-    # ``from mlx_lm.models import kimi_k31`` reads the package attribute.
     importlib.import_module("mlx_lm.models").kimi_k31 = model
     return True
 

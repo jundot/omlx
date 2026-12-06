@@ -104,8 +104,6 @@ def test_mla_models_are_not_over_counted():
 
 
 def test_kimi_k31_attention_layers_also_cache_the_indexer():
-    """24 of 93 layers grow a latent cache, an indexer key and its zero value."""
-
     text = {
         "num_hidden_layers": 93,
         "kv_lora_rank": 512,
@@ -115,7 +113,7 @@ def test_kimi_k31_attention_layers_also_cache_the_indexer():
     }
     config = {"model_type": "kimi_k31", "text_config": text}
 
-    per_attention_layer = (512 + 64 + 2 * 128) * 2
+    per_attention_layer = (512 + 64 + 128) * 2
     assert _kv_bytes_per_token_per_layer(config) == -(-per_attention_layer * 24 // 93)
 
 

@@ -16,7 +16,6 @@ import mlx.nn as nn
 from mlx_lm.models import kimi_k3
 from mlx_lm.models.base import scaled_dot_product_attention
 from mlx_lm.models.cache import CacheList, KVCache
-from mlx_lm.models.deepseek_v32 import Indexer
 from mlx_lm.models.pipeline import PipelineMixin
 
 SUPPORTS_PIPELINE = True
@@ -40,9 +39,12 @@ class TextArgs(kimi_k3.TextArgs):
             raise ValueError("Only a LayerNorm indexer key norm is supported")
         if self.q_lora_rank is None:
             raise ValueError("The indexer queries need q_lora_rank")
-        # Both lists are 1-based.
         if set(self.linear_attn_config["kda_layers"]) & set(dsa["dsa_layers"]):
             raise ValueError("dsa_layers must be full attention layers")
+
+    @property
+    def index_head_dim(self) -> int:
+        return self.dsa_config["index_head_dim"]
 
 
 @dataclass
@@ -54,12 +56,11 @@ class ModelArgs(kimi_k3.ModelArgs):
             self.text_config = TextArgs.from_dict(self.text_config)
 
 
-class KimiK31Indexer(Indexer):
-    """The DeepSeek-V3.2 indexer without RoPE."""
+class KimiK31Indexer(nn.Module):
+    """The DeepSeek-V3.2 indexer without RoPE, caching only its keys."""
 
     def __init__(self, args: TextArgs):
-        # The parent constructor reads the flat DeepSeek config and builds RoPE.
-        nn.Module.__init__(self)
+        super().__init__()
         dsa = args.dsa_config
         self.dim = args.hidden_size
         self.n_heads = dsa["index_num_heads"]
@@ -74,8 +75,27 @@ class KimiK31Indexer(Indexer):
         self.weights_proj = nn.Linear(self.dim, self.n_heads, bias=False)
         self.softmax_scale = self.head_dim**-0.5
 
-    def rope(self, x, offset=0):
-        return x
+    def __call__(self, x, qr, mask, cache=None):
+        batch, length, _ = x.shape
+        q = self.wq_b(qr).reshape(batch, length, self.n_heads, self.head_dim)
+        q = q.swapaxes(1, 2)
+        k = self.k_norm(self.wk(x)).reshape(batch, 1, length, self.head_dim)
+        if cache is not None:
+            k, _ = cache.update_and_fetch(k, mx.zeros((batch, 1, length, 0), k.dtype))
+        if k.shape[2] <= self.index_topk:
+            return None
+        scores = mx.maximum(q @ k.swapaxes(-1, -2), 0)
+        weights = self.weights_proj(x) * (self.n_heads**-0.5 * self.softmax_scale)
+        scores = scores * weights.swapaxes(-1, -2)[..., None]
+        if length > 1:
+            scores = sum(scores[:, h : h + 1] for h in range(scores.shape[1]))
+        else:
+            scores = scores.sum(axis=1, keepdims=True)
+        if mask is not None:
+            scores = mx.where(mask, scores, -float("inf"))
+        return mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
+            ..., -self.index_topk :
+        ]
 
 
 class KimiK31MLAAttention(kimi_k3.KimiK3MLAAttention):
@@ -109,8 +129,7 @@ class KimiK31MLAAttention(kimi_k3.KimiK3MLAAttention):
 
         topk = self.indexer(x, qr, mask, cache=cache[1])
         if cache[0] is not None:
-            # The indexer cache must be evaluated when its indices are unused.
-            cache[0].keys = mx.depends(cache[0].keys, (cache[1].keys, cache[1].values))
+            cache[0].keys = mx.depends(cache[0].keys, cache[1].keys)
 
         if topk is not None:
             topk = mx.stop_gradient(topk)
@@ -164,9 +183,6 @@ class KimiK31MLAAttention(kimi_k3.KimiK3MLAAttention):
 
 
 class _LatentCacheView:
-    # The K3 forward takes the attention mask and the pipeline send dependency
-    # from a layer's cache. A sparse layer keeps both in its latent cache.
-
     def __init__(self, caches: CacheList):
         self._caches = caches
 

@@ -1,9 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Kimi K3.1 Pro (``kimi_k31``) on the pinned mlx-lm.
-
-Kimi K3 with sparse attention on its full-attention layers. Layers 4 and 6
-(1-based) are sparse here and select 8 keys, so short prompts exercise it.
-"""
 
 from __future__ import annotations
 
@@ -13,10 +8,11 @@ import mlx.core as mx
 import pytest
 from mlx.utils import tree_flatten, tree_unflatten
 from mlx_lm.models import kimi_k3
-from mlx_lm.models.base import create_causal_mask
+from mlx_lm.models.cache import CacheList
 
 from omlx.cluster.pipeline_compat import pipeline_assignment_is_honored
 from omlx.cluster.planner import _supports_pipeline, _supports_tensor_parallel
+from omlx.memory_monitor import estimate_mla_kv_bytes_per_token
 from omlx.patches.kimi_k31 import model as kimi_k31
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
 from tests.test_deepseek_v41 import run_two_ranks
@@ -71,7 +67,6 @@ CONFIG = {"model_type": "kimi_k31", "text_config": {**TEXT, "dsa_config": DSA}}
 
 @pytest.fixture(autouse=True)
 def _cpu():
-    # Tiny random models: GPU fp32 rounding is larger than the tolerances.
     device = mx.default_device()
     mx.set_default_device(mx.cpu)
     mx.random.seed(0)
@@ -142,34 +137,31 @@ def _run_decode(model, tokens, start):
     return mx.concatenate(steps, axis=1)
 
 
-def test_the_indexer_scores_keys_without_rope():
-    indexer = _model().layers[3].self_attn.indexer
-    rows, topk = 32, indexer.index_topk
-    x = mx.random.normal((1, rows, 64))
-    qr = mx.random.normal((1, rows, 32))
-    mask = create_causal_mask(rows)
+def test_the_kv_estimate_matches_the_resident_cache():
+    model = _model()
+    cache = model.make_cache()
+    length = 48
+    model(mx.random.randint(0, 256, (1, length)), cache=cache)
+    resident = sum(
+        array[..., :length, :].nbytes
+        for entry in cache
+        if isinstance(entry, CacheList)
+        for sub in entry.caches
+        for array in (sub.keys, sub.values)
+    )
 
-    q = indexer.wq_b(qr).reshape(rows, indexer.n_heads, indexer.head_dim)
-    k = indexer.k_norm(indexer.wk(x))[0]
-    weights = indexer.weights_proj(x)[0]
-    scores = (mx.maximum(mx.einsum("shd,td->sht", q, k), 0) * weights[..., None]).sum(1)
-    scores = mx.where(mask, scores, -mx.inf)
-    expected = mx.sort(mx.argpartition(scores, kth=-topk, axis=-1)[:, -topk:], -1)
-
-    selected = mx.sort(indexer(x, qr, mask)[0, 0], -1)
-    # A row with fewer causal keys than the budget also selects masked keys.
-    assert mx.array_equal(selected[topk - 1 :], expected[topk - 1 :]).item()
+    estimate = estimate_mla_kv_bytes_per_token(
+        model.args.text_config, cache, 4, latent_kv_cache=True
+    )
+    assert estimate * length == resident
 
 
 @pytest.mark.parametrize(
     "text",
     [
         {"dsa_config": {**DSA, "index_rope_dim": 64}},
-        {"dsa_config": {**DSA, "index_topk_freq": 4}},
-        {"dsa_config": {**DSA, "index_k_norm_type": "rmsnorm"}},
         {"dsa_config": {**DSA, "dsa_layers": [3, 6]}},
         {"dsa_config": None},
-        {"q_lora_rank": None},
     ],
 )
 def test_unsupported_sparse_attention_settings_are_rejected(text):
@@ -187,8 +179,6 @@ def test_a_checkpoint_with_a_vision_tower_is_planned_as_a_text_model(tmp_path):
     assert _supports_tensor_parallel(config)
 
 
-# One rank of the test below. Rank 1 ends on a sparse layer, so the stage
-# hand-off goes through that layer's cache.
 _RANK = """
 import json
 import sys

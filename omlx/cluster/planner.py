@@ -1295,9 +1295,7 @@ def _kv_bytes_per_token_per_layer(config: dict[str, Any]) -> int:
         attention_bytes = (kv_lora_rank + rope_dim) * dtype_size
         dsa = layer_config.get("dsa_config")
         if config.get("model_type") == "kimi_k31" and isinstance(dsa, dict):
-            # Every attention layer also caches an indexer key and a zero
-            # value of the same size.
-            attention_bytes += 2 * _config_int(dsa, "index_head_dim", 0) * dtype_size
+            attention_bytes += _config_int(dsa, "index_head_dim", 0) * dtype_size
         return _hybrid_kv_average(attention_bytes, config)
 
     heads = _config_int(config, "num_attention_heads", 0)
