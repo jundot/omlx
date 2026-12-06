@@ -1334,7 +1334,7 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
         global _DISABLED, _PROVEN
         plan = routed_decode_plan(self, x)
         if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
-            # Batched one-token decode: prefer NAX expert-dedup for 5..16 rows.
+            # Batched one-token decode: prefer NAX expert-dedup for 5..32 rows.
             y = moe_dedup_nax_verify(self, x)
             if y is not None:
                 return y

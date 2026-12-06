@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metal 4 NAX expert-deduplicated + folded-shared MoE verify for Qwen4-35B-A3B.
 
-For non-row-exact verify and batched decode windows (5 <= M <= 16) on Apple M5
+For non-row-exact verify and batched decode windows (5 <= M <= 32) on Apple M5
 NAX GPUs, consecutive tokens and concurrent requests share 49%-70% of routed
 experts plus 100% of the shared expert. Instead of launching M independent
-1-row qmv_fast passes, this module runs 5 GPU launches with zero CPU-GPU sync:
+1-row qmv_fast passes (or falling back to unfused gather_qmm above M=16), this
+module runs 5 GPU launches with zero CPU-GPU sync:
 
-  1. Router gemv: logits = gate(x)
+  1. Router projection: router_gemv for M<=16, dense gate(x) for M=17..32.
   2. omlx_moe_topk_compact_shgate (1 TG, 256 threads):
      Fused softmax + top-K selection + unique-expert compaction + 8-bit g64
-     shared_expert_gate + sigmoid.
+     shared_expert_gate + sigmoid (32-bit row mask, bfloat16 TG score table).
   3. omlx_moe_dedup_nax_gate_up_v2:
      z=0 runs 8-bit g128 NAX shared_expert gate+up+SwiGLU over all M rows;
      z=1..u_count runs 4-bit g64 NAX routed gate+up+SwiGLU once per unique expert.
+     For M=17..32, grid.z adds a second 16-row M-tile (NZ=2) that exits early
+     for experts with <=16 rows (zero register spill).
   4. omlx_moe_dedup_nax_down_v2:
      z=0 runs 8-bit g128 NAX shared down_proj * sh_gate;
      z=1..u_count runs 4-bit g64 NAX routed down_proj * router_score.
@@ -35,7 +38,7 @@ from .qwen35_moe_router import TOPK_HEADER, router_gemv
 logger = logging.getLogger(__name__)
 
 MIN_ROWS = 5
-MAX_ROWS = 16
+MAX_ROWS = 32
 _DISABLED = False
 _ENGAGED_LOGGED = False
 
@@ -53,8 +56,8 @@ _TOPK_COMPACT_SHGATE_SRC = r"""
     const uint sg = simdgroup_index_in_threadgroup;
 
     threadgroup atomic_uint tg_mask[256];
-    threadgroup uint8_t tg_slot[256 * 16];
-    threadgroup float tg_score[256 * 16];
+    threadgroup uint8_t tg_slot[256 * CAP];
+    threadgroup T tg_score[256 * CAP];
     threadgroup uint tg_sg_totals[8];
 
     atomic_store_explicit(&tg_mask[tid], 0u, memory_order_relaxed);
@@ -85,8 +88,8 @@ _TOPK_COMPACT_SHGATE_SRC = r"""
                 const uint e = sel_i[j];
                 if (e < 256u) {
                     atomic_fetch_or_explicit(&tg_mask[e], (1u << uint(m)), memory_order_relaxed);
-                    tg_slot[e * 16u + uint(m)] = uint8_t(j);
-                    tg_score[e * 16u + uint(m)] = float(T(float(T(sel_p[j])) * inv));
+                    tg_slot[e * uint(CAP) + uint(m)] = uint8_t(j);
+                    tg_score[e * uint(CAP) + uint(m)] = T(float(T(sel_p[j])) * inv);
                 }
             }
         }
@@ -140,8 +143,8 @@ _TOPK_COMPACT_SHGATE_SRC = r"""
             const uint m = ctz(rem);
             rem &= (rem - 1u);
             u_rows[u * uint(M) + c] = uint8_t(m);
-            u_slots[u * uint(M) + c] = tg_slot[tid * 16u + m];
-            u_scores[u * uint(M) + c] = T(tg_score[tid * 16u + m]);
+            u_slots[u * uint(M) + c] = tg_slot[tid * uint(CAP) + m];
+            u_scores[u * uint(M) + c] = tg_score[tid * uint(CAP) + m];
             c += 1u;
         }
         u_row_cnt[u] = uint8_t(c);
@@ -156,11 +159,27 @@ _NAX_GATE_UP_V2_SRC = r"""
     using Frag = BaseNAXFrag;
     constexpr int GROUPS = K / 64;
 
-    const uint z = threadgroup_position_in_grid.z;
+    const uint z_all = threadgroup_position_in_grid.z;
+    const uint z_stride = uint(MAX_U + 1);
+    const int m_tile = int(z_all / z_stride);
+    const int m0 = m_tile * 16;
+    const uint z = z_all % z_stride;
     const bool is_shared = (z == 0u);
     const uint u = z - 1u;
-    if (!is_shared && (u >= u_count[0] || u_row_cnt[u] == 0u)) {
-        return;
+    int lim;
+    if (is_shared) {
+        lim = M;
+        if (m0 >= lim) {
+            return;
+        }
+    } else {
+        if (u >= u_count[0]) {
+            return;
+        }
+        lim = int(u_row_cnt[u]);
+        if (m0 >= lim) {
+            return;
+        }
     }
 
     const int n0 = int(threadgroup_position_in_grid.y) * 16;
@@ -193,7 +212,7 @@ _NAX_GATE_UP_V2_SRC = r"""
         const device T* xrow[2];
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
-            const ulong m_row = ulong(min(fm + 8 * i, M - 1));
+            const ulong m_row = ulong(min(m0 + fm + 8 * i, M - 1));
             xrow[i] = x + m_row * ulong(K) + ulong(16 * q4);
         }
 
@@ -239,7 +258,6 @@ _NAX_GATE_UP_V2_SRC = r"""
             }
         }
     } else {
-        const int cnt = int(u_row_cnt[u]);
         const ulong expert = ulong(u_expert[u]);
         const device uchar* wrow[2][2];
         const device T* srow[2][2];
@@ -258,7 +276,7 @@ _NAX_GATE_UP_V2_SRC = r"""
         const device T* xrow[2];
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
-            const int ri = min(fm + 8 * i, cnt - 1);
+            const int ri = min(m0 + fm + 8 * i, lim - 1);
             const ulong m_row = ulong(u_rows[u * uint(M) + uint(ri)]);
             xrow[i] = x + m_row * ulong(K) + ulong(16 * q4);
         }
@@ -332,10 +350,9 @@ _NAX_GATE_UP_V2_SRC = r"""
     }
 
     if (sg == 0) {
-        const int lim = is_shared ? M : int(u_row_cnt[u]);
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
-            const int ri = fm + 8 * i;
+            const int ri = m0 + fm + 8 * i;
             if (ri < lim) {
                 const ulong m_row = is_shared ? ulong(ri) : ulong(u_rows[u * uint(M) + uint(ri)]);
                 const ulong slot = is_shared ? ulong(TOPK) : ulong(u_slots[u * uint(M) + uint(ri)]);
@@ -357,11 +374,27 @@ _NAX_DOWN_V2_SRC = r"""
     using Frag = BaseNAXFrag;
     constexpr int GROUPS = NI / 64;
 
-    const uint z = threadgroup_position_in_grid.z;
+    const uint z_all = threadgroup_position_in_grid.z;
+    const uint z_stride = uint(MAX_U + 1);
+    const int m_tile = int(z_all / z_stride);
+    const int m0 = m_tile * 16;
+    const uint z = z_all % z_stride;
     const bool is_shared = (z == 0u);
     const uint u = z - 1u;
-    if (!is_shared && (u >= u_count[0] || u_row_cnt[u] == 0u)) {
-        return;
+    int lim;
+    if (is_shared) {
+        lim = M;
+        if (m0 >= lim) {
+            return;
+        }
+    } else {
+        if (u >= u_count[0]) {
+            return;
+        }
+        lim = int(u_row_cnt[u]);
+        if (m0 >= lim) {
+            return;
+        }
     }
 
     const int n0 = int(threadgroup_position_in_grid.y) * 32;
@@ -394,7 +427,7 @@ _NAX_DOWN_V2_SRC = r"""
         const device T* hrow[2];
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
-            const ulong m_row = ulong(min(fm + 8 * i, M - 1));
+            const ulong m_row = ulong(min(m0 + fm + 8 * i, M - 1));
             hrow[i] = H + (m_row * ulong(TOPK + 1) + ulong(TOPK)) * ulong(NI) + ulong(16 * q4);
         }
 
@@ -440,7 +473,6 @@ _NAX_DOWN_V2_SRC = r"""
             }
         }
     } else {
-        const int cnt = int(u_row_cnt[u]);
         const ulong expert = ulong(u_expert[u]);
         const device uchar* wrow[2][2];
         const device T* srow[2][2];
@@ -459,7 +491,7 @@ _NAX_DOWN_V2_SRC = r"""
         const device T* hrow[2];
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
-            const int ri = min(fm + 8 * i, cnt - 1);
+            const int ri = min(m0 + fm + 8 * i, lim - 1);
             const ulong m_row = ulong(u_rows[u * uint(M) + uint(ri)]);
             const ulong slot = ulong(u_slots[u * uint(M) + uint(ri)]);
             hrow[i] = H + (m_row * ulong(TOPK + 1) + slot) * ulong(NI) + ulong(16 * q4);
@@ -534,10 +566,9 @@ _NAX_DOWN_V2_SRC = r"""
     }
 
     if (sg == 0) {
-        const int lim = is_shared ? M : int(u_row_cnt[u]);
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
-            const int ri = fm + 8 * i;
+            const int ri = m0 + fm + 8 * i;
             if (ri < lim) {
                 const ulong m_row = is_shared ? ulong(ri) : ulong(u_rows[u * uint(M) + uint(ri)]);
                 const ulong slot = is_shared ? ulong(TOPK) : ulong(u_slots[u * uint(M) + uint(ri)]);
@@ -711,7 +742,7 @@ def _build_plan(block):
 
 
 def moe_dedup_nax_verify(block, x: mx.array) -> mx.array | None:
-    """Run one MoE block for non-row-exact verify/batched windows (5 <= M <= 16) on M5 NAX."""
+    """Run one MoE block for non-row-exact verify/batched windows (5 <= M <= 32) on M5 NAX."""
     global _DISABLED, _ENGAGED_LOGGED
     if _DISABLED or x.ndim != 3 or x.dtype != mx.bfloat16 or not is_nax_available():
         return None
@@ -728,12 +759,14 @@ def moe_dedup_nax_verify(block, x: mx.array) -> mx.array | None:
 
     orig_shape = x.shape
     x2 = x.reshape(rows, K)
+    cap = 16 if rows <= 16 else 32
+    nz = 1 if rows <= 16 else 2
     try:
-        logits = rtr(x2) if rtr is not None else block["gate"](x2)
+        logits = rtr(x2) if (rtr is not None and rows <= 16) else block["gate"](x2)
         max_u = min(256, rows * top_k)
         u_expert, u_rows, u_slots, u_scores, u_row_cnt, u_count, sh_gate = _topk_compact_shgate_kernel()(
             inputs=[logits, x2, *g_ops],
-            template=[("T", dtype), ("M", rows), ("K", K), ("NE", 256), ("TOPK", top_k)],
+            template=[("T", dtype), ("M", rows), ("K", K), ("NE", 256), ("TOPK", top_k), ("CAP", cap)],
             grid=(256, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(max_u,), (max_u, rows), (max_u, rows), (max_u, rows), (max_u,), (1,), (rows,)],
@@ -744,8 +777,8 @@ def moe_dedup_nax_verify(block, x: mx.array) -> mx.array | None:
         s_dn = 4
         H = _nax_gate_up_v2_kernel()(
             inputs=[x2, *gu_ops, *sg_ops, *su_ops, u_expert, u_rows, u_slots, u_row_cnt, u_count],
-            template=[("T", dtype), ("M", rows), ("K", K), ("NI", NI), ("TOPK", top_k), ("S", s_gu)],
-            grid=(32 * s_gu, NI // 16, max_u + 1),
+            template=[("T", dtype), ("M", rows), ("K", K), ("NI", NI), ("TOPK", top_k), ("S", s_gu), ("MAX_U", max_u)],
+            grid=(32 * s_gu, NI // 16, (max_u + 1) * nz),
             threadgroup=(32 * s_gu, 1, 1),
             output_shapes=[(rows, top_k + 1, NI)],
             output_dtypes=[dtype],
@@ -753,8 +786,8 @@ def moe_dedup_nax_verify(block, x: mx.array) -> mx.array | None:
 
         Y_parts = _nax_down_v2_kernel()(
             inputs=[H, *dn_ops, *sd_ops, u_expert, u_rows, u_slots, u_scores, u_row_cnt, u_count, sh_gate],
-            template=[("T", dtype), ("M", rows), ("NI", NI), ("N", K), ("TOPK", top_k), ("S", s_dn)],
-            grid=(32 * s_dn, K // 32, max_u + 1),
+            template=[("T", dtype), ("M", rows), ("NI", NI), ("N", K), ("TOPK", top_k), ("S", s_dn), ("MAX_U", max_u)],
+            grid=(32 * s_dn, K // 32, (max_u + 1) * nz),
             threadgroup=(32 * s_dn, 1, 1),
             output_shapes=[(rows, top_k + 1, K)],
             output_dtypes=[dtype],
