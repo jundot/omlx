@@ -313,6 +313,7 @@ class ThinkTagMarker:
                     out.append(text[i:lt])
                     self._text_tail = text[lt:]
                     break
+                out.append(text[i : lt + 1])
                 i = lt + 1
                 continue
             out.append(text[i:lt])
