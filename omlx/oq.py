@@ -848,8 +848,6 @@ def universal_quant_predicate(
     if "shared_expert_gate" in path and "gate_proj" not in path:
         return {"bits": 8, "group_size": 64, "mode": "affine"}
 
-    # The fused Qwen4 HC projection needs both banks at one 4/5/6/8-bit affine
-    # width with group 32/64.
     if _is_qwen4_exp_config(config) and "hyper_connection" in path:
         return {"bits": 8, "group_size": 64, "mode": "affine"}
 

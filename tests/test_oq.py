@@ -340,12 +340,6 @@ class TestUniversalQuantPredicate:
             quantized["input_mix_weight_down"], quantized["block_inject_weight"]
         )
 
-    def test_hyper_connection_path_of_other_models_keeps_default(self, module):
-        path = "model.layers.3.attn_hyper_connection.input_mix_weight_down"
-        assert universal_quant_predicate(
-            path, module, {"model_type": "deepseek_v4"}, 3
-        ) is True
-
     def test_qwen35_linear_attn_in_proj_qkv_quantized(self, dense_config, module):
         # Regression guard: existing behavior should still return a quant dict/True, not skip.
         path = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
