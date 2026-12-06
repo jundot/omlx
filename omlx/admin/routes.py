@@ -137,7 +137,11 @@ from ..utils.hardware import (
 )
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind
-from ..utils.release_check import normalize_update_channel, select_latest_release
+from ..utils.release_check import (
+    effective_update_channel,
+    normalize_update_channel,
+    select_latest_release,
+)
 from ..websearch import (
     DDGS_TEXT_BACKENDS,
     DEFAULT_MAX_RESULTS,
@@ -2472,6 +2476,8 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
+    if model_type == "qwen4_moe":
+        return ["off", "low", "high", "xhigh"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
@@ -3003,7 +3009,7 @@ async def load_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None:
+    if entry.engine is not None and not entry.pending_unload_reason:
         return {
             "status": "ok",
             "model_id": model_id,
@@ -10305,7 +10311,7 @@ async def check_update(
     global _update_cache, _update_cache_time
 
     now = time.time()
-    channel = _read_update_channel()
+    channel = effective_update_channel(_read_update_channel(), _omlx_version)
 
     if not isinstance(_update_cache, dict) or _update_cache is None:
         _update_cache = {}

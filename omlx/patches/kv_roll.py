@@ -1,11 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import mlx.core as mx
-from mlx_lm.models.cache import dynamic_roll
+from mlx_lm.models.cache import KVCache, dynamic_roll
 
 from omlx.custom_kernels.attention import fast as _attention_fast
 
 _NATIVE_ROLL_MAX_SHIFT = 16
+
+
+def _ladder_capacity(needed: int, step: int, fraction: int = 16) -> int:
+    needed = max(int(needed), 1)
+    grain = max(step, (1 << (needed.bit_length() - 1)) // fraction)
+    grain = ((grain + step - 1) // step) * step
+    return ((needed + 2 * grain - 1) // grain) * grain
+
+
+def reserve_append_room(caches) -> None:
+    for c in caches:
+        if type(c) is not KVCache:
+            reserve_append_room(getattr(c, "caches", ()))
+            continue
+        length = c.offset
+        capacity = _ladder_capacity(length + c.step, c.step)
+        for name in ("keys", "values"):
+            rows = getattr(c, name)[..., :length, :]
+            shape = (*rows.shape[:2], capacity - length, rows.shape[3])
+            spare = mx.broadcast_to(mx.zeros((1, 1, 1, 1), rows.dtype), shape)
+            setattr(c, name, mx.concatenate([rows, spare], axis=2))
 
 
 def _native_roll(x, shifts, length: int, axis: int, max_shift: int):

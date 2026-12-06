@@ -1183,6 +1183,7 @@ class TestRequestTranslation:
     def test_env_resolves_offline_from_the_private_cache(self, monkeypatch):
         monkeypatch.setenv("PYTHONHOME", "/bundle")
         monkeypatch.setenv("PYTHONPATH", "/bundle/lib")
+        monkeypatch.setenv("PYTHONNOUSERSITE", "1")
         monkeypatch.setenv("PATH", "/usr/bin:/bin")
 
         env = splash_mod._splash_env("secret", Path("/omlx/splash/hub"))
@@ -1191,6 +1192,7 @@ class TestRequestTranslation:
         assert env["HF_HUB_CACHE"] == "/omlx/splash/hub"
         assert env["HF_HUB_OFFLINE"] == "1"
         assert "PYTHONHOME" not in env and "PYTHONPATH" not in env
+        assert "PYTHONNOUSERSITE" not in env
         assert env["PATH"].split(":") == [
             *splash_mod._BREW_BIN_DIRS,
             "/usr/bin",

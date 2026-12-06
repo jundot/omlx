@@ -848,6 +848,9 @@ def universal_quant_predicate(
     if "shared_expert_gate" in path and "gate_proj" not in path:
         return {"bits": 8, "group_size": 64, "mode": "affine"}
 
+    if _is_qwen4_exp_config(config) and "hyper_connection" in path:
+        return {"bits": 8, "group_size": 64, "mode": "affine"}
+
     # Shared experts run for every token and must keep their precision floor
     # even when the byte-budgeted plan is active. Keeping this before the
     # budget-plan fast path also lets native MXFP8 shared weights be recognized
@@ -4533,11 +4536,13 @@ def _is_inkling2_dir(path: str | Path) -> bool:
 
 def _source_weight_files(model_path: str | Path) -> list[Path]:
     source = Path(model_path)
-    files = sorted(
-        f
-        for f in source.glob("*.safetensors")
-        if f.name not in DECISION_SIDECAR_WEIGHTS
-    )
+    index_path = source / "model.safetensors.index.json"
+    if index_path.exists():
+        with open(index_path) as f:
+            shards = {source / name for name in json.load(f)["weight_map"].values()}
+    else:
+        shards = set(source.glob("*.safetensors"))
+    files = sorted(f for f in shards if f.name not in DECISION_SIDECAR_WEIGHTS)
     if inkling2_layout.has_bundled_draft(source) and _is_inkling2_dir(source):
         files = [f for f in files if not inkling2_layout.is_draft_file(f)]
     sidecar = source / "mtp" / "model_mtp.safetensors"
@@ -12359,7 +12364,9 @@ def _refine_oqe_resident(
 
 
 def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, progress):
-    tokenizer = load_mlx_lm_tokenizer(Path(source))
+    tokenizer = load_mlx_lm_tokenizer(
+        Path(source), {"trust_remote_code": trust_remote_code}
+    )
     calib = _load_calibration_data(
         tokenizer,
         dataset=_OQE_REFINE_CALIB_DATASET,
