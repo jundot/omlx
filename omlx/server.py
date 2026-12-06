@@ -7272,13 +7272,24 @@ async def stream_chat_completion(
     finally:
         await _aclose_async_iterator(engine_stream)
 
+    # A think-tag prefix the marker held as a possible tag is literal text once
+    # the stream ends: route it through the parser like any other chunk so it
+    # lands in the channel the stream was in.
+    marker_tail = think_marker.finish() if think_marker is not None else ""
+    accumulated_text += marker_tail
+
     # Flush remaining buffered content from thinking/tool-call parsers
     if stream_content:
+        feed_thinking, feed_content = (
+            thinking_parser.feed(marker_tail) if marker_tail else ("", "")
+        )
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls)
             or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
+        thinking_delta = feed_thinking + thinking_delta
+        content_delta = feed_content + content_delta
         if thinking_delta:
             if thinking_filter:
                 thinking_delta = thinking_filter.feed(thinking_delta)
@@ -7354,8 +7365,6 @@ async def stream_chat_completion(
                 yield event
 
     # Parse tool calls from accumulated text
-    if think_marker is not None:
-        accumulated_text += think_marker.finish()
     tool_calls = None
     tool_failure = None
     parse_errors: tuple = ()
@@ -7923,12 +7932,23 @@ async def stream_anthropic_messages(
     finally:
         await _aclose_async_iterator(engine_stream)
 
+    # A think-tag prefix the marker held as a possible tag is literal text once
+    # the stream ends: route it through the parser like any other chunk so it
+    # lands in the channel the stream was in.
+    marker_tail = think_marker.finish() if think_marker is not None else ""
+    accumulated_text += marker_tail
+    feed_thinking, feed_content = (
+        thinking_parser.feed(marker_tail) if marker_tail else ("", "")
+    )
+
     # Flush remaining buffered content from thinking parser
     thinking_delta, content_delta = thinking_parser.finish(
         truncated=last_output is not None and last_output.finish_reason == "length",
         has_tool_calls=bool(last_output and last_output.tool_calls)
         or (thinking_filter is not None and thinking_filter.call_markup_seen),
     )
+    thinking_delta = feed_thinking + thinking_delta
+    content_delta = feed_content + content_delta
     if thinking_delta:
         if thinking_filter:
             thinking_delta = thinking_filter.feed(thinking_delta)
@@ -8001,8 +8021,6 @@ async def stream_anthropic_messages(
     # emission can skip when tool_use blocks will follow).
     # For Harmony models, use tool_calls from output (parsed by HarmonyStreamingParser)
     # For other models, parse from accumulated text
-    if think_marker is not None:
-        accumulated_text += think_marker.finish()
     tool_calls = None
     tool_failure = None
     parse_errors: tuple = ()
@@ -10000,13 +10018,24 @@ async def stream_responses_api(
         stream_state.prefilling = False
         await _aclose_async_iterator(engine_stream)
 
+    # A think-tag prefix the marker held as a possible tag is literal text once
+    # the stream ends: route it through the parser like any other chunk so it
+    # lands in the channel the stream was in.
+    marker_tail = think_marker.finish() if think_marker is not None else ""
+    accumulated_text += marker_tail
+
     # Flush remaining content from parsers
     if stream_content:
+        feed_thinking, feed_content = (
+            thinking_parser.feed(marker_tail) if marker_tail else ("", "")
+        )
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
             has_tool_calls=bool(last_output and last_output.tool_calls)
             or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
+        thinking_delta = feed_thinking + thinking_delta
+        content_delta = feed_content + content_delta
         if thinking_delta:
             if thinking_filter:
                 thinking_delta = thinking_filter.feed(thinking_delta)
@@ -10061,8 +10090,6 @@ async def stream_responses_api(
                 )
 
     # Parse tool calls from accumulated text
-    if think_marker is not None:
-        accumulated_text += think_marker.finish()
     tool_calls = None
     tool_failure = None
     parse_errors: tuple = ()
