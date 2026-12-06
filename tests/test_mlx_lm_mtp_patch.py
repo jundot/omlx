@@ -4019,6 +4019,7 @@ def test_shared_block_drafts_with_context_copy(monkeypatch, align):
     model._omlx_mtp_commit_align = align
     drafter = model._omlx_drafter
     drafter.context_copy = True
+    drafter.predraft_between_copies = True
     cohorts = []
 
     def predraft_batch(items):
@@ -4032,6 +4033,26 @@ def test_shared_block_drafts_with_context_copy(monkeypatch, align):
     assert all(len(group) == 2 for group in cohorts)
     if align:
         assert all(n // align == (n + 3) // align for group in cohorts for n in group)
+
+
+def test_context_copy_drafter_skips_batched_predraft_without_opt_in(monkeypatch):
+    prompts, limits = [[1, 2], [10, 11]], [30, 30]
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, prompts, limits)
+    model = _drafted_counting_model(2)
+    drafter = model._omlx_drafter
+    drafter.context_copy = True
+    cohorts = []
+
+    def predraft_batch(items):
+        cohorts.append(len(items))
+        return False
+
+    monkeypatch.setattr(drafter, "predraft_batch", predraft_batch, raising=False)
+    output, _ = generate(model, prompts, limits)
+    assert output == expected
+    assert not cohorts
 
 
 class IllegalThenLegalDrafter(TableDrafter):

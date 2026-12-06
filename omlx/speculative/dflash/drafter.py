@@ -171,6 +171,7 @@ class DFlashDrafter:
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
+        self.predraft_between_copies = False
 
     @property
     def window(self) -> int:
