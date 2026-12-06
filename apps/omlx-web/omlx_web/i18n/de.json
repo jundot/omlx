@@ -1552,6 +1552,7 @@
   "modal.model_settings.lora_adapter_none": "Keiner",
   "modal.model_settings.lora_adapter_info": "Trainiert auf {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "Keine LoRA-Adapter gefunden. Einen Adapterordner (mit adapter_config.json) in einen Modellordner legen.",
+  "modal.model_settings.lora_adapter_unsupported": "Unsupported",
   "modal.model_settings.loopcd": "LoopCD",
   "modal.model_settings.loopcd_hint": "Vergleicht bei jedem Token den letzten Schleifendurchlauf mit dem ersten. Kann Antworten verbessern, berechnet die letzten Schichten aber zweimal und ist daher langsamer und braucht mehr Speicher.",
   "modal.model_settings.loopcd_skip_thinking": "Thinking-Blöcke ausnehmen",

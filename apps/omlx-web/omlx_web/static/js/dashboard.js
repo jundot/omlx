@@ -1959,7 +1959,13 @@
                 }
                 return this.loraAdapters;
             },
+            loraAdapterDisabled(a) {
+                return !!a.problem && a.path !== this.modelSettings.lora_adapter;
+            },
             loraAdapterLabel(a) {
+                if (this.loraAdapterDisabled(a)) {
+                    return [a.id, window.t('modal.model_settings.lora_adapter_unsupported')].join(' · ');
+                }
                 const parts = [a.id];
                 if (a.rank) parts.push('r' + a.rank);
                 if (a.size_formatted) parts.push(a.size_formatted);
