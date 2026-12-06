@@ -246,6 +246,13 @@ class Qwen4ExpAdapter(StageAdapter):
     model_types = ("qwen4_exp", "qwen4_moe")
     contract = 1
 
+    def serves(self, engine_type: str | None, model_path: str | Path | None) -> bool:
+        # A loop sidecar unrolls the trunk's layer list; the staged split
+        # cannot follow it, so the server prefills without a helper.
+        if model_path is None:
+            return True
+        return not (Path(model_path) / "loop_adapter_mlx.json").exists()
+
     def layer_count(self, lm: Any) -> int:
         return len(_layers(lm))
 
