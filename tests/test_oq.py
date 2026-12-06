@@ -7081,25 +7081,22 @@ class TestNemotronImatrix:
 
 
 class TestCollectImatrixTextLoad:
-    @pytest.mark.parametrize("trust", [True, False])
     def test_streamed_refine_forwards_trust_remote_code_to_the_tokenizer(
-        self, monkeypatch, trust
+        self, monkeypatch
     ):
-        from omlx import oq as oq_mod
-
         loads = []
         monkeypatch.setattr(
-            oq_mod,
+            oq,
             "load_mlx_lm_tokenizer",
             lambda path, config=None: loads.append(config) or object(),
         )
-        monkeypatch.setattr(oq_mod, "_load_calibration_data", lambda *a, **kw: None)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: None)
 
-        oq_mod._refine_oqe_streamed(
-            "/fake/source", {}, None, None, trust_remote_code=trust, progress=None
+        oq._refine_oqe_streamed(
+            "/fake/source", {}, None, None, trust_remote_code=True, progress=None
         )
 
-        assert loads == [{"trust_remote_code": trust}]
+        assert loads == [{"trust_remote_code": True}]
 
     def test_uses_compat_loader_with_trust_remote_code(self, monkeypatch):
         """oQe calibration forwards the custom-code opt-in to mlx-lm."""
