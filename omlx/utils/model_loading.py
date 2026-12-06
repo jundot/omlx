@@ -540,6 +540,29 @@ def normalize_inkling2_expert_quant(cfg: dict) -> dict:
     return cfg
 
 
+def _merge_qc_per_path_into_quantization(cfg: dict) -> None:
+    """Merge per-path quantization_config entries into quantization.
+
+    MiniCPM5 mixed-bit-width checkpoints keep per-layer specs in
+    quantization_config, but mlx-vlm quantize only reads config["quantization"].
+    """
+    quant = cfg.get("quantization")
+    qc = cfg.get("quantization_config")
+    if not isinstance(quant, dict) or not isinstance(qc, dict):
+        return
+    if any(isinstance(v, dict) or v is False for v in quant.values()):
+        return
+    per_path = {
+        k: v for k, v in qc.items()
+        if isinstance(v, dict) or v is False
+    }
+    if not per_path:
+        return
+    merged = dict(quant)
+    for k, v in per_path.items():
+        merged.setdefault(k, v)
+    cfg["quantization"] = merged
+
 def _patch_mlx_lm_load_config() -> None:
     """Wrap ``mlx_lm.utils.load_config`` to expand per-layer quant keys."""
     global _MLX_LM_LOAD_CONFIG_PATCHED
@@ -566,6 +589,7 @@ def _patch_mlx_lm_load_config() -> None:
         normalize_laguna_compressed_quant(cfg)
         normalize_bailing_hybrid_fp8_quant(cfg)
         normalize_mimo_mxfp4_quant(cfg)
+        _merge_qc_per_path_into_quantization(cfg)
         normalize_inkling2_modelopt_quant(cfg)
         normalize_raon1_mini_model_file(cfg)
         return cfg
@@ -1065,6 +1089,14 @@ def maybe_apply_pre_load_patches(
     dflash_batched = dflash_batched_supported(
         model_type, "vlm" if for_vlm else "batched"
     ) and dflash_batched_requested(model_settings, model_name)
+    # llama on the VLM engine (MiniCPM5-2B): keep the DFlash capture guards active.
+    if model_type == "llama" and for_vlm:
+        try:
+            from ..patches import minicpm5_dspark as _m5d_compat
+            _m5d_compat.install_compat()
+        except Exception as exc:
+            logger.warning("DFlash capture compat install failed: %s", exc)
+
     minimax_dspark = None
     if for_vlm and (
         model_type in minimax_m3_types or text_model_type in minimax_m3_types
@@ -1480,6 +1512,8 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "gemma4",
         "gemma4_unified",
         "muse_glimmer",
+        # llama (MiniCPM5-2B) via mlx-vlm: DFlash/DSpark block-drafter path.
+        "llama",
         "inkling2",
         "inkling2_loop",
     ),
