@@ -4664,6 +4664,7 @@ class Scheduler:
                 self, request, len(request.prompt_token_ids) - n_tokens
             )
             cache = existing_cache or make_prompt_cache(self.model)
+            Scheduler._tag_loop_thinking_cache(cache, request)
             # TurboQuant: a TQ cache here makes _merge_caches() build a
             # BatchTurboQuantKVCache (via the monkey-patched merge), so the
             # one decode token quantizes against TQ history. An empty fresh
@@ -4683,6 +4684,7 @@ class Scheduler:
             prompt_cache = existing_cache
         else:
             prompt_cache = make_prompt_cache(self.model)
+        Scheduler._tag_loop_thinking_cache(prompt_cache, request)
 
         # Fresh TurboQuant requests run fp16 during the cold prefill loop and
         # are quantized once at the end. A restored TurboQuant prefix runs a
@@ -4707,6 +4709,8 @@ class Scheduler:
             and _prompt_cache_needs_snapshots(prompt_cache)
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
+            and not getattr(request, "skip_cache_store", False)
+            and not self._loopcd_bypasses_cache(request)
         )
         if getattr(request, "benchmark_trace", False):
             request.benchmark_boundary_enabled = boundary_enabled
@@ -7163,6 +7167,7 @@ class Scheduler:
             if existing_cache is not None
             else make_prompt_cache(self.model)
         )
+        Scheduler._tag_loop_thinking_cache(prompt_cache, request)
         Scheduler._dequantize_restored_turboquant_prefix(
             self, prompt_cache, len(tokens) - 1, request.request_id
         )
@@ -7175,6 +7180,8 @@ class Scheduler:
             and _prompt_cache_needs_snapshots(prompt_cache)
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
+            and not getattr(request, "skip_cache_store", False)
+            and not Scheduler._loopcd_bypasses_cache(self, request)
         )
         if getattr(request, "benchmark_trace", False):
             request.benchmark_boundary_enabled = boundary_enabled
@@ -9965,6 +9972,10 @@ class Scheduler:
 
     def _maybe_capture_boundary_snapshot(self, request: Request, uid: int) -> None:
         """Capture cache snapshot exactly at block boundaries for safe reuse."""
+        if getattr(request, "skip_cache_store", False) or self._loopcd_bypasses_cache(
+            request
+        ):
+            return
         if self._model_has_unreconstructible_cache():
             return
 
@@ -11362,6 +11373,8 @@ class Scheduler:
 
     def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
+        if self._loopcd_bypasses_cache(request):
+            return False
         if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
             return False
         rid = request.request_id
@@ -11437,6 +11450,8 @@ class Scheduler:
         return immediately, so running decode rows and chunked prefills continue
         on subsequent steps while the waiting head holds admission order.
         """
+        if self._loopcd_bypasses_cache(request):
+            return False
         if self.block_aware_cache is None:
             return False
 
@@ -11574,9 +11589,30 @@ class Scheduler:
         self._unreconstructible_cache_model = result
         return result
 
+    def _loopcd_bypasses_cache(self, request: Request) -> bool:
+        """Non-thinking requests under armed LoopCD neither restore nor store prefix cache."""
+        if getattr(request, "loop_thinking", None) is not False:
+            return False
+        from .patches.deepseek_v41.loop import loopcd_bypasses_prefix_cache
+
+        return loopcd_bypasses_prefix_cache(self.model, thinking=False)
+
+    @staticmethod
+    def _tag_loop_thinking_cache(prompt_cache: Any, request: Request) -> None:
+        if (
+            getattr(request, "loop_thinking", None) is False
+            and isinstance(prompt_cache, list)
+            and prompt_cache
+            and hasattr(prompt_cache[0], "_loop_thinking")
+        ):
+            prompt_cache[0]._loop_thinking = False
+
     def _prepare_prefix_cache_for_request(self, request: Request) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
+        bypass_loopcd = self._loopcd_bypasses_cache(request)
+        if bypass_loopcd:
+            request.skip_cache_store = True
 
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
@@ -11587,7 +11623,8 @@ class Scheduler:
 
         # Check support before lookup, including partial prefix hits.
         if (
-            self.block_aware_cache is not None
+            not bypass_loopcd
+            and self.block_aware_cache is not None
             and not self._model_has_unreconstructible_cache()
         ):
             # Use paged cache
@@ -11915,6 +11952,8 @@ class Scheduler:
             )
         self._resolve_generation_prompt_start(request)
         self._resolve_system_prefix_end(request)
+        if self._loopcd_bypasses_cache(request):
+            request.skip_cache_store = True
         if self.moe_offload_stats is not None:
             request.moe_offload_start = self.moe_offload_stats()
 
@@ -14254,6 +14293,12 @@ class Scheduler:
                         prompt_token_ids[: request.specprefill_system_end]
                     )
 
+                    def _prepare_specprefill_cache(
+                        c: list[Any], _req: "Request" = request
+                    ) -> None:
+                        self._tag_loop_thinking_cache(c, _req)
+                        self._prepare_affine_prefill_cache(c)
+
                     target_result = run_specprefill_target_prefill(
                         target_model=self.model,
                         request=request,
@@ -14274,13 +14319,14 @@ class Scheduler:
                         exact_prefix_cache=(
                             self.block_aware_cache
                             if target_plan.system_token_count > 0
+                            and not self._loopcd_bypasses_cache(request)
                             else None
                         ),
                         static_prefix_tokens=static_prefix_tokens,
                         promote_static_prefix_to_hot_cache=(
                             not self._bypass_hot_cache_under_pressure()
                         ),
-                        prepare_prompt_cache=self._prepare_affine_prefill_cache,
+                        prepare_prompt_cache=_prepare_specprefill_cache,
                     )
 
                     # An exact static-prefix restore can supersede a shorter
@@ -14644,6 +14690,10 @@ class Scheduler:
             # lazy ops; keep them on the engine stream so the next decode
             # step's eval graph stays single-stream (#2235, see
             # _remove_uid_from_active_batch).
+            if cache_to_use is None and self._loopcd_bypasses_cache(request):
+                cache_to_use = make_prompt_cache(self.model)
+            if cache_to_use is not None:
+                self._tag_loop_thinking_cache(cache_to_use, request)
             with mx.stream(self._stream):
                 uids = self.batch_generator.insert(
                     [tokens_to_process],
@@ -16213,6 +16263,10 @@ class Scheduler:
 
     def _store_for_memory_requeue(self, request: "Request") -> int:
         """Write a live request's KV to the paged SSD cache; returns tokens kept."""
+        if getattr(request, "skip_cache_store", False) or self._loopcd_bypasses_cache(
+            request
+        ):
+            return 0
         request_id = request.request_id
         state = self._prefill_states.get(request_id)
         if state is not None:

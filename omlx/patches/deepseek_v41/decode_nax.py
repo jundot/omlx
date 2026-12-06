@@ -634,6 +634,39 @@ _WOA_SOURCE = r"""
     }
 """
 
+_WOA_BF16_SOURCE = r"""
+    using namespace omlx_nax;
+    using Frag = BaseNAXFrag;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+    const short2 coord = Frag::get_coord();
+    const int fm = coord.y, fn = coord.x, q4 = fn >> 2;
+    const int n0 = int(threadgroup_position_in_grid.x) * 32;
+    const int grp = n0 / R;
+
+    Frag::dtype_frag_t<float> acc[2];
+    mxfp8_nax_accum<K, S, NB>(x, w, sc, n0, sg, fm, fn, q4, ulong(G * K), ulong(grp * K), acc);
+
+    threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
+    nax_reduce_tile<S>(sg, lane, acc, red);
+    if (sg == 0) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int lr = fm + 8 * i;
+            if (lr < NB)
+                for (int f = 0; f < 2; ++f)
+                    for (int c = 0; c < 4; ++c)
+                        y[ulong(lr) * (G * R) + n0 + 16 * f + fn + c] = bfloat16_t(acc[f][4 * i + c]);
+        }
+    }
+"""
+
+_WOA_RAW_SOURCE = _WOA_SOURCE.replace(
+    "        const float s = act_scale(",
+    "        y_raw[ulong(lr) * (G * R) + n0 + lane] = bfloat16_t(yv);\n        const float s = act_scale(",
+    1,
+)
+
 _SHARED_DOWN_SOURCE = r"""
     using namespace omlx_nax;
     using Frag = BaseNAXFrag;
@@ -780,6 +813,28 @@ def _woa_kernel():
 
 
 @cache
+def _woa_bf16_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_decode_woa_bf16_nax",
+        input_names=["x", "w", "sc"],
+        output_names=["y"],
+        source=_WOA_BF16_SOURCE,
+        header=_HEADER,
+    )
+
+
+@cache
+def _woa_raw_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_decode_woa_raw_nax",
+        input_names=["x", "w", "sc"],
+        output_names=["yq", "y_raw"],
+        source=_WOA_RAW_SOURCE,
+        header=_HEADER,
+    )
+
+
+@cache
 def _shared_down_kernel(fmt):
     header = _HEADER + _nax_role_macros((("S2", fmt),))
     tag = format_tag((fmt,))
@@ -886,17 +941,40 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     )[0].reshape(nb_vecs, nq)
 
 
-def woa_nax(oq, wq, ws, c):
-    """Grouped MXFP8 wo_a + act_quant epilogue on NAX."""
+def woa_nax(oq, wq, ws, c, *, quantize_out=True, return_y=False):
+    """Grouped MXFP8 wo_a (+ optional act_quant epilogue) on NAX."""
     nb_vecs = int(oq.shape[0])
     rows = c.o_groups * c.o_lora_rank
     k = c.n_heads * c.head_dim // c.o_groups
     s = _k_split(rows, k // 32)
+    tmpl = [("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", nb_vecs), ("S", s)]
+    grid = (rows // 32 * s * 32, 1, 1)
+    tg = (s * 32, 1, 1)
+    inputs = [oq.astype(mx.bfloat16), wq, ws]
+    if not quantize_out:
+        return _woa_bf16_kernel()(
+            inputs=inputs,
+            template=tmpl,
+            grid=grid,
+            threadgroup=tg,
+            output_shapes=[(nb_vecs * rows,)],
+            output_dtypes=[mx.bfloat16],
+        )[0].reshape(nb_vecs, rows)
+    if return_y:
+        yq, y_raw = _woa_raw_kernel()(
+            inputs=inputs,
+            template=tmpl,
+            grid=grid,
+            threadgroup=tg,
+            output_shapes=[(nb_vecs * rows,), (nb_vecs * rows,)],
+            output_dtypes=[mx.bfloat16, mx.bfloat16],
+        )
+        return yq.reshape(nb_vecs, rows), y_raw.reshape(nb_vecs, rows)
     return _woa_kernel()(
-        inputs=[oq.astype(mx.bfloat16), wq, ws],
-        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", nb_vecs), ("S", s)],
-        grid=(rows // 32 * s * 32, 1, 1),
-        threadgroup=(s * 32, 1, 1),
+        inputs=inputs,
+        template=tmpl,
+        grid=grid,
+        threadgroup=tg,
         output_shapes=[(nb_vecs * rows,)],
         output_dtypes=[mx.bfloat16],
     )[0].reshape(nb_vecs, rows)
@@ -1225,6 +1303,18 @@ _O_MERGE_LOCAL_SOURCE = r"""
 """
 
 
+_O_MERGE_LOCAL_RAW_SOURCE = _O_MERGE_LOCAL_SOURCE.replace(
+    "    auto oq = oq_all + size_t(REQ) * size_t(NH) * size_t(HD);",
+    "    auto oq = oq_all + size_t(REQ) * size_t(NH) * size_t(HD);\n"
+    "    auto o_raw = o_raw_all + size_t(REQ) * size_t(NH) * size_t(HD);",
+    1,
+).replace(
+    "    const float s = act_scale(",
+    "    o_raw[idx] = bfloat16_t(v);\n    const float s = act_scale(",
+    1,
+)
+
+
 @cache
 def _attn_block_kernel():
     return mx.fast.metal_kernel(
@@ -1247,12 +1337,23 @@ def _o_merge_local_kernel():
     )
 
 
+@cache
+def _o_merge_local_raw_kernel():
+    return mx.fast.metal_kernel(
+        name="v41_decode_o_merge_local_raw_nax",
+        input_names=["PV_all", "DEN_all", "BMAX_all", "sink", "meta_all", "cosv_all", "sinv_all"],
+        output_names=["oq_all", "o_raw_all"],
+        source=_O_MERGE_LOCAL_RAW_SOURCE,
+        header=ACT_QUANT_HEADER,
+    )
+
+
 def sparse_attention_supported(h, d):
     """Whether fused 1-pass NAX sparse attention supports this head layout."""
     return nax_enabled() and h % 32 == 0 and d == 512
 
 
-def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, rd, nbmax, scalep):
+def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, rd, nbmax, scalep, *, return_o=False):
     """Fused 1-pass NAX sparse attention + local-max FlashDecoding merge for B >= 1 queries."""
     b_n = int(meta.shape[0])
     pv, den, bmax = _attn_block_kernel()(
@@ -1263,6 +1364,16 @@ def sparse_attention_nax(q, window, pooled, wi, ci, sink, cos, sin, meta, d, h, 
         output_shapes=[(b_n * h * nbmax * d,), (b_n * h * nbmax,), (b_n * h * nbmax,)],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
+    if return_o:
+        oq, o_raw = _o_merge_local_raw_kernel()(
+            inputs=[pv, den, bmax, sink, meta, cos, sin],
+            template=[("NH", h), ("HD", d), ("RD", rd), ("TPG", 1024)],
+            grid=((h * d // 32 + 31) // 32 * 1024, b_n, 1),
+            threadgroup=(1024, 1, 1),
+            output_shapes=[(b_n * h * d,), (b_n * h * d,)],
+            output_dtypes=[mx.bfloat16, mx.bfloat16],
+        )
+        return oq.reshape(b_n, h * d), o_raw.reshape(b_n, h * d)
     return _o_merge_local_kernel()(
         inputs=[pv, den, bmax, sink, meta, cos, sin],
         template=[("NH", h), ("HD", d), ("RD", rd), ("TPG", 1024)],

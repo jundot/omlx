@@ -78,7 +78,13 @@ class Model(nn.Module):
             ),
             **{
                 k: kwargs[k]
-                for k in ("return_hidden", "return_dspark_hidden", "n_confirmed")
+                for k in (
+                    "return_hidden",
+                    "return_dspark_hidden",
+                    "n_confirmed",
+                    "loop_thinking",
+                    "_loop_exact_rows",
+                )
                 if k in kwargs
             },
         )
