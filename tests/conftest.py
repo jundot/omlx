@@ -245,7 +245,7 @@ def cluster_home(tmp_path, monkeypatch):
 
     def publish_shim(**kwargs):
         if kwargs.get("base_path") is None:
-            kwargs["base_path"] = home
+            kwargs["base_path"] = home / ".omlx"
         return publish(**kwargs)
 
     monkeypatch.setattr(worker_shim, "ensure_cluster_python_shim", publish_shim)
