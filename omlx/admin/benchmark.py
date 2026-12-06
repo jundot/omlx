@@ -30,6 +30,7 @@ from ..model_settings import (
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
+from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
@@ -2221,8 +2222,11 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         lightning_mtp_active = model_settings is not None and getattr(
             model_settings, "mtp_enabled", False
         )
+        dflash_active = dflash_draft_for(
+            model_settings, getattr(entry, "model_path", None)
+        )
         force_lm = request.force_lm_engine or not (
-            external_vlm_mtp_active or lightning_mtp_active
+            external_vlm_mtp_active or lightning_mtp_active or dflash_active
         )
         # Splash fixes its context window at launch and rejects longer
         # requests, so grow a saved window that this run outgrows.

@@ -984,6 +984,11 @@ def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():
     assert dd.resolve_block_size(model, None, max_rows=8) == 8
     with pytest.raises(ValueError):
         dd.resolve_block_size(model, 1)
+    causal = SimpleNamespace(
+        config=SimpleNamespace(block_size=8, is_causal=True), candidate_selector=None
+    )
+    assert dd.resolve_block_size(causal, None) == 4
+    assert dd.resolve_block_size(causal, 8) == 8
 
 
 def test_verify_mode_selects_adaptive_depth():

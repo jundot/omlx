@@ -16,6 +16,7 @@ import mlx.nn as nn
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
+from .depth import DepthStats, DraftDepthController
 
 # Finished requests whose drafter context stays available for prefix hits.
 _KEPT_REQUESTS = 32
@@ -148,6 +149,7 @@ class DFlashDrafter:
         self.causal = causal_dflash2 or bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
         self._rows: dict[Any, _RowContext] = {}
         self._cohort: _Cohort | None = None
+        self._depth_stats: DepthStats | None = None
         # Prefill captures wait under the request id until the scheduler
         # learns the row uid at insert time.
         self._request_seeds: dict[str, list[mx.array]] = {}
@@ -193,6 +195,21 @@ class DFlashDrafter:
             count = max(0, min(count, int(controller.cur)))
         return count
 
+    def depth_controller_factory(self, gen_batch):
+        """Depth controller maker for greedy requests of a causal DFlash2 checkpoint."""
+        causal = getattr(self.model.config, "is_causal", False)
+        if not (self.kind == "dflash2" and causal and bg._is_greedy(gen_batch)):
+            return None
+        if self._depth_stats is None:
+            self._depth_stats = DepthStats(self.depth)
+        stats = self._depth_stats
+        margin = bg._effective_loop_tax(gen_batch.model)
+        offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
+        context = int(offsets[0]) if offsets else 0
+        return lambda depth: DraftDepthController(
+            stats, depth, context=context, exit_margin=margin
+        )
+
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
         if isinstance(tokens, list):
@@ -208,6 +225,7 @@ class DFlashDrafter:
         state.drafts = tokens.reshape(-1).astype(mx.uint32)
         state.draft_lps = []
         state.draft_accept_lps = accept_lps
+        state.block_drafts = state.drafts
 
     def _row(self, uid: Any) -> _RowContext:
         row = self._rows.get(uid)
@@ -691,6 +709,10 @@ class DFlashDrafter:
         capacity = self.capacity
         batch = len(rows)
         block = self.block_size
+        if self.kind == "dflash2" and getattr(model.config, "is_causal", False):
+            # Invariant: a causal block's leading proposals do not depend on its later rows.
+            verify_next = max(self._proposal_count(state) for state, *_ in rows)
+            block = min(block, max(1, verify_next) + 2)
         dtype = getattr(model, "context_dtype", None)
         if dtype is None:
             fc = model.encoder.fc if hasattr(model, "encoder") else model.fc

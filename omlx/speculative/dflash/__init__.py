@@ -45,6 +45,7 @@ from .variants import apply_partial_rope, load_mask_embedding
 logger = logging.getLogger(__name__)
 
 _FP16_MAX = 65504.0
+_CAUSAL_DFLASH2_BLOCK = 4
 
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
@@ -81,10 +82,17 @@ def resolve_block_size(
 ) -> int:
     """Clamp the block (anchor + proposals) to what Lightning MTP verifies.
 
-    ``max_rows`` is the target's own verify limit, when it has one.
+    ``max_rows`` is the target's own verify limit, when it has one. A causal
+    DFlash2 checkpoint defaults to a 4-token block, since its verifies past
+    three drafts do not pay back their cost.
     """
     trained = int(getattr(model.config, "block_size", 0) or 0)
-    block = int(requested or trained or 0)
+    default = trained
+    if trained and getattr(model.config, "is_causal", False) and hasattr(
+        model, "candidate_selector"
+    ):
+        default = min(trained, _CAUSAL_DFLASH2_BLOCK)
+    block = int(requested or default or 0)
     if block <= 1:
         raise ValueError("DFlash block size must cover the anchor and one proposal")
     limit = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1

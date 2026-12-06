@@ -827,6 +827,16 @@ class TestBenchmarkEngineSelection:
         assert run.status == "completed"
 
     @pytest.mark.asyncio
+    async def test_auto_uses_vlm_engine_for_dflash(self):
+        settings = SimpleNamespace(dflash_enabled=True, dflash_draft_model="draft")
+
+        run, pool = await self._run(settings=settings)
+
+        assert pool.force_lm_values == [False]
+        assert run.experimental_features == ["dflash"]
+        assert run.status == "completed"
+
+    @pytest.mark.asyncio
     async def test_force_lm_engine_overrides_vlm_mtp_auto(self):
         settings = SimpleNamespace(
             vlm_mtp_enabled=True,
