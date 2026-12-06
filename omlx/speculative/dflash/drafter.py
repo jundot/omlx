@@ -89,6 +89,15 @@ class _Predraft:
     contexts: list[mx.array] = field(default_factory=list)
 
 
+def _pad_ring(array: mx.array, capacity: int, axis: int, fill: int = 0) -> mx.array:
+    missing = capacity - array.shape[axis]
+    if not missing:
+        return array
+    widths = [(0, 0)] * array.ndim
+    widths[axis] = (0, missing)
+    return mx.pad(array, widths, constant_values=fill)
+
+
 def _concat_captured(captured: Sequence[mx.array]) -> mx.array:
     """Join per-layer captures ``[(1, n, H), ...]`` into ``(1, n, K*H)``."""
     if len(captured) == 1:
@@ -133,7 +142,10 @@ class DFlashDrafter:
         attn = model.layers[0].self_attn
         # Laguna drafts with causal block attention; DFlash v1/v2 blocks
         # attend both ways unless the checkpoint says otherwise.
-        self.causal = bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
+        causal_dflash2 = self.kind == "dflash2" and getattr(
+            model.config, "is_causal", False
+        )
+        self.causal = causal_dflash2 or bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
         self._rows: dict[Any, _RowContext] = {}
         self._cohort: _Cohort | None = None
         # Prefill captures wait under the request id until the scheduler
@@ -153,7 +165,7 @@ class DFlashDrafter:
         self._predraft: _Predraft | None = None
         # Sliding-window draft layers: block query j attends the context
         # window ending at its own position instead of the block's start.
-        self.query_windows = False
+        self.query_windows = causal_dflash2
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
@@ -613,26 +625,34 @@ class DFlashDrafter:
                 row.pos = cohort.pos[index]
         self._cohort = None
 
-    def _assemble_cohort(self, uids: Sequence[Any], dtype) -> _Cohort:
+    def _assemble_cohort(self, uids: Sequence[Any], dtype, capacity: int) -> _Cohort:
         uids = tuple(uids)
         cohort = self._cohort
-        if cohort is not None and cohort.uids == uids:
+        if (
+            cohort is not None
+            and cohort.uids == uids
+            and cohort.pos.shape[-1] >= capacity
+        ):
             return cohort
         self._detach_cohort()
+        rows = [self._rows[uid] for uid in uids]
+        for row in rows:
+            if row.pos is not None:
+                capacity = max(capacity, row.pos.shape[-1])
         layers = self.model.layers
         attn = layers[0].self_attn
-        shape = (attn.n_kv_heads, self.capacity, attn.head_dim)
+        shape = (attn.n_kv_heads, capacity, attn.head_dim)
         keys, values = [], []
         for layer_index in range(len(layers)):
             keys.append(
                 mx.stack(
                     [
                         (
-                            self._rows[uid].keys[layer_index]
-                            if self._rows[uid].keys is not None
+                            _pad_ring(row.keys[layer_index], capacity, -2)
+                            if row.keys is not None
                             else mx.zeros(shape, dtype=dtype)
                         )
-                        for uid in uids
+                        for row in rows
                     ]
                 )
             )
@@ -640,19 +660,19 @@ class DFlashDrafter:
                 mx.stack(
                     [
                         (
-                            self._rows[uid].values[layer_index]
-                            if self._rows[uid].values is not None
+                            _pad_ring(row.values[layer_index], capacity, -2)
+                            if row.values is not None
                             else mx.zeros(shape, dtype=dtype)
                         )
-                        for uid in uids
+                        for row in rows
                     ]
                 )
             )
-        empty = mx.full((self.capacity,), -1, dtype=mx.int32)
+        empty = mx.full((capacity,), -1, dtype=mx.int32)
         pos = mx.stack(
             [
-                self._rows[uid].pos if self._rows[uid].pos is not None else empty
-                for uid in uids
+                _pad_ring(row.pos, capacity, -1, -1) if row.pos is not None else empty
+                for row in rows
             ]
         )
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
@@ -766,7 +786,18 @@ class DFlashDrafter:
 
         if wide:
             h = h.astype(mx.float32)
-        cohort = self._assemble_cohort(uids, dtype)
+        if (
+            self.kind == "dflash2"
+            and self.causal
+            and self.query_windows
+            and batch == 1
+            and rows[0][-1] is None
+        ):
+            # Invariant: an unwrapped ring keeps each position in its own slot.
+            end = max(1, bases[0] + lengths[0])
+            capacity = min(capacity, ((end + 127) // 128) * 128)
+        cohort = self._assemble_cohort(uids, dtype, capacity)
+        capacity = cohort.pos.shape[-1]
         base_arr = mx.array(bases, dtype=mx.int32)
         if counts is None:
             totals = mx.array([b + n for b, n in zip(bases, lengths)], dtype=mx.int32)
@@ -789,27 +820,19 @@ class DFlashDrafter:
         ring_valid = (
             (pos >= 0) & (pos >= (totals - slots)[:, None]) & (pos < totals[:, None])
         )
-        if self.causal:
-            # Each block query sees the context and the block rows up to it.
+        if self.causal or self.query_windows:
+            history = mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity))
+            positions = mx.arange(block)
+            block_mask = mx.ones((block, block), dtype=mx.bool_)
+            if self.query_windows:
+                lower = totals[:, None] + positions - slots
+                history = history & (pos[:, None, :] >= lower[:, :, None])
+            if self.causal:
+                block_mask = positions[None, :] <= positions[:, None]
+                if self.query_windows:
+                    block_mask = block_mask & (positions[None, :] >= positions[:, None] - slots)
             mask = mx.concatenate(
-                [
-                    mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity)),
-                    mx.broadcast_to(
-                        mx.tril(mx.ones((block, block), dtype=mx.bool_)),
-                        (batch, block, block),
-                    ),
-                ],
-                axis=2,
-            )[:, None]
-        elif self.query_windows:
-            lower = totals[:, None] + mx.arange(block, dtype=mx.int32) - slots
-            windowed = (
-                (pos[:, None, :] >= 0)
-                & (pos[:, None, :] >= lower[:, :, None])
-                & (pos[:, None, :] < totals[:, None, None])
-            )
-            mask = mx.concatenate(
-                [windowed, mx.ones((batch, block, block), dtype=mx.bool_)], axis=2
+                [history, mx.broadcast_to(block_mask, (batch, block, block))], axis=2
             )[:, None]
         else:
             mask = mx.concatenate(

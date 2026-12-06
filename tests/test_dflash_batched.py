@@ -254,6 +254,42 @@ def test_load_rejects_a_reduced_draft_vocabulary(monkeypatch):
         dflash.load_dflash_drafter("draft", _tiny_target())
 
 
+def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatch):
+    config = _tiny_params(architectures=["DFlash2DraftModel"])
+    config["dflash_config"]["target_layer_ids"] = [1, 3]
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(nn.utils.tree_flatten(model.parameters())),
+    )
+    config.update(num_target_layers=None, is_causal=True)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    target = _tiny_target()
+    target.language_model.model_type = "qwen4_moe_text"
+    draft = dd.load_dflash_drafter(str(tmp_path), target, window_size=3)
+    assert draft.model.config.num_target_layers == TARGET_LAYERS
+
+    masks = []
+    attention = mx.fast.scaled_dot_product_attention
+
+    def record(*args, mask, **kwargs):
+        masks.append(mask[0, 0].tolist())
+        return attention(*args, mask=mask, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", record)
+    state = SimpleNamespace(uid=0, depth=3)
+    hidden = [mx.zeros((1, 2, HIDDEN)) for _ in range(2)]
+    draft.draft([(None, state, hidden, mx.array([9]), None)])
+    assert [[i for i, valid in enumerate(row) if valid] for row in masks[0]] == [
+        [0, 1, 6],
+        [1, 6, 7],
+        [6, 7, 8],
+        [7, 8, 9],
+    ]
+    with pytest.raises(ValueError, match="num_target_layers"):
+        DFlash2Config.from_dict(config)
+
+
 def _captured(n, seed):
     mx.random.seed(seed)
     return [mx.random.normal((1, n, HIDDEN)) for _ in TARGET_LAYER_IDS]
@@ -395,6 +431,31 @@ def test_pending_captures_stay_within_the_window():
         drafts.append(state.drafts.tolist())
     assert drafts[0] == drafts[1]
     assert kept.context_length(0) == tail.context_length(0) == 30
+
+
+def test_causal_dflash2_grows_short_ring_and_rejoins_a_full_batch():
+    single, reference = _tiny_drafter(), _tiny_drafter()
+    for drafter in (single, reference):
+        drafter.causal = drafter.query_windows = True
+        drafter._window_size = 300
+
+    plan = [{0: (125, 2)}, {0: (7, 3)}, {0: (8, 4), 1: (3, 5)}, {0: (170, 6)}]
+    for cycle, jobs in enumerate(plan):
+        expected = _run_cycles(reference, [{**jobs, 2: (1, 9)}], cycle)[0]
+        actual = _run_cycles(single, [jobs], cycle)[0]
+        assert actual == {uid: expected[uid] for uid in jobs}
+        if cycle == 0:
+            assert single._cohort.pos.shape == (1, 128)
+            state = SimpleNamespace(uid=0)
+            assert single.predraft(
+                None, state, _captured(7, seed=5), mx.array([1]), mx.array([3])
+            )
+            single.discard_predraft()
+            assert single._cohort.pos[0, 125:132].tolist() == [-1] * 7
+        elif cycle == 1:
+            assert single._cohort.pos[0, :132].tolist() == list(range(132))
+        else:
+            assert single._cohort.pos[0].tolist() == reference._cohort.pos[0].tolist()
 
 
 def test_release_detaches_rows_and_new_cohort_reuses_ring():
