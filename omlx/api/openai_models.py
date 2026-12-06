@@ -11,6 +11,7 @@ These models define the request and response schemas for:
 """
 
 import json
+import typing
 from typing import Annotated, Any, Dict, List, Optional, Union
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
@@ -327,6 +328,21 @@ class StreamOptions(BaseModel):
     include_usage: bool = False
 
 
+class PromptEmbeds(BaseModel):
+    """Base64-encoded prompt prefix embeddings."""
+
+    dtype: typing.Literal["float16", "bfloat16", "float32"]
+    shape: tuple[int, int]
+    data: str
+
+    @field_validator("shape")
+    @classmethod
+    def validate_shape(cls, shape: tuple[int, int]) -> tuple[int, int]:
+        if shape[0] <= 0 or shape[1] <= 0:
+            raise ValueError("shape dimensions must be positive")
+        return shape
+
+
 def _check_ngram_window(size: int | None, window: int | None) -> None:
     if size and window and window < size:
         raise ValueError("ngram_window must be 0 or at least no_repeat_ngram_size")
@@ -337,6 +353,7 @@ class ChatCompletionRequest(BaseModel):
 
     model: str
     messages: List[Message]
+    prompt_embeds: PromptEmbeds | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None

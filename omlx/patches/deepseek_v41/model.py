@@ -68,14 +68,25 @@ class Model(nn.Module):
             raise ValueError("Unused image patches")
         return InputEmbeddingsFeatures(inputs_embeds=h)
 
-    def __call__(self, input_ids, pixel_values=None, cache=None, **kwargs):
-        embeddings = self.get_input_embeddings(input_ids, pixel_values, **kwargs)
+    def __call__(
+        self,
+        input_ids,
+        pixel_values=None,
+        cache=None,
+        inputs_embeds=None,
+        **kwargs,
+    ):
+        if inputs_embeds is None:
+            embeddings = self.get_input_embeddings(input_ids, pixel_values, **kwargs)
+            embeds = (
+                embeddings.inputs_embeds if pixel_values is not None else None
+            )
+        else:
+            embeds = inputs_embeds
         return self.language_model(
             input_ids,
             cache=cache,
-            inputs_embeds=(
-                embeddings.inputs_embeds if pixel_values is not None else None
-            ),
+            inputs_embeds=embeds,
             **{
                 k: kwargs[k]
                 for k in ("return_hidden", "return_dspark_hidden", "n_confirmed")
