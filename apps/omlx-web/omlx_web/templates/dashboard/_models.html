@@ -151,7 +151,7 @@
                                                       :class="{loading: 'bg-amber-50 text-amber-700 border-amber-200', loaded: 'bg-green-50 text-green-700 border-green-200', unloaded: 'bg-neutral-100 text-neutral-500 border-neutral-200'}[managerModelStatus(model.name)]"
                                                       x-text="window.t('models.status.' + managerModelStatus(model.name))"></span>
                                                 <button x-show="hfUpdateFor(model)" x-cloak
-                                                        @click.stop="openModelDetail(model.repo_id, 'files')"
+                                                        @click.stop="openModelDetail(model.repo_id, 'files', model.checkpoint)"
                                                         class="flex-shrink-0"
                                                         :title="hfUpdateFor(model) ? window.t('models.manager.update_tooltip').replace('{files}', hfUpdateFor(model).files).replace('{size}', formatFileSize(hfUpdateFor(model).size)) : ''">
                                                     <span class="badge bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100 transition-colors"
@@ -840,7 +840,7 @@
                                                     <div class="flex items-center gap-2 flex-wrap">
                                                         <span class="text-sm font-medium text-neutral-900 truncate"
                                                               x-text="taskGgufFiles(task) ? task.repo_id + ' · ' + taskGgufFiles(task) : task.repo_id"></span>
-                                                        <button x-show="task.status === 'completed'" x-cloak x-data="{ copied: false }"
+                                                        <button x-show="task.status === 'completed' && taskModelId(task)" x-cloak x-data="{ copied: false }"
                                                                 @click.stop="copyToClipboard(apiModelName(taskModelId(task))); copied = true; setTimeout(() => copied = false, 2000)"
                                                                 class="p-1 rounded-md transition-all flex-shrink-0"
                                                                 :class="copied ? 'text-green-500' : 'text-neutral-300 hover:text-neutral-600 hover:bg-neutral-100'"
@@ -2164,10 +2164,10 @@
                                             <button @click="hfDetailTab = 'files'"
                                                     :class="hfDetailTab === 'files' ? 'segmented__item--active' : ''"
                                                     class="segmented__item">
-                                                {{ t('models.detail.tab.files') }}
-                                                <span x-show="hfModelDetail.files && hfModelDetail.files.length > 0" x-cloak
+                                                <span x-text="hfModelDetail.checkpoints?.length ? window.t('models.detail.tab.variants') : window.t('models.detail.tab.files')"></span>
+                                                <span x-show="hfModelDetail.files?.length" x-cloak
                                                       class="ml-1 text-caption text-neutral-400"
-                                                      x-text="'(' + hfModelDetail.files.length + ')'"></span>
+                                                      x-text="'(' + (hfModelDetail.checkpoints?.length || hfModelDetail.files.length) + ')'"></span>
                                             </button>
                                             <button @click="hfDetailTab = 'tags'"
                                                     :class="hfDetailTab === 'tags' ? 'segmented__item--active' : ''"
@@ -2190,12 +2190,30 @@
 
                                         <!-- Files content -->
                                         <div x-show="hfDetailTab === 'files'" class="flex-1 min-h-0 overflow-y-auto">
-                                            <div x-show="hfModelDetail.files && hfModelDetail.files.length > 0" x-cloak>
+                                            <div x-show="hfModelDetail.checkpoints?.length" x-cloak>
+                                                <p class="text-xs text-neutral-500 mb-2">{{ t('models.detail.pick_checkpoints') }}</p>
+                                                <div class="bg-neutral-50 rounded-xl border border-neutral-200 divide-y divide-neutral-200">
+                                                    <template x-for="checkpoint in hfModelDetail.checkpoints || []" :key="checkpoint.name">
+                                                        <label class="px-3 py-2 flex items-center gap-2 text-xs">
+                                                            <input type="checkbox"
+                                                                   class="w-3.5 h-3.5 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-500 shrink-0"
+                                                                   :checked="checkpoint.files.every(name => hfSelectedFiles[name])"
+                                                                   :disabled="!checkpoint.files.length"
+                                                                   @change="toggleHfCheckpoint(checkpoint, $event.target.checked)">
+                                                            <span class="font-mono text-neutral-700 truncate flex-1" x-text="checkpoint.name"></span>
+                                                            <span x-show="!checkpoint.files.length"
+                                                                  class="badge bg-green-50 text-green-700 border-green-200 shrink-0">{{ t('models.detail.file_downloaded') }}</span>
+                                                            <span class="text-neutral-500 shrink-0" x-text="formatFileSize(checkpoint.download_size)"></span>
+                                                        </label>
+                                                    </template>
+                                                </div>
+                                            </div>
+                                            <div x-show="hfFilePickerRows().length" :class="{'mt-4': hfModelDetail.checkpoints?.length}" x-cloak>
                                                 <p x-show="!hfModelDetail.is_adapter && !hfModelDetail.unsupported_reason && hfModelDetail.layout !== 'other'"
                                                    class="text-xs text-neutral-500 mb-2"
-                                                   x-text="hfModelDetail.layout === 'safetensors' ? window.t('models.detail.pick_files_checkpoint') : window.t('models.detail.pick_files_gguf')"></p>
+                                                   x-text="hfModelDetail.layout === 'safetensors' && !hfModelDetail.checkpoints?.length ? window.t('models.detail.pick_files_checkpoint') : window.t('models.detail.pick_files_gguf')"></p>
                                                 <div class="bg-neutral-50 rounded-xl border border-neutral-200 divide-y divide-neutral-200">
-                                                    <template x-for="file in hfModelDetail.files" :key="file.name">
+                                                    <template x-for="file in hfFilePickerRows()" :key="file.name">
                                                         <label class="px-3 py-1.5 flex items-center gap-2 text-xs"
                                                                :class="isHfFileLocked(file) ? 'cursor-default' : 'cursor-pointer hover:bg-neutral-100'">
                                                             <input type="checkbox"
@@ -2280,7 +2298,7 @@
                                             <span class="px-4 py-2 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg max-w-md"
                                                   x-text="hfModelDetail.unsupported_reason"></span>
                                         </template>
-                                        <template x-if="!hfModelDetail.unsupported_reason && (hfModelDetail.layout === 'gguf' || !isModelDownloaded(hfModelDetail.repo_id))">
+                                        <template x-if="!hfModelDetail.unsupported_reason && (hfModelDetail.layout === 'gguf' || hfModelDetail.checkpoints?.length || !isModelDownloaded(hfModelDetail.repo_id))">
                                             <div class="flex items-center gap-2">
                                                 <button @click="submitHFDownload(null)"
                                                         :disabled="hfDownloading || !hfFitsDisk(hfDownloadAllSize())"

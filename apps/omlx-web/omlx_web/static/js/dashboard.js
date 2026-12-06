@@ -8394,8 +8394,9 @@
             },
 
             hfUpdateFor(model) {
-                if (!model.repo_id || !this.isModelDownloaded(model.repo_id)) return null;
-                return this.hfUpdates[model.repo_id.toLowerCase()];
+                if (!model.repo_id || (!model.checkpoint && !this.isModelDownloaded(model.repo_id))) return null;
+                const update = this.hfUpdates[model.repo_id.toLowerCase()];
+                return model.checkpoint ? update?.checkpoints?.[model.checkpoint] : update;
             },
 
             async checkHFUpdates() {
@@ -9052,7 +9053,18 @@
 
             // The model ID a finished download serves under.
             taskModelId(task) {
-                return task.gguf_model_id || task.repo_id.split('/').pop();
+                if (task.gguf_model_id) return task.gguf_model_id;
+                const variants = this.hfModels.filter(model =>
+                    model.checkpoint && model.repo_id?.toLowerCase() === task.repo_id.toLowerCase()
+                );
+                if (variants.length) {
+                    const matches = variants.filter(model =>
+                        !task.files || task.files.some(file => file.startsWith(model.checkpoint + '/'))
+                    );
+                    return matches.length === 1 ? matches[0].name : null;
+                }
+                const id = task.repo_id.split('/').pop();
+                return this.models.some(model => model.id === id) ? id : null;
             },
 
             // Every download picks its files in the detail modal first.
@@ -9069,7 +9081,7 @@
                     const latest = tasks.findLast(matches);
                     return latest && latest.status !== 'completed';
                 });
-                return !unfinished && this.hfModels.some(matches);
+                return !unfinished && this.hfModels.some(model => !model.checkpoint && matches(model));
             },
 
             // =================================================================
@@ -9526,7 +9538,7 @@
             },
 
             // Model detail modal
-            async openModelDetail(repoId, tab = 'card') {
+            async openModelDetail(repoId, tab = 'card', checkpoint = null) {
                 this.hfModelDetailLoading = true;
                 this.hfModelDetail = null;
                 this.hfDetailTab = tab;
@@ -9549,7 +9561,12 @@
                     const headers = this.hfToken ? { 'X-HF-Token': this.hfToken } : {};
                     const response = await fetch(`/admin/api/hf/model-info?${params}`, { headers, signal: controller.signal });
                     if (response.ok) {
-                        this.hfModelDetail = await response.json();
+                        const detail = await response.json();
+                        if (checkpoint) {
+                            detail.update_files = (detail.update_files || [])
+                                .filter(name => name.startsWith(checkpoint + '/'));
+                        }
+                        this.hfModelDetail = detail;
                         this.resetHfSelection();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
@@ -9577,10 +9594,17 @@
             // A selection starts from what "download all" fetches (nothing for GGUF repos) and changed local files.
             resetHfSelection() {
                 const picked = {};
-                for (const file of this.hfModelDetail?.files || []) {
+                for (const file of this.hfModelDetail.checkpoints?.length ? [] : this.hfModelDetail.files) {
                     if ((file.preselected || file.outdated) && !file.local) picked[file.name] = true;
                 }
                 this.hfSelectedFiles = picked;
+            },
+
+            hfFilePickerRows() {
+                const detail = this.hfModelDetail;
+                const files = detail?.files || [];
+                if (!detail?.checkpoints?.length) return files;
+                return files.filter(file => ['gguf', 'mmproj', 'imatrix'].includes(file.kind));
             },
 
             isHfFileLocked(file) {
@@ -9588,7 +9612,10 @@
             },
 
             isHfFileSelected(file) {
-                return !file.local && (file.required || !!this.hfSelectedFiles[file.name]);
+                return !file.local && (
+                    !!this.hfSelectedFiles[file.name] ||
+                    (file.required && !this.hfModelDetail.checkpoints?.length)
+                );
             },
 
             // A split GGUF's parts toggle together; a GGUF brings its vision projector.
@@ -9606,6 +9633,12 @@
                 this.hfSelectedFiles = picked;
             },
 
+            toggleHfCheckpoint(checkpoint, selected) {
+                const picked = { ...this.hfSelectedFiles };
+                for (const name of checkpoint.files) picked[name] = selected;
+                this.hfSelectedFiles = picked;
+            },
+
             hfSelectedNames() {
                 return (this.hfModelDetail?.files || [])
                     .filter(file => this.isHfFileSelected(file))
@@ -9616,7 +9649,8 @@
             hfShowsUpdate() {
                 const detail = this.hfModelDetail;
                 return !!(detail && !detail.unsupported_reason && detail.layout !== 'gguf'
-                    && detail.update_files?.length && this.isModelDownloaded(detail.repo_id));
+                    && detail.update_files?.length
+                    && (detail.checkpoints?.length || this.isModelDownloaded(detail.repo_id)));
             },
 
             hfUpdateSize() {
