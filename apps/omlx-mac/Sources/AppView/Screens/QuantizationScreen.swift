@@ -27,10 +27,6 @@
 //                            Completed quant tasks expose an "Upload to HF"
 //                            button that opens the upload sheet.
 //
-//   Upload sheet          — credentials + repo + README configuration, then
-//                            POST /admin/api/upload/start. The HF token is
-//                            the server's stored token (Settings > Server).
-//
 //   Upload Tasks          — mirror of the Queue section for upload jobs.
 //                            Polled in the same iteration as quant tasks
 //                            (2 s while either side is active, 6 s idle).
@@ -1517,8 +1513,6 @@ private struct AboutSection: View {
 
 // MARK: - Keychain helper
 
-// Thin SecItem wrapper. Each secret is a service/account `Item`. The SecItem
-// APIs are thread-safe so we don't need additional locking.
 enum Keychain {
     struct Item: Sendable {
         let service: String

@@ -25,8 +25,6 @@ final class QuantizationScreenVM {
     private(set) var tasks: [OQTaskDTO] = []
     private(set) var estimate: OQEstimateResponse?
 
-    // Upload state: covers the sheet + the Upload Tasks section. The HF
-    // token lives on the server (Settings > Server); the app never holds it.
     var uploadTasks: [HFUploadTaskDTO] = []
     var uploadTarget: OQTaskDTO?
     var uploadCandidateModels: [HFUploadModelInfo] = []

@@ -825,8 +825,6 @@ class TestUpdateGlobalSettingsAudioUpload:
 
 
 class TestHuggingFaceTokenSetting:
-    """update_global_settings / get_global_settings: stored Hugging Face token."""
-
     def test_token_sets_and_clears_env_without_leaking(self, tmp_path, monkeypatch):
         monkeypatch.delenv("HF_TOKEN", raising=False)
         gs = GlobalSettings(base_path=tmp_path)

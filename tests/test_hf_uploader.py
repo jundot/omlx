@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import pytest
+from huggingface_hub.errors import LocalTokenNotFoundError
 
 from omlx._version import __version__
 from omlx.admin import routes as admin_routes
@@ -490,8 +491,6 @@ class TestHFUploaderValidateToken:
 
 
 class TestHFUploaderStoredToken:
-    """A request without a token uses huggingface_hub's stored credential."""
-
     @pytest.mark.asyncio
     async def test_blank_request_token_reaches_hub_as_none(self, monkeypatch):
         monkeypatch.setattr(admin_routes, "_hf_uploader", HFUploader(model_dirs=[]))
@@ -506,8 +505,6 @@ class TestHFUploaderStoredToken:
 
     @pytest.mark.asyncio
     async def test_validate_without_any_credential(self):
-        from huggingface_hub.errors import LocalTokenNotFoundError
-
         with patch("huggingface_hub.HfApi") as mock_api:
             mock_api.return_value.whoami.side_effect = LocalTokenNotFoundError("none")
             with pytest.raises(ValueError, match="No Hugging Face token is configured"):

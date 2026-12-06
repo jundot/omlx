@@ -20,6 +20,8 @@ from datetime import date
 from pathlib import Path
 from typing import Optional
 
+from huggingface_hub.errors import LocalTokenNotFoundError
+
 from ..model_discovery import CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS
 from ..oq import (
     _is_audio_tensor,
@@ -424,7 +426,6 @@ class HFUploader:
             ValueError: If the token is invalid or lacks write access.
         """
         from huggingface_hub import HfApi
-        from huggingface_hub.errors import LocalTokenNotFoundError
 
         try:
             api = HfApi()
