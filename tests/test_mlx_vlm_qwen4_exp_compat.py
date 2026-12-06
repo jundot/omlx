@@ -1583,7 +1583,6 @@ def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
         observe=lambda uids, hidden: seen.append((uids, hidden)),
     )
     model._omlx_drafter = draft
-    # The reference is the actual tensor consumed by layer 1 attention.
     real = qwen4_language.Qwen4ExpAttention.__call__
     inputs = []
 

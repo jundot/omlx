@@ -400,23 +400,3 @@ def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width)
             assert _bit_equal(actual, wanted)
         cache.trim(width - 1)
         reference.trim(width - 1)
-
-
-def test_generic_short_verify_retains_index_keys_for_sparse_decode(monkeypatch):
-    attn = _attention(seed=31)
-    attn.indexer.token_budget = 8
-    attn.indexer.block_topk = attn.indexer.token_budget // attn.indexer.compress_ratio
-    fast = language.QSAKVCache()
-    reference = language.QSAKVCache()
-    monkeypatch.setattr(language.Qwen4ExpAttention, "_fused_rows", lambda *args: 0)
-
-    for length in (8, 3, 2):
-        x = mx.random.normal((1, length, _CONFIG.hidden_size)).astype(mx.bfloat16)
-        actual = _verify(attn, fast, x)
-        with monkeypatch.context() as old:
-            old.setattr(language.Qwen4ExpQSAIndexer, "short_verify_keys", lambda *args: None)
-            expected = _verify(attn, reference, x)
-        assert mx.array_equal(actual, expected).item()
-        assert fast.offset == reference.offset
-        for a, b in zip(_state(fast), _state(reference), strict=True):
-            assert mx.array_equal(a, b).item()

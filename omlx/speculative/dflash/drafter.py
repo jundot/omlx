@@ -793,8 +793,7 @@ class DFlashDrafter:
             and batch == 1
             and rows[0][-1] is None
         ):
-            # Unwrapped positions are their own slot indices. Reserve even the
-            # tentative rows of a predraft before writing any of them.
+            # Invariant: an unwrapped ring keeps each position in its own slot.
             end = max(1, bases[0] + lengths[0])
             capacity = min(capacity, ((end + 127) // 128) * 128)
         cohort = self._assemble_cohort(uids, dtype, capacity)

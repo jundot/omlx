@@ -54,8 +54,7 @@ def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
         if params.get("num_target_layers") is None:
             params = {**params, "num_target_layers": depth}
         if params.get("is_causal"):
-            # mlx-vlm's standalone drafter rejects causal blocks. oMLX supplies
-            # its own causal sliding-window attention in DFlashDrafter.
+            # mlx-vlm: DFlash2Config.from_dict rejects causal blocks.
             if set(params.get("layer_types") or ()) != {"sliding_attention"}:
                 raise ValueError(
                     "Qwen4 causal DFlash2 requires sliding attention in every layer"

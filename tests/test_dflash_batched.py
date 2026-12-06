@@ -280,8 +280,6 @@ def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatc
     state = SimpleNamespace(uid=0, depth=3)
     hidden = [mx.zeros((1, 2, HIDDEN)) for _ in range(2)]
     draft.draft([(None, state, hidden, mx.array([9]), None)])
-    # Context slots 0 and 1 hold history. The remaining ring slots are
-    # unwritten. The four proposal keys follow the ring.
     assert [[i for i, valid in enumerate(row) if valid] for row in masks[0]] == [
         [0, 1, 6],
         [1, 6, 7],
