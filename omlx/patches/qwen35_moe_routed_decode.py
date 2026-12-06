@@ -79,6 +79,8 @@ nothing to bound here. Only scheduling changes.
 from __future__ import annotations
 
 import logging
+import threading
+from contextlib import contextmanager
 from functools import cache, wraps
 from typing import NamedTuple
 
@@ -1120,6 +1122,206 @@ def routed_decode_plan(block, x) -> _Plan | None:
     return plan
 
 
+_OFFLOAD_DISABLED = False
+
+
+class _OffloadBlockView(nn.Module):
+    """A block whose experts are an offload cache's resident slots, for ``_build_plan``."""
+
+    def __init__(self, block, switch_mlp):
+        super().__init__()
+        self.top_k = block.top_k
+        self.switch_mlp = switch_mlp
+        for name in ("gate", "shared_expert", "shared_expert_gate"):
+            child = block.get(name)
+            if child is not None:
+                setattr(self, name, child)
+
+
+def _slot_linear(arrays, qparams):
+    """A QuantizedSwitchLinear over slot arrays, without allocating weights."""
+    from mlx_vlm.models.switch_layers import QuantizedSwitchLinear
+
+    lin = QuantizedSwitchLinear.__new__(QuantizedSwitchLinear)
+    nn.Module.__init__(lin)
+    lin.group_size, lin.bits, lin.mode = qparams
+    for name, a in zip(("weight", "scales", "biases"), arrays):
+        if a is not None:
+            lin[name] = a
+    return lin
+
+
+def _build_offload_plan(block):
+    """The fused plan for an offloaded block, its slot arrays bound per call."""
+    cache = block.switch_mlp.cache
+    if cache.gate_rows is None:
+        return None
+    switch = nn.Module()
+    switch.activation = block.switch_mlp.activation
+    switch.gate_up_proj = _slot_linear(cache.resident["gate_up"], cache.qparams["gate_up"])
+    switch.down_proj = _slot_linear(cache.resident["down_proj"], cache.qparams["down_proj"])
+    view = _OffloadBlockView(block, switch)
+    view.train(block.training)
+    plan = _build_plan(view)
+    if plan is None or plan.gate_up_operands[0].dtype != cache.resident["gate_up"][0].dtype:
+        return None
+    return plan._replace(gate_up_operands=(), down_operands=())
+
+
+def _is_offloaded(block) -> bool:
+    cache = getattr(block.get("switch_mlp"), "cache", None)
+    return cache is not None and getattr(cache, "moe_offload_cache", False)
+
+
+def _no_barrier():
+    return None
+
+
+# Inside offload_check_scope a layer's route check runs in the next offloaded layer's
+# call, which installs the misses in place before submitting its own routing.
+# At most one layer is unchecked, nothing evaluates it before its check, and the
+# scope checks the last one when it closes.
+_DEFERRED = threading.local()
+
+
+@contextmanager
+def offload_check_scope():
+    """A layer loop whose route checks may run one offloaded layer late."""
+    outer = getattr(_DEFERRED, "scope", False)
+    _DEFERRED.scope = True
+    try:
+        yield
+    finally:
+        _DEFERRED.scope = outer
+        offload_check_resolve()
+
+
+def offload_check_pending() -> bool:
+    """Whether a layer's experts wait for their route check (no eval may run)."""
+    return getattr(_DEFERRED, "pending", None) is not None
+
+
+def _ensure_routes(cache, ids, inplace: bool) -> None:
+    """Install ``ids``' misses, or do a hit-only call's bookkeeping."""
+    if any(e not in cache.slot_of for e in ids):
+        cache._inplace = inplace
+        try:
+            cache._ensure_ids(ids, on_slow_read=_no_barrier)
+        finally:
+            cache._inplace = False
+    else:
+        from .moe_expert_offload import _SCORE_DECAY, _SCORE_DECAY_EVERY
+
+        cache.hits += len(set(ids))
+        np.add.at(cache.score, np.asarray(ids, dtype=np.int64), 1.0)
+        cache._calls += 1
+        if cache._calls % _SCORE_DECAY_EVERY == 0:
+            cache.score *= _SCORE_DECAY
+
+
+def offload_check_resolve() -> None:
+    """Check the pending layer's routes and install its misses in place."""
+    pending = getattr(_DEFERRED, "pending", None)
+    if pending is None:
+        return
+    _DEFERRED.pending = None
+    cache, inds = pending
+    _ensure_routes(cache, inds.reshape(-1).tolist(), inplace=True)
+
+
+def offload_routed(block, x):
+    """An offloaded block's output for 1..``WINDOW_MAX_ROWS`` rows through the
+    fused one-token or window kernels on its slots (misses installed first)."""
+    global _OFFLOAD_DISABLED
+    # Whatever this call does next may evaluate the pending layer's experts.
+    offload_check_resolve()
+    if (
+        _OFFLOAD_DISABLED
+        or x.ndim != 3
+        or x.dtype not in (mx.bfloat16, mx.float16)
+        or block.top_k not in TOP_KS
+    ):
+        return None
+    hidden = x.shape[-1]
+    rows = x.size // hidden
+    if not 1 <= rows <= WINDOW_MAX_ROWS or not router_eligible(
+        x, block.num_experts, WINDOW_MAX_ROWS
+    ):
+        return None
+    cache = block.switch_mlp.cache
+    if rows * block.top_k > cache.capacity:
+        return None
+    plan = block.__dict__.get("_omlx_offload_decode_plan", False)
+    if plan is False:
+        try:
+            plan = _build_offload_plan(block)
+        except Exception:
+            logger.warning("offloaded MoE fused decode plan failed", exc_info=True)
+            plan = None
+        block.__dict__["_omlx_offload_decode_plan"] = plan
+    if plan is None or plan.hidden != hidden or plan.dtype != x.dtype:
+        return None
+    if rows > 1 and not plan.fold:
+        return None
+    gate = block.get("gate")
+    if rows > 1 and plan.router_logits is None and not _quantized_ok(
+        gate, nn.QuantizedLinear
+    ):
+        return None
+    flat = x.reshape(rows, hidden)
+    shared = shared_gate = None
+    if not plan.fold:
+        shared = block["shared_expert"](x)
+        shared_gate = block["shared_expert_gate"](x)
+        if shared.dtype != x.dtype or shared_gate.dtype != x.dtype:
+            return None
+    if plan.router_logits is not None:
+        logits = plan.router_logits(flat)
+    elif rows == 1:
+        logits = gate(flat)
+    else:
+        # Stock quantized_matmul changes kernels with the row count.
+        logits = row_exact_linear(gate, flat)
+    routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
+    if routing is None:
+        routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
+    inds, scores = routing
+    if scores.dtype != x.dtype:
+        return None
+    proven = block.__dict__.get("_omlx_offload_decode_proven", False)
+    defer = not cache.warm and proven and getattr(_DEFERRED, "scope", False)
+    if defer:
+        mx.async_eval(inds)
+    elif not cache.warm:
+        _ensure_routes(cache, inds.reshape(-1).tolist(), inplace=False)
+    slots = mx.take(cache.map, inds).astype(inds.dtype)
+    if defer:
+        # An unchecked miss maps to -1 (all ones unsigned).
+        slots = mx.minimum(slots, cache.capacity - 1)
+    bound = plan._replace(
+        gate_up_operands=tuple(cache.resident["gate_up"]),
+        down_operands=tuple(cache.resident["down_proj"]),
+    )
+    try:
+        if rows == 1:
+            y = routed_decode(bound, flat, slots, scores, shared, shared_gate)
+        else:
+            y = routed_window(bound, flat, slots, scores)
+        if not proven:
+            mx.eval(y)
+            block.__dict__["_omlx_offload_decode_proven"] = True
+        elif defer:
+            _DEFERRED.pending = (cache, inds)
+        elif not cache.warm:
+            # The readback drained the GPU.
+            mx.async_eval(y)
+    except Exception:
+        _OFFLOAD_DISABLED = True
+        logger.warning("offloaded MoE fused decode failed; composed fallback", exc_info=True)
+        return None
+    return y.reshape(x.shape)
+
+
 def _down(plan: _Plan, h, indices, scores, shape, shared=None, gate=None):
     """The one-token down/combine launch over gate+up output ``h``."""
     if plan.fold:
@@ -1296,7 +1498,11 @@ def _ensure_verify_window_patch(cls) -> None:
     @wraps(original)
     def verify_window(self, feed_forward, x):
         armed = is_row_exact_armed() or is_verify_armed()
-        if armed and isinstance(feed_forward, cls):
+        if armed and isinstance(feed_forward, cls) and _is_offloaded(feed_forward):
+            y = offload_routed(feed_forward, x)
+            if y is not None:
+                return y
+        elif armed and isinstance(feed_forward, cls):
             y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
@@ -1327,6 +1533,9 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
 
     def patched_call(self, x):
         global _DISABLED, _PROVEN
+        if _is_offloaded(self):
+            y = offload_routed(self, x)
+            return orig_call(self, x) if y is None else y
         plan = routed_decode_plan(self, x)
         if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
             # Batched one-token decode: every row runs the one-token

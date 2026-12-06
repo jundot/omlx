@@ -58,6 +58,7 @@ def _block(
     experts=EXPERTS,
     quantized_shared=True,
     dtype=mx.bfloat16,
+    fuse=True,
 ):
     """A block laid out like Qwen3.8-Flash-Next oQ: quantized routed experts,
     8-bit shared expert (gs128 where the shape allows), 8-bit gs64
@@ -90,6 +91,9 @@ def _block(
             )
         block.shared_expert_gate = nn.QuantizedLinear.from_linear(block.shared_expert_gate, 64, 8)
     block.eval()
+    if not fuse:
+        mx.eval(block.parameters())
+        return block
     model = _FakeQwen4Model()
     model.named_modules = lambda: [("mlp.switch_mlp", sm)]
     assert apply_qwen35_moe_gate_up_fusion(model) == 1
@@ -573,3 +577,143 @@ def test_mxfp8_dense_shared_rejects_hidden_not_multiple_of_1024():
     assert plan is not None and not plan.fold
     ref, out = _pair(block, x)
     assert _same_bits(ref, out)
+
+
+
+def _offloaded_block(tmp_path, fraction, **kw):
+    from omlx.patches.moe_expert_offload import (
+        OffloadSwitchGLU,
+        apply_moe_expert_offload,
+    )
+
+    block = _block(fuse=False, **kw)
+    tensors = {
+        f"mlp.switch_mlp.{proj}.{field}": getattr(block.switch_mlp, proj)[field]
+        for proj in ("gate_proj", "up_proj", "down_proj")
+        for field in ("weight", "scales", "biases")
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    holder = nn.Module()
+    holder.mlp = block
+    assert apply_moe_expert_offload(holder, tmp_path, resident_fraction=fraction) == 1
+    assert isinstance(block.switch_mlp, OffloadSwitchGLU)
+    assert block.switch_mlp.cache.gate_rows == kw.get("inter")
+    return block
+
+
+def _offloaded_chain(tmp_path, fraction, layers, **kw):
+    from omlx.patches.moe_expert_offload import apply_moe_expert_offload
+
+    holder = nn.Module()
+    holder.layers = [nn.Module() for _ in range(layers)]
+    tensors = {}
+    for i, layer in enumerate(holder.layers):
+        layer.mlp = _block(fuse=False, seed=i, **kw)
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            for field in ("weight", "scales", "biases"):
+                tensors[f"layers.{i}.mlp.switch_mlp.{proj}.{field}"] = getattr(
+                    layer.mlp.switch_mlp, proj
+                )[field]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    assert apply_moe_expert_offload(holder, tmp_path, resident_fraction=fraction) == layers
+    return [layer.mlp for layer in holder.layers]
+
+
+def _rowwise(blocks, x):
+    rows = []
+    for r in range(x.shape[1]):
+        ref = x[:, r : r + 1]
+        for block in blocks:
+            ref = ref + block(ref)
+        rows.append(ref)
+    return mx.concatenate(rows, axis=1)
+
+
+@pytest.mark.parametrize("fraction", [0.5, 1.0])
+@pytest.mark.parametrize("bits,group_size", [(4, 64), (5, 64)])
+def test_offloaded_decode_matches_resident_fused_decode(
+    tmp_path, fraction, bits, group_size, monkeypatch
+):
+    fused = []
+    offload = routed.offload_routed
+    monkeypatch.setattr(
+        routed,
+        "offload_routed",
+        lambda *a: (lambda y: fused.append(y is not None) or y)(offload(*a)),
+    )
+    kw = dict(hidden=1024, inter=320, experts=128, bits=bits, group_size=group_size)
+    resident = _block(**kw)
+    off = _offloaded_block(tmp_path, fraction, **kw)
+    cache = off.switch_mlp.cache
+    mx.random.seed(7)
+    for rows in (1, 1, 2, 1, 3, 1, 4) * 8:
+        x = mx.random.normal((1, rows, 1024)).astype(mx.bfloat16)
+        out = off(x)
+        assert not routed.offload_check_pending()
+        ref = mx.concatenate([resident(x[:, r : r + 1]) for r in range(rows)], axis=1)
+        mx.eval(ref, out)
+        assert _same_bits(ref, out)
+    assert all(fused)
+    if fraction < 1.0:
+        assert cache.misses > cache.capacity
+    else:
+        assert cache.warm
+
+
+@pytest.mark.parametrize("workers", [1, 12])
+@pytest.mark.parametrize("order", ["model", "reversed"])
+@pytest.mark.parametrize("fraction", [0.5, 1.0])
+def test_offloaded_chain_checks_routes_one_layer_late(
+    tmp_path, fraction, order, workers, monkeypatch
+):
+    from omlx.patches import moe_expert_offload
+
+    monkeypatch.setattr(moe_expert_offload, "_IO_WORKERS", workers)
+    moe_expert_offload._shutdown_io_pool()
+    kw = dict(hidden=1024, inter=320, experts=128)
+    resident = [_block(seed=i, **kw) for i in range(3)]
+    chain = _offloaded_chain(tmp_path, fraction, 3, **kw)
+    if order == "reversed":
+        resident, chain = resident[::-1], chain[::-1]
+    mx.random.seed(11)
+    deferred = 0
+    for rows in (1, 1, 2, 1, 3, 1, 4, 2) * 5:
+        x = mx.random.normal((1, rows, 1024)).astype(mx.bfloat16)
+        out = x
+        with routed.offload_check_scope():
+            for block in chain:
+                out = out + block(out)
+                deferred += routed.offload_check_pending()
+        assert not routed.offload_check_pending()
+        ref = _rowwise(resident, x)
+        mx.eval(ref, out)
+        assert _same_bits(ref, out)
+    assert deferred
+    if fraction < 1.0:
+        assert chain[0].switch_mlp.cache.misses > chain[0].switch_mlp.cache.capacity
+    moe_expert_offload._shutdown_io_pool()
+
+
+def test_offloaded_decode_skips_the_readback_once_warm(tmp_path, monkeypatch):
+    off = _offloaded_block(tmp_path, 1.0, hidden=1024, inter=320)
+    cache = off.switch_mlp.cache
+    mx.random.seed(3)
+    while not cache.warm:
+        mx.eval(off(mx.random.normal((1, 1, 1024)).astype(mx.bfloat16)))
+    hits = cache.hits
+    monkeypatch.setattr(mx.array, "tolist", lambda self: pytest.fail("read the routes back"))
+    mx.eval(off(mx.random.normal((1, 1, 1024)).astype(mx.bfloat16)))
+    assert cache.hits == hits
+
+
+def test_offloaded_window_past_capacity_leaves_the_block_body(tmp_path):
+    kw = dict(hidden=1024, inter=320, experts=128)
+    resident = _block(**kw)
+    off = _offloaded_block(tmp_path, 0.25, **kw)
+    mx.random.seed(13)
+    x = mx.random.normal((1, 8, 1024)).astype(mx.bfloat16)
+    assert routed.offload_routed(off, x) is None
+    out, ref = off(x), resident(x)
+    mx.eval(out, ref)
+    assert _same_bits(ref, out)
+    assert routed.offload_routed(off, x[:, :3]) is not None
