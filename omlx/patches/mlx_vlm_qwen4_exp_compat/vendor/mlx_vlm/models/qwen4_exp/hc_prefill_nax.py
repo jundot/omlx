@@ -252,8 +252,6 @@ inline vec<T, 8> hcn_load_a(const device T* src, int ld, short2 fc, int rows) {
   return v;
 }
 
-// hcn_load_a of the normed stream, rebuilt from the residual `src`, the
-// norm's per-(row, stream) inverse RMS `invp` and its weight row `nw`.
 template <typename T, bool FULL, int HC>
 inline vec<T, 8> hcn_load_a_normed(
     const device T* src, int ld, short2 fc, int rows,
@@ -568,7 +566,6 @@ _NORM_SOURCES = {
 
 
 def _inv_norm_source(source: str) -> str:
-    """The norm kernel writing inv [rows, HC] (fp32) instead of xn."""
     store = "            xn[base + k] = o;\n"
     inv = "    const float inv = metal::precise::rsqrt(tot / float(H) + eps[0]);\n"
     assert source.count(store) == 1 and source.count(inv) == 1
@@ -837,7 +834,6 @@ _UP_DENSE_SOURCE = r"""
 
 
 def _normed_input_sources() -> tuple[str, str]:
-    """Down/up kernels that read the residual and norm it on the fly."""
     down = _DOWN_SOURCE
     for a, b in (
         (
