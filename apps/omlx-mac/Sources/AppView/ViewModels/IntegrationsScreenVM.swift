@@ -101,7 +101,7 @@ final class IntegrationsScreenVM {
 
     // OpenTelemetry (OTEL_* exporter env var conventions)
     enum OtelField: CaseIterable {
-        case enabled, exporterOtlpEndpoint, exporterOtlpProtocol, sampleRatio, captureContent, exporterOtlpHeaders
+        case enabled, exporterOtlpEndpoint, exporterOtlpProtocol, sampleRatio, captureContent, endpointHeaders
     }
 
     struct OtelForm: Equatable {
@@ -110,7 +110,7 @@ final class IntegrationsScreenVM {
         var exporterOtlpProtocol = "http/protobuf"
         var sampleRatio = "1"
         var captureContent = false
-        var exporterOtlpHeaders = ""
+        var endpointHeaders = ""
     }
 
     var otel = OtelForm()
@@ -362,7 +362,7 @@ final class IntegrationsScreenVM {
                     exporterOtlpProtocol: otel.exporterOtlpProtocol ?? "http/protobuf",
                     sampleRatio: otel.sampleRatio.map { String($0) } ?? "1",
                     captureContent: otel.captureContent ?? false,
-                    exporterOtlpHeaders: otel.exporterOtlpHeaders ?? ""
+                    endpointHeaders: otel.endpointHeaders ?? ""
                 )
                 self.otelLoaded = self.otel
             }
@@ -718,10 +718,10 @@ final class IntegrationsScreenVM {
         case .captureContent:
             guard submitted.captureContent != otelLoaded.captureContent else { lastError = nil; return }
             patch.otelCaptureContent = submitted.captureContent
-        case .exporterOtlpHeaders:
-            submitted.exporterOtlpHeaders = Self.trimmed(submitted.exporterOtlpHeaders)
-            guard submitted.exporterOtlpHeaders != otelLoaded.exporterOtlpHeaders else { lastError = nil; return }
-            patch.otelExporterOtlpHeaders = submitted.exporterOtlpHeaders
+        case .endpointHeaders:
+            submitted.endpointHeaders = Self.trimmed(submitted.endpointHeaders)
+            guard submitted.endpointHeaders != otelLoaded.endpointHeaders else { lastError = nil; return }
+            patch.otelEndpointHeaders = submitted.endpointHeaders
         }
         savingOtelFields.insert(field)
         defer { savingOtelFields.remove(field) }
@@ -734,7 +734,7 @@ final class IntegrationsScreenVM {
             switch field {
             case .enabled, .exporterOtlpProtocol, .captureContent:
                 Self.copy(field, from: otelLoaded, to: &otel)
-            case .exporterOtlpEndpoint, .sampleRatio, .exporterOtlpHeaders:
+            case .exporterOtlpEndpoint, .sampleRatio, .endpointHeaders:
                 break
             }
             lastError = error.omlxDescription
@@ -748,7 +748,7 @@ final class IntegrationsScreenVM {
         case .exporterOtlpProtocol: target.exporterOtlpProtocol = source.exporterOtlpProtocol
         case .sampleRatio: target.sampleRatio = source.sampleRatio
         case .captureContent: target.captureContent = source.captureContent
-        case .exporterOtlpHeaders: target.exporterOtlpHeaders = source.exporterOtlpHeaders
+        case .endpointHeaders: target.endpointHeaders = source.endpointHeaders
         }
     }
 

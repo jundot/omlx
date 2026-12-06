@@ -230,7 +230,7 @@ def test_init_otel_replaces_the_registered_provider():
         exporter_otlp_endpoint = ""  # console exporter, no network
         exporter_otlp_protocol = "http/protobuf"
         sample_ratio = 1.0
-        exporter_otlp_headers = ""
+        endpoint_headers = ""
 
     previous = trace._TRACER_PROVIDER  # noqa: SLF001
     first = TracerProvider()

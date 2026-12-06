@@ -295,7 +295,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     /// env vars. `exporterOtlpEndpoint` is the collector base URL; the exporter
     /// appends the traces signal path. Patched via the flat `otel_*` keys;
     /// toggling `enabled`, `exporterOtlpEndpoint`, `exporterOtlpProtocol`,
-    /// `sampleRatio` or `exporterOtlpHeaders` re-initializes the provider live
+    /// `sampleRatio` or `endpointHeaders` re-initializes the provider live
     /// on save.
     struct OtelSettings: Codable, Equatable, Sendable {
         let enabled: Bool?
@@ -303,7 +303,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let exporterOtlpProtocol: String?
         let sampleRatio: Double?
         let captureContent: Bool?
-        let exporterOtlpHeaders: String?
+        let endpointHeaders: String?
     }
 
     /// Mirrors `omlx.settings.ModelScopeSettings`. Empty string means
@@ -414,7 +414,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var otelExporterOtlpProtocol: String? = nil
     var otelSampleRatio: Double? = nil
     var otelCaptureContent: Bool? = nil
-    var otelExporterOtlpHeaders: String? = nil
+    var otelEndpointHeaders: String? = nil
 
     // Auth (PR 9)
     var skipApiKeyVerification: Bool? = nil

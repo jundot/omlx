@@ -900,7 +900,7 @@ class TestOtelSettings:
         assert settings.enabled is False
         assert settings.exporter_otlp_endpoint == ""
         assert settings.exporter_otlp_protocol == "http/protobuf"
-        assert settings.exporter_otlp_headers == ""
+        assert settings.endpoint_headers == ""
         assert GlobalSettings().otel.exporter_otlp_endpoint == ""
 
     def test_save_load_round_trip_keeps_the_base_url(self, tmp_path):
@@ -912,6 +912,12 @@ class TestOtelSettings:
         assert data["otel"]["exporter_otlp_endpoint"] == "http://collector:4318"
         restored = GlobalSettings.load(base_path=tmp_path)
         assert restored.otel.exporter_otlp_endpoint == "http://collector:4318"
+
+    def test_from_dict_reads_the_legacy_exporter_otlp_headers_key(self):
+        """A settings file written with the old exporter_otlp_headers key keeps
+        its value after the field was renamed to endpoint_headers."""
+        settings = OtelSettings.from_dict({"exporter_otlp_headers": "authorization=Bearer x"})
+        assert settings.endpoint_headers == "authorization=Bearer x"
 
     @pytest.mark.parametrize(
         ("saved", "expected"),
@@ -953,7 +959,7 @@ class TestOtelSettings:
             exporter_otlp_protocol="grpc",
             sample_ratio=0.5,
             capture_content=True,
-            exporter_otlp_headers="authorization=Bearer x",
+            endpoint_headers="authorization=Bearer x",
         )
 
     def test_save_drops_the_legacy_tracing_section(self, tmp_path):

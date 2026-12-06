@@ -923,9 +923,9 @@ class GlobalSettingsRequest(BaseModel):
     otel_enabled: bool | None = None
     otel_exporter_otlp_endpoint: str | None = None
     otel_exporter_otlp_protocol: Literal["http/protobuf", "grpc"] | None = None
+    otel_endpoint_headers: str | None = None
     otel_sample_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     otel_capture_content: bool | None = None
-    otel_exporter_otlp_headers: str | None = None
     web_search_content_truncate: bool | None = None
     web_search_content_max_chars: int | None = None
     # External engines: Splash. An empty path means automatic detection.
@@ -5263,9 +5263,9 @@ def _global_settings_response(global_settings):
             "enabled": global_settings.otel.enabled,
             "exporter_otlp_endpoint": global_settings.otel.exporter_otlp_endpoint,
             "exporter_otlp_protocol": global_settings.otel.exporter_otlp_protocol,
+            "endpoint_headers": global_settings.otel.endpoint_headers,
             "sample_ratio": global_settings.otel.sample_ratio,
             "capture_content": global_settings.otel.capture_content,
-            "exporter_otlp_headers": global_settings.otel.exporter_otlp_headers,
         },
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
@@ -6570,17 +6570,17 @@ async def update_global_settings(
         global_settings.otel.exporter_otlp_protocol = (
             request.otel_exporter_otlp_protocol
         )
+    if request.otel_endpoint_headers is not None:
+        otel_changed |= (
+            global_settings.otel.endpoint_headers
+            != request.otel_endpoint_headers
+        )
+        global_settings.otel.endpoint_headers = request.otel_endpoint_headers
     if request.otel_sample_ratio is not None:
         otel_changed |= global_settings.otel.sample_ratio != request.otel_sample_ratio
         global_settings.otel.sample_ratio = request.otel_sample_ratio
     if request.otel_capture_content is not None:
         global_settings.otel.capture_content = request.otel_capture_content
-    if request.otel_exporter_otlp_headers is not None:
-        otel_changed |= (
-            global_settings.otel.exporter_otlp_headers
-            != request.otel_exporter_otlp_headers
-        )
-        global_settings.otel.exporter_otlp_headers = request.otel_exporter_otlp_headers
     # Validate settings
     errors = global_settings.validate()
     if errors:

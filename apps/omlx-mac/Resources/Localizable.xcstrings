@@ -61821,37 +61821,37 @@
         }
       }
     },
-    "integrations.otel.headers" : {
+    "integrations.otel.endpoint_headers" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Export-Header"
+            "value" : "Endpoint-Header"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Export headers"
+            "value" : "Endpoint headers"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Header di esportazione"
+            "value" : "Header dell'endpoint"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "导出请求头"
+            "value" : "端点请求头"
           }
         }
       }
     },
-    "integrations.otel.headers_hint" : {
+    "integrations.otel.endpoint_headers_hint" : {
       "comment" : "OpenTelemetry tracing settings",
       "extractionState" : "manual",
       "localizations" : {

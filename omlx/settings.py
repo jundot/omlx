@@ -1134,12 +1134,12 @@ class OtelSettings:
     exporter_otlp_endpoint: str = ""
     # "http/protobuf" | "grpc"
     exporter_otlp_protocol: str = "http/protobuf"
+    # Comma-separated k=v pairs for authenticated collectors
+    endpoint_headers: str = ""
     # TraceIdRatioBased head sampler ratio, 0.0..1.0
     sample_ratio: float = 1.0
     # Gates gen_ai.input.messages / output.messages / system_instructions
     capture_content: bool = False
-    # Comma-separated k=v pairs for authenticated collectors
-    exporter_otlp_headers: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -1147,9 +1147,9 @@ class OtelSettings:
             "enabled": self.enabled,
             "exporter_otlp_endpoint": self.exporter_otlp_endpoint,
             "exporter_otlp_protocol": self.exporter_otlp_protocol,
+            "endpoint_headers": self.endpoint_headers,
             "sample_ratio": self.sample_ratio,
             "capture_content": self.capture_content,
-            "exporter_otlp_headers": self.exporter_otlp_headers,
         }
 
     @classmethod
@@ -1161,9 +1161,11 @@ class OtelSettings:
                 data.get("exporter_otlp_endpoint", "")
             ),
             exporter_otlp_protocol=data.get("exporter_otlp_protocol", "http/protobuf"),
+            endpoint_headers=data.get(
+                "endpoint_headers", data.get("exporter_otlp_headers", "")
+            ),
             sample_ratio=data.get("sample_ratio", 1.0),
             capture_content=data.get("capture_content", False),
-            exporter_otlp_headers=data.get("exporter_otlp_headers", ""),
         )
 
     @classmethod
@@ -1174,9 +1176,9 @@ class OtelSettings:
             enabled=data.get("enabled", False),
             exporter_otlp_endpoint=otel_base_url(data.get("otlp_endpoint", "")),
             exporter_otlp_protocol=data.get("otlp_protocol", "http/protobuf"),
+            endpoint_headers=data.get("otlp_headers", ""),
             sample_ratio=data.get("sample_ratio", 1.0),
             capture_content=data.get("capture_content", False),
-            exporter_otlp_headers=data.get("otlp_headers", ""),
         )
 
 

@@ -81,7 +81,7 @@ def init_otel(settings: Any, *, use_simple_processor: bool = False) -> None:
     )
 
     exporter = _build_span_exporter(
-        endpoint, settings.exporter_otlp_protocol, settings.exporter_otlp_headers
+        endpoint, settings.exporter_otlp_protocol, settings.endpoint_headers
     )
     processor = (
         SimpleSpanProcessor(exporter)
