@@ -4,10 +4,13 @@
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import omlx.admin.routes as admin_routes
 from omlx.admin.oq_manager import OQManager, QuantStatus, QuantTask
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
 @pytest.fixture
@@ -689,6 +692,36 @@ async def test_start_rejects_output_dir_of_active_task(fp_model_dir, monkeypatch
     await manager.start_quantization(str(fp_model_dir / "Llama-3B"), 4)
     with pytest.raises(ValueError, match="Another quantization is writing"):
         await manager.start_quantization(str(twin), 4)
+
+
+@pytest.mark.asyncio
+async def test_start_route_uses_model_trust_remote_code(
+    fp_model_dir, tmp_path, monkeypatch
+):
+    source = fp_model_dir / "Llama-3B"
+    calls = []
+
+    def _fake_quantize(model_path, output_path, *args, **kwargs):
+        calls.append(kwargs)
+        Path(output_path).mkdir(parents=True)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+    manager = OQManager(model_dirs=[str(fp_model_dir)])
+    settings_manager = ModelSettingsManager(tmp_path)
+    settings_manager.set_settings("Llama-3B", ModelSettings(trust_remote_code=True))
+    pool = SimpleNamespace(
+        _entries={"Llama-3B": SimpleNamespace(model_path=str(source))}
+    )
+    monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: settings_manager)
+
+    result = await admin_routes.start_oq_quantization(
+        admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+    )
+    await manager._active_tasks[result["task"]["task_id"]]
+
+    assert [call["trust_remote_code"] for call in calls] == [True]
 
 
 class TestOQManagerHfCacheDiscovery:

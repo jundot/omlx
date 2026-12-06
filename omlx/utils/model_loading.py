@@ -21,6 +21,7 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantization
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.model import TextArgs
+from ..patches.kimi_k31 import apply_kimi_k31_patch
 from ..patches.mlx_vlm_minimax_m3_compat import adopt_expert_global_scales
 from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
 from ..patches.raon1_mini import normalize_raon1_mini_model_file
@@ -921,6 +922,10 @@ def maybe_apply_pre_load_patches(
         if apply_glm5_next_mlx_lm_patch():
             logger.info("GLM-5.3 mlx-lm registration applied for %s", model_name)
 
+    if model_type == "kimi_k31":
+        if apply_kimi_k31_patch():
+            logger.info("Kimi K3.1 mlx-lm registration applied for %s", model_name)
+
     if for_vlm and (
         model_type in minimax_m3_types or text_model_type in minimax_m3_types
     ):
@@ -1469,6 +1474,7 @@ _DFLASH_BATCHED_MODEL_TYPES = {
     "vlm": (
         "qwen3_5",
         "qwen3_5_moe",
+        "qwen4_moe",
         "minicpmv4_7",
         "glm5_next",
         "gemma4",
@@ -1505,7 +1511,7 @@ def dflash_compatibility(
     if dflash_batched_supported(model_type, engine_type):
         return True, ""
     return False, (
-        "DFlash supports Qwen3, Qwen3.5/3.6, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
+        "DFlash supports Qwen3, Qwen3.5/3.6, Qwen4 MoE, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
         "Muse Glimmer, MiniCPM-V 4.7 and Inkling 2 models "
         f"(model_type='{model_type or ''}', "
         f"engine='{engine_type}')"
