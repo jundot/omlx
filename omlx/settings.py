@@ -1059,6 +1059,7 @@ class IntegrationSettings:
     splash_activations: str = "bf16"  # "auto" | "bf16" (Splash 1.6.1+)
     splash_max_memory_gb: float | None = None  # None = what the ceiling leaves
     splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size
+    splash_sparse_kv_memory_gb: float | None = None  # None = Splash's floor
     splash_ane_prefill: bool = True
     splash_max_concurrent_requests: int | None = None  # None = Splash's default
     transformers_engine_enabled: bool = False
@@ -1095,6 +1096,7 @@ class IntegrationSettings:
             "splash_activations": self.splash_activations,
             "splash_max_memory_gb": self.splash_max_memory_gb,
             "splash_ssd_cache_gb": self.splash_ssd_cache_gb,
+            "splash_sparse_kv_memory_gb": self.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": self.splash_ane_prefill,
             "splash_max_concurrent_requests": self.splash_max_concurrent_requests,
             "transformers_engine_enabled": self.transformers_engine_enabled,
@@ -1141,6 +1143,7 @@ class IntegrationSettings:
             splash_activations=data.get("splash_activations", "bf16"),
             splash_max_memory_gb=data.get("splash_max_memory_gb"),
             splash_ssd_cache_gb=data.get("splash_ssd_cache_gb"),
+            splash_sparse_kv_memory_gb=data.get("splash_sparse_kv_memory_gb"),
             splash_ane_prefill=data.get("splash_ane_prefill", True),
             splash_max_concurrent_requests=data.get("splash_max_concurrent_requests"),
             transformers_engine_enabled=data.get("transformers_engine_enabled", False),
@@ -2067,6 +2070,9 @@ class GlobalSettings:
         ssd = self.integrations.splash_ssd_cache_gb
         if ssd is not None and ssd < 0:
             errors.append("splash_ssd_cache_gb must be >= 0")
+        sparse_kv = self.integrations.splash_sparse_kv_memory_gb
+        if sparse_kv is not None and sparse_kv <= 0:
+            errors.append("splash_sparse_kv_memory_gb must be > 0")
         concurrent = self.integrations.splash_max_concurrent_requests
         if concurrent is not None and not (
             1 <= concurrent <= SPLASH_MAX_CONCURRENT_REQUESTS

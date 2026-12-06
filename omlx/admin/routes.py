@@ -936,6 +936,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_activations: str | None = None
     splash_max_memory_gb: float | None = None
     splash_ssd_cache_gb: float | None = None
+    splash_sparse_kv_memory_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
     transformers_engine_enabled: bool | None = None
@@ -5345,6 +5346,7 @@ def _global_settings_response(global_settings):
             "splash_activations": global_settings.integrations.splash_activations,
             "splash_max_memory_gb": global_settings.integrations.splash_max_memory_gb,
             "splash_ssd_cache_gb": global_settings.integrations.splash_ssd_cache_gb,
+            "splash_sparse_kv_memory_gb": global_settings.integrations.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
@@ -6316,6 +6318,14 @@ async def update_global_settings(
                 status_code=400, detail="splash_ssd_cache_gb must be >= 0"
             )
         global_settings.integrations.splash_ssd_cache_gb = ssd
+        integrations_changed = True
+    if "splash_sparse_kv_memory_gb" in request.model_fields_set:
+        sparse_kv = request.splash_sparse_kv_memory_gb
+        if sparse_kv is not None and sparse_kv <= 0:
+            raise HTTPException(
+                status_code=400, detail="splash_sparse_kv_memory_gb must be > 0"
+            )
+        global_settings.integrations.splash_sparse_kv_memory_gb = sparse_kv
         integrations_changed = True
     if "splash_ane_prefill" in request.model_fields_set:
         global_settings.integrations.splash_ane_prefill = bool(

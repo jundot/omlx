@@ -538,6 +538,8 @@
   "settings.integrations.splash.ssd_cache": "Cache SSD",
   "settings.integrations.splash.ssd_cache_hint": "Cache dei prefissi di Splash nella cartella della cache SSD di oMLX, conservata tra un riavvio e l'altro. Se vuoto usa la dimensione della cache SSD di oMLX; 0 la disattiva. Richiede la cache SSD di oMLX.",
   "settings.integrations.splash.ssd_cache_warning": "Si applica a ogni modello Splash e la cache di un modello resta dopo lo scaricamento, quindi il totale può arrivare a questa dimensione moltiplicata per il numero di modelli Splash usati. Imposta una dimensione se ne usi più di uno.",
+  "settings.integrations.splash.sparse_kv_memory": "Sparse KV memory",
+  "settings.integrations.splash.sparse_kv_memory_hint": "RAM that Qwen3.8-Flash-Next and Qwen4-35B-A3B keep for the KV blocks they read back from the SSD. A larger cache saves SSD reads in long sessions. Empty uses Splash's minimum. Needs Splash 1.4.0 or later and applies the next time the model loads.",
   "settings.integrations.splash.auto": "Auto",
   "settings.integrations.splash.invalid_size": "Inserisci una dimensione in GB o lascia vuoto il campo per l'automatico.",
   "settings.integrations.splash.max_concurrent": "Richieste simultanee",

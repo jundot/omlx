@@ -211,6 +211,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let splashActivations: String?
         let splashMaxMemoryGb: Double?
         let splashSsdCacheGb: Double?
+        let splashSparseKvMemoryGb: Double?
         let splashAnePrefill: Bool?
         let splashMaxConcurrentRequests: Int?
         let transformersEngineEnabled: Bool?
@@ -375,6 +376,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var splashActivations: String? = nil
     var splashMaxMemoryGb: PatchOptionalInt? = nil
     var splashSsdCacheGb: PatchOptionalInt? = nil
+    var splashSparseKvMemoryGb: PatchOptionalInt? = nil
     var splashAnePrefill: Bool? = nil
     var splashMaxConcurrentRequests: PatchOptionalInt? = nil
     var transformersEngineEnabled: Bool? = nil
