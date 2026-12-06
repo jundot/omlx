@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hardware-aware model recommendations for the admin downloader.
 
-Reads the oQ checkpoints published under one Hugging Face account, prices
-every build against this Mac's memory guard and Metal limit with the same
-rules the engine pool uses at load time, and groups the builds that load
-into the sections of the Recommended tab.
+Reads the oQ checkpoints published under the project's Hugging Face
+accounts, prices every build against this Mac's memory guard and Metal limit
+with the same rules the engine pool uses at load time, and groups the builds
+that load into the sections of the Recommended tab.
 """
 
 from __future__ import annotations
@@ -17,13 +17,15 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from huggingface_hub import HfApi, get_session, hf_hub_url
-from huggingface_hub.utils import build_hf_headers, hf_raise_for_status
+from huggingface_hub.utils import HfHubHTTPError, build_hf_headers, hf_raise_for_status
 
 from .. import settings as _settings
 from ..cluster.planner import _config_int, _kv_bytes_per_token_per_layer
+from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 from ..process_memory_enforcer import (
     _PREFILL_HEADROOM_SAFETY,
     _wired_limit_suggestion_bytes,
@@ -42,10 +44,16 @@ from .hf_downloader import (
 
 logger = logging.getLogger(__name__)
 
-RECOMMENDATION_AUTHOR = "Jundot"
+# oQ builds ship under mlx-community and under the maintainer account; when
+# both hosts publish the same build, the calibrated oQe build wins and ties
+# go to the first author.
+RECOMMENDATION_AUTHORS = ("mlx-community", "Jundot")
 
+# mlx-community also hosts builds whose name omits the "e" suffix that marks
+# a calibrated quantization; their config is the same oQ affine format.
 _BUILD_NAME = re.compile(
-    r"^(?P<family>.+)-oQ(?P<level>\d+(?:\.\d+)?)e(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
+    r"^(?P<family>.+)-oQ(?P<level>\d+(?:\.\d+)?)(?P<refined>e)?"
+    r"(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
 )
 # Share of a model's quality an oQe level keeps, by level.
 _RETENTION = {
@@ -59,23 +67,38 @@ _RETENTION = {
     6.0: 0.99,
     8.0: 1.00,
 }
-# Decision models served through /v1/systemone, not chat.
-_EXCLUDED_TAGS = frozenset({"systemone"})
+# Non-chat decision models and abliterated/uncensored variants do not belong
+# in the default recommendations for first-time users.
+_EXCLUDED_TAGS = frozenset({"systemone", "uncensored", "abliterated", "heretic"})
 _CHAT_PIPELINES = frozenset(
     {None, "", "text-generation", "image-text-to-text", "any-to-any"}
 )
-_LIST_EXPAND = ["safetensors", "config", "tags", "downloads", "pipeline_tag", "sha"]
+_LIST_EXPAND = [
+    "safetensors",
+    "config",
+    "tags",
+    "downloads",
+    "pipeline_tag",
+    "sha",
+    "lastModified",
+]
 
 _BASE_LEVEL = 4.0
 _COMFY_CONTEXT = 32 * 1024
 _MIN_CONTEXT = 8 * 1024
-# Models within 15% of the group leader's smarts count as similar.
-_SIMILAR_SMARTS = math.log2(1.15)
+# Models within 1.5x of the group leader's dense-equivalent size count as similar.
+_SIMILAR_SMARTS = math.log2(1.5)
 _SECTION_SIZE = 3
 _SMARTER_GROUP_SIZE = 2
 _FASTER_MIN_RATIO = 1.3
 # Builds below this level are never promoted into the best-match row.
 _PROMOTE_MIN_LEVEL = 3.0
+# A family with fewer downloads than this and no update for this many days
+# is treated as retired and earns no section slot.
+_QUIET_DOWNLOADS = 3000
+_QUIET_RETIRE_DAYS = 90
+# Families below this share of the catalog's top downloads do not earn slots.
+_MIN_POPULARITY_SHARE = 0.01
 
 # Allocator slack and runtime buffers that are not weights or KV.
 _RUNTIME_OVERHEAD_BYTES = 512 * 1024**2
@@ -88,7 +111,7 @@ _NGRAM_EMBEDDING_MARKER = ".ngram_embedding."
 # acceptance, and the PLE-on-SSD cost the engine pool warns about (~2.5x).
 _BANDWIDTH_EFFICIENCY = 0.75
 _MTP_SPEEDUP = 1.5
-_SSD_TABLE_SPEED = {"qwen4_exp": 0.4}
+_SSD_TABLE_SPEED = dict.fromkeys(QWEN4_EXP_MODEL_TYPES, 0.4)
 _SPEED_LEVELS = ((60.0, 5), (35.0, 4), (18.0, 3), (9.0, 2))
 
 # Unified memory bandwidth in GB/s. Missing variants scale the base chip.
@@ -148,6 +171,10 @@ class Family:
     audio: bool
     downloads: int
     builds: tuple[Build, ...] = field(default=())
+    # Lookup-table parameters (PLE/Engram) that add knowledge without active FLOPs.
+    table_params: int = 0
+    # Effective depth multiplier for looped transformers (core layers run multiple passes).
+    loop_factor: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -259,8 +286,11 @@ def _table_goes_to_ssd(resident: int, mmap: int, budget: Budget) -> bool:
 
 def dense_equivalent_params(family: Family) -> float:
     """Dense size an MoE behaves like, in billions of parameters."""
-    total = family.total_params / 1e9
+    total = (family.total_params + family.table_params) / 1e9
     active = family.active_params / 1e9
+    if family.loop_factor > 1.0:
+        total *= family.loop_factor**0.5
+        active *= family.loop_factor
     return total**0.6 * active**0.4
 
 
@@ -292,7 +322,12 @@ def evaluate(
 
     smarts = math.log2(dense_equivalent_params(family) * retention)
     weight_bytes = max(1, build.file_bytes - build.table_bytes)
-    bytes_per_token = family.active_params * weight_bytes / max(1, family.total_params)
+    bytes_per_token = (
+        family.active_params
+        * family.loop_factor
+        * weight_bytes
+        / max(1, family.total_params)
+    )
     tps = bandwidth_gbps * 1e9 * _BANDWIDTH_EFFICIENCY / max(1.0, bytes_per_token)
     if build.mtp:
         tps *= _MTP_SPEEDUP
@@ -372,6 +407,9 @@ def build_sections(
     prefer_fp16: bool,
 ) -> dict[str, list[dict]]:
     """Group the builds that load into the Recommended tab's sections."""
+    if families:
+        min_downloads = int(max(f.downloads for f in families) * _MIN_POPULARITY_SHARE)
+        families = [f for f in families if f.downloads >= min_downloads]
     fits = _evaluate_all(families, scenarios["now"], bandwidth_gbps, prefer_fp16)
     comfortable = [fit for fit in fits if fit.comfortable]
 
@@ -423,17 +461,21 @@ def build_sections(
             ]
         )
     )[:_SMARTER_GROUP_SIZE]
+    best_by_family = {fit.family.name: fit for fit in best}
     precise = rank(
         _best_per_family(
             [
                 fit
                 for fit in comfortable
-                if fit.family.name in best_names and fit.build.level > _BASE_LEVEL
+                if fit.family.name in best_by_family
+                and fit.build.level
+                > max(_BASE_LEVEL, best_by_family[fit.family.name].build.level)
             ]
         )
     )[:_SMARTER_GROUP_SIZE]
     shown = best_names | {fit.family.name for fit in bigger}
     # Faster means a smaller model, not a squeezed build of a bigger one.
+    faster_base = lead
     faster = rank(
         _best_per_family(
             [
@@ -442,23 +484,41 @@ def build_sections(
                 if fit.family.name not in shown
                 and fit.build.level >= _BASE_LEVEL
                 and fit.smarts < top_smarts
-                and fit.tokens_per_second >= lead.tokens_per_second * _FASTER_MIN_RATIO
+                and fit.tokens_per_second
+                >= faster_base.tokens_per_second * _FASTER_MIN_RATIO
             ]
         )
     )[:_SECTION_SIZE]
+    if not faster:
+        heaviest = max(best, key=lambda fit: fit.smarts)
+        if heaviest is not lead:
+            faster_base = heaviest
+            faster = rank(
+                _best_per_family(
+                    [
+                        fit
+                        for fit in fits
+                        if fit.family.name not in shown
+                        and fit.build.level >= _BASE_LEVEL
+                        and fit.smarts < top_smarts
+                        and fit.resident_bytes < lead.resident_bytes
+                        and fit.tokens_per_second
+                        >= faster_base.tokens_per_second * _FASTER_MIN_RATIO
+                    ]
+                )
+            )[:_SECTION_SIZE]
 
     unlock = _unlock_section(
         families, scenarios, bandwidth_gbps, prefer_fp16, fits, best
     )
 
-    best_by_family = {fit.family.name: fit for fit in best}
     return {
         "best": [_serialize(fit, lead) for fit in best],
         "bigger": [_serialize(fit, lead) for fit in bigger],
         "precise": [
             _serialize(fit, best_by_family[fit.family.name]) for fit in precise
         ],
-        "faster": [_serialize(fit, lead) for fit in faster],
+        "faster": [_serialize(fit, faster_base) for fit in faster],
         "unlock": unlock,
     }
 
@@ -595,7 +655,7 @@ def device_info() -> dict:
 
 
 def parse_build_name(repo_id: str) -> tuple[str, float, bool, bool] | None:
-    """(family, level, fp16, mtp) from `owner/<family>-oQ<level>e[-fp16][-mtp]`."""
+    """(family, level, fp16, mtp) from `owner/<family>-oQ<level>[e][-fp16][-mtp]`."""
     match = _BUILD_NAME.match(repo_id.split("/", 1)[-1])
     if match is None:
         return None
@@ -631,7 +691,8 @@ def active_params(config: dict, total_params: int) -> int:
         ),
         0,
     )
-    width = text.get("moe_intermediate_size")
+    # Some MoE configs (Inkling-2) carry the routed width as intermediate_size.
+    width = text.get("moe_intermediate_size") or text.get("intermediate_size")
     hidden = text.get("hidden_size")
     layers = text.get("num_hidden_layers")
     if not (experts and top_k and width and hidden and layers) or top_k >= experts:
@@ -660,15 +721,23 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
 
     layer_types = text.get("layer_types")
     if not (isinstance(layer_types, list) and len(layer_types) == layers):
-        interval = int(text.get("full_attention_interval") or 0)
-        layer_types = [
-            (
-                "full_attention"
-                if not interval or (i + 1) % interval == 0
-                else "linear_attention"
-            )
-            for i in range(layers)
-        ]
+        local_ids = text.get("local_layer_ids")
+        if isinstance(local_ids, list) and local_ids:
+            local_set = set(local_ids)
+            layer_types = [
+                "sliding_attention" if i in local_set else "full_attention"
+                for i in range(layers)
+            ]
+        else:
+            interval = int(text.get("full_attention_interval") or 0)
+            layer_types = [
+                (
+                    "full_attention"
+                    if not interval or (i + 1) % interval == 0
+                    else "linear_attention"
+                )
+                for i in range(layers)
+            ]
     shared = int(text.get("num_kv_shared_layers") or 0)
     if 0 < shared < layers:
         layer_types = layer_types[: layers - shared]
@@ -685,7 +754,7 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
         return 0, 0
     global_heads = int(text.get("num_global_key_value_heads") or kv_heads)
     global_dim = int(text.get("global_head_dim") or head_dim)
-    window = int(text.get("sliding_window") or 0)
+    window = int(text.get("sliding_window") or text.get("sliding_window_size") or 0)
 
     per_token = 0
     fixed = 0
@@ -757,17 +826,34 @@ def _family_facts(
         facts["table_bytes"] = int(
             (report.get("engram") or {}).get("tensor_bytes") or 0
         )
+        facts["table_params"] = int(
+            (report.get("engram") or {}).get("logical_parameters") or 0
+        )
         facts["total_params"] = int(
             (report.get("remaining_weights") or {}).get("logical_parameters") or 0
         )
     return facts
 
 
-# Facts and per-build table bytes keyed by (repo_id, sha); a re-upload changes the sha.
-_facts_cache: dict[tuple[str, str | None], dict] = {}
-_table_cache: dict[tuple[str, str | None], int] = {}
+# Facts and per-build table bytes keyed by (repo_id, sha); a re-upload changes
+# the sha. A stored None is a permanent (404) read, retried only on a new sha.
+_facts_cache: dict[tuple[str, str | None], dict | None] = {}
+_table_cache: dict[tuple[str, str | None], int | None] = {}
 _catalog: tuple[float, float, list[Family]] | None = None
 _catalog_lock = asyncio.Lock()
+
+
+def _loop_factor(config: dict) -> float:
+    text = _text_config(config)
+    loop = text.get("loop_config")
+    if not isinstance(loop, dict):
+        return 1.0
+    layers = int(text.get("num_hidden_layers") or 0)
+    passes = int(loop.get("num_passes") or 1)
+    core = int(loop.get("core_end") or 0) - int(loop.get("core_start") or 0)
+    if layers <= 0 or passes <= 1 or core <= 0:
+        return 1.0
+    return (layers + (passes - 1) * core) / layers
 
 
 def _assemble_family(
@@ -784,13 +870,17 @@ def _assemble_family(
         return None
     table_bytes = tables[representative.id]
     total = int(facts.get("total_params") or 0)
+    table_params = int(facts.get("table_params") or 0)
     if total <= 0:
         params = _safetensors_parameters(getattr(representative, "safetensors", None))
-        total = sum(int(v) for v in params.values() if isinstance(v, int))
+        listed_total = sum(int(v) for v in params.values() if isinstance(v, int))
         rep_bytes = sizes.get(representative.id, 0)
         if table_bytes and rep_bytes > table_bytes:
-            # Listing totals include the lookup tables; drop their byte share.
-            total = int(total * (1 - table_bytes / rep_bytes))
+            # Listing totals include the lookup tables; keep their count for smarts.
+            total = int(listed_total * (1 - table_bytes / rep_bytes))
+            table_params = listed_total - total
+        else:
+            total = listed_total
     if total <= 0:
         return None
     per_token, fixed = kv_cache_cost(config)
@@ -801,6 +891,9 @@ def _assemble_family(
     )
     if not builds:
         return None
+    max_context = _config_int(
+        config, "max_position_embeddings", 0, maximum=100_000_000
+    ) or _config_int(config, "model_max_length", 32768, maximum=100_000_000)
     return Family(
         name=name,
         model_type=facts["model_type"],
@@ -808,43 +901,115 @@ def _assemble_family(
         active_params=active_params(config, total),
         kv_bytes_per_token=per_token,
         kv_fixed_bytes=fixed,
-        max_context=_config_int(
-            config, "max_position_embeddings", 32768, maximum=100_000_000
-        ),
+        max_context=max_context,
         vision=isinstance(config.get("vision_config"), dict),
         audio=isinstance(config.get("audio_config"), dict),
         downloads=sum(int(getattr(row, "downloads", 0) or 0) for row, _ in rows),
         builds=builds,
+        table_params=table_params,
+        loop_factor=_loop_factor(config),
     )
 
 
-async def _fetch_families(author: str) -> tuple[list[Family], bool]:
-    """List the author's oQ builds and resolve each family. Returns (families, complete)."""
+def _is_retired(rows_: list[tuple[Any, tuple]], now: datetime) -> bool:
+    """Quiet families that have not been touched for a long time are retired."""
+    downloads = sum(int(getattr(row, "downloads", 0) or 0) for row, _ in rows_)
+    if downloads >= _QUIET_DOWNLOADS:
+        return False
+    dates: list[datetime] = []
+    for row, _ in rows_:
+        raw = getattr(row, "last_modified", None) or getattr(row, "lastModified", None)
+        if isinstance(raw, str) and raw:
+            try:
+                raw = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+        if isinstance(raw, datetime):
+            dates.append(raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC))
+    if not dates:
+        # No usable date keeps the family; retire only on positive evidence.
+        return False
+    return now - max(dates) > timedelta(days=_QUIET_RETIRE_DAYS)
+
+
+async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]:
+    """List each author's oQ builds and resolve each family. Returns (families, complete)."""
     api, endpoint = _get_hf_api()
-    rows, _ = await asyncio.wait_for(
-        asyncio.to_thread(
-            _list_models_stale_token_fallback,
-            api,
-            {"author": author, "limit": 1000, "expand": _LIST_EXPAND},
+    results = await asyncio.gather(
+        *(
+            asyncio.wait_for(
+                asyncio.to_thread(
+                    _list_models_stale_token_fallback,
+                    api,
+                    # search keeps the shared mlx-community org within the page limit.
+                    {
+                        "author": author,
+                        "limit": 1000,
+                        "search": "oQ",
+                        "expand": _LIST_EXPAND,
+                    },
+                ),
+                timeout=_HF_API_TIMEOUT,
+            )
+            for author in authors
         ),
-        timeout=_HF_API_TIMEOUT,
+        return_exceptions=True,
     )
-    groups: dict[str, list[tuple[Any, tuple]]] = {}
-    for row in rows:
-        parsed = parse_build_name(row.id)
-        if parsed is None or parsed[1] not in _RETENTION:
+    # One author being down must not sink the recommendations of the others;
+    # a partial catalog refreshes again on the short TTL.
+    listings = []
+    failed = False
+    for author, result in zip(authors, results):
+        if isinstance(result, Exception):
+            failed = True
+            logger.warning("Could not list oQ builds from %s: %s", author, result)
             continue
-        if _EXCLUDED_TAGS & set(getattr(row, "tags", None) or ()):
+        if isinstance(result, BaseException):
+            raise result
+        listings.append(result)
+    if not listings:
+        raise RuntimeError(f"no oQ listing succeeded for {authors}")
+    rows = [row for listing, _ in listings for row in listing]
+    chosen: dict[tuple[str, float, bool, bool], tuple[Any, bool]] = {}
+    for row in rows:
+        if not _safetensors_parameters(getattr(row, "safetensors", None)):
+            continue
+        match = _BUILD_NAME.match(row.id.split("/", 1)[-1])
+        if match is None:
+            continue
+        parsed = (
+            match["family"],
+            float(match["level"]),
+            bool(match["fp16"]),
+            bool(match["mtp"]),
+        )
+        if parsed[1] not in _RETENTION:
+            continue
+        tags = {str(t).lower() for t in (getattr(row, "tags", None) or ())}
+        name_tokens = {p.lower() for p in parsed[0].split("-")}
+        if _EXCLUDED_TAGS & (tags | name_tokens):
             continue
         if getattr(row, "pipeline_tag", None) not in _CHAT_PIPELINES:
             continue
+        refined = bool(match["refined"])
+        prev = chosen.get(parsed)
+        if prev is None or (refined and not prev[1]):
+            chosen[parsed] = (row, refined)
+    groups: dict[str, list[tuple[Any, tuple]]] = {}
+    for parsed, (row, _) in chosen.items():
         groups.setdefault(parsed[0], []).append((row, parsed))
+
+    now = datetime.now(UTC)
+    for name in [n for n, group in groups.items() if _is_retired(group, now)]:
+        del groups[name]
 
     # Separate slots, so slow table reads do not hold back the family configs.
     config_slots = asyncio.Semaphore(_FAMILY_FETCH_CONCURRENCY)
     table_slots = asyncio.Semaphore(_FAMILY_FETCH_CONCURRENCY)
+    transient = False
 
     async def cached(cache: dict, row: Any, read, slots: asyncio.Semaphore) -> Any:
+        nonlocal transient
         key = (row.id, getattr(row, "sha", None))
         if key in cache:
             return cache[key]
@@ -856,6 +1021,16 @@ async def _fetch_families(author: str) -> tuple[list[Family], bool]:
                 )
             except Exception as e:  # noqa: BLE001 - one build must not sink the list
                 logger.warning("Could not read model facts for %s: %s", row.id, e)
+                # A missing file is permanent for this sha; transient errors
+                # stay retryable on the short catalog TTL.
+                if (
+                    isinstance(e, HfHubHTTPError)
+                    and e.response is not None
+                    and e.response.status_code == 404
+                ):
+                    cache[key] = None
+                else:
+                    transient = True
                 return None
         cache[key] = value
         return value
@@ -868,7 +1043,9 @@ async def _fetch_families(author: str) -> tuple[list[Family], bool]:
         # is read, alongside the family config.
         listed = getattr(representative, "config", None) or {}
         table_rows = (
-            [row for row, _ in rows_] if _model_type(listed) == "qwen4_exp" else []
+            [row for row, _ in rows_]
+            if is_qwen4_exp_model_type(_model_type(listed))
+            else []
         )
         facts, *values = await asyncio.gather(
             cached(_facts_cache, representative, _family_facts, config_slots),
@@ -896,24 +1073,24 @@ async def _fetch_families(author: str) -> tuple[list[Family], bool]:
         asyncio.gather(*(resolve(groups[name]) for name in names)),
     )
     families = []
-    complete = True
+    complete = not failed and not transient
     for name, result in zip(names, resolved):
         if result is None:
-            complete = False
             continue
         facts, tables = result
         family = _assemble_family(name, groups[name], facts, sizes, tables)
+        if any(
+            sizes.get(row.id, 0) <= 0 for row, _ in groups[name] if row.id in tables
+        ):
+            complete = False
         if family is None:
-            complete = False
             continue
-        if len(family.builds) < len(groups[name]):
-            complete = False
         families.append(family)
     return families, complete
 
 
 async def load_families(
-    author: str = RECOMMENDATION_AUTHOR,
+    authors: tuple[str, ...] = RECOMMENDATION_AUTHORS,
 ) -> tuple[list[Family], float, bool]:
     """Cached families. Returns (families, fetched_at, stale)."""
     global _catalog
@@ -922,7 +1099,7 @@ async def load_families(
         if _catalog is not None and now < _catalog[1]:
             return _catalog[2], _catalog[0], False
         try:
-            families, complete = await _fetch_families(author)
+            families, complete = await _fetch_families(authors)
         except Exception:
             if _catalog is not None:
                 logger.warning(
@@ -973,7 +1150,7 @@ async def recommendations(memory_settings: Any) -> dict:
             "scenarios": {key: _budget_dict(b) for key, b in scenarios.items()},
         },
         "sections": sections,
-        "author": RECOMMENDATION_AUTHOR,
+        "author": ", ".join(RECOMMENDATION_AUTHORS),
         "fetched_at": fetched_at,
         "stale": stale,
     }
