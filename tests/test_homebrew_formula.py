@@ -70,7 +70,6 @@ class TestFormulaReleaseUpdate:
 
 class TestFormulaService:
     def test_service_runs_as_interactive_process(self, formula):
-        """launchd throttles the CPU of a job without a ProcessType."""
         service_start = formula.index("  service do")
         service_block = formula[service_start : formula.index("\n  end", service_start)]
 
