@@ -1073,6 +1073,10 @@ def _unique_tmp_path(file_path: Path) -> Path:
 
 _TENSOR_ALIASES_METADATA_KEY = "omlx_tensor_aliases"
 
+# Tensors smaller than this never deduplicate: an alias JSON entry plus a
+# V6-format write costs more than these bytes are worth.
+_TENSOR_DEDUP_MIN_BYTES = 128
+
 
 def _deduplicate_tensors_raw(
     tensors_raw: dict[str, tuple[bytes, str, list[int]]],
@@ -1099,6 +1103,11 @@ def _deduplicate_tensors_raw(
     aliases: dict[str, str] = {}
     for name, entry in tensors_raw.items():
         raw, dtype_str, shape = entry
+        # Tiny payloads (None placeholders, int64 markers) never pay for
+        # their alias metadata entry or a V6 format bump — store as-is.
+        if len(raw) < _TENSOR_DEDUP_MIN_BYTES:
+            unique[name] = entry
+            continue
         group = groups.setdefault((dtype_str, tuple(shape)), [])
         canonical = None
         for canon_name, canon_entry in group:
@@ -4042,10 +4051,16 @@ class PagedSSDCacheManager(CacheManager):
             # the hot/pending entries store unique bytes only. Dropped names
             # ride the block's metadata as aliases; V6 lets older builds
             # reject the file as a miss rather than load None tensors.
-            tensors_raw, tensor_aliases = _deduplicate_tensors_raw(tensors_raw)
-            if tensor_aliases:
-                metadata["omlx_cache_format_version"] = _CACHE_FORMAT_VERSION_DEDUP
-                metadata[_TENSOR_ALIASES_METADATA_KEY] = json.dumps(tensor_aliases)
+            # Pooling delta blocks keep their V4 format: aliases recorded
+            # under V4 would be invisible to older V4 readers, so deltas are
+            # never deduplicated.
+            if metadata.get("omlx_cache_format_version") != (
+                POOLING_CACHE_DELTA_FORMAT_VERSION
+            ):
+                tensors_raw, tensor_aliases = _deduplicate_tensors_raw(tensors_raw)
+                if tensor_aliases:
+                    metadata["omlx_cache_format_version"] = _CACHE_FORMAT_VERSION_DEDUP
+                    metadata[_TENSOR_ALIASES_METADATA_KEY] = json.dumps(tensor_aliases)
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +

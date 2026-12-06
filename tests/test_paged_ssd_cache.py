@@ -5197,11 +5197,11 @@ class TestTensorDedup:
         from omlx.cache.paged_ssd_cache import _deduplicate_tensors_raw
 
         tensors_raw = {
-            "layer_0_state_0": (b"\x01" * 64, "BF16", [1, 32]),
-            "layer_1_state_0": (b"\x01" * 64, "BF16", [1, 32]),
-            "layer_2_state_0": (b"\x01" * 64, "BF16", [1, 32]),
-            "layer_0_state_1": (b"\x02" * 64, "BF16", [1, 32]),
-            "layer_1_state_1": (b"\x03" * 64, "BF16", [1, 32]),
+            "layer_0_state_0": (b"\x01" * 256, "BF16", [1, 128]),
+            "layer_1_state_0": (b"\x01" * 256, "BF16", [1, 128]),
+            "layer_2_state_0": (b"\x01" * 256, "BF16", [1, 128]),
+            "layer_0_state_1": (b"\x02" * 256, "BF16", [1, 128]),
+            "layer_1_state_1": (b"\x03" * 256, "BF16", [1, 128]),
             "meta": (b"\x09" * 8, "U8", [8]),
         }
         unique, aliases = _deduplicate_tensors_raw(tensors_raw)
@@ -5216,6 +5216,17 @@ class TestTensorDedup:
             "layer_1_state_0": "layer_0_state_0",
             "layer_2_state_0": "layer_0_state_0",
         }
+
+    def test_deduplicate_skips_tiny_tensors(self):
+        from omlx.cache.paged_ssd_cache import _deduplicate_tensors_raw
+
+        tensors_raw = {
+            "a": (b"\x01" * 64, "BF16", [1, 32]),
+            "b": (b"\x01" * 64, "BF16", [1, 32]),
+        }
+        unique, aliases = _deduplicate_tensors_raw(tensors_raw)
+        assert unique == tensors_raw
+        assert aliases == {}
 
     def test_deduplicate_distinct_tensors_unchanged(self):
         from omlx.cache.paged_ssd_cache import _deduplicate_tensors_raw

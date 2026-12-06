@@ -97,8 +97,8 @@ def _hybrid_cache_data(seq_len, rotating_type="RotatingKVCache"):
     return [
         {
             "state": (
-                mx.ones((1, 2, seq_len, 8)),
-                mx.ones((1, 2, seq_len, 8)),
+                mx.full((1, 2, seq_len, 8), 1.0),
+                mx.full((1, 2, seq_len, 8), 2.0),
             ),
             "cache_type": "KVCache",
             "class_name": "KVCache",
@@ -106,8 +106,8 @@ def _hybrid_cache_data(seq_len, rotating_type="RotatingKVCache"):
         },
         {
             "state": (
-                mx.ones((1, 2, WINDOW, 8)),
-                mx.ones((1, 2, WINDOW, 8)),
+                mx.full((1, 2, WINDOW, 8), 3.0),
+                mx.full((1, 2, WINDOW, 8), 4.0),
             ),
             "cache_type": rotating_type,
             "class_name": rotating_type,
