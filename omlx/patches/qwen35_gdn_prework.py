@@ -77,7 +77,7 @@ _QWEN4_DECODE_QMV = True
 _QWEN4_VERIFY_FUSED = True
 # Rows of a batched one-token decode per step launch, and the widest batch
 # whose projections run per row (bit-identical to each row decoded alone).
-_QWEN4_BATCH_DECODE_MAX_ROWS = 16
+_QWEN4_BATCH_DECODE_MAX_ROWS = 64
 _QWEN4_BATCH_ROW_EXACT_ROWS = 3
 # The verify's rollback records skip the per-step recurrent states (S-1 x 3 MB per
 # layer, written on every verify and read only on a partial accept): a commit
@@ -1648,15 +1648,25 @@ def _qwen4_verify_out_geometry(rows):
 # tile's register envelope at every bit width the kernel serves (at most 16
 # values per lane). Other block sizes keep the pairs above.
 _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3), 7: (8, 1), 8: (4, 2)}
+_QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
+_QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2)}
 
 
 def _qwen4_verify_in_tile(rows):
     return _QWEN4_VERIFY_IN_TILES.get(rows) or _qwen4_verify_in_geometry(rows)
 
 
+def _qwen4_verify_in_tile_8bit(rows):
+    return _QWEN4_VERIFY_IN_TILES_8BIT.get(rows) or _qwen4_verify_in_geometry(rows)
+
+
 def _qwen4_verify_out_tile(rows):
     return _QWEN4_VERIFY_OUT_TILES.get(rows) or _qwen4_verify_out_geometry(rows)
+
+
+def _qwen4_verify_out_tile_8bit(rows):
+    return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
 def _build_qwen4_verify_plan(module):
@@ -1687,6 +1697,8 @@ def _build_qwen4_verify_plan(module):
         if not isinstance(out, nn.QuantizedLinear):
             return None
         weights, scales, biases, _, group_size, bits, mode = fused
+        in_tile = _qwen4_verify_in_tile_8bit if bits == 8 else _qwen4_verify_in_tile
+        out_tile = _qwen4_verify_out_tile_8bit if out.bits == 8 else _qwen4_verify_out_tile
         in_rows = rows_qmv(
             weights,
             scales,
@@ -1695,7 +1707,7 @@ def _build_qwen4_verify_plan(module):
             group_size,
             mode,
             dtype,
-            _qwen4_verify_in_tile,
+            in_tile,
             unrolled=True,
         )
         out_rows = rows_qmv(
@@ -1706,7 +1718,7 @@ def _build_qwen4_verify_plan(module):
             out.group_size,
             out.mode,
             dtype,
-            _qwen4_verify_out_tile,
+            out_tile,
             unrolled=True,
         )
         if in_rows is None or out_rows is None:
@@ -1808,8 +1820,6 @@ def _qwen4_state_after(
 
 
 def _qwen4_batch_decode_state_eligible(module, inputs, cache, dtype) -> bool:
-    """2..16 one-token ``dtype`` rows against canonical per-row conv and
-    recurrent states, outside a speculative transaction."""
     if not (
         isinstance(inputs, mx.array)
         and inputs.ndim == 3

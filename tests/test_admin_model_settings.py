@@ -484,9 +484,10 @@ async def test_reload_setting_on_busy_engine_defers_unload():
 
 
 @pytest.mark.asyncio
-async def test_qwen_ane_prefill_accepts_qwen38_config_type():
+@pytest.mark.parametrize("config_type", ["qwen3_8", "qwen4_exp", "qwen4_moe"])
+async def test_qwen_ane_prefill_accepts_supported_config_types(config_type):
     pool, entry = _failed_pool()
-    entry.config_model_type = "qwen3_8"
+    entry.config_model_type = config_type
     settings = ModelSettings()
 
     await _update_settings(

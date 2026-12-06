@@ -11,7 +11,7 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-from omlx_cuda_helper import oqh  # noqa: E402
+from omlx_cuda_helper import families, oqh  # noqa: E402
 from omlx_cuda_helper.families import qwen4_exp  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp import kernels  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp.attention import Attention  # noqa: E402
@@ -255,3 +255,7 @@ def test_the_oqh_expert_kernel_matches_the_rebuilt_experts(bits, group, limit):
     for got, ref in ((act, want), (y, want_y)):
         got, ref = got.astype(mx.float32), ref.astype(mx.float32)
         assert (mx.linalg.norm(got - ref) / mx.linalg.norm(ref)).item() < 1e-3
+
+
+def test_qwen4_moe_shares_the_qwen4_exp_family():
+    assert families.FAMILIES["qwen4_moe"] == families.FAMILIES["qwen4_exp"]

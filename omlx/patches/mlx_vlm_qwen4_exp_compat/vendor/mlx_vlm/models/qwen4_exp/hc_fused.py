@@ -1067,6 +1067,7 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
 
 _TAILS: dict[tuple[int, int], object] = {}
 _ACTS: dict[int, object] = {}
+_INJ_ACTS: dict[int, object] = {}
 
 
 def _act(hc: int):
@@ -1075,6 +1076,15 @@ def _act(hc: int):
     if fn is None:
         fn = mx.compile(lambda y: nn.silu(y / hc), shapeless=True)
         _ACTS[hc] = fn
+    return fn
+
+
+def _inj_act(hc: int):
+    """Compiled 2 * sigmoid(inj / hc): one launch that rounds like the eager ops."""
+    fn = _INJ_ACTS.get(hc)
+    if fn is None:
+        fn = mx.compile(lambda y: 2 * mx.sigmoid(y / hc), shapeless=True)
+        _INJ_ACTS[hc] = fn
     return fn
 
 
@@ -1108,14 +1118,8 @@ def _nax_available() -> bool:
     return _NAX_AVAILABLE
 
 
-def _nax_prefill_ok(module, rows: int, width: int, inject) -> bool:
-    """Whether the tensor-unit kernels reproduce this call bit for bit.
-
-    They repeat MLX's unsplit NAX quantized matmul, so the up projection must
-    take that kernel in MLX too, every projection must use the tile loop's
-    group size, and the inject partials need the tail kernel's whole-pack
-    thread slices.
-    """
+def _nax_layout_ok(module, width: int, inject) -> bool:
+    """Whether the tensor-unit HC kernels support this module's layout."""
     return (
         not _NAX_DISABLED
         and not _NAX_BROKEN
@@ -1130,13 +1134,37 @@ def _nax_prefill_ok(module, rows: int, width: int, inject) -> bool:
             )
         )
         and module.hidden_size % hc_prefill_nax.UP_COLS == 0
-        and hc_prefill_nax.plain_qmm_nax(rows, width)
         and _nax_available()
     )
 
 
-def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inject):
-    """Three-dispatch prefill on the tensor units; None to use the MLX path."""
+def _nax_prefill_ok(module, rows: int, width: int, inject) -> bool:
+    """Whether the tensor-unit kernels reproduce this prefill call bit for bit.
+
+    They repeat MLX's unsplit NAX quantized matmul, so the up projection must
+    take that kernel in MLX too, every projection must use the tile loop's
+    group size, and the inject partials need the tail kernel's whole-pack
+    thread slices.
+    """
+    return _nax_layout_ok(module, width, inject) and hc_prefill_nax.plain_qmm_nax(
+        rows, width
+    )
+
+
+def _nax_prefill(
+    module,
+    hyper_input,
+    flat,
+    write,
+    rows,
+    hc,
+    hidden,
+    dtype,
+    inject,
+    *,
+    bitwise_validate: bool = True,
+):
+    """Three-dispatch HC forward on the tensor units; None to use the MLX path."""
     global _NAX_BROKEN
     lead = hyper_input.shape[:-1]
     pending = None
@@ -1146,18 +1174,33 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             return None
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
     try:
-        written, normed, inj_part = hc_prefill_nax.norm_inject(
-            module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
-        )
         fused_down = hc_prefill_nax.plain_qmm_nax(rows, module.hc_lowrank)
         if fused_down:
-            act = hc_prefill_nax.down_silu(normed, down, rows, hc)
+            written, inv, inj_part = hc_prefill_nax.norm_inject(
+                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module),
+                inject, inv=True,
+            )
+            residual = flat if written is None else written
+            norm_w = module.hc_norm.weight
+            act = hc_prefill_nax.down_silu(residual, down, rows, hc, inv, norm_w)
+            mixed, injection = hc_prefill_nax.up_tail(
+                act, up, residual, inj_part, rows, hc, hidden, inv, norm_w
+            )
         else:
-            # MLX splits K for this few row tiles: keep its kernel.
-            act = nn.silu(down(normed) / hc)
-        mixed, injection = hc_prefill_nax.up_tail(
-            act, up, normed, inj_part, rows, hc, hidden
-        )
+            written, normed, inj_part = hc_prefill_nax.norm_inject(
+                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
+            )
+            if bitwise_validate:
+                # MLX splits K for this few row tiles: keep its kernel.
+                act = nn.silu(down(normed) / hc)
+            else:
+                down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
+                    rows, module.hc_lowrank
+                )
+                act = _act(hc)(down_out)
+            mixed, injection = hc_prefill_nax.up_tail(
+                act, up, normed, inj_part, rows, hc, hidden
+            )
         passthrough = (
             hyper_input if written is None else written.reshape(hyper_input.shape)
         )
@@ -1167,7 +1210,7 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             injection.reshape(*lead, hc),
         )
         signature = (
-            "prefill_nax",
+            "prefill_nax" if bitwise_validate else "verify_nax",
             dtype,
             hc,
             hidden,
@@ -1179,22 +1222,25 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             fused_down,
         )
         if signature not in _VALIDATED:
-            # The kernels repeat MLX's quantized matmul arithmetic: check the
-            # first call of each specialization against the MLX path bit for
-            # bit (an MLX with a different qmm would fail here) and keep the
-            # MLX path for good if they differ.
-            reference = prefill_forward(module, hyper_input, write, nax=False)
-            mx.eval(out, reference)
-            if not all(
-                mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
-                for a, b in zip(out, reference)
-            ):
-                _NAX_BROKEN = True
-                logger.warning(
-                    "Qwen4 tensor-unit hyper-connection prefill kernels differ "
-                    "from this MLX's quantized matmul; using the MLX matmul path"
-                )
-                return reference
+            if bitwise_validate:
+                # The kernels repeat MLX's quantized matmul arithmetic: check
+                # the first call of each specialization against the MLX path
+                # bit for bit (an MLX with a different qmm would fail here)
+                # and keep the MLX path for good if they differ.
+                reference = prefill_forward(module, hyper_input, write, nax=False)
+                mx.eval(out, reference)
+                if not all(
+                    mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+                    for a, b in zip(out, reference)
+                ):
+                    _NAX_BROKEN = True
+                    logger.warning(
+                        "Qwen4 tensor-unit hyper-connection prefill kernels differ "
+                        "from this MLX's quantized matmul; using the MLX matmul path"
+                    )
+                    return reference
+            else:
+                mx.eval(out)
             _VALIDATED.add(signature)
     except Exception as exc:  # noqa: BLE001 - optional native path
         _NAX_BROKEN = True
@@ -1205,6 +1251,37 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
         )
         return None
     return out
+
+
+def verify_forward(module, hyper_input, write=None):
+    """Fused hyper-connection forward for armed non-row-exact verify (> MAX_ROWS).
+
+    On M5 NAX hosts, runs norm_inject, the split-K/verify down projection, and
+    NAX up_tail (128+ column tiles saturating the GPU, avoiding the 4-tile
+    down_silu occupancy cliff at <= 64 rows). Elsewhere falls back to the
+    4-dispatch MLX prefill path (fused write-norm and tail+inject).
+    """
+    hc, hidden = module.hc_count, module.hidden_size
+    width = hc * hidden
+    rows = _rows_of(hyper_input)
+    inject = module.block_inject_weight if "block_inject_weight" in module else None
+    if _nax_layout_ok(module, width, inject):
+        flat = hyper_input.reshape(rows, width)
+        fused = _nax_prefill(
+            module,
+            hyper_input,
+            flat,
+            write,
+            rows,
+            hc,
+            hidden,
+            hyper_input.dtype,
+            inject,
+            bitwise_validate=False,
+        )
+        if fused is not None:
+            return fused
+    return prefill_forward(module, hyper_input, write, nax=False)
 
 
 def prefill_forward(module, hyper_input, write=None, nax=True):
@@ -1495,10 +1572,276 @@ def dense_compatible(module, hyper_input: mx.array) -> bool:
     )
 
 
-def dense_forward(module, hyper_input, write=None, target_verify=False):
+_DENSE_V2_MAX_ROWS = MAX_ROWS
+_DENSE_UP_HPS = 2
+
+# Exact MLX 0.32 Sigmoid in T (verified across all 65,536 bf16 and fp16 values).
+_DENSE_V2_HEADER = r"""
+inline half omlx_hc_sigmoid(half x) {
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+    return (x < 0) ? y : 1 - y;
+}
+
+inline bfloat omlx_hc_sigmoid(bfloat x) {
+    const float g = float(x);
+    const bfloat e = bfloat(1.0f + float(bfloat(metal::precise::exp(metal::abs(g)))));
+    const bfloat sy = bfloat(metal::precise::divide(1.0f, float(e)));
+    return g < 0.0f ? sy : bfloat(1.0f - float(sy));
+}
+"""
+
+# Dense BF16/FP16 down/inject + activation (MLX gemv_t BN=8, K >= 16*R,
+# K % 1024 == 0) and up + stream mix (MLX gemv_t BN=1 + _tail), bit-identical
+# to canonical dense_forward across 1..16 decode/verify rows.
+# Threadgroup (y=row, z=g) keeps consecutive verify rows on the same weight
+# rows back to back for L1/L2 reuse without templating M or dividing gy.
+_DENSE_DOWN_SOURCE = r"""
+    const int row = int(threadgroup_position_in_grid.y);
+    const int g = int(threadgroup_position_in_grid.z);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr int NDG = R / RPS;
+    constexpr int MAXR = RPS > HC ? RPS : HC;
+    static_assert(K % 1024 == 0 && R % RPS == 0 && MAXR <= 32, "dense HC down geometry");
+    threadgroup float tgp_res[8 * MAXR];
+    const bool is_down = g < NDG;
+    if (!is_down && INJ == 0) return;
+    const int out_row = g * RPS;
+    const device T* xrow = xn + (size_t)row * K;
+    const device T* wbase = is_down ? (down_w + (size_t)out_row * K) : inject_w;
+    const int nrows = is_down ? RPS : HC;
+    float res[MAXR];
+    for (int r = 0; r < MAXR; ++r) res[r] = 0.0f;
+    for (int i = 0; i < K / 1024; ++i) {
+        const int bn = i * 1024 + (int(sg) * 32 + int(lane)) * 4;
+        float vc[4];
+        for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(xrow[bn + tn]);
+        for (int r = 0; r < nrows; ++r) {
+            const device T* wl = wbase + (size_t)r * K + bn;
+            T inter[4];
+            for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+            for (int tn = 0; tn < 4; ++tn) res[r] += inter[tn] * vc[tn];
+        }
+    }
+    for (int r = 0; r < nrows; ++r) {
+        for (ushort sn = 16; sn >= 1; sn >>= 1) {
+            res[r] += simd_shuffle_down(res[r], sn);
+        }
+    }
+    if (lane == 0) {
+        for (int r = 0; r < nrows; ++r) tgp_res[sg * MAXR + r] = res[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && int(lane) < nrows) {
+        const int r = int(lane);
+        float total = tgp_res[r];
+        for (int sgn = 1; sgn < 8; ++sgn) total += tgp_res[sgn * MAXR + r];
+        const T d = static_cast<T>(total);
+        const T q = static_cast<T>(float(d) / float(HC));
+        if (is_down) {
+            act[(size_t)row * R + out_row + r] = q * omlx_hc_sigmoid(q);
+        } else {
+            inj[(size_t)row * HC + r] = static_cast<T>(2.0f * float(omlx_hc_sigmoid(q)));
+        }
+    }
+"""
+
+_DENSE_U2_SOURCE = r"""
+    constexpr int NSG = 4;
+    const int row = int(threadgroup_position_in_grid.y);
+    const int hb = int(threadgroup_position_in_grid.z);
+    const uint t = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup T acts[R];
+    const device T* act_row = act + (size_t)row * R;
+    for (int i = int(t); i < R; i += NSG * 32) {
+        acts[i] = act_row[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int h0 = (hb * NSG + int(sg)) * HPS;
+    float acc[HPS][HC];
+    for (int j = 0; j < HPS; ++j) {
+        for (int s = 0; s < HC; ++s) acc[j][s] = 0.0f;
+    }
+    for (int i = 0; i < R / 128; ++i) {
+        const int bn = i * 128 + int(lane) * 4;
+        float vc[4];
+        for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(acts[bn + tn]);
+        for (int j = 0; j < HPS; ++j) {
+            const int h = h0 + j;
+            for (int s = 0; s < HC; ++s) {
+                const device T* wl = up_w + ((size_t)s * H + h) * R + bn;
+                T inter[4];
+                for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+                for (int tn = 0; tn < 4; ++tn) acc[j][s] += inter[tn] * vc[tn];
+            }
+        }
+    }
+    if (R % 128 != 0) {
+        const int bn = (R / 128) * 128 + int(lane) * 4;
+        if (bn < R) {
+            float vc[4];
+            for (int tn = 0; tn < 4; ++tn) vc[tn] = static_cast<float>(acts[bn + tn]);
+            for (int j = 0; j < HPS; ++j) {
+                const int h = h0 + j;
+                for (int s = 0; s < HC; ++s) {
+                    const device T* wl = up_w + ((size_t)s * H + h) * R + bn;
+                    T inter[4];
+                    for (int tn = 0; tn < 4; ++tn) inter[tn] = wl[tn];
+                    for (int tn = 0; tn < 4; ++tn) acc[j][s] += inter[tn] * vc[tn];
+                }
+            }
+        }
+    }
+    for (int j = 0; j < HPS; ++j) {
+        for (int s = 0; s < HC; ++s) {
+            for (ushort sn = 16; sn >= 1; sn >>= 1) {
+                acc[j][s] += simd_shuffle_down(acc[j][s], sn);
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int j = 0; j < HPS; ++j) {
+            const int h = h0 + j;
+            const device T* xnr = xn + (size_t)row * K + h;
+            T mix_acc = T(0.0f);
+            for (int s = 0; s < HC; ++s) {
+                const T g = omlx_hc_sigmoid(static_cast<T>(acc[j][s]));
+                const T p = T(float(g) * float(xnr[(size_t)s * H]));
+                mix_acc = (s == 0) ? p : T(float(mix_acc) + float(p));
+            }
+            mixed[(size_t)row * H + h] = T(float(mix_acc) * (1.0f / float(HC)));
+        }
+    }
+"""
+
+
+_DENSE_DOWN_RPS = 4
+
+
+def _dense_decode_v2(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
+    width = hc * hidden
+    return (
+        _DECODE_V2
+        and 1 <= rows <= _DENSE_V2_MAX_ROWS
+        and hc == 4
+        and width % 1024 == 0
+        and width >= 16 * lowrank
+        and lowrank % _DENSE_DOWN_RPS == 0
+        and 64 < lowrank < 16 * width
+        and lowrank % 4 == 0
+        and lowrank * 2 <= _TG_MEMORY_BYTES
+        and hidden % (4 * _DENSE_UP_HPS) == 0
+    )
+
+
+def _kernel_dense_down(normed, rows, hc, hidden, lowrank, dtype, down, inject):
+    width = hc * hidden
+    ndg = lowrank // _DENSE_DOWN_RPS
+    inj_w = inject["weight"] if inject is not None else down["weight"]
+    return _kernel(
+        "omlx_qwen4_hc_dense_decode_down",
+        ["xn", "down_w", "inject_w"],
+        ["act", "inj"],
+        _DENSE_DOWN_SOURCE,
+        header=_DENSE_V2_HEADER,
+    )(
+        inputs=[normed, down["weight"], inj_w],
+        template=[
+            ("T", dtype),
+            ("K", width),
+            ("R", lowrank),
+            ("HC", hc),
+            ("INJ", 1 if inject is not None else 0),
+            ("RPS", _DENSE_DOWN_RPS),
+        ],
+        grid=(256, rows, ndg + int(inject is not None)),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, lowrank), (rows, hc)],
+        output_dtypes=[dtype, dtype],
+    )
+
+
+def _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up):
+    return _kernel(
+        "omlx_qwen4_hc_dense_decode_up",
+        ["xn", "act", "up_w"],
+        ["mixed"],
+        _DENSE_U2_SOURCE,
+        header=_DENSE_V2_HEADER,
+    )(
+        inputs=[normed, act, up["weight"]],
+        template=[
+            ("T", dtype),
+            ("K", hc * hidden),
+            ("H", hidden),
+            ("R", lowrank),
+            ("HC", hc),
+            ("HPS", _DENSE_UP_HPS),
+        ],
+        grid=(128, rows, hidden // (4 * _DENSE_UP_HPS)),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )[0]
+
+
+def _nax_dense_prefill_ok(rows: int, hc: int, hidden: int, lowrank: int) -> bool:
+    return (
+        not _NAX_DISABLED
+        and not _NAX_BROKEN
+        and hc == 4
+        and hidden % hc_prefill_nax.UP_COLS == 0
+        and lowrank % 32 == 0
+        and hc_prefill_nax.plain_qmm_nax(rows, hc * hidden)
+        and _nax_available()
+    )
+
+
+def _nax_dense_up_tail(mix, up, normed, rows: int, hc: int, hidden: int):
+    global _NAX_BROKEN
+    dtype = mix.dtype
+    lowrank = mix.shape[-1]
+    width = hc * hidden
+    try:
+        mixed = hc_prefill_nax.up_tail_dense(
+            mix.reshape(rows, lowrank),
+            up,
+            normed.reshape(rows, width),
+            rows,
+            hc,
+            hidden,
+        ).reshape(*mix.shape[:-1], hidden)
+        signature = ("dense_prefill_nax", dtype, hc, hidden, lowrank)
+        if signature not in _VALIDATED:
+            reference = _tail(hc, hidden)(up(mix), normed)
+            mx.eval(mixed, reference)
+            if not mx.array_equal(
+                mixed.view(mx.uint16), reference.view(mx.uint16)
+            ).item():
+                _NAX_BROKEN = True
+                logger.warning(
+                    "Qwen4 tensor-unit dense hyper-connection prefill kernel "
+                    "differs from this MLX's matmul; using the MLX matmul path"
+                )
+                return reference
+            _VALIDATED.add(signature)
+        return mixed
+    except Exception as exc:
+        _NAX_BROKEN = True
+        logger.warning(
+            "Qwen4 tensor-unit dense hyper-connection prefill kernel failed; "
+            "using the MLX matmul path: %s",
+            exc,
+        )
+        return None
+
+
+def dense_forward(module, hyper_input, write=None, target_verify=False, nax=True):
     global _FAILURE_LOGGED
     try:
-        hc, hidden = module.hc_count, module.hidden_size
+        hc, hidden, lowrank = module.hc_count, module.hidden_size, module.hc_lowrank
         width = hc * hidden
         dtype = hyper_input.dtype
         rows = _rows_of(hyper_input)
@@ -1514,29 +1857,56 @@ def dense_forward(module, hyper_input, write=None, target_verify=False):
                 module, flat, *operands, rows, hc, hidden, dtype, precise=True
             )
             hyper_input = written.reshape(hyper_input.shape)
-        normed = normed.reshape(hyper_input.shape)
         down, up = module.input_mix_weight_down, module.input_mix_weight_up
+        if (rows == 1 or target_verify) and _dense_decode_v2(
+            rows, hc, hidden, lowrank
+        ):
+            act, inj = _kernel_dense_down(
+                normed, rows, hc, hidden, lowrank, dtype, down, inject
+            )
+            mixed = _kernel_dense_up_mix(normed, act, rows, hc, hidden, lowrank, dtype, up)
+            signature = (
+                "dense_v2",
+                dtype,
+                hc,
+                hidden,
+                lowrank,
+                inject is not None,
+            )
+            if signature not in _VALIDATED:
+                mx.eval(mixed) if inject is None else mx.eval(mixed, inj)
+                _VALIDATED.add(signature)
+            lead = hyper_input.shape[:-1]
+            mixed = mixed.reshape(*lead, hidden)
+            if inject is None:
+                return mixed if write is None else (mixed, hyper_input)
+            return mixed, hyper_input, inj.reshape(*lead, hc)
+        normed = normed.reshape(hyper_input.shape)
         if target_verify:
             down_out = _target_verify_linear(down, normed)
             mix = _act(hc)(down_out)
             up_out = _target_verify_linear(up, mix)
             inj_out = None if inject is None else _target_verify_linear(inject, normed)
-        elif inject is not None:
-            combined_w, (d_rows,) = stacked_weights(
-                (down, inject), "_omlx_hc_dense_down_inject"
-            )
-            combined = mx.matmul(normed, combined_w.swapaxes(-1, -2))
-            mix = _act(hc)(combined[..., :d_rows])
-            up_out = up(mix)
-            inj_out = combined[..., d_rows:]
+            mixed = _tail(hc, hidden)(up_out, normed)
         else:
-            mix = _act(hc)(down(normed))
-            up_out = up(mix)
-            inj_out = None
-        mixed = _tail(hc, hidden)(up_out, normed)
+            if inject is not None:
+                combined_w, (d_rows,) = stacked_weights(
+                    (down, inject), "_omlx_hc_dense_down_inject"
+                )
+                combined = mx.matmul(normed, combined_w.swapaxes(-1, -2))
+                mix = _act(hc)(combined[..., :d_rows])
+                inj_out = combined[..., d_rows:]
+            else:
+                mix = _act(hc)(down(normed))
+                inj_out = None
+            mixed = None
+            if nax and _nax_dense_prefill_ok(rows, hc, hidden, lowrank):
+                mixed = _nax_dense_up_tail(mix, up, normed, rows, hc, hidden)
+            if mixed is None:
+                mixed = _tail(hc, hidden)(up(mix), normed)
         if inj_out is None:
             return mixed if write is None else (mixed, hyper_input)
-        injection = 2 * mx.sigmoid(inj_out / hc)
+        injection = _inj_act(hc)(inj_out)
         return mixed, hyper_input, injection
     except Exception as exc:  # noqa: BLE001
         if not _FAILURE_LOGGED:
@@ -1558,5 +1928,6 @@ __all__ = [
     "fused_forward",
     "prefill_compatible",
     "prefill_forward",
+    "verify_forward",
     "write_enabled",
 ]

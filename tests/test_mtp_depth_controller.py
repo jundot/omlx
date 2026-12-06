@@ -13,8 +13,12 @@ duty bound on heavy models.
 
 import math
 import random
+from types import SimpleNamespace
+
+import numpy as np
 
 from omlx.patches.mlx_lm_mtp.batch_generator import _DepthController
+from omlx.speculative.dflash.depth import AcceptanceRates, DepthStats, DraftDepthController
 
 
 def _simulate(controller, cycles, p_by_depth, ms_by_depth, seed=0):
@@ -552,3 +556,72 @@ def test_seed_revalidation_waits_for_a_valid_timing_sample():
     assert c.t[2] == 15.0
     assert c.t_age[2] == 0.0
     assert c.cur == 1
+
+
+def _note_block(controller, k, accepted, tokens, emitted):
+    controller.note_block(
+        SimpleNamespace(block_drafts=np.array(tokens)), k, accepted, emitted
+    )
+
+
+def test_draft_depth_explores_after_settling_and_reprices_a_slow_sample():
+    stats = DepthStats(3)
+    stats.acceptance = AcceptanceRates(3, (0.38,), (0.38,))
+    first = DraftDepthController(stats, 3)
+    ms = {0: 9.0, 1: 9.5, 2: 10.8, 3: 12.2}
+    for _ in range(80):
+        first.observe(first.cur, 0, ms[first.cur])
+    table = stats.table(0)
+    assert table.samples[0] >= 2 and table.samples[1] >= 2
+    table.clean[1] = 1.4 * table.costs[2]
+    later = DraftDepthController(stats, 3)
+    later.observe(later.cur, 0, ms[later.cur])
+    assert later.cur == 2
+    for _ in range(800):
+        later.observe(later.cur, 0, ms[later.cur])
+    assert table.costs[1] < table.costs[2]
+
+
+def test_full_block_deepens_the_next_verify_and_labels_its_unverified_row():
+    stats = DepthStats(4)
+    stats.table(0).clean.update({0: 0.8, 1: 1.0, 2: 1.25, 3: 1.5, 4: 1.75})
+    stats.acceptance = AcceptanceRates(4, (0.6, 0.69), (0.88,))
+    c = DraftDepthController(stats, 4)
+    _note_block(c, 1, 1, [5, 6, 7], emitted=6)
+    assert c.after_full and sum(map(len, c.rates._labels.values())) == 2
+    c.observe(1, 1, 10.0)
+    assert c.cur == 4
+    _note_block(c, 4, 0, [5, 6, 7, 8, 9], emitted=3)
+    c.observe(4, 0, 17.5)
+    assert not c.after_full and c.cur == 2
+
+
+def test_probe_past_the_drafted_rows_runs_until_a_steady_sample():
+    stats = DepthStats(6)
+    stats.acceptance = AcceptanceRates(6, (0.6,), (0.97,))
+    table = stats.table(0)
+    for d in range(7):
+        table.clean[d] = 7.0 + 0.2 * d
+        table.samples[d] = 1 if d == 4 else 5
+        table.measured_at[d] = 0.0
+    c = DraftDepthController(stats, 6)
+    c.after_full = True
+    c.cur = c._best()
+    c._last_used = 2
+    assert c.cur == 6 and c._probe_plan() == [4, 4, 4]
+
+
+def test_draft_depth_checks_shared_costs_before_parking():
+    stats = DepthStats(3)
+    stats.acceptance = AcceptanceRates(3, (0.7,), (0.7,))
+    table = stats.table(0)
+    for d, ms in {0: 9.0, 1: 30.0, 2: 33.0, 3: 36.0}.items():
+        table.clean[d] = ms
+        table.samples[d] = 20
+        table.counts[(d, False)] = 20
+        table.measured_at[d] = 0.0
+    c = DraftDepthController(stats, 3)
+    ms = {0: 9.0, 1: 10.0, 2: 11.0, 3: 12.0}
+    for _ in range(c.SETTLE_CYCLES):
+        c.observe(c.cur, 1, ms[c.cur])
+    assert c._warmup and not c.should_exit()
