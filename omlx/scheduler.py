@@ -75,6 +75,7 @@ from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
 )
+from .patches.mlx_lm_decode_commit import apply_decode_commit_patch
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
@@ -932,6 +933,11 @@ def _omlx_advance_grammar_rows(self) -> None:
         proc.sync(self._token_context[e].tokens)
         proc.accept_token(sampled[e])
 
+
+# Install the deferred-logprob step *before* the grammar/mRoPE wrapper below
+# captures ``GenerationBatch._step``, so the wrapper's saved original is this
+# step and grammar advancement still runs around it.
+apply_decode_commit_patch()
 
 _original_generation_batch_step = GenerationBatch._step
 
