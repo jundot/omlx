@@ -1150,7 +1150,9 @@ class TestPagedSSDCacheManagerWithMLX:
         )
 
         block_hash = b"test_format_version_save"
-        cache_data = [(mx.zeros((1, 8, 32, 64)), mx.zeros((1, 8, 32, 64)))]
+        cache_data = [
+            (mx.zeros((1, 8, 32, 64)), mx.full((1, 8, 32, 64), 1.5))
+        ]
         assert manager.save_block(block_hash, cache_data, 32) is True
 
         # Wait for the background writer to flush the file to disk.
@@ -2995,10 +2997,10 @@ class TestPreloadMatchedBlocks:
             block_hash = f"preload_test_block_{i:04d}".encode()
             cache_data = [
                 (
-                    mx.zeros((1, 4, 64, 64)),
-                    mx.zeros((1, 4, 64, 64)),
+                    mx.full((1, 4, 64, 64), float(i * 100 + j)),
+                    mx.full((1, 4, 64, 64), float(i * 100 + j + 50)),
                 )
-                for _ in range(layers)
+                for j in range(layers)
             ]
             manager.save_block(
                 block_hash=block_hash,
@@ -4004,8 +4006,11 @@ class TestInlineLRUUnlinks:
 
     def _save_block(self, mgr, mx, block_hash, num_layers=2):
         cache_data = [
-            (mx.zeros((1, 2, 16, 16)), mx.zeros((1, 2, 16, 16)))
-            for _ in range(num_layers)
+            (
+                mx.full((1, 2, 16, 16), float(j * 2 + 1)),
+                mx.full((1, 2, 16, 16), float(j * 2 + 2)),
+            )
+            for j in range(num_layers)
         ]
         return mgr.save_block(
             block_hash=block_hash,
@@ -5183,3 +5188,150 @@ class TestManagersShareOneDirectory:
         c = self._open(tmp_path, "a", 1 << 30)
         assert c._tracked_ssd_size() == 0
         c.close()
+
+
+class TestTensorDedup:
+    """Cross-layer identical-tensor dedup (V6 blocks)."""
+
+    def test_deduplicate_collapses_identical_bytes(self):
+        from omlx.cache.paged_ssd_cache import _deduplicate_tensors_raw
+
+        tensors_raw = {
+            "layer_0_state_0": (b"\x01" * 64, "BF16", [1, 32]),
+            "layer_1_state_0": (b"\x01" * 64, "BF16", [1, 32]),
+            "layer_2_state_0": (b"\x01" * 64, "BF16", [1, 32]),
+            "layer_0_state_1": (b"\x02" * 64, "BF16", [1, 32]),
+            "layer_1_state_1": (b"\x03" * 64, "BF16", [1, 32]),
+            "meta": (b"\x09" * 8, "U8", [8]),
+        }
+        unique, aliases = _deduplicate_tensors_raw(tensors_raw)
+
+        assert set(unique) == {
+            "layer_0_state_0",
+            "layer_0_state_1",
+            "layer_1_state_1",
+            "meta",
+        }
+        assert aliases == {
+            "layer_1_state_0": "layer_0_state_0",
+            "layer_2_state_0": "layer_0_state_0",
+        }
+
+    def test_deduplicate_distinct_tensors_unchanged(self):
+        from omlx.cache.paged_ssd_cache import _deduplicate_tensors_raw
+
+        tensors_raw = {
+            "a": (b"\x01" * 64, "BF16", [1, 32]),
+            "b": (b"\x02" * 64, "BF16", [1, 32]),
+            "c": (b"\x01" * 32, "F16", [2, 8]),
+        }
+        unique, aliases = _deduplicate_tensors_raw(tensors_raw)
+        assert unique == tensors_raw
+        assert aliases == {}
+
+    def test_expand_aliased_entries_resolves_and_shares(self):
+        from omlx.cache.paged_ssd_cache import _expand_aliased_entries
+
+        canon = object()
+        entries = {"layer_0_state_0": canon, "layer_0_state_1": object()}
+        metadata = {
+            "omlx_tensor_aliases": json.dumps(
+                {
+                    "layer_1_state_0": "layer_0_state_0",
+                    "layer_2_state_0": "missing_canonical",
+                }
+            )
+        }
+        expanded = _expand_aliased_entries(entries, metadata)
+
+        assert expanded is not entries
+        assert entries.keys() == {"layer_0_state_0", "layer_0_state_1"}
+        assert expanded["layer_1_state_0"] is canon
+        assert "layer_2_state_0" not in expanded
+
+    def test_expand_aliased_entries_no_aliases_returns_input(self):
+        from omlx.cache.paged_ssd_cache import _expand_aliased_entries
+
+        entries = {"a": object()}
+        assert _expand_aliased_entries(entries, {}) is entries
+        assert _expand_aliased_entries(entries, None) is entries
+
+    def test_save_and_load_deduped_block(self, tmp_path: Path):
+        mx = pytest.importorskip("mlx.core")
+        from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache",
+            max_size_bytes=1024**3,
+            hot_cache_max_bytes=0,
+        )
+        block_hash = b"test_dedup_block_hash"
+        keys = mx.ones((1, 8, 64, 64))
+        values = mx.full((1, 8, 64, 64), 2.0)
+        # Looped-model shape: every layer references the same tensors.
+        cache_data = [(keys, values) for _ in range(4)]
+
+        try:
+            assert manager.save_block(
+                block_hash=block_hash,
+                cache_data=cache_data,
+                token_count=64,
+                model_name="test-model",
+                layer_cache_types=["KVCache"] * 4,
+            )
+            assert manager.wait_for_pending_writes(10)
+
+            file_path = manager._get_file_path(block_hash)
+            arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+
+            # Eight stored names collapse to two unique payloads.
+            assert len(arrays) == 2
+            assert file_metadata["omlx_cache_format_version"] == "6"
+            aliases = json.loads(file_metadata["omlx_tensor_aliases"])
+            assert len(aliases) == 6
+            assert aliases["layer_1_state_0"] == "layer_0_state_0"
+
+            loaded = manager.load_block(block_hash)
+            assert loaded is not None
+            assert len(loaded) == 4
+            for k, v in loaded:
+                assert mx.all(k == 1.0).item()
+                assert mx.all(v == 2.0).item()
+            # Aliased layers share the same restored array instance.
+            assert loaded[0][0] is loaded[2][0]
+        finally:
+            manager.close()
+
+    def test_unaliased_block_keeps_base_version(self, tmp_path: Path):
+        mx = pytest.importorskip("mlx.core")
+        from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd_cache",
+            max_size_bytes=1024**3,
+            hot_cache_max_bytes=0,
+        )
+        block_hash = b"test_nodedup_block_hsh"
+        cache_data = [
+            (mx.full((1, 8, 64, 64), i), mx.full((1, 8, 64, 64), i + 10))
+            for i in range(4)
+        ]
+
+        try:
+            assert manager.save_block(
+                block_hash=block_hash,
+                cache_data=cache_data,
+                token_count=64,
+                model_name="test-model",
+                layer_cache_types=["KVCache"] * 4,
+            )
+            assert manager.wait_for_pending_writes(10)
+
+            file_path = manager._get_file_path(block_hash)
+            arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+
+            assert len(arrays) == 8
+            assert file_metadata["omlx_cache_format_version"] == "3"
+            assert "omlx_tensor_aliases" not in file_metadata
+        finally:
+            manager.close()

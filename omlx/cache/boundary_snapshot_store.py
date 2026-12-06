@@ -33,11 +33,14 @@ from typing import Any
 from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .paged_ssd_cache import (
     HAS_MLX,
+    _deduplicate_tensors_raw,
     _encode_shape,
+    _expand_aliased_entries,
     _extract_tensor_bytes,
     _fsync_parent_dir,
     _has_zero_dim,
     _restore_tensor_from_bytes,
+    _TENSOR_ALIASES_METADATA_KEY,
     _unique_tmp_path,
     _write_safetensors_no_mx,
 )
@@ -53,6 +56,13 @@ _MAX_PENDING_WRITES = 128
 _DEFAULT_PENDING_MAX_BYTES = 512 * 1024 * 1024
 _PENDING_RESERVATION_TIMEOUT_S = 2.0
 _GDN_SIDECAR_FORMAT_VERSION = "2"
+# V3 marks a sidecar whose identical cross-layer tensors were stored once
+# with an ``omlx_tensor_aliases`` map. Only emitted when an alias exists;
+# older builds reject "3" as a miss instead of loading None tensors.
+_GDN_SIDECAR_FORMAT_VERSION_DEDUP = "3"
+_GDN_SIDECAR_READABLE_FORMAT_VERSIONS = frozenset(
+    {"1", _GDN_SIDECAR_FORMAT_VERSION, _GDN_SIDECAR_FORMAT_VERSION_DEDUP}
+)
 _GDN_STATE_DTYPES = frozenset(
     {"fp32", "bf16", "int8", "rht_int8", "rht_int16"}
 )
@@ -1340,13 +1350,25 @@ class BoundarySnapshotSSDStore:
         for name, arr in arrays.items():
             tensors_raw[name] = _extract_tensor_bytes(arr)
 
+        # Collapse byte-identical cross-layer tensors (looped recurrent
+        # state, identical per-layer constants) to unique bytes; dropped
+        # names ride the sidecar metadata as aliases. V3 marks aliased
+        # files so older builds miss cleanly instead of loading Nones.
+        tensors_raw, tensor_aliases = _deduplicate_tensors_raw(tensors_raw)
+
         metadata = {
             "request_id": request_id,
             "token_count": str(token_count),
             "num_layers": str(len(extracted)),
             "layer_info": json.dumps(layer_info),
-            "gdn_sidecar_format_version": _GDN_SIDECAR_FORMAT_VERSION,
+            "gdn_sidecar_format_version": (
+                _GDN_SIDECAR_FORMAT_VERSION_DEDUP
+                if tensor_aliases
+                else _GDN_SIDECAR_FORMAT_VERSION
+            ),
         }
+        if tensor_aliases:
+            metadata[_TENSOR_ALIASES_METADATA_KEY] = json.dumps(tensor_aliases)
 
         return tensors_raw, metadata
 
@@ -1735,8 +1757,11 @@ class BoundarySnapshotSSDStore:
             layer_info = json.loads(metadata["layer_info"])
         except (KeyError, ValueError, json.JSONDecodeError):
             return None
-        if metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2"}:
+        if metadata.get("gdn_sidecar_format_version", "1") not in _GDN_SIDECAR_READABLE_FORMAT_VERSIONS:
             return None
+        # V3: dropped duplicates resolve through the alias map to shared
+        # canonical byte tuples (no extra decode, no extra memory).
+        tensors_raw = _expand_aliased_entries(tensors_raw, metadata)
 
         result: list[dict[str, Any]] = []
         for i in range(num_layers):
@@ -1901,8 +1926,10 @@ class BoundarySnapshotSSDStore:
             layer_info = json.loads(metadata["layer_info"])
         except (KeyError, ValueError, json.JSONDecodeError):
             return None
-        if metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2"}:
+        if metadata.get("gdn_sidecar_format_version", "1") not in _GDN_SIDECAR_READABLE_FORMAT_VERSIONS:
             return None
+        # V3: aliased names resolve to the same loaded mx.array instance.
+        arrays = _expand_aliased_entries(arrays, metadata)
 
         result: list[dict[str, Any]] = []
         for i in range(num_layers):

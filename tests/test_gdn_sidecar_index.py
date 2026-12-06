@@ -560,7 +560,7 @@ def test_split_save_writes_format_five_and_payload_layout_metadata(tmp_path):
     try:
         assert manager.save_block(
             block_hash,
-            [(mx.zeros((1, 1)), mx.zeros((1, 1)))],
+            [(mx.zeros((1, 1)), mx.ones((1, 1)))],
             token_count=1,
             model_name="model",
             layer_cache_types=["KVCache"],
