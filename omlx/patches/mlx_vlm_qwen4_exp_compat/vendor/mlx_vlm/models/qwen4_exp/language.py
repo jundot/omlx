@@ -33,6 +33,7 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
+from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
@@ -58,10 +59,6 @@ from .qsa_fast import (
     decode_block_selection_mask,
     masked_decode_sdpa,
     pool_completed_index_keys,
-)
-from omlx.patches.qwen35_verify_qmm import (
-    _is_armed as is_verify_armed,
-    is_row_exact_armed,
 )
 from . import attn_fused, hc_fused
 
@@ -3080,7 +3077,6 @@ class Qwen4ExpGatedResidual(nn.Module):
             elif (
                 target_verify
                 and is_verify_armed()
-                and not is_row_exact_armed()
                 and hc_fused.write_enabled()
                 and hc_fused.prefill_compatible(self, hyper_input)
             ):
@@ -3107,7 +3103,6 @@ class Qwen4ExpGatedResidual(nn.Module):
         if (
             target_verify
             and is_verify_armed()
-            and not is_row_exact_armed()
             and hc_fused.prefill_compatible(self, hyper_input)
         ):
             fused = hc_fused.verify_forward(self, hyper_input)

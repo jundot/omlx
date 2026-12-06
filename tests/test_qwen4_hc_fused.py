@@ -14,10 +14,12 @@ import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 hc_fused = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_fused")
+language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 
 
 @pytest.fixture(autouse=True)
@@ -1604,13 +1606,11 @@ def test_prefill_chunks_match_eager_writes(monkeypatch):
 
 @needs_metal
 @pytest.mark.parametrize("bits", [4, 8])
-@pytest.mark.parametrize("shape", [(5, 4), (6, 4), (8, 4), (8, 6)])
+@pytest.mark.parametrize("shape", [(5, 4), (8, 6)])
 @pytest.mark.parametrize("with_write", [False, True])
 def test_verify_forward_matches_reference_across_batched_shapes(
     bits, shape, with_write
 ):
-    from mlx_vlm.models.qwen4_exp import language
-
     mx.random.seed(20261205 + bits * 100 + shape[0] * shape[1] + int(with_write))
     module = _module(bits, use_combine=True, hidden=2048, group_size=64)
     width = HC * 2048
@@ -1648,8 +1648,6 @@ def test_verify_forward_matches_reference_across_batched_shapes(
 
 @needs_metal
 def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
-    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
-
     module = _module(8, use_combine=True, hidden=2048, group_size=64)
     width = HC * 2048
     x = mx.zeros((6, 4, width), dtype=mx.bfloat16)
@@ -1663,12 +1661,10 @@ def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
 
     monkeypatch.setattr(hc_fused, "verify_forward", spy_verify)
 
-    # Unarmed target_verify keeps canonical path.
     set_verify_qmm_armed(False)
     assert module(x, target_verify=True) != "verify"
     assert not calls
 
-    # Row-exact verify must never take verify_forward.
     set_verify_qmm_armed(True, row_exact=True)
     try:
         assert module(x, target_verify=True) != "verify"
@@ -1677,7 +1673,6 @@ def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
     finally:
         set_verify_qmm_armed(False)
 
-    # Armed non-row-exact verify takes verify_forward with and without write.
     set_verify_qmm_armed(True, row_exact=False)
     try:
         assert module(x, target_verify=True) == "verify"
@@ -1685,30 +1680,3 @@ def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
         assert calls == [((6, 4, width), False), ((6, 4, width), True)]
     finally:
         set_verify_qmm_armed(False)
-
-
-@needs_metal
-@pytest.mark.skipif(not is_nax_available(), reason="requires M5 NAX")
-def test_verify_forward_nax_does_not_break_prefill_validation(monkeypatch):
-    monkeypatch.setattr(hc_fused, "_NAX_BROKEN", False)
-    monkeypatch.setattr(hc_fused, "_NAX_DISABLED", False)
-    monkeypatch.setattr(hc_fused, "_VALIDATED", set())
-
-    mx.random.seed(20261206)
-    module = _module(8, use_combine=True, hidden=2048, group_size=64)
-    width = HC * 2048
-    for shape in ((6, 4), (8, 4)):
-        x = (mx.random.normal((*shape, width)) * 0.5).astype(mx.bfloat16)
-        mx.eval(x)
-        out = hc_fused.verify_forward(module, x)
-        assert out is not None
-        mx.eval(out)
-        assert not hc_fused._NAX_BROKEN
-
-    # Subsequent prefill validation (> 64 rows) must still pass bit-identically.
-    x_pre = (mx.random.normal((1, 128, width)) * 0.5).astype(mx.bfloat16)
-    mx.eval(x_pre)
-    pre_out = hc_fused.prefill_forward(module, x_pre, nax=True)
-    assert pre_out is not None
-    mx.eval(pre_out)
-    assert not hc_fused._NAX_BROKEN

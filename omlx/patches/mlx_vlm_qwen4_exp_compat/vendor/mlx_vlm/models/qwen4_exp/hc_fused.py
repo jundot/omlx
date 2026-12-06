@@ -1174,8 +1174,6 @@ def _nax_prefill(
             # MLX splits K for this few row tiles: keep its kernel.
             act = nn.silu(down(normed) / hc)
         else:
-            # Keep rank-3 input so armed verify qmm kernels can serve down,
-            # and fuse / hc + silu into one compiled pass.
             down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
                 rows, module.hc_lowrank
             )
