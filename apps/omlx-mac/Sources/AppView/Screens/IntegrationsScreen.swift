@@ -62,44 +62,49 @@ private struct ExternalEnginesSection: View {
                                  comment: "Sublabel for the Splash launcher path field")
                         : (vm.splash?.reason ?? "")
                 ) {
-                    HStack(spacing: 7) {
-                        TextInput(text: $vm.splashPathDraft,
-                                  placeholder: "/opt/homebrew/bin/splash",
-                                  mono: true,
-                                  width: .controlMedium)
-                        Button {
-                            vm.chooseSplashLauncher()
-                        } label: {
-                            Image(systemName: "folder")
-                        }
-                        .buttonStyle(.omlx(.plain, size: .small))
-                        .help(String(localized: "integrations.splash.browse.help",
-                                     defaultValue: "Choose launcher",
-                                     comment: "Tooltip for choosing the Splash launcher"))
-                        Button(String(localized: "integrations.splash.apply",
-                                      defaultValue: "Apply",
-                                      comment: "Apply button for the Splash launcher path")) {
-                            Task { await vm.save(.splashPath, client: client) }
-                        }
-                        .buttonStyle(.omlx(.primary, size: .small))
-                        .disabled(vm.splashPathDraft.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if !vm.splashPathSetting.isEmpty {
-                            Button(String(localized: "integrations.splash.use_auto",
-                                          defaultValue: "Detect Automatically",
-                                          comment: "Button that clears the Splash path so the server detects the launcher")) {
-                                vm.splashPathDraft = ""
-                                Task { await vm.save(.splashPath, client: client) }
-                            }
-                            .buttonStyle(.omlx(.normal, size: .small))
-                        }
-                        if vm.editingSplashPath {
-                            Button(String(localized: "integrations.splash.cancel",
-                                          defaultValue: "Cancel",
-                                          comment: "Cancel editing the Splash launcher path")) {
-                                vm.editingSplashPath = false
+                    VStack(alignment: .trailing, spacing: 7) {
+                        HStack(spacing: 7) {
+                            TextInput(text: $vm.splashPathDraft,
+                                      placeholder: "/opt/homebrew/bin/splash",
+                                      mono: true,
+                                      width: .controlMedium)
+                            Button {
+                                vm.chooseSplashLauncher()
+                            } label: {
+                                Image(systemName: "folder")
                             }
                             .buttonStyle(.omlx(.plain, size: .small))
+                            .help(String(localized: "integrations.splash.browse.help",
+                                         defaultValue: "Choose launcher",
+                                         comment: "Tooltip for choosing the Splash launcher"))
                         }
+                        HStack(spacing: 7) {
+                            Button(String(localized: "integrations.splash.apply",
+                                          defaultValue: "Apply",
+                                          comment: "Apply button for the Splash launcher path")) {
+                                Task { await vm.save(.splashPath, client: client) }
+                            }
+                            .buttonStyle(.omlx(.primary, size: .small))
+                            .disabled(vm.splashPathDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                            if !vm.splashPathSetting.isEmpty {
+                                Button(String(localized: "integrations.splash.use_auto",
+                                              defaultValue: "Detect Automatically",
+                                              comment: "Button that clears the Splash path so the server detects the launcher")) {
+                                    vm.splashPathDraft = ""
+                                    Task { await vm.save(.splashPath, client: client) }
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                            }
+                            if vm.editingSplashPath {
+                                Button(String(localized: "integrations.splash.cancel",
+                                              defaultValue: "Cancel",
+                                              comment: "Cancel editing the Splash launcher path")) {
+                                    vm.editingSplashPath = false
+                                }
+                                .buttonStyle(.omlx(.plain, size: .small))
+                            }
+                        }
+                        .fixedSize()
                     }
                 }
             } else if let splash = vm.splash {
