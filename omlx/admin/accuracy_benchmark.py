@@ -618,6 +618,9 @@ async def run_accuracy_benchmark(
             result_data = {
                 "model_id": request.model_id,
                 "external": request.external is not None,
+                # Run identity so UI dedup can tell a replayed event apart
+                # from a genuinely repeated (model, benchmark) run (#6072).
+                "bench_id": run.bench_id,
                 "benchmark": result.benchmark_name,
                 "accuracy": round(result.accuracy, 4),
                 "thinking_used": result.thinking_used,
@@ -719,6 +722,7 @@ async def run_accuracy_benchmark(
                     "type": "upload",
                     "data": {
                         "model_id": request.model_id,
+                        "bench_id": run.bench_id,
                         "benchmark": result_data["benchmark"],
                         **outcome,
                     },

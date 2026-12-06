@@ -6721,12 +6721,19 @@
                                 this.accCurrentModel = data.model_id || this.accCurrentModel;
                                 break;
                             case 'result':
-                                // Dedupe on replay: accuracy results are unique by
-                                // (model_id, benchmark).
+                                // Dedupe on replay: a replayed event carries the
+                                // same run identity as the card already shown.
+                                // Key on (bench_id, benchmark) — repeated runs of
+                                // the same model+benchmark are distinct results
+                                // (#6072). Older payloads without bench_id fall
+                                // back to the (model_id, benchmark) key.
                                 {
                                     const exists = this.accAllResults.some(
-                                        r => r.model_id === data.data.model_id
-                                          && r.benchmark === data.data.benchmark
+                                        r => data.data.bench_id
+                                          ? (r.bench_id === data.data.bench_id
+                                            && r.benchmark === data.data.benchmark)
+                                          : (r.model_id === data.data.model_id
+                                            && r.benchmark === data.data.benchmark)
                                     );
                                     if (!exists) {
                                         data.data._showCategories = false;
@@ -6736,12 +6743,15 @@
                                 break;
                             case 'upload':
                                 // Community upload outcome for one suite. Idempotent
-                                // on replay: keyed to the same (model_id, benchmark)
+                                // on replay: keyed to the same (bench_id, benchmark)
                                 // as its result card. Array reassign for reactivity.
                                 {
                                     const idx = this.accAllResults.findIndex(
-                                        r => r.model_id === data.data.model_id
-                                          && r.benchmark === data.data.benchmark
+                                        r => data.data.bench_id
+                                          ? (r.bench_id === data.data.bench_id
+                                            && r.benchmark === data.data.benchmark)
+                                          : (r.model_id === data.data.model_id
+                                            && r.benchmark === data.data.benchmark)
                                     );
                                     if (idx >= 0) {
                                         const updated = { ...this.accAllResults[idx], upload: data.data };
