@@ -970,7 +970,7 @@ class BatchedEngine(BaseEngine):
                     self._tokenizer,
                     messages,
                     template_kwargs,
-                    model_type=self.model_type,
+                    is_harmony=self.model_type == "gpt_oss",
                 )
             except TypeError:
                 # Tokenizer doesn't support some kwargs, remove them and retry

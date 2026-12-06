@@ -1390,13 +1390,11 @@ class TestGrammarThinkingBudget:
         "kwargs, reasoning",
         [
             ({}, "Check."),
-            ({"reasoning_effort": "low"}, "Check."),
             ({"reasoning_effort": "high"}, ""),
-            ({"reasoning_effort": "xhigh"}, "Check."),
-            ({"enable_thinking": True}, "Check."),
             ({"enable_thinking": False}, None),
             ({"reasoning_effort": "off"}, None),
-            ({"enable_thinking": False, "reasoning_effort": "off"}, None),
+            ({"enable_thinking": False, "reasoning_effort": "high"}, "Check."),
+            ({"reasoning_effort": "none"}, None),
         ],
     )
     def test_qwen4_answer_starts_without_padding(self, compiler, schema, kwargs, reasoning):

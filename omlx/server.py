@@ -223,7 +223,7 @@ from .api.utils import (
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
-from .engine.vlm import MINIMAX_M3_MODEL_TYPES
+from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
@@ -5961,12 +5961,14 @@ def _compile_with_structural_tag(
 
     ct_kwargs = chat_template_kwargs or {}
     if reasoning_parser == "qwen4":
+        template_kwargs = dict(ct_kwargs)
+        _apply_qwen4_moe_reasoning_mode("qwen4_moe", template_kwargs)
         return compile_qwen4_grammar(
             compiler,
             fmt,
             thinking=(
-                ct_kwargs.get("enable_thinking") is not False
-                and ct_kwargs.get("reasoning_effort") != "off"
+                template_kwargs.get("enable_thinking") is not False
+                and template_kwargs.get("reasoning_effort") != "off"
             ),
             max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
         )

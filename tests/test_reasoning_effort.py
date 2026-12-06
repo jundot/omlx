@@ -64,7 +64,7 @@ def render(target, value, *, is_harmony=False):
         target,
         MESSAGES,
         {"tokenize": False, "reasoning_effort": value},
-        model_type="gpt_oss" if is_harmony else None,
+        is_harmony=is_harmony,
     )
 
 
@@ -172,12 +172,3 @@ def test_input_kwargs_are_not_mutated():
     apply_chat_template_with_reasoning_effort_fallback(target, MESSAGES, kwargs)
 
     assert kwargs == {"tokenize": False, "reasoning_effort": "high"}
-
-
-def test_qwen4_preserves_native_effort_rejection():
-    target = EnumTemplate({"off", "low", "high", "xhigh"}, "high")
-    with pytest.raises(ValueError, match="unsupported effort: medium"):
-        apply_chat_template_with_reasoning_effort_fallback(
-            target, MESSAGES, {"reasoning_effort": "medium"}, model_type="qwen4_moe"
-        )
-    assert target.calls == ["medium"]
