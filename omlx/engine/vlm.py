@@ -84,6 +84,7 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
+from ..otel import genai_engine_span
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
@@ -5080,6 +5081,7 @@ class VLMBatchedEngine(BaseEngine):
             except Exception as e:
                 logger.debug(f"SpecPrefill: system_end calc failed: {e}")
 
+    @genai_engine_span("text_completion")
     async def generate(
         self,
         prompt: str | list[int],
@@ -5198,6 +5200,7 @@ class VLMBatchedEngine(BaseEngine):
             first_token_at=output.first_token_at,
         )
 
+    @genai_engine_span("text_completion", stream=True)
     async def stream_generate(
         self,
         prompt: str | list[int],
@@ -5358,6 +5361,7 @@ class VLMBatchedEngine(BaseEngine):
                 logger.info(f"[vlm_stream_generate] Aborting request {request_id}")
                 await engine.abort_request(request_id)
 
+    @genai_engine_span("chat")
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -5614,6 +5618,7 @@ class VLMBatchedEngine(BaseEngine):
             request_id=request_id,
         )
 
+    @genai_engine_span("chat", stream=True)
     async def stream_chat(
         self,
         messages: list[dict[str, Any]],

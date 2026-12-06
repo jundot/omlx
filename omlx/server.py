@@ -65,6 +65,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
+from opentelemetry.semconv._incubating.attributes import gen_ai_attributes as genai
+from opentelemetry.trace import Span
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -260,6 +263,13 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
+from .otel import (
+    API_SPAN_STATE_KEY,
+    record_genai_sse_attrs,
+    record_genai_usage_payload,
+    record_genai_wire_request_attrs,
+    otel_enabled,
+)
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 
@@ -760,6 +770,16 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # pragma: no cover - never block startup
             logger.warning("MS download queue restore failed: %s", exc)
 
+    # OTel: register the provider, then instrument httpx once.
+    # Gated so the disabled path is a single boolean check.
+    if _server_state.global_settings and _server_state.global_settings.otel.enabled:
+        from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+
+        from .otel import init_otel
+
+        init_otel(_server_state.global_settings.otel)
+        HTTPXClientInstrumentor().instrument()
+
     yield
 
     # Shutdown: Save all-time stats, stop TTL task, process memory enforcer, etc.
@@ -811,6 +831,10 @@ async def lifespan(app: FastAPI):
         await _server_state.engine_pool.shutdown()
         _reset_boundary_snapshots_for_server()
         logger.info("Engine pool shutdown")
+    if _server_state.global_settings and _server_state.global_settings.otel.enabled:
+        from .otel import shutdown_otel
+
+        shutdown_otel()
 
 
 app = FastAPI(
@@ -818,6 +842,10 @@ app = FastAPI(
     description="LLM inference, optimized for your Mac",
     version=__version__,
     lifespan=lifespan,
+    # oMLX opens its own SERVER span on the inference routes; FastAPI's native
+    # OTel keys off the global provider and would trace every request,
+    # including the dashboard's status/stats/health polls.
+    telemetry={"tracing": False, "metrics": False, "logs": False},
 )
 
 # Include MCP routes
@@ -1470,6 +1498,158 @@ class ClientDisconnectTrackingMiddleware:
 # passes through the same one-shot disconnect fan-out.
 app.add_middleware(ClientDisconnectTrackingMiddleware)
 app.add_middleware(DebugRequestLoggingMiddleware)
+
+
+# Inference routes get a propagating SERVER span. Added unconditionally; the
+# gate skips every other route and the whole middleware when OTel is off.
+# The gen_ai model/usage attributes live on the engine-layer spans; this span
+# carries the HTTP identity plus the wire request/response attributes.
+_INFERENCE_ROUTES: tuple[tuple[str, str, str], ...] = (
+    ("/v1/chat/completions", "chat", "openai"),
+    ("/v1/completions", "text_completion", "openai"),
+    ("/v1/responses", "chat", "openai"),
+    ("/v1/messages", "chat", "anthropic"),
+    ("/v1/embeddings", "embeddings", "openai"),
+    ("/v1/rerank", "retrieval", "cohere"),
+    ("/v1/audio/transcriptions", "transcribe", "openai"),
+    ("/v1/audio/speech", "generate_content", "openai"),
+    ("/v1/decisions", "systemone", "omlx"),
+    ("/v1/systemone", "systemone", "omlx"),
+)
+
+
+def _inference_route(path: str) -> tuple[str, str] | None:
+    """``(operation, provider)`` for an inference path, None for any other."""
+    if path.startswith("/v1/messages/count_tokens"):
+        return None
+    for prefix, operation, provider in _INFERENCE_ROUTES:
+        if path.startswith(prefix):
+            return operation, provider
+    return None
+
+
+def _record_route_attrs(span: Span, scope: dict) -> None:
+    """Expose the SERVER span to the route handler and tag its gen_ai route."""
+    scope[API_SPAN_STATE_KEY] = span
+    route = scope.get("omlx.inference_route")
+    if route is None or not span.is_recording():
+        return
+    operation, provider = route
+    span.set_attribute(genai.GEN_AI_OPERATION_NAME, operation)
+    span.set_attribute(genai.GEN_AI_PROVIDER_NAME, provider)
+
+
+class _InferenceWireCaptureMiddleware:
+    """Mirror the wire request/response of an inference route onto its SERVER span.
+
+    Request bodies are collected from ``receive`` without consuming them;
+    response bodies are sniffed from ``send``: a JSON body is parsed whole, an
+    SSE body line by line, so a streamed turn costs only the bytes of its
+    ``data:`` frames. All of it is recorded before the message is forwarded:
+    the OTel middleware ends the SERVER span on the last body frame, and an
+    attribute set after that is dropped. Each side is capped, and a body past
+    the cap is not recorded; the engine-layer spans carry its usage either
+    way.
+    """
+
+    _CAP = 128 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        span = scope.get(API_SPAN_STATE_KEY)
+        if span is None or not span.is_recording():
+            await self.app(scope, receive, send)
+            return
+
+        request_body = bytearray()
+        response_body = bytearray()
+        mode = None
+        # An SSE frame can straddle two send() calls; keep the partial tail.
+        pending_sse = b""
+
+        async def captured_receive():
+            message = await receive()
+            if message["type"] == "http.request" and len(request_body) <= self._CAP:
+                request_body.extend(message.get("body", b""))
+                if not message.get("more_body", False):
+                    payload = _json_object(request_body)
+                    if payload is not None:
+                        record_genai_wire_request_attrs(span, payload)
+            return message
+
+        async def captured_send(message):
+            nonlocal mode, pending_sse
+            if message["type"] == "http.response.start":
+                for key, value in message.get("headers", ()):
+                    if key.lower() != b"content-type":
+                        continue
+                    media = value.lower()
+                    if b"event-stream" in media:
+                        mode = "sse"
+                    elif b"json" in media:
+                        mode = "json"
+            elif message["type"] == "http.response.body" and mode is not None:
+                last = not message.get("more_body", False)
+                body = message.get("body", b"")
+                if mode == "sse":
+                    if body:
+                        *lines, pending_sse = (pending_sse + body).split(b"\n")
+                        for line in lines:
+                            if line.startswith(b"data:"):
+                                record_genai_sse_attrs(
+                                    span, line.decode("utf-8", "replace")
+                                )
+                    if last and pending_sse.startswith(b"data:"):
+                        record_genai_sse_attrs(
+                            span, pending_sse.decode("utf-8", "replace")
+                        )
+                        pending_sse = b""
+                elif len(response_body) <= self._CAP:
+                    response_body.extend(body)
+                    if last:
+                        payload = _json_object(response_body)
+                        if payload is not None:
+                            record_genai_usage_payload(span, payload)
+            await send(message)
+
+        await self.app(scope, captured_receive, captured_send)
+
+
+def _json_object(body: bytes) -> dict | None:
+    """The JSON object a body decodes to, None for anything else."""
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+class _GatedOpenTelemetryMiddleware(OpenTelemetryMiddleware):
+    """``OpenTelemetryMiddleware`` for inference routes only, while OTel is on."""
+
+    async def __call__(self, scope, receive, send):
+        route = _inference_route(scope["path"]) if scope["type"] == "http" else None
+        if route is None or not otel_enabled():
+            await self.app(scope, receive, send)
+            return
+        scope["omlx.inference_route"] = route
+        await super().__call__(scope, receive, send)
+
+
+# The wire capture is added first so it runs inside the OTel middleware, where
+# ``server_request_hook`` has already put the SERVER span on the scope. The OTel
+# middleware is added before the body limit so a rejected oversized body opens
+# no span.
+app.add_middleware(_InferenceWireCaptureMiddleware)
+app.add_middleware(
+    _GatedOpenTelemetryMiddleware,
+    server_request_hook=_record_route_attrs,
+    # One send span per SSE frame would put a span per streamed token on
+    # every chat trace.
+    exclude_spans=["send", "receive"],
+)
 # Outermost so oversized bodies are rejected before any buffering below
 # (the debug middleware caches the whole textual body at trace level).
 app.add_middleware(RequestBodySizeLimitMiddleware)

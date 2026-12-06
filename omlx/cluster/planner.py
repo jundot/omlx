@@ -2369,12 +2369,12 @@ def format_shard_plan(plan: ShardPlan) -> str:
         "oMLX unequal pipeline plan",
         f"Plan:        {plan.plan_hash[:16]}",
         (
-            f"Model:       {plan.model.total_weight_bytes / gib:.2f} GB weights / "
+            f"Model:       {plan.model.total_weight_bytes / gib:.2f} GiB weights / "
             f"{plan.model.layer_count} layers"
         ),
         (
-            f"Cluster:     {plan.cluster_capacity_bytes / gib:.2f} GB capacity / "
-            f"{plan.cluster_resident_weight_bytes / gib:.2f} GB resident weights"
+            f"Cluster:     {plan.cluster_capacity_bytes / gib:.2f} GiB capacity / "
+            f"{plan.cluster_resident_weight_bytes / gib:.2f} GiB resident weights"
         ),
     ]
     for item in plan.assignments:
@@ -2382,8 +2382,8 @@ def format_shard_plan(plan: ShardPlan) -> str:
             f"Rank {item.rank}:       {item.node_id} layers "
             f"[{item.start_layer}, {item.end_layer}) "
             f"({item.layer_count} layers, "
-            f"{item.planned_weight_bytes / gib:.2f} GB weights, "
-            f"{item.headroom_bytes / gib:.2f} GB headroom)"
+            f"{item.planned_weight_bytes / gib:.2f} GiB weights, "
+            f"{item.headroom_bytes / gib:.2f} GiB headroom)"
         )
     return "\n".join(lines)
 

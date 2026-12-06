@@ -564,7 +564,7 @@ def _plan_with_signature(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def _gib(value: Any) -> str:
-    return f"{int(value or 0) / 1024**3:.1f} GB"
+    return f"{int(value or 0) / 1024**3:.1f} GiB"
 
 
 def _describe_placement(plan: dict[str, Any]) -> str:
@@ -1590,7 +1590,7 @@ def _run_staging_job(
             )
             if result.bytes_copied:
                 logger.info(
-                    "Staged %.1f GB to %s over %s in %.0f s (%.2f GB/s)",
+                    "Staged %.1f GiB to %s over %s in %.0f s (%.2f GB/s)",
                     result.bytes_copied / 1024**3,
                     assignment.node_id,
                     destination_address or source_address or "the paired address",
