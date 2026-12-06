@@ -32,6 +32,7 @@
                             ('settings-appearance', t('settings.sections.appearance')),
                             ('settings-auth', t('settings.auth.section_label')),
                             ('settings-server', t('settings.server.section_label')),
+                            ('settings-tls', t('settings.tls.section_label')),
                             ('settings-model', t('settings.model.section_label')),
                             ('settings-resource', t('settings.resource.section_label')),
                             ('settings-cache', t('settings.cache.section_label')),
@@ -365,6 +366,73 @@
                                         <option value="debug">{{ t('settings.server.log_level_debug') }}</option>
                                         <option value="trace">{{ t('settings.server.log_level_trace') }}</option>
                                     </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="settings-tls" class="settings-section bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                            <div class="flex items-center justify-between px-6 py-4 bg-neutral-100 border-b border-neutral-200">
+                                <div class="flex items-center gap-3">
+                                    <i data-lucide="lock" class="w-4 h-4 text-neutral-500"></i>
+                                    <span class="text-xs font-bold uppercase tracking-wider text-neutral-600">{{ t('settings.tls.section_label') }}</span>
+                                    <button type="button" @click="settingsCopyAnchor('settings-tls')"
+                                            class="p-1 rounded-lg text-neutral-400 hover:text-neutral-700 hover:bg-neutral-200 transition-colors"
+                                            :title="settingsCopiedAnchor === 'settings-tls' ? window.t('cluster.common.copied') : window.t('settings.sections.copy_link')"
+                                            :aria-label="window.t('settings.sections.copy_link')">
+                                        <i x-show="settingsCopiedAnchor !== 'settings-tls'" data-lucide="link" class="w-3.5 h-3.5"></i>
+                                        <i x-show="settingsCopiedAnchor === 'settings-tls'" x-cloak data-lucide="check" class="w-3.5 h-3.5"></i>
+                                    </button>
+                                </div>
+                                <span class="badge bg-amber-50 text-amber-700 border-amber-200">
+                                    {{ t('settings.global.restart_badge') }}
+                                </span>
+                            </div>
+                            <div class="divide-y divide-neutral-100">
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.tls.enabled') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.tls.enabled_hint') }}</p>
+                                    </div>
+                                    <button type="button"
+                                            @click="globalSettings.tls.enabled = !globalSettings.tls.enabled"
+                                            :class="globalSettings.tls.enabled ? 'bg-black' : 'bg-neutral-200'"
+                                            :aria-checked="globalSettings.tls.enabled ? 'true' : 'false'"
+                                            role="switch"
+                                            class="relative w-11 h-6 flex-shrink-0 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                        <span :class="globalSettings.tls.enabled ? 'translate-x-5' : 'translate-x-0'"
+                                              class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                    </button>
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.tls.port') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.tls.port_hint') }}</p>
+                                    </div>
+                                    <input type="number" min="1" max="65535" x-model.number="globalSettings.tls.port"
+                                           class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.tls.cert_file') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.tls.cert_file_hint') }}</p>
+                                    </div>
+                                    <input type="text" x-model="globalSettings.tls.cert_file"
+                                           autocomplete="off" spellcheck="false"
+                                           placeholder="{{ t('settings.tls.cert_file_placeholder') }}"
+                                           class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
+                                </div>
+                                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 px-4 sm:px-6 py-4">
+                                    <div>
+                                        <label class="text-sm text-neutral-700">{{ t('settings.tls.key_file') }}</label>
+                                        <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.tls.key_file_hint') }}</p>
+                                    </div>
+                                    <input type="text" x-model="globalSettings.tls.key_file"
+                                           autocomplete="off" spellcheck="false"
+                                           placeholder="{{ t('settings.tls.key_file_placeholder') }}"
+                                           class="w-full sm:w-64 px-3 py-2 text-sm text-right border border-neutral-200 rounded-lg focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all font-mono text-xs">
+                                </div>
+                                <div class="px-4 sm:px-6 py-4">
+                                    <p class="text-xs text-neutral-400">{{ t('settings.tls.san_hint') }}</p>
                                 </div>
                             </div>
                         </div>
