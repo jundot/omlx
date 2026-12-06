@@ -578,7 +578,12 @@ async def lifespan(app: FastAPI):
     try:
         from .cluster.worker_shim import ensure_cluster_python_shim
 
-        ensure_cluster_python_shim()
+        shim_base = (
+            Path(_server_state.global_settings.base_path)
+            if _server_state.global_settings is not None
+            else None
+        )
+        ensure_cluster_python_shim(base_path=shim_base)
     except (ImportError, OSError, RuntimeError) as exc:
         # RuntimeError: Path.home() cannot resolve a home directory.
         # Anything outside this set is a real bug and should surface loudly

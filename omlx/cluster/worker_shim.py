@@ -2,7 +2,8 @@
 """Publish an interpreter a peer coordinator can actually run (#2680).
 
 ``discover_remote_python_executable`` has always probed
-``~/.omlx/bin/omlx-cluster-python`` first, but nothing ever wrote that file.
+``~/.omlx/bin/omlx-cluster-python`` first, but nothing ever wrote that file
+(or its ``<base_path>/bin`` equivalent when this node runs ``--base-path``).
 The packaged app ships only ``~/.omlx/bin/omlx``, and that is a ``-m omlx.cli``
 launcher rather than an interpreter — it cannot answer ``-c 'import omlx'`` and
 cannot serve as the ``python_executable`` the memory-ceiling and preflight
@@ -32,7 +33,6 @@ logger = logging.getLogger(__name__)
 #: The exact candidate ``discover_remote_python_executable`` looks for.
 CLUSTER_PYTHON_SHIM = "~/.omlx/bin/omlx-cluster-python"
 
-_SHIM_DIRECTORY = (".omlx", "bin")
 _SHIM_NAME = "omlx-cluster-python"
 _SHIM_MODE = 0o755
 
@@ -65,11 +65,17 @@ def _render(executable: str, environ: Mapping[str, str]) -> str:
 
 def ensure_cluster_python_shim(
     *,
-    home: Path | None = None,
+    base_path: Path | None = None,
     executable: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> Path | None:
     """Install the shim a coordinator discovers over SSH.
+
+    The shim lives under ``<base_path>/bin`` so ``--base-path`` keeps all of
+    this node's state out of ``~/.omlx``; peers still probe
+    ``~/.omlx/bin/omlx-cluster-python`` as a fallback candidate, and a
+    base-path node's advertisement names its absolute shim path, which a
+    remote runs verbatim.
 
     Best effort by design: this runs during server start-up, and a read-only or
     unusual home directory must never keep the node from serving inference.
@@ -85,7 +91,11 @@ def ensure_cluster_python_shim(
         logger.debug("Not publishing a cluster shim for %r: not absolute", executable)
         return None
 
-    directory = (home or Path.home()).joinpath(*_SHIM_DIRECTORY)
+    if base_path is None:
+        from ..settings import resolve_default_base_path
+
+        base_path = resolve_default_base_path()
+    directory = Path(base_path) / "bin"
     target = directory / _SHIM_NAME
     script = _render(executable, environ)
     temporary = directory / f".{_SHIM_NAME}.new"

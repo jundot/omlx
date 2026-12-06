@@ -244,8 +244,8 @@ def cluster_home(tmp_path, monkeypatch):
     publish = worker_shim.ensure_cluster_python_shim
 
     def publish_shim(**kwargs):
-        if kwargs.get("home") is None:
-            kwargs["home"] = home
+        if kwargs.get("base_path") is None:
+            kwargs["base_path"] = home
         return publish(**kwargs)
 
     monkeypatch.setattr(worker_shim, "ensure_cluster_python_shim", publish_shim)

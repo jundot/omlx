@@ -217,16 +217,22 @@ def _advertised_python_executable() -> str:
 
     from pathlib import Path
 
-    shim = Path.home() / ".omlx" / "bin" / "omlx-cluster-python"
-    try:
-        if (
-            shim.is_file()
-            and os.access(shim, os.X_OK)
-            and sys.executable in shim.read_text(encoding="utf-8")
-        ):
-            return str(shim)
-    except OSError:
-        pass
+    from ..settings import resolve_default_base_path
+
+    candidates = [resolve_default_base_path() / "bin" / "omlx-cluster-python"]
+    legacy = Path.home() / ".omlx" / "bin" / "omlx-cluster-python"
+    if legacy not in candidates:
+        candidates.append(legacy)
+    for shim in candidates:
+        try:
+            if (
+                shim.is_file()
+                and os.access(shim, os.X_OK)
+                and sys.executable in shim.read_text(encoding="utf-8")
+            ):
+                return str(shim)
+        except OSError:
+            pass
     return sys.executable
 
 
