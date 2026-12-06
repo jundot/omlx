@@ -161,7 +161,18 @@ class ContextCopy:
         else:
             take = min(limit, _NARROW_COPY)
         copied = ids[best_end + 1 : best_end + 1 + take]
-        return copied if len(copied) >= _MIN_COPY else []
+        if len(copied) < _MIN_COPY:
+            return []
+        # A copy identical to the span exactly tail - best_end positions
+        # earlier is verbatim periodic: the tail matched the same phase of a
+        # cycle, so the copy can only extend the loop, never continue real
+        # text. Decline it and let the head drafter work without the
+        # amplifier (#6044).
+        gap = tail - best_end
+        start = best_end + 1 - gap
+        if start >= 0 and copied == ids[start : start + len(copied)]:
+            return []
+        return copied
 
     def observe(self, accepted: int, drafted: int) -> None:
         """Allow a wide copy after one accepted whole; pause copies after
