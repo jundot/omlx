@@ -1742,11 +1742,18 @@ class SplashEngine(BaseEngine):
                         )
             yield self._final_output(state)
         finally:
+            # Splash's reported prefill time places the prefill start inside
+            # the stream; time before it is Splash's own scheduling.
+            prefill_started = (
+                live.first_token_at - live.prefill_ms / 1000
+                if live.first_token_at is not None and live.prefill_ms > 0
+                else live.first_token_at
+            )
             emit_phase_spans(
                 live.otel_context,
                 live.arrival_wall_ns,
                 live.started_at,
-                prefill_started=live.started_at,
+                prefill_started=prefill_started,
                 gen_started=live.first_token_at,
                 finished=live.last_token_at,
                 cached_tokens=live.cached_tokens,

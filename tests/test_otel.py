@@ -192,37 +192,44 @@ def test_emit_scheduler_spans_children_and_durations(exporter):
     assert decode.attributes["omlx.output_tokens"] == 5
     assert decode.attributes["omlx.tokens_per_second"] == 2.5
 
-def test_emit_phase_spans_skips_queue_and_missing_phases(exporter):
+def test_emit_phase_spans_emits_queue_from_prefill_start(exporter):
     tracer = trace.get_tracer("t")
     with tracer.start_as_current_span("chat inkling") as parent:
         ctx = get_current()
     parent_span_id = parent.context.span_id
 
-    # Splash shape: prefill and decode only, no queued phase.
+    # Splash shape: the prefill start is derived from Splash's reported prefill
+    # time, so the queue span covers stream-open to that point.
     emit_phase_spans(
         ctx,
         1_000_000_000,
         0.0,
-        prefill_started=0.0,
+        prefill_started=0.5,
         gen_started=1.0,
         finished=3.0,
         cached_tokens=4,
         output_tokens=6,
     )
     spans = {s.name: s for s in exporter.get_finished_spans()}
-    assert set(spans) == {"chat inkling", "llm.prefill", "llm.decode"}
-    assert spans["llm.prefill"].parent.span_id == parent_span_id
-    assert spans["llm.decode"].parent.span_id == parent_span_id
-    assert (spans["llm.prefill"].end_time - spans["llm.prefill"].start_time) == 1_000_000_000
+    assert set(spans) == {"chat inkling", "llm.queued", "llm.prefill", "llm.decode"}
+    for phase in ("llm.queued", "llm.prefill", "llm.decode"):
+        assert spans[phase].parent.span_id == parent_span_id
+    assert (spans["llm.queued"].end_time - spans["llm.queued"].start_time) == 500_000_000
+    assert (spans["llm.prefill"].end_time - spans["llm.prefill"].start_time) == 500_000_000
+    assert spans["llm.prefill"].attributes["omlx.cached_tokens"] == 4
     assert (spans["llm.decode"].end_time - spans["llm.decode"].start_time) == 2_000_000_000
     assert spans["llm.decode"].attributes["omlx.output_tokens"] == 6
 
-    # A missing gen_started drops both downstream spans.
+    # A missing gen_started drops the prefill and decode spans; the queue span
+    # stands, and a prefill start at the anchor is a zero-length queue span.
     exporter.clear()
     with tracer.start_as_current_span("chat inkling 2"):
         ctx2 = get_current()
     emit_phase_spans(ctx2, 1_000_000_000, 0.0, prefill_started=0.0, gen_started=None, finished=3.0)
-    assert {s.name for s in exporter.get_finished_spans()} == {"chat inkling 2"}
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert set(spans) == {"chat inkling 2", "llm.queued"}
+    assert spans["llm.queued"].start_time == spans["llm.queued"].end_time
+
 
 
 def test_init_otel_replaces_the_registered_provider():

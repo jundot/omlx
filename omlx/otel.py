@@ -718,7 +718,7 @@ def emit_phase_spans(
     cached_tokens: int = 0,
     output_tokens: int = 0,
 ) -> None:
-    """Emit prefill/decode child spans from explicit monotonic phase stamps.
+    """Emit queued/prefill/decode child spans from explicit monotonic phase stamps.
 
     Shared by the in-process scheduler and the external Splash engine, which
     observe the same phases but keep them on different objects. Each span is
@@ -728,6 +728,15 @@ def emit_phase_spans(
         return
 
     tracer = get_tracer()
+
+    if prefill_started is not None:
+        span = tracer.start_span(
+            "llm.queued",
+            context=ctx,
+            kind=SpanKind.INTERNAL,
+            start_time=mono_to_wall_ns(anchor_wall_ns, a_mono, a_mono),
+        )
+        span.end(end_time=mono_to_wall_ns(anchor_wall_ns, a_mono, prefill_started))
 
     if prefill_started is not None and gen_started is not None:
         span = tracer.start_span(
@@ -766,30 +775,16 @@ def emit_scheduler_spans(request: Request) -> None:
     if ctx is None or not request.arrival_wall_ns:
         return
 
-    tracer = get_tracer()
     anchor = request.arrival_wall_ns
     a_mono = request.arrival_time
-
-    prefill_started = request.prefill_started_at
-    gen_started = request.generation_started_at
-    finished = request.finished_at
-
-    if prefill_started is not None:
-        span = tracer.start_span(
-            "llm.queued",
-            context=ctx,
-            kind=SpanKind.INTERNAL,
-            start_time=mono_to_wall_ns(anchor, a_mono, a_mono),
-        )
-        span.end(end_time=mono_to_wall_ns(anchor, a_mono, prefill_started))
 
     emit_phase_spans(
         ctx,
         anchor,
         a_mono,
-        prefill_started=prefill_started,
-        gen_started=gen_started,
-        finished=finished,
+        prefill_started=request.prefill_started_at,
+        gen_started=request.generation_started_at,
+        finished=request.finished_at,
         cached_tokens=request.cached_tokens,
         output_tokens=request.num_output_tokens,
     )
