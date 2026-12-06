@@ -390,8 +390,26 @@ def _apply_qwen4_moe_reasoning_mode(
         return
     mapped = _QWEN4_MOE_EFFORT_ALIASES.get(normalized)
     if mapped is not None:
-        # Qwen4ChatEncoder rejects enable_thinking alongside a differing reasoning_effort.
-        template_kwargs.pop("enable_thinking", None)
+        # Qwen4ChatEncoder rejects enable_thinking alongside a differing
+        # reasoning_effort, so resolve the pair here instead of dropping
+        # one side: an explicit enable_thinking=False always means "off",
+        # and an explicit True against an "off" effort is a caller
+        # conflict, not something to settle silently.
+        enable_thinking = template_kwargs.pop("enable_thinking", None)
+        if enable_thinking is False:
+            mapped = "off"
+        elif enable_thinking is True and mapped == "off":
+            raise InvalidRequestError(
+                "qwen4_moe: enable_thinking=true conflicts with "
+                f"reasoning_effort {effort!r}",
+                field="reasoning_effort",
+            )
+        elif normalized in ("medium", "moderate"):
+            logger.info(
+                "qwen4_moe: reasoning_effort %r is not a supported tier; "
+                "using 'high' (supported: off, low, high, xhigh)",
+                normalized,
+            )
         template_kwargs["reasoning_effort"] = mapped
 
 
