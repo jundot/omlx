@@ -1,0 +1,17 @@
+{
+  "architectures": [
+    "Qwen4MoeForConditionalGeneration"
+  ],
+  "model_type": "qwen4_moe",
+  "tie_word_embeddings": false,
+  "eos_token_id": [
+    248046,
+    248044
+  ],
+  "text_config": {
+    "model_type": "qwen4_moe_text"
+  },
+  "vision_config": {
+    "model_type": "qwen4_vision"
+  }
+}

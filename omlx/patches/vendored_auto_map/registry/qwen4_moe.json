@@ -1,0 +1,25 @@
+{
+  "model_type": "qwen4_moe",
+  "source_repo": "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+  "source_revision": "29cb24835d3c523ee1a1ebc70e29a33d450f61c0",
+  "modules": {
+    "tokenization_qwen4.py": {
+      "module": "omlx.patches.vendored_auto_map.vendor.qwen4.tokenization_qwen4",
+      "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18"
+    },
+    "encoding_qwen4.py": {
+      "module": "omlx.patches.vendored_auto_map.vendor.qwen4.encoding_qwen4",
+      "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+    },
+    "processing_qwen4.py": {
+      "module": "omlx.patches.vendored_auto_map.vendor.qwen4.processing_qwen4",
+      "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8"
+    }
+  },
+  "tokenizers": [
+    {"class_reference": "tokenization_qwen4.Qwen4Tokenizer"}
+  ],
+  "processors": [
+    {"class_reference": "processing_qwen4.Qwen4VLProcessor"}
+  ]
+}
