@@ -31,8 +31,6 @@ logger = logging.getLogger(__name__)
 _PATCHED = False
 # Shorter prefill chunks keep the stock body.
 _MIN_TOKENS = 1024
-# Multi-request verify/batched NAX crossover measured on M5 Ultra:
-# NAX beats routed_verify_window from 1.0 pair/expert (32 rows at E=256).
 _NAX_MIN_ROWS_PER_EXPERT = 1
 
 
@@ -184,15 +182,8 @@ def _fast_moe(self: Any, x: mx.array, target_verify: bool) -> mx.array:
 def routed_nax_moe(
     block: Any, x: mx.array, *, target_verify: bool = False
 ) -> mx.array | None:
-    """Run a multi-row Qwen MoE block on M5 NAX with fused weighted-sum.
-
-    Uses ``sort_routes`` + ``fused_gate_up_activation(..., row_map=...)`` +
-    ``nax_sorted_switch_linear`` + native ``moe_weighted_sum`` from 1.0 pair
-    per expert upward, where NAX beats per-row verify windows on M5 Ultra.
-    Returns None when unsupported or below the crossover so callers keep
-    their window or stock path.
-    """
-    if x.ndim != 3 or x.dtype not in (mx.float16, mx.bfloat16):
+    """Run a multi-row Qwen MoE block on M5 NAX with fused weighted-sum, or None."""
+    if x.ndim != 3:
         return None
     if getattr(block, "sharding_group", None) is not None:
         return None

@@ -6,6 +6,7 @@ from __future__ import annotations
 import mlx.core as mx
 import pytest
 from mlx_lm.models.switch_layers import SwitchGLU
+from mlx_vlm.models.switch_layers import SwitchGLU as VLMSwitchGLU
 
 import omlx.patches.qwen35_moe_gate_up as patch_mod
 from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
@@ -423,10 +424,6 @@ def test_vlm_decode_plan_follows_replaced_experts(monkeypatch):
 
 
 def test_vlm_batched_short_block_keeps_fused_gate_up(monkeypatch):
-    """Batched short blocks with B * top_k >= 64 must keep gate_up_proj instead
-    of falling back to the unfused VLMSwitchGLU forward."""
-    from mlx_vlm.models.switch_layers import SwitchGLU as VLMSwitchGLU
-
     mx.random.seed(23)
     glu = VLMSwitchGLU(512, 64, 16)
     glu.set_dtype(mx.bfloat16)

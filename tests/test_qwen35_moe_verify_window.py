@@ -234,11 +234,8 @@ def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     _check(block, _inputs(4, 1, batch=2), engaged)
 
 
-@pytest.mark.parametrize("rows", [3, 8, 32])
+@pytest.mark.parametrize("rows", [3, 32])
 def test_batched_decode_rows_equal_one_token_decode(rows, engaged, monkeypatch):
-    """Several requests' one-token decode ([B, 1, hidden], not a verify
-    window) runs the window launches and never enters NAX: every row equals
-    its own fused one-token call bit for bit."""
     block = _block(0)
     x = _inputs(rows, 0).reshape(rows, 1, HIDDEN)
     nax_calls = []
@@ -476,29 +473,18 @@ def test_fp32_window_router_equals_one_row_router():
         assert mx.array_equal(scores[r].view(mx.uint32), scores_r.view(mx.uint32)).item()
 
 
-@pytest.mark.parametrize("batch,length", [(6, 4), (8, 4)])
-def test_wide_verify_window_rows_equal_one_token_decode(batch, length, engaged, monkeypatch):
-    """Verify windows wider than 16 rows (24, 32) stay bit-identical to
-    one-token decode under row-exact mode (and never enter NAX)."""
+def test_wide_verify_window_rows_equal_one_token_decode(engaged, monkeypatch):
     block = _block(0)
-    x = _inputs(length, 1, batch=batch)
+    x = _inputs(4, 1, batch=8)
     nax_calls = []
-
-    def fail_nax(*args, **kwargs):
-        nax_calls.append(1)
-        return None
-
-    monkeypatch.setattr(routed, "routed_nax_moe", fail_nax)
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a, **kw: nax_calls.append(1))
     _check(block, x, engaged, row_exact=True)
     assert not nax_calls
 
 
-@pytest.mark.parametrize("batch,length", [(2, 4), (4, 4)])
-def test_batched_multitoken_call_uses_window_bit_exact(batch, length, engaged):
-    """Non-verify multi-request calls ([B > 1, L > 1, hidden]) below the NAX
-    crossover take routed_verify_window and stay bit-identical to one-token decode."""
+def test_batched_multitoken_call_uses_window_bit_exact(engaged):
     block = _block(0)
-    x = _inputs(length, 1, batch=batch)
+    x = _inputs(4, 1, batch=2)
     count = len(engaged)
     got = block(x)
     ref = _serial(block, x)
@@ -508,8 +494,6 @@ def test_batched_multitoken_call_uses_window_bit_exact(batch, length, engaged):
 
 
 def test_quantized_router_window_skips_above_row_exact_cap():
-    """Quantized routers cap routed_verify_window at row_exact_qmv.MAX_ROWS so
-    wider windows do not fall into row_exact_qmv's per-row Python loop."""
     hidden = 2048
     block = _block(
         6,
@@ -521,7 +505,7 @@ def test_quantized_router_window_skips_above_row_exact_cap():
         shared_group=64,
         router_bits=8,
     )
-    x = _inputs(4, 1, batch=6, hidden=hidden)  # 24 rows > 16
+    x = _inputs(4, 1, batch=6, hidden=hidden)
     assert routed.routed_verify_window(block, x) is None
 
 

@@ -159,9 +159,6 @@ def _on_nax_host() -> bool:
 
 
 def _nax_rows_ok(rows: int, w, *, min_rows_per_expert: int = 4) -> bool:
-    """Same gate as mlx's own choice of the sorted rhs kernel (GatherQMM:
-    B >= 16 rows and B / E >= 4); callers may pass a lower per-expert floor
-    where NAX already beats per-row decode/verify kernels."""
     return (
         rows >= 16
         and w.ndim == 3
@@ -337,7 +334,11 @@ def fused_gate_up_activation(
     )
 
 
+_DUMMY_IDX = None
+
+
 def _nax_switch_linear_supported(proj, dtype, *, n_align: int) -> bool:
+    global _DUMMY_IDX
     if proj is None or "bias" in proj or "global_scale" in proj:
         return False
     if not all(hasattr(proj, a) for a in ("group_size", "bits")):
@@ -347,32 +348,22 @@ def _nax_switch_linear_supported(proj, dtype, *, n_align: int) -> bool:
     if not isinstance(w, mx.array) or not isinstance(scales, mx.array) or w.ndim != 3:
         return False
     bits = int(proj.bits)
-    group_size = int(proj.group_size)
-    mode = getattr(proj, "mode", None) or "affine"
-    biases = proj.get("biases")
-    if mode == "affine":
-        if (
-            bits not in (4, 8)
-            or group_size not in (32, 64, 128)
-            or not isinstance(biases, mx.array)
-            or scales.dtype != dtype
-            or biases.dtype != dtype
-        ):
-            return False
-    elif mode == "mxfp4":
-        if bits != 4 or group_size != 32 or biases is not None or scales.dtype != mx.uint8:
-            return False
-    elif mode == "nvfp4":
-        if bits != 4 or group_size != 16 or biases is not None or scales.dtype != mx.uint8:
-            return False
-    elif mode == "mxfp8":
-        if bits != 8 or group_size != 32 or biases is not None or scales.dtype != mx.uint8:
-            return False
-    else:
+    if bits <= 0 or int(w.shape[1]) % n_align:
         return False
-    n = int(w.shape[1])
     k = int(w.shape[2]) * 32 // bits
-    return n % n_align == 0 and k % 32 == 0 and (int(w.shape[2]) * 32 == k * bits)
+    if _DUMMY_IDX is None:
+        _DUMMY_IDX = mx.zeros((16,), mx.uint32)
+    return _nax.supports(
+        mx.zeros((1, 1, k), dtype),
+        w,
+        scales,
+        proj.get("biases"),
+        _DUMMY_IDX,
+        int(proj.group_size),
+        bits,
+        getattr(proj, "mode", None) or "affine",
+        row_map=_DUMMY_IDX,
+    )
 
 
 def nax_batched_switch_eligible(
@@ -406,18 +397,8 @@ def nax_sorted_switch_linear(proj, x, indices, *, min_rows_per_expert: int = 4):
         return None
     if "bias" in proj or "global_scale" in proj:
         return None
-    if not all(hasattr(proj, a) for a in ("group_size", "bits")):
-        return None
     w = proj.get("weight")
-    scales = proj.get("scales")
-    if (
-        not isinstance(w, mx.array)
-        or not isinstance(scales, mx.array)
-        or not isinstance(x, mx.array)
-        or not isinstance(indices, mx.array)
-    ):
-        return None
-    if not _nax_rows_ok(
+    if not isinstance(w, mx.array) or not _nax_rows_ok(
         x.shape[0] if x.ndim == 3 else 0,
         w,
         min_rows_per_expert=min_rows_per_expert,
@@ -426,7 +407,7 @@ def nax_sorted_switch_linear(proj, x, indices, *, min_rows_per_expert: int = 4):
     return _nax.sorted_gather_qmm(
         x,
         w,
-        scales,
+        proj.scales,
         proj.get("biases"),
         indices,
         group_size=int(proj.group_size),

@@ -119,10 +119,7 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
-# Row-exact verify windows; the kernels index rows from the grid and stay
-# faster than stock gather_qmm through 64 rows (measured on M4 Max and M5
-# Ultra). On M5 NAX-supported formats, routed_nax_moe takes over on L > 1
-# windows from 1.0 pair/expert.
+# Row-exact verify windows up to 64 rows; routed_nax_moe takes over on M5 NAX from 1 pair/expert.
 WINDOW_MAX_ROWS = 64
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
@@ -1344,9 +1341,7 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
                 y = routed_nax_moe(self, x, target_verify=False)
                 if y is not None:
                     return y
-            # Batched one-token decode (L == 1) and short multi-request calls:
-            # every row runs the one-token arithmetic of its own stream so
-            # batched L == 1 decode stays row-exact with solo decode.
+            # Invariant: L == 1 batched decode stays on the row-exact window path.
             y = routed_verify_window(self, x)
             if y is not None:
                 return y.reshape(x.shape)

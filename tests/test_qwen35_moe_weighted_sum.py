@@ -9,8 +9,23 @@ import types
 import mlx.core as mx
 import pytest
 
+from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
+from mlx_vlm.models.switch_layers import SwitchGLU as VLMSwitchGLU
+
+from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.quant_matmul import fast
+from omlx.patches import m5_gather_qmm
+from omlx.patches import qwen35_moe_weighted_sum as ws
+from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+
+
+class _FakeQwen4Model:
+    pass
+
+
+_FakeQwen4Model.__module__ = "mlx_vlm.models.qwen4_exp.qwen4_exp"
 
 
 class _Switch:
@@ -202,16 +217,6 @@ def test_qwen3_moe_patch_matches_stock_and_skips_decode(monkeypatch, top_k):
 
 
 def test_nax_batched_switch_eligible_gates(monkeypatch):
-    from mlx_vlm.models.switch_layers import SwitchGLU as VLMSwitchGLU
-
-    from omlx.patches import m5_gather_qmm as m5
-    from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
-
-    class _FakeQwen4Model:
-        pass
-
-    _FakeQwen4Model.__module__ = "mlx_vlm.models.qwen4_exp.qwen4_exp"
-
     def _make_switch(bits: int, experts: int = 32):
         glu = VLMSwitchGLU(256, 128, experts)
         glu.set_dtype(mx.bfloat16)
@@ -224,38 +229,25 @@ def test_nax_batched_switch_eligible_gates(monkeypatch):
         return glu
 
     glu4 = _make_switch(4)
-    glu6 = _make_switch(6)
-    monkeypatch.setattr(m5, "_on_nax_host", lambda: True)
+    glu3 = _make_switch(3)
+    monkeypatch.setattr(m5_gather_qmm, "_on_nax_host", lambda: True)
     monkeypatch.setattr(mx.gather_qmm, "_omlx_m5_reroute", True, raising=False)
 
-    assert m5.nax_batched_switch_eligible(glu4, mx.bfloat16, 32, min_rows_per_expert=1)
-    assert not m5.nax_batched_switch_eligible(glu4, mx.bfloat16, 31, min_rows_per_expert=1)
-    assert not m5.nax_batched_switch_eligible(glu4, mx.float32, 32, min_rows_per_expert=1)
-    assert not m5.nax_batched_switch_eligible(glu6, mx.bfloat16, 64, min_rows_per_expert=1)
+    assert m5_gather_qmm.nax_batched_switch_eligible(glu4, mx.bfloat16, 32, min_rows_per_expert=1)
+    assert not m5_gather_qmm.nax_batched_switch_eligible(glu4, mx.bfloat16, 31, min_rows_per_expert=1)
+    assert not m5_gather_qmm.nax_batched_switch_eligible(glu4, mx.float32, 32, min_rows_per_expert=1)
+    assert not m5_gather_qmm.nax_batched_switch_eligible(glu3, mx.bfloat16, 64, min_rows_per_expert=1)
 
-    monkeypatch.setattr(m5, "_on_nax_host", lambda: False)
-    assert not m5.nax_batched_switch_eligible(glu4, mx.bfloat16, 64, min_rows_per_expert=1)
+    monkeypatch.setattr(m5_gather_qmm, "_on_nax_host", lambda: False)
+    assert not m5_gather_qmm.nax_batched_switch_eligible(glu4, mx.bfloat16, 64, min_rows_per_expert=1)
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
 def test_routed_nax_moe_matches_stock_and_respects_crossover(monkeypatch):
-    from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
-
-    from omlx.custom_kernels.nax import is_nax_available
-    from omlx.custom_kernels.quant_matmul import fast
-    from omlx.patches import m5_gather_qmm
-    from omlx.patches import qwen35_moe_weighted_sum as ws
-    from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
-
     if not is_nax_available() or not fast.has_symbol("moe_weighted_sum"):
         pytest.skip("requires M5 NAX and native moe_weighted_sum")
 
     m5_gather_qmm.apply_m5_gather_qmm_workaround()
-
-    class _FakeQwen4Model:
-        pass
-
-    _FakeQwen4Model.__module__ = "mlx_vlm.models.qwen4_exp.qwen4_exp"
 
     mx.random.seed(41)
     args = types.SimpleNamespace(
@@ -277,11 +269,9 @@ def test_routed_nax_moe_matches_stock_and_respects_crossover(monkeypatch):
     assert apply_qwen35_moe_gate_up_fusion(model) == 1
     mx.eval(block.parameters())
 
-    # Below 1.0 pair/expert (12 * 8 = 96 < 128): returns None so window handles it.
     x_small = (mx.random.normal((3, 4, 256)) * 0.2).astype(mx.bfloat16)
     assert ws.routed_nax_moe(block, x_small, target_verify=True) is None
 
-    # At and above 1.0 pair/expert (16 * 8 = 128, 24 * 8 = 192): runs NAX and matches stock.
     for shape in ((4, 4, 256), (6, 4, 256)):
         x = (mx.random.normal(shape) * 0.2).astype(mx.bfloat16)
         orig_call = getattr(
