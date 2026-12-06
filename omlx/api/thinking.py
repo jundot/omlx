@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import List, Optional, Tuple
 
-from ..utils.tokenizer import is_qwen3_model, is_qwen4_model
+from ..utils.tokenizer import is_qwen3_model
 
 # Tags used for thinking blocks
 _OPEN_TAG = "<think>"
@@ -116,7 +116,7 @@ def leading_thinking_only(tokenizer) -> bool:
     if _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG:
         return True
     name = _safe_tokenizer_attr(tokenizer, "name_or_path")
-    return isinstance(name, str) and (is_qwen3_model(name) or is_qwen4_model(name))
+    return isinstance(name, str) and (is_qwen3_model(name) or "qwen4" in name.lower())
 
 
 def prompt_opens_thinking(
