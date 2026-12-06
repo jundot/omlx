@@ -136,6 +136,8 @@ def ane_prefill_backend(model_type: str | None) -> str | None:
         return "k2"
     if model_type.startswith(("qwen3_5", "qwen3_6", "qwen3_8")):
         return "qwen"
+    if is_qwen4_exp_model_type(model_type):
+        return "qwen"
     return None
 
 

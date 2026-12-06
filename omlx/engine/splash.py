@@ -283,7 +283,7 @@ _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
-_REQUIRED_MODEL_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
+_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
 _PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
@@ -680,6 +680,14 @@ class SplashTarget:
         return SPLASH_YARN_CONTEXT
 
 
+def _tokenizer_dir(model_path: Path, family: str | None) -> Path:
+    if family == _QWEN4_FAMILY and not (model_path / "tokenizer.json").is_file():
+        compat = model_path / "tokenizer-compat"
+        if (compat / "tokenizer.json").is_file():
+            return compat
+    return model_path
+
+
 def _check_model(
     path: Path, configured_binary: str | None
 ) -> tuple[SplashBinary, str, dict] | str:
@@ -716,7 +724,8 @@ def _check_model(
         problem = _quantization_problem(config, binary)
         if problem:
             return problem
-    missing = [name for name in _REQUIRED_MODEL_FILES if not (path / name).is_file()]
+    tokenizer = _tokenizer_dir(path, family)
+    missing = [name for name in _TOKENIZER_FILES if not (tokenizer / name).is_file()]
     if missing:
         return f"Splash needs {', '.join(missing)} in the model folder"
     return binary, family, text
@@ -919,6 +928,11 @@ def _snapshot_additions(model_path: Path) -> dict[str, Path | bytes]:
         index = {**index, "weight_map": weight_map}
         additions[_SHARD_INDEX] = json.dumps(index, indent=2).encode()
     config = _read_config(model_path) or {}
+    tokenizer = _tokenizer_dir(model_path, splash_family(config))
+    if tokenizer != model_path:
+        for name in (*_TOKENIZER_FILES, "chat_template.jinja"):
+            if (tokenizer / name).is_file():
+                additions[name] = tokenizer / name
     if (
         splash_has_vision(config)
         and splash_family(config) != _INKLING2_FAMILY
@@ -979,9 +993,8 @@ def stage_model(model_path: Path, repo_id: str, hub_dir: Path) -> Path:
             link.symlink_to(path.resolve())
         for name, source in additions.items():
             entry = partial / name
+            entry.unlink(missing_ok=True)
             if isinstance(source, bytes):
-                # Replace the link: writing through it changes the model file.
-                entry.unlink(missing_ok=True)
                 entry.write_bytes(source)
             else:
                 entry.symlink_to(source.resolve())
@@ -1431,8 +1444,9 @@ class SplashEngine(BaseEngine):
     # -- lifecycle -----------------------------------------------------------------
 
     def _load_tokenizer(self) -> None:
-        self._tokenizer = AutoTokenizer.from_pretrained(str(self._path))
         config = _read_config(self._path) or {}
+        tokenizer = _tokenizer_dir(self._path, splash_family(config))
+        self._tokenizer = AutoTokenizer.from_pretrained(str(tokenizer))
         self._model_type = config.get("model_type")
 
     def _serve_command(self, port: int) -> list[str]:

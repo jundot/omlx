@@ -1355,7 +1355,7 @@
                                     <option value="">{{ t('modal.model_settings.lora_adapter_none') }}</option>
                                     <template x-for="a in loraAdapterOptions()" :key="a.path">
                                         <option :value="a.path"
-                                                :disabled="!!a.problem && a.path !== modelSettings.lora_adapter"
+                                                :disabled="loraAdapterDisabled(a)"
                                                 :selected="modelSettings.lora_adapter === a.path"
                                                 x-text="loraAdapterLabel(a)"></option>
                                     </template>

@@ -82,6 +82,41 @@ def mark_grammar_thinking_phase(
     return compiled_grammar
 
 
+def compile_qwen4_grammar(
+    compiler, fmt: dict, *, thinking: bool, max_whitespace_cnt: int
+):
+    """Compile an answer after Qwen4's prefilled thinking control tokens."""
+    if fmt["type"] == "json_schema":
+        fmt = {
+            "type": "sequence",
+            "elements": [
+                {"type": "regex", "pattern": rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"},
+                {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
+            ],
+        }
+    output = fmt
+    if thinking:
+        output = {
+            "type": "sequence",
+            "elements": [
+                {
+                    "type": "tag",
+                    "begin": "",
+                    "content": {
+                        "type": "any_text",
+                        "excludes": ["<think>", "</think>"],
+                    },
+                    "end": "</think>",
+                },
+                fmt,
+            ],
+        }
+    return mark_grammar_thinking_phase(
+        compiler.compile_structural_tag({"type": "structural_tag", "format": output}),
+        enabled=thinking,
+    )
+
+
 class GrammarConstraintProcessor:
     """Logits processor that enforces grammar constraints via xgrammar bitmask.
 
