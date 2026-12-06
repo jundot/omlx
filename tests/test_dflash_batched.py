@@ -365,6 +365,51 @@ def test_batched_forward_matches_rows_drafted_alone(make_drafter, window):
     assert batched.context_length(2) == sum(rows[2][0] for rows in plan if 2 in rows)
 
 
+def test_batched_forward_normalizes_the_sliced_hidden(monkeypatch):
+    """lm_head must receive norm(h[:, 1:]), a fresh contiguous tensor; a
+    non-contiguous slice of norm(h) takes MLX's slow 3-D quantized matmul."""
+
+    drafter = _tiny_drafter(seed=5)
+    model = drafter.model
+    orig_norm = model.norm
+    orig_logits = model._logits
+    norm_inputs = []
+    norm_outputs = []
+    hidden_inputs = []
+
+    def spy_norm(hidden):
+        norm_inputs.append(hidden.shape)
+        out = orig_norm(hidden)
+        norm_outputs.append(out)
+        return out
+
+    def spy_logits(hidden):
+        hidden_inputs.append(hidden)
+        return orig_logits(hidden)
+
+    monkeypatch.setattr(model, "norm", spy_norm)
+    monkeypatch.setattr(model, "_logits", spy_logits)
+
+    _run_cycles(drafter, [{0: (5, 2), 1: (4, 3)}])
+    assert norm_inputs == [(2, BLOCK - 1, HIDDEN)]
+    assert hidden_inputs[0] is norm_outputs[0]
+
+    mx.random.seed(11)
+    h = mx.random.normal((2, BLOCK, HIDDEN))
+    sliced = orig_norm(h)[:, 1:]
+    contiguous = orig_norm(h[:, 1:])
+    mx.eval(sliced, contiguous)
+    assert mx.array_equal(sliced, contiguous).item()
+
+    bf16_norm = nn.RMSNorm(HIDDEN, eps=1e-6)
+    bf16_norm.weight = orig_norm.weight.astype(mx.bfloat16)
+    bf16_h = h.astype(mx.bfloat16)
+    sliced = bf16_norm(bf16_h)[:, 1:]
+    contiguous = bf16_norm(bf16_h[:, 1:])
+    mx.eval(sliced, contiguous)
+    assert mx.array_equal(sliced, contiguous).item()
+
+
 def test_predraft_adopt_matches_drafting_committed_rows():
     """A predraft over every verify row equals drafting the committed rows, and
     a discarded one leaves the ring as it was, across ring wrap-around."""
