@@ -4554,13 +4554,11 @@ def _nucleus_support(sampler, combined_lp):
     return ids, logp, exact
 
 
-def _verify_stochastic(
-    sampler, combined_lp, drafts, draft_accept_lps, *, allow_nucleus=True
-):
+def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps):
     """``_stochastic_verify_tokens`` packet plus a trailing 1 when it is valid."""
     import mlx.core as mx
 
-    if allow_nucleus and int(drafts.shape[0]) > 0 and _nucleus_verify_eligible(
+    if int(drafts.shape[0]) > 0 and _nucleus_verify_eligible(
         sampler, combined_lp.shape[-1]
     ):
         ids, logp, exact = _nucleus_support(sampler, combined_lp)
@@ -4952,9 +4950,6 @@ def _run_verify_cycle_chain(
                     combined_lp,
                     state.drafts,
                     state.draft_accept_lps,
-                    allow_nucleus=not (
-                        can_predraft and callable(getattr(drafter, "predraft", None))
-                    ),
                 )
             if can_predraft:
                 m_arr = result[:1]
@@ -4981,6 +4976,9 @@ def _run_verify_cycle_chain(
             if not verify_packet[-1]:
                 # The dense redraw can choose a different row or correction.
                 prepared_block = None
+                if predrafted:
+                    drafter.discard_predraft()
+                    predrafted = False
             host = _settled_verify(
                 verify_packet,
                 sampler,

@@ -4132,6 +4132,34 @@ def test_block_drafter_clips_sampled_draft_distributions():
     assert min(width for _, width in _verify_widths(model)) < 6
 
 
+@pytest.mark.parametrize("rows", [1, 2])
+def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
+    verify = bg._verify_stochastic
+
+    def redrawn(*args, **kwargs):
+        packet = verify(*args, **kwargs)
+        return mx.concatenate([packet[:-1], mx.zeros((1,), dtype=mx.int32)])
+
+    monkeypatch.setattr(bg, "_verify_stochastic", redrawn)
+    model = _drafted_counting_model(2)
+    drafter = model._omlx_drafter
+    calls = []
+    drafter.predraft = lambda *args: calls.append("predraft") or True
+    drafter.predraft_batch = lambda items: calls.append("predraft") or True
+    drafter.adopt_predraft = lambda *args: calls.append("adopt")
+    drafter.adopt_predraft_batch = lambda *args: calls.append("adopt")
+    drafter.discard_predraft = lambda: calls.append("discard")
+    prompts = [[1, 2], [10, 11]][:rows]
+    generate(
+        model,
+        prompts,
+        [12] * rows,
+        samplers=[make_sampler(temp=0.7, top_p=0.9) for _ in prompts],
+    )
+    assert "predraft" in calls
+    assert "adopt" not in calls
+
+
 def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
     mx.random.seed(seed)
     model = qwen3.Model(
