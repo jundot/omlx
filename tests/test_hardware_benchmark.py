@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for hardware detection functions used in omlx.ai benchmark integration."""
 
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -37,10 +38,11 @@ class TestParseChipInfo:
         assert parse_chip_info("Apple M5 Pro") == ("M5", "Pro")
 
     def test_fallback(self):
-        assert parse_chip_info("Apple Silicon") == ("M1", "")
+        # Detection failure must not mislabel the machine as M1 (#6034).
+        assert parse_chip_info("Apple Silicon") == ("Unknown", "")
 
     def test_empty_string(self):
-        assert parse_chip_info("") == ("M1", "")
+        assert parse_chip_info("") == ("Unknown", "")
 
 
 class TestSystemToolsUseAbsolutePath:
@@ -83,11 +85,29 @@ class TestSystemToolsUseAbsolutePath:
             assert self._cmd_of(mock_run)[0] == "/usr/sbin/ioreg"
 
     def test_chip_name_falls_back_when_tool_missing(self):
-        # Simulates /usr/sbin not on PATH (FileNotFoundError) -> M1 fallback,
-        # which is exactly the #1322 symptom the absolute path prevents.
+        # Simulates /usr/sbin not on PATH (FileNotFoundError) — every tool is
+        # gone, so detection gives up and must not report a specific chip.
         with patch("omlx.utils.hardware.subprocess.run", side_effect=FileNotFoundError):
             assert get_chip_name() == "Apple Silicon"
-            assert parse_chip_info(get_chip_name()) == ("M1", "")
+            assert parse_chip_info(get_chip_name()) == ("Unknown", "")
+
+    def test_chip_name_falls_back_to_system_profiler(self):
+        # brand_string absent (VM guest, newer macOS): the SPHardwareDataType
+        # "Chip:" line still names the silicon.
+        profiler_output = (
+            "Hardware:\n\n    Hardware Overview:\n\n"
+            "      Model Name: Mac Studio\n"
+            "      Chip: Apple M5 Ultra\n"
+        )
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "/usr/sbin/sysctl":
+                raise subprocess.CalledProcessError(1, cmd)
+            return MagicMock(stdout=profiler_output)
+
+        with patch("omlx.utils.hardware.subprocess.run", side_effect=fake_run):
+            assert get_chip_name() == "Apple M5 Ultra"
+            assert parse_chip_info(get_chip_name()) == ("M5", "Ultra")
 
 
 class TestComputeOwnerHash:

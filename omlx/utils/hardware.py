@@ -59,7 +59,13 @@ class HardwareInfo:
 
 def get_chip_name() -> str:
     """
-    Get Apple Silicon chip name via sysctl.
+    Get Apple Silicon chip name.
+
+    Fallback chain:
+    1. sysctl machdep.cpu.brand_string (fast, canonical)
+    2. system_profiler SPHardwareDataType "Chip:" line — covers hosts where
+       brand_string is absent (VM guests, newer macOS builds)
+    3. "Apple Silicon" as last resort
 
     Returns:
         Chip name (e.g., "Apple M4 Pro") or "Apple Silicon" as fallback.
@@ -71,9 +77,24 @@ def get_chip_name() -> str:
             text=True,
             check=True,
         )
-        return result.stdout.strip()
+        name = result.stdout.strip()
+        if name:
+            return name
     except Exception:
-        return "Apple Silicon"
+        pass
+    try:
+        result = subprocess.run(
+            [_SYSTEM_PROFILER, "SPHardwareDataType"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        match = re.search(r"^\s*Chip:\s*(.+)$", result.stdout, re.MULTILINE)
+        if match:
+            return match.group(1).strip()
+    except Exception:
+        pass
+    return "Apple Silicon"
 
 
 def get_total_memory_bytes() -> int:
@@ -325,7 +346,9 @@ def parse_chip_info(chip_string: str) -> tuple[str, str]:
     """
     match = re.search(r"M(\d+)\s*(Pro|Max|Ultra)?", chip_string)
     if not match:
-        return ("M1", "")
+        # Never invent a specific chip — a detection failure must not
+        # publish as "M1" on the community leaderboard (#6034).
+        return ("Unknown", "")
     chip_name = f"M{match.group(1)}"
     chip_variant = match.group(2) or ""
     return (chip_name, chip_variant)
