@@ -1114,6 +1114,13 @@ _QUOTED = re.compile(r"['\"]([^'\"]+)['\"]")
 # `reasoning_effort in levels` where the template sets `levels` to a literal.
 _EFFORT_NAME_CHECK = re.compile(r"reasoning_effort\s+(?:not\s+)?in\s+([A-Za-z_]\w*)")
 _DICT_KEY = re.compile(r"['\"]([^'\"]+)['\"]\s*:")
+# Python-rendered checkpoints declare levels in code instead of Jinja:
+# `reasoning_effort: Literal["xhigh", "high", "low", "off"]` in a custom
+# tokenizer's apply_chat_template, or a SUPPORTED_REASONING_EFFORTS literal.
+_EFFORT_LITERAL_ANNOT = re.compile(r"reasoning_effort\s*:\s*Literal\[([^\]]*)\]")
+_EFFORT_SUPPORTED_CONST = re.compile(
+    r"SUPPORTED_REASONING_EFFORTS\s*[:=]\s*([\[(][^\])]*[\])])"
+)
 
 
 def detect_reasoning_effort(
@@ -1127,7 +1134,7 @@ def detect_reasoning_effort(
     if template_text is None:
         template_text = _read_chat_template_text(model_path)
     if not template_text or "reasoning_effort" not in template_text:
-        return None
+        return _detect_python_reasoning_effort(model_path)
     named = set()
     for match in _EFFORT_CHECK.finditer(template_text):
         named.update(_QUOTED.findall(match.group(1)))
@@ -1141,6 +1148,35 @@ def detect_reasoning_effort(
             # A dict literal names the accepted levels as its keys.
             pattern = _DICT_KEY if text.startswith("{") else _QUOTED
             named.update(pattern.findall(text))
+    return [level for level in REASONING_EFFORT_LEVELS if level in named]
+
+
+def _detect_python_reasoning_effort(model_path: Path) -> list[str] | None:
+    """Effort levels a checkpoint's Python prompt renderer declares.
+
+    Custom-code tokenizers (tiktoken Qwen4 checkpoints, for example) render
+    prompts in Python and take ``reasoning_effort`` as a ``Literal`` or a
+    ``SUPPORTED_REASONING_EFFORTS`` constant — there is no Jinja text to
+    scan, so the template probe cannot see them (issue #6060).
+    """
+    try:
+        sources = sorted(model_path.glob("*.py"))
+    except OSError:
+        return None
+    named = set()
+    for source in sources:
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "reasoning_effort" not in text and "REASONING_EFFORT" not in text:
+            continue
+        for match in _EFFORT_LITERAL_ANNOT.finditer(text):
+            named.update(_QUOTED.findall(match.group(1)))
+        for match in _EFFORT_SUPPORTED_CONST.finditer(text):
+            named.update(_QUOTED.findall(match.group(1)))
+    if not named:
+        return None
     return [level for level in REASONING_EFFORT_LEVELS if level in named]
 
 
