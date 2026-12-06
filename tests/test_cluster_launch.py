@@ -564,6 +564,115 @@ def test_supervisor_stop_handles_reused_group_permission_error(
     assert supervisor.status().phase == "stopped"
 
 
+def test_supervisor_status_stays_stopping_while_teardown_runs(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    """#6064: the launcher's own SIGTERM exit must not read as a job failure.
+
+    Between the group SIGTERM and the verified teardown, ``returncode`` is
+    -15 while readers like the memory enforcer still poll ``status()``.
+    """
+
+    class Launcher:
+        pid = 43213
+        stdout = None
+        stderr = None
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            self.returncode = -signal.SIGTERM
+            return self.returncode
+
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    supervisor._phase = "ready"
+    supervisor.process = Launcher()
+
+    observed = []
+
+    def record_group_exit(_pgid, _timeout):
+        status = supervisor.status()
+        observed.append((status.phase, status.returncode, status.failure_reason))
+        return True
+
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(
+        launch, "_wait_for_process_group_exit", record_group_exit
+    )
+    monkeypatch.setattr(launch.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(
+        launch.DistributedJobSupervisor,
+        "_sweep_rank_leftovers",
+        lambda self, **_kw: [],
+    )
+    monkeypatch.setattr(
+        launch.DistributedJobSupervisor,
+        "_reap_remote_ranks",
+        lambda self, **_kw: None,
+    )
+
+    supervisor.stop()
+
+    assert observed == [("stopping", -signal.SIGTERM, None)]
+    assert supervisor.status().phase == "stopped"
+
+
+def test_supervisor_unverified_teardown_reports_failed_phase(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    """A teardown that cannot verify exit is a real failure, not a stop."""
+
+    class Launcher:
+        pid = 43214
+        stdout = None
+        stderr = None
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            self.returncode = -signal.SIGTERM
+            return self.returncode
+
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    supervisor._phase = "ready"
+    supervisor.process = Launcher()
+
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(
+        launch, "_wait_for_process_group_exit", lambda _pgid, _timeout: False
+    )
+    monkeypatch.setattr(launch.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(
+        launch.DistributedJobSupervisor,
+        "_sweep_rank_leftovers",
+        lambda self, **_kw: ["rank 1 survived the group kill"],
+    )
+    monkeypatch.setattr(
+        launch.DistributedJobSupervisor,
+        "_reap_remote_ranks",
+        lambda self, **_kw: None,
+    )
+
+    with pytest.raises(launch.DistributedTeardownError):
+        supervisor.stop()
+
+    assert supervisor.status().phase == "failed"
+
+
 def test_remote_preflight_uses_prompt_free_noninteractive_ssh(monkeypatch):
     calls = []
     versions = _local_runtime_versions()

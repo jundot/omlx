@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import signal
 import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1268,6 +1269,59 @@ def test_runtime_failure_reconciles_supervisor_terminal_state(monkeypatch):
 
     assert engine.runtime_failed_reason is not None
     assert "rank 0 exited with code 75" in engine.runtime_failed_reason
+
+
+def test_runtime_failure_ignores_sigterm_during_intentional_stop(monkeypatch):
+    """#6064: the supervisor's own SIGTERM must not mark the runtime failed.
+
+    While ``stop()`` is tearing the job down, the launcher already reports
+    -15 but the phase is still ``stopping``; readers like the memory
+    enforcer poll ``runtime_failed_reason`` in that window.
+    """
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-signal.SIGTERM,
+            failure_reason=None,
+            phase="stopping",
+        ),
+    )
+
+    assert engine.runtime_failed_reason is None
+
+
+def test_runtime_failure_still_reports_a_real_failure_mid_stop(monkeypatch):
+    """A genuine rank failure surfacing during teardown still counts."""
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-signal.SIGTERM,
+            failure_reason="rank 1 lost peer during teardown",
+            phase="stopping",
+        ),
+    )
+
+    assert engine.runtime_failed_reason == "rank 1 lost peer during teardown"
+
+
+def test_runtime_failure_reports_unexpected_exit_while_ready(monkeypatch):
+    """A launcher exit with no stop in flight is still terminal."""
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-signal.SIGTERM,
+            failure_reason=None,
+            phase="ready",
+        ),
+    )
+
+    assert "exited with code" in engine.runtime_failed_reason
 
 
 @pytest.mark.asyncio
