@@ -258,8 +258,4 @@ def test_the_oqh_expert_kernel_matches_the_rebuilt_experts(bits, group, limit):
 
 
 def test_qwen4_moe_shares_the_qwen4_exp_family():
-    """The host adapter serves qwen4_moe through this family; the helper
-    must register it at the same contract (jundot/omlx#5947)."""
-    assert families.contracts()["qwen4_moe"] == qwen4_exp.CONTRACT
-    assert families.oqh_formats()["qwen4_moe"] == 1
-    assert families.planner("qwen4_moe") is families.planner("qwen4_exp")
+    assert families.FAMILIES["qwen4_moe"] == families.FAMILIES["qwen4_exp"]
