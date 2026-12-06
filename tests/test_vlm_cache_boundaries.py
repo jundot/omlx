@@ -360,3 +360,47 @@ def test_mixed_length_sound_clips_key_each_run():
     # The padded short row hashes as the same clip sent alone.
     solo = prepare_sound_clips_case([1] * 4 + [AUDIO] * 2 + [3] * 4, [short])
     assert a[5][0] == solo[5][0]
+
+def test_tool_result_images_get_canonical_placeholders():
+    """Images inside role=tool content parts are formatted like user-turn images."""
+    engine = VLMBatchedEngine(model_name="tool-image-test")
+    engine._vlm_model = MagicMock()
+    engine._vlm_model.config.model_type = "qwen3_vl"
+    messages = [
+        {"role": "user", "content": "What product is this?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "vision_analyze", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": [
+                {"type": "text", "text": "Image loaded."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AAAA"},
+                },
+            ],
+        },
+    ]
+
+    formatted, ranges = engine._format_messages_for_vlm_template(
+        messages, num_images=1
+    )
+
+    assert formatted[2]["role"] == "tool"
+    assert formatted[2]["tool_call_id"] == "c1"
+    assert formatted[2]["content"] == [
+        {"type": "text", "text": "Image loaded."},
+        {"type": "image"},
+    ]
+    assert ranges == [(2, 1)]
+

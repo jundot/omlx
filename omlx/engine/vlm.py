@@ -3283,7 +3283,7 @@ class VLMBatchedEngine(BaseEngine):
         num_audios: int = 0,
         num_videos: int = 0,
     ) -> tuple[list[dict[str, Any] | str], list[tuple[int, int]]]:
-        """Format VLM messages with image/audio/video tokens on media-bearing user turns."""
+        """Format VLM messages with image/audio/video tokens on media-bearing user and tool turns."""
         from mlx_vlm.prompt_utils import extract_text_from_content, get_message_json
 
         model_type = self.model_type or getattr(
@@ -3339,18 +3339,23 @@ class VLMBatchedEngine(BaseEngine):
                     remaining_videos,
                 )
                 remaining_videos -= msg_num_videos
-            if role == "user":
+            if role in ("user", "tool"):
+                # Tool results can carry images (agent screenshots, MCP
+                # ImageContent). The positional fallback stays user-only.
                 explicit_images = self._count_content_parts(
                     raw_content, image_part_types
-                )
-                explicit_audios = self._count_content_parts(
-                    raw_content, audio_part_types
                 )
                 if explicit_images > 0 and remaining_images > 0:
                     msg_num_images = min(explicit_images, remaining_images)
                     remaining_images -= msg_num_images
-                elif (
-                    not has_explicit_images
+
+            if role == "user":
+                explicit_audios = self._count_content_parts(
+                    raw_content, audio_part_types
+                )
+                if (
+                    msg_num_images == 0
+                    and not has_explicit_images
                     and remaining_images > 0
                     and not assigned_fallback_images
                 ):
@@ -3387,7 +3392,36 @@ class VLMBatchedEngine(BaseEngine):
                     or msg.get("reasoning_content")
                 )
             ):
-                formatted_messages.append(msg)
+                if (
+                    role == "tool"
+                    and msg_num_images > 0
+                    and isinstance(raw_content, list)
+                ):
+                    # Templates expect the canonical {"type": "image"}
+                    # placeholder; the original parts carry data URIs that
+                    # must never reach the prompt text.
+                    tool_msg = dict(msg)
+                    tool_content: list[Any] = []
+                    inserted_images = 0
+                    for item in raw_content:
+                        if isinstance(item, dict):
+                            item_type = item.get("type", "")
+                            item_text = item.get("text", "")
+                        else:
+                            item_type = getattr(item, "type", "")
+                            item_text = getattr(item, "text", "")
+                        if item_type in image_part_types:
+                            if inserted_images < msg_num_images:
+                                tool_content.append({"type": "image"})
+                                inserted_images += 1
+                        elif item_type == "text":
+                            tool_content.append({"type": "text", "text": item_text})
+                        else:
+                            tool_content.append(item)
+                    tool_msg["content"] = tool_content
+                    formatted_messages.append(tool_msg)
+                else:
+                    formatted_messages.append(msg)
             elif model_type == "glm5_next" and (
                 msg_num_images > 0 or msg_num_audios > 0
             ):
