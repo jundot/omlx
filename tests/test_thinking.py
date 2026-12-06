@@ -541,10 +541,12 @@ def test_prompt_opened_complete_text_matches_stream(text, truncated):
     )
 
 
-def test_qwen3_keeps_quoted_think_tags_in_the_answer():
-    qwen = SimpleNamespace(
-        think_start="<think>", name_or_path="Jundot/Qwen3.8-Flash-Next-oQ4e-mtp"
-    )
+@pytest.mark.parametrize(
+    "name",
+    ["Jundot/Qwen3.8-Flash-Next-oQ4e-mtp", "mlx-community/Qwen4-35B-A3B-oQ6e-mtp"],
+)
+def test_qwen_keeps_quoted_think_tags_in_the_answer(name):
+    qwen = SimpleNamespace(think_start="<think>", name_or_path=name)
     other = SimpleNamespace(
         think_start="<think>", name_or_path="mlx-community/DeepSeek-V4.1-Flash"
     )
