@@ -5597,6 +5597,12 @@ class Qwen4ExpModel(nn.Module):
         if capture and self.args.model_type == "qwen4_moe_text":
             owner = getattr(self, "_omlx_mtp_prime_host", None)
             draft_capture = owner is not None and getattr(owner(), "_omlx_drafter", None) is not None
+        if draft_capture and self._loop_schedule is not None:
+            # Looped checkpoints change the visit count, so the drafter's
+            # layer-index taps no longer name stable features. Fail safe to
+            # stock behaviour: no draft capture, drafter stays disabled.
+            draft_capture = False
+            capture = set()
         target_verify = gdn_sink is not None
         # Each layer's tail residual write stays pending and is applied inside
         # the next hyper-connection norm; ``hidden_states`` is the residual
