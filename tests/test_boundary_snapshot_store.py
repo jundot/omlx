@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for BoundarySnapshotSSDStore and _BoundarySnapshotProvider."""
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
@@ -23,6 +24,7 @@ from omlx.cache.boundary_snapshot_store import (
     BoundarySnapshotSSDStore,
     reset_boundary_snapshot_root,
 )
+from omlx.cache.paged_ssd_cache import _TENSOR_ALIASES_METADATA_KEY
 
 
 # ---------------------------------------------------------------------------
@@ -1149,3 +1151,53 @@ class TestBoundarySnapshotProvider:
 
         assert not bool(provider)
         assert 1024 not in provider
+
+
+def test_sidecar_deduplicates_identical_cross_layer_tensors(tmp_path: Path):
+    mx.random.seed(11)
+    c0 = mx.random.normal((1, 3, 64)).astype(mx.float16)
+    s0 = mx.random.normal((1, 4, 16, 16)).astype(mx.float32)
+    c1 = mx.random.normal((1, 3, 64)).astype(mx.float16)
+    s1 = mx.random.normal((1, 4, 16, 16)).astype(mx.float32)
+    s0_copy = mx.array(np.array(s0))
+    mx.eval(c0, s0, c1, s1, s0_copy)
+
+    extracted = [
+        {"state": (c0, s0), "meta_state": (), "class_name": "ArraysCache", "cache_type": "ArraysCache"},
+        {"state": (c1, s1), "meta_state": (), "class_name": "ArraysCache", "cache_type": "ArraysCache"},
+        {"state": (c0, s0_copy), "meta_state": (), "class_name": "ArraysCache", "cache_type": "ArraysCache"},
+    ]
+
+    store = BoundarySnapshotSSDStore(tmp_path, pending_max_bytes=16 * 1024**2)
+    try:
+        tensors_raw, raw_meta = store._serialize_extracted(extracted, "req-raw", 256)
+        assert len(tensors_raw) == 4
+        assert raw_meta["gdn_sidecar_format_version"] == "3"
+        from_raw = store._deserialize(tensors_raw, raw_meta)
+        assert from_raw is not None
+        assert mx.array_equal(from_raw[2]["state"][0], c0).item()
+        assert mx.array_equal(from_raw[2]["state"][1], s0).item()
+
+        assert store.save("req-dedup", 256, [object()], lambda _s: (extracted, None))
+        staged = store.take_staged_file("req-dedup", 256, timeout_s=5.0)
+        assert staged is not None
+        arrays, meta = mx.load(str(staged), return_metadata=True)
+        assert meta["gdn_sidecar_format_version"] == "3"
+        assert json.loads(meta[_TENSOR_ALIASES_METADATA_KEY]) == {
+            "layer_2_state_0": "layer_0_state_0",
+            "layer_2_state_1": "layer_0_state_1",
+        }
+        assert len(arrays) == 4
+
+        restored = store.load_file(staged)
+        assert restored is not None
+        assert restored[2]["state"][0] is restored[0]["state"][0]
+        assert restored[2]["state"][1] is restored[0]["state"][1]
+        assert mx.array_equal(restored[1]["state"][1], s1).item()
+        assert mx.array_equal(restored[2]["state"][1], s0).item()
+
+        bad_meta = dict(meta)
+        bad_meta[_TENSOR_ALIASES_METADATA_KEY] = json.dumps({"layer_2_state_0": "missing"})
+        assert store._reconstruct_from_safetensors(arrays, bad_meta) is None
+    finally:
+        store.shutdown()
