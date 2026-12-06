@@ -1262,7 +1262,7 @@ EXPECTED = {
     ): ("read " "bits",),
     (
         "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py",
-        "_nax_prefill_ok",
+        "_nax_layout_ok",
     ): ("read " "group_size",),
     (
         "omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_fused.py",
