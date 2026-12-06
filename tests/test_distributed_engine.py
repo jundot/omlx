@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import signal
 import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1268,6 +1269,40 @@ def test_runtime_failure_reconciles_supervisor_terminal_state(monkeypatch):
 
     assert engine.runtime_failed_reason is not None
     assert "rank 0 exited with code 75" in engine.runtime_failed_reason
+
+
+def test_own_sigterm_during_stop_is_not_a_runtime_failure(monkeypatch):
+    """The -15 the supervisor's own SIGTERM leaves is not a rank crash.
+
+    stop() marks the supervisor "stopping" before it signals the process
+    group; any read of runtime_failed_reason in that window must stay
+    clean so the unload logs no ERROR and the pool never latches a dead
+    engine. (#6064)
+    """
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-signal.SIGTERM,
+            failure_reason=None,
+            phase="stopping",
+        ),
+    )
+
+    assert engine.runtime_failed_reason is None
+
+    # A genuine crash racing the stop still marks the engine failed.
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=1,
+            failure_reason=None,
+            phase="stopping",
+        ),
+    )
+    assert engine.runtime_failed_reason is not None
 
 
 @pytest.mark.asyncio

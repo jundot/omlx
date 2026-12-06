@@ -2779,6 +2779,12 @@ class DistributedJobSupervisor:
         launches`` enough evidence to finish the job (G8).
         """
 
+        # status() turns a non-stopped phase plus a dead launcher into a
+        # failure — and the launcher is about to die by the SIGTERM below,
+        # long before phase reaches "stopped" at the end of teardown. Mark
+        # the stop intent up front so readers do not record oMLX's own
+        # shutdown signal as a rank crash.
+        self._phase = "stopping"
         process = self.process
         if process is not None:
             process_group = process.pid
@@ -3140,7 +3146,19 @@ class DistributedJobSupervisor:
         returncode = process.poll() if process is not None else None
         phase = self._phase
         failure_reason = self._failure_reason()
-        if phase != "stopped" and (failure_reason or returncode is not None):
+        # ``_terminate`` sets phase "stopping" before sending SIGTERM; the
+        # launcher's resulting -15 exit is the requested shutdown, not a
+        # crash. Any other exit (or a real failure marker) still counts.
+        expected_stop = (
+            phase == "stopping"
+            and failure_reason is None
+            and returncode == -signal.SIGTERM
+        )
+        if (
+            phase != "stopped"
+            and not expected_stop
+            and (failure_reason or returncode is not None)
+        ):
             phase = "failed"
             if failure_reason is None:
                 failure_reason = self._runtime_failure_reason()

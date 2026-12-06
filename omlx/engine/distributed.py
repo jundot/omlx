@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import shlex
+import signal
 import subprocess
 import time
 from collections.abc import AsyncIterator
@@ -325,7 +326,16 @@ class DistributedBatchedEngine(BatchedEngine):
         if self._runtime_failed_reason is None and getattr(self, "_supervisor", None) is not None:
             status = self._supervisor.status()
             reason = status.failure_reason
-            if reason is None and status.returncode is not None:
+            # The -15 exit during "stopping" is our own SIGTERM — the
+            # teardown the engine asked for, not a rank crash.
+            if (
+                reason is None
+                and status.returncode is not None
+                and not (
+                    getattr(status, "phase", None) == "stopping"
+                    and status.returncode == -signal.SIGTERM
+                )
+            ):
                 reason = f"distributed job exited with code {status.returncode}"
             if reason:
                 self._mark_runtime_failed(reason)

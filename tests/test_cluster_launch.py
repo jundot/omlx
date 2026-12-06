@@ -2039,6 +2039,79 @@ def test_supervisor_stop_retries_sigkill_once_then_succeeds(
     assert supervisor.status().phase == "stopped"
 
 
+def test_supervisor_status_treats_own_sigterm_as_expected_stop(tmp_path):
+    """A launcher dead by -15 during "stopping" is the requested teardown.
+
+    Between killpg(SIGTERM) and the end of ``_terminate`` the launcher is
+    already dead while ``_phase`` is still mid-stop. status() must not flag
+    that window as a failure; every other exit path still counts.
+    """
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        state_dir=str(tmp_path),
+    )
+    launcher = _fake_launcher()
+    launcher.returncode = -signal.SIGTERM
+    supervisor.process = launcher
+    supervisor._phase = "stopping"
+
+    status = supervisor.status()
+    assert status.phase == "stopping"
+    assert status.failure_reason is None
+
+    # A crash racing the shutdown still reports as a failure.
+    launcher.returncode = -signal.SIGKILL
+    assert supervisor.status().phase == "failed"
+    launcher.returncode = 1
+    assert supervisor.status().phase == "failed"
+
+    # A recorded rank failure surfaces even inside the -15 window.
+    launcher.returncode = -signal.SIGTERM
+    supervisor.failure_event = {"type": "rank_exit", "reason": "out of memory"}
+    assert supervisor.status().phase == "failed"
+
+
+def test_supervisor_stop_mid_teardown_status_is_not_failed(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        state_dir=str(tmp_path),
+    )
+    launcher = _fake_launcher()
+    supervisor.process = launcher
+    supervisor._phase = "ready"
+    supervisor._write_launch_manifest()
+    # The group reads alive until our SIGTERM lands; killpg marks the
+    # launcher dead exactly like a real SIGTERM'd process would.
+    monkeypatch.setattr(
+        launch,
+        "_process_group_alive",
+        lambda _pgid: launcher.returncode is None,
+    )
+    monkeypatch.setattr(
+        launch.os,
+        "killpg",
+        lambda pgid, sig: setattr(launcher, "returncode", -signal.SIGTERM),
+    )
+    observed = []
+    monkeypatch.setattr(
+        supervisor,
+        "_reap_remote_ranks",
+        lambda: observed.append(supervisor.status()),
+    )
+    monkeypatch.setattr(supervisor, "_sweep_rank_leftovers", lambda **_kw: [])
+
+    supervisor.stop()
+
+    assert observed
+    assert observed[0].phase == "stopping"
+    assert observed[0].failure_reason is None
+    assert supervisor.status().phase == "stopped"
+
+
 def test_supervisor_stop_raises_and_keeps_state_when_group_survives(
     tmp_path, monkeypatch, mock_cluster_ssh
 ):
