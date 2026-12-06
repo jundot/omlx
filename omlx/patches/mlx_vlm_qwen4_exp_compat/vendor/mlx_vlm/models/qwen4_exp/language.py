@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import math
@@ -3566,6 +3567,62 @@ _PLE_SMALL_GATHER_ROWS = 256
 _PLE_REARM_FLOOR_SECONDS = 0.0005
 _PLE_REARM_PER_ROW_SECONDS = 2e-6
 _PLE_REARM_MIN_INTERVAL_SECONDS = 60.0
+_PLE_ROW_BATCH_ROWS = 256
+_PLE_ROW_BATCH_MAX_GAP = 65536
+_PLE_ROW_READ_RETRY_SECONDS = 60.0
+_PLE_MINCORE = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p
+)(("mincore", ctypes.CDLL(None)))
+
+
+def _ple_plan_row_runs(fd, rows, base_offset, row_bytes):
+    unique, inverse = np.unique(rows, return_inverse=True)
+    index = np.arange(unique.size)
+    first = np.ones(unique.size, dtype=bool)
+    if unique.size > 1:
+        first[1:] = (np.diff(unique) - 1) * row_bytes > _PLE_ROW_BATCH_MAX_GAP
+    run = np.maximum.accumulate(np.where(first, index, 0))
+    first |= (index - run) % _PLE_ROW_BATCH_ROWS == 0
+    run = np.maximum.accumulate(np.where(first, index, 0))
+    inner = ((unique - unique[run]) * row_bytes).tolist()
+    starts = np.flatnonzero(first)
+    stops = np.append(starts[1:], unique.size)
+    packed = np.empty((unique.size, row_bytes), dtype=np.uint8)
+    target = memoryview(packed).cast("B")
+    runs = [
+        (fd, low, high, offset, length, row_bytes, inner, target)
+        for low, high, offset, length in zip(
+            starts.tolist(),
+            stops.tolist(),
+            (base_offset + unique[starts].astype(np.int64) * row_bytes).tolist(),
+            ((unique[stops - 1] - unique[starts] + 1) * row_bytes).tolist(),
+        )
+    ]
+    return runs, packed, inverse
+
+
+def _ple_run_row_reads(group) -> None:
+    for fd, low, high, offset, length, row_bytes, inner, target in group:
+        data = os.pread(fd, length, offset)
+        if len(data) < length:
+            parts = [data]
+            got = len(data)
+            while got < length:
+                more = os.pread(fd, length - got, offset + got)
+                if not more:
+                    raise ValueError("Truncated Qwen4 PLE rows")
+                parts.append(more)
+                got += len(more)
+            data = b"".join(parts)
+        if length == (high - low) * row_bytes:
+            target[low * row_bytes : high * row_bytes] = data
+            continue
+        view = memoryview(data)
+        for row in range(low, high):
+            start = inner[row]
+            target[row * row_bytes : (row + 1) * row_bytes] = view[
+                start : start + row_bytes
+            ]
 
 
 class _SafeTensorMMap:
@@ -3578,6 +3635,7 @@ class _SafeTensorMMap:
         self.path = path
         self._file = None
         self._mapping = None
+        self._row_reads_until: dict[str, float] = {}
         with _PLE_RESOURCE_LOCK:
             try:
                 # FileIO has no buffered-reader mutex inherited from another thread.
@@ -3619,7 +3677,7 @@ class _SafeTensorMMap:
                 raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
             return self._rows_np_owned(key, rows)
 
-    def _rows_np_owned(self, key, rows):
+    def _tensor_layout(self, key: str):
         entry = self._header[key]
         shape = tuple(entry["shape"])
         start, end = entry["data_offsets"]
@@ -3636,6 +3694,39 @@ class _SafeTensorMMap:
         np_dtype, item_size = dtype_info
         if len(shape) != 2 or end - start != math.prod(shape) * item_size:
             raise ValueError(f"Invalid sparse PLE tensor layout for {key}")
+        return shape, dtype, np_dtype, self._data_start + start, shape[1] * item_size
+
+    def _unseen_rows(self, row_indices, base_offset: int, row_bytes: int):
+        seen = np.frombuffer(self._seen_pages, dtype=np.uint8)
+        offsets = base_offset + row_indices.astype(np.int64, copy=False) * row_bytes
+        first = offsets // _PLE_PAGE_SIZE
+        last = (offsets + row_bytes - 1) // _PLE_PAGE_SIZE
+        cold = (seen[first] == 0) | (seen[last] == 0)
+        if not cold.any():
+            return np.empty(0, dtype=np.int64), cold
+        pages = np.unique(np.concatenate((first[cold], last[cold])))
+        return pages[seen[pages] == 0], cold
+
+    def _warm_evicted(
+        self, key: str, rows, base_offset: int, row_bytes: int, address: int
+    ) -> bool:
+        now = time.monotonic()
+        if now < self._row_reads_until.get(key, 0.0):
+            return True
+        state = ctypes.c_ubyte()
+        for row in (int(rows[0]), int(rows[-1])):
+            first = base_offset + row * row_bytes
+            last = first + row_bytes - 1
+            for page in {first // _PLE_PAGE_SIZE, last // _PLE_PAGE_SIZE}:
+                page_address = address + page * _PLE_PAGE_SIZE
+                status = _PLE_MINCORE(page_address, _PLE_PAGE_SIZE, ctypes.byref(state))
+                if status or not state.value & 1:
+                    self._row_reads_until[key] = now + _PLE_ROW_READ_RETRY_SECONDS
+                    return True
+        return False
+
+    def _rows_np_owned(self, key, rows):
+        shape, dtype, np_dtype, base_offset, row_bytes = self._tensor_layout(key)
         row_indices = np.asarray(rows, dtype=np.intp)
         if row_indices.size == 0:
             return np.empty((0, shape[1]), dtype=np_dtype), dtype
@@ -3643,15 +3734,15 @@ class _SafeTensorMMap:
         if row_indices.size > _PLE_POOL_PREFETCH_ROWS:
             fully_seen = self._prefetch_missing_pages(
                 row_indices,
-                self._data_start + start,
-                shape[1] * item_size,
+                base_offset,
+                row_bytes,
             )
             gather_start = time.perf_counter() if fully_seen else None
         view = np.ndarray(
             shape,
             dtype=np_dtype,
             buffer=self._mapping,
-            offset=self._data_start + start,
+            offset=base_offset,
         )
         # Integer-array indexing already copies the selected rows out of mmap.
         copied = view[row_indices]
@@ -4038,9 +4129,13 @@ class DiskBackedShardedEmbedding(nn.Module):
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
         shard, local, touched, specs, families, _, _, _ = plan
         slices = []
+        large_shards = 0
         for shard_index, spec in zip(touched, specs):
             positions = np.flatnonzero(shard == shard_index)
-            slices.append((positions, local[positions], spec))
+            rows = local[positions]
+            if rows.size > _PLE_POOL_PREFETCH_ROWS:
+                large_shards += 1
+            slices.append((positions, rows, spec))
         # Advise every small slice before copying any: a decode token's missing
         # pages are then read together, and the copies wait for one drive
         # latency instead of one per row.
@@ -4049,6 +4144,8 @@ class DiskBackedShardedEmbedding(nn.Module):
                 for family in families:
                     key = spec[family]
                     self._tensor_readers[key].advise_rows(key, rows)
+        if large_shards > 1:
+            return self._assemble_batched(host, slices, families)
         buffers: dict[int, np.ndarray] = {}
         for positions, rows, spec in slices:
             for family in families:
@@ -4060,6 +4157,107 @@ class DiskBackedShardedEmbedding(nn.Module):
                     buffers[family] = buffer
                 buffer[positions] = copied
         return buffers
+
+    def _assemble_batched(
+        self, host: np.ndarray, slices, families
+    ) -> dict[int, np.ndarray]:
+        readers = sorted(
+            {
+                self._tensor_readers[spec[family]]
+                for _, _, spec in slices
+                for family in families
+            },
+            key=id,
+        )
+        acquired = []
+        try:
+            for reader in readers:
+                reader._resource_lock.acquire()
+                acquired.append(reader)
+            for reader in acquired:
+                if reader._mapping is None or reader._file is None:
+                    raise RuntimeError("SSD-backed Qwen4 PLE reader is closed")
+            addresses = {
+                reader: np.frombuffer(reader._mapping, np.uint8, count=1).ctypes.data
+                for reader in acquired
+            }
+            buffers: dict[int, np.ndarray] = {}
+            run_jobs = []
+            pending_scatter = []
+            pending_seen = []
+            for positions, rows, spec in slices:
+                for family in families:
+                    key = spec[family]
+                    reader = self._tensor_readers[key]
+                    shape, _, np_dtype, base_offset, row_bytes = (
+                        reader._tensor_layout(key)
+                    )
+                    buffer = buffers.get(family)
+                    if buffer is None:
+                        buffer = np.empty((host.size, shape[1]), dtype=np_dtype)
+                        buffers[family] = buffer
+                    if (
+                        rows.size <= _PLE_POOL_PREFETCH_ROWS
+                        or row_bytes > _PLE_PAGE_SIZE
+                    ):
+                        buffer[positions] = reader._rows_np_owned(key, rows)[0]
+                        continue
+                    fresh, cold = reader._unseen_rows(rows, base_offset, row_bytes)
+                    if not cold.all() and reader._warm_evicted(
+                        key, rows[~cold], base_offset, row_bytes, addresses[reader]
+                    ):
+                        cold[:] = True
+                    view = np.ndarray(
+                        shape,
+                        dtype=np_dtype,
+                        buffer=reader._mapping,
+                        offset=base_offset,
+                    )
+                    if not cold.any():
+                        gather_start = time.perf_counter()
+                        buffer[positions] = view[rows]
+                        elapsed = time.perf_counter() - gather_start
+                        reader._rearm_if_slow(elapsed, rows.size)
+                        continue
+                    buffer[positions[~cold]] = view[rows[~cold]]
+                    runs, packed, inverse = _ple_plan_row_runs(
+                        reader._file.fileno(), rows[cold], base_offset, row_bytes
+                    )
+                    run_jobs.extend(runs)
+                    pending_scatter.append(
+                        (family, positions[cold], packed, inverse, np_dtype, shape[1])
+                    )
+                    pending_seen.append((reader, fresh))
+            futures = []
+            try:
+                task_count = min(len(run_jobs), _PLE_IO_WORKERS)
+                for index in range(task_count):
+                    futures.append(
+                        _PLE_IO_POOL.submit(
+                            _ple_run_row_reads, run_jobs[index::task_count]
+                        )
+                    )
+                for future in futures:
+                    future.result()
+            finally:
+                wait(futures)
+            for (
+                family,
+                dst_positions,
+                packed,
+                inverse,
+                np_dtype,
+                cols,
+            ) in pending_scatter:
+                buffers[family][dst_positions] = (
+                    packed[inverse].view(np_dtype).reshape((-1, cols))
+                )
+            for reader, fresh in pending_seen:
+                np.frombuffer(reader._seen_pages, dtype=np.uint8)[fresh] = 1
+            return buffers
+        finally:
+            for reader in reversed(acquired):
+                reader._resource_lock.release()
 
     def _require_owner(self):
         _ple_require_owner(self._owner_pid)

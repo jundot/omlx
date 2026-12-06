@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import json
 import mmap
@@ -2243,6 +2244,102 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
     embedding(mx.array([list(range(ple._PLE_POOL_PREFETCH_ROWS + 1))], dtype=mx.int32))
     assert [event[0] for event in events] == ["copy"] * 3
     embedding.close()
+
+
+@pytest.mark.parametrize("short_reads", [False, True])
+def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
+    tmp_path, monkeypatch, short_reads
+):
+    ple = qwen4_language
+    rows = 2048
+    embedding, table = _disk_ple(tmp_path, shards=4, rows=rows, dims=160, bits=4)
+    reads = []
+    original_pread = ple.os.pread
+
+    def record_pread(fd, size, offset):
+        data = original_pread(fd, min(size, 37) if short_reads else size, offset)
+        reads.append((offset, len(data)))
+        return data
+
+    def gather(local):
+        indices = mx.array(
+            [[s * rows + r for s in range(4) for r in local]], dtype=mx.int32
+        )
+        out = embedding(indices)
+        assert mx.array_equal(
+            out, mx.take(table, indices.reshape(-1), axis=0)[None]
+        ).item()
+
+    monkeypatch.setattr(ple.os, "pread", record_pread)
+    monkeypatch.setattr(
+        ple,
+        "time",
+        SimpleNamespace(perf_counter=lambda: 0.0, monotonic=ple.time.monotonic),
+    )
+    try:
+        local_cold = [0, 0, 1, 2, 10, 11, 20, 40, 100, 101, 200, 201]
+        gather(local_cold)
+        assert reads
+        if not short_reads:
+            assert len(reads) == 4 * 3
+
+        reads.clear()
+        gather(local_cold)
+        assert reads == []
+
+        reader = next(iter(embedding._readers.values()))
+        w0_key = (
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            ".shard_0.weight"
+        )
+        w0_lo, w0_hi = reader._header[w0_key]["data_offsets"]
+        w0_start = reader._data_start + w0_lo
+        reads.clear()
+        gather([0, 1, 2, 10, 11, 20, 1800, 1801, 1900, 1950, 2000, 2047])
+        assert reads
+        assert not any(off <= w0_start < off + ln for off, ln in reads)
+
+        address = ple.np.frombuffer(reader._mapping, dtype=ple.np.uint8, count=1)
+        row_bytes = (w0_hi - w0_lo) // rows
+        evicted_page = (w0_start + 201 * row_bytes) // ple._PLE_PAGE_SIZE
+        evicted_va = address.ctypes.data + evicted_page * ple._PLE_PAGE_SIZE
+        del address
+        real_mincore = ple._PLE_MINCORE
+
+        def fake_mincore(addr, length, vec):
+            if addr == evicted_va:
+                ctypes.cast(vec, ctypes.POINTER(ctypes.c_ubyte))[0] = 0
+                return 0
+            return real_mincore(addr, length, vec)
+
+        monkeypatch.setattr(ple, "_PLE_MINCORE", fake_mincore)
+        reads.clear()
+        gather(local_cold)
+        assert reads
+        assert set(reader._row_reads_until) == {w0_key}
+        assert all(w0_start <= off < reader._data_start + w0_hi for off, _ in reads)
+    finally:
+        embedding.close()
+
+
+def test_disk_backed_ple_batched_assemble_handles_mixed_small_large_and_dense(
+    tmp_path,
+):
+    embedding, table = _disk_ple(tmp_path, shards=4, rows=512, dims=83, bits=None)
+    try:
+        raw = (
+            [r for r in range(0, 240, 20)]
+            + [512 + 3, 512 + 400]
+            + [2 * 512 + r for r in range(5, 245, 20)]
+            + [3 * 512 + 10, 3 * 512 + 511]
+        )
+        indices = mx.array([raw], dtype=mx.int32)
+        out = embedding(indices)
+        expected = mx.take(table, indices.reshape(-1), axis=0)[None]
+        assert mx.array_equal(out, expected).item()
+        assert mx.array_equal(embedding(indices), expected).item()
+    finally:
+        embedding.close()
 
 
 # ---------------------------------------------------------------------------
