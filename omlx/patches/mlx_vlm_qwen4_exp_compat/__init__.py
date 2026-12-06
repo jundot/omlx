@@ -177,16 +177,19 @@ def configure_qwen4_exp_runtime(
     mode: str | None = None,
     *,
     mtp_enabled: bool = False,
+    loop_num_passes: int | None = None,
 ) -> str:
-    """Select PLE storage and optional Lightning MTP before construction."""
+    """Select PLE storage, optional Lightning MTP, and looped sidecar before construction."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
+        configure_loop_runtime,
         configure_mtp_runtime,
         configure_ple_runtime,
     )
 
     resolved = configure_ple_runtime(model_path, mode=mode)
     mtp_runtime = configure_mtp_runtime(model_path, enabled=mtp_enabled)
+    loop_runtime = configure_loop_runtime(model_path, num_passes=loop_num_passes)
     logger.info("Qwen4-Exp PLE mode for %s: %s", model_path, resolved)
     if mtp_enabled and not mtp_runtime.enabled:
         logger.warning(
@@ -199,5 +202,12 @@ def configure_qwen4_exp_runtime(
             "Qwen4-Exp Lightning MTP enabled for %s (checkpoint layout: %s)",
             model_path,
             mtp_runtime.checkpoint_prefix,
+        )
+    if loop_runtime is not None:
+        logger.info(
+            "Qwen4-Exp looped sidecar: core [%d, %d), T=%d",
+            loop_runtime["core_start"],
+            loop_runtime["core_end"],
+            loop_runtime["num_passes"],
         )
     return resolved

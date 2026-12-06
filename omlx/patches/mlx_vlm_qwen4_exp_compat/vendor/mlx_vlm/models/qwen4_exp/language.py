@@ -79,6 +79,7 @@ install_capacity_methods(BatchKVCache)
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
+_LOOP_CONFIG: dict | None = None
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 
 
@@ -203,6 +204,72 @@ def configure_ple_runtime(model_path: str | Path, mode: str | None = None) -> st
 
 def get_ple_runtime_mode() -> str:
     return _PLE_RUNTIME_MODE
+
+
+def configure_loop_runtime(
+    model_path: str | Path,
+    *,
+    num_passes: int | None = None,
+) -> dict | None:
+    """Detect and bind a Looped-Qwen4 recurrent-depth sidecar before construction.
+
+    Looks for ``loop/loop_adapter_mlx.json`` + ``loop/loop_adapter_mlx.safetensors``
+    (or ``mlx/default_t{2,3}/`` variants) under *model_path*. When found, returns
+    the loop_config dict to merge into TextConfig; when absent, returns None and
+    the model runs stock single-pass.
+    """
+    global _LOOP_CONFIG
+    base = Path(model_path).expanduser().resolve()
+    candidates = [
+        base / "loop" / "loop_adapter_mlx.json",
+        base / "mlx" / "default_t3" / "loop_adapter_mlx.json",
+        base / "mlx" / "default_t2" / "loop_adapter_mlx.json",
+        base / "sushi" / "default_t3" / "loop_adapter_mlx.json",
+        base / "sushi" / "default_t2" / "loop_adapter_mlx.json",
+    ]
+    manifest_path = next((p for p in candidates if p.is_file()), None)
+    if manifest_path is None:
+        _LOOP_CONFIG = None
+        return None
+
+    import json as _json
+    manifest = _json.loads(manifest_path.read_text())
+    fmt = manifest.get("format", "")
+    if fmt not in ("mlx_serve_looped_qwen4_exp_v1",):
+        logger.warning("Unknown loop sidecar format %r at %s — skipping", fmt, manifest_path)
+        _LOOP_CONFIG = None
+        return None
+
+    core_start = int(manifest["core_start"])
+    core_end = int(manifest["core_end"])
+    passes = int(manifest.get("num_passes", manifest.get("max_trained_passes", 3)))
+    if num_passes is not None:
+        passes = min(passes, int(num_passes))
+
+    # Verify sidecar safetensors exists alongside the manifest.
+    stem_path = manifest_path.with_suffix(".safetensors")
+    if not stem_path.is_file():
+        logger.warning("Loop sidecar manifest found but %s missing — skipping", stem_path)
+        _LOOP_CONFIG = None
+        return None
+
+    _LOOP_CONFIG = {
+        "core_start": core_start,
+        "core_end": core_end,
+        "num_passes": passes,
+        "manifest_path": str(manifest_path),
+        "safetensors_path": str(stem_path),
+        "manifest": manifest,
+    }
+    logger.info(
+        "Looped-Qwen4 sidecar: core [%d, %d), T=%d (%s)",
+        core_start, core_end, passes, manifest_path.name,
+    )
+    return _LOOP_CONFIG
+
+
+def get_loop_runtime() -> dict | None:
+    return _LOOP_CONFIG
 
 
 def _append_indexer_positions(
