@@ -579,9 +579,14 @@ async def lifespan(app: FastAPI):
     # reported as "worker runtime is not installed" (#2680). Best effort: a
     # read-only home must never keep this node from serving inference.
     try:
+        cluster_base = (
+            Path(_server_state.global_settings.base_path)
+            if _server_state.global_settings is not None
+            else Path.home() / ".omlx"
+        )
         from .cluster.worker_shim import ensure_cluster_python_shim
 
-        ensure_cluster_python_shim()
+        ensure_cluster_python_shim(base_path=cluster_base)
     except (ImportError, OSError, RuntimeError) as exc:
         # RuntimeError: Path.home() cannot resolve a home directory.
         # Anything outside this set is a real bug and should surface loudly
@@ -627,11 +632,6 @@ async def lifespan(app: FastAPI):
             from .cluster.identity import get_node_identity
             from .cluster.registry import get_device_registry
 
-            cluster_base = (
-                Path(_server_state.global_settings.base_path)
-                if _server_state.global_settings is not None
-                else Path.home() / ".omlx"
-            )
             discovery_service = DiscoveryService(
                 get_node_identity(),
                 get_device_registry(),
