@@ -541,20 +541,15 @@ def normalize_inkling2_expert_quant(cfg: dict) -> dict:
 
 
 def _merge_qc_per_path_into_quantization(cfg: dict) -> None:
-    """Merge ``quantization_config`` per-path entries into ``quantization``.
+    """Merge per-path quantization_config entries into quantization.
 
-    Pre-quantized checkpoints (MiniCPM5-2B, mixed bit-width) put the
-    per-layer quantization spec in ``quantization_config`` while
-    ``quantization`` holds only the global default. mlx-vlm's
-    ``nn.quantize`` class_predicate reads only ``config["quantization"]``,
-    so merge the per-path entries so it can build each layer at the correct
-    bit-width.
+    MiniCPM5 mixed-bit-width checkpoints keep per-layer specs in
+    quantization_config, but mlx-vlm quantize only reads config["quantization"].
     """
     quant = cfg.get("quantization")
     qc = cfg.get("quantization_config")
     if not isinstance(quant, dict) or not isinstance(qc, dict):
         return
-    # Only merge when quantization is a bare global default (no per-path).
     if any(isinstance(v, dict) or v is False for v in quant.values()):
         return
     per_path = {
@@ -563,7 +558,6 @@ def _merge_qc_per_path_into_quantization(cfg: dict) -> None:
     }
     if not per_path:
         return
-    # Preserve the global defaults as the top-level recipe.
     merged = dict(quant)
     for k, v in per_path.items():
         merged.setdefault(k, v)
@@ -1095,8 +1089,7 @@ def maybe_apply_pre_load_patches(
     dflash_batched = dflash_batched_supported(
         model_type, "vlm" if for_vlm else "batched"
     ) and dflash_batched_requested(model_settings, model_name)
-    # llama served on the VLM engine (e.g. MiniCPM5-2B with an external
-    # DFlash drafter): keep the capture-convention guards active.
+    # llama on the VLM engine (MiniCPM5-2B): keep the DFlash capture guards active.
     if model_type == "llama" and for_vlm:
         try:
             from ..patches import minicpm5_dspark as _m5d_compat
@@ -1116,11 +1109,7 @@ def maybe_apply_pre_load_patches(
 
         # Inkling 2 bundles its DSpark draft as mtp.safetensors.
         minimax_dspark = bundled_inkling2_dspark_path(model_name)
-    if (
-        _is_mtp_compatible(config, model_type)
-        or dflash_batched
-        or minimax_dspark
-    ):
+    if _is_mtp_compatible(config, model_type) or dflash_batched or minimax_dspark:
         mtp_enabled = bool(
             model_settings is not None and getattr(model_settings, "mtp_enabled", False)
         )
@@ -1513,10 +1502,6 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
 
 
 # Model types whose engine runs DFlash as a block drafter, by engine type.
-# Model types whose engine runs Lightning MTP for SenseNova-Loop.
-_SENSENOVA_LOOP_MODEL_TYPES = ("sensenova_loop",)
-
-
 _DFLASH_BATCHED_MODEL_TYPES = {
     "vlm": (
         "qwen3_5",
@@ -1527,16 +1512,10 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "gemma4",
         "gemma4_unified",
         "muse_glimmer",
-        # Text-only llama (e.g. MiniCPM5-2B) loaded via mlx-vlm so the
-        # block-drafter (DFlash/DSpark) path is available; its LanguageModel
-        # carries capture_layer_ids / rollback_speculative_cache through
-        # omlx.patches.minicpm5_dspark.
+        # llama (MiniCPM5-2B) via mlx-vlm: DFlash/DSpark block-drafter path.
         "llama",
         "inkling2",
         "inkling2_loop",
-        # Spark X2.5/X2.6 text-only loaded via mlx-vlm with its own
-        # SparkDSpark batched drafter (capture_layer_ids patched).
-        "spark2_5",
     ),
     "batched": (
         "qwen3_5",
@@ -1546,7 +1525,6 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "laguna",
         "mimo_v2",
         "mimo_v2_flash",
-        "spark2_5",
     ),
 }
 
@@ -1633,7 +1611,6 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type == "bailing_hybrid"
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
-        or model_type in _SENSENOVA_LOOP_MODEL_TYPES
     )
 
 
