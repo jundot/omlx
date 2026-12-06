@@ -374,6 +374,8 @@ final class ServerProcess: @unchecked Sendable {
         consecutiveFailures = 0
         lastAuxiliaryHealthyAt = nil
 
+        ServerLogRotation.rotateIfNeeded(at: logURL)
+
         if !FileManager.default.fileExists(atPath: logURL.path) {
             FileManager.default.createFile(atPath: logURL.path, contents: nil)
         }
@@ -701,6 +703,56 @@ final class ServerProcess: @unchecked Sendable {
 
     static func defaultLogURL() -> URL {
         AppConfig.appSupportURL().appendingPathComponent("logs/server.log")
+    }
+}
+
+// MARK: - Startup log rotation
+
+enum ServerLogRotation {
+    // Mirrors the structured logger's default retention_days (omlx/settings.py).
+    static let archiveLimit = 7
+
+    // Anchored at both ends: only the zero-padded, fixed-width stamps this
+    // code writes count as archives. User files like `server.log.old` or an
+    // unpadded `server.log.2026-12-6-143015.log` are never trimmed.
+    private static let stampRegex = try! NSRegularExpression(
+        pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$"
+    )
+
+    /// Archives a non-empty child log as `<name>.<timestamp>` and trims
+    /// archives beyond `archiveLimit`. Never throws: a rotation failure must
+    /// not prevent server startup, so it warns and leaves the log in place.
+    static func rotateIfNeeded(at logURL: URL) {
+        do {
+            let fm = FileManager.default
+            let size = (try? fm.attributesOfItem(atPath: logURL.path))?[.size] as? Int ?? 0
+            guard size > 0 else { return }
+
+            let dir = logURL.deletingLastPathComponent()
+            let prefix = logURL.lastPathComponent + "."
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+            try fm.moveItem(
+                at: logURL,
+                to: dir.appendingPathComponent(prefix + formatter.string(from: Date()))
+            )
+
+            let archives = try fm.contentsOfDirectory(atPath: dir.path)
+                .filter { name in
+                    guard name.hasPrefix(prefix) else { return false }
+                    let stamp = String(name.dropFirst(prefix.count))
+                    return stampRegex.firstMatch(
+                        in: stamp, range: NSRange(stamp.startIndex..., in: stamp)
+                    ) != nil
+                }
+                .sorted()
+            for stale in archives.prefix(max(0, archives.count - archiveLimit)) {
+                try fm.removeItem(atPath: dir.appendingPathComponent(stale).path)
+            }
+        } catch {
+            NSLog("oMLX: server log rotation failed — \(error.localizedDescription)")
+        }
     }
 }
 
