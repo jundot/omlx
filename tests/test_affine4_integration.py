@@ -410,3 +410,57 @@ def test_unlimited_ocr_caches_are_not_packed(scheduler, scheme):
     scheduler._turboquant_kv_scheme = scheme
     assert not scheduler._turboquant_eligible([DashKVCache(None)])
     assert not scheduler._turboquant_eligible([RingSlidingKVCache(128)])
+
+
+def _qsa_classes():
+    from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+        apply_mlx_vlm_qwen4_exp_compat_patch,
+    )
+
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    return language.QSAKVCache, language.QSAQuantizedKVCache
+
+
+def test_qsa_cache_is_refused_under_turboquant(scheduler):
+    qsa_kv_cache, _ = _qsa_classes()
+    scheduler._turboquant_kv_scheme = "turboquant"
+    assert not scheduler._turboquant_eligible([qsa_kv_cache()])
+
+
+@pytest.mark.parametrize("scheme", ["affine4", "affine8"])
+def test_qsa_cache_converts_through_to_quantized(scheduler, scheme):
+    qsa_kv_cache, qsa_quantized_kv_cache = _qsa_classes()
+    scheduler._turboquant_kv_scheme = scheme
+    scheduler._turboquant_kv_bits = 8.0 if scheme == "affine8" else 4.0
+
+    caches = [qsa_kv_cache(), qsa_kv_cache()]
+    assert scheduler._turboquant_eligible(caches)
+
+    scheduler._apply_turboquant_kv_empty(caches)
+    # The skip-last rule keeps the final full-attention layer float.
+    assert type(caches[0]) is qsa_quantized_kv_cache
+    assert type(caches[-1]) is qsa_kv_cache
+    assert caches[0].bits == int(scheduler._turboquant_kv_bits)
+    assert scheduler._turboquant_eligible(caches)
+
+
+@pytest.mark.parametrize("scheme", ["affine4", "affine8"])
+def test_qsa_convert_keeps_indexer_state_and_packed_kv(scheduler, scheme):
+    qsa_kv_cache, qsa_quantized_kv_cache = _qsa_classes()
+    scheduler._turboquant_kv_scheme = scheme
+    scheduler._turboquant_kv_bits = 8.0 if scheme == "affine8" else 4.0
+
+    cache = qsa_kv_cache()
+    cache.update_and_fetch(mx.ones((1, 2, 7, 64)), mx.ones((1, 2, 7, 64)))
+    cache.index_keys = mx.ones((1, 3))
+    cache.index_position_ids = mx.ones((1, 3), dtype=mx.int32)
+
+    caches = [cache]
+    scheduler._apply_turboquant_kv_convert(caches)
+
+    packed = caches[0]
+    assert type(packed) is qsa_quantized_kv_cache
+    assert packed.index_keys is not None
+    assert packed.index_position_ids is not None
+    assert packed.offset == 7
