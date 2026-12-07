@@ -26,7 +26,7 @@ from ..patches.mlx_audio_ming3 import (
     release_ming3_state,
 )
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
-from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
+from .audio_utils import audio_channel_layout, audio_to_wav_bytes as _audio_to_wav_bytes
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)
@@ -178,10 +178,10 @@ class TTSEngine(BaseNonStreamingEngine):
         self._kwargs = kwargs
 
     @staticmethod
-    def _audio_array_to_pcm_bytes(audio: Any) -> bytes:
-        audio_array = np.array(audio).flatten()
+    def _audio_array_to_pcm_bytes(audio: Any) -> tuple[bytes, int]:
+        audio_array, channels = audio_channel_layout(np.array(audio))
         audio_array = np.clip(audio_array, -1.0, 1.0)
-        return (audio_array * 32767).astype(np.int16).tobytes()
+        return (audio_array * 32767).astype(np.int16).tobytes(), channels
 
     @property
     def model_name(self) -> str:
@@ -519,7 +519,8 @@ class TTSEngine(BaseNonStreamingEngine):
                     getattr(model, "sample_rate", _DEFAULT_SAMPLE_RATE),
                 )
             )
-            return sample_rate, 1, 2, self._audio_array_to_pcm_bytes(audio)
+            pcm_bytes, channels = self._audio_array_to_pcm_bytes(audio)
+            return sample_rate, channels, 2, pcm_bytes
 
         activity_id = self._begin_activity(
             "streaming speech",

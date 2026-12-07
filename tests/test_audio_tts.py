@@ -975,6 +975,64 @@ class TestTTSNativeStreamingCapability:
         assert engine.supports_native_tts_streaming() is True
 
 
+class TestTTSStreamingChannelLayout:
+    """Streamed PCM chunks keep the model's channel count (#5954)."""
+
+    @staticmethod
+    def _engine(audio):
+        from types import SimpleNamespace
+
+        from omlx.engine.tts import TTSEngine
+
+        class FakeStereoTTS:
+            sample_rate = 48000
+
+            def generate(
+                self,
+                *,
+                text,
+                verbose=False,
+                stream=False,
+                streaming_interval=0.4,
+                **kw,
+            ):
+                return [SimpleNamespace(audio=audio, sample_rate=48000)]
+
+        engine = TTSEngine("moss-tts")
+        engine._model = FakeStereoTTS()
+        return engine
+
+    @pytest.mark.asyncio
+    async def test_stereo_samples_channels(self):
+        import numpy as np
+
+        engine = self._engine(np.zeros((100, 2), dtype=np.float32))
+        chunks = [c async for c in engine.stream_synthesize_pcm("hello")]
+
+        assert chunks[0][:3] == (48000, 2, 2)
+        assert len(chunks[0][3]) == 100 * 2 * 2
+
+    @pytest.mark.asyncio
+    async def test_channels_first_stereo_is_normalized(self):
+        import numpy as np
+
+        engine = self._engine(np.zeros((2, 100), dtype=np.float32))
+        chunks = [c async for c in engine.stream_synthesize_pcm("hello")]
+
+        assert chunks[0][:3] == (48000, 2, 2)
+        assert len(chunks[0][3]) == 100 * 2 * 2
+
+    @pytest.mark.asyncio
+    async def test_mono_flat_stays_mono(self):
+        import numpy as np
+
+        engine = self._engine(np.zeros(100, dtype=np.float32))
+        chunks = [c async for c in engine.stream_synthesize_pcm("hello")]
+
+        assert chunks[0][:3] == (48000, 1, 2)
+        assert len(chunks[0][3]) == 100 * 2
+
+
 # ---------------------------------------------------------------------------
 # TestTTSVoiceRouting — unit tests for voice/instruct parameter dispatch
 # ---------------------------------------------------------------------------
@@ -1671,12 +1729,8 @@ class TestMing3Patches:
             assert got_last == want_last
             assert mx.array_equal(got, want).item()
 
-    @pytest.mark.parametrize(
-        "cfg, temperature", [(2.0, 0.5), (1.0, 0.5), (0.0, 0.0)]
-    )
-    def test_tiny_compiled_flow_matches_eager_flow(
-        self, monkeypatch, cfg, temperature
-    ):
+    @pytest.mark.parametrize("cfg, temperature", [(2.0, 0.5), (1.0, 0.5), (0.0, 0.0)])
+    def test_tiny_compiled_flow_matches_eager_flow(self, monkeypatch, cfg, temperature):
         from omlx.patches.mlx_audio_ming3 import apply_ming3_patches
 
         tiny_flow = pytest.importorskip("mlx_audio.tts.models.lingv3_tts.flow")

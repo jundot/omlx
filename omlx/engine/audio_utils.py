@@ -35,7 +35,6 @@ def wav_header(sample_rate: int, channels: int = 1, sample_width: int = 2) -> by
     )
 
 
-
 def wav_bytes_to_pcm_frames(wav_bytes: bytes) -> tuple[int, int, int, bytes]:
     """Extract WAV metadata and raw PCM frames from WAV bytes."""
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -45,6 +44,14 @@ def wav_bytes_to_pcm_frames(wav_bytes: bytes) -> tuple[int, int, int, bytes]:
         pcm_bytes = wf.readframes(wf.getnframes())
     return sample_rate, channels, sample_width, pcm_bytes
 
+
+def audio_channel_layout(audio_array: np.ndarray) -> tuple[np.ndarray, int]:
+    """Normalize a float audio array to (samples, channels) and return the channel count."""
+    if audio_array.ndim == 2:
+        if 0 < audio_array.shape[0] < audio_array.shape[1]:
+            audio_array = audio_array.T
+        return audio_array, int(audio_array.shape[1])
+    return audio_array.reshape(-1), 1
 
 
 def audio_to_wav_bytes(audio_array, sample_rate: int) -> bytes:
@@ -67,13 +74,7 @@ def audio_to_wav_bytes(audio_array, sample_rate: int) -> bytes:
                 audio_array = audio_array.astype(mx.float32)
         audio_array = np.array(audio_array)
 
-    if audio_array.ndim == 2:
-        if 0 < audio_array.shape[0] < audio_array.shape[1]:
-            audio_array = audio_array.T
-        channels = audio_array.shape[1]
-    else:
-        audio_array = audio_array.reshape(-1)
-        channels = 1
+    audio_array, channels = audio_channel_layout(audio_array)
 
     # Clip to [-1, 1] then convert to int16
     audio_array = np.clip(audio_array, -1.0, 1.0)
