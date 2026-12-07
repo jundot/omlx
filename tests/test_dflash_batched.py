@@ -1240,6 +1240,19 @@ def test_drafter_kept_for_bf16_target_or_out_of_range_weights():
     assert big.weight.dtype == mx.bfloat16
 
 
+def test_drafter_kept_when_target_embed_has_no_float_dtype():
+    # #6066: an MXFP4 QuantizedEmbedding exposes only uint8 scales and a packed
+    # uint32 weight, so the probe finds no floating dtype — "no cast to do",
+    # not a TypeError on None != mx.float16.
+    embed = _Embed(mx.uint32)
+    embed.scales = mx.zeros((8, 1), dtype=mx.uint8)
+    target = _target(mx.float16)
+    target.language_model.model.embed_tokens = embed
+    model = _bf16_drafter()
+    assert dd.match_target_dtype(model, target) == 0
+    assert model.weight.dtype == mx.bfloat16
+
+
 def _as_dtype(drafter, dtype):
     drafter.model.update(
         nn.utils.tree_map(
