@@ -644,6 +644,7 @@ def apply_adapter_set(model: nn.Module, adapters: dict[str, str | Path]) -> int:
     wrapped = 0
     full_set = len(plans) > 1
     all_names = list(plans)
+    name_fingerprints = {name: sig for name, (_, _, sig) in plans.items()}
     for entry in targets.values():
         if not full_set:
             module: nn.Module = LoRALinear(entry["base"], *next(iter(entry["pairs"].values())))
@@ -652,6 +653,10 @@ def apply_adapter_set(model: nn.Module, adapters: dict[str, str | Path]) -> int:
             # map to None so the plain base answers them.
             module = MultiLoRALinear(
                 entry["base"], {name: entry["pairs"].get(name) for name in all_names}
+            )
+            # The cache numerics resolve this map through ``active``.
+            object.__setattr__(
+                module, "_omlx_lora_adapters", dict(name_fingerprints)
             )
         object.__setattr__(module, "_omlx_lora_signature", _set_signature(entry["sigs"]))
         entry["layer"].update_modules(tree_unflatten([(entry["target"], module)]))
@@ -663,6 +668,9 @@ def apply_adapter_set(model: nn.Module, adapters: dict[str, str | Path]) -> int:
         else:
             segment_module = MultiInklingLoRASegment(
                 {name: entry["pairs"].get(name) for name in all_names}
+            )
+            object.__setattr__(
+                segment_module, "_omlx_lora_adapters", dict(name_fingerprints)
             )
         setattr(entry["attn"], "lora_" + segment, segment_module)
         object.__setattr__(entry["attn"], "_omlx_lora_signature", _set_signature(entry["sigs"]))

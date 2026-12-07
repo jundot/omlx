@@ -14711,7 +14711,9 @@ class Scheduler:
         if batch_adapter != getattr(self, "_active_lora_adapter", None):
             if hasattr(self.model, "named_modules"):
                 set_adapter(self.model, batch_adapter)
-            self._active_lora_adapter = batch_adapter
+                self._active_lora_adapter = batch_adapter
+                # The SSD cache numerics changed; sweep stale blocks.
+                self.refresh_ssd_layer_signature()
         return scheduled, rejected_outputs
 
     def _process_batch_responses(

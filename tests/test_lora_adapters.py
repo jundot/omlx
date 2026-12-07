@@ -421,3 +421,20 @@ def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     assert numerics_revision_for_model(model) is None
     for got, want in zip(_project(attn, x), before, strict=True):
         assert mx.array_equal(got, want)
+
+
+def test_numerics_revision_tracks_active_adapter(tmp_path):
+    # The SSD cache must not reuse KV computed under another adapter.
+    all_targets = _factors()
+    pa = _write(tmp_path / "one", "peft", all_targets, alpha_pattern={"down_proj": 4})
+    pb = _write(tmp_path / "two", "peft", all_targets)
+    model = _Model()
+    apply_adapter_set(model, {"one": pa, "two": pb})
+    set_adapter(model, "one")
+    one = numerics_revision_for_model(model)
+    set_adapter(model, "two")
+    two = numerics_revision_for_model(model)
+    set_adapter(model, None)
+    plain = numerics_revision_for_model(model)
+    assert one != two != plain != one
+    assert all(r.startswith("lora-") for r in (one, two, plain))
