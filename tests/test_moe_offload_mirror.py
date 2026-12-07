@@ -277,6 +277,37 @@ class TestRoutedReads:
         with pytest.raises(ValueError, match="cannot serve model.safetensors"):
             CheckpointExpertStore(dirs[0], dirs[1:])
 
+    def test_each_copy_adds_readers_but_not_payload_memory(self, tmp_path, monkeypatch):
+        from omlx.patches import moe_expert_offload as offload
+
+        for i in range(3):
+            (tmp_path / f"copy{i}").mkdir()
+            mx.save_safetensors(
+                str(tmp_path / f"copy{i}" / "model.safetensors"),
+                {"experts.weight": mx.full((4, 16), i, dtype=mx.uint32)},
+            )
+        dirs = [str(tmp_path / f"copy{i}") for i in range(3)]
+        monkeypatch.setattr(offload, "_IO_WORKERS", 2)
+        offload._shutdown_io_pool()
+        try:
+            offload.CheckpointExpertStore(dirs[0])
+            single = offload._io_pool()
+            assert single._max_workers == 2
+            assert offload._io_batch() == 8
+            started = single.submit(lambda: "read before widening")
+
+            offload.CheckpointExpertStore(dirs[0], dirs[1:])
+            widened = offload._io_pool()
+            assert widened is not single
+            assert widened._max_workers == 6
+            assert offload._io_batch() == 8
+            assert started.result() == "read before widening"
+
+            offload.CheckpointExpertStore(dirs[0], dirs[1:2])
+            assert offload._io_pool() is widened
+        finally:
+            offload._shutdown_io_pool()
+
 
 E, D, INTER, GROUP = 32, 64, 32, 32
 
