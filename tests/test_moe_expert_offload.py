@@ -31,7 +31,12 @@ except ImportError:
 pytestmark = pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 
 if HAS_MLX:
+    from mlx_vlm.models.switch_layers import SwitchGLU as VlmSwitchGLU
+
     from omlx.custom_kernels.moe_staging import Staging
+    from omlx.custom_kernels.oqh import fast
+    from omlx.oqh import runtime
+    from omlx.oqh.modules import from_tensors
     from omlx.patches import moe_expert_offload as offload_module
     from omlx.patches.moe_expert_offload import (
         CheckpointExpertStore,
@@ -47,6 +52,7 @@ if HAS_MLX:
         release_moe_offload_slots,
         restore_moe_offload_slots,
     )
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
 # toy geometry: E large enough that a 25% fraction clears the capacity floor
 E, D, INTER, K, GROUP = 32, 64, 32, 2, 32
@@ -1688,3 +1694,87 @@ def test_staging_lease_outlives_lazy_graph(tmp_path):
         mx.synchronize()
         gc.collect()
         assert staging.pool.stats()["busy"] == 0
+
+
+@pytest.mark.parametrize("layout", ["bf16", "row_scale", "group_scale"])
+def test_qwen4_native_experts_stream_original_weights(tmp_path, layout):
+    if layout != "bf16" and not fast.has_native():
+        pytest.skip("oQh kernels not built")
+    mx.random.seed(19)
+    n, width = 16, 128
+    model = nn.Module()
+    model.language_model = nn.Module()
+    model.language_model.model = nn.Module()
+    layer = nn.Module()
+    model.language_model.model.layers = [layer]
+    layer.mlp = nn.Module()
+    glu = VlmSwitchGLU(width, width, n)
+    layer.mlp.switch_mlp = glu
+    config = dict(
+        model_type="qwen4_exp",
+        num_experts=n,
+        num_experts_per_tok=10,
+        num_hidden_layers=1,
+        hidden_size=width,
+        moe_intermediate_size=width,
+    )
+    tensors = {}
+    if layout == "bf16":
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            glu[proj].weight = glu[proj].weight.astype(mx.bfloat16)
+        prefix = "model.language_model.layers.0.mlp.experts."
+        tensors[prefix + "gate_up_proj"] = mx.concatenate(
+            [glu.gate_proj.weight, glu.up_proj.weight], axis=1
+        )
+        tensors[prefix + "down_proj"] = glu.down_proj.weight
+    else:
+        specs = {}
+        config["omlx_oqh"] = {"version": 1, "tensors": specs}
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            key = "language_model.model.layers.0.mlp.switch_mlp." + proj
+            bits = 4 if layout == "group_scale" else 2
+            weight = glu[proj].weight.astype(mx.bfloat16)
+            packed, scales, biases = mx.quantize(weight, group_size=32, bits=bits)
+            tensors[key + ".weight"] = packed
+            tensors[key + ".oqh_signs"] = mx.ones((1, 128), dtype=mx.bfloat16)
+            specs[key] = {"bits": bits, "block": 128}
+            if layout == "row_scale":
+                tensors[key + ".rscale"] = scales[..., 0]
+            else:
+                specs[key]["group_size"] = 32
+                tensors[key + ".oqh_scales"] = scales
+                tensors[key + ".oqh_biases"] = biases
+            glu[proj] = from_tensors(key, tensors)
+            glu[proj].load_weights(
+                [
+                    (k[len(key) + 1 :], v)
+                    for k, v in tensors.items()
+                    if k.startswith(key + ".")
+                ]
+            )
+        runtime.install(model)
+    if layout == "group_scale":
+        tensors = {k.removeprefix("language_model."): v for k, v in tensors.items()}
+        config["omlx_oqh"]["tensors"] = {
+            k.removeprefix("language_model."): v for k, v in specs.items()
+        }
+    model.eval()
+    _save_checkpoint(tmp_path, tensors)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    indices = (mx.arange(n * 5) % n).reshape(1, 8, 10)
+    x = mx.random.normal((1, 8, width)).astype(mx.bfloat16)
+    reference = glu(x, indices)
+    mx.eval(reference)
+    streamed = sum(v.nbytes for k, v in tensors.items() if not k.endswith(".oqh_signs"))
+    assert (
+        estimate_offload_admission_bytes(tmp_path, streamed, 0.5) == streamed * 10 // n
+    )
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+    result = layer.mlp.switch_mlp(x, indices)
+    assert mx.array_equal(result, reference).item()
+    assert moe_offload_stats(model)["fetched_bytes"] == streamed
+    del tensors[next(key for key in tensors if "down_proj" in key)]
+    _save_checkpoint(tmp_path, tensors)
+    assert not moe_offload_compatibility(tmp_path)[0]
+    assert estimate_offload_admission_bytes(tmp_path, streamed, 0.5) == streamed

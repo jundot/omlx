@@ -97,7 +97,7 @@ The code types follow the FITQ specification.
 - **FP4 sources:** DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only.
 - **Inkling 2 Mini:** only the routed experts change. From oQ4 up, the experts the release ships in NVFP4 stay as they are.
 - **Not supported:** mlx-lm, mlx-vlm, Splash, A8 prefill, ANE prefill, cluster tensor parallel and MoE expert offload.
-- **Older builds:** oQh version 1 models still load.
+- **Older builds:** oQh version 1 models still load. MoE expert offload supports their routed experts on DeepSeek V4.1 and Qwen3.8 Flash-Next.
 
 | Model | Level | Size | oQh v1 KL | oQh KL |
 |---|---|---|---|---|

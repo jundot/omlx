@@ -156,7 +156,7 @@ def test_incompatible_checkpoint_is_hidden_and_api_rejected(tmp_path, change):
 
 
 def test_oqh_experts_are_refused_for_other_families(tmp_path):
-    _checkpoint(tmp_path, "qwen4_exp")
+    _checkpoint(tmp_path, "qwen4_moe")
     raw = json.loads((tmp_path / "config.json").read_text())
     raw["omlx_oqh"] = {"version": 1, "tensors": {}}
     (tmp_path / "config.json").write_text(json.dumps(raw))

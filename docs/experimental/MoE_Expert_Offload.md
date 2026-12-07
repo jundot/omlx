@@ -363,6 +363,11 @@ residency, a 512-expert checkpoint keeps 64 experts per layer; routing still
 selects the checkpoint's original top 10 experts per token. Shared experts
 remain resident, and large routed batches are processed in bounded chunks.
 
+Floating-point checkpoints can stream stacked projections or the native fused
+`experts.gate_up_proj` and `experts.down_proj` layout. For oQh checkpoints,
+the slots hold the packed weights and each expert's row scales or group
+scales and biases. Rotation signs are shared across experts and stay resident.
+
 Set `moe_expert_offload_enabled: true` and
 `moe_expert_offload_resident_fraction: 0.125` in the model's experimental
 settings. PLE SSD offload (`qwen4_ple_ssd_offload`) is independent and can be
