@@ -72253,6 +72253,1077 @@
           }
         }
       }
+    },
+    "menubar.system.stats.accessibility_label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oMLX system stats"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oMLX – systemstatistik"
+          }
+        }
+      }
+    },
+    "menubar.alert.take_over" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Take Over"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ta över"
+          }
+        }
+      }
+    },
+    "menubar.alert.stop_it" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop It"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stoppa"
+          }
+        }
+      }
+    },
+    "welcome.feature.localhost" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Localhost"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lokalt"
+          }
+        }
+      }
+    },
+    "welcome.feature.smart_caching" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Smart caching"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Smart cachelagring"
+          }
+        }
+      }
+    },
+    "settings.advanced.favorite.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favorite"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favorit"
+          }
+        }
+      }
+    },
+    "settings.advanced.favorite.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "List this model first in model lists"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Visa modellen först i modellistorna."
+          }
+        }
+      }
+    },
+    "settings.experimental.dflash.block_size.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Runtime Block Size"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Blockstorlek vid körning"
+          }
+        }
+      }
+    },
+    "settings.experimental.dflash.block_size.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximum draft and verify tokens per cycle. Empty = checkpoint default."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximalt antal utkastnings- och verifieringstoken per cykel. Lämna tomt för standardvärdet från kontrollpunkten."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8 Activation Prefill"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8-aktiveringsförifyllning"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.quality_warning" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "May reduce quality"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kan försämra kvaliteten"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.min_tokens.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Minimum Prompt Tokens"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Minsta antal prompttoken"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.min_tokens.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shorter prompts stay on the existing path, where the activation-quantization pass costs more than the faster matmul saves."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kortare promptar använder den befintliga vägen, eftersom aktiveringskvantisering kostar mer än den snabbare matrisberäkningen sparar."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, and the expert and attention projections of DeepSeek V4.1 and MiniMax M3. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimentell GPU-kvantisering av INT8-aktiveringar för förifyllning med Qwen3.5/3.6/3.8 och stödda viktformaten Q4/Q5/Q8, för routade expertprojektioner av gate/up på Qwen3.8 Flash-Next samt expert- och uppmärksamhetsprojektioner i DeepSeek V4.1 och MiniMax M3. Kräver M5-serien eller nyare och de inbyggda kärnorna. Utdata och modellkvalitet kan förändras; vissa kvantiseringsformat accelereras inte. Kan inte kombineras med ANE-förifyllning. Börjar gälla efter att modellen lästs in på nytt."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.sequence.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE Prompt Block"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE-promptblock"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Qwen ANE Prefill"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Qwen-förifyllning med ANE"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.tuner.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tune ANE Split"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Justera ANE-fördelning"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.sequence.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Only prompt chunks exactly matching this token count use the ANE path. 2,048 is the measured default."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Endast promptdelar med exakt det här antalet token använder ANE-vägen. 2 048 är det uppmätta standardvärdet."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.tail_padding.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pad Intermediate Tails From"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Minsta storlek för utfyllnad"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.tail_padding.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Residual projection blocks at least this large are zero-padded to the ANE shape. Zero disables padding; Tune ANE Split calculates the crossover."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Block för residualprojektioner som är minst så stora fylls ut med nollor till ANE-formatet. 0 inaktiverar utfyllnaden; Justera ANE-fördelning beräknar brytpunkten."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.mlp_fraction.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP on ANE"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP på ANE"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.mlp_fraction.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Output channels assigned to both ANEs; the GPU handles the remainder."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utkanaler som tilldelas båda ANE-enheterna; GPU hanterar resten."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.mlp_layers.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP Layer Limit"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gräns för MLP-lager"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.mlp_layers.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximum eligible MLP layers prepared eagerly. The selected default covers the measured 64-layer model."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximalt antal kvalificerade MLP-lager som förbereds direkt. Det valda standardvärdet täcker den uppmätta modellen med 64 lager."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.dual.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use Both ANEs"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Använd båda ANE-enheterna"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.dual.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pin one resident procedure bank to each physical ANE. Recommended on M3 Ultra."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lås en permanent procedurbank till varje fysisk ANE. Rekommenderas på M3 Ultra."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share MLP Work with CPU"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dela MLP-arbetet med CPU"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires a separate q4 checkpoint clone whose floating tensors are FP16. Retune the ANE MLP share when enabled."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kräver en separat q4-kontrollpunktskopia där flyttalstensorerna har FP16-format. Justera MLP-andelen på ANE när detta är aktiverat."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_fraction.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP on CPU"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP på CPU"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_fraction.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gate/up output channels assigned to CPU FP16 matrix multiplication."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gate/up-utkanaler som tilldelas CPU:ns FP16-matrisberäkning."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_threads.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPU Workers"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPU-trådar"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_threads.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eight is the measured starting point. Automatic delegates worker selection to Accelerate."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åtta är den uppmätta startpunkten. Automatiskt låter Accelerate välja antalet arbetare."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_down_fraction.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Down Projection on CPU"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nedprojektion på CPU"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_down_fraction.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional second-stage split. Disabled by default; 20% was the best isolated starting point."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Valfri uppdelning i ett andra steg. Inaktiverad som standard; 20 % gav bäst utgångsvärde i isolerade tester."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_gdn_fraction.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN on CPU"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN på CPU"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_gdn_fraction.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Residual GDN QKV channels assigned to CPU FP16 matrix multiplication alongside ANE and GPU."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restkanaler för GDN QKV som tilldelas CPU:ns FP16-matrisberäkning tillsammans med ANE och GPU."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_scheduler.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Performance-Aware Scheduling"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prestandamedveten schemaläggning"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_scheduler.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Distributes independent CPU shards across processor clusters and falls back automatically when unsupported."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Funktionen fördelar oberoende CPU-delar över processorkluster och växlar automatiskt tillbaka när den inte stöds."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accelerate GDN"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Snabba upp GDN"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Also split eligible GDN z+qkv input projections across ANE and GPU."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dela även upp indata-projektionerna z+qkv för GDN mellan ANE och GPU när modellen stöder det."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn_fraction.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN on ANE"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN på ANE"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn_fraction.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN projection channels assigned to both ANEs; the GPU handles the remainder."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN-projektionskanaler som tilldelas båda ANE-enheterna; GPU hanterar resten."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn_layers.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN Layer Limit"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gräns för GDN-lager"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn_layers.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximum eligible GDN layers prepared eagerly. The selected default covers 48 layers."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximalt antal kvalificerade GDN-lager som förbereds direkt. Det valda standardvärdet omfattar 48 lager."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Split fixed-shape Qwen 3.5/3.6/3.8 prompt processing across both ANEs and the GPU. Experimental private API; takes effect after the model reloads."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dela upp Qwen 3.5/3.6/3.8-promptbearbetning med fast form mellan båda ANE-enheterna och GPU. Experimentellt privat API; ändringen börjar gälla när modellen läses in på nytt."
+          }
+        }
+      }
+    },
+    "models.library.favorite_on.help" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favorite — click to remove"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favorit – klicka för att ta bort"
+          }
+        }
+      }
+    },
+    "models.library.favorite_off.help" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add to favorites"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lägg till i favoriter"
+          }
+        }
+      }
+    },
+    "bench.throughput.row.warmup.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Warm-up"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uppvärmning"
+          }
+        }
+      }
+    },
+    "bench.throughput.row.warmup.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The full block compiles and exercises the 2,048-token ANE prefill path before timing starts."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hela blocket kompileras och körs genom ANE-förifyllningsvägen med 2 048 token innan mätningen börjar."
+          }
+        }
+      }
+    },
+    "bench.throughput.warmup.quick" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quick · 32"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Snabb · 32"
+          }
+        }
+      }
+    },
+    "bench.throughput.warmup.ane2048" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Full · 2,048"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fullständig · 2 048"
+          }
+        }
+      }
+    },
+    "bench.throughput.row.ane_alignment.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE-aligned prompts"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE-justerade promptar"
+          }
+        }
+      }
+    },
+    "bench.throughput.row.ane_alignment.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add one prompt token so PP4097 produces exactly 4,096 prefill rows. Aligned results remain local."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lägg till en prompttoken så att PP4097 ger exakt 4 096 rader för förifyllning. Justerade resultat förblir lokala."
+          }
+        }
+      }
+    },
+    "bench.throughput.progress.queued" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Queued — %lld run(s) ahead; starts automatically"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Köad – %lld före i kön; startar automatiskt."
+          }
+        }
+      }
+    },
+    "performance.memory.ceiling_preview.custom_kernel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Custom ceiling %1$@ GB → effective ceiling %2$@ GB (kernel Metal limit)"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anpassad minnesgräns: %1$@ GB → effektiv minnesgräns: %2$@ GB (Metal-gräns i kärnan)"
+          }
+        }
+      }
+    },
+    "performance.memory.ceiling_preview.custom" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Custom ceiling %1$@ GB → effective ceiling %2$@ GB"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anpassad minnesgräns: %1$@ GB → effektiv minnesgräns: %2$@ GB"
+          }
+        }
+      }
+    },
+    "performance.memory.ceiling_preview.reserve_tier_kernel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Free %1$@ GB + inactive %2$@ GB + other apps' compressible %3$@ GB − reserve %4$@ GB → effective ceiling %5$@ GB (kernel Metal limit)"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ledigt %1$@ GB + inaktivt %2$@ GB + komprimerbart minne i andra appar %3$@ GB − reserv %4$@ GB → effektiv minnesgräns %5$@ GB (Metal-gräns i kärnan)"
+          }
+        }
+      }
+    },
+    "performance.memory.ceiling_preview.reserve_tier" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Free %1$@ GB + inactive %2$@ GB + other apps' compressible %3$@ GB − reserve %4$@ GB → ceiling %5$@ GB"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ledigt %1$@ GB + inaktivt %2$@ GB + komprimerbart minne i andra appar %3$@ GB − reserv %4$@ GB → minnesgräns %5$@ GB"
+          }
+        }
+      }
+    },
+    "performance.memory.wired_limit_warning" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Metal caps oMLX at %@ GB (kernel iogpu.wired_limit_mb). Raise it in Terminal:"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Metal begränsar oMLX till %@ GB (kärnans iogpu.wired_limit_mb). Höj gränsen i Terminal:"
+          }
+        }
+      }
+    },
+    "settings.qwen_oq_a8.conflict.ane" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable Qwen ANE Prefill before enabling INT8 activation prefill."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inaktivera Qwen-förifyllning med ANE innan du aktiverar INT8-aktiveringsförifyllning."
+          }
+        }
+      }
+    },
+    "settings.qwen_ane.conflict.oq_a8" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable Qwen INT8 Activation Prefill before enabling ANE prefill."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inaktivera Qwen INT8-aktiveringsförifyllning innan du aktiverar ANE-förifyllning."
+          }
+        }
+      }
+    },
+    "settings.vlm_mtp.conflict.processors" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unset repetition / presence penalty and turn off Guided Grammar before enabling VLM MTP."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ta bort repetitions- och närvarostraff och inaktivera styrd grammatik innan du aktiverar VLM MTP."
+          }
+        }
+      }
+    },
+    "settings.sampling.locked.vlm_mtp" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable VLM MTP to edit this setting."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inaktivera VLM MTP för att ändra den här inställningen."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

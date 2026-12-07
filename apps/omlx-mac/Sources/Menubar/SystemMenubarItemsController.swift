@@ -138,7 +138,9 @@ final class SystemMenubarItemsController: NSObject, NSPopoverDelegate {
         if let button = item.button {
             button.target = self
             button.action = #selector(systemButtonClicked(_:))
-            button.setAccessibilityLabel("oMLX system stats")
+            button.setAccessibilityLabel(String(localized: "menubar.system.stats.accessibility_label",
+                                                defaultValue: "oMLX system stats",
+                                                comment: "Accessibility label for the combined system-stats menu bar item"))
         }
         self.statusItem = item
         self.popover = popover

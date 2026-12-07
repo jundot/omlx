@@ -501,9 +501,13 @@ private struct WelcomeIntroBody: View {
             }
 
             HStack(spacing: 10) {
-                FeaturePill(icon: "lock.fill", title: "Localhost")
+                FeaturePill(icon: "lock.fill", title: String(localized: "welcome.feature.localhost",
+                                                               defaultValue: "Localhost",
+                                                               comment: "Feature badge indicating the server is available only on this device"))
                 FeaturePill(icon: "memorychip", title: "MLX")
-                FeaturePill(icon: "bolt.fill", title: "Smart caching")
+                FeaturePill(icon: "bolt.fill", title: String(localized: "welcome.feature.smart_caching",
+                                                               defaultValue: "Smart caching",
+                                                               comment: "Short feature badge describing the server's caching"))
             }
             .padding(.top, 8)
 
