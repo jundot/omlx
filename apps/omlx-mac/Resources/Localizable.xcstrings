@@ -5279,6 +5279,12 @@
             "state" : "translated",
             "value" : "—"
           }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "—"
+          }
         }
       }
     },
@@ -5297,6 +5303,12 @@
           }
         },
         "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "@%@"
+          }
+        },
+        "sv" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "@%@"
@@ -5363,6 +5375,12 @@
             "state" : "translated",
             "value" : "%@/"
           }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@/"
+          }
         }
       }
     },
@@ -5381,6 +5399,12 @@
           }
         },
         "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld%%"
+          }
+        },
+        "sv" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld%%"
@@ -5406,6 +5430,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "<namespace>/"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "<namnrymd>/"
           }
         }
       }
@@ -12671,6 +12701,12 @@
             "state" : "translated",
             "value" : "点击复制"
           }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Klicka för att kopiera"
+          }
         }
       }
     },
@@ -12698,6 +12734,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "关闭窗口"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stäng fönster"
           }
         }
       }
@@ -15964,6 +16006,12 @@
           }
         },
         "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "enable_thinking"
+          }
+        },
+        "sv" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "enable_thinking"
@@ -24356,6 +24404,12 @@
           }
         },
         "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oMLX"
+          }
+        },
+        "sv" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "oMLX"
@@ -32783,6 +32837,12 @@
             "state" : "translated",
             "value" : "取消量化任务失败：%@"
           }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det gick inte att avbryta kvantiseringsjobbet: %@"
+          }
         }
       }
     },
@@ -32806,6 +32866,12 @@
             "state" : "translated",
             "value" : "加载模型失败：%@"
           }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det gick inte att läsa in modeller: %@"
+          }
         }
       }
     },
@@ -32828,6 +32894,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "移除量化任务失败：%@"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det gick inte att ta bort kvantiseringsjobbet: %@"
           }
         }
       }
@@ -32893,6 +32965,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "启动量化失败：%@"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det gick inte att starta kvantiseringen: %@"
           }
         }
       }
@@ -35725,6 +35803,12 @@
             "state" : "translated",
             "value" : "取消上传失败：%@"
           }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det gick inte att avbryta uppladdningsjobbet: %@"
+          }
         }
       }
     },
@@ -35747,6 +35831,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "移除上传任务失败：%@"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det gick inte att ta bort uppladdningsjobbet: %@"
           }
         }
       }
@@ -35824,7 +35914,7 @@
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Uppladdningen misslyckades: %@"
+            "value" : "Det gick inte att starta uppladdningen: %@"
           }
         },
         "zh-Hans" : {
@@ -36138,6 +36228,12 @@
           }
         },
         "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "reasoning_effort"
+          }
+        },
+        "sv" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "reasoning_effort"
