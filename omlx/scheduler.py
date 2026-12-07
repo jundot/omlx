@@ -3845,9 +3845,7 @@ class Scheduler:
         ``eos_token_id`` are demoted, so base models that legitimately stop on
         the pad id keep their stop set.
         """
-        pad_ids = set(
-            load_generation_config_token_ids(model_ref, "pad_token_id") or ()
-        )
+        pad_ids = set(load_generation_config_token_ids(model_ref, "pad_token_id") or ())
         tokenizer_pad = getattr(self.tokenizer, "pad_token_id", None)
         if isinstance(tokenizer_pad, int):
             pad_ids.add(tokenizer_pad)
