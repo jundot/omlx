@@ -3960,11 +3960,31 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
 # ---------------------------------------------------------------------------
 
 
+_MTP_CLEAR_CACHE_TOKEN_INTERVAL = 256
+
+
 def _mtp_batch_next(gen_batch: Any, batch_state: _MtpBatchState) -> Any:
     """Verify compatible rows together and emit each request's accepted run."""
     if not getattr(gen_batch, "uids", None):
         return []
-    return _run_verify_cycle_batched(gen_batch, batch_state)
+    responses = _run_verify_cycle_batched(gen_batch, batch_state)
+    # mlx-vlm's MTP loop clears the Metal buffer pool every 256 tokens and
+    # run_vlm_mtp_decode clears per round (#1416); this path had neither,
+    # so a dense target's pool only drains on the scheduler's
+    # threshold-gated 512-step clear — up to ~16 GiB of hoarded buffers
+    # between clears (#6030).
+    committed = sum(len(t) for t in getattr(gen_batch, "tokens", ()) or ())
+    last = getattr(gen_batch, "_omlx_mtp_cache_clear_at", 0)
+    if committed < last:
+        # Row slots were recycled by a newer, shorter request.
+        last = committed
+    if committed - last >= _MTP_CLEAR_CACHE_TOKEN_INTERVAL:
+        import mlx.core as mx
+
+        mx.clear_cache()
+        last = committed
+    gen_batch._omlx_mtp_cache_clear_at = last
+    return responses
 
 
 def _emit_ragged_responses(

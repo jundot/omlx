@@ -7194,3 +7194,45 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     actual, _ = generate(model, prompts, limits)
     assert fired
     assert actual == expected
+
+
+def test_mtp_batch_next_clears_buffer_pool_every_256_tokens(monkeypatch):
+    """Lightning MTP bounds the Metal buffer pool like upstream _mtp_rounds.
+
+    Without a per-path clear, a dense target's pool only drains on the
+    scheduler's threshold-gated 512-step clear — up to ~16 GiB of hoarded
+    buffers between clears (#6030).
+    """
+    import mlx.core as mx
+
+    from omlx.patches.mlx_lm_mtp import batch_generator
+
+    cleared = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: cleared.append(1))
+    monkeypatch.setattr(
+        batch_generator, "_run_verify_cycle_batched", lambda gb, bs: []
+    )
+    gb = SimpleNamespace(uids=[7], tokens=[[]])
+
+    for _ in range(3):
+        gb.tokens[0].extend(range(100))
+        batch_generator._mtp_batch_next(gb, None)
+    # committed=300 crossed the 256 interval once.
+    assert len(cleared) == 1
+
+    gb.tokens[0].extend(range(200))
+    batch_generator._mtp_batch_next(gb, None)
+    # committed=500, only 200 since the last clear — no clear yet.
+    assert len(cleared) == 1
+
+    gb.tokens[0].extend(range(100))
+    batch_generator._mtp_batch_next(gb, None)
+    assert len(cleared) == 2
+
+    # A recycled batch object (new shorter request) re-arms the counter
+    # instead of wedging it above every future committed count.
+    gb.tokens = [[]]
+    batch_generator._mtp_batch_next(gb, None)
+    gb.tokens[0].extend(range(300))
+    batch_generator._mtp_batch_next(gb, None)
+    assert len(cleared) == 3
