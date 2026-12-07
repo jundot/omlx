@@ -455,7 +455,7 @@ class BatchedEngine(BaseEngine):
         # After the fp16 recast so the adapter takes the activation dtype, and
         # before the fusions and packers that replace the projections.
         lora_set = getattr(self._model_settings, "lora_adapters", None)
-        self._default_lora_adapter = (lora_set or {}).get("default")
+        self._default_lora_adapter = "default" if "default" in (lora_set or {}) else None
         if lora_set and len(lora_set) > 1:
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter_set, self._model, lora_set

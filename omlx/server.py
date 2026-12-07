@@ -4815,6 +4815,7 @@ async def create_completion(
                                 resolved_model=resolved_model,
                                 response_id=response_id,
                                 inference_request_id=inference_request_id,
+                                adapter=request_adapter,
                                 skip_cache_store=bool(_cache_store_kwargs(http_request)),
                             ),
                             http_request=http_request,
@@ -4875,6 +4876,9 @@ async def create_completion(
             # A list prompt runs one engine request per prompt, so no single id.
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
+            # "base:adapter" selects the adapter for every prompt in this call.
+            if request_adapter is not None:
+                gen_kwargs["adapter"] = request_adapter
             # Widen the repetition-penalty look-back window when the client
             # asks for it (mlx-lm default window is 20 tokens).
             repetition_context_size = getattr(
@@ -5381,6 +5385,9 @@ async def create_chat_completion(
             "xtc_probability": xtc_probability,
             "xtc_threshold": xtc_threshold,
         }
+        # "base:adapter" runs the base engine with that adapter active.
+        if request_adapter is not None:
+            chat_kwargs["adapter"] = request_adapter
 
         # Widen the repetition-penalty look-back window when the client
         # asks for it (mlx-lm default window is 20 tokens).
@@ -6277,6 +6284,7 @@ async def stream_completion(
     response_id: str | None = None,
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
+    adapter: str | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6352,6 +6360,7 @@ async def stream_completion(
         xtc_threshold=xtc_threshold,
         stop=request.stop,
         seed=request.seed,
+        adapter=adapter,
         **gen_kwargs,
     )
     if progress_request_id is not None:
