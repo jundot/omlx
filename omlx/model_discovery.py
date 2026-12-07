@@ -74,6 +74,7 @@ VLM_MODEL_TYPES = {
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",
+    "minicpm5_moe",
     "phi4_siglip",
     "phi4mm",
     "youtu_vl",
