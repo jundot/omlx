@@ -113,14 +113,7 @@ class DSparkMixin:
         return proposal_hidden(self, mx.concatenate(anchor_ids, axis=0), by_stage, draft_length)
 
     def dspark_draft_keep(self, top_logprobs):
-        """How many leading drafts of one request's block are worth a verify row.
-
-        ``top_logprobs`` holds each draft position's highest log-probability.
-        A logistic fit maps it to the chance that the draft is accepted given
-        the ones before it were; a position is kept while the chance that the
-        block survives up to it stays above the cost of its verify row relative
-        to a cycle. The count depends only on the drafts, never on timing.
-        """
+        """Leading draft count worth a verify row, given each position's top log-probability."""
         b0, b1, b2 = _DRAFT_KEEP_FIT
         lp = mx.minimum(top_logprobs, -1e-6)
         accept = mx.sigmoid(b0 + b1 * lp + b2 * mx.log1p(-mx.exp(lp)))
