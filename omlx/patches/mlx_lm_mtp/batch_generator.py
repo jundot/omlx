@@ -561,6 +561,22 @@ def _singleton_mtp_handoff_ready(gen_batch: Any) -> bool:
 
 def _mtp_common_eligible(gen_batch: Any) -> bool:
     park_state = _mtp_park_state_for_batch(gen_batch)
+    uids = getattr(gen_batch, "uids", ()) or ()
+    if park_state is None and len(uids) == 1:
+        # A new request on this model inherits the singleton park verdict at
+        # its context band: MTP already lost a measurement there, so run the
+        # recorded cooldown before probing again rather than recalibrating.
+        verdict = _singleton_park_verdict_for(getattr(gen_batch, "model", None))
+        if verdict is not None and (
+            verdict.band >= 0
+            and _mtp_context_band(_committed_tokens(gen_batch)) >= verdict.band
+        ):
+            park_state = _MtpParkState(
+                uid=uids[0],
+                cooldown_tokens=verdict.cooldown_tokens,
+                tokens_remaining=verdict.cooldown_tokens,
+            )
+            gen_batch._omlx_mtp_park_state = park_state
     if park_state is not None and len(getattr(gen_batch, "uids", ()) or ()) == 1:
         active = getattr(gen_batch, "_omlx_mtp_state", None)
         active_probe = bool(
@@ -932,6 +948,58 @@ _MTP_REENTRY_INITIAL_COOLDOWN_TOKENS = 128
 _MTP_REENTRY_MAX_COOLDOWN_TOKENS = 4096
 
 
+# One singleton park verdict per live model object (same weakref scheme as
+# _BATCH_PARK_MEMORY). It carries across requests what _MtpParkState carries
+# within one: MTP that measured a loss at a context band starts parked for
+# later requests at that band or above, instead of re-measuring the same
+# losing calibration every request.
+_SINGLETON_PARK_VERDICTS: dict[int, tuple[Any, Any]] = {}
+
+
+@dataclass
+class _SingletonParkVerdict:
+    """The lowest context band where this model's singleton MTP lost."""
+
+    band: int = -1
+    cooldown_tokens: int = _MTP_REENTRY_INITIAL_COOLDOWN_TOKENS
+
+
+def _singleton_park_verdict_for(model: Any) -> _SingletonParkVerdict | None:
+    if model is None:
+        return None
+    entry = _SINGLETON_PARK_VERDICTS.get(id(model))
+    if entry is None or entry[0]() is not model:
+        try:
+            ref = weakref.ref(model)
+        except TypeError:
+            return None
+        entry = _SINGLETON_PARK_VERDICTS[id(model)] = (
+            ref,
+            _SingletonParkVerdict(),
+        )
+    return entry[1]
+
+
+def _mtp_context_band(committed: int) -> int:
+    """2x context buckets anchored at 2048 tokens."""
+    return max(0, int(committed).bit_length() - 11)
+
+
+def _committed_tokens(gen_batch: Any) -> int:
+    tokens = getattr(gen_batch, "tokens", None) or ()
+    return len(tokens[0]) if tokens else 0
+
+
+def _record_singleton_park_verdict(gen_batch: Any, cooldown_tokens: int) -> None:
+    verdict = _singleton_park_verdict_for(getattr(gen_batch, "model", None))
+    if verdict is None:
+        return
+    band = _mtp_context_band(_committed_tokens(gen_batch))
+    if verdict.band < 0 or band < verdict.band:
+        verdict.band = band
+    verdict.cooldown_tokens = cooldown_tokens
+
+
 @dataclass
 class _MtpParkState:
     """Per-sequence policy state for reversible performance parking.
@@ -1006,6 +1074,12 @@ def _maybe_finish_mtp_reentry_probe(
     except AttributeError:
         pass
     state.reentry_probe = False
+    verdict = _singleton_park_verdict_for(getattr(gen_batch, "model", None))
+    if verdict is not None:
+        # The probe measured a win at this band, so the parked verdict is
+        # stale; drop it and let the next request recalibrate.
+        verdict.band = -1
+        verdict.cooldown_tokens = _MTP_REENTRY_INITIAL_COOLDOWN_TOKENS
     logger.info("MTP[%s] re-entry probe succeeded", state.uid)
     return True
 
@@ -4174,6 +4248,7 @@ def _park_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     else:
         park_state = _MtpParkState(uid=state.uid)
         gen_batch._omlx_mtp_park_state = park_state
+    _record_singleton_park_verdict(gen_batch, park_state.cooldown_tokens)
     if state.controller is not None:
         describe = getattr(state.controller, "describe", None)
         if describe is not None and logger.isEnabledFor(logging.DEBUG):

@@ -2926,6 +2926,84 @@ class TestReversiblePerformancePark:
         assert state is not None
         assert state.reentry_probe is True
 
+    @staticmethod
+    def _weakrefable_model():
+        # Park verdicts are weakref-keyed like the batch ParkMemory, so the
+        # fake model must be a real class instance, not a SimpleNamespace.
+        class _Model:
+            mtp = object()
+            _omlx_mtp_decode_enabled = True
+
+            def mtp_forward(self, *a, **k):
+                return None
+
+        return _Model()
+
+    def test_park_verdict_seeds_next_request_at_same_band(self):
+        from omlx.patches.mlx_lm_mtp import batch_generator
+
+        gb = self._fake_batch([7])
+        gb.model = self._weakrefable_model()
+        gb.tokens = [[0] * 100_000]
+        batch_generator._record_singleton_park_verdict(gb, 256)
+        # The parked request finished; a new request reuses the batch object.
+        gb.uids = [8]
+        gb.tokens = [[0] * 99_000]
+        assert not batch_generator._mtp_common_eligible(gb)
+        park = gb._omlx_mtp_park_state
+        assert park.uid == 8
+        assert park.cooldown_tokens == 256
+        assert park.tokens_remaining == 256
+
+    def test_park_verdict_does_not_seed_shorter_contexts(self):
+        from omlx.patches.mlx_lm_mtp import batch_generator
+
+        gb = self._fake_batch([7])
+        gb.model = self._weakrefable_model()
+        gb.tokens = [[0] * 100_000]
+        batch_generator._record_singleton_park_verdict(gb, 128)
+        gb.uids = [9]
+        gb.tokens = [[0] * 4_000]
+        assert batch_generator._mtp_common_eligible(gb)
+        assert not hasattr(gb, "_omlx_mtp_park_state")
+
+    def test_park_verdict_keeps_the_lowest_losing_band(self):
+        from omlx.patches.mlx_lm_mtp import batch_generator
+
+        gb = self._fake_batch([7])
+        gb.model = self._weakrefable_model()
+        gb.tokens = [[0] * 100_000]
+        batch_generator._record_singleton_park_verdict(gb, 128)
+        gb.tokens = [[0] * 6_000]
+        batch_generator._record_singleton_park_verdict(gb, 512)
+        gb.uids = [11]
+        gb.tokens = [[0] * 6_000]
+        assert not batch_generator._mtp_common_eligible(gb)
+        assert gb._omlx_mtp_park_state.cooldown_tokens == 512
+
+    def test_probe_success_clears_the_park_verdict(self):
+        from omlx.patches.mlx_lm_mtp import batch_generator
+
+        gb = self._fake_batch([7])
+        gb.model = self._weakrefable_model()
+        gb.tokens = [[0] * 100_000]
+        batch_generator._record_singleton_park_verdict(gb, 256)
+        controller = batch_generator._DepthController(3)
+        controller._warmup = []
+        controller.exit_streak = 0
+        state = batch_generator._MtpState(
+            uid=7,
+            reentry_probe=True,
+            controller=controller,
+        )
+        assert batch_generator._maybe_finish_mtp_reentry_probe(
+            gb, state, was_warmup=False
+        )
+        gb.uids = [13]
+        gb.tokens = [[0] * 100_000]
+        assert batch_generator._mtp_common_eligible(gb)
+        assert not hasattr(gb, "_omlx_mtp_park_state")
+
     def test_existing_controller_accepts_winning_reentry_probe(self):
         from omlx.patches.mlx_lm_mtp import batch_generator
 
@@ -3005,9 +3083,11 @@ def _quiet_prefill_tracker():
     # Batch parking verdicts outlive a cohort (per model object); a model a
     # fixture reuses must not start a test parked by an earlier one.
     bg._BATCH_PARK_MEMORY.clear()
+    bg._SINGLETON_PARK_VERDICTS.clear()
     yield
     get_prefill_tracker().clear()
     bg._BATCH_PARK_MEMORY.clear()
+    bg._SINGLETON_PARK_VERDICTS.clear()
 
 
 class TestLoopTaxHygiene:
