@@ -7288,6 +7288,26 @@ def test_batch_park_backoff_survives_cohort_changes():
     fresh.park()
     assert fresh.remaining == 128
 
+
+def test_batch_policy_stale_probe_skips_depths_never_timed():
+    policy = BatchPolicy(range(4), 4)
+    for _ in range(8):
+        policy.observe_standard(10.0)
+    policy.acceptance = [0.95] * 4
+    for _ in range(400):
+        depth = policy.cur
+        policy.observe_mtp(depth, [depth] * 4, 10.0 + 0.5 * depth, stable=True)
+    assert set(policy.costs) == {4}
+    assert set(policy.last_seen) == {4}
+    assert policy.cur == 4
+
+    # Shrinking depth_limit below the only timed depth must measure within the
+    # new window rather than comparing against the now-excluded depth.
+    policy.limit_depth(2)
+    policy.observe_mtp(policy.cur, [policy.cur] * 4, 11.0, stable=True)
+    assert policy.cur <= 2
+    assert 2 in policy.costs
+
 def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     """A fallback rebuilds rows that draft deeper than the lowered policy depth."""
     advance = fused_batch.advance

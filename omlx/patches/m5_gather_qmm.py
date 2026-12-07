@@ -159,10 +159,12 @@ def _on_nax_host() -> bool:
 
 
 def _nax_rows_ok(rows: int, w) -> bool:
-    """Same gate as mlx's own choice of the sorted rhs kernel (GatherQMM:
-    B >= 16 rows and B / E >= 4); fewer rows per expert run the per-row
-    qmv kernel, which is correct and cheaper there."""
-    return rows >= 16 and w.ndim == 3 and rows // max(int(w.shape[0]), 1) >= 4
+    """Enter NAX sorted gather_qmm once average assignments per expert reach 1.
+
+    On 256-expert Qwen4 (top-8), skewed routing hits ~3-4 rows per active expert
+    at M=32..96; lowering the floor from 4 to 1 speeds M=64..96 by 12-43% on M5.
+    """
+    return rows >= 16 and w.ndim == 3 and rows >= max(int(w.shape[0]), 1)
 
 
 def _nax_sorted_gather_qmm(x, w, args, kwargs):

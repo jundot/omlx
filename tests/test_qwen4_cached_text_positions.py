@@ -68,6 +68,45 @@ def test_complete_text_cache_hit_keeps_gathered_decode_and_verify(cached_tokens,
     assert request.batch_uid not in adapter._uid_text_positions
 
 
+def test_non_row_exact_verify_past_qsa_budget_emits_rank_two_positions():
+    from omlx.patches import qwen35_verify_qmm
+
+    request = _make_request("cached-text", 4096)
+    request.cached_tokens = 4096
+    request.remaining_tokens = [0]
+    adapter = _adapter()
+    _mark_text_positions(adapter, request, 11)
+    assert 11 in adapter._uid_text_positions
+    cache = MagicMock()
+    cache.offset = 3584
+    _bind_step_rope_deltas(adapter, mx.array([0.0]), [11])
+
+    # Unarmed or row-exact verify stays rank-three below the gathered crossover.
+    adapter(mx.zeros((1, 16), dtype=mx.int32), cache=[cache])
+    assert adapter._language_model.call_args.kwargs["position_ids"].shape == (3, 1, 16)
+
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
+    try:
+        adapter(mx.zeros((1, 4), dtype=mx.int32), cache=[cache])
+        assert adapter._language_model.call_args.kwargs["position_ids"].shape == (3, 1, 4)
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
+
+    # Non-row-exact multi-row verify past 2048 tokens emits rank-two directly
+    # (zero GPU->host sync) while 1-row decode keeps rank-three fused decode.
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=False)
+    try:
+        adapter(mx.zeros((1, 16), dtype=mx.int32), cache=[cache])
+        positions = adapter._language_model.call_args.kwargs["position_ids"]
+        assert positions.shape == (1, 16)
+        assert positions.tolist() == [list(range(3584, 3600))]
+
+        adapter(mx.zeros((1, 1), dtype=mx.int32), cache=[cache])
+        assert adapter._language_model.call_args.kwargs["position_ids"].shape == (3, 1, 1)
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
+
+
 @pytest.mark.parametrize(
     "field,value",
     [
