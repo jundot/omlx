@@ -47,7 +47,10 @@ from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
-from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
+from ..patches.mlx_vlm_qwen4_exp_compat.residency import (
+    _safetensors_header,
+    qwen4_exp_residency_estimate,
+)
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
@@ -150,6 +153,10 @@ FLASH_NEXT_VERSION = (1, 4, 0)
 SPLIT_GGUF_VERSION = (1, 4, 0)
 # Splash 1.4.1 serves MoE GGUFs pruned to a multiple of 8 routed experts.
 PRUNED_EXPERTS_VERSION = (1, 4, 1)
+# Splash 1.4.0 streams a MoE checkpoint's routed experts from the SSD when
+# they do not fit its budget, keeping at least each layer's top-k resident.
+STREAMED_EXPERTS_VERSION = (1, 4, 0)
+_ROUTED_EXPERT_TENSOR = re.compile(r"\.switch_mlp\.|\.experts\.")
 # Splash 1.6.1 adds --activations; older launchers reject the flag. From that
 # release on M5+ `auto` quantizes attention queries to int8, so oMLX pins bf16
 # by default and only sends the flag where it is understood.
@@ -877,6 +884,48 @@ def splash_memory_estimate(
     kv = _kv_bytes_per_token(text, kv_format) * context
     draft = int(_safetensors_bytes(draft_path) * _DRAFT_LOAD_RATIO)
     return _weight_bytes(path, splash_version) + draft + _RUNTIME_RESERVE_BYTES + kv
+
+
+def _routed_expert_bytes(path: Path) -> int:
+    total = 0
+    for shard in path.glob("*.safetensors"):
+        for name, info in _safetensors_header(shard).items():
+            if _ROUTED_EXPERT_TENSOR.search(name):
+                start, end = info["data_offsets"]
+                total += end - start
+    return total
+
+
+def splash_memory_floor(
+    model_path: str | Path,
+    target: SplashTarget,
+    max_context: int | None,
+    kv_format: str,
+) -> int:
+    """Least memory Splash needs to hold ``max_context`` tokens of context.
+
+    splash_memory_estimate, less the routed experts Splash streams from the
+    SSD for an MLX MoE checkpoint: each layer's top-k stay resident, which is
+    the least store Splash routes through. Its planner may keep more, and
+    refuses a context it cannot hold then.
+    """
+    path = Path(model_path)
+    estimate = splash_memory_estimate(
+        path, target.draft_path, max_context, kv_format, target.binary.version
+    )
+    config = _read_config(path) or {}
+    text = _text_config(config) or {}
+    routed = text.get("num_experts") or text.get("n_routed_experts")
+    top_k = text.get("num_experts_per_tok")
+    if (
+        not routed
+        or not top_k
+        or _gguf_source(config) is not None
+        or target.binary.version_tuple < STREAMED_EXPERTS_VERSION
+    ):
+        return estimate
+    experts = _routed_expert_bytes(path)
+    return estimate - experts + experts * top_k // routed
 
 
 # -- model staging -------------------------------------------------------------
