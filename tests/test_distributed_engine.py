@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import tempfile
 from dataclasses import replace
@@ -1456,8 +1457,6 @@ def test_stale_marker_reports_zero_rank_side_active_requests(tmp_path, monkeypat
     assert engine.rank_side_active_requests() == 0
 
 
-
-
 @pytest.mark.asyncio
 async def test_local_stop_passes_scope_to_supervisor(monkeypatch):
     engine = _ready_engine(lambda request: httpx.Response(200, json={}))
@@ -1530,3 +1529,57 @@ async def test_distributed_stream_chat_recovers_reasoning_only_reply_as_content(
     for output in outputs:
         parser.feed(output.new_text)
     assert parser.finish() == ("", "Paris is it.")
+
+
+@pytest.mark.asyncio
+async def test_distributed_cancelled_generate_writes_rank_cancel(tmp_path):
+    started = asyncio.Event()
+
+    async def handler(request):
+        started.set()
+        await asyncio.sleep(30)
+        return httpx.Response(200, json={})
+
+    engine = _ready_engine(handler)
+    engine._supervisor.state_dir = str(tmp_path)
+    try:
+        task = asyncio.create_task(engine.generate("hello"))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await engine._client.aclose()
+
+    payload = json.loads((tmp_path / "engine-test-cancel.json").read_text())
+    assert payload["scope"] == "requests"
+    assert len(payload["request_ids"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_distributed_cancelled_stream_writes_rank_cancel(tmp_path):
+    started = asyncio.Event()
+
+    async def handler(request):
+        started.set()
+        await asyncio.sleep(30)
+        return httpx.Response(200, json={})
+
+    engine = _ready_engine(handler)
+    engine._supervisor.state_dir = str(tmp_path)
+
+    async def consume():
+        return [output async for output in engine.stream_generate("hello")]
+
+    try:
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await engine._client.aclose()
+
+    payload = json.loads((tmp_path / "engine-test-cancel.json").read_text())
+    assert payload["scope"] == "requests"
+    assert len(payload["request_ids"]) == 1

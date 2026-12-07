@@ -322,7 +322,10 @@ class DistributedBatchedEngine(BatchedEngine):
     def runtime_failed_reason(self) -> str | None:
         """Terminal worker failure observed by the coordinator, if any."""
 
-        if self._runtime_failed_reason is None and getattr(self, "_supervisor", None) is not None:
+        if (
+            self._runtime_failed_reason is None
+            and getattr(self, "_supervisor", None) is not None
+        ):
             status = self._supervisor.status()
             reason = status.failure_reason
             if reason is None and status.returncode is not None:
@@ -1293,6 +1296,9 @@ raise SystemExit(2)
             self._raise_for_backend(response)
             self._raise_if_aborted(request_id)
             body = response.json()
+        except asyncio.CancelledError:
+            self._cancel_backend_on_coordinator_cancel(request_id)
+            raise
         except httpx.ReadTimeout as exc:
             self._cancel_backend_after_timeout(request_id)
             raise self._read_timeout_error(stream=False) from exc
@@ -1561,6 +1567,9 @@ raise SystemExit(2)
             raise DistributedInferenceError(
                 "rank-zero backend emitted invalid chat token counts"
             ) from exc
+        except asyncio.CancelledError:
+            self._cancel_backend_on_coordinator_cancel(request_id)
+            raise
         except httpx.ReadTimeout as exc:
             self._cancel_backend_after_timeout(request_id)
             raise self._read_timeout_error(stream=True) from exc
@@ -1651,6 +1660,9 @@ raise SystemExit(2)
             self._raise_for_backend(response)
             self._raise_if_aborted(request_id)
             body = response.json()
+        except asyncio.CancelledError:
+            self._cancel_backend_on_coordinator_cancel(request_id)
+            raise
         except httpx.ReadTimeout as exc:
             self._cancel_backend_after_timeout(request_id)
             raise self._read_timeout_error(stream=False) from exc
@@ -1837,6 +1849,9 @@ raise SystemExit(2)
             raise DistributedInferenceError(
                 "rank-zero backend emitted invalid token counts"
             ) from exc
+        except asyncio.CancelledError:
+            self._cancel_backend_on_coordinator_cancel(request_id)
+            raise
         except httpx.ReadTimeout as exc:
             self._cancel_backend_after_timeout(request_id)
             raise self._read_timeout_error(stream=True) from exc
@@ -2084,6 +2099,23 @@ raise SystemExit(2)
             state.aborted = True
         self._write_rank_cancel_request(
             reason=f"read timeout on {request_id}; possible rank stall",
+            request_id=request_id,
+        )
+
+    def _cancel_backend_on_coordinator_cancel(self, request_id: str) -> None:
+        """Follow a coordinator-side task cancel with a rank-side cancel.
+
+        ``asyncio.CancelledError`` is BaseException, so the httpx handlers
+        never see a client disconnect: the rank keeps generating and the
+        batch slot stays occupied (#6061). The targeted cancel file is the
+        same step-boundary path ``abort_request`` uses.
+        """
+
+        state = self._request_states.get(request_id)
+        if state is not None:
+            state.aborted = True
+        self._write_rank_cancel_request(
+            reason=f"coordinator cancelled {request_id}",
             request_id=request_id,
         )
 
