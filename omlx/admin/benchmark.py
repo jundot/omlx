@@ -1821,10 +1821,12 @@ def _sanitize_upload_error(resp: Any) -> str:
         or "just a moment" in body_head
         or "cf-chl" in body_head
     ):
+        ray = headers.get("cf-ray")
+        ray_note = f", Ray ID {ray}" if ray else ""
         return (
-            f"Upload blocked by Cloudflare (HTTP {status}). "
-            f"This is a server-side issue with omlx.ai — retry later or "
-            f"report it to the maintainer."
+            f"Cloudflare challenged this request to omlx.ai "
+            f"(HTTP {status}{ray_note}). The block applies to your network, "
+            f"so retrying will not help. Report it to the maintainer."
         )
 
     try:
