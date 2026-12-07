@@ -793,6 +793,7 @@ class BatchedEngine(BaseEngine):
         scheduler.moe_offload_release = offload_release
         scheduler.moe_offload_restore = offload_restore
         scheduler.moe_offload_releasable = offload_releasable
+        scheduler.apply_token_overrides(self._model_settings)
         if ane_prefill_sequence_length:
             from ..patches.qwen35_ane_prefill import (
                 configure_qwen35_ane_prefill_scheduler,

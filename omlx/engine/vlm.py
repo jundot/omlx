@@ -2662,6 +2662,7 @@ class VLMBatchedEngine(BaseEngine):
         await self._engine.engine.start()
 
         scheduler = self._engine.engine.scheduler
+        scheduler.apply_token_overrides(self._model_settings)
         stage_adapter = stage_adapter_for(self.model_type, "vlm", self._model_name)
         if stage_adapter is not None:
             self._prefill_helper = PrefillHelperManager(

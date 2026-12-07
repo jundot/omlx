@@ -541,6 +541,16 @@ class ModelSettings:
     guided_grammar_enabled: bool = False
     guided_grammar: Optional[str] = None
 
+    # Token overrides matching generation_config.json keys. They patch a
+    # broken or hostile upstream generation_config without touching the HF
+    # snapshot: suppress_tokens unions into the -inf set, eos_token_id
+    # replaces the extra EOS ids generation_config contributed (tokenizer
+    # and eot ids still apply). Example: Qwen4 MoE lists 248044
+    # (<|endoftext|>) as an extra EOS the model samples mid-<think>;
+    # eos_token_id=[248046] plus suppress_tokens=[248044] restores it (#6141).
+    suppress_tokens: list[int] | None = None
+    eos_token_id: list[int] | None = None
+
     # KV cache compression
     turboquant_kv_enabled: bool = False
     turboquant_kv_scheme: str = "turboquant"

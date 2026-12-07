@@ -2833,6 +2833,27 @@ class TestSchedulerStopTokens:
         stop_tokens = scheduler._get_stop_tokens()
         assert mock_tokenizer.eos_token_id in stop_tokens
 
+    def test_eos_token_id_override_replaces_generation_config(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        """Per-model eos_token_id removes a hostile extra EOS (#6141)."""
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [248046, 248044]}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        mock_tokenizer.eos_token_id = 248046
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        assert 248044 in scheduler._get_stop_tokens()
+
+        scheduler.apply_token_overrides(
+            SimpleNamespace(suppress_tokens=None, eos_token_id=[248046])
+        )
+
+        stop_tokens = scheduler._get_stop_tokens()
+        assert 248044 not in stop_tokens
+        assert 248046 in stop_tokens
+
 
 class TestSchedulerSuppressTokens:
     """Tests for generation_config.suppress_tokens handling."""
@@ -2849,6 +2870,37 @@ class TestSchedulerSuppressTokens:
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
 
         assert scheduler._model_suppress_tokens == {258883, 258882}
+
+    def test_model_settings_suppress_tokens_union(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        """Per-model suppress_tokens unions into the -inf set (#6141)."""
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"suppress_tokens": [258883]}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+
+        scheduler.apply_token_overrides(
+            SimpleNamespace(suppress_tokens=[248044], eos_token_id=None)
+        )
+
+        assert scheduler._model_suppress_tokens == {258883, 248044}
+
+    def test_model_settings_round_trips_token_overrides(self):
+        """suppress_tokens / eos_token_id survive the settings JSON (#6141)."""
+        from omlx.model_settings import ModelSettings
+
+        settings = ModelSettings.from_dict(
+            {"suppress_tokens": [248044], "eos_token_id": [248046]}
+        )
+        assert settings.suppress_tokens == [248044]
+        assert settings.eos_token_id == [248046]
+        serialized = settings.to_dict()
+        assert serialized["suppress_tokens"] == [248044]
+        assert serialized["eos_token_id"] == [248046]
+        assert "suppress_tokens" not in ModelSettings().to_dict()
 
     def test_suppress_logits_processor_masks_configured_ids(
         self, mock_model, mock_tokenizer

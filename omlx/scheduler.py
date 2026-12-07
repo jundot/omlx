@@ -3855,6 +3855,35 @@ class Scheduler:
             logger.debug(f"Could not load suppress_tokens from generation_config: {e}")
             return set()
 
+    def apply_token_overrides(self, model_settings: Any) -> None:
+        """Apply per-model suppress_tokens / eos_token_id overrides.
+
+        Mirrors the generation_config.json keys: ``suppress_tokens`` unions
+        into the -inf sampler set, and ``eos_token_id`` replaces the extra
+        EOS ids generation_config contributed (tokenizer and eot ids still
+        apply). Lets a broken upstream generation_config be fixed per model
+        without editing the HF snapshot (#6141).
+        """
+        if model_settings is None:
+            return
+        suppress = getattr(model_settings, "suppress_tokens", None)
+        if suppress:
+            extra = {int(t) for t in suppress} - self._model_suppress_tokens
+            if extra:
+                self._model_suppress_tokens |= extra
+                logger.info(
+                    "Applied %d per-model suppress token(s): %s",
+                    len(extra),
+                    extra,
+                )
+        eos = getattr(model_settings, "eos_token_id", None)
+        if eos is not None:
+            self._generation_config_eos = {int(t) for t in eos}
+            logger.info(
+                "Applied per-model eos_token_id override: %s",
+                self._generation_config_eos,
+            )
+
     def _get_stop_tokens(self) -> set[int]:
         """Get stop token IDs from tokenizer and generation_config."""
         stop_tokens = set()
