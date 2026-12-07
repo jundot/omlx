@@ -1242,6 +1242,13 @@ class TestExposedProfileModels:
                     return source
             return model_id
 
+        def get_adapter_variant_ids(self, settings_manager=None):
+            return {
+                mid: list(s.lora_adapters)
+                for mid, s in (settings_manager.get_all_settings().items() if settings_manager else [])
+                if getattr(s, "lora_adapters", None)
+            }
+
         def get_entry(self, model_id):
             return None
 
@@ -1502,6 +1509,13 @@ class TestClaudeDesktopTierAliases:
             self, model_id, settings_manager=None, claude_tier_aliases=None
         ):
             return (claude_tier_aliases or {}).get(model_id, model_id)
+
+        def get_adapter_variant_ids(self, settings_manager=None):
+            return {
+                mid: list(s.lora_adapters)
+                for mid, s in (settings_manager.get_all_settings().items() if settings_manager else [])
+                if getattr(s, "lora_adapters", None)
+            }
 
         def get_entry(self, model_id):
             return None

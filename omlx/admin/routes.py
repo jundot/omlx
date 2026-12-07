@@ -417,16 +417,20 @@ def _draft_usability_problem(
         if settings.get(enabled_key) and draft and _draft_path_is_unusable(draft):
             return f"Draft model has no config.json: {draft}"
     # The adapter path is its own toggle, so the same rule checks it when named.
-    adapter = settings.get("lora_adapter")
-    if adapter and "lora_adapter" in touched:
-        info = adapter_info(adapter)
-        if info is None:
-            return f"No LoRA adapter (adapter_config.json) at {adapter}"
-        problem = info.problem
-        if problem is None and entry is not None:
-            problem = compatibility_problem(info, _model_config(entry))
-        if problem:
-            return f"LoRA adapter {adapter}: {problem}"
+    named = settings.get("lora_adapters") or (
+        {"default": settings["lora_adapter"]} if settings.get("lora_adapter") else {}
+    )
+    if named and ("lora_adapter" in touched or "lora_adapters" in touched):
+        for name, path in named.items():
+            info = adapter_info(path)
+            label = path if name == "default" else f"{name} ({path})"
+            if info is None:
+                return f"No LoRA adapter (adapter_config.json) at {label}"
+            problem = info.problem
+            if problem is None and entry is not None:
+                problem = compatibility_problem(info, _model_config(entry))
+            if problem:
+                return f"LoRA adapter {label}: {problem}"
     return None
 
 
@@ -537,6 +541,7 @@ class ModelSettingsRequest(BaseModel):
     vlm_mtp_draft_model: str | None = None
     vlm_mtp_draft_block_size: int | None = None
     lora_adapter: str | None = None
+    lora_adapters: dict[str, str] | None = None
     loopcd_enabled: bool | None = None
     loopcd_skip_thinking: bool | None = None
     reasoning_parser: str | None = None
@@ -1209,6 +1214,7 @@ def _sanitize_diffusion_settings_dict(settings: dict) -> None:
         "vlm_mtp_draft_model",
         "vlm_mtp_draft_block_size",
         "lora_adapter",
+        "lora_adapters",
     )
     for key in unsupported_none_fields:
         settings[key] = None
@@ -2874,7 +2880,11 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
     )
 
     manager = _get_settings_manager()
-    selected = manager.get_settings(model_id).lora_adapter if manager else None
+    saved = manager.get_settings(model_id) if manager else None
+    selected = saved.lora_adapter if saved else None
+    selections = (saved.lora_adapters if saved else None) or (
+        {"default": selected} if selected else {}
+    )
 
     def _row(adapter_id: str, path: str) -> dict[str, Any] | None:
         info = adapter_info(path)
@@ -2892,11 +2902,13 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
             for adapter_id, path in sorted(_get_engine_pool().lora_adapters().items())
             if (row := _row(adapter_id, path)) is not None
         ]
-        # The saved adapter may live elsewhere or be gone; the picker shows why.
-        if selected and not any(row["path"] == selected for row in rows):
-            row = _row(Path(selected).name, selected) or {
-                "id": Path(selected).name,
-                "path": selected,
+        # A saved adapter may live elsewhere or be gone; the picker shows why.
+        for path in dict.fromkeys([selected, *selections.values()]):
+            if not path or any(row["path"] == path for row in rows):
+                continue
+            row = _row(Path(path).name, path) or {
+                "id": Path(path).name,
+                "path": path,
                 "rank": 0,
                 "targets": [],
                 "problem": "the adapter folder was not found",
@@ -2904,7 +2916,7 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
             rows.append(row)
         return rows
 
-    return {"adapters": await asyncio.to_thread(_rows)}
+    return {"adapters": await asyncio.to_thread(_rows), "selections": selections}
 
 
 @router.post("/api/models/{model_id}/unload")
@@ -3715,6 +3727,11 @@ async def update_model_settings(
             # Whole-payload saves resend it; only a change is checked (#4217).
             touched.discard("lora_adapter")
         current_settings.lora_adapter = new_adapter
+    if "lora_adapters" in sent:
+        new_set = None if is_diffusion_model else request.lora_adapters or None
+        if new_set == current_settings.lora_adapters:
+            touched.discard("lora_adapters")
+        current_settings.lora_adapters = new_set
 
     # Draft usability is only enforced for a feature that is on: the admin UI
     # re-sends the whole payload, so a draft directory deleted from disk (or a

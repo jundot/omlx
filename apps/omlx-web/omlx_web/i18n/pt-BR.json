@@ -1549,6 +1549,8 @@
   "modal.model_settings.lora_adapter": "Adaptador LoRA",
   "modal.model_settings.lora_adapter_hint": "Aplica um adaptador LoRA das pastas de modelos sobre estes pesos. Aplicado após recarregar o modelo.",
   "modal.model_settings.lora_adapter_none": "Nenhum",
+  "modal.model_settings.lora_adapter_add": "Adapter",
+  "modal.model_settings.lora_adapter_name": "name",
   "modal.model_settings.lora_adapter_info": "Treinado sobre {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "Nenhum adaptador LoRA encontrado. Coloque uma pasta de adaptador (com adapter_config.json) em uma pasta de modelos.",
   "modal.model_settings.lora_adapter_unsupported": "Unsupported",

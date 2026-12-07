@@ -1549,6 +1549,8 @@
   "modal.model_settings.lora_adapter": "Adaptateur LoRA",
   "modal.model_settings.lora_adapter_hint": "Applique un adaptateur LoRA des dossiers de modèles sur ces poids. Prend effet après rechargement du modèle.",
   "modal.model_settings.lora_adapter_none": "Aucun",
+  "modal.model_settings.lora_adapter_add": "Adapter",
+  "modal.model_settings.lora_adapter_name": "name",
   "modal.model_settings.lora_adapter_info": "Entraîné sur {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "Aucun adaptateur LoRA trouvé. Placez un dossier d'adaptateur (avec adapter_config.json) dans un dossier de modèles.",
   "modal.model_settings.lora_adapter_unsupported": "Unsupported",

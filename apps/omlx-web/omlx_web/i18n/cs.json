@@ -1549,6 +1549,8 @@
   "modal.model_settings.lora_adapter": "LoRA adaptér",
   "modal.model_settings.lora_adapter_hint": "Použije LoRA adaptér ze složek modelů nad těmito váhami. Projeví se po opětovném načtení modelu.",
   "modal.model_settings.lora_adapter_none": "Žádný",
+  "modal.model_settings.lora_adapter_add": "Adapter",
+  "modal.model_settings.lora_adapter_name": "name",
   "modal.model_settings.lora_adapter_info": "Trénováno na {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "Nebyly nalezeny žádné LoRA adaptéry. Vložte složku adaptéru (s adapter_config.json) do složky modelů.",
   "modal.model_settings.lora_adapter_unsupported": "Unsupported",

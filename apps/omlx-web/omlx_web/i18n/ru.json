@@ -1549,6 +1549,8 @@
   "modal.model_settings.lora_adapter": "LoRA-адаптер",
   "modal.model_settings.lora_adapter_hint": "Применить LoRA-адаптер из папок моделей поверх этих весов. Применяется после перезагрузки модели.",
   "modal.model_settings.lora_adapter_none": "Нет",
+  "modal.model_settings.lora_adapter_add": "Adapter",
+  "modal.model_settings.lora_adapter_name": "name",
   "modal.model_settings.lora_adapter_info": "Обучен на {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "LoRA-адаптеры не найдены. Поместите папку адаптера (с adapter_config.json) в папку моделей.",
   "modal.model_settings.lora_adapter_unsupported": "Unsupported",

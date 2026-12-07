@@ -1830,7 +1830,19 @@ def _serving_model_id(
     requested_model: str | None,
 ) -> str | None:
     """Return the exact pool model selected for an LLM request."""
-    return lease.model_id or resolve_model_id(requested_model) or requested_model
+    model_id = lease.model_id or resolve_model_id(requested_model) or requested_model
+    # A "base:adapter" variant is served by its base model's engine and settings.
+    base, sep, suffix = (model_id or "").rpartition(":")
+    if sep:
+        pool = get_engine_pool()
+        names = (
+            pool.get_adapter_variant_ids(_server_state.settings_manager).get(base)
+            if pool
+            else None
+        )
+        if names and suffix in names:
+            return base
+    return model_id
 
 
 def _serving_attribution(
@@ -4021,6 +4033,25 @@ async def _list_visible_models() -> list[ModelInfo]:
         models.append(
             ModelInfo(id=macos_say.MODEL_ID, owned_by="omlx", model_type="audio_tts")
         )
+
+    # Named LoRA adapter sets expose model_id:name variants on one load.
+    if settings_manager:
+        base_types = {m.id: m.model_type for m in models}
+        variants = get_engine_pool().get_adapter_variant_ids(settings_manager)
+        for base_id, names in variants.items():
+            if base_id not in base_types:
+                continue
+            for name in names:
+                if name == "default":
+                    continue
+                models.append(
+                    ModelInfo(
+                        id=f"{base_id}:{name}",
+                        owned_by="omlx",
+                        model_type=base_types[base_id],
+                        max_model_len=get_max_context_window(base_id),
+                    )
+                )
 
     # Favorites first; stable sort keeps alphabetical order within groups.
     if favorite_ids:

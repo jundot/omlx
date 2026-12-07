@@ -1549,6 +1549,8 @@
   "modal.model_settings.lora_adapter": "LoRA 适配器",
   "modal.model_settings.lora_adapter_hint": "在这些权重之上应用模型文件夹中的 LoRA 适配器。重新加载模型后生效。",
   "modal.model_settings.lora_adapter_none": "无",
+  "modal.model_settings.lora_adapter_add": "Adapter",
+  "modal.model_settings.lora_adapter_name": "name",
   "modal.model_settings.lora_adapter_info": "基于 {base} 训练 · {targets}",
   "modal.model_settings.lora_adapter_empty": "未找到 LoRA 适配器。请将适配器文件夹（含 adapter_config.json）放入模型文件夹。",
   "modal.model_settings.lora_adapter_unsupported": "Unsupported",
