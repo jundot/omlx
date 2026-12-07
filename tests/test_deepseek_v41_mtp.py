@@ -5,9 +5,11 @@ from dataclasses import replace
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx_lm.generate import BatchGenerator
 from test_deepseek_v41 import load_reference_weights, tiny
 
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.patches.mlx_lm_mtp import batch_generator
 
 
 def mtp_config(**kwargs):
@@ -390,22 +392,16 @@ def test_draft_keep_counts_the_drafts_likely_to_survive():
 
     assert keep(0.999, 0.999, 0.999) == 3
     assert keep(0.999, 0.999, 0.2) == 2
-    # A confident draft behind an unlikely one is never reached.
     assert keep(0.999, 0.2, 0.999) == 1
     assert keep(0.2, 0.999, 0.999) == 0
-    # Survival is cumulative: individually acceptable drafts stop adding up.
     assert keep(0.5, 0.5, 0.5) < 3
 
 
 def test_draft_keep_reads_a_sampled_draft_differently_from_a_greedy_one():
     model = LanguageModel(mtp_config())
-    # A greedy draft the drafter gives 0.2 rarely matches. A sampled token at 0.2 is accepted
-    # with probability min(1, p/q), about half the time, so it is not written off.
     unlikely = mx.log(mx.array((0.2, 0.999, 0.999)))
     assert int(model.dspark_draft_keep(unlikely).item()) == 0
     assert int(model.dspark_draft_keep(unlikely, sampled=True).item()) >= 1
-    # A confident sampled draft survives a little less often than a confident greedy one, so
-    # requests sharing a forward give the greedy request more of the rows. One flag per request.
     sure = mx.log(mx.array((0.97,) * 5))
     assert model.dspark_draft_keep(mx.stack([sure, sure]), room=5, sampled=[False, True]).tolist() == [3, 2]
 
@@ -417,25 +413,17 @@ def test_draft_keep_shares_the_rows_of_a_forward_among_requests():
         return model.dspark_draft_keep(mx.log(mx.array(blocks)), room=room).tolist()
 
     sure, likely, unsure = (0.999,) * 3, (0.999, 0.9, 0.9), (0.2, 0.999, 0.999)
-    # With room for all, every block keeps the drafts worth a row.
     assert keep(9, sure, likely, unsure) == [3, 3, 0]
-    # With less, the likeliest drafts of the batch take the rows, block prefixes first.
     assert keep(4, sure, likely, unsure) == [3, 1, 0]
     assert keep(3, likely, sure) == [1, 2]
     assert keep(0, sure, likely) == [0, 0]
-    # Equal blocks never get more rows than there are.
     assert sum(keep(4, sure, sure, sure)) == 4
-    # A request sharing a forward needs a likelier draft than one decoding alone.
     alone = int(model.dspark_draft_keep(mx.log(mx.array((0.9, 0.5, 0.9)))).item())
     assert keep(9, (0.9, 0.5, 0.9), sure)[0] < alone
 
 
 @pytest.mark.parametrize("kept", [None, 0, 1])
 def test_single_request_verifies_only_the_kept_drafts(kept, monkeypatch):
-    from mlx_lm.generate import BatchGenerator
-
-    from omlx.patches.mlx_lm_mtp import batch_generator
-
     batch_generator.apply()
     model = LanguageModel(mtp_config())
     load_reference_weights(model)
@@ -480,7 +468,6 @@ def test_single_request_verifies_only_the_kept_drafts(kept, monkeypatch):
     finally:
         generator.close()
     assert result == expected
-    # Every block is drafted whole, whatever the last cycle accepted.
     assert drafted and set(drafted) == {3}
     assert verified and all(width == limit for limit, width in verified)
     if kept is not None:

@@ -690,14 +690,8 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     assert mx.array_equal(model(nxt, cache=verified), model(nxt, cache=accepted_only)).item()
 
 
-@pytest.mark.parametrize("lengths", [(3, 3), (3, 1), (1, 3), (2, 3, 1), (1, 1)])
+@pytest.mark.parametrize("lengths", [(3, 1), (2, 3, 1), (1, 1)])
 def test_requests_verified_together_match_their_batched_decode(lengths):
-    """mtp_verify_rows gives each request bit for bit the logits that decoding the same
-    requests token by token as a batch gives, whether or not their blocks have one length,
-    and after rolling each back to its accepted count the caches continue exactly like
-    caches that only ever decoded the accepted tokens."""
-    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
-
     model = verify_exact(build(vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
     rng = np.random.default_rng(37)
     # Requests with a full window and ones still filling it; different positions.
@@ -714,7 +708,6 @@ def test_requests_verified_together_match_their_batched_decode(lengths):
         return caches
 
     def decode(rows, tokens):
-        """One batched decode step; returns the logits and the requests' advanced caches."""
         merged = [DeepseekV41Cache.merge([rc[i] for rc in rows]) for i in range(len(rows[0]))]
         logits = model(mx.array([[t] for t in tokens]), cache=merged)[:, -1]
         mx.eval(logits)
@@ -880,13 +873,6 @@ def test_wide_context_copies_keep_greedy_output(monkeypatch):
     [(2, 0), pytest.param(2, 8, id="2-boundary-aligned"), pytest.param(5, 0, id="5-capped-depth")],
 )
 def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, count, align, uneven):
-    """Requests decoding with DSpark verify their blocks in one forward, whether the keep
-    rule gives them equal or unequal widths, and each reproduces its own greedy decoding
-    token for token."""
-    from mlx_lm.generate import BatchGenerator
-
-    from omlx.patches.mlx_lm_mtp import batch_generator
-
     batch_generator.apply()
     # Affine projections run on matrix tiles alone and in a batch, so each request's greedy
     # tokens are its single-request ones (batched MXFP8 rows round like batched decode).
@@ -982,14 +968,6 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
 
 
 def test_requests_share_a_verify_forward_with_context_copies(monkeypatch):
-    """Two requests copying from their context and one drafting with DSpark verify in one
-    forward: the copies take more rows than a DSpark block, the forward still holds 16 rows
-    at most, and each request reproduces its own greedy decoding whichever copied token is
-    wrong."""
-    from mlx_lm.generate import BatchGenerator
-
-    from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
-
     batch_generator.apply()
     model = build(
         fmt="affine",

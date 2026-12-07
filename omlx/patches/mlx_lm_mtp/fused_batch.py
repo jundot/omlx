@@ -291,14 +291,6 @@ def advance(batch, batch_state):
 
 
 def _fit_one_forward(states, indices, limit):
-    """Chunks of requests whose blocks fit a shared verify forward of `limit` rows.
-
-    Blocks that were not shared out together (a request that verified alone last cycle
-    drafted without the others) can exceed the forward. The widest blocks then give up
-    their last drafts until all fit: a block's prefix is a complete proposal, and a
-    request left to verify alone would draft alone again and stay apart. More requests
-    than rows split into forwards of `limit // 2` requests.
-    """
     per_forward = len(indices) if len(indices) <= limit else max(1, limit // 2)
     chunks = [indices[at : at + per_forward] for at in range(0, len(indices), per_forward)]
     for chunk in chunks:
@@ -329,12 +321,6 @@ def _row_verify_host(model):
 
 
 def _verify_rows_together(batch, batch_state, host, indices, replacements):
-    """One verify forward for the requests at `indices`, then each request's own
-    acceptance, rollback and next draft. False leaves them to the per-request path.
-
-    A host with ``mtp_verify_rows_ragged`` takes one block per request, of any width, and
-    returns each request's logits and hidden; any other host takes blocks of one width
-    stacked, as ``advance`` grouped them."""
     rows = [
         (index, bg._make_row_batch(batch, index, state=batch_state.states[batch.uids[index]]))
         for index in indices
@@ -381,13 +367,6 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
 
 
 def _resolve_together(batch, rows, states, logits):
-    """Acceptance of requests verified in one forward, read back in one host transfer.
-
-    Returns each request's ``greedy_result`` and ``stochastic_result`` for
-    ``_run_verify_cycle_chain`` (None where the request resolves its own: stateful
-    processors, a sampling request without drafts, cluster ranks). The blocks may
-    differ in width, so the packets travel as one flat array.
-    """
     count = len(rows)
     greedy, stochastic = [None] * count, [None] * count
     if bg._cluster_mtp(batch.model) is not None:
@@ -417,7 +396,7 @@ def _resolve_together(batch, rows, states, logits):
     if not packets:
         return greedy, stochastic
     host = mx.concatenate([packet for _, packet in packets]).tolist()
-    at, settled = 0, dict((i, (sampler, lp)) for i, sampler, lp in pending)
+    at, settled = 0, {i: (sampler, lp) for i, sampler, lp in pending}
     for i, packet in packets:
         values = host[at : at + int(packet.shape[0])]
         at += int(packet.shape[0])

@@ -6,21 +6,10 @@ import mlx.core as mx
 from . import decode_fused, growth
 from .head import project_logits
 
-# P(draft accepted | earlier drafts accepted) = sigmoid(b0 + b1*lp + b2*log(1 - e^lp)),
-# lp being the drafted token's draft log-probability. Fitted on verified drafts of
-# DeepSeek-V4.1-Flash oQ2e, one request with thinking on: 40k greedy drafts, where the
-# drafted token is the likeliest one, and 58k sampled drafts (the server's default
-# sampling and temperature 1.0 pooled; one fit serves both to within 0.001 log-loss).
-# A sampled draft is accepted with probability min(1, p/q), which its own draft
-# probability predicts less sharply than it predicts a greedy match.
+# Logistic fits of P(accept | prior accepted) from draft log-prob (greedy / sampled).
 _DRAFT_KEEP_FIT = (0.5819, 1.1944, -0.6339)
 _DRAFT_KEEP_FIT_SAMPLED = (0.4166, 0.2465, -0.5113)
-# A verify row costs about a tenth of a cycle that yields about three tokens,
-# so a draft pays for its row when it survives with probability near 0.25.
 _DRAFT_KEEP_MIN = 0.25
-# Requests sharing a forward yield more tokens per cycle for the same cost of a row, so a
-# draft has to be likelier to pay for one. 0.45 is within 1% of the best threshold for 2 to
-# 8 requests when replaying 13k logged cycles under four cost models.
 _DRAFT_KEEP_MIN_SHARED = 0.45
 
 
@@ -127,18 +116,7 @@ class DSparkMixin:
         return proposal_hidden(self, mx.concatenate(anchor_ids, axis=0), by_stage, draft_length)
 
     def dspark_draft_keep(self, logprobs, room=None, sampled=False):
-        """How many leading drafts of each block are worth a verify row.
-
-        ``logprobs`` holds the draft log-probability of each drafted token,
-        ``[W]`` for one request or ``[B, W]`` for requests that verify in one
-        forward; ``sampled`` says whether the request samples (one flag, or one
-        per request). A logistic fit maps the log-probability to the chance that
-        the draft is accepted given the ones before it were; a position is kept
-        while the chance that the block survives up to it stays above the cost
-        of its verify row relative to a cycle. With ``room``, the requests share
-        that many draft rows and the likeliest drafts of the batch take them.
-        The counts depend only on the drafts, never on timing.
-        """
+        """Leading draft count per block worth a verify row, given draft log-probs (and optional shared ``room``)."""
         lp = mx.minimum(logprobs, -1e-6)
         tail = mx.log1p(-mx.exp(lp))
 
@@ -153,13 +131,11 @@ class DSparkMixin:
         if room is None:
             return (survive >= _DRAFT_KEEP_MIN).sum(axis=-1)
         worth = survive >= _DRAFT_KEEP_MIN_SHARED
-        # Rank every draft of the batch by its survival; the best `room` are kept.
         order = mx.argsort(-mx.where(worth, survive, 0.0).reshape(-1))
         rank = mx.zeros(order.shape, mx.int32)
         rank[order] = mx.arange(order.size, dtype=mx.int32)
         kept = worth & (rank.reshape(survive.shape) < int(room))
-        # Survival falls along a block, so the kept drafts are a prefix; cumprod makes
-        # that hold for equal survivals too.
+        # Invariant: cumprod enforces prefix-only keeps on equal survival ties.
         return mx.cumprod(kept.astype(mx.int32), axis=-1).sum(axis=-1)
 
     def dspark_logits(self, hidden):
@@ -182,7 +158,6 @@ class DSparkMixin:
 
         return take_primed(self, cache, main_token)
 
-    # mtp_verify_rows takes one block per request, of any width.
     mtp_verify_rows_ragged = True
 
     def mtp_shared_verify_rows(self):
@@ -241,7 +216,6 @@ class DSparkMixin:
             out.append(rc)
 
         def per_request(rows):
-            # [T, 1, ...] with each request's rows in order -> one [1, R_r, ...] per request.
             if rows is None:
                 return [None] * len(counts)
             parts, at = [], 0
