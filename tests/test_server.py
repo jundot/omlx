@@ -2414,6 +2414,17 @@ class _QuotedThinkTagEngine:
                 finish_reason="stop" if finished else None,
             )
 
+    async def chat(self, messages=None, **kwargs):
+        from tests.test_think_tag_marker import _CLOSE_ID
+
+        return GenerationOutput(
+            text="reasoning quotes </think> inside.</think>the answer",
+            tokens=[100, self._QUOTED_CLOSE_ID, 101, _CLOSE_ID, 102],
+            completion_tokens=5,
+            finished=True,
+            finish_reason="stop",
+        )
+
 
 def _sse_data(chunk):
     for part in chunk.split("\n\n"):
@@ -2485,6 +2496,52 @@ class TestQuotedThinkTagEndpoints:
 
         assert thinking == "reasoning quotes </think> inside."
         assert content == "the answer"
+
+    async def _nonstream_thinking_and_content(self, tokens):
+        """Replay the non-streaming split in ``create_chat_completion``."""
+        from omlx.api.thinking import (
+            THINK_CLOSE_SENTINEL,
+            THINK_OPEN_SENTINEL,
+            think_tag_marker,
+        )
+        from omlx.api.utils import clean_special_tokens
+
+        engine = _QuotedThinkTagEngine()
+        output = await engine.chat(
+            messages=[{"role": "user", "content": "hi"}]
+        )
+        if tokens is None:
+            output.tokens = None
+
+        raw_text = clean_special_tokens(output.text) if output.text else ""
+        marker = think_tag_marker(engine.tokenizer, start_in_thinking=True)
+        assert marker is not None
+        raw_text = marker.feed(raw_text, output.tokens) + marker.finish()
+        return extract_thinking(
+            raw_text,
+            truncated=False,
+            start_in_thinking=True,
+            open_tag=THINK_OPEN_SENTINEL,
+            close_tag=THINK_CLOSE_SENTINEL,
+        )
+
+    @pytest.mark.asyncio
+    async def test_chat_nonstream_keeps_quoted_think_close_in_reasoning(self):
+        thinking, content = await self._nonstream_thinking_and_content(
+            tokens="forward"
+        )
+
+        assert thinking == "reasoning quotes </think> inside."
+        assert content == "the answer"
+
+    @pytest.mark.asyncio
+    async def test_chat_nonstream_loses_reasoning_without_token_ids(self):
+        thinking, content = await self._nonstream_thinking_and_content(
+            tokens=None
+        )
+
+        assert thinking != "reasoning quotes </think> inside."
+        assert "inside." in content or "the answer" not in content
 
     @pytest.mark.asyncio
     async def test_responses_stream_keeps_quoted_think_close_in_reasoning(
