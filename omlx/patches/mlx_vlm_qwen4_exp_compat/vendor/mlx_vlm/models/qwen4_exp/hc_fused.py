@@ -55,6 +55,7 @@ _WRITE_DISABLED = False
 _NAX_DISABLED = False
 _NAX_AVAILABLE: bool | None = None
 _NAX_BROKEN = False
+_A8_NAX_BROKEN = False
 _DECODE_V2 = True
 _KERNELS: dict[str, object] = {}
 _VALIDATED: set[tuple] = set()
@@ -1293,7 +1294,7 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
     ``nax`` the projections run in hc_prefill_nax's kernels where they
     reproduce this path bit for bit.
     """
-    global _FAILURE_LOGGED
+    global _FAILURE_LOGGED, _A8_NAX_BROKEN
     try:
         hc, hidden = module.hc_count, module.hidden_size
         width = hc * hidden
@@ -1301,6 +1302,67 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
         rows = _rows_of(hyper_input)
         flat = hyper_input.reshape(rows, width)
         inject = module.block_inject_weight if "block_inject_weight" in module else None
+        if nax and not _NAX_DISABLED and not _A8_NAX_BROKEN and _nax_available():
+            a8_cfg = getattr(module, "_omlx_oq_a8_config", None)
+            if (
+                a8_cfg is not None
+                and rows >= max(int(a8_cfg.min_tokens), 256)
+                and hc_prefill_nax.a8_prefill_supported(
+                    module, rows, hc, hidden, dtype, inject
+                )
+            ):
+                pending = None
+                if write is not None:
+                    pending = _write_operands(hyper_input, write, hidden, hc)
+                if write is None or pending is not None:
+                    try:
+                        mixed_a8, written_a8, inj_a8 = hc_prefill_nax.prefill_a8(
+                            module,
+                            flat,
+                            pending,
+                            rows,
+                            hc,
+                            hidden,
+                            dtype,
+                            _eps_array(module),
+                            inject,
+                        )
+                        lead = hyper_input.shape[:-1]
+                        passthrough_a8 = (
+                            hyper_input
+                            if written_a8 is None
+                            else written_a8.reshape(hyper_input.shape)
+                        )
+                        mixed_out = mixed_a8.reshape(*lead, hidden)
+                        sig_a8 = (
+                            "prefill_a8",
+                            dtype,
+                            hc,
+                            hidden,
+                            module.hc_lowrank,
+                            write is not None,
+                            inject is not None,
+                        )
+                        if sig_a8 not in _VALIDATED:
+                            if inj_a8 is None:
+                                mx.eval(mixed_out, passthrough_a8)
+                            else:
+                                mx.eval(mixed_out, passthrough_a8, inj_a8)
+                            _VALIDATED.add(sig_a8)
+                        if inj_a8 is None:
+                            return (
+                                mixed_out
+                                if write is None
+                                else (mixed_out, passthrough_a8)
+                            )
+                        return mixed_out, passthrough_a8, inj_a8.reshape(*lead, hc)
+                    except Exception as exc:  # noqa: BLE001 - fall back to BF16 NAX
+                        _A8_NAX_BROKEN = True
+                        logger.warning(
+                            "Qwen4 A8 NAX hyper-connection prefill failed; "
+                            "falling back to BF16 NAX: %s",
+                            exc,
+                        )
         if nax and _nax_prefill_ok(module, rows, width, inject):
             fused = _nax_prefill(
                 module, hyper_input, flat, write, rows, hc, hidden, dtype, inject
