@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.utils.model_loading.maybe_load_custom_quantization."""
 
+import contextlib
 import json
 import logging
 import sys
@@ -1504,10 +1505,24 @@ class TestDerivedAffineRecipes:
     """#6062: mixed-bit affine checkpoints whose per-path spec is missing."""
 
     def test_load_model_weights_is_wrapped(self):
-        assert (
-            mlx_vlm_utils.load_model_weights.__name__
-            == "load_model_weights_with_recipes"
-        )
+        # The engram-SSD patch may sit on top of the recipe wrapper (whichever
+        # installs last is outermost), so assert on the chain's behavior, not
+        # the outermost function's name.
+        path = "language_model.model.layers.0.attn_hyper_connection.block_inject_weight"
+        linear = types.SimpleNamespace(weight=mx.zeros((4, 8192)))
+        model = types.SimpleNamespace(named_modules=lambda: [(path, linear)])
+        quant = {"group_size": 64, "bits": 4, "mode": "affine"}
+        weights = {
+            f"{path}.weight": mx.zeros((4, 2048), dtype=mx.uint32),
+            f"{path}.scales": mx.zeros((4, 128)),
+        }
+        # a stub model cannot complete the real load; the recipe injection
+        # has already run by the time the wrapped original fails
+        with contextlib.suppress(Exception):
+            mlx_vlm_utils.load_model_weights(
+                model, {"quantization": quant}, weights, "unused-model-path"
+            )
+        assert quant[path] == {"group_size": 64, "bits": 8, "mode": "affine"}
 
     def test_derive_recipe_decodes_eight_bit(self):
         recipe = model_loading._derive_affine_recipe(
