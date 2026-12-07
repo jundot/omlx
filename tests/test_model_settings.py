@@ -987,6 +987,28 @@ def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
     assert (loaded.lora_adapter, loaded.dflash_enabled) == ("/a", False)
 
 
+def test_lora_adapters_dict_upgrades_and_syncs():
+    # A lone string is promoted to a named set under "default".
+    s = ModelSettings(lora_adapter="/a")
+    assert s.lora_adapters == {"default": "/a"}
+    # A dict without "default" leaves the plain base for the bare model id.
+    s = ModelSettings(lora_adapters={"tone": "/t", "pi": "/p"})
+    assert s.lora_adapter is None
+    # A dict with "default" keeps the legacy reader in sync.
+    s = ModelSettings(lora_adapters={"default": "/d"})
+    assert s.lora_adapter == "/d"
+    # The dict wins over a stale string.
+    s = ModelSettings(lora_adapter="/a", lora_adapters={"tone": "/t"})
+    assert s.lora_adapter is None
+    # Conflicts fire for a set too.
+    with pytest.raises(ValueError, match="DFlash"):
+        ModelSettings(lora_adapters={"tone": "/t"}, dflash_enabled=True)
+    resolved, names = resolve_lora_conflicts(
+        {"lora_adapters": {"tone": "/t"}, "dflash_enabled": True}
+    )
+    assert names == ["dflash_enabled"] and resolved["dflash_enabled"] is False
+
+
 def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):
     """The load path has to survive a settings file written by an older build
     or hand-edited: the model keeps its settings, minus the losing toggle."""
