@@ -2045,8 +2045,14 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]],
         target_verify: bool,
     ) -> bool:
-        """Lightning MTP verify rows (batch-one text, rank-two positions, aligned
-        indexer) attend only the selected blocks; rollback is unaffected."""
+        """Lightning MTP verify rows (batch-one text, aligned indexer) attend
+        only the selected blocks; rollback is unaffected.
+
+        Row-exact verify keeps rank-two positions so rank-three steps stay on
+        ``_row_exact_masked_verify``. Non-row-exact verify also accepts
+        broadcast-identical rank-three text mRoPE positions so sparse QSA
+        engages past the token budget.
+        """
 
         if not target_verify:
             return False
@@ -2059,7 +2065,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and type(cache) is QSAKVCache
             and isinstance(cache.offset, int)
             and position_embeddings is None
-            and _rank_two_text_position_ids(position_ids, x.shape[1])
         ):
             return False
         if cache.offset:
@@ -2070,7 +2075,15 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 or cache.index_position_ids.shape[-1] != cache.offset
             ):
                 return False
-        return cache.offset + x.shape[1] > self.indexer.token_budget
+        if cache.offset + x.shape[1] <= self.indexer.token_budget:
+            return False
+        if _rank_two_text_position_ids(position_ids, x.shape[1]):
+            return True
+        return (
+            is_verify_armed()
+            and not _row_exact_verify_armed()
+            and self._batch_one_text_position_ids(position_ids, x.shape[1])
+        )
 
     def _gathered_text_prefill(
         self,

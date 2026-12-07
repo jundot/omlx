@@ -1300,6 +1300,16 @@ def _ensure_verify_window_patch(cls) -> None:
             y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
+            # Above WINDOW_MAX_ROWS in non-row-exact verify, dispatch straight to
+            # the stateless MoE block (sorted gather_qmm + NAX/A8) instead of
+            # mlx-vlm's unsorted per-token fallback.
+            if (
+                is_verify_armed()
+                and not is_row_exact_armed()
+                and x.ndim == 3
+                and x.size // x.shape[-1] > WINDOW_MAX_ROWS
+            ):
+                return feed_forward(x)
         return original(self, feed_forward, x)
 
     verify_window._omlx_routed_verify_window = True

@@ -91,8 +91,8 @@ _QWEN4_VERIFY_ENGAGED_LOGGED = False
 # The fused verify's norm-gate stage runs step t on simdgroup t of its
 # head_v_dim // 8 = 16 simdgroups, so a window holds at most 16 rows.
 _QWEN4_VERIFY_MAX_ROWS = 16
-# The widest block the fused and replay verify commits record.
-_VERIFY_PREWORK_MAX_ROWS = 32
+# The widest block the fused, replay, and deferred-state verify commits record.
+_VERIFY_PREWORK_MAX_ROWS = 1024
 _VERIFY_REJECT_DIAG = 0
 
 # mx.sum reduces a row's lane partials with simd_sum, which MLX runs in FP32
@@ -816,6 +816,21 @@ _QWEN4_VERIFY_STATE_AFTER_SOURCE = (
 )
 
 
+def _verify_prework_source() -> str:
+    # Read S from qkv_shape[1] at run time so variable verify/ContextCopy widths
+    # (1..1024) compile once with zero Metal JIT stalls.
+    source = _SOURCE
+    for old, new in (
+        ("uint(NKEEP - S)", "uint(NKEEP) - S_rt"),
+        ("S < NKEEP", "S_rt < uint(NKEEP)"),
+        ("uint(S)", "S_rt"),
+    ):
+        if old not in source:
+            raise RuntimeError(f"GDN prework source changed: {old!r} missing")
+        source = source.replace(old, new)
+    return "    const uint S_rt = uint(qkv_shape[1]);\n" + source
+
+
 def _kernel():
     global _KERNEL
     if _KERNEL is None:
@@ -824,7 +839,7 @@ def _kernel():
             input_names=["qkv", "conv_state", "conv_w", "q_scale", "k_scale"],
             output_names=["q_out", "k_out", "v_out", "conv_out"],
             header=_L2_SUM_HEADER,
-            source=_SOURCE,
+            source=_verify_prework_source(),
         )
     return _KERNEL
 
@@ -850,7 +865,6 @@ def gdn_prework_fused(
             ("DV", dv),
             ("NKEEP", 3),
             ("C", c_dim),
-            ("S", s_len),
             ("L2", 1 if l2 else 0),
         ],
         grid=(32, batch_size * s_len, 2 * hk + hv),
@@ -2603,7 +2617,10 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         replayed = not fused and qwen35_gdn_verify_fused.replay_eligible(
             layer, q, cache, length
         )
-        if fused and 0 not in cache._speculation["records"]:
+        if (
+            (fused or (length > 32 and qwen35_gdn_verify_fused._PATCHED))
+            and 0 not in cache._speculation["records"]
+        ):
             qwen35_gdn_verify_fused.record_window(
                 cache, 0, cache[0], mixed_qkv, layer.conv_kernel_size - 1
             )
@@ -2641,6 +2658,48 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             qwen35_gdn_verify_fused.record_replay(
                 cache, 1, layer, start, rows, length, final
             )
+        elif length > 32 and qwen35_gdn_verify_fused.deferred_states_ready(cache, 1, length):
+            batch = inputs.shape[0]
+            start = cache[1]
+            if start is None:
+                start = mx.zeros(
+                    (batch, layer.num_v_heads, layer.head_v_dim, layer.head_k_dim),
+                    dtype=mx.float32,
+                )
+            out, final = q35.gated_delta_update(
+                q,
+                k,
+                v,
+                a,
+                b,
+                layer.A_log,
+                layer.dt_bias,
+                state=start,
+                use_kernel=not layer.training,
+            )
+            # Defer partial-accept replay so full accepts keep final at zero cost
+            # and M>=64 runs gated_delta_pipelined without per-token state writes.
+            qwen35_gdn_verify_fused.record_deferred_states(
+                cache,
+                1,
+                start,
+                final,
+                length,
+                lambda keep, _q=q, _k=k, _v=v, _a=a, _b=b, _l=layer, _s=start: (
+                    q35.gated_delta_update(
+                        _q[:, :keep],
+                        _k[:, :keep],
+                        _v[:, :keep],
+                        _a[:, :keep],
+                        _b[:, :keep],
+                        _l.A_log,
+                        _l.dt_bias,
+                        state=_s,
+                        use_kernel=not _l.training,
+                    )[1]
+                ),
+            )
+            cache[1] = final
         else:
             out, _ = q35.gated_delta_update(
                 q,

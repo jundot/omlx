@@ -402,7 +402,10 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     ):
         # Resolve all acceptance counts and token IDs in one host transfer.
         # Stateful processors and stochastic samplers retain their row path.
-        targets = bg._greedy_targets(bg._logprobs(logits))
+        use_raw_logits = (depth + 1) >= 6 or not bg._row_exact_verify(batch.model)
+        targets = bg._greedy_targets(
+            logits if use_raw_logits else bg._logprobs(logits)
+        )
         drafts = inputs[:, 1:].astype(mx.int32)
         matches = (targets[:, :-1] == drafts).astype(mx.int32)
         accepted = mx.cumprod(matches, axis=1).sum(axis=1, keepdims=True)
@@ -483,63 +486,70 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         bg._clear_rollback(result)
         return result
 
-    for row_index, (index, row, state) in enumerate(rows):
-        # Cache capability clamps inspect the actual verify undo state.
-        # commit() replaces this shared view before the request's head runs.
-        row.prompt_cache = cache
-        bg._set_singleton_mrope_delta(row)
-        result = bg._run_verify_cycle_chain(
-            row,
-            state,
-            verify_result=(
-                logits[row_index : row_index + 1],
-                hidden[row_index : row_index + 1],
-                None,
-                bg._slice_captured(captured, row_index),
-            ),
-            commit_cache=(
-                (
-                    lambda accepted, i=row_index, s=state: (
-                        cache
-                        if whole_batch and not s.boundary_emit_pending
-                        else [c.extract(i) for c in cache]
-                    )
-                )
-                if vector_rollback
-                else (lambda accepted, i=row_index: commit(accepted, i))
-            ),
-            verify_ms=verify_ms,
-            defer_commit=vector_rollback,
-            draft_jobs=draft_jobs,
-            greedy_result=None if greedy_results is None else greedy_results[row_index],
-            stochastic_result=(
-                None if stochastic_results is None else stochastic_results[row_index]
-            ),
-        )
-        if vector_rollback:
-            deferred.append(result)
-            continue
-        replacements[index] = row.prompt_cache
-        batch._token_context[index] = row._token_context[0]
-    if vector_rollback:
-        # The model updates KV padding and selects each row's GDN state in
-        # place. No extraction or merge is needed for the next target call.
-        started = time.perf_counter()
-        accepted_rows = [accepted for accepted, _ in deferred]
-        with _ragged_trim_rows(cache, accepted_rows, depth):
-            batch.model.rollback_speculative_cache(cache, gdn, accepted_rows, depth + 1)
-        if _ragged_mixed_with_plain_kv(cache):
-            _align_mixed_rows_if_needed(cache)
-        commit_ms = (time.perf_counter() - started) * 1000 / len(rows)
-        for (index, row, _), (_, finish) in zip(rows, deferred):
+    batch_rows = len(rows)
+    for _, _, state in rows:
+        state._batch_rows = batch_rows
+    try:
+        for row_index, (index, row, state) in enumerate(rows):
+            # Cache capability clamps inspect the actual verify undo state.
+            # commit() replaces this shared view before the request's head runs.
+            row.prompt_cache = cache
             bg._set_singleton_mrope_delta(row)
-            finish(commit_ms)
-            # Boundary forwards advance private row caches that must be merged back.
-            if not whole_batch or row.prompt_cache is not cache:
-                replacements[index] = row.prompt_cache
-                batch._token_context[index] = row._token_context[0]
-        if whole_batch:
-            batch.prompt_cache = cache
+            result = bg._run_verify_cycle_chain(
+                row,
+                state,
+                verify_result=(
+                    logits[row_index : row_index + 1],
+                    hidden[row_index : row_index + 1],
+                    None,
+                    bg._slice_captured(captured, row_index),
+                ),
+                commit_cache=(
+                    (
+                        lambda accepted, i=row_index, s=state: (
+                            cache
+                            if whole_batch and not s.boundary_emit_pending
+                            else [c.extract(i) for c in cache]
+                        )
+                    )
+                    if vector_rollback
+                    else (lambda accepted, i=row_index: commit(accepted, i))
+                ),
+                verify_ms=verify_ms,
+                defer_commit=vector_rollback,
+                draft_jobs=draft_jobs,
+                greedy_result=None if greedy_results is None else greedy_results[row_index],
+                stochastic_result=(
+                    None if stochastic_results is None else stochastic_results[row_index]
+                ),
+            )
+            if vector_rollback:
+                deferred.append(result)
+                continue
+            replacements[index] = row.prompt_cache
+            batch._token_context[index] = row._token_context[0]
+        if vector_rollback:
+            # The model updates KV padding and selects each row's GDN state in
+            # place. No extraction or merge is needed for the next target call.
+            started = time.perf_counter()
+            accepted_rows = [accepted for accepted, _ in deferred]
+            with _ragged_trim_rows(cache, accepted_rows, depth):
+                batch.model.rollback_speculative_cache(cache, gdn, accepted_rows, depth + 1)
+            if _ragged_mixed_with_plain_kv(cache):
+                _align_mixed_rows_if_needed(cache)
+            commit_ms = (time.perf_counter() - started) * 1000 / len(rows)
+            for (index, row, _), (_, finish) in zip(rows, deferred):
+                bg._set_singleton_mrope_delta(row)
+                finish(commit_ms)
+                # Boundary forwards advance private row caches that must be merged back.
+                if not whole_batch or row.prompt_cache is not cache:
+                    replacements[index] = row.prompt_cache
+                    batch._token_context[index] = row._token_context[0]
+            if whole_batch:
+                batch.prompt_cache = cache
+    finally:
+        for _, _, state in rows:
+            state._batch_rows = 1
     if draft_jobs:
         if drafter is not None:
             results = greedy_results if greedy_results is not None else stochastic_results

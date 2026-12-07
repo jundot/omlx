@@ -9873,6 +9873,11 @@ class Scheduler:
 
     def _enable_mtp_boundary_alignment(self) -> None:
         """Tell MTP decode to expose exact cache state at paged boundaries."""
+        if (
+            getattr(self, "paged_cache_manager", None) is None
+            and getattr(self, "block_aware_cache", None) is None
+        ):
+            return
         block = int(self.config.paged_cache_block_size or 0)
         if block <= 0:
             return
