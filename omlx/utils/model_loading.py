@@ -55,6 +55,7 @@ _REMOTE_CODE_METADATA_PATTERNS = [
     "*.jinja",
 ]
 
+
 def ensure_model_code_trusted(
     config: dict[str, Any],
     *,
@@ -167,6 +168,7 @@ def lm_load_compat(path_or_repo: str, *, trust_remote_code: bool = False, **kwar
         trust_remote_code=trust_remote_code,
     )
     from mlx_lm import load
+
     return load(path_or_repo, trust_remote_code=trust_remote_code, **kwargs)
 
 
@@ -275,10 +277,24 @@ def expand_per_layer_quant_keys(cfg: dict) -> dict:
                     fg = cand.replace(".hc_ffn_", ".ffn_hc.")
                 elif ".self_attn." in cand:
                     head, tail = cand.split(".self_attn.", 1)
-                    if tail.split(".", 1)[0] in ("f_a_proj", "f_b_proj", "A_log", "dt_bias"):
+                    if tail.split(".", 1)[0] in (
+                        "f_a_proj",
+                        "f_b_proj",
+                        "A_log",
+                        "dt_bias",
+                    ):
                         fg = f"{head}.self_attn.forget_gate.{tail}"
                 if fg and fg not in quant and fg not in extras:
                     extras[fg] = val
+                # Qwen4 mlx-lm checkpoints fold the block-inject rows into
+                # input_mix_weight_down; sanitize splits them into a sibling
+                # module that must inherit the same per-tensor recipe (#6062).
+                if cand.endswith("_hyper_connection.input_mix_weight_down"):
+                    inject = (
+                        cand[: -len("input_mix_weight_down")] + "block_inject_weight"
+                    )
+                    if inject not in quant and inject not in extras:
+                        extras[inject] = val
             # Laguna router overrides: published checkpoints key the
             # per-layer quantization spec by ``mlp.gate``, but the model's
             # actual module-tree path is ``mlp.gate.proj`` (the router is
@@ -1121,9 +1137,7 @@ def maybe_apply_pre_load_patches(
                 # The checkpoint ships one MTP block per draft depth; cap
                 # the chain at the shipped depth (8 on Inkling Small).
                 mtp_cfg = config.get("mtp_config") or {}
-                set_mtp_depth(
-                    int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) or 3
-                )
+                set_mtp_depth(int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) or 3)
             elif model_type == "qwen3_5" and _nax_available():
                 # The M5 packed verify kernels keep a 5-row verify close to
                 # a 4-row one on dense Qwen, so depth 4 pays there.

@@ -1009,6 +1009,43 @@ class TestExpandPerLayerQuantKeys:
         # The original key is preserved (other code paths may still use it)
         assert "model.layers.1.mlp.gate" in cfg["quantization"]
 
+    @pytest.mark.parametrize(
+        "prefix",
+        ["model.language_model.", "language_model.model.", "model."],
+    )
+    def test_qwen4_block_inject_inherits_stacked_mix_down_spec(self, prefix):
+        """The split-off block_inject module inherits the stacked recipe.
+
+        mlx-lm Qwen4 checkpoints fold the block-inject rows into
+        ``input_mix_weight_down``; sanitize splits them back out.  Without
+        the mirror the split module is built at the global bit recipe and
+        the load fails on a packed-shape mismatch (#6062).
+        """
+        spec = {"bits": 8, "group_size": 64}
+        stacked = prefix + "layers.0.attn_hyper_connection.input_mix_weight_down"
+        cfg = {"quantization": {"bits": 4, "group_size": 64, stacked: spec}}
+
+        model_loading.expand_per_layer_quant_keys(cfg)
+
+        runtime = "language_model.model.layers.0.attn_hyper_connection."
+        assert cfg["quantization"][runtime + "block_inject_weight"] == spec
+
+    def test_qwen4_explicit_block_inject_spec_is_not_overwritten(self):
+        hc = "language_model.model.layers.0.attn_hyper_connection."
+        down = hc + "input_mix_weight_down"
+        inject = hc + "block_inject_weight"
+        cfg = {
+            "quantization": {
+                "bits": 4,
+                down: {"bits": 8, "group_size": 64},
+                inject: {"bits": 6, "group_size": 64},
+            }
+        }
+
+        model_loading.expand_per_layer_quant_keys(cfg)
+
+        assert cfg["quantization"][inject]["bits"] == 6
+
     def test_minimax_overrides_follow_the_mlx_lm_adapter_root(self):
         gate = "language_model.model.layers.50.block_sparse_moe.gate"
         spec = {"bits": 8, "group_size": 64, "mode": "affine"}
