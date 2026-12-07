@@ -2514,6 +2514,73 @@ class _BoundarySnapshotProvider:
         )
 
 
+def _collect_immutable_tokenizer_memo(
+    obj: Any,
+    memo: dict[int, Any],
+    seen: set[int] | None = None,
+    depth: int = 0,
+) -> None:
+    """Populate a deepcopy memo with immutable, thread-safe tokenizer tables.
+
+    HuggingFace Rust ``tokenizers.Tokenizer`` backends (RefCell) are NEVER
+    added to ``memo`` so they continue to receive a full independent deep copy.
+    Pure-Python / ``tiktoken`` tokenizers (e.g. ``Qwen4Tokenizer``) hold large
+    read-only vocab dicts (248K entries) and immutable ``tiktoken.Encoding``
+    instances that are thread-safe to share across threads; skipping their
+    deep-copy cuts tokenizer cloning from ~275ms to ~1ms while still deep-
+    copying every mutable tokenizer attribute.
+    """
+    if depth > 4 or obj is None:
+        return
+    if seen is None:
+        seen = set()
+    oid = id(obj)
+    if oid in seen:
+        return
+    seen.add(oid)
+    t_mod = getattr(type(obj), "__module__", "") or ""
+    t_name = type(obj).__name__
+    if t_mod.startswith("tokenizers") or t_name == "Tokenizer":
+        return
+    if "tiktoken" in t_mod and t_name == "Encoding":
+        memo[oid] = obj
+        return
+    if hasattr(obj, "__dict__"):
+        for k, v in vars(obj).items():
+            if v is None:
+                continue
+            vm = getattr(type(v), "__module__", "") or ""
+            vn = type(v).__name__
+            if "tiktoken" in vm and vn == "Encoding":
+                memo[id(v)] = v
+            elif (
+                k
+                in (
+                    "encoder",
+                    "decoder",
+                    "_vocab",
+                    "bpe_ranks",
+                    "_mergeable_ranks",
+                )
+                and isinstance(v, dict)
+                and len(v) > 1000
+            ):
+                memo[id(v)] = v
+            elif hasattr(v, "__dict__") and not vm.startswith("tokenizers"):
+                _collect_immutable_tokenizer_memo(v, memo, seen, depth + 1)
+
+
+def _clone_tokenizer_for_thread(tokenizer: Any) -> Any:
+    """Thread-safe clone of a tokenizer for concurrent event-loop / executor use."""
+    if tokenizer is None:
+        return None
+    memo: dict[int, Any] = {}
+    _collect_immutable_tokenizer_memo(tokenizer, memo)
+    if memo:
+        return copy.deepcopy(tokenizer, memo)
+    return copy.deepcopy(tokenizer)
+
+
 class Scheduler:
     """
     Scheduler for continuous batching using mlx-lm BatchGenerator.
@@ -2560,13 +2627,11 @@ class Scheduler:
                 module-level _default_generation_stream when not provided.
         """
         self.model = model
-        # Deep-copy the tokenizer so the scheduler owns an independent Rust
-        # tokenizer backend.  Without this, concurrent access from the asyncio
-        # event loop (encode/apply_chat_template in engine handlers) and the
-        # MLX executor thread (scheduler.step) causes
-        # "RuntimeError: Already borrowed" from the HuggingFace tokenizers
-        # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
-        self.tokenizer = copy.deepcopy(tokenizer)
+        # Clone the tokenizer so the scheduler owns an independent Rust
+        # tokenizer backend (avoiding HuggingFace tokenizers Rust RefCell
+        # "RuntimeError: Already borrowed", huggingface/tokenizers#537) while
+        # sharing immutable tiktoken/Python vocab tables.
+        self.tokenizer = _clone_tokenizer_for_thread(tokenizer)
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
         serial_model_type = _serial_model_type(model)
@@ -3733,11 +3798,15 @@ class Scheduler:
             ):
                 return 0
             # Offloaded experts are streamed once per prefill forward, so a
-            # wider step reads them fewer times; the memory guard still clamps it.
-            if self.config.moe_offload_active or (
-                is_nax_available() and get_system_memory() >= 64 * 1024**3
-            ):
+            # wider 8192-token step reads them fewer times; the memory guard
+            # still clamps it.
+            if self.config.moe_offload_active:
                 return _QWEN4_WIDE_PREFILL_STEP
+            # Resident NAX hosts keep the 2048-token prefill/block grid: at
+            # L=16k step=2048 beats step=8192 with ~660 MB lower peak RAM while
+            # delivering 4x finer prefix-cache granularity (curing 0% partial-
+            # prefix cache misses on prompts <8192 tokens).
+            return 0
         except Exception:
             logger.debug("qwen4 wide prefill probe failed", exc_info=True)
         return 0
@@ -6109,16 +6178,46 @@ class Scheduler:
                     target / 1024**3,
                 )
                 return 0
+        can_batch_grow = False
+        if target > 0 and len(plans) > 1:
+            existing_bytes = sum(
+                a.nbytes
+                for c, _ in plans
+                for a in (
+                    getattr(c, "keys", None),
+                    getattr(c, "values", None),
+                    getattr(c, "_index_keys", None),
+                    getattr(c, "_index_position_ids", None),
+                )
+                if isinstance(a, mx.array)
+            )
+            can_batch_grow = (current + existing_bytes + total + floor) <= target
+
         with mx.stream(self._stream):
-            for c, capacity in plans:
-                if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
-                    mx.eval(_grow_kv_capacity(c, capacity))
-                else:
-                    mx.eval(c.reserve_prefill_capacity(capacity))
-                # Return each replaced buffer before growing the next cache,
-                # so a large restored prefix is never held twice across all
-                # layers. Nothing later reuses these sizes.
-                _sync_and_clear_cache(self._stream)
+            if can_batch_grow:
+                grown: list[Any] = []
+                for c, capacity in plans:
+                    res = (
+                        _grow_kv_capacity(c, capacity)
+                        if type(c) in _STEP_GROWN_KV_CACHE_TYPES
+                        else c.reserve_prefill_capacity(capacity)
+                    )
+                    if isinstance(res, (list, tuple)):
+                        grown.extend(x for x in res if x is not None)
+                    elif res is not None:
+                        grown.append(res)
+                if grown:
+                    mx.eval(grown)
+            else:
+                for c, capacity in plans:
+                    if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
+                        mx.eval(_grow_kv_capacity(c, capacity))
+                    else:
+                        mx.eval(c.reserve_prefill_capacity(capacity))
+                    # Return each replaced buffer before growing the next cache,
+                    # so a large restored prefix is never held twice across all
+                    # layers. Nothing later reuses these sizes.
+                    _sync_and_clear_cache(self._stream)
         self._prefill_chunk_pool = None
         logger.info(
             "Reserved prefill capacity for %d tokens across %d caches (+%.2fGB)",

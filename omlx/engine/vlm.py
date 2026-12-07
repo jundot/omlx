@@ -24,8 +24,10 @@ Usage:
 """
 
 import asyncio
+import concurrent.futures
 import contextlib
 import copy
+import fcntl
 import functools
 import hashlib
 import importlib
@@ -33,13 +35,19 @@ import inspect
 import itertools
 import json
 import logging
+import os
+import struct
+import sys
 import threading
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
+from mlx.utils import tree_flatten
 
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import (
@@ -116,6 +124,130 @@ from .qwen3_omni_realtime import Qwen3OmniVoiceBackend
 from .realtime_voice import RealtimeVoiceError, RealtimeVoiceSession
 
 logger = logging.getLogger(__name__)
+
+_VLM_MATERIALIZE_CHUNK_BYTES = 4 * 1024**3
+_VLM_MATERIALIZE_MAX_ARRAYS = 512
+_DARWIN_F_RDADVISE = 44
+_MAX_RDADVISE_CHUNK = 0x7FFF_0000
+
+
+def _prewire_metal_limit() -> None:
+    """Arm MLX's recommended Metal wired limit before weight allocation.
+
+    ``BatchGenerator.__init__`` otherwise calls
+    ``maybe_set_recommended_wired_limit()`` lazily on the first request,
+    retroactively pinning 50+ GB of already-resident weights (~350-870 ms stall
+    on first-request TTFT) and slowing intermediate load-time fusion passes.
+    """
+    try:
+        if not mx.metal.is_available():
+            return
+        lm_gen = importlib.import_module("mlx_lm.generate")
+        fn = getattr(lm_gen, "maybe_set_recommended_wired_limit", None)
+        if callable(fn):
+            fn()
+    except Exception:
+        logger.debug("Pre-load Metal wired limit setup skipped", exc_info=True)
+
+
+def _rdadvise_model_shards(model_dir: Path) -> None:
+    """Issue non-blocking kernel readahead hints for local safetensors shards."""
+    if sys.platform != "darwin":
+        return
+    try:
+        shards = sorted(model_dir.glob("*.safetensors"))
+    except OSError:
+        return
+    for shard in shards:
+        try:
+            file_size = shard.stat().st_size
+            if file_size <= 0:
+                continue
+            fd = os.open(str(shard), os.O_RDONLY)
+            try:
+                offset = 0
+                remaining = file_size
+                while remaining > 0:
+                    span = min(remaining, _MAX_RDADVISE_CHUNK)
+                    fcntl.fcntl(
+                        fd,
+                        _DARWIN_F_RDADVISE,
+                        struct.pack("qi", offset, span),
+                    )
+                    offset += span
+                    remaining -= span
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+
+
+def _fast_materialize_lazy_state(
+    model: Any,
+    *,
+    chunk_bytes: int = _VLM_MATERIALIZE_CHUNK_BYTES,
+    max_arrays: int = _VLM_MATERIALIZE_MAX_ARRAYS,
+) -> None:
+    """Deduplicated, byte-budgeted equivalent of ``materialize_lazy_state``.
+
+    Stock ``materialize_lazy_state`` visits every module array twice (once via
+    ``tree_flatten`` and again via ``model.modules()``) and evaluates in fixed
+    8-tensor chunks (~800 serial ``mx.eval`` barriers on a 3,260-tensor MoE
+    checkpoint). Deduplicating by ``id`` and evaluating in bounded 4 GiB / 512-
+    array batches stays safely under Metal's command-buffer watchdog (#3179)
+    while saturating NVMe / unified-memory load bandwidth.
+    """
+    seen: set[int] = set()
+    arrays: list[mx.array] = []
+
+    def _add(obj: Any) -> None:
+        if isinstance(obj, mx.array):
+            oid = id(obj)
+            if oid not in seen:
+                seen.add(oid)
+                arrays.append(obj)
+
+    for _, v in tree_flatten(model):
+        _add(v)
+
+    def _scan_plain_object(obj: Any) -> None:
+        for attr in vars(obj).values():
+            _add(attr)
+
+    modules = model.modules() if hasattr(model, "modules") else []
+    for module in modules:
+        values = list(vars(module).values())
+        if isinstance(module, dict):
+            values.extend(dict.values(module))
+        for value in values:
+            if isinstance(value, mx.array):
+                _add(value)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    if not isinstance(item, (nn.Module, mx.array)) and hasattr(
+                        item, "__dict__"
+                    ):
+                        _scan_plain_object(item)
+            elif not isinstance(value, (nn.Module, dict)) and hasattr(
+                value, "__dict__"
+            ):
+                _scan_plain_object(value)
+
+    if not arrays:
+        return
+
+    batch: list[mx.array] = []
+    batch_bytes = 0
+    for arr in arrays:
+        nb = getattr(arr, "nbytes", 0) or 0
+        if batch and (batch_bytes + nb > chunk_bytes or len(batch) >= max_arrays):
+            mx.eval(batch)
+            batch = []
+            batch_bytes = 0
+        batch.append(arr)
+        batch_bytes += nb
+    if batch:
+        mx.eval(batch)
 
 _VOICE_BACKENDS = {
     "lfm3_audio": LFM3VoiceBackend,
@@ -2109,8 +2241,18 @@ class VLMBatchedEngine(BaseEngine):
         # Load VLM model on the global MLX executor to avoid blocking the event loop
         # while ensuring no concurrent Metal operations. See issue #85.
         from ..engine_core import get_mlx_executor
+        from ..scheduler import _clone_tokenizer_for_thread
+
+        bg_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        proc_future: concurrent.futures.Future | None = None
+        advise_future: concurrent.futures.Future | None = None
+        local_model_dir = Path(self._model_name)
+        is_local_dir = local_model_dir.is_dir()
 
         def _load_vlm_sync():
+            nonlocal bg_executor, proc_future, advise_future
+            if is_local_dir:
+                _prewire_metal_limit()
             _patch_video_processor_bug()
             apply_pixtral_torch_free_patch()
             apply_gemma4_audio_patch()
@@ -2234,6 +2376,55 @@ class VLMBatchedEngine(BaseEngine):
                         self._model_settings, "moe_expert_offload_enabled", False
                     ):
                         load_kwargs["lazy"] = True
+                    # For local Qwen4-Exp lazy checkpoints using stock
+                    # mlx_vlm.utils.load (not monkeypatched in tests), split
+                    # load_model and load_processor so pure-CPU tokenizer /
+                    # processor loading (~450ms) and kernel shard F_RDADVISE
+                    # overlap with weight materialization & gate/up fusion.
+                    stock_vlm_load = (
+                        getattr(vlm_load, "__module__", "") == "mlx_vlm.utils"
+                        and getattr(vlm_load, "__name__", "") == "load"
+                    )
+                    if (
+                        stock_vlm_load
+                        and is_local_dir
+                        and is_qwen4_exp_model_type(model_type)
+                        and load_kwargs.get("lazy") is True
+                    ):
+                        import mlx_vlm.utils as _vlm_utils
+
+                        model = _vlm_utils.load_model(
+                            local_model_dir,
+                            lazy=True,
+                            trust_remote_code=self._trust_remote_code,
+                        )
+                        eos_token_id = getattr(model.config, "eos_token_id", None)
+                        trc = self._trust_remote_code
+
+                        def _load_proc_bg():
+                            img_proc = _vlm_utils.load_image_processor(
+                                local_model_dir, trust_remote_code=trc
+                            )
+                            proc = _vlm_utils.load_processor(
+                                local_model_dir,
+                                True,
+                                eos_token_ids=eos_token_id,
+                                trust_remote_code=trc,
+                            )
+                            if img_proc is not None:
+                                proc.image_processor = img_proc
+                            return proc
+
+                        bg_executor = concurrent.futures.ThreadPoolExecutor(
+                            max_workers=2,
+                            thread_name_prefix="omlx-vlm-load",
+                        )
+                        proc_future = bg_executor.submit(_load_proc_bg)
+                        advise_future = bg_executor.submit(
+                            _rdadvise_model_shards, local_model_dir
+                        )
+                        return model, None
+
                     loaded = vlm_load(
                         self._model_name,
                         **load_kwargs,
@@ -2241,17 +2432,178 @@ class VLMBatchedEngine(BaseEngine):
                     return loaded
 
         loop = asyncio.get_running_loop()
-        self._vlm_model, self._processor = await loop.run_in_executor(
-            get_mlx_executor(), _load_vlm_sync
-        )
+        try:
+            self._vlm_model, self._processor = await loop.run_in_executor(
+                get_mlx_executor(), _load_vlm_sync
+            )
+
+            from ..models.vlm import restore_bonsai_quantized_modules
+
+            restored = restore_bonsai_quantized_modules(self._vlm_model)
+            if restored:
+                logger.info("Rebound %d mlx-vlm 1-bit modules to stock MLX", restored)
+
+            # MoE expert offload for the VLM path: Gemma 4 checkpoints are
+            # detected as VLMs, so this — not BatchedEngine — is their default
+            # engine. Same sequence as batched.py: wrap on the MLX executor
+            # BEFORE materialize so non-resident experts never load.
+            moe_offload_wrapped = 0
+            offload_stats = offload_release = offload_restore = None
+            offload_releasable = None
+            if getattr(self._model_settings, "moe_expert_offload_enabled", False):
+                from ..patches.moe_expert_offload import (
+                    apply_moe_expert_offload,
+                    materialize_offload_state,
+                    moe_offload_caches,
+                    moe_offload_stats,
+                    releasable_moe_offload_bytes,
+                    release_moe_offload_slots,
+                    restore_moe_offload_slots,
+                )
+
+                fraction = float(
+                    getattr(
+                        self._model_settings,
+                        "moe_expert_offload_resident_fraction",
+                        0.25,
+                    )
+                )
+                # glm5_next Lightning MTP: the draft head's experts stay resident
+                # while the backbone streams (run_in_executor takes no kwargs,
+                # so bind with partial).
+                moe_offload_wrapped = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    functools.partial(
+                        apply_moe_expert_offload,
+                        mtp_resident=bool(
+                            getattr(self._model_settings, "mtp_enabled", False)
+                        ),
+                    ),
+                    self._vlm_model,
+                    self._model_name,
+                    fraction,
+                )
+                if moe_offload_wrapped:
+                    # The caches' slot maps and resident slots live on plain
+                    # attributes outside the module tree, so the lazy-state
+                    # materialization below never reaches them; left lazy they
+                    # stay bound to the loader stream and the first request from
+                    # an inference thread dies with "There is no Stream(gpu, N)
+                    # in current thread". Same executor as the apply, so the
+                    # arrays realize on the stream that created them.
+                    await loop.run_in_executor(
+                        get_mlx_executor(),
+                        materialize_offload_state,
+                        self._vlm_model,
+                    )
+                    caches = moe_offload_caches(self._vlm_model)
+                    offload_stats = functools.partial(moe_offload_stats, caches=caches)
+                    offload_release = functools.partial(
+                        release_moe_offload_slots, caches
+                    )
+                    offload_restore = functools.partial(
+                        restore_moe_offload_slots, caches
+                    )
+                    offload_releasable = functools.partial(
+                        releasable_moe_offload_bytes, caches
+                    )
+            self._moe_offload_wrapped = moe_offload_wrapped
+
+            # Materialize lazy buffers (RoPE freqs, vision/audio towers) on the
+            # loader thread so per-engine inference threads can read them (#1304).
+            from ..utils.model_loading import (
+                apply_activation_fp16,
+                materialize_lazy_state,
+            )
+
+            stock_materialize = (
+                getattr(materialize_lazy_state, "__module__", "")
+                == "omlx.utils.model_loading"
+                and getattr(materialize_lazy_state, "__name__", "")
+                == "materialize_lazy_state"
+            )
+            materialize_fn = (
+                _fast_materialize_lazy_state
+                if stock_materialize
+                else materialize_lazy_state
+            )
+            await loop.run_in_executor(
+                get_mlx_executor(), materialize_fn, self._vlm_model
+            )
+
+            await loop.run_in_executor(
+                get_mlx_executor(),
+                apply_activation_fp16,
+                self._vlm_model,
+                self._model_settings,
+            )
+
+            # t5 ternary: free unused bias tensors to recover ~420 MB RAM.
+            # The repacked safetensors carries 2-bit biases for format compat;
+            # the t5 symmetric kernel (scale*(q-1)) never reads them.
+            try:
+                from ..patches.bonsai_t5_load import free_t5_biases
+
+                freed = await loop.run_in_executor(
+                    get_mlx_executor(), free_t5_biases, self._vlm_model
+                )
+                if freed > 0:
+                    logger.info(
+                        "t5 bias tensors freed: %.0f MB recovered", freed / 1e6
+                    )
+            except Exception:
+                logger.debug("t5 bias free skipped", exc_info=True)
+
+            # After the fp16 recast so the adapter takes the activation dtype, and
+            # before the fusions and packers that replace the projections.
+            lora_path = getattr(self._model_settings, "lora_adapter", None)
+            if lora_path:
+                wrapped = await loop.run_in_executor(
+                    get_mlx_executor(), apply_adapter, self._vlm_model, lora_path
+                )
+                logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
+
+            # Supported MoE gate+up regroup: concatenate the routed experts'
+            # gate and up projections so decode runs 2 gather_qmm launches per
+            # MoE layer instead of 3 (issue #2238). Bit-exact; also swaps the
+            # mlx-vlm target-verify helper for a fused-aware version. Runs on
+            # the MLX executor because it rewrites weights in place.
+            if getattr(self, "_moe_offload_wrapped", 0):
+                logger.info(
+                    "moe expert offload active (%d layers): skipping gate/up "
+                    "fusion on the VLM path",
+                    self._moe_offload_wrapped,
+                )
+            elif (
+                getattr(self._model_settings, "moe_gate_up_fusion_enabled", True)
+                is not False
+            ):
+                try:
+                    from ..patches.moe_gate_up_fusion import (
+                        apply_moe_gate_up_fusion,
+                    )
+
+                    await loop.run_in_executor(
+                        get_mlx_executor(),
+                        apply_moe_gate_up_fusion,
+                        self._vlm_model,
+                    )
+                except Exception:
+                    logger.debug("MoE gate+up fusion not applied", exc_info=True)
+
+            if proc_future is not None:
+                self._processor = await asyncio.wrap_future(proc_future)
+                if hasattr(self._vlm_model, "attach_processor"):
+                    self._vlm_model.attach_processor(self._processor)
+            if advise_future is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wrap_future(advise_future)
+        finally:
+            if bg_executor is not None:
+                bg_executor.shutdown(wait=False, cancel_futures=True)
+
         if self.model_type == "qwen4_moe":
             install_segment_chat(self._processor)
-
-        from ..models.vlm import restore_bonsai_quantized_modules
-
-        restored = restore_bonsai_quantized_modules(self._vlm_model)
-        if restored:
-            logger.info("Rebound %d mlx-vlm 1-bit modules to stock MLX", restored)
 
         if self.model_type in NATIVE_VIDEO_MODEL_TYPES:
             self._native_video = attach_native_video_processor(
@@ -2281,137 +2633,6 @@ class VLMBatchedEngine(BaseEngine):
                     "in memory for %s",
                     self._model_name,
                 )
-
-        # MoE expert offload for the VLM path: Gemma 4 checkpoints are
-        # detected as VLMs, so this — not BatchedEngine — is their default
-        # engine. Same sequence as batched.py: wrap on the MLX executor
-        # BEFORE materialize so non-resident experts never load.
-        moe_offload_wrapped = 0
-        offload_stats = offload_release = offload_restore = None
-        offload_releasable = None
-        if getattr(self._model_settings, "moe_expert_offload_enabled", False):
-            from ..patches.moe_expert_offload import (
-                apply_moe_expert_offload,
-                materialize_offload_state,
-                moe_offload_caches,
-                moe_offload_stats,
-                releasable_moe_offload_bytes,
-                release_moe_offload_slots,
-                restore_moe_offload_slots,
-            )
-
-            fraction = float(
-                getattr(
-                    self._model_settings,
-                    "moe_expert_offload_resident_fraction",
-                    0.25,
-                )
-            )
-            # glm5_next Lightning MTP: the draft head's experts stay resident
-            # while the backbone streams (run_in_executor takes no kwargs,
-            # so bind with partial).
-            moe_offload_wrapped = await loop.run_in_executor(
-                get_mlx_executor(),
-                functools.partial(
-                    apply_moe_expert_offload,
-                    mtp_resident=bool(
-                        getattr(self._model_settings, "mtp_enabled", False)
-                    ),
-                ),
-                self._vlm_model,
-                self._model_name,
-                fraction,
-            )
-            if moe_offload_wrapped:
-                # The caches' slot maps and resident slots live on plain
-                # attributes outside the module tree, so the lazy-state
-                # materialization below never reaches them; left lazy they
-                # stay bound to the loader stream and the first request from
-                # an inference thread dies with "There is no Stream(gpu, N)
-                # in current thread". Same executor as the apply, so the
-                # arrays realize on the stream that created them.
-                await loop.run_in_executor(
-                    get_mlx_executor(),
-                    materialize_offload_state,
-                    self._vlm_model,
-                )
-                caches = moe_offload_caches(self._vlm_model)
-                offload_stats = functools.partial(moe_offload_stats, caches=caches)
-                offload_release = functools.partial(release_moe_offload_slots, caches)
-                offload_restore = functools.partial(restore_moe_offload_slots, caches)
-                offload_releasable = functools.partial(
-                    releasable_moe_offload_bytes, caches
-                )
-        self._moe_offload_wrapped = moe_offload_wrapped
-
-        # Materialize lazy buffers (RoPE freqs, vision/audio towers) on the
-        # loader thread so per-engine inference threads can read them (#1304).
-        from ..utils.model_loading import (
-            apply_activation_fp16,
-            materialize_lazy_state,
-        )
-
-        await loop.run_in_executor(
-            get_mlx_executor(), materialize_lazy_state, self._vlm_model
-        )
-
-        await loop.run_in_executor(
-            get_mlx_executor(),
-            apply_activation_fp16,
-            self._vlm_model,
-            self._model_settings,
-        )
-
-        # t5 ternary: free unused bias tensors to recover ~420 MB RAM.
-        # The repacked safetensors carries 2-bit biases for format compat;
-        # the t5 symmetric kernel (scale*(q-1)) never reads them.
-        try:
-            from ..patches.bonsai_t5_load import free_t5_biases
-
-            freed = await loop.run_in_executor(
-                get_mlx_executor(), free_t5_biases, self._vlm_model
-            )
-            if freed > 0:
-                logger.info(
-                    "t5 bias tensors freed: %.0f MB recovered", freed / 1e6
-                )
-        except Exception:
-            logger.debug("t5 bias free skipped", exc_info=True)
-
-        # After the fp16 recast so the adapter takes the activation dtype, and
-        # before the fusions and packers that replace the projections.
-        lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
-            wrapped = await loop.run_in_executor(
-                get_mlx_executor(), apply_adapter, self._vlm_model, lora_path
-            )
-            logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
-
-        # Supported MoE gate+up regroup: concatenate the routed experts'
-        # gate and up projections so decode runs 2 gather_qmm launches per
-        # MoE layer instead of 3 (issue #2238). Bit-exact; also swaps the
-        # mlx-vlm target-verify helper for a fused-aware version. Runs on
-        # the MLX executor because it rewrites weights in place.
-        if getattr(self, "_moe_offload_wrapped", 0):
-            logger.info(
-                "moe expert offload active (%d layers): skipping gate/up "
-                "fusion on the VLM path",
-                self._moe_offload_wrapped,
-            )
-        elif (
-            getattr(self._model_settings, "moe_gate_up_fusion_enabled", True)
-            is not False
-        ):
-            try:
-                from ..patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
-
-                await loop.run_in_executor(
-                    get_mlx_executor(),
-                    apply_moe_gate_up_fusion,
-                    self._vlm_model,
-                )
-            except Exception:
-                logger.debug("MoE gate+up fusion not applied", exc_info=True)
 
         # Qwen ANE prefill compiles its slices from the stock QuantizedLinear
         # layout, so build them before the packed projections replace it. The
@@ -2609,9 +2830,9 @@ class VLMBatchedEngine(BaseEngine):
         # causes "RuntimeError: Already borrowed".
         # See: https://github.com/huggingface/tokenizers/issues/537
         if hasattr(self._processor, "tokenizer"):
-            self._tokenizer = copy.deepcopy(self._processor.tokenizer)
+            self._tokenizer = _clone_tokenizer_for_thread(self._processor.tokenizer)
         else:
-            self._tokenizer = copy.deepcopy(self._processor)
+            self._tokenizer = _clone_tokenizer_for_thread(self._processor)
         if self._tokenizer is None or not callable(
             getattr(self._tokenizer, "encode", None)
         ):
@@ -5014,6 +5235,112 @@ class VLMBatchedEngine(BaseEngine):
         else:
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
             return prompt + "\nassistant:"
+
+    _FIRST_SIGHT_SYSTEM_PREFIX_MIN_CHARS = 512
+
+    @staticmethod
+    def _system_prefix_text_chars(
+        head: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+    ) -> int:
+        total = 0
+        for msg in head:
+            content = msg.get("content")
+            if isinstance(content, str):
+                total += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            total += len(text)
+        if tools:
+            try:
+                total += len(json.dumps(tools, sort_keys=False))
+            except (TypeError, ValueError):
+                total += len(repr(tools))
+        return total
+
+    def _system_prefix_ids(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        chat_template_kwargs: dict[str, Any] | None,
+    ) -> list[int] | None:
+        """Return token ids of the leading system/tools block before any user.
+
+        Extends ``BaseEngine._system_prefix_ids`` to capture substantial
+        system/tool prefixes (>= 512 chars) on the *first* request rather than
+        skipping Turn 1 (which otherwise causes a 0% shared-system cache miss
+        on Turn 2 for prompts under the block grid or off-grid system blocks),
+        while keeping first-sight skip for tiny one-off system prompts and
+        handling ``TokenizedPrompt`` renders without re-encoding.
+        """
+        render = getattr(self, "_apply_chat_template", None)
+        if not callable(render):
+            return None
+        head = []
+        for message in messages:
+            if message.get("role") not in ("system", "developer"):
+                break
+            head.append(dict(message))
+        if not head and not tools:
+            return None
+        key = hashlib.blake2b(
+            repr(
+                (head, tools, sorted((chat_template_kwargs or {}).items(), key=repr))
+            ).encode(),
+            digest_size=16,
+        ).digest()
+        cache = self.__dict__.setdefault("_system_prefix_cache", OrderedDict())
+        if key not in cache:
+            if (
+                self._system_prefix_text_chars(head, tools)
+                < self._FIRST_SIGHT_SYSTEM_PREFIX_MIN_CHARS
+            ):
+                cache[key] = False  # Tiny prompt: wait for a repeat.
+                if len(cache) > 32:
+                    cache.popitem(last=False)
+                return None
+            cache[key] = False
+            if len(cache) > 32:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(key)
+            if cache[key] is not False:
+                return cache[key]
+        ids: list[int] | None = None
+        try:
+            a, b = (
+                render(
+                    [dict(m) for m in head] + [{"role": "user", "content": probe}],
+                    tools,
+                    chat_template_kwargs=chat_template_kwargs,
+                    is_partial=False,
+                    add_generation_prompt=False,
+                )
+                for probe in ("A", "B")
+            )
+            if hasattr(a, "token_ids") and hasattr(b, "token_ids"):
+                a_ids = a.token_ids
+                b_ids = b.token_ids
+                n = next(
+                    (i for i, (x, y) in enumerate(zip(a_ids, b_ids)) if x != y),
+                    min(len(a_ids), len(b_ids)),
+                )
+                if n:
+                    ids = list(a_ids[:n])
+            elif isinstance(a, str) and isinstance(b, str):
+                n = next(
+                    (i for i, (x, y) in enumerate(zip(a, b)) if x != y),
+                    min(len(a), len(b)),
+                )
+                if n:
+                    ids = list(self.tokenizer.encode(a[:n]))
+        except Exception as e:
+            logger.debug(f"System prefix calc failed: {e}")
+        cache[key] = ids
+        return ids
 
     @staticmethod
     def _pop_specprefill_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
