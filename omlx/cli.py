@@ -359,13 +359,22 @@ def serve_command(args):
         sys.exit(1)
 
     # Save CLI args to settings.json if non-default values provided
+    no_save_settings = bool(getattr(args, "no_save_settings", False))
     saved_overrides: list[str] = []
+    skipped_saving_overrides = False
     if _has_cli_overrides(args):
-        try:
-            saved_overrides = settings.save_cli_overrides(args)
-            print("Saved CLI arguments to settings.json")
-        except Exception as e:
-            print(f"Warning: Failed to save settings: {e}")
+        if no_save_settings:
+            skipped_saving_overrides = True
+            print(
+                "CLI arguments applied for this run only (--no-save-settings); "
+                "settings.json not updated"
+            )
+        else:
+            try:
+                saved_overrides = settings.save_cli_overrides(args)
+                print("Saved CLI arguments to settings.json")
+            except Exception as e:
+                print(f"Warning: Failed to save settings: {e}")
 
     # Configure file logging (writes to {base_path}/logs/server.log)
     log_dir = settings.logging.get_log_dir(settings.base_path)
@@ -376,6 +385,11 @@ def serve_command(args):
         retention_days=settings.logging.retention_days,
     )
     print(f"Log directory: {log_dir}")
+    if skipped_saving_overrides:
+        logging.getLogger("omlx.cli").info(
+            "CLI arguments applied for this run only (--no-save-settings); "
+            "settings.json not updated"
+        )
     for change in saved_overrides:
         logging.getLogger("omlx.cli").info(
             "CLI flag changed a saved setting, it also applies to future runs: %s",
@@ -1500,6 +1514,11 @@ Example directory structure:
         action="store_true",
         help="Serve the inference and admin APIs without the web UI. "
         "Not saved to settings; same as OMLX_HEADLESS=1",
+    )
+    serve_parser.add_argument(
+        "--no-save-settings",
+        action="store_true",
+        help="Apply CLI flags for this run only without writing them to settings.json",
     )
 
     # Launch command

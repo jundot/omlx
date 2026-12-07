@@ -1165,6 +1165,7 @@ class TestServeCommandFunctions:
             "tls_key": None,
             "base_path": str(tmp_path),
             "api_key": None,
+            "no_save_settings": False,
         }
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
@@ -1418,6 +1419,120 @@ class TestServeCommandFunctions:
             if previous_server is not None:
                 sys.modules["omlx.server"] = previous_server
 
+    def test_serve_no_save_settings_flag_defaults_and_parses(self, monkeypatch):
+        from omlx.cli import main
+
+        captured = []
+        monkeypatch.setattr(sys, "argv", ["omlx", "serve"])
+        monkeypatch.setattr("omlx.cli.serve_command", captured.append)
+        main()
+        assert captured[0].no_save_settings is False
+
+        captured.clear()
+        monkeypatch.setattr(sys, "argv", ["omlx", "serve", "--no-save-settings"])
+        monkeypatch.setattr("omlx.cli.serve_command", captured.append)
+        main()
+        assert captured[0].no_save_settings is True
+
+    def test_serve_no_save_settings_skips_persisting_cli_overrides(
+        self, tmp_path, monkeypatch, caplog, capsys
+    ):
+        from omlx.cli import serve_command
+
+        listener = self._reserve_port()
+        host, port = listener.getsockname()
+        settings = self._make_settings(tmp_path, host=host, port=port)
+        args = self._make_serve_args(
+            tmp_path, host=host, port=port, no_save_settings=True
+        )
+        previous_server = sys.modules.pop("omlx.server", None)
+
+        monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
+        monkeypatch.setattr(
+            "omlx.logging_config.configure_file_logging",
+            lambda **kwargs: None,
+        )
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        try:
+            with (
+                caplog.at_level("INFO", logger="omlx.cli"),
+                pytest.raises(SystemExit),
+            ):
+                serve_command(args)
+
+            settings.save_cli_overrides.assert_not_called()
+            settings.save.assert_not_called()
+            stdout = capsys.readouterr().out
+            assert "--no-save-settings" in stdout
+            assert "settings.json not updated" in stdout
+            assert any(
+                record.name == "omlx.cli"
+                and "--no-save-settings" in record.getMessage()
+                for record in caplog.records
+            )
+        finally:
+            listener.close()
+            if previous_server is not None:
+                sys.modules["omlx.server"] = previous_server
+
+    def test_serve_no_save_settings_preserves_settings_json_on_disk(
+        self, tmp_path, monkeypatch
+    ):
+        from omlx.cli import serve_command
+        from omlx.settings import GlobalSettings, reset_settings
+
+        stored = GlobalSettings(base_path=tmp_path)
+        stored.save()
+        settings_file = tmp_path / "settings.json"
+        original_bytes = settings_file.read_bytes()
+
+        listener = self._reserve_port()
+        host, port = listener.getsockname()
+        args = self._make_serve_args(
+            tmp_path,
+            host=host,
+            port=port,
+            no_cache=True,
+            memory_guard="aggressive",
+            no_save_settings=True,
+        )
+        previous_server = sys.modules.pop("omlx.server", None)
+
+        seen_runtime = []
+        original_init = __import__(
+            "omlx.settings", fromlist=["init_settings"]
+        ).init_settings
+
+        def spy_init(**kwargs):
+            loaded = original_init(**kwargs)
+            seen_runtime.append(loaded)
+            return loaded
+
+        monkeypatch.setattr("omlx.settings.init_settings", spy_init)
+        monkeypatch.setattr(
+            "omlx.logging_config.configure_file_logging",
+            lambda **kwargs: None,
+        )
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        try:
+            reset_settings()
+            with pytest.raises(SystemExit):
+                serve_command(args)
+
+            assert len(seen_runtime) == 1
+            assert seen_runtime[0].cache.enabled is False
+            assert seen_runtime[0].memory.memory_guard_tier == "aggressive"
+            assert settings_file.read_bytes() == original_bytes
+
+            reloaded = GlobalSettings.load(base_path=tmp_path)
+            assert reloaded.cache.enabled is True
+            assert reloaded.memory.memory_guard_tier == "balanced"
+        finally:
+            reset_settings()
+            listener.close()
+            if previous_server is not None:
+                sys.modules["omlx.server"] = previous_server
+
     def test_offline_secondary_bind_address_is_detected(self):
         from omlx.cli import _is_local_address
 
@@ -1627,6 +1742,7 @@ class TestHasCliOverrides:
             "tls_cert": None,
             "tls_key": None,
             "api_key": None,
+            "no_save_settings": False,
         }
         defaults.update(kwargs)
         return argparse.Namespace(**defaults)
@@ -1707,6 +1823,11 @@ class TestHasCliOverrides:
         from omlx.cli import _has_cli_overrides
 
         assert _has_cli_overrides(self._make_args(api_key="test-key")) is False
+
+    def test_no_save_settings_alone_is_not_an_override(self):
+        from omlx.cli import _has_cli_overrides
+
+        assert _has_cli_overrides(self._make_args(no_save_settings=True)) is False
 
     def test_multiple_overrides(self):
         from omlx.cli import _has_cli_overrides
