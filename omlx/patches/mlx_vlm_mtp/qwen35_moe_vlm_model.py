@@ -103,7 +103,11 @@ def apply() -> bool:
                 and k.split(".")[2].isdigit()
             }
         )
-        num_experts = int(getattr(self.config.text_config, "num_experts", 0) or 0)
+        num_experts = int(
+            getattr(self.config.text_config, "mtp_num_experts", None)
+            or getattr(self.config.text_config, "num_experts", 0)
+            or 0
+        )
         for layer_idx in mtp_layer_idxs:
             prefix = f"mtp.layers.{layer_idx}.mlp"
             if f"{prefix}.switch_mlp.gate_proj.weight" in weights:

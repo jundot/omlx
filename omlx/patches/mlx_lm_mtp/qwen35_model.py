@@ -48,6 +48,7 @@ The patch is intentionally limited to ``mlx_lm.models.qwen3_5``; mlx-vlm's
 
 from __future__ import annotations
 
+import copy
 import logging
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -57,6 +58,7 @@ from mlx_lm.models.base import gather_last_axis
 from . import prompt_priming
 
 logger = logging.getLogger(__name__)
+
 
 def _is_our_method(cls: Any, attr: str, marker: str) -> bool:
     """True iff ``cls.<attr>`` is the function we previously installed.
@@ -113,6 +115,7 @@ def apply() -> bool:
 # TextModelArgs.from_dict — surface mtp_num_hidden_layers as instance attr.
 # ---------------------------------------------------------------------------
 
+
 def _patch_text_model_args(q35: Any) -> None:
     """Wrap ``TextModelArgs.from_dict`` to retain ``mtp_num_hidden_layers``.
 
@@ -134,6 +137,12 @@ def _patch_text_model_args(q35: Any) -> None:
         instance.mtp_num_hidden_layers = int(
             params.get("mtp_num_hidden_layers", 0) or 0
         )
+        raw_mtp_exp = params.get("mtp_num_experts", None)
+        instance.mtp_num_experts = int(raw_mtp_exp) if raw_mtp_exp is not None else None
+        raw_mtp_topk = params.get("mtp_num_experts_per_tok", None)
+        instance.mtp_num_experts_per_tok = (
+            int(raw_mtp_topk) if raw_mtp_topk is not None else None
+        )
         return instance
 
     args_cls.from_dict = classmethod(patched_from_dict)
@@ -143,6 +152,7 @@ def _patch_text_model_args(q35: Any) -> None:
 # ---------------------------------------------------------------------------
 # MTPDecoderLayer + MTPModule — register on the qwen3_5 module.
 # ---------------------------------------------------------------------------
+
 
 def _register_mtp_classes(q35: Any) -> None:
     """Attach ``MTPDecoderLayer`` / ``MTPModule`` to the qwen3_5 module."""
@@ -174,8 +184,15 @@ def _register_mtp_classes(q35: Any) -> None:
             self.post_attention_layernorm = nn.RMSNorm(
                 args.hidden_size, eps=args.rms_norm_eps
             )
-            if args.num_experts > 0:
-                self.mlp = SparseMoeBlock(args)
+            mtp_exp = getattr(args, "mtp_num_experts", None)
+            eff_exp = int(mtp_exp) if mtp_exp is not None else args.num_experts
+            if eff_exp > 0:
+                mtp_args = copy.copy(args)
+                mtp_args.num_experts = eff_exp
+                mtp_topk = getattr(args, "mtp_num_experts_per_tok", None)
+                if mtp_topk is not None:
+                    mtp_args.num_experts_per_tok = int(mtp_topk)
+                self.mlp = SparseMoeBlock(mtp_args)
             else:
                 self.mlp = MLP(args.hidden_size, args.intermediate_size)
 
@@ -227,6 +244,7 @@ def _register_mtp_classes(q35: Any) -> None:
 # ---------------------------------------------------------------------------
 # GatedDeltaNet — _process_chunk helper + __call__ replacement.
 # ---------------------------------------------------------------------------
+
 
 def _patch_gated_delta_net(q35: Any) -> None:
     """Replace ``GatedDeltaNet.__call__`` with an n_confirmed-aware body.
@@ -364,6 +382,7 @@ def _patch_gated_delta_net(q35: Any) -> None:
 # DecoderLayer — pass n_confirmed to linear attn.
 # ---------------------------------------------------------------------------
 
+
 def _patch_decoder_layer(q35: Any) -> None:
     cls = q35.DecoderLayer
     if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
@@ -393,6 +412,7 @@ def _patch_decoder_layer(q35: Any) -> None:
 # ---------------------------------------------------------------------------
 # Qwen3_5TextModel — return pre-norm hidden, accept n_confirmed.
 # ---------------------------------------------------------------------------
+
 
 def _patch_qwen3_5_text_model(q35: Any) -> None:
     cls = q35.Qwen3_5TextModel
@@ -487,6 +507,7 @@ def _patch_qwen3_5_text_model(q35: Any) -> None:
 # TextModel — wrap __init__, replace __call__, add mtp_forward / make_mtp_cache,
 # refresh sanitize / quant_predicate.
 # ---------------------------------------------------------------------------
+
 
 def _patch_text_model(q35: Any) -> None:
     cls = q35.TextModel
@@ -788,6 +809,7 @@ def _patch_text_model(q35: Any) -> None:
 # too (their ``language_model`` is an instance of the patched ``TextModel``).
 # ---------------------------------------------------------------------------
 
+
 def _patch_outer_model(q35: Any) -> None:
     cls = q35.Model
     if _is_our_method(cls, "__call__", "_omlx_mtp_call_marker"):
@@ -863,6 +885,7 @@ def _patch_outer_model(q35: Any) -> None:
 # qwen3_5_moe.Model — sanitize replacement to handle MTP MoE weight formats.
 # ---------------------------------------------------------------------------
 
+
 def _patch_qwen3_5_moe() -> None:
     """Replace ``qwen3_5_moe.Model.sanitize`` to handle MTP MoE weight formats.
 
@@ -928,9 +951,7 @@ def _patch_qwen3_5_moe() -> None:
                 key = "language_model." + key
             new_weights[key] = value
 
-        num_experts = int(
-            getattr(self.language_model.args, "num_experts", 0) or 0
-        )
+        num_experts = int(getattr(self.language_model.args, "num_experts", 0) or 0)
 
         # Backbone MoE layers: fused gate_up_proj (Qwen3.6) or per-expert
         # tensors (Ornith / raw Qwen3.5 MoE). Try fused first; fall back to
@@ -951,9 +972,7 @@ def _patch_qwen3_5_moe() -> None:
             getattr(self.language_model.args, "mtp_num_hidden_layers", 0) or 0
         )
         if mtp_num > 0:
-            has_any_mtp = any(
-                k.startswith("language_model.mtp.") for k in new_weights
-            )
+            has_any_mtp = any(k.startswith("language_model.mtp.") for k in new_weights)
             if not has_any_mtp:
                 logger.debug(
                     "mtp_num_hidden_layers=%d but no MTP weights found; "
@@ -988,7 +1007,11 @@ def _patch_qwen3_5_moe() -> None:
                     if mtp_is_fused:
                         _unfuse_experts(new_weights, prefix)
                     else:
-                        _stack_per_expert(new_weights, prefix, num_experts)
+                        mtp_exp = int(
+                            getattr(self.language_model.args, "mtp_num_experts", None)
+                            or num_experts
+                        )
+                        _stack_per_expert(new_weights, prefix, mtp_exp)
 
         return self.language_model.sanitize(new_weights)
 
