@@ -2366,3 +2366,148 @@ def test_completions_grammar_reaches_the_engine(
     assert response.status_code == 200, response.text
     generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
     assert generated["compiled_grammar"] is compiled
+class _QuotedThinkTagEngine:
+    """Fake chat engine: reasoning that quotes ``</think>`` as text (#5969).
+
+    The quoted tag decodes to the tag characters but is not the model's
+    think-close token; only the real boundary carries ``think_end_id``.
+    """
+
+    _QUOTED_CLOSE_ID = 900
+
+    def __init__(self):
+        from tests.test_think_tag_marker import _CLOSE_ID, FakeQwenTokenizer
+
+        self.tokenizer = FakeQwenTokenizer(
+            {
+                100: "reasoning quotes ",
+                self._QUOTED_CLOSE_ID: "</think>",
+                101: " inside.",
+                _CLOSE_ID: "</think>",
+                102: "the answer",
+            }
+        )
+
+    def _apply_chat_template(self, messages, tools=None, **kwargs):
+        from tests.test_think_tag_marker import _OPEN_ID
+
+        return [_OPEN_ID]
+
+    async def stream_chat(self, messages=None, **kwargs):
+        from tests.test_think_tag_marker import _CLOSE_ID
+
+        text = ""
+        for new_text, token_ids, finished in (
+            ("reasoning quotes ", [100], False),
+            ("</think>", [self._QUOTED_CLOSE_ID], False),
+            (" inside.", [101], False),
+            ("</think>", [_CLOSE_ID], False),
+            ("the answer", [102], True),
+        ):
+            text += new_text
+            yield GenerationOutput(
+                text=text,
+                new_text=new_text,
+                tokens=token_ids,
+                completion_tokens=1,
+                finished=finished,
+                finish_reason="stop" if finished else None,
+            )
+
+
+def _sse_data(chunk):
+    for part in chunk.split("\n\n"):
+        for line in part.splitlines():
+            if line.startswith("data: "):
+                body = line[6:]
+                yield body if body == "[DONE]" else json.loads(body)
+
+
+class TestQuotedThinkTagEndpoints:
+    """A quoted ``</think>`` in reasoning stays in the reasoning channel.
+
+    Regression coverage for the token-id boundary fix: with the ids dropped
+    the text-level parser ends thinking at the quoted tag and the rest of
+    the reasoning leaks into the reply.
+    """
+
+    @pytest.mark.asyncio
+    async def test_chat_stream_keeps_quoted_think_close_in_reasoning(self):
+        from omlx.api.openai_models import ChatCompletionRequest, Message
+        from omlx.server import stream_chat_completion
+
+        request = ChatCompletionRequest(
+            model="model",
+            messages=[Message(role="user", content="hi")],
+            stream=True,
+        )
+        thinking, content = "", ""
+        async for chunk in stream_chat_completion(
+            _QuotedThinkTagEngine(),
+            [{"role": "user", "content": "hi"}],
+            request,
+            response_id="cc-1",
+        ):
+            for payload in _sse_data(chunk):
+                if payload == "[DONE]":
+                    continue
+                delta = payload["choices"][0]["delta"]
+                thinking += delta.get("reasoning_content") or ""
+                content += delta.get("content") or ""
+
+        assert thinking == "reasoning quotes </think> inside."
+        assert content == "the answer"
+
+    @pytest.mark.asyncio
+    async def test_anthropic_stream_keeps_quoted_think_close_in_reasoning(
+        self,
+    ):
+        from omlx.api.anthropic_models import AnthropicMessage, MessagesRequest
+        from omlx.server import stream_anthropic_messages
+
+        request = MessagesRequest(
+            model="model",
+            max_tokens=64,
+            messages=[AnthropicMessage(role="user", content="hi")],
+        )
+        thinking, content = "", ""
+        async for chunk in stream_anthropic_messages(
+            _QuotedThinkTagEngine(),
+            [{"role": "user", "content": "hi"}],
+            request,
+        ):
+            for payload in _sse_data(chunk):
+                delta = payload.get("delta") or {}
+                if delta.get("type") == "thinking_delta":
+                    thinking += delta["thinking"]
+                elif delta.get("type") == "text_delta":
+                    content += delta["text"]
+
+        assert thinking == "reasoning quotes </think> inside."
+        assert content == "the answer"
+
+    @pytest.mark.asyncio
+    async def test_responses_stream_keeps_quoted_think_close_in_reasoning(
+        self,
+    ):
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+
+        request = ResponsesRequest(model="model", input="hi", stream=True)
+        thinking, content = "", ""
+        async for chunk in stream_responses_api(
+            _QuotedThinkTagEngine(),
+            [{"role": "user", "content": "hi"}],
+            request,
+            input_messages=[{"role": "user", "content": "hi"}],
+            store_response=False,
+        ):
+            for payload in _sse_data(chunk):
+                event_type = payload.get("type")
+                if event_type == "response.reasoning_summary_text.delta":
+                    thinking += payload["delta"]
+                elif event_type == "response.output_text.delta":
+                    content += payload["delta"]
+
+        assert thinking == "reasoning quotes </think> inside."
+        assert content == "the answer"
