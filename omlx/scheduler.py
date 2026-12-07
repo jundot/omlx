@@ -15083,7 +15083,7 @@ class Scheduler:
                 logger.log(
                     5, "Request %s generated text:\n%s", request_id, output.output_text
                 )
-                emit_scheduler_spans(request)
+                emit_scheduler_spans(request, self.config.model_name)
 
             outputs.extend(
                 self._buffer_stop_sequence_output(

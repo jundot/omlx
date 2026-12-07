@@ -712,6 +712,7 @@ def emit_phase_spans(
     anchor_wall_ns: int,
     a_mono: float,
     *,
+    model: str,
     prefill_started: float | None,
     gen_started: float | None,
     finished: float | None,
@@ -735,6 +736,7 @@ def emit_phase_spans(
             context=ctx,
             kind=SpanKind.INTERNAL,
             start_time=mono_to_wall_ns(anchor_wall_ns, a_mono, a_mono),
+            attributes={genai.GEN_AI_REQUEST_MODEL: model},
         )
         span.end(end_time=mono_to_wall_ns(anchor_wall_ns, a_mono, prefill_started))
 
@@ -744,6 +746,7 @@ def emit_phase_spans(
             context=ctx,
             kind=SpanKind.INTERNAL,
             start_time=mono_to_wall_ns(anchor_wall_ns, a_mono, prefill_started),
+            attributes={genai.GEN_AI_REQUEST_MODEL: model},
         )
         if cached_tokens:
             span.set_attribute("omlx.cached_tokens", cached_tokens)
@@ -755,6 +758,7 @@ def emit_phase_spans(
             context=ctx,
             kind=SpanKind.INTERNAL,
             start_time=mono_to_wall_ns(anchor_wall_ns, a_mono, gen_started),
+            attributes={genai.GEN_AI_REQUEST_MODEL: model},
         )
         span.set_attribute("omlx.output_tokens", output_tokens)
         decode_s = finished - gen_started
@@ -763,7 +767,7 @@ def emit_phase_spans(
         span.end(end_time=mono_to_wall_ns(anchor_wall_ns, a_mono, finished))
 
 
-def emit_scheduler_spans(request: Request) -> None:
+def emit_scheduler_spans(request: Request, model: str) -> None:
     """Materialize queued/prefill/decode child spans from Request timestamps.
 
     The scheduler runs on the MLX executor thread, so these phases cannot be
@@ -782,6 +786,7 @@ def emit_scheduler_spans(request: Request) -> None:
         ctx,
         anchor,
         a_mono,
+        model=model,
         prefill_started=request.prefill_started_at,
         gen_started=request.generation_started_at,
         finished=request.finished_at,

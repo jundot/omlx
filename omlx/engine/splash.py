@@ -1753,6 +1753,7 @@ class SplashEngine(BaseEngine):
                 live.otel_context,
                 live.arrival_wall_ns,
                 live.started_at,
+                model=self.model_name,
                 prefill_started=prefill_started,
                 gen_started=live.first_token_at,
                 finished=live.last_token_at,

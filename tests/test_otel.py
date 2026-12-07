@@ -172,12 +172,13 @@ def test_emit_scheduler_spans_children_and_durations(exporter):
         request.finished_at = 3.5
     parent_span_id = parent.context.span_id
 
-    emit_scheduler_spans(request)
+    emit_scheduler_spans(request, "glm-4")
 
     spans = {s.name: s for s in exporter.get_finished_spans()}
     assert set(spans) == {"chat glm", "llm.queued", "llm.prefill", "llm.decode"}
     for phase in ("llm.queued", "llm.prefill", "llm.decode"):
         assert spans[phase].parent.span_id == parent_span_id
+        assert spans[phase].attributes["gen_ai.request.model"] == "glm-4"
 
     # queued: [arrival, prefill_started] = 0.5s
     queued = spans["llm.queued"]
@@ -204,6 +205,7 @@ def test_emit_phase_spans_emits_queue_from_prefill_start(exporter):
         ctx,
         1_000_000_000,
         0.0,
+        model="inkling",
         prefill_started=0.5,
         gen_started=1.0,
         finished=3.0,
@@ -214,6 +216,7 @@ def test_emit_phase_spans_emits_queue_from_prefill_start(exporter):
     assert set(spans) == {"chat inkling", "llm.queued", "llm.prefill", "llm.decode"}
     for phase in ("llm.queued", "llm.prefill", "llm.decode"):
         assert spans[phase].parent.span_id == parent_span_id
+        assert spans[phase].attributes["gen_ai.request.model"] == "inkling"
     assert (spans["llm.queued"].end_time - spans["llm.queued"].start_time) == 500_000_000
     assert (spans["llm.prefill"].end_time - spans["llm.prefill"].start_time) == 500_000_000
     assert spans["llm.prefill"].attributes["omlx.cached_tokens"] == 4
@@ -225,7 +228,7 @@ def test_emit_phase_spans_emits_queue_from_prefill_start(exporter):
     exporter.clear()
     with tracer.start_as_current_span("chat inkling 2"):
         ctx2 = get_current()
-    emit_phase_spans(ctx2, 1_000_000_000, 0.0, prefill_started=0.0, gen_started=None, finished=3.0)
+    emit_phase_spans(ctx2, 1_000_000_000, 0.0, model="inkling", prefill_started=0.0, gen_started=None, finished=3.0)
     spans = {s.name: s for s in exporter.get_finished_spans()}
     assert set(spans) == {"chat inkling 2", "llm.queued"}
     assert spans["llm.queued"].start_time == spans["llm.queued"].end_time
