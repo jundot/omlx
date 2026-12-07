@@ -3798,6 +3798,9 @@ class Scheduler:
 
     def _load_generation_config_eos(self) -> set[int] | None:
         """Load EOS token IDs from generation_config.json if available."""
+        # Pad tokens demoted out of the EOS set end up here and are suppressed
+        # during sampling instead (see _drop_pad_token_from_eos).
+        self._generation_config_pad_ids: set[int] = set()
         try:
             model_ref = getattr(self.tokenizer, "name_or_path", None) or getattr(
                 self.config, "model_name", None
@@ -3808,6 +3811,8 @@ class Scheduler:
             result = load_generation_config_token_ids(model_ref, "eos_token_id")
             if result is None:
                 return None
+
+            result = self._drop_pad_token_from_eos(result, model_ref)
 
             # Only return if there are tokens beyond what tokenizer already provides
             tokenizer_eos = getattr(self.tokenizer, "eos_token_id", None)
@@ -3829,6 +3834,39 @@ class Scheduler:
             logger.debug(f"Could not load generation_config.json: {e}")
             return None
 
+    def _drop_pad_token_from_eos(self, eos_ids: set[int], model_ref: str) -> set[int]:
+        """Remove pad tokens that generation_config also lists as EOS.
+
+        Qwen4 lists ``<|endoftext|>`` in ``generation_config.eos_token_id`` even
+        though the tokenizer declares ``<|im_end|>`` as EOS and ``<|endoftext|>``
+        as PAD. Stopping on the pad token truncates long reasoning mid-thought
+        (#6141), so it is demoted to a suppress token: it is never sampled and
+        never ends a turn. Only tokens that are not the tokenizer's own
+        ``eos_token_id`` are demoted, so base models that legitimately stop on
+        the pad id keep their stop set.
+        """
+        pad_ids = set(
+            load_generation_config_token_ids(model_ref, "pad_token_id") or ()
+        )
+        tokenizer_pad = getattr(self.tokenizer, "pad_token_id", None)
+        if isinstance(tokenizer_pad, int):
+            pad_ids.add(tokenizer_pad)
+        tokenizer_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(tokenizer_eos, int):
+            # eos == pad: the pad token is the model's real stop token.
+            pad_ids.discard(tokenizer_eos)
+        dropped = eos_ids & pad_ids
+        if not dropped:
+            return eos_ids
+        self._generation_config_pad_ids = dropped
+        logger.info(
+            "Dropping pad token(s) %s from generation_config EOS and suppressing "
+            "them instead (tokenizer EOS: %s)",
+            sorted(dropped),
+            tokenizer_eos,
+        )
+        return eos_ids - dropped
+
     def _load_model_suppress_tokens(self) -> set[int]:
         """Load suppress_tokens from generation_config.json if available.
 
@@ -3843,12 +3881,15 @@ class Scheduler:
             if not model_ref:
                 return set()
 
-            result = load_generation_config_token_ids(model_ref, "suppress_tokens")
+            configured = load_generation_config_token_ids(model_ref, "suppress_tokens")
+            result = set(configured or ()) | set(
+                getattr(self, "_generation_config_pad_ids", set())
+            )
             if not result:
                 return set()
             logger.info(
                 f"Loaded {len(result)} suppress token(s) from "
-                f"generation_config.json: {result}"
+                f"generation_config.json: {sorted(result)}"
             )
             return result
         except Exception as e:
@@ -3898,7 +3939,9 @@ class Scheduler:
 
         # Read additional EOS tokens from generation_config.json.
         # Some models (e.g. GLM-4.6V) define multiple EOS tokens there
-        # that are not reflected in tokenizer.eos_token_id.
+        # that are not reflected in tokenizer.eos_token_id. Pad tokens that
+        # generation_config also lists as EOS were already demoted out of this
+        # set (and into the suppress set) by _drop_pad_token_from_eos (#6141).
         if self._generation_config_eos is not None:
             stop_tokens.update(self._generation_config_eos)
 
