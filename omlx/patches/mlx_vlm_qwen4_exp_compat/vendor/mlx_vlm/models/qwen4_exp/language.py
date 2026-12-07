@@ -5486,7 +5486,18 @@ class Qwen4ExpModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[self.fa_idx])
+        fa_cache = cache[self.fa_idx]
+        offset = getattr(fa_cache, "offset", None)
+        drain_spatial_prefill = (
+            inputs_embeds is not None
+            and hidden_states.shape[1] > 1
+            and isinstance(offset, int)
+            and offset >= 16_384
+            and not _broadcast_text_mrope_position_ids(
+                position_ids, hidden_states.shape[1]
+            )
+        )
+        fa_mask = _create_qwen3_5_attention_mask(hidden_states, fa_cache)
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(
             hidden_states, cache[self.ssm_idx]
         )
@@ -5533,7 +5544,15 @@ class Qwen4ExpModel(nn.Module):
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
+            if (
+                drain_spatial_prefill
+                and not layer.is_linear
+                and not layer_cache._omlx_last_prefill_gathered
+            ):
+                mx.eval(hidden_states, *(write or ()))
+                if mx.get_cache_memory() > 128 << 20:
+                    mx.clear_cache()
+            elif eager and (
                 index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
             ):
                 mx.async_eval(hidden_states, *(write or ()))

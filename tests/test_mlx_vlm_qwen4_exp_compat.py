@@ -117,6 +117,67 @@ def _tiny_config():
     )
 
 
+@pytest.mark.parametrize("spatial", [True, False])
+def test_qwen4_warm_spatial_prefill_drains_only_dense_qsa_layers(monkeypatch, spatial):
+    model = qwen4_language.Qwen4ExpModel(_tiny_config().text_config)
+    model._ple_layer_ids = ()
+    # Model three layers without allocating real long-context caches.
+    events = []
+
+    class Layer:
+        def __init__(self, name, is_linear, gathered=False):
+            self.name = name
+            self.is_linear = is_linear
+            self.gathered = gathered
+
+        def __call__(self, hidden, _, *, cache, **kwargs):
+            events.append(self.name)
+            if not self.is_linear:
+                cache._omlx_last_prefill_gathered = self.gathered
+            return hidden + 1
+
+    model.layers = [
+        Layer("linear", True),
+        Layer("dense", False),
+        Layer("gathered", False, True),
+    ]
+    cache = [SimpleNamespace(offset=16_384) for _ in model.layers]
+    monkeypatch.setattr(
+        qwen4_language, "_create_qwen3_5_attention_mask", lambda *_: None
+    )
+    monkeypatch.setattr(
+        qwen4_language.q35_language, "_create_qwen3_5_ssm_mask", lambda *_: None
+    )
+    monkeypatch.setattr(qwen4_language.hc_fused, "write_enabled", lambda: False)
+    monkeypatch.setattr(qwen4_language, "_EAGER_DISPATCH", False)
+    model.hyper_connection_mixer = lambda hidden, **kwargs: hidden
+    real_eval = mx.eval
+
+    def eval_and_record(*args):
+        real_eval(*args)
+        events.append("evaluated")
+
+    monkeypatch.setattr(mx, "eval", eval_and_record)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 129 << 20)
+    monkeypatch.setattr(mx, "clear_cache", lambda: events.append("cleared"))
+    positions = mx.zeros((3, 1, 2), dtype=mx.int32)
+    if spatial:
+        positions[2] = positions[2] + 1
+    result = model(
+        None,
+        inputs_embeds=mx.zeros((1, 2, 32)),
+        cache=cache,
+        position_ids=positions,
+    )
+
+    assert events == (
+        ["linear", "dense", "evaluated", "cleared", "gathered"]
+        if spatial
+        else ["linear", "dense", "gathered"]
+    )
+    assert result.tolist() == [[[3.0] * 64] * 2]
+
+
 def test_qwen4_exp_compat_registers_model_and_media_formatter():
     assert compat.apply_mlx_vlm_qwen4_exp_compat_patch() in {True, False}
     from mlx_vlm.models import qwen4_exp

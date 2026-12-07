@@ -1272,6 +1272,46 @@ def test_qwen4_admission_prices_the_gathered_route():
     )
 
 
+@pytest.mark.parametrize("spatial", [True, False])
+def test_qwen4_external_prefill_caps_only_spatial_chunks(spatial):
+    scheduler = _make_scheduler()
+    _attach_qwen4_profile(scheduler)
+    del scheduler.model._omlx_prefill
+    prefix, suffix = 124_000, 886
+    request = _make_request(prefix + suffix + 1)
+    request.cached_tokens = prefix
+    tokens = request.prompt_token_ids[prefix:]
+    positions = mx.zeros((3, 1, suffix + 1), dtype=mx.int32)
+    if spatial:
+        positions[2] = positions[2] + 1
+    cache, last_token = scheduler._do_external_prefill(
+        request,
+        tokens,
+        existing_cache=[],
+        vlm_embeds=(
+            mx.zeros((1, suffix + 1, 8)),
+            {"position_ids": positions},
+            0,
+        ),
+    )
+
+    calls = scheduler.model.call_args_list
+    assert [call.args[0].shape[1] for call in calls] == (
+        [64] * 13 + [54] if spatial else [suffix]
+    )
+    assert [token for call in calls for token in call.args[0].tolist()[0]] == tokens[
+        :-1
+    ]
+    assert all(
+        call.kwargs["inputs_embeds"].shape[1]
+        == call.kwargs["vlm_extra_kwargs"]["position_ids"].shape[-1]
+        == call.args[0].shape[1]
+        for call in calls
+    )
+    assert cache == []
+    assert last_token == tokens[-1:]
+
+
 def test_qwen4_pricing_tracks_execution_route():
     from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 

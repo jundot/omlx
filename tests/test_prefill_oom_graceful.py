@@ -922,7 +922,7 @@ def test_generic_linear_chunk_sizing_keeps_grid_and_exact_fits(path, budget_toke
 
 @pytest.mark.parametrize(
     ("requested", "reclaim_mib"),
-    [(1, 100), (16, 100), (31, 100), (500, 2000), (513, 2000)],
+    [(1, 100), (16, 50), (31, 100), (500, 2000), (513, 2000)],
 )
 def test_generic_guard_keeps_requested_width_after_reclaim(requested, reclaim_mib):
     """Successful reclaim preserves a fitting tail or off-grid full slice."""

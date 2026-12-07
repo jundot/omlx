@@ -4868,6 +4868,30 @@ class Scheduler:
 
             cache_tokens = base_size + processed_tokens
             gathered_core = _chunk_route(n_to_process, cache_tokens)
+            if (
+                not gathered_core
+                and not atomic_prefix
+                and extra_kwargs
+                and qwen4_text_mrope_broadcast is not None
+                and Scheduler._qwen4_prefill_accounting_enabled(self)
+            ):
+                dense_cap = (
+                    64
+                    if cache_tokens >= 65_536
+                    else 128 if cache_tokens >= 16_384 else 256
+                )
+                if n_to_process > dense_cap:
+                    with mx.stream(self._stream):
+                        positions = _slice_vlm_extra(extra_kwargs, n_to_process).get(
+                            "position_ids"
+                        )
+                        spatial = not qwen4_text_mrope_broadcast(
+                            positions, n_to_process
+                        )
+                    # Spatial mRoPE uses a full Q x K mask even with tiled SDPA.
+                    if spatial:
+                        n_to_process = dense_cap
+                        gathered_core = _chunk_route(n_to_process, cache_tokens)
             try:
                 if not atomic_prefix:
                     span = n_to_process
@@ -5525,11 +5549,10 @@ class Scheduler:
         base_cap, cap, margin = self._prefill_abort_description()
         if cap <= 0:
             return n_tokens
+        # An image chunk or boundary tail can be narrower than the normal floor.
+        floor = max(1, minimum_tokens, min(n_tokens, self._prefill_min_chunk_tokens))
         # Try the full chunk first in speed mode; allow shrinking after reclaim.
-        if self._prefill_speed_priority:
-            min_chunk = n_tokens
-        else:
-            min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
+        min_chunk = n_tokens if self._prefill_speed_priority else floor
         current = self._current_usage_bytes()
         if (
             current
@@ -5544,7 +5567,7 @@ class Scheduler:
         current = Scheduler._reclaim_settled_headroom(self)
         if self._prefill_speed_priority:
             # Allow smaller chunks when the full chunk exceeds the safety cap.
-            min_chunk = max(1, self._prefill_min_chunk_tokens, minimum_tokens)
+            min_chunk = floor
         min_transient = self._admission_transient_bound(
             min_chunk, kv_len, gathered_core=gathered_core
         )
