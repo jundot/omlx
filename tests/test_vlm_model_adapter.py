@@ -797,6 +797,28 @@ class TestPerRequestMRoPEDecode:
         assert position_ids.shape == (1, 4)
         assert position_ids.tolist() == [[64, 65, 66, 67]]
 
+    def test_qwen4_text_steps_after_media_use_rank_two_positions(self, monkeypatch):
+        import mlx.core as mx
+
+        import omlx.models.vlm as vlm_module
+        from omlx.models.vlm import VLMModelAdapter
+
+        monkeypatch.setattr(vlm_module, "_step_text_positions_min_context", lambda: 32768)
+        vlm = self._make_qwen4_mrope_vlm_model()
+        adapter = VLMModelAdapter(vlm)
+        adapter.register_rope_delta(7, -13.0)
+        cache_layer = MagicMock()
+        cache_layer.offset = 65_536
+
+        adapter.set_step_rope_deltas(mx.array([-13.0]), uids=[7])
+        adapter(mx.zeros((1, 1), dtype=mx.int32), cache=[cache_layer])
+        assert vlm.language_model.call_args.kwargs["position_ids"].tolist() == [[65523]]
+
+        adapter(mx.zeros((1, 2), dtype=mx.int32), cache=[cache_layer])
+        assert vlm.language_model.call_args.kwargs["position_ids"].tolist() == [
+            [65523, 65524]
+        ]
+
     def test_qwen4_step_positions_stay_rank_three_without_text_proof(self, monkeypatch):
         """Unproven requests and batched steps keep the fail-closed (3, B, T) form."""
         import omlx.models.vlm as vlm_module

@@ -1371,6 +1371,56 @@ def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
     ).item()
 
 
+def test_qwen4_rank_two_steps_match_broadcast_mrope_after_media(monkeypatch):
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache, Qwen4ExpAttention
+
+    monkeypatch.setattr(qwen4_language, "_row_exact_verify_armed", lambda: True)
+    mx.random.seed(831)
+    config = _tiny_config()
+    attention = Qwen4ExpAttention(config.text_config)
+    hidden = mx.random.normal((1, 21, config.text_config.hidden_size))
+    prefix = mx.arange(18, dtype=mx.int32)[None]
+    media_positions = mx.stack([prefix, prefix // 2, prefix % 2])
+    fast_cache, reference_cache = QSAKVCache(), QSAKVCache()
+    for cache in (fast_cache, reference_cache):
+        attention(
+            hidden[:, :18], mask="causal", cache=cache, position_ids=media_positions
+        )
+
+    for span, position, verify, eligible in (
+        (slice(18, 19), [[18]], False, attention._gathered_text_decode_eligible),
+        (
+            slice(19, 21),
+            [[19, 20]],
+            True,
+            attention._row_exact_gathered_verify_eligible,
+        ),
+    ):
+        query = hidden[:, span]
+        text = mx.array(position, dtype=mx.int32)
+        broadcast = mx.broadcast_to(text[None], (3, 1, text.shape[-1]))
+        assert eligible(query, "causal", fast_cache, text, None, verify)
+        assert not eligible(query, "causal", reference_cache, broadcast, None, verify)
+        actual = attention(
+            query,
+            mask="causal",
+            cache=fast_cache,
+            position_ids=text,
+            target_verify=verify,
+        )
+        expected = attention(
+            query,
+            mask="causal",
+            cache=reference_cache,
+            position_ids=broadcast,
+            target_verify=verify,
+        )
+        assert mx.allclose(actual, expected, rtol=2e-5, atol=2e-5).item()
+        assert mx.array_equal(
+            fast_cache.index_position_ids, reference_cache.index_position_ids
+        ).item()
+
+
 def test_qwen4_gathered_qsa_fails_closed_for_multimodal_positions(monkeypatch):
     config = _tiny_config()
     import mlx_vlm.models.qwen4_exp.language as language
