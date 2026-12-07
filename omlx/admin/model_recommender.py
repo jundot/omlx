@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hardware-aware model recommendations for the admin downloader.
 
-Reads the oQ checkpoints published under one Hugging Face account, prices
-every build against this Mac's memory guard and Metal limit with the same
-rules the engine pool uses at load time, and groups the builds that load
-into the sections of the Recommended tab.
+Reads the oQ checkpoints published under the project's Hugging Face
+accounts, prices every build against this Mac's memory guard and Metal limit
+with the same rules the engine pool uses at load time, and groups the builds
+that load into the sections of the Recommended tab.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from huggingface_hub import HfApi, get_session, hf_hub_url
@@ -43,7 +44,9 @@ from .hf_downloader import (
 
 logger = logging.getLogger(__name__)
 
-RECOMMENDATION_AUTHOR = "Jundot"
+RECOMMENDATION_AUTHORS = ("mlx-community", "Jundot")
+# The project's own account; its families skip the shared-org download floor.
+_CURATED_AUTHOR = "Jundot"
 
 _BUILD_NAME = re.compile(
     r"^(?P<family>.+)-oQ(?P<level>\d+(?:\.\d+)?)e(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
@@ -60,12 +63,24 @@ _RETENTION = {
     6.0: 0.99,
     8.0: 1.00,
 }
-# Decision models served through /v1/systemone, not chat.
-_EXCLUDED_TAGS = frozenset({"systemone"})
+# Decision models (/v1/systemone), OCR extractors and uncensored merges are not chat defaults.
+_EXCLUDED_TAGS = frozenset({"systemone", "ocr", "uncensored", "abliterated", "heretic"})
 _CHAT_PIPELINES = frozenset(
     {None, "", "text-generation", "image-text-to-text", "any-to-any"}
 )
-_LIST_EXPAND = ["safetensors", "config", "tags", "downloads", "pipeline_tag", "sha"]
+# A shared-org family needs this many last-30-day downloads and an update
+# within _SHARED_MAX_AGE, so stray and abandoned uploads earn no slot.
+_MIN_SHARED_DOWNLOADS = 1000
+_SHARED_MAX_AGE = timedelta(days=90)
+_LIST_EXPAND = [
+    "safetensors",
+    "config",
+    "tags",
+    "downloads",
+    "pipeline_tag",
+    "sha",
+    "lastModified",
+]
 
 _BASE_LEVEL = 4.0
 _COMFY_CONTEXT = 32 * 1024
@@ -77,6 +92,7 @@ _SMARTER_GROUP_SIZE = 2
 _FASTER_MIN_RATIO = 1.3
 # Builds below this level are never promoted into the best-match row.
 _PROMOTE_MIN_LEVEL = 3.0
+
 
 # Allocator slack and runtime buffers that are not weights or KV.
 _RUNTIME_OVERHEAD_BYTES = 512 * 1024**2
@@ -819,27 +835,76 @@ def _assemble_family(
     )
 
 
-async def _fetch_families(author: str) -> tuple[list[Family], bool]:
-    """List the author's oQ builds and resolve each family. Returns (families, complete)."""
-    api, endpoint = _get_hf_api()
-    rows, _ = await asyncio.wait_for(
-        asyncio.to_thread(
-            _list_models_stale_token_fallback,
-            api,
-            {"author": author, "limit": 1000, "expand": _LIST_EXPAND},
-        ),
-        timeout=_HF_API_TIMEOUT,
+def _recommendable(rows: list[tuple[Any, tuple]], stale_before: datetime) -> bool:
+    """Curated families always; shared-org ones when popular and recently updated."""
+    if any(row.id.startswith(f"{_CURATED_AUTHOR}/") for row, _ in rows):
+        return True
+    downloads = sum(getattr(row, "downloads", 0) or 0 for row, _ in rows)
+    updated = [d for row, _ in rows if (d := getattr(row, "last_modified", None))]
+    return downloads >= _MIN_SHARED_DOWNLOADS and (
+        not updated or max(updated) >= stale_before
     )
+
+
+async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]:
+    """List the authors' oQ builds and resolve each family. Returns (families, complete)."""
+    api, endpoint = _get_hf_api()
+    listings = await asyncio.gather(
+        *(
+            asyncio.wait_for(
+                asyncio.to_thread(
+                    _list_models_stale_token_fallback,
+                    api,
+                    {
+                        "author": author,
+                        "search": "oQ",
+                        "sort": "downloads",
+                        "limit": 1000,
+                        "expand": _LIST_EXPAND,
+                    },
+                ),
+                timeout=_HF_API_TIMEOUT,
+            )
+            for author in authors
+        ),
+        return_exceptions=True,
+    )
+    rows: list[Any] = []
+    failed: list[BaseException] = []
+    for author, listing in zip(authors, listings):
+        if isinstance(listing, BaseException):
+            logger.warning("Could not list oQ builds from %s: %s", author, listing)
+            failed.append(listing)
+        else:
+            rows += listing[0]
+    if len(failed) == len(authors):
+        raise failed[0]
+    # Most downloaded first: it stands in for its family, wins a build both
+    # accounts publish, and has its size read first.
+    rows.sort(key=lambda row: -(getattr(row, "downloads", 0) or 0))
+
     groups: dict[str, list[tuple[Any, tuple]]] = {}
     for row in rows:
         parsed = parse_build_name(row.id)
         if parsed is None or parsed[1] not in _RETENTION:
             continue
-        if _EXCLUDED_TAGS & set(getattr(row, "tags", None) or ()):
+        # Empty or unfinished uploads list no weights or config.
+        if not getattr(row, "config", None) or not _safetensors_parameters(
+            getattr(row, "safetensors", None)
+        ):
+            continue
+        words = {t.lower() for t in getattr(row, "tags", None) or ()}
+        if _EXCLUDED_TAGS & (words | set(parsed[0].lower().split("-"))):
             continue
         if getattr(row, "pipeline_tag", None) not in _CHAT_PIPELINES:
             continue
         groups.setdefault(parsed[0], []).append((row, parsed))
+    stale_before = datetime.now(UTC) - _SHARED_MAX_AGE
+    groups = {
+        name: rows_
+        for name, rows_ in groups.items()
+        if _recommendable(rows_, stale_before)
+    }
 
     # Separate slots, so slow table reads do not hold back the family configs.
     config_slots = asyncio.Semaphore(_FAMILY_FETCH_CONCURRENCY)
@@ -899,7 +964,7 @@ async def _fetch_families(author: str) -> tuple[list[Family], bool]:
         asyncio.gather(*(resolve(groups[name]) for name in names)),
     )
     families = []
-    complete = True
+    complete = not failed
     for name, result in zip(names, resolved):
         if result is None:
             complete = False
@@ -916,7 +981,7 @@ async def _fetch_families(author: str) -> tuple[list[Family], bool]:
 
 
 async def load_families(
-    author: str = RECOMMENDATION_AUTHOR,
+    authors: tuple[str, ...] = RECOMMENDATION_AUTHORS,
 ) -> tuple[list[Family], float, bool]:
     """Cached families. Returns (families, fetched_at, stale)."""
     global _catalog
@@ -925,7 +990,7 @@ async def load_families(
         if _catalog is not None and now < _catalog[1]:
             return _catalog[2], _catalog[0], False
         try:
-            families, complete = await _fetch_families(author)
+            families, complete = await _fetch_families(authors)
         except Exception:
             if _catalog is not None:
                 logger.warning(
@@ -976,7 +1041,7 @@ async def recommendations(memory_settings: Any) -> dict:
             "scenarios": {key: _budget_dict(b) for key, b in scenarios.items()},
         },
         "sections": sections,
-        "author": RECOMMENDATION_AUTHOR,
+        "authors": list(RECOMMENDATION_AUTHORS),
         "fetched_at": fetched_at,
         "stale": stale,
     }
