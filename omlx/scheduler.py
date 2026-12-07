@@ -4467,7 +4467,9 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)) or type(
+                cache_obj
+            ).__name__ == "QSAKVCache":
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
                 if restored_prefix is not None:
                     prompt_cache[i] = _requantize_onto_restored_prefix(
