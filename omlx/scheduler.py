@@ -3798,8 +3798,6 @@ class Scheduler:
 
     def _load_generation_config_eos(self) -> set[int] | None:
         """Load EOS token IDs from generation_config.json if available."""
-        # Pad tokens demoted out of the EOS set end up here and are suppressed
-        # during sampling instead (see _drop_pad_token_from_eos).
         self._generation_config_pad_ids: set[int] = set()
         try:
             model_ref = getattr(self.tokenizer, "name_or_path", None) or getattr(
@@ -3835,23 +3833,14 @@ class Scheduler:
             return None
 
     def _drop_pad_token_from_eos(self, eos_ids: set[int], model_ref: str) -> set[int]:
-        """Remove pad tokens that generation_config also lists as EOS.
-
-        Qwen4 lists ``<|endoftext|>`` in ``generation_config.eos_token_id`` even
-        though the tokenizer declares ``<|im_end|>`` as EOS and ``<|endoftext|>``
-        as PAD. Stopping on the pad token truncates long reasoning mid-thought
-        (#6141), so it is demoted to a suppress token: it is never sampled and
-        never ends a turn. Only tokens that are not the tokenizer's own
-        ``eos_token_id`` are demoted, so base models that legitimately stop on
-        the pad id keep their stop set.
-        """
+        # Qwen4's generation_config lists its pad token (<|endoftext|>) in
+        # eos_token_id, which ends long reasoning turns mid-thought (#6141).
         pad_ids = set(load_generation_config_token_ids(model_ref, "pad_token_id") or ())
         tokenizer_pad = getattr(self.tokenizer, "pad_token_id", None)
         if isinstance(tokenizer_pad, int):
             pad_ids.add(tokenizer_pad)
         tokenizer_eos = getattr(self.tokenizer, "eos_token_id", None)
         if isinstance(tokenizer_eos, int):
-            # eos == pad: the pad token is the model's real stop token.
             pad_ids.discard(tokenizer_eos)
         dropped = eos_ids & pad_ids
         if not dropped:
@@ -3880,9 +3869,7 @@ class Scheduler:
                 return set()
 
             configured = load_generation_config_token_ids(model_ref, "suppress_tokens")
-            result = set(configured or ()) | set(
-                getattr(self, "_generation_config_pad_ids", set())
-            )
+            result = set(configured or ()) | self._generation_config_pad_ids
             if not result:
                 return set()
             logger.info(
@@ -3937,9 +3924,7 @@ class Scheduler:
 
         # Read additional EOS tokens from generation_config.json.
         # Some models (e.g. GLM-4.6V) define multiple EOS tokens there
-        # that are not reflected in tokenizer.eos_token_id. Pad tokens that
-        # generation_config also lists as EOS were already demoted out of this
-        # set (and into the suppress set) by _drop_pad_token_from_eos (#6141).
+        # that are not reflected in tokenizer.eos_token_id.
         if self._generation_config_eos is not None:
             stop_tokens.update(self._generation_config_eos)
 
