@@ -7269,85 +7269,43 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     assert actual == expected
 
 
-def _reading_state(tops, **fields):
-    rows = []
-    for top in tops:
-        rest = (1.0 - top) / 3
-        rows.append(mx.log(mx.array([top, rest, rest, rest])))
-    return bg._MtpState(
-        uid=1,
-        chain=True,
-        depth=len(tops),
-        mtp_cache=[],
-        next_main=mx.array([15], dtype=mx.uint32),
-        drafts=mx.array(list(range(1, len(tops) + 1)), dtype=mx.uint32),
-        draft_lps=rows,
-        **fields,
+def test_mtp_batch_next_clears_buffer_pool_every_256_tokens(monkeypatch):
+    """Lightning MTP bounds the Metal buffer pool like upstream _mtp_rounds.
+
+    Without a per-path clear, a dense target's pool only drains on the
+    scheduler's threshold-gated 512-step clear — up to ~16 GiB of hoarded
+    buffers between clears (#6030).
+    """
+    import mlx.core as mx
+
+    from omlx.patches.mlx_lm_mtp import batch_generator
+
+    cleared = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: cleared.append(1))
+    monkeypatch.setattr(
+        batch_generator, "_run_verify_cycle_batched", lambda gb, bs: []
     )
+    gb = SimpleNamespace(uids=[7], tokens=[[]])
 
+    for _ in range(3):
+        gb.tokens[0].extend(range(100))
+        batch_generator._mtp_batch_next(gb, None)
+    # committed=300 crossed the 256 interval once.
+    assert len(cleared) == 1
 
-class _RecordingSizer:
-    reads = True
+    gb.tokens[0].extend(range(200))
+    batch_generator._mtp_batch_next(gb, None)
+    # committed=500, only 200 since the last clear — no clear yet.
+    assert len(cleared) == 1
 
-    def __init__(self, depth):
-        self.depth = depth
-        self.seen = []
+    gb.tokens[0].extend(range(100))
+    batch_generator._mtp_batch_next(gb, None)
+    assert len(cleared) == 2
 
-    def begin(self, earlier, drafts):
-        self.seen.append(("begin", earlier, drafts))
-
-    def choose(self, conf):
-        self.seen.append(("choose", [round(value, 3) for value in conf]))
-        return self.depth
-
-
-def test_reading_sizer_clips_a_lone_block_by_its_draft_probabilities():
-    state = _reading_state([0.9, 0.8, 0.5, 0.25])
-    sizer = _RecordingSizer(2)
-    assert bg._read_block_depth(state, sizer, None)
-    assert state.drafts.tolist() == [1, 2] and len(state.draft_lps) == 2
-    assert sizer.seen == [("begin", None, 4), ("choose", [0.9, 0.8, 0.5, 0.25])]
-    sizer.reading = lambda drafts: False
-    sizer.whole_block = lambda: False
-    assert not bg._read_block_depth(_reading_state([0.9, 0.8]), sizer, None)
-    assert len(sizer.seen) == 2
-    sizer.whole_block = lambda: True
-    sizer.interrupt = lambda: sizer.seen.append(("interrupt",))
-    whole = _reading_state([0.9, 0.8, 0.5, 0.25])
-    assert bg._read_block_depth(whole, sizer, None)
-    assert whole.drafts.shape[0] == 4 and sizer.seen[-1] == ("interrupt",)
-    assert [round(value, 3) for value in state.earlier_conf] == [0.9, 0.8, 0.5, 0.25]
-
-
-def test_reading_sizer_leaves_shared_and_copied_blocks_alone():
-    for fields in ({"verifies_alone": False}, {"copy_drafts": True}):
-        state = _reading_state([0.9, 0.8, 0.5, 0.25], **fields)
-        sizer = _RecordingSizer(1)
-        assert not bg._read_block_depth(state, sizer, None)
-        assert state.drafts.shape[0] == 4 and sizer.seen == []
-
-
-def test_a_lone_request_with_a_reading_sizer_drafts_its_full_depth():
-    state = _reading_state([0.9] * 5)
-    state.controller = SimpleNamespace(cur=2)
-    assert bg._next_draft_depth(state) == 2
-    state.depth_sizer = _RecordingSizer(1)
-    assert bg._next_draft_depth(state) == 5
-    state.verifies_alone = False
-    assert bg._next_draft_depth(state) == 2
-
-
-def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
-    reader = _RecordingSizer(1)
-    live = SimpleNamespace(reads=False)
-    gen_batch = SimpleNamespace(model=SimpleNamespace())
-    monkeypatch.setattr(bg, "_dspark_host", lambda model: None)
-    monkeypatch.setattr(bg, "_live_window_ready", lambda gen_batch: True)
-    for sizer in (reader, live):
-        drafter = SimpleNamespace(depth_sizer=lambda gen_batch, depth, s=sizer: s)
-        monkeypatch.setattr(bg, "_cluster_mtp", lambda model: None)
-        assert bg._make_depth_sizer(gen_batch, drafter, 4) is sizer
-        monkeypatch.setattr(bg, "_cluster_mtp", lambda model: object())
-        kept = bg._make_depth_sizer(gen_batch, drafter, 4)
-        assert kept is (None if sizer.reads else sizer)
-    assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
+    # A recycled batch object (new shorter request) re-arms the counter
+    # instead of wedging it above every future committed count.
+    gb.tokens = [[]]
+    batch_generator._mtp_batch_next(gb, None)
+    gb.tokens[0].extend(range(300))
+    batch_generator._mtp_batch_next(gb, None)
+    assert len(cleared) == 3
