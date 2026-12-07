@@ -114,7 +114,7 @@ dependencies = [
     # by their pre-load patches.
     "mlx-vlm @ git+https://github.com/Neywa-Labs/mlx-vlm@36494b42c7676081aa3c14878b3175b90c2fedf4",
     # mlx-vlm requires mlx-audio>=0.6.2 in the shared runtime.
-    "mlx-audio @ git+https://github.com/Neywa-Labs/mlx-audio@1157775c1999654b1ebde41ed03d88108e23f88b",
+    "mlx-audio @ git+https://github.com/Neywa-Labs/mlx-audio@602f00a469c025b8f48d6d95565f593aa49e12b6",
     "Pillow>=9.0.0",
     "markitdown[pdf,docx,pptx]==0.1.9",
     # lxml: 6.2.0 stops passing nsmap to BeautifulSoup's parser target, so markitdown fails on every DOCX
@@ -148,8 +148,8 @@ modelscope = [
     "modelscope>=1.28.0",
 ]
 audio = [
-    # mlx-audio from commit (1157775, v0.6.5) with tts/stt/sts extras
-    "mlx-audio[tts,stt,sts] @ git+https://github.com/Neywa-Labs/mlx-audio@1157775c1999654b1ebde41ed03d88108e23f88b",
+    # mlx-audio from commit (602f00a, v0.6.10) with tts/stt/sts extras
+    "mlx-audio[tts,stt,sts] @ git+https://github.com/Neywa-Labs/mlx-audio@602f00a469c025b8f48d6d95565f593aa49e12b6",
     # Keep dependencies for existing audio models removed from upstream extras.
     "cn2an>=0.5.24",
     "espeakng-loader>=0.2.4",
