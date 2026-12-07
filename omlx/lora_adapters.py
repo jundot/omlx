@@ -457,7 +457,7 @@ def _target(layer: nn.Module, name: str) -> nn.Module:
     module = dict(layer.named_modules()).get(name)
     if module is None:
         raise AdapterError(f"the model has no projection {name}")
-    if isinstance(module, LoRALinear):
+    if isinstance(module, (LoRALinear, MultiLoRALinear)):
         raise AdapterError(f"{name} already has an adapter")
     if "Switch" in type(module).__name__ or name.rsplit(".", 1)[-1] in _MOE_PROJECTIONS:
         raise AdapterError(f"{name} is a MoE router or expert, which is not supported")
@@ -663,3 +663,19 @@ def apply_adapter_set(model: nn.Module, adapters: dict[str, str | Path]) -> int:
     mx.eval([p for entry in targets.values() for p in entry["pairs"].values()])
     mx.eval([p for entry in segments.values() for p in entry["pairs"].values()])
     return wrapped
+
+
+def set_adapter(model: nn.Module, name: str | None) -> int:
+    """Point every multi-adapter wrapper in the model at one adapter name.
+
+    Returns how many wrappers were switched. ``None`` selects the plain
+    unadapted base; a name missing from any wrapper is an error.
+    """
+    switched = 0
+    for _, module in model.named_modules():
+        if isinstance(module, (MultiLoRALinear, MultiInklingLoRASegment)):
+            if name is not None and name not in module.adapters:
+                raise AdapterError(f"no adapter named {name!r} in this model")
+            module.active = name
+            switched += 1
+    return switched

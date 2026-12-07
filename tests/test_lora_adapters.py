@@ -16,6 +16,7 @@ from omlx.lora_adapters import (  # noqa: E402
     apply_adapter,
     apply_adapter_set,
     compatibility_problem,
+    set_adapter,
 )
 from omlx.patches.inkling2.model import Inkling2Attention, TextArgs  # noqa: E402
 
@@ -175,6 +176,33 @@ def test_apply_adapter_set_refuses_atomically(tmp_path):
     with pytest.raises(AdapterError):
         apply_adapter_set(model, {"good": pa, "bad": bad})
     assert isinstance(model.layers[1].self_attn.q_proj, nn.Linear)  # untouched
+
+
+def test_set_adapter_switches_every_wrapper(tmp_path):
+    all_targets = _factors()
+    mx.random.seed(2)
+    q_only = {
+        "layers.1.self_attn.q_proj": (
+            mx.random.normal((RANK, DIMS)) * 0.1,
+            mx.random.normal((DIMS, RANK)) * 0.1,
+        )
+    }
+    pa = _write(tmp_path / "one", "peft", all_targets, alpha_pattern={"down_proj": 4})
+    pb = _write(tmp_path / "two", "peft", q_only)
+    model = _Model()
+    apply_adapter_set(model, {"one": pa, "two": pb})
+    x = mx.random.normal((1, DIMS)).astype(mx.bfloat16)
+
+    q = model.layers[1].self_attn.q_proj
+    # The single-adapter down_proj has no switch knob; the set does.
+    assert set_adapter(model, "two") == 1
+    assert q.active == "two"
+    assert set_adapter(model, "one") == 1
+    assert q.active == "one"
+    assert set_adapter(model, None) == 1
+    assert q.active is None
+    with pytest.raises(AdapterError):
+        set_adapter(model, "nope")
 
 
 @pytest.mark.parametrize("fmt", ["peft", "mlx"])
