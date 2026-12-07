@@ -169,6 +169,7 @@ class CheckpointExpertStore:
                 copies = self._copies[shard] = ShardCopies(self.router, fd)
                 for mirror in mirrors:
                     copies.fds.append(os.open(Path(mirror) / shard.name, os.O_RDONLY))
+            _widen_io_pool(1 + len(mirrors))
 
     def __del__(self):
         mirrored = [fd for copies in self._copies.values() for fd in copies.fds[1:]]
@@ -280,13 +281,17 @@ class _GLUStoreView:
 # One reader pool for the whole process. A miss is IO, not compute: the
 # useful width is the storage queue depth, so it is wider than the core
 # count. ``_IO_WORKERS`` <= 1 keeps the serial path and creates no threads.
-# At most 4 x workers experts' payloads are in flight, which is what bounds
-# the extra host memory the pipeline holds.
+# ``_IO_WORKERS`` is one disk's worth of readers; with mirrors the pool gets
+# that many per copy, so every disk has a full queue at once instead of the
+# copies sharing one disk's depth. At most 4 x ``_IO_WORKERS`` experts'
+# payloads are in flight whatever the copy count, which is what bounds the
+# extra host memory the pipeline holds.
 _IO_WORKERS = 12
 _IO_LOCK = threading.Lock()
 _IO_POOL: ThreadPoolExecutor | None = None
 _IO_BATCH = 0
 _IO_CONFIGURED = False
+_IO_COPIES = 1
 
 
 def _io_pool() -> ThreadPoolExecutor | None:
@@ -299,9 +304,25 @@ def _io_pool() -> ThreadPoolExecutor | None:
             if workers > 1:
                 _IO_BATCH = 4 * workers
                 _IO_POOL = ThreadPoolExecutor(
-                    max_workers=workers, thread_name_prefix="omlx-moe-io"
+                    max_workers=workers * _IO_COPIES, thread_name_prefix="omlx-moe-io"
                 )
         return _IO_POOL
+
+
+def _widen_io_pool(copies: int) -> None:
+    """Give the pool ``_IO_WORKERS`` readers per copy of the widest store.
+
+    A pool built for fewer copies is replaced. The old pool is shut down
+    without waiting: reads already submitted to it still run to completion.
+    """
+    global _IO_POOL, _IO_CONFIGURED, _IO_COPIES
+    with _IO_LOCK:
+        if copies <= _IO_COPIES:
+            return
+        _IO_COPIES = copies
+        old, _IO_POOL, _IO_CONFIGURED = _IO_POOL, None, False
+    if old is not None:
+        old.shutdown(wait=False)
 
 
 def _io_batch() -> int:
@@ -312,9 +333,10 @@ def _io_batch() -> int:
 
 def _shutdown_io_pool() -> None:
     """Drop the pool; the next fetch rebuilds it from ``_IO_WORKERS`` (tests)."""
-    global _IO_POOL, _IO_BATCH, _IO_CONFIGURED
+    global _IO_POOL, _IO_BATCH, _IO_CONFIGURED, _IO_COPIES
     with _IO_LOCK:
         pool, _IO_POOL, _IO_BATCH, _IO_CONFIGURED = _IO_POOL, None, 0, False
+        _IO_COPIES = 1
     if pool is not None:
         pool.shutdown(wait=True)
 
