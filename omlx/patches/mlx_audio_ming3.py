@@ -383,7 +383,7 @@ class _TinyFlowState:
                 if two_branches:
                     prediction, unconditional = mx.split(out, 2, axis=0)
                     guidance = cfg.astype(prediction.dtype)
-                    prediction = prediction + (prediction - unconditional) * guidance
+                    prediction = unconditional + guidance * (prediction - unconditional)
                 else:
                     prediction = out
                 state = state + dts[i] * prediction.astype(mx.float32)
@@ -421,7 +421,10 @@ def _tiny_flow_sample(
     if flow_state is None:
         flow_state = _TinyFlowState(self)
         setattr(self, _STATE_ATTR, flow_state)
-    dtype = self.cfm.model.x_embedder.weight.dtype
+    embedder = self.cfm.model.x_embedder
+    dtype = getattr(embedder, "scales", embedder.weight).dtype
+    if not mx.issubdtype(dtype, mx.floating):
+        dtype = embedder.bias.dtype
     fn = flow_state.sampler(cfg, steps, dtype)
     shift = mx.array(sigma * math.sqrt(temperature), dtype=mx.float32)
     return fn(hidden, history, state, noises, shift, mx.array(cfg, dtype=mx.float32))
