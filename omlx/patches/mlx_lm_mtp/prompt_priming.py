@@ -376,16 +376,17 @@ def _cache_at_offset(cache: List[Any], target: int) -> Optional[List[Any]]:
 
 
 def _head_cache_arrays(cache: list[Any]) -> list[Any]:
-    # QSA heads keep indexer keys and positions beside K/V. Any array left lazy
-    # chains every fold of the prompt into the first decode step.
+    # QSA heads keep indexer keys and positions beside K/V, and quantized K/V
+    # are tuples. Any array left lazy chains every fold of the prompt into the
+    # first decode step.
     import mlx.core as mx
 
-    return [
-        value
-        for entry in _flat_cache_entries(cache)
-        for value in vars(entry).values()
-        if isinstance(value, mx.array)
-    ]
+    arrays = []
+    for entry in _flat_cache_entries(cache):
+        for value in vars(entry).values():
+            members = value if isinstance(value, tuple) else (value,)
+            arrays.extend(x for x in members if isinstance(x, mx.array))
+    return arrays
 
 
 def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:

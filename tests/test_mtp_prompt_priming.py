@@ -380,6 +380,17 @@ def test_prefill_priming_frees_each_chunk_hidden_of_an_indexed_head():
     assert mx.get_active_memory() - base < held + 2 * chunk * width * 4
 
 
+def test_head_cache_arrays_include_quantized_tuple_members():
+    """Quantized K/V are (packed, scales, biases) tuples, evaluated like arrays."""
+    quantized = SimpleNamespace(
+        keys=(mx.zeros((2,)), mx.zeros((1,)), mx.zeros((1,))),
+        values=(mx.ones((2,)), mx.ones((1,)), mx.ones((1,))),
+        offset=2,
+    )
+    expected = {id(x) for x in (*quantized.keys, *quantized.values)}
+    assert {id(x) for x in prompt_priming._head_cache_arrays([quantized])} == expected
+
+
 @pytest.fixture(autouse=True)
 def _apply_patch():
     try:
