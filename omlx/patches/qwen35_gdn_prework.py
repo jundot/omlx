@@ -84,6 +84,7 @@ _QWEN4_BATCH_ROW_EXACT_ROWS = 3
 # keeping m of S rows reruns the fused step on the first m rows.
 _QWEN4_VERIFY_DEFERRED_STATES = True
 _QWEN4_VERIFY_STEP_KERNELS: dict = {}
+_QWEN4_VERIFY_STATE_AFTER_KERNEL = None
 _QWEN4_VERIFY_ENGAGED_LOGGED = False
 # The fused verify's norm-gate stage runs step t on simdgroup t of its
 # head_v_dim // 8 = 16 simdgroups, so a window holds at most 16 rows.
@@ -574,38 +575,8 @@ _QWEN4_DECODE_STEP_SOURCE = """
 # Every value takes the t-th serial decode step's arithmetic in the same
 # order; only where the intermediates live and which simdgroup computes a
 # (step, q/k/v) pair change.
-_QWEN4_VERIFY_STEP_SOURCE = """
-    const uint lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint hv = threadgroup_position_in_grid.z;
-    const uint hk = hv / uint(HV / HK);
-    constexpr uint simdgroups = uint(DV) / 8;
-    constexpr uint z_off = uint(C);
-    constexpr uint b_off = z_off + uint(HV) * uint(DV);
-    constexpr uint a_off = b_off + uint(HV);
-    constexpr uint P = a_off + uint(HV);
-    threadgroup T tq[S * DK];
-    threadgroup T tk[S * DK];
-    threadgroup T tv[S * DV];
-    threadgroup T ty[S * DV];
-    threadgroup float tg_g[S];
-    threadgroup T tg_beta[S];
-
-    constexpr int lanes_per_row = 4;
-    constexpr int rows_per_simdgroup = 32 / lanes_per_row;
-    constexpr int values_per_lane = DK / lanes_per_row;
-    constexpr int partials_per_lane = values_per_lane / 4;
-    const int lane_in_row = int(lane) & (lanes_per_row - 1);
-    const int dv_idx = int(sg) * rows_per_simdgroup + int(lane) / lanes_per_row;
-    const int state_offset =
-        (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
-
-    float state[values_per_lane];
-    for (int i = 0; i < values_per_lane; ++i) {
-      state[i] = static_cast<float>(state_in[state_offset + i]);
-    }
-
-    for (uint task = sg; task < 3 * uint(S); task += simdgroups) {
+_QWEN4_VERIFY_PREWORK_BODY = """
+    for (uint task = sg; task < 3 * __PREWORK_STEPS__; task += simdgroups) {
         const uint t = task / 3;
         const bool is_q = task % 3 == 0;
         const bool is_k = task % 3 == 1;
@@ -634,18 +605,7 @@ _QWEN4_VERIFY_STEP_SOURCE = """
             activated[i] = act;
             const T sqv = T(float(act) * float(act));
             l2acc = T(float(l2acc) + float(sqv));
-            if (write_conv) {
-                window[(3 + t) * uint(C) + channel] = x_t;
-                if (t == 0) {
-                    for (uint row = 0; row < 3; ++row) {
-                        window[row * uint(C) + channel] = conv_state[row * uint(C) + channel];
-                        const uint src = uint(S) + row;
-                        conv_out[row * uint(C) + channel] = src < 3
-                            ? conv_state[src * uint(C) + channel]
-                            : proj[(src - 3) * P + channel];
-                    }
-                }
-            }
+__CONV_WRITE__
         }
 
         if (is_q || is_k) {
@@ -666,7 +626,7 @@ _QWEN4_VERIFY_STEP_SOURCE = """
             }
         }
     }
-    if (sg == simdgroups - 1 && lane < uint(S)) {
+    if (sg == simdgroups - 1 && lane < __PREWORK_STEPS__) {
         const uint t = lane;
         const uint head = hv;
         const T bv = proj[t * P + b_off + head];
@@ -681,7 +641,7 @@ _QWEN4_VERIFY_STEP_SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint t = 0; t < uint(S); ++t) {
+    for (uint t = 0; t < __PREWORK_STEPS__; ++t) {
         float gt = static_cast<float>(tg_g[t]);
         const threadgroup T* q_ = tq + t * DK + lane_in_row * values_per_lane;
         const threadgroup T* k_ = tk + t * DK + lane_in_row * values_per_lane;
@@ -715,19 +675,91 @@ _QWEN4_VERIFY_STEP_SOURCE = """
           }
           part[pb] = acc;
         }
-        float row_out =
+__ROW_OUT__
+__STATES__
+    }
+    for (int i = 0; i < values_per_lane; ++i) {
+      state_out[state_offset + i] = static_cast<float>(state[i]);
+    }
+"""
+
+_QWEN4_VERIFY_CONV_WRITE = """            if (write_conv) {
+                window[(3 + t) * uint(C) + channel] = x_t;
+                if (t == 0) {
+                    for (uint row = 0; row < 3; ++row) {
+                        window[row * uint(C) + channel] = conv_state[row * uint(C) + channel];
+                        const uint src = uint(S) + row;
+                        conv_out[row * uint(C) + channel] = src < 3
+                            ? conv_state[src * uint(C) + channel]
+                            : proj[(src - 3) * P + channel];
+                    }
+                }
+            }"""
+
+_QWEN4_VERIFY_ROW_OUT = """        float row_out =
             ((part[0] + part[1]) + (part[2] + part[3])) +
             ((part[4] + part[5]) + (part[6] + part[7]));
         row_out += simd_shuffle_xor(row_out, 1);
         row_out += simd_shuffle_xor(row_out, 2);
         if (lane_in_row == 0) {
           ty[t * DV + dv_idx] = static_cast<T>(row_out);
-        }
-__STATES__
-    }
+        }"""
+
+# The state after step t < S - 1, [B, S - 1, HV, DV, DK] (S > 1 only).
+_QWEN4_VERIFY_STATES_WRITE = """        if (t + 1 < uint(S)) {
+          auto t_state = states + (b * uint(S - 1) + t) * uint(HV * DV * DK) + head_state_offset;
+          for (int i = 0; i < values_per_lane; ++i) {
+            t_state[i] = static_cast<float>(state[i]);
+          }
+        }"""
+
+_QWEN4_VERIFY_PREAMBLE = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint b = threadgroup_position_in_grid.z / uint(HV);
+    const uint hv = threadgroup_position_in_grid.z % uint(HV);
+    const uint hk = hv / uint(HV / HK);
+    constexpr uint simdgroups = uint(DV) / 8;
+    constexpr uint z_off = uint(C);
+    constexpr uint b_off = z_off + uint(HV) * uint(DV);
+    constexpr uint a_off = b_off + uint(HV);
+    constexpr uint P = a_off + uint(HV);
+    proj += b * uint(S) * P;
+    conv_state += b * 3 * uint(C);
+    threadgroup T tq[S * DK];
+    threadgroup T tk[S * DK];
+    threadgroup T tv[S * DV];
+    threadgroup float tg_g[S];
+    threadgroup T tg_beta[S];
+
+    constexpr int lanes_per_row = 4;
+    constexpr int rows_per_simdgroup = 32 / lanes_per_row;
+    constexpr int values_per_lane = DK / lanes_per_row;
+    constexpr int partials_per_lane = values_per_lane / 4;
+    const int lane_in_row = int(lane) & (lanes_per_row - 1);
+    const int dv_idx = int(sg) * rows_per_simdgroup + int(lane) / lanes_per_row;
+    const uint head_state_offset =
+        uint((int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane);
+    const uint state_offset = b * uint(HV * DV * DK) + head_state_offset;
+"""
+
+_QWEN4_VERIFY_STEP_SOURCE = (
+    _QWEN4_VERIFY_PREAMBLE
+    + """
+    conv_out += b * 3 * uint(C);
+    window += b * (3 + uint(S)) * uint(C);
+    out += b * uint(S) * uint(HV) * uint(DV);
+    threadgroup T ty[S * DV];
+
+    float state[values_per_lane];
     for (int i = 0; i < values_per_lane; ++i) {
-      state_out[state_offset + i] = static_cast<float>(state[i]);
+      state[i] = static_cast<float>(state_in[state_offset + i]);
     }
+"""
+    + _QWEN4_VERIFY_PREWORK_BODY.replace("__PREWORK_STEPS__", "uint(S)")
+    .replace("__CONV_WRITE__", _QWEN4_VERIFY_CONV_WRITE)
+    .replace("__ROW_OUT__", _QWEN4_VERIFY_ROW_OUT)
+    + """
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg < uint(S)) {
@@ -751,16 +783,35 @@ __STATES__
         }
     }
 """
+)
 
-# The state after step t < S - 1, [1, S - 1, HV, DV, DK] (S > 1 only).
-_QWEN4_VERIFY_STATES_WRITE = """
-        if (t + 1 < uint(S)) {
-          auto t_state = states + int(t) * (HV * DV * DK) + state_offset;
-          for (int i = 0; i < values_per_lane; ++i) {
-            t_state[i] = static_cast<float>(state[i]);
-          }
-        }
+_QWEN4_VERIFY_STATE_AFTER_SOURCE = (
+    _QWEN4_VERIFY_PREAMBLE
+    + """
+    const uint keep = uint(clamp(keeps[b], 0, S));
+    if (keep == 0) {
+      for (int i = 0; i < values_per_lane; ++i) {
+        state_out[state_offset + i] = state_in[state_offset + i];
+      }
+      return;
+    }
+    if (keep == uint(S)) {
+      for (int i = 0; i < values_per_lane; ++i) {
+        state_out[state_offset + i] = state_final[state_offset + i];
+      }
+      return;
+    }
+
+    float state[values_per_lane];
+    for (int i = 0; i < values_per_lane; ++i) {
+      state[i] = static_cast<float>(state_in[state_offset + i]);
+    }
 """
+    + _QWEN4_VERIFY_PREWORK_BODY.replace("__PREWORK_STEPS__", "keep")
+    .replace("__CONV_WRITE__", "")
+    .replace("__ROW_OUT__", "")
+    .replace("__STATES__", "")
+)
 
 
 def _kernel():
@@ -1257,7 +1308,9 @@ def _qwen4_verify_step_kernel(states: bool):
 
 
 @functools.cache
-def _qwen4_verify_step_launch(steps, dtype, state_dtype, c_dim, hk, hv, dk, dv, history=True):
+def _qwen4_verify_step_launch(
+    batch, steps, dtype, state_dtype, c_dim, hk, hv, dk, dv, history=True
+):
     """Launch parameters of ``qwen4_verify_step_fused`` for one block shape."""
     history = history and steps > 1
     rows = dv // 8
@@ -1271,15 +1324,38 @@ def _qwen4_verify_step_launch(steps, dtype, state_dtype, c_dim, hk, hv, dk, dv, 
             ("C", c_dim),
             ("S", steps),
         ],
-        "grid": (32, rows, hv),
+        "grid": (32, rows, hv * batch),
         "threadgroup": (32, rows, 1),
-        "output_shapes": [(1, 3, c_dim), (1, 3 + steps, c_dim), (1, hv, dv, dk)]
-        + ([(1, steps - 1, hv, dv, dk)] if history else [])
-        + [(1, steps, hv * dv)],
+        "output_shapes": [(batch, 3, c_dim), (batch, 3 + steps, c_dim), (batch, hv, dv, dk)]
+        + ([(batch, steps - 1, hv, dv, dk)] if history else [])
+        + [(batch, steps, hv * dv)],
         "output_dtypes": [dtype, dtype, state_dtype]
         + ([state_dtype] if history else [])
         + [dtype],
     }
+
+
+def _qwen4_verify_state_after_kernel():
+    global _QWEN4_VERIFY_STATE_AFTER_KERNEL
+    if _QWEN4_VERIFY_STATE_AFTER_KERNEL is None:
+        _QWEN4_VERIFY_STATE_AFTER_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_gdn_verify_state_after",
+            input_names=[
+                "proj",
+                "conv_state",
+                "conv_w",
+                "q_scale",
+                "A_log",
+                "dt_bias",
+                "state_in",
+                "state_final",
+                "keeps",
+            ],
+            output_names=["state_out"],
+            header=_QWEN4_DECODE_HEADER,
+            source=_QWEN4_VERIFY_STATE_AFTER_SOURCE,
+        )
+    return _QWEN4_VERIFY_STATE_AFTER_KERNEL
 
 
 def qwen4_verify_step_fused(
@@ -1287,18 +1363,19 @@ def qwen4_verify_step_fused(
     history=True,
 ):
     """``S = proj.shape[1]`` decode steps from (conv_state, state) in one launch
-    (B = 1, dk = dv = 128, a 4-tap convolution: conv_state [1, 3, C]).
+    for ``B = proj.shape[0]`` batch rows (dk = dv = 128, a 4-tap convolution:
+    conv_state [B, 3, C]).
 
-    Row t of ``proj`` is the stacked in-projection [qkv | z | b | a] of step t.
-    Returns (next conv state, rollback window [1, 3 + S, C] = [conv_state; qkv
-    rows], the states after steps 0..S-2 [1, S-1, hv, dv, dk] or None at S = 1
-    or without ``history``, the state after step S-1, gated output [1, S,
-    hv*dv]); step t's values are bit-identical to the (t+1)-th of S chained
-    ``qwen4_decode_step_fused`` calls.
+    Row t of ``proj[b]`` is the stacked in-projection [qkv | z | b | a] of step t.
+    Returns (next conv state [B, 3, C], rollback window [B, 3 + S, C] =
+    [conv_state; qkv rows], the states after steps 0..S-2 [B, S-1, hv, dv, dk] or
+    None at S = 1 or without ``history``, the state after step S-1 [B, hv, dv, dk],
+    gated output [B, S, hv*dv]); row b step t's values are bit-identical to the
+    (t+1)-th of S chained ``qwen4_decode_step_fused`` calls.
     """
-    steps = proj.shape[1]
+    batch, steps = proj.shape[0], proj.shape[1]
     kernel, launch = _qwen4_verify_step_launch(
-        steps, proj.dtype, state.dtype, conv_state.shape[-1], hk, hv, dk, dv, history
+        batch, steps, proj.dtype, state.dtype, conv_state.shape[-1], hk, hv, dk, dv, history
     )
     outputs = kernel(
         inputs=[proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
@@ -1309,6 +1386,31 @@ def qwen4_verify_step_fused(
         return conv_out, window, states, state_out, out
     conv_out, window, state_out, out = outputs
     return conv_out, window, None, state_out, out
+
+
+def qwen4_verify_state_after_batch(
+    proj, conv_state, conv_w, q_scale, a_log, dt_bias, state_in, state_final, keeps,
+    hk, hv, dk, dv,
+):
+    """Recompute per-row recurrent state after ``keeps[b]`` steps of a Qwen4 verify block."""
+    batch, steps = proj.shape[0], proj.shape[1]
+    rows = dv // 8
+    return _qwen4_verify_state_after_kernel()(
+        inputs=[proj, conv_state, conv_w, q_scale, a_log, dt_bias, state_in, state_final, keeps],
+        template=[
+            ("T", proj.dtype),
+            ("HK", hk),
+            ("HV", hv),
+            ("DK", dk),
+            ("DV", dv),
+            ("C", conv_state.shape[-1]),
+            ("S", steps),
+        ],
+        grid=(32, rows, hv * batch),
+        threadgroup=(32, rows, 1),
+        output_shapes=[(batch, hv, dv, dk)],
+        output_dtypes=[state_in.dtype],
+    )[0]
 
 
 _ALLOWED_BITS = frozenset({2, 3, 4, 5, 6, 8})
@@ -1691,8 +1793,14 @@ def _build_qwen4_verify_plan(module):
         dense_fused = _one_row_fused_dense_projections(projections, dtype)
         if dense_fused is None or type(out) is not nn.Linear:
             return None
+        dense_w_t = dense_fused[0].swapaxes(-1, -2)
         in_rows = _dense_verify_proj(dense_fused[0])
         out_rows = _dense_verify_proj(out.weight)
+
+        def in_batch(x, w_t=dense_w_t):
+            return mx.matmul(x, w_t)
+
+        out_batch = out
     else:
         if not isinstance(out, nn.QuantizedLinear):
             return None
@@ -1723,6 +1831,21 @@ def _build_qwen4_verify_plan(module):
         )
         if in_rows is None or out_rows is None:
             return None
+
+        def in_batch(
+            x,
+            w=weights,
+            sc=scales,
+            bi=biases,
+            gs=group_size,
+            b=bits,
+            m=mode,
+        ):
+            return mx.quantized_matmul(
+                x, w, scales=sc, biases=bi, transpose=True, group_size=gs, bits=b, mode=m
+            )
+
+        out_batch = out
     return (
         in_rows,
         out_rows,
@@ -1736,6 +1859,8 @@ def _build_qwen4_verify_plan(module):
         module.num_v_heads,
         module.head_k_dim,
         module.head_v_dim,
+        in_batch,
+        out_batch,
     )
 
 
@@ -1747,22 +1872,23 @@ def _qwen4_verify_plan(module):
 
 
 def _qwen4_verify_state_eligible(module, inputs, cache, dtype) -> bool:
-    """B1 ``dtype`` rows against a canonical conv and recurrent state."""
+    """1..``_QWEN4_BATCH_DECODE_MAX_ROWS`` ``dtype`` batch rows against canonical conv and recurrent state."""
     if not (
         isinstance(inputs, mx.array)
         and inputs.ndim == 3
-        and inputs.shape[0] == 1
+        and 1 <= inputs.shape[0] <= _QWEN4_BATCH_DECODE_MAX_ROWS
         and inputs.dtype == dtype
     ):
         return False
-    return _qwen4_states_ok(module, cache, 1, dtype)
+    return _qwen4_states_ok(module, cache, inputs.shape[0], dtype)
 
 
-def _qwen4_verify(plan, inputs, cache):
-    """Fused verify rows on a cached plan: bit-identical outputs, next states
-    and committed rollback states (the conv window, and the per-step
-    recurrent states or their deferred recomputation) to the per-op verify
-    path below."""
+def _qwen4_verify(plan, inputs, cache, *, row_exact=True):
+    """Fused verify rows on a cached plan for B batch rows: outputs, next states
+    and committed rollback states (the conv window, and the per-step recurrent
+    states or their deferred recomputation). When ``row_exact`` is true, each
+    row is bit-identical to the B1 path; otherwise batched projections use the
+    stacked ``quantized_matmul`` and ``out_proj``."""
     (
         in_rows,
         out_rows,
@@ -1776,9 +1902,15 @@ def _qwen4_verify(plan, inputs, cache):
         hv,
         dk,
         dv,
+        in_batch,
+        out_batch,
     ) = plan
-    proj = in_rows(inputs)
-    steps = proj.shape[1]
+    batch, steps = inputs.shape[0], inputs.shape[1]
+    if row_exact:
+        flat = inputs if batch == 1 else inputs.reshape(1, batch * steps, -1)
+        proj = in_rows(flat).reshape(batch, steps, -1)
+    else:
+        proj = in_batch(inputs)
     conv_start, start = cache[0], cache[1]
     deferred = (
         _QWEN4_VERIFY_DEFERRED_STATES
@@ -1796,27 +1928,35 @@ def _qwen4_verify(plan, inputs, cache):
             cache, 1, start, state, steps,
             functools.partial(
                 _qwen4_state_after, proj, conv_start, conv_w, q_scale, A_log, dt_bias,
-                start, norm_w, eps, hk, hv, dk, dv,
+                start, state, norm_w, eps, hk, hv, dk, dv,
             ),
         )
     else:
         cache.record_speculative_states(1, states, state)
     cache[1] = state
-    return out_rows(gated)
+    if row_exact:
+        flat_out = gated if batch == 1 else gated.reshape(1, batch * steps, -1)
+        return out_rows(flat_out).reshape(batch, steps, -1)
+    return out_batch(gated)
 
 
 def _qwen4_state_after(
-    proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps, hk, hv, dk, dv,
-    keep,
+    proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, state_final, norm_w, eps,
+    hk, hv, dk, dv, keep,
 ):
-    """The recurrent state after the first ``keep`` rows of a verify block:
-    the fused step on those rows, whose last state is the block's state
-    after row ``keep - 1`` bit for bit (row t's arithmetic does not depend
-    on the block length)."""
-    return qwen4_verify_step_fused(
-        proj[:, :keep], conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w,
-        eps, hk, hv, dk, dv, False,
-    )[3]
+    """The recurrent state after the first ``keep`` rows of a verify block (one
+    shared int or per-row lengths): rerunning the fused step on those prefix rows
+    gives the state after row ``keep - 1`` bit for bit (row t's arithmetic does
+    not depend on the block length)."""
+    if isinstance(keep, int):
+        return qwen4_verify_step_fused(
+            proj[:, :keep], conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w,
+            eps, hk, hv, dk, dv, False,
+        )[3]
+    return qwen4_verify_state_after_batch(
+        proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, state_final,
+        mx.array(keep, dtype=mx.int32), hk, hv, dk, dv,
+    )
 
 
 def _qwen4_batch_decode_state_eligible(module, inputs, cache, dtype) -> bool:
@@ -2206,6 +2346,9 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # the verifier's do at one row and in the armed row-exact mode. The
         # plan pins the layer geometry and weights, the state gate the inputs
         # and both cache states.
+        batch = inputs.shape[0]
+        armed_row_exact = is_row_exact_armed()
+        row_exact = batch == 1 or armed_row_exact
         if (
             l2_norm
             and _QWEN4_VERIFY_FUSED
@@ -2214,14 +2357,17 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             and cache.is_speculating
             and cache.lengths is None
             and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
-            and (length == 1 or is_row_exact_armed())
+            and (
+                (batch == 1 and (length == 1 or armed_row_exact))
+                or (batch > 1 and (not armed_row_exact or batch * length <= _QWEN4_VERIFY_MAX_ROWS))
+            )
         ):
             plan = _qwen4_verify_plan(layer)
             # plan[2] is conv_w, which holds the layer's compute dtype.
             if plan is not None and _qwen4_verify_state_eligible(
                 layer, inputs, cache, plan[2].dtype
             ):
-                result = _qwen4_verify(plan, inputs, cache)
+                result = _qwen4_verify(plan, inputs, cache, row_exact=row_exact)
                 if hasattr(cache, "advance"):
                     cache.advance(length)
                     q35._qwen3_5_advance_lengths_info(cache, length)
