@@ -1852,6 +1852,49 @@ class TestTwoLevelDiscovery:
             tmp_path / "mlx-community" / "llama-3b"
         )
 
+    def test_same_repo_name_across_orgs_both_appear(self, tmp_path):
+        """#6135: two orgs shipping a same-named repo must both be listed.
+
+        The first org scanned keeps the bare repo name as model_id; the
+        colliding one is registered org-qualified (org--repo)."""
+        self._make_model(tmp_path / "mlx-community" / "Qwen4-35B-A3B-oQ4e-mtp")
+        self._make_model(tmp_path / "strikke" / "Qwen4-35B-A3B-oQ4e-mtp")
+
+        models = discover_models(tmp_path)
+        assert len(models) == 2
+        assert "Qwen4-35B-A3B-oQ4e-mtp" in models
+        assert "strikke--Qwen4-35B-A3B-oQ4e-mtp" in models
+        assert models["Qwen4-35B-A3B-oQ4e-mtp"].model_path == str(
+            tmp_path / "mlx-community" / "Qwen4-35B-A3B-oQ4e-mtp"
+        )
+        assert models["strikke--Qwen4-35B-A3B-oQ4e-mtp"].model_path == str(
+            tmp_path / "strikke" / "Qwen4-35B-A3B-oQ4e-mtp"
+        )
+
+    def test_level2_collision_with_flat_model_is_org_qualified(self, tmp_path):
+        """A flat level-1 model keeps its bare name; a same-named level-2
+        child under an org folder registers org-qualified."""
+        self._make_model(tmp_path / "Foo")
+        self._make_model(tmp_path / "org" / "Foo")
+
+        models = discover_models(tmp_path)
+        assert len(models) == 2
+        assert models["Foo"].model_path == str(tmp_path / "Foo")
+        assert models["org--Foo"].model_path == str(tmp_path / "org" / "Foo")
+
+    def test_same_adapter_name_across_orgs_both_appear(self, tmp_path):
+        """Adapters share the collision class: org-qualify the later one."""
+        for org in ("org-a", "org-b"):
+            adapter = tmp_path / org / "my-lora"
+            adapter.mkdir(parents=True)
+            (adapter / "adapter_config.json").write_text("{}")
+
+        adapters: dict[str, str] = {}
+        models = discover_models(tmp_path, adapters=adapters)
+        assert models == {}
+        assert adapters["my-lora"] == str(tmp_path / "org-a" / "my-lora")
+        assert adapters["org-b--my-lora"] == str(tmp_path / "org-b" / "my-lora")
+
 
 class TestDiscoverModelsFromDirs:
     """Tests for discover_models_from_dirs function."""

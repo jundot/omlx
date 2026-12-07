@@ -1283,6 +1283,16 @@ def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> 
     logger.info(f"Found LoRA adapter: {adapter_id}")
 
 
+def _level2_id(name: str, org: str, registered: dict) -> str:
+    """Disambiguate a level-2 child name that is already registered.
+
+    Two org folders can hold a same-named repo (e.g. mlx-community/Foo and
+    strikke/Foo); the first scan keeps the bare name, later ones become
+    org--name, matching the HF-cache route-safe convention.
+    """
+    return f"{org}--{name}" if name in registered else name
+
+
 def _is_model_dir(path: Path) -> bool:
     """Check if a directory contains a valid model (has config.json)."""
     return (path / "config.json").exists() and not _is_adapter_dir(path)
@@ -2163,14 +2173,22 @@ def discover_models(
                     continue
                 if _is_adapter_dir(child):
                     has_children = True
-                    _register_adapter(adapters, child, child.name)
+                    _register_adapter(
+                        adapters,
+                        child,
+                        _level2_id(child.name, subdir.name, adapters),
+                    )
                 elif _register_gguf_folder(models, child, gguf_root):
                     has_children = True
                 elif _skip_splash_package(child):
                     has_children = True
                 elif _is_model_dir(child):
                     has_children = True
-                    _register_model(models, child, child.name)
+                    _register_model(
+                        models,
+                        child,
+                        _level2_id(child.name, subdir.name, models),
+                    )
 
             if not has_children:
                 logger.debug(
