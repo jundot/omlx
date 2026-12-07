@@ -557,6 +557,11 @@ def test_profile_api_toggle_i18n_keys_exist_in_every_locale():
             assert catalog["modal.model_settings.profiles.expose_as_model_on"] == "EIN"
             assert catalog["modal.model_settings.profiles.expose_as_model_off"] == "AUS"
             continue
+        if path.name == "sv.json":
+            # Swedish carries its own labels (PÅ/AV), same exemption as zh.
+            assert catalog["modal.model_settings.profiles.expose_as_model_on"] == "PÅ"
+            assert catalog["modal.model_settings.profiles.expose_as_model_off"] == "AV"
+            continue
         for key, value in english.items():
             assert (
                 catalog[key] == value
