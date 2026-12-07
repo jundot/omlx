@@ -1309,11 +1309,17 @@ def extract_multimodal_content(
         if role == "developer":
             role = "system"
 
-        # Tool response messages - same as extract_text_content
+        # Tool response messages - same as extract_text_content, but keep
+        # media parts so tool results can carry images to a VLM (#6056).
         if role == "tool":
             tool_call_id = getattr(msg, "tool_call_id", None) or ""
-            # Convert list content to string if needed
+            media_parts = []
             if isinstance(content, list):
+                media_parts = [
+                    p
+                    for p in _extract_multimodal_content_list(content)
+                    if p.get("type") != "text"
+                ]
                 tool_content = _extract_text_from_content_list(content)
             else:
                 tool_content = content if content else ""
@@ -1324,21 +1330,19 @@ def extract_multimodal_content(
                     tool_content, max_tool_result_tokens, tokenizer
                 )
             if _chat_template_supports_tool_role(tokenizer):
-                processed_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": tool_content,
-                    }
-                )
+                tool_msg = {"role": "tool", "tool_call_id": tool_call_id}
             else:
-                processed_messages.append(
-                    {
-                        "role": "user",
-                        "content": f"[Tool Result ({tool_call_id})]: {tool_content}",
-                        _PRESERVE_BOUNDARY_KEY: True,
-                    }
-                )
+                tool_content = f"[Tool Result ({tool_call_id})]: {tool_content}"
+                tool_msg = {"role": "user", _PRESERVE_BOUNDARY_KEY: True}
+            if media_parts:
+                tool_msg["content"] = list(media_parts)
+                if tool_content:
+                    tool_msg["content"].insert(
+                        0, {"type": "text", "text": tool_content}
+                    )
+            else:
+                tool_msg["content"] = tool_content
+            processed_messages.append(tool_msg)
             continue
 
         # Assistant with tool_calls - same as extract_text_content

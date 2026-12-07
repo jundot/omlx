@@ -3458,6 +3458,94 @@ class TestExtractMultimodalContent:
         assert "success" in result[0]["content"]
         assert isinstance(result[0]["content"], str)
 
+    def test_tool_message_preserves_image_part(self):
+        """Tool results carrying image parts keep them for the VLM path (#6056)."""
+        from unittest.mock import MagicMock
+
+        mock_tokenizer = MagicMock(spec=[])
+        mock_tokenizer.has_tool_calling = True
+        messages = [
+            Message(
+                role="tool",
+                tool_call_id="call_123",
+                content=[
+                    {"type": "text", "text": "Image loaded."},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,abc"},
+                    },
+                ],
+            )
+        ]
+
+        result = extract_multimodal_content(messages, tokenizer=mock_tokenizer)
+
+        assert result[0]["role"] == "tool"
+        assert result[0]["tool_call_id"] == "call_123"
+        content = result[0]["content"]
+        assert isinstance(content, list)
+        assert content[0] == {"type": "text", "text": "Image loaded."}
+        assert content[1] == {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,abc"},
+        }
+
+    def test_tool_message_image_survives_user_fallback(self):
+        """Without tool-role template support the image rides the user turn (#6056)."""
+        messages = [
+            Message(
+                role="tool",
+                tool_call_id="call_123",
+                content=[
+                    {"type": "text", "text": "Image loaded."},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,abc"},
+                    },
+                ],
+            )
+        ]
+
+        result = extract_multimodal_content(messages)
+
+        assert result[0]["role"] == "user"
+        content = result[0]["content"]
+        assert isinstance(content, list)
+        assert "[Tool Result (call_123)]: Image loaded." in content[0]["text"]
+        assert content[1] == {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,abc"},
+        }
+
+    def test_tool_message_image_only_content(self):
+        """A tool result that is only an image produces an image-only list."""
+        from unittest.mock import MagicMock
+
+        mock_tokenizer = MagicMock(spec=[])
+        mock_tokenizer.has_tool_calling = True
+        messages = [
+            Message(
+                role="tool",
+                tool_call_id="call_123",
+                content=[
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,abc"},
+                    }
+                ],
+            )
+        ]
+
+        result = extract_multimodal_content(messages, tokenizer=mock_tokenizer)
+
+        content = result[0]["content"]
+        assert content == [
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,abc"},
+            }
+        ]
+
     def test_converts_input_text_and_input_image(self):
         """Responses-style input_text/input_image should normalize for VLM."""
         messages = [
