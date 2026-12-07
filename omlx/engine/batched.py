@@ -957,6 +957,12 @@ class BatchedEngine(BaseEngine):
             # Per-model/request kwargs override global
             if chat_template_kwargs:
                 template_kwargs.update(chat_template_kwargs)
+            # Model-specific thinking switches (e.g. Inkling 2 reads only
+            # reasoning_effort). The VLM path does the same in
+            # _format_messages_for_vlm_template().
+            from .vlm import _apply_template_thinking_mode
+
+            _apply_template_thinking_mode(self.model_type, template_kwargs)
 
             if self.model_type == "k2_horizon":
                 from ..patches.k2_horizon import validate_chat_template_kwargs
