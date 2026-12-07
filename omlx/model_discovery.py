@@ -314,6 +314,50 @@ RERANKER_ARCHITECTURES = SUPPORTED_RERANKER_ARCHITECTURES | UNSUPPORTED_RERANKER
 UNSUPPORTED_ARCHITECTURES: set[str] = {"Florence2ForConditionalGeneration"}
 UNSUPPORTED_MODEL_TYPES: set[str] = {"florence2"}
 
+# Diffusion / audio-video generation checkpoints are not chat LLMs: mlx-lm and
+# mlx-vlm cannot build them, yet an unknown model type otherwise falls through
+# to the default "llm"/"batched" advertisement (or is accepted by the MLX
+# repo-name heuristic) and only fails deep inside the engine at load time
+# (#4381). Keep this to known generation families; "diffusion_gemma" is
+# intentionally absent because mlx-vlm serves it natively (VLM_MODEL_TYPES).
+UNSUPPORTED_MODEL_TYPES |= {
+    "ti2v",  # Wan2.2 text->image->video
+    "audiovideo",  # LTX-2.5 audio+video transformer
+    "audio_video",
+    "flux",
+    "sd3",
+    "sd3_5",
+    "stable_diffusion",
+    "stable_diffusion_xl",
+    "hunyuan_video",
+    "cogvideox",
+    "mochi",
+    "ltx",
+    "ltx_video",
+    "wan",
+    "sana",
+    "pixart_alpha",
+    "pixart_sigma",
+    "auraflow",
+    "kolors",
+    "lumina",
+    "lumina_next",
+    "playground",
+}
+UNSUPPORTED_ARCHITECTURES |= {
+    "WanModel",
+    "WanTransformer3DModel",
+    "LTXVideoTransformer3DModel",
+    "FluxTransformer2DModel",
+    "SD3Transformer2DModel",
+    "HunyuanVideoTransformer3DModel",
+    "CogVideoXTransformer3DModel",
+    "MochiTransformer3DModel",
+    "PixArtTransformer2DModel",
+    "AuraFlowTransformer2DModel",
+    "SanaTransformer2DModel",
+}
+
 # ---------------------------------------------------------------------------
 # Audio model detection — dynamically loaded from mlx-audio when available
 # ---------------------------------------------------------------------------

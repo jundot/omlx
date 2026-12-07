@@ -1047,6 +1047,35 @@ class TestDiscoverModels:
         assert models["llama-3b"].model_type == "llm"
         assert models["llama-3b"].engine_type == "batched"
 
+    def test_discover_skips_local_diffusion_model(self, tmp_path):
+        """A local org-folder diffusion checkpoint is not advertised as llm (#4381)."""
+        model_dir = tmp_path / "mlx-community" / "ltx-2.5-mlx-q8"
+        model_dir.mkdir(parents=True)
+        config = {
+            "model_type": "AudioVideo",
+            "architectures": ["LTXVideoTransformer3DModel"],
+        }
+        (model_dir / "config.json").write_text(json.dumps(config))
+        (model_dir / "model.safetensors").write_bytes(b"0" * 1000)
+
+        assert discover_models(tmp_path) == {}
+
+    def test_discover_skips_hf_cache_diffusion_with_mlx_name(self, tmp_path):
+        """The MLX repo-name heuristic must not admit a diffusion checkpoint (#4381).
+
+        ``Anes1032/...-mlx-q8`` matches ``_MLX_NAME_RE``, so this exercises the
+        HF-cache acceptance path rather than a plain local folder.
+        """
+        cache = tmp_path / "models--Anes1032--Wan2.2-TI2V-5B-mlx-q8"
+        (cache / "refs").mkdir(parents=True)
+        (cache / "refs" / "main").write_text("deadbeef")
+        snapshot = cache / "snapshots" / "deadbeef"
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text(json.dumps({"model_type": "ti2v"}))
+        (snapshot / "model.safetensors").write_bytes(b"0" * 1000)
+
+        assert discover_models(tmp_path) == {}
+
     def test_discover_clef_as_decision_model(self, tmp_path):
         model_dir = tmp_path / "clef-flash-4bit"
         model_dir.mkdir()
@@ -1974,6 +2003,35 @@ class TestUnsupportedModels:
         config = {"model_type": "florence2", "vision_config": {"model_type": "davit"}}
         (tmp_path / "config.json").write_text(json.dumps(config))
         assert _is_unsupported_model(tmp_path) is True
+
+    def test_diffusion_ti2v_is_unsupported(self, tmp_path):
+        """Wan2.2 text->image->video diffusion is not a chat LLM (#4381)."""
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "ti2v"}))
+        assert _is_unsupported_model(tmp_path) is True
+
+    def test_audiovideo_is_unsupported(self, tmp_path):
+        """LTX-2.5 audio+video diffusion is not a chat LLM (#4381)."""
+        config = {
+            "model_type": "AudioVideo",
+            "architectures": ["LTXVideoTransformer3DModel"],
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is True
+
+    def test_diffusion_architecture_is_unsupported(self, tmp_path):
+        """Known diffusion transformer architectures are skipped by class name."""
+        config = {"model_type": "custom", "architectures": ["FluxTransformer2DModel"]}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is True
+
+    def test_diffusion_gemma_still_supported(self, tmp_path):
+        """diffusion_gemma is a native mlx-vlm lane and must not be skipped."""
+        config = {
+            "model_type": "diffusion_gemma",
+            "architectures": ["DiffusionGemmaForConditionalGeneration"],
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is False
 
     def test_audio_models_included_in_discovery(self, tmp_path):
         """Audio models are now discovered (not skipped) with correct types."""
