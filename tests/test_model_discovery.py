@@ -2761,6 +2761,23 @@ class TestGgufDiscovery:
 
         assert sorted(models) == ["Q-UD-Q4_K_XL", "Tiny-4bit"]
 
+    def test_split_variant_projector_inside_the_variant_folder(
+        self, tmp_path, write_gguf
+    ):
+        org = tmp_path / "models" / "unsloth"
+        for part in (1, 2):
+            write_gguf(
+                org / "UD-Q4_K_XL" / f"Q-UD-Q4_K_XL-{part:05d}-of-00002.gguf",
+                QWEN_GGUF,
+            )
+        write_gguf(org / "UD-Q4_K_XL" / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+
+        assert set(models) == {"Q-UD-Q4_K_XL"}
+        info = gguf.source_info(models["Q-UD-Q4_K_XL"].model_path)
+        assert info["projectors"] == ["mmproj-BF16.gguf"]
+
     def test_gguf_folder_lists_one_model_per_gguf(self, tmp_path, write_gguf):
         models_dir = tmp_path / "models"
         repo = models_dir / "unsloth" / "Q-GGUF"

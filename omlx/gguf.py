@@ -269,8 +269,22 @@ def _variant_ggufs(folder: Path) -> list[Path]:
     ]
 
 
+def _variant_projectors(folder: Path) -> list[Path]:
+    try:
+        variants = sorted(path for path in folder.iterdir() if path.is_dir())
+    except OSError:
+        return []
+    projectors: list[Path] = []
+    for variant in variants:
+        files = _root_ggufs(variant)
+        if not any(is_split_variant(f"{variant.name}/{path.name}") for path in files):
+            continue
+        projectors.extend(path for path in files if file_kind(path.name) == "mmproj")
+    return projectors
+
+
 def _model_ggufs(folder: Path) -> list[Path]:
-    return _root_ggufs(folder) + _variant_ggufs(folder)
+    return _root_ggufs(folder) + _variant_ggufs(folder) + _variant_projectors(folder)
 
 
 def holds_checkpoint(folder: Path) -> bool:
