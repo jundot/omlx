@@ -150,19 +150,20 @@ def test_apply_adapter_set_wraps_targets_once(tmp_path):
     q = model.layers[1].self_attn.q_proj
     down = model.layers[0].mlp.down_proj
     assert isinstance(q, MultiLoRALinear)  # both adapters hit it
-    assert isinstance(down, LoRALinear)  # only "one" hits it
+    assert isinstance(down, MultiLoRALinear)  # "two" skips it: None pair
     assert set(q.adapters) == {"one", "two"}
 
     (qa, qb) = q_only["layers.1.self_attn.q_proj"]
     (da, db) = all_targets["layers.0.mlp.down_proj"]
     (oa, ob) = all_targets["layers.1.self_attn.q_proj"]
     assert _rel(q(x), model.layers[1].self_attn.q_proj.base(x)) < 1e-5
-    q.active = "one"
+    set_adapter(model, "one")
     assert _rel(q(x), q.base(x) + scales["one"][0] * (x @ oa.T) @ ob.T) < 0.02
-    q.active = "two"
-    assert _rel(q(x), q.base(x) + scales["two"][0] * (x @ qa.T) @ qb.T) < 0.02
-    # Single-adapter targets ignore the switch: down_proj always runs "one".
+    # "one" alone targets down_proj: live under "one", silent under "two".
     assert _rel(down(h), down.base(h) + scales["one"][1] * (h @ da.T) @ db.T) < 0.02
+    set_adapter(model, "two")
+    assert _rel(q(x), q.base(x) + scales["two"][0] * (x @ qa.T) @ qb.T) < 0.02
+    assert _rel(down(h), down.base(h)) < 1e-5
     assert numerics_revision_for_model(model).startswith("lora-")
 
 
@@ -195,11 +196,11 @@ def test_set_adapter_switches_every_wrapper(tmp_path):
 
     q = model.layers[1].self_attn.q_proj
     # The single-adapter down_proj has no switch knob; the set does.
-    assert set_adapter(model, "two") == 1
+    assert set_adapter(model, "two") == 2
     assert q.active == "two"
-    assert set_adapter(model, "one") == 1
+    assert set_adapter(model, "one") == 2
     assert q.active == "one"
-    assert set_adapter(model, None) == 1
+    assert set_adapter(model, None) == 2
     assert q.active is None
     with pytest.raises(AdapterError):
         set_adapter(model, "nope")

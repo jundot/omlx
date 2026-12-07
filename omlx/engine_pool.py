@@ -2078,6 +2078,38 @@ class EnginePool:
                 return mid
         return None
 
+    def get_adapter_variant_ids(self, settings_manager) -> dict[str, list[str]]:
+        """Base model IDs with named adapter sets, mapped to their variant names."""
+        if settings_manager is None:
+            return {}
+        variants = {}
+        for mid, ms in settings_manager.get_all_settings().items():
+            if ms.lora_adapters:
+                variants[mid] = list(ms.lora_adapters)
+        return variants
+
+    def resolve_adapter_variant(
+        self,
+        model_id_or_alias: str,
+        settings_manager,
+        claude_tier_aliases: dict[str, str] | None = None,
+    ) -> tuple[str, str | None]:
+        """Split a ``base:adapter`` request into (base model ID, adapter name).
+
+        The adapter name is kept only when the base exists and its
+        ``lora_adapters`` set contains it; otherwise the request resolves to
+        the base with no adapter (or the alias resolves as usual).
+        """
+        base, sep, suffix = model_id_or_alias.rpartition(":")
+        if sep and base and settings_manager is not None:
+            resolved = self.resolve_model_id(base, settings_manager, claude_tier_aliases)
+            if resolved in self._entries:
+                adapters = settings_manager.get_settings(resolved).lora_adapters
+                if adapters and suffix in adapters:
+                    return resolved, suffix
+                return resolved, None
+        return self.resolve_model_id(model_id_or_alias, settings_manager, claude_tier_aliases), None
+
     def resolve_model_id(
         self,
         model_id_or_alias: str,
@@ -2917,6 +2949,8 @@ class EnginePool:
             InsufficientMemoryError: If can't free enough memory (all pinned)
             ModelLoadingError: If model is already being loaded
         """
+        # A "base:adapter" variant shares the base engine and its weights.
+        model_id = model_id.rpartition(":")[0] or model_id
         entry = self._entries.get(model_id)
         if force_lm and entry is not None and not self._has_mlx_lm_path(entry):
             # The VLM engine is the only text engine for these families.

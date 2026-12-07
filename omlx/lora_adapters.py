@@ -642,20 +642,28 @@ def apply_adapter_set(model: nn.Module, adapters: dict[str, str | Path]) -> int:
                 entry["sigs"][name] = sig
 
     wrapped = 0
+    full_set = len(plans) > 1
+    all_names = list(plans)
     for entry in targets.values():
-        if len(entry["pairs"]) == 1:
-            module = LoRALinear(entry["base"], *next(iter(entry["pairs"].values())))
+        if not full_set:
+            module: nn.Module = LoRALinear(entry["base"], *next(iter(entry["pairs"].values())))
         else:
-            module = MultiLoRALinear(entry["base"], entry["pairs"])
+            # Every wrapper knows every name; names that skip this projection
+            # map to None so the plain base answers them.
+            module = MultiLoRALinear(
+                entry["base"], {name: entry["pairs"].get(name) for name in all_names}
+            )
         object.__setattr__(module, "_omlx_lora_signature", _set_signature(entry["sigs"]))
         entry["layer"].update_modules(tree_unflatten([(entry["target"], module)]))
         wrapped += 1
     for (_, segment), entry in segments.items():
-        if len(entry["pairs"]) == 1:
+        if not full_set:
             a, b = next(iter(entry["pairs"].values()))
             segment_module: nn.Module = InklingLoRASegment(a, b)
         else:
-            segment_module = MultiInklingLoRASegment(entry["pairs"])
+            segment_module = MultiInklingLoRASegment(
+                {name: entry["pairs"].get(name) for name in all_names}
+            )
         setattr(entry["attn"], "lora_" + segment, segment_module)
         object.__setattr__(entry["attn"], "_omlx_lora_signature", _set_signature(entry["sigs"]))
         wrapped += 1

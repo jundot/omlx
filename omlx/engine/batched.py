@@ -17,7 +17,7 @@ from typing import Any
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
-from ..lora_adapters import apply_adapter
+from ..lora_adapters import apply_adapter, apply_adapter_set
 from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
@@ -454,8 +454,17 @@ class BatchedEngine(BaseEngine):
         )
         # After the fp16 recast so the adapter takes the activation dtype, and
         # before the fusions and packers that replace the projections.
-        lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
+        lora_set = getattr(self._model_settings, "lora_adapters", None)
+        self._default_lora_adapter = (lora_set or {}).get("default")
+        if lora_set and len(lora_set) > 1:
+            wrapped = await loop.run_in_executor(
+                get_mlx_executor(), apply_adapter_set, self._model, lora_set
+            )
+            logger.info(
+                "LoRA adapter set %s: %d projections", list(lora_set), wrapped
+            )
+        elif lora_set:
+            lora_path = next(iter(lora_set.values()))
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter, self._model, lora_path
             )
@@ -1204,11 +1213,15 @@ class BatchedEngine(BaseEngine):
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
 
+        adapter = kwargs.get("adapter")
+        if adapter is None:
+            adapter = getattr(self, "_default_lora_adapter", None)
         output = await self._engine.generate(
             prompt=prompt,
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
+            adapter=adapter,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
@@ -1294,11 +1307,16 @@ class BatchedEngine(BaseEngine):
         tools = kwargs.pop("tools", None)
 
         engine = self._engine
+        adapter = kwargs.get("adapter")
+        if adapter is None:
+            # A bare base id runs the set's "default" adapter if it has one.
+            adapter = getattr(self, "_default_lora_adapter", None)
         request_id = await engine.add_request(
             prompt=prompt,
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
+            adapter=adapter,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),

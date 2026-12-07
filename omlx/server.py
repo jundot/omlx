@@ -4732,6 +4732,10 @@ async def create_completion(
         )
     lease = _LLMEngineLease()
     try:
+        # "base:adapter" names run the base engine with that adapter active.
+        _, request_adapter = get_engine_pool().resolve_adapter_variant(
+            request.model, _server_state.settings_manager
+        )
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
@@ -5192,6 +5196,10 @@ async def create_chat_completion(
 
     lease = _LLMEngineLease()
     try:
+        # "base:adapter" names run the base engine with that adapter active.
+        _, request_adapter = get_engine_pool().resolve_adapter_variant(
+            request.model, _server_state.settings_manager
+        )
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
