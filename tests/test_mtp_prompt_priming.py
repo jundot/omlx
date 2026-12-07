@@ -1483,3 +1483,94 @@ def test_generation_scope_uses_uids_after_realignment(monkeypatch):
     monkeypatch.setattr(prompt_priming, "decode_scope", capture_scope)
     with pytest.raises(ScopeReachedError):
         GenerationBatch.next(batch)
+
+
+def _quantized_head_cache():
+    return SimpleNamespace(
+        pairs=[],
+        keys=(mx.array([11]), mx.array([12]), mx.array([13])),
+        values=(mx.array([14]), mx.array([15]), mx.array([16])),
+        _index_keys=mx.array([17]),
+        _index_position_ids=mx.array([18]),
+        _pooled_index_keys=mx.array([19]),
+    )
+
+
+def test_quantized_qsa_snapshot_detaches_and_materializes_tuple_members():
+    original = _quantized_head_cache()
+    (clone,) = prompt_priming._clone_mtp_cache([original])
+    for name in ("keys", "values"):
+        for copied, source in zip(getattr(clone, name), getattr(original, name)):
+            assert copied is not source
+            assert copied.tolist() == source.tolist()
+    original.keys[0][0] = 100
+    assert clone.keys[0].tolist() == [11]
+
+    snapshot = SimpleNamespace(pending_hidden=mx.array([10]), mtp_cache=[clone])
+    assert sorted(x.item() for x in prompt_priming._snapshot_arrays(snapshot)) == list(
+        range(10, 20)
+    )
+
+
+def test_deferred_qsa_folds_by_token_budget_and_materializes_indexer(monkeypatch):
+    offset = 65536
+    ctx = context(offset)
+    ctx.mtp_cache = [_quantized_head_cache()]
+    chunks = []
+    barrier_calls = []
+
+    class Head(RecordingHead):
+        def mtp_forward(self, hidden, tokens, cache, logits_keep=1):
+            assert ctx.deferred_pairs == []
+            chunks.append(int(tokens.shape[1]))
+
+    def evaluate(arrays):
+        barrier_calls.append(
+            sorted(a.item() for a in arrays if isinstance(a, mx.array))
+        )
+
+    host = Head()
+    setattr(host, prompt_priming._CTX_ATTR, ctx)
+    monkeypatch.setattr(mx, "eval", evaluate)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    # One initial hidden row has no predecessor, so fold 2048 of 2049 tokens.
+    tokens = mx.arange(2049).reshape(1, -1)
+    assert prompt_priming._capture_deferred_history(
+        host, tokens, tokens[..., None], [SimpleNamespace(offset=offset + 2049)]
+    )
+    assert ctx.folded == offset + 2048
+    assert chunks == [256] * 8
+    assert barrier_calls == [list(range(11, 20))] * 8
+
+
+@pytest.mark.parametrize("offset, synchronous", [(32767, False), (32768, True)])
+def test_qsa_prefill_materializes_cache_without_barrier_on_short_prompt(
+    monkeypatch, offset, synchronous
+):
+    class Head(RecordingHead):
+        def make_mtp_cache(self):
+            return [_quantized_head_cache()]
+
+        def mtp_forward(self, hidden, tokens, cache, logits_keep=1):
+            pass
+
+    calls = []
+
+    def record(sync):
+        def evaluate(arrays):
+            calls.append(
+                (sync, sorted(a.item() for a in arrays if isinstance(a, mx.array)))
+            )
+
+        return evaluate
+
+    monkeypatch.setattr(mx, "eval", record(True))
+    monkeypatch.setattr(mx, "async_eval", record(False))
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    prompt_priming._capture_single(
+        Head(),
+        mx.array([[1, 2]]),
+        mx.array([[[3], [10]]]),
+        [SimpleNamespace(offset=offset)],
+    )
+    assert calls == [(synchronous, list(range(10, 20)))]
