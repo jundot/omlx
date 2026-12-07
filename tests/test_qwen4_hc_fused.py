@@ -1930,3 +1930,76 @@ def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
         assert calls == [((6, 4, width), False), ((6, 4, width), True)]
     finally:
         set_verify_qmm_armed(False)
+
+
+def _qwen4_35b_q8_module(use_combine: bool = True, seed: int = 20261207):
+    mx.random.seed(seed)
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual, Qwen4ExpRMSNorm
+
+    hidden, lowrank = 2048, 256
+    width = HC * hidden
+    module = Qwen4ExpGatedResidual.__new__(Qwen4ExpGatedResidual)
+    nn.Module.__init__(module)
+    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, lowrank
+    module.hc_norm = Qwen4ExpRMSNorm(width, group_size=hidden, eps=1e-6)
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.05).astype(mx.bfloat16)
+    module.input_mix_weight_down = nn.QuantizedLinear(width, lowrank, bias=False, group_size=64, bits=8)
+    module.input_mix_weight_up = nn.QuantizedLinear(lowrank, width, bias=False, group_size=64, bits=8)
+    if use_combine:
+        module.block_inject_weight = nn.QuantizedLinear(width, HC, bias=False, group_size=64, bits=8)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        proj = getattr(module, name, None)
+        if proj is not None:
+            proj.scales = (mx.abs(mx.random.normal(proj.scales.shape)) * 0.01 + 0.002).astype(mx.bfloat16)
+            proj.biases = (mx.random.normal(proj.biases.shape) * 0.005).astype(mx.bfloat16)
+    mx.eval(module.parameters())
+    return module
+
+
+@needs_nax
+@pytest.mark.parametrize("rows", [256, 301, 512])
+@pytest.mark.parametrize("with_write", [False, True])
+@pytest.mark.parametrize("use_combine", [False, True])
+def test_q8_a8_nax_prefill_matches_reference(rows, with_write, use_combine):
+    from omlx.patches.qwen35_oq_a8 import OqA8Config, _CONFIG_ATTR
+
+    module = _qwen4_35b_q8_module(use_combine=use_combine, seed=400 + rows + int(with_write))
+    width = HC * 2048
+    x = (mx.random.normal((1, rows, width)) * 0.5).astype(mx.bfloat16)
+    write = None
+    expected_x = x
+    if with_write:
+        branch = (mx.random.normal((1, rows, 2048)) * 0.2).astype(mx.bfloat16)
+        gate = mx.random.uniform(0.0, 2.0, (1, rows, HC)).astype(mx.bfloat16)
+        write = (branch, gate)
+        expected_x = language._hc_write(x, branch, gate)
+    mx.eval(x, expected_x)
+
+    # Untagged module keeps the bitwise-exact BF16 NAX path.
+    ref = hc_fused.prefill_forward(module, x, write)
+    setattr(module, _CONFIG_ATTR, OqA8Config(min_tokens=128))
+    out = hc_fused.prefill_forward(module, x, write)
+    assert out is not None and not hc_fused._A8_NAX_BROKEN
+    mx.eval(out, ref)
+
+    if not use_combine:
+        if with_write:
+            mixed, passthrough = out
+            ref_mixed, ref_pass = ref
+            assert mx.array_equal(passthrough.view(mx.uint16), ref_pass.view(mx.uint16)).item()
+        else:
+            mixed, ref_mixed = out, ref
+    else:
+        mixed, passthrough, inj = out
+        ref_mixed, ref_pass, ref_inj = ref
+        if with_write:
+            assert mx.array_equal(passthrough.view(mx.uint16), ref_pass.view(mx.uint16)).item()
+        else:
+            assert passthrough is x
+        assert _ulps(inj, ref_inj)[0] <= 4
+
+    a, b = mixed.astype(mx.float32).reshape(-1), ref_mixed.astype(mx.float32).reshape(-1)
+    cos = float((a * b).sum() / (mx.sqrt((a * a).sum()) * mx.sqrt((b * b).sum())))
+    assert cos > 0.9998
+
