@@ -1436,6 +1436,8 @@
   "modal.model_settings.guided_grammar": "Guided Grammar",
   "modal.model_settings.guided_grammar_hint": "이 모델에 기본으로 EBNF 문법을 적용합니다.",
   "modal.model_settings.guided_grammar_placeholder": "root ::= \"YES\"",
+  "modal.model_settings.constrained_tool_calls": "Constrained Tool Calls",
+  "modal.model_settings.constrained_tool_calls_hint": "Limit native tool calls to the tools and argument keys each request declares. Applies to models with a known tool-call format (Flint).",
   "modal.model_settings.limit_tool_result": "Tool calling 토큰 제한",
   "modal.model_settings.limit_tool_result_hint": "Tool calling(예: 파일 읽기) 결과를 정해진 크기로 자릅니다",
   "modal.model_settings.limit_tool_placeholder": "예: 2000",

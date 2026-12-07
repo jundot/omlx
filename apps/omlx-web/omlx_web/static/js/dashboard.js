@@ -25,6 +25,7 @@
         'reasoning_parser',
         'guided_grammar_enabled',
         'guided_grammar',
+        'constrained_tool_calls',
         'max_tool_result_tokens',
         'index_cache_freq',
         'turboquant_kv_enabled',
@@ -2345,6 +2346,7 @@
                     gpu_power_limit_supported: model?.gpu_power_limit_supported === true,
                     guided_grammar_enabled: s.guided_grammar_enabled || false,
                     guided_grammar: s.guided_grammar || '',
+                    constrained_tool_calls: !isDiffusion && (s.constrained_tool_calls || false),
                     enableToolResultLimit: !!(s.max_tool_result_tokens),
                     max_tool_result_tokens: s.max_tool_result_tokens || null,
                     reasoning_parser: s.reasoning_parser || '',
@@ -2505,6 +2507,7 @@
                 ms.reasoning_parser = null;
                 ms.guided_grammar_enabled = false;
                 ms.guided_grammar = '';
+                ms.constrained_tool_calls = false;
                 ms.ttl_seconds = null;
                 ms.enable_thinking = null;
                 ms.enableThinkingBudget = false;
@@ -3698,6 +3701,7 @@
                     guided_grammar: ms.guided_grammar_enabled
                         ? (ms.guided_grammar || null)
                         : null,
+                    constrained_tool_calls: !!ms.constrained_tool_calls,
                     max_tool_result_tokens: ms.enableToolResultLimit
                         ? (ms.max_tool_result_tokens || null)
                         : 0,
@@ -3815,6 +3819,7 @@
                         thinking_budget_tokens: 0,
                         guided_grammar_enabled: false,
                         guided_grammar: null,
+                        constrained_tool_calls: false,
                         max_tool_result_tokens: 0,
                         turboquant_kv_enabled: false,
                         turboquant_kv_scheme: 'turboquant',

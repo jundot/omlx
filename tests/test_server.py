@@ -1704,12 +1704,15 @@ def test_anthropic_output_config_effort_reaches_template(
     assert kwargs["chat_template_kwargs"] == expected
 
 
-def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
+def _anthropic_preflight_kwargs(
+    monkeypatch, body, model_type="qwen3_5", model_settings=None, grammar_compiler=None
+):
     """Return the kwargs /v1/messages hands to engine.preflight_chat."""
     engine = MagicMock()
     engine.model_type = model_type
     engine.is_diffusion_model = False
     engine.tokenizer = None
+    engine.grammar_compiler = grammar_compiler
     engine.preflight_chat = AsyncMock(
         side_effect=HTTPException(status_code=418, detail="Kwargs captured")
     )
@@ -1726,7 +1729,9 @@ def _anthropic_preflight_kwargs(monkeypatch, body, model_type="qwen3_5"):
     monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
     monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
     monkeypatch.setattr(srv, "validate_context_window", lambda *a, **k: None)
-    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(
+        srv, "get_model_settings_for_request", lambda name: model_settings
+    )
     monkeypatch.setitem(
         srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
     )

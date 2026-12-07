@@ -1436,6 +1436,8 @@
   "modal.model_settings.guided_grammar": "引導語法",
   "modal.model_settings.guided_grammar_hint": "為此模型預設套用 EBNF 語法。",
   "modal.model_settings.guided_grammar_placeholder": "root ::= \"YES\"",
+  "modal.model_settings.constrained_tool_calls": "Constrained Tool Calls",
+  "modal.model_settings.constrained_tool_calls_hint": "Limit native tool calls to the tools and argument keys each request declares. Applies to models with a known tool-call format (Flint).",
   "modal.model_settings.limit_tool_result": "限制工具回傳 Token 數",
   "modal.model_settings.limit_tool_result_hint": "將過長的回傳結果（如檔案讀取）截斷至指定 Token 數量上限",
   "modal.model_settings.limit_tool_placeholder": "例如 2000",

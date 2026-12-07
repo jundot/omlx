@@ -1436,6 +1436,8 @@
   "modal.model_settings.guided_grammar": "Управляемая грамматика",
   "modal.model_settings.guided_grammar_hint": "Применять EBNF-грамматику для этой модели по умолчанию.",
   "modal.model_settings.guided_grammar_placeholder": "root ::= \"YES\"",
+  "modal.model_settings.constrained_tool_calls": "Constrained Tool Calls",
+  "modal.model_settings.constrained_tool_calls_hint": "Limit native tool calls to the tools and argument keys each request declares. Applies to models with a known tool-call format (Flint).",
   "modal.model_settings.limit_tool_result": "Ограничить токены результата инструмента",
   "modal.model_settings.limit_tool_result_hint": "Обрезать большие результаты инструментов, например чтение файлов, до лимита токенов",
   "modal.model_settings.limit_tool_placeholder": "например, 2000",

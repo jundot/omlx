@@ -1436,6 +1436,8 @@
   "modal.model_settings.guided_grammar": "Guided Grammar",
   "modal.model_settings.guided_grammar_hint": "このモデルにデフォルトで EBNF 文法を適用します。",
   "modal.model_settings.guided_grammar_placeholder": "root ::= \"YES\"",
+  "modal.model_settings.constrained_tool_calls": "Constrained Tool Calls",
+  "modal.model_settings.constrained_tool_calls_hint": "Limit native tool calls to the tools and argument keys each request declares. Applies to models with a known tool-call format (Flint).",
   "modal.model_settings.limit_tool_result": "ツール結果トークン制限",
   "modal.model_settings.limit_tool_result_hint": "大きなツール結果（ファイル読み込みなど）をトークン制限に合わせて切り詰めます",
   "modal.model_settings.limit_tool_placeholder": "例: 2000",
