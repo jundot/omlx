@@ -772,6 +772,64 @@ class TestModelSettingsManager:
 
         assert merged == {"enable_thinking": True, "custom_flag": "request"}
 
+    def test_merge_request_enable_thinking_false_clears_inherited_reasoning_effort(self):
+        from omlx.model_settings import ModelSettings, merge_chat_template_request_kwargs
+
+        settings = ModelSettings(
+            chat_template_kwargs={"reasoning_effort": "low"},
+            enable_thinking=True,
+        )
+
+        merged = merge_chat_template_request_kwargs(settings, {"enable_thinking": False})
+
+        assert merged == {"enable_thinking": False}
+
+    def test_merge_request_enable_thinking_true_preserves_compatible_and_clears_off_effort(self):
+        from omlx.model_settings import ModelSettings, merge_chat_template_request_kwargs
+
+        low_settings = ModelSettings(
+            chat_template_kwargs={"reasoning_effort": "low"},
+            enable_thinking=False,
+        )
+        assert merge_chat_template_request_kwargs(low_settings, {"enable_thinking": True}) == {
+            "reasoning_effort": "low",
+            "enable_thinking": True,
+        }
+
+        off_settings = ModelSettings(
+            chat_template_kwargs={"reasoning_effort": "off"},
+            enable_thinking=False,
+        )
+        assert merge_chat_template_request_kwargs(off_settings, {"enable_thinking": True}) == {
+            "enable_thinking": True,
+        }
+
+    def test_merge_request_enable_thinking_respects_forced_reasoning_effort(self):
+        from omlx.model_settings import ModelSettings, merge_chat_template_request_kwargs
+
+        settings = ModelSettings(
+            chat_template_kwargs={"reasoning_effort": "low"},
+            forced_ct_kwargs=["reasoning_effort"],
+        )
+
+        merged = merge_chat_template_request_kwargs(settings, {"enable_thinking": False})
+
+        assert merged == {"reasoning_effort": "low", "enable_thinking": False}
+
+    def test_merge_request_explicit_reasoning_effort_not_cleared(self):
+        from omlx.model_settings import ModelSettings, merge_chat_template_request_kwargs
+
+        settings = ModelSettings(
+            chat_template_kwargs={"reasoning_effort": "low"},
+        )
+
+        merged = merge_chat_template_request_kwargs(
+            settings,
+            {"enable_thinking": False, "reasoning_effort": "low"},
+        )
+
+        assert merged == {"reasoning_effort": "low", "enable_thinking": False}
+
     @pytest.mark.parametrize("budget", [None, 0, 1])
     @pytest.mark.parametrize("enabled", [None, True, False])
     def test_budget_respects_explicit_thinking_mode(self, budget, enabled):
