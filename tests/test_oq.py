@@ -30,6 +30,7 @@ except ImportError:
     HAS_MLX = False
 
 import omlx.oq as oq
+from omlx.model_discovery import discover_models
 from omlx.oq import (
     _LEVEL_BITS,
     _LEVEL_EXPERT_DOWN_BOOST,
@@ -9551,9 +9552,10 @@ class TestStreamedCalibration:
         second = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert not first.reused and second.reused
 
+    @pytest.mark.parametrize("text_only", [False, True])
     @pytest.mark.parametrize("keep_mtp", [False, True])
     def test_output_preserves_ple_scale_and_reloads(
-        self, checkpoint, tmp_path, monkeypatch, keep_mtp
+        self, checkpoint, tmp_path, monkeypatch, keep_mtp, text_only
     ):
         from mlx.utils import tree_flatten
         from mlx_vlm.utils import load_model
@@ -9578,10 +9580,19 @@ class TestStreamedCalibration:
             imatrix_seq_length=6,
             sensitivity_map_override={0: 1, 1: 1},
             preserve_mtp=keep_mtp,
+            text_only=text_only,
         )
         configure_qwen4_exp_runtime(output, mode="resident", mtp_enabled=keep_mtp)
+        entry = discover_models(tmp_path)["output"]
+        assert (entry.model_type, entry.engine_type) == (
+            "llm" if text_only else "vlm",
+            "vlm",
+        )
         loaded = load_model(output, lazy=True, strict=True)
         parameters = dict(tree_flatten(loaded.parameters()))
+        assert any(key.startswith("vision_tower.") for key in parameters) == (
+            not text_only
+        )
         assert parameters[scale_key].item() == 0.25
         assert any(key.startswith("mtp.") for key in parameters) == keep_mtp
         assert mx.isfinite(loaded(tokens).logits).all().item()
