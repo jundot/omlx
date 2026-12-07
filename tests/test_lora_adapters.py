@@ -11,8 +11,10 @@ from omlx.cache.paged_ssd_cache import numerics_revision_for_model  # noqa: E402
 from omlx.lora_adapters import (  # noqa: E402
     AdapterError,
     LoRALinear,
+    MultiLoRALinear,
     adapter_info,
     apply_adapter,
+    apply_adapter_set,
     compatibility_problem,
 )
 from omlx.patches.inkling2.model import Inkling2Attention, TextArgs  # noqa: E402
@@ -98,6 +100,81 @@ def _write(path, fmt, factors, **config):
 def _rel(a, b):
     a, b = a.astype(mx.float32), b.astype(mx.float32)
     return (mx.abs(a - b).max() / mx.abs(b).max()).item()
+
+
+def test_multi_lora_selects_active_adapter():
+    # The wrapper holds N (a, b) pairs with the scale already folded into b.
+    mx.random.seed(1)
+    base = nn.Linear(DIMS, DIMS, bias=False)
+    pairs = {
+        "one": (
+            mx.random.normal((RANK, DIMS)).astype(mx.bfloat16),
+            mx.random.normal((RANK, DIMS)).astype(mx.bfloat16),
+        ),
+        "two": (
+            mx.random.normal((RANK, DIMS)).astype(mx.bfloat16),
+            mx.random.normal((RANK, DIMS)).astype(mx.bfloat16),
+        ),
+    }
+    m = MultiLoRALinear(base, pairs)
+    x = mx.random.normal((2, DIMS)).astype(mx.bfloat16)
+    y = base(x)
+    mx.eval(y)
+    assert m.active is None
+    assert _rel(m(x), y) < 1e-5  # no active name: the plain base
+    m.active = "one"
+    assert _rel(m(x), y + (x @ pairs["one"][0].T) @ pairs["one"][1]) < 0.02
+    m.active = "two"
+    assert _rel(m(x), y + (x @ pairs["two"][0].T) @ pairs["two"][1]) < 0.02
+
+
+def test_apply_adapter_set_wraps_targets_once(tmp_path):
+    # Adapter "one" touches q_proj and down_proj; "two" touches only q_proj.
+    all_targets = _factors()
+    mx.random.seed(2)
+    q_only = {
+        "layers.1.self_attn.q_proj": (
+            mx.random.normal((RANK, DIMS)) * 0.1,
+            mx.random.normal((DIMS, RANK)) * 0.1,
+        )
+    }
+    pa = _write(tmp_path / "one", "peft", all_targets, alpha_pattern={"down_proj": 4})
+    pb = _write(tmp_path / "two", "peft", q_only)
+    model = _Model()
+    scales = {"one": (2.0, 1.0), "two": (2.0,)}
+    x = mx.random.normal((1, 3, DIMS)).astype(mx.bfloat16)
+    h = mx.random.normal((1, 3, HIDDEN)).astype(mx.bfloat16)
+
+    assert apply_adapter_set(model, {"one": pa, "two": pb}) == 2
+    q = model.layers[1].self_attn.q_proj
+    down = model.layers[0].mlp.down_proj
+    assert isinstance(q, MultiLoRALinear)  # both adapters hit it
+    assert isinstance(down, LoRALinear)  # only "one" hits it
+    assert set(q.adapters) == {"one", "two"}
+
+    (qa, qb) = q_only["layers.1.self_attn.q_proj"]
+    (da, db) = all_targets["layers.0.mlp.down_proj"]
+    (oa, ob) = all_targets["layers.1.self_attn.q_proj"]
+    assert _rel(q(x), model.layers[1].self_attn.q_proj.base(x)) < 1e-5
+    q.active = "one"
+    assert _rel(q(x), q.base(x) + scales["one"][0] * (x @ oa.T) @ ob.T) < 0.02
+    q.active = "two"
+    assert _rel(q(x), q.base(x) + scales["two"][0] * (x @ qa.T) @ qb.T) < 0.02
+    # Single-adapter targets ignore the switch: down_proj always runs "one".
+    assert _rel(down(h), down.base(h) + scales["one"][1] * (h @ da.T) @ db.T) < 0.02
+    assert numerics_revision_for_model(model).startswith("lora-")
+
+
+def test_apply_adapter_set_refuses_atomically(tmp_path):
+    pa = _write(tmp_path / "good", "peft", _factors())
+    bad = _write(tmp_path / "bad", "peft", _factors())
+    cfg = json.loads((bad / "adapter_config.json").read_text())
+    cfg["use_dora"] = True  # refused by _PEFT_UNSUPPORTED
+    (bad / "adapter_config.json").write_text(json.dumps(cfg))
+    model = _Model()
+    with pytest.raises(AdapterError):
+        apply_adapter_set(model, {"good": pa, "bad": bad})
+    assert isinstance(model.layers[1].self_attn.q_proj, nn.Linear)  # untouched
 
 
 @pytest.mark.parametrize("fmt", ["peft", "mlx"])
