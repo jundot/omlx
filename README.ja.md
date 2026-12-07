@@ -34,7 +34,8 @@
   <a href="README.zh.md">中文</a> ·
   <a href="README.ko.md">한국어</a> ·
   <b>日本語</b> ·
-  <a href="README.it.md">Italiano</a>
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.sv.md">Svenska</a>
 </p>
 
 ---
