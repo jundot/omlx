@@ -1634,6 +1634,28 @@ class TestEnginePoolAsync:
         return pool
 
     @pytest.mark.asyncio
+    async def test_variant_lease_release_decrements_base(self, pool_with_mock_engines):
+        """A 'base:adapter' lease must release against the base entry."""
+        from unittest.mock import MagicMock
+        from omlx.model_settings import ModelSettings
+
+        pool = pool_with_mock_engines
+        manager = MagicMock()
+        manager.get_settings.return_value = ModelSettings(
+            lora_adapters={"tone": "/adapters/tone"}
+        )
+        pool._settings_manager = manager
+
+        engine = MagicMock(start=AsyncMock())
+        with patch("omlx.engine_pool.BatchedEngine", return_value=engine):
+            await pool.get_engine("model-a:tone", _lease=True)
+
+        entry = pool.get_entry("model-a")
+        assert entry.in_use == 1
+        await pool.release_engine("model-a:tone")
+        assert entry.in_use == 0
+
+    @pytest.mark.asyncio
     async def test_get_engine_loads_model(self, pool_with_mock_engines):
         """Test that get_engine loads the model."""
         pool = pool_with_mock_engines

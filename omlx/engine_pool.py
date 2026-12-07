@@ -3288,6 +3288,11 @@ class EnginePool:
             return loaded.engine
 
     async def _release_engine_lease(self, model_id: str) -> None:
+        # A "base:adapter" variant holds its lease on the base model entry.
+        if self._settings_manager is not None and ":" in model_id:
+            base, adapter = self.resolve_adapter_variant(model_id, self._settings_manager)
+            if adapter is not None:
+                model_id = base
         # A normal completed request need not wait behind unrelated teardown.
         entry = self._entries.get(model_id)
         if entry is not None and not entry.pending_unload_reason:
