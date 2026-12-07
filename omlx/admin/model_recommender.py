@@ -149,6 +149,8 @@ class Family:
     audio: bool
     downloads: int
     builds: tuple[Build, ...] = field(default=())
+    # Layer visits per token over layer count; looped cores run more than once.
+    loop_factor: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -261,7 +263,8 @@ def _table_goes_to_ssd(resident: int, mmap: int, budget: Budget) -> bool:
 def dense_equivalent_params(family: Family) -> float:
     """Dense size an MoE behaves like, in billions of parameters."""
     total = family.total_params / 1e9
-    active = family.active_params / 1e9
+    # A looped core spends its extra weight reads on extra compute per token.
+    active = family.active_params * family.loop_factor / 1e9
     return total**0.6 * active**0.4
 
 
@@ -293,7 +296,12 @@ def evaluate(
 
     smarts = math.log2(dense_equivalent_params(family) * retention)
     weight_bytes = max(1, build.file_bytes - build.table_bytes)
-    bytes_per_token = family.active_params * weight_bytes / max(1, family.total_params)
+    bytes_per_token = (
+        family.active_params
+        * family.loop_factor
+        * weight_bytes
+        / max(1, family.total_params)
+    )
     tps = bandwidth_gbps * 1e9 * _BANDWIDTH_EFFICIENCY / max(1.0, bytes_per_token)
     if build.mtp:
         tps *= _MTP_SPEEDUP
@@ -632,17 +640,43 @@ def active_params(config: dict, total_params: int) -> int:
         ),
         0,
     )
-    width = text.get("moe_intermediate_size")
+    width = text.get("moe_intermediate_size") or text.get("intermediate_size")
     hidden = text.get("hidden_size")
     layers = text.get("num_hidden_layers")
     if not (experts and top_k and width and hidden and layers) or top_k >= experts:
         return total_params
-    dense_layers = int(text.get("first_k_dense_replace") or 0)
-    dense_layers += len(text.get("mlp_only_layers") or [])
+    moe_freq = text.get("moe_layer_freq")
+    if isinstance(moe_freq, list) and len(moe_freq) == layers:
+        dense_layers = sum(1 for f in moe_freq if not f)
+    else:
+        dense_layers = int(text.get("first_k_dense_replace") or 0) + len(
+            text.get("mlp_only_layers") or []
+        )
     moe_layers = max(0, layers - dense_layers)
     routed = moe_layers * experts * 3 * hidden * width
     routed = min(routed, int(total_params * 0.98))
     return max(1, int(total_params - routed * (1 - top_k / experts)))
+
+
+def _loop_range(text: dict, layers: int) -> tuple[int, int, int]:
+    loop = text.get("loop_config")
+    if not isinstance(loop, dict):
+        return 0, 0, 1
+    start = int(loop.get("core_start") or 0)
+    end = int(loop.get("core_end") or 0)
+    passes = int(loop.get("num_passes") or 1)
+    if not (0 <= start < end <= layers and passes > 1):
+        return 0, 0, 1
+    return start, end, passes
+
+
+def _loop_factor(config: dict) -> float:
+    text = _text_config(config)
+    layers = _config_int(config, "num_hidden_layers", 0)
+    start, end, passes = _loop_range(text, layers)
+    if passes <= 1:
+        return 1.0
+    return (layers + (passes - 1) * (end - start)) / layers
 
 
 def kv_cache_cost(config: dict) -> tuple[int, int]:
@@ -661,18 +695,32 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
 
     layer_types = text.get("layer_types")
     if not (isinstance(layer_types, list) and len(layer_types) == layers):
-        interval = int(text.get("full_attention_interval") or 0)
-        layer_types = [
-            (
-                "full_attention"
-                if not interval or (i + 1) % interval == 0
-                else "linear_attention"
-            )
-            for i in range(layers)
-        ]
+        local_ids = text.get("local_layer_ids")
+        if isinstance(local_ids, list) and local_ids:
+            local_set = set(local_ids)
+            layer_types = [
+                "sliding_attention" if i in local_set else "full_attention"
+                for i in range(layers)
+            ]
+        else:
+            interval = int(text.get("full_attention_interval") or 0)
+            layer_types = [
+                (
+                    "full_attention"
+                    if not interval or (i + 1) % interval == 0
+                    else "linear_attention"
+                )
+                for i in range(layers)
+            ]
     shared = int(text.get("num_kv_shared_layers") or 0)
     if 0 < shared < layers:
         layer_types = layer_types[: layers - shared]
+    # Looped models allocate separate cache state for every core-layer visit.
+    start, end, passes = _loop_range(text, len(layer_types))
+    if passes > 1:
+        layer_types = (
+            layer_types[:start] + layer_types[start:end] * passes + layer_types[end:]
+        )
 
     kv_heads = int(
         text.get("num_key_value_heads") or text.get("num_attention_heads") or 0
@@ -686,7 +734,9 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
         return 0, 0
     global_heads = int(text.get("num_global_key_value_heads") or kv_heads)
     global_dim = int(text.get("global_head_dim") or head_dim)
-    window = int(text.get("sliding_window") or 0)
+    sliding_heads = int(text.get("swa_num_key_value_heads") or kv_heads)
+    sliding_dim = int(text.get("swa_head_dim") or head_dim)
+    window = int(text.get("sliding_window") or text.get("sliding_window_size") or 0)
 
     per_token = 0
     fixed = 0
@@ -694,7 +744,7 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
         if layer_type == "linear_attention":
             continue
         if layer_type == "sliding_attention" and window > 0:
-            fixed += window * kv_heads * head_dim * 4
+            fixed += window * sliding_heads * sliding_dim * 4
         else:
             per_token += global_heads * global_dim * 4
     return per_token, fixed
@@ -802,6 +852,9 @@ def _assemble_family(
     )
     if not builds:
         return None
+    max_context = _config_int(
+        config, "max_position_embeddings", 0, maximum=100_000_000
+    ) or _config_int(config, "model_max_length", 32768, maximum=100_000_000)
     return Family(
         name=name,
         model_type=facts["model_type"],
@@ -809,13 +862,12 @@ def _assemble_family(
         active_params=active_params(config, total),
         kv_bytes_per_token=per_token,
         kv_fixed_bytes=fixed,
-        max_context=_config_int(
-            config, "max_position_embeddings", 32768, maximum=100_000_000
-        ),
+        max_context=max_context,
         vision=isinstance(config.get("vision_config"), dict),
         audio=isinstance(config.get("audio_config"), dict),
         downloads=sum(int(getattr(row, "downloads", 0) or 0) for row, _ in rows),
         builds=builds,
+        loop_factor=_loop_factor(config),
     )
 
 
