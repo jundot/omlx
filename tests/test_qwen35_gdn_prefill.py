@@ -462,3 +462,41 @@ def test_pipelined_falls_back_for_unsupported_layouts(monkeypatch):
     v = mx.zeros((1, 8, 4, 128), dtype=mx.bfloat16)
     assert gdn.gated_delta_pipelined_supported(q, q, v)
     assert not gdn.gated_delta_pipelined_supported(q, q, v.astype(mx.float32))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+@pytest.mark.parametrize("T", [256, 301, 512])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("Hk,Hv", [(16, 32), (16, 48), (2, 2)])
+def test_nax_chunked_matches_stock_kernel(T, dtype, Hk, Hv):
+    from mlx_lm.models.gated_delta import gated_delta_kernel
+    from omlx.custom_kernels.attention import gated_delta as gdn
+
+    q, k, v, g, beta, state = _gdn_inputs(2 if Hk == 2 else 1, T, Hk, Hv, dtype, seed=T + Hv)
+    if not gdn.gated_delta_nax_chunked_supported(q, k, v):
+        pytest.skip("requires M5 NAX")
+    y_ref, s_ref = gated_delta_kernel(q, k, v, g, beta, state)
+    y, s = gdn.gated_delta_nax_chunked(q, k, v, g, beta, state)
+    mx.eval(y_ref, s_ref, y, s)
+
+    assert y.dtype == dtype and s.dtype == mx.float32
+    y_a, y_b = y.astype(mx.float32).reshape(-1), y_ref.astype(mx.float32).reshape(-1)
+    y_cos = float((y_a * y_b).sum() / (mx.sqrt((y_a * y_a).sum()) * mx.sqrt((y_b * y_b).sum()) + 1e-12))
+    s_cos = float((s * s_ref).sum() / (mx.sqrt((s * s).sum()) * mx.sqrt((s_ref * s_ref).sum()) + 1e-12))
+    assert y_cos > 0.9995 and s_cos > 0.9995
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+def test_nax_chunked_split_on_chunk_boundary_is_bitwise_equal():
+    from omlx.custom_kernels.attention import gated_delta as gdn
+
+    q, k, v, g, beta, _ = _gdn_inputs(1, 512, 16, 32, mx.bfloat16, seed=99)
+    if not gdn.gated_delta_nax_chunked_supported(q, k, v):
+        pytest.skip("requires M5 NAX")
+    y_all, s_all = gdn.gated_delta_nax_chunked(q, k, v, g, beta, None)
+    y_a, s_a = gdn.gated_delta_nax_chunked(q[:, :256], k[:, :256], v[:, :256], g[:, :256], beta[:, :256], None)
+    y_b, s_b = gdn.gated_delta_nax_chunked(q[:, 256:], k[:, 256:], v[:, 256:], g[:, 256:], beta[:, 256:], s_a)
+    mx.eval(y_all, s_all, y_a, y_b, s_b)
+    assert mx.array_equal(mx.concatenate([y_a, y_b], axis=1), y_all).item()
+    assert mx.array_equal(s_b, s_all).item()
+
