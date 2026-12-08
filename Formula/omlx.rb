@@ -9,7 +9,7 @@ class Omlx < Formula
 
   option "with-custom-kernel",
          "Build native custom kernels for Bonsai, GLM-5.2, MiniMax M3 and Qwen3.5/3.6/4 acceleration"
-  option "with-grammar", "Install xgrammar for structured output (requires torch, ~2GB)"
+  option "without-grammar", "Skip xgrammar structured output (avoids ~2GB torch download)"
 
   depends_on "rust" => :build
   depends_on arch: :arm64
@@ -119,7 +119,7 @@ class Omlx < Formula
     # [audio] is the only source of mlx-audio and of the Kokoro G2P stack
     # (misaki, spaCy) that the spaCy model check below needs. [cluster] adds
     # zeroconf, the only way the Cluster tab finds NVIDIA prefill helpers.
-    extras = build.with?("grammar") ? "audio,cluster,grammar" : "audio,cluster"
+    extras = build.without?("grammar") ? "audio,cluster" : "audio,cluster,grammar"
     install_spec = "#{buildpath}[#{extras}]"
     system(*pip_install, install_spec)
 
@@ -155,7 +155,7 @@ class Omlx < Formula
     python = libexec/"bin/python"
     site = Utils.safe_popen_read(python, "-c",
                                  "import site; print(site.getsitepackages()[0])").chomp
-    patch_xgrammar(python, site) if build.with?("grammar")
+    patch_xgrammar(python, site) unless build.without?("grammar")
     fix_custom_kernel_rpaths(python, site) if build.with?("custom-kernel")
   end
 
