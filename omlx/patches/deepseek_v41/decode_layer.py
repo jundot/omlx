@@ -170,7 +170,7 @@ _MIX_FINAL = r"""
     xn[d] = bfloat16_t(xb);
     // act_quant groups of 32 = one simdgroup
     const float s = act_scale(max(simd_max(abs(xb)), 1e-4f));
-    xq[d] = act_quant_value(xb, s);
+    store_aq(xq[d], act_quant_value(xb, s));
 """
 
 # K3/K9: MXFP8 GEMV for one or two matrices sharing an input, one simdgroup per row.
@@ -208,7 +208,7 @@ _ATTN_MID = r"""
         const float qb = float(bfloat16_t(float(qnw[d]) * (float(qa[d]) * rq)));
         qr[d] = bfloat16_t(qb);
         const float s = act_scale(max(simd_max(abs(qb)), 1e-4f));
-        qrq[d] = act_quant_value(qb, s);
+        store_aq(qrq[d], act_quant_value(qb, s));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // ---- kv_norm ----
@@ -277,7 +277,7 @@ _WOA = r"""
     if (sg == 0) {
         const float v = yb[lane];
         const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
-        yq[threadgroup_position_in_grid.x * 32 + lane] = act_quant_value(v, s);
+        store_aq(yq[threadgroup_position_in_grid.x * 32 + lane], act_quant_value(v, s));
     }
 """
 
@@ -470,7 +470,7 @@ _O_MERGE = r"""
         v = float(bfloat16_t((lane & 1u) ? a * sn + b * cs : a * cs - b * sn));
     }
     const float s = act_scale(max(simd_max(abs(v)), 1e-4f));
-    oq[idx] = act_quant_value(v, s);
+    store_aq(oq[idx], act_quant_value(v, s));
 """
 
 # ---- batched decode (B requests, one token each) ------------------------------------------
@@ -521,7 +521,7 @@ _WOA_NB = r"""
     for (uint v = sg; v < uint(NB); v += 8) {
         const float y = yb[v][lane];
         const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-        yq[v * (G * R) + threadgroup_position_in_grid.x * 32 + lane] = act_quant_value(y, s);
+        store_aq(yq[v * (G * R) + threadgroup_position_in_grid.x * 32 + lane], act_quant_value(y, s));
     }
 """
 
@@ -588,7 +588,7 @@ _WOA_MMA = r"""
     for (uint v = sg; v < uint(NB); v += 4 * KS) {
         const float y = yb[v][lane];
         const float s = act_scale(max(simd_max(abs(y)), 1e-4f));
-        yq[v * (G * R) + row32 + lane] = act_quant_value(y, s);
+        store_aq(yq[v * (G * R) + row32 + lane], act_quant_value(y, s));
     }
 """
 
@@ -600,18 +600,15 @@ _HC_POST = r"""
 """
 
 
-# Batched single-query attention over REQ requests: the request index selects that request's
-# window rows (WSTRIDE bytes each), its compressed rows (offset meta[5] into the concatenated
-# pooled buffer), its window / compressed index lists and its slice of every output; blocks
-# beyond the request's own count exit. The body is the single-request source. The slice
-# strides (widest index list meta[6], block count meta[7]) grow with the position, so they
-# are runtime data, not template values.
+# Invariant: meta_all holds 9 ints per request REQ; blocks from meta[4] on exit.
+# - meta[5] and meta[8]: the request's first row in pooled_all and in window_all
+# - meta[6] and meta[7]: the widest index list and the block count, the slice strides
 _ATTN_PRELUDE_B = r"""
     const uint REQ = threadgroup_position_in_grid.z;
-    const device int* meta = meta_all + REQ * 8;
+    const device int* meta = meta_all + REQ * 9;
     if (int(threadgroup_position_in_grid.y) >= meta[4]) return;
     const size_t cmax = size_t(meta[6]), nbmax = size_t(meta[7]);
-    auto window = window_all + size_t(REQ) * size_t(WSTRIDE);
+    auto window = window_all + size_t(meta[8]) * size_t(D + D / 32);
     auto pooled = pooled_all + size_t(meta[5]) * size_t(D / 2 + D / 16);
     auto wi = wi_all + size_t(REQ) * size_t(WIS);
     auto ci = ci_all + size_t(REQ) * cmax;
@@ -629,7 +626,7 @@ _ATTN_PV_B = _ATTN_PRELUDE_B + r"""
 """ + _ATTN_PV
 _O_MERGE_B = r"""
     const uint REQ = threadgroup_position_in_grid.y;
-    const device int* meta = meta_all + REQ * 8;
+    const device int* meta = meta_all + REQ * 9;
     const size_t nbmax = size_t(meta[7]);
     auto PV = PV_all + size_t(REQ) * size_t(NH) * nbmax * size_t(HD);
     auto DEN = DEN_all + size_t(REQ) * size_t(NH) * nbmax;

@@ -16,13 +16,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from starlette.requests import HTTPConnection
 
-from ..utils.network import is_loopback_bind_host
+from ..utils.network import is_loopback_bind, is_loopback_bind_host
 
 logger = logging.getLogger(__name__)
 
@@ -260,20 +261,21 @@ class KeyLockout(HTTPException):
         )
 
 
+def _server_host(conn: HTTPConnection) -> str | None:
+    return (getattr(conn, "scope", {}).get("server") or (None,))[0]
+
+
 def _client_key(conn: HTTPConnection) -> str | None:
     """Return the failure-budget key for a client, or None for this machine."""
     host = getattr(getattr(conn, "client", None), "host", None)
     if not isinstance(host, str):
         return "unknown"
-    # A peer with the local socket address is this machine on a LAN-IP bind.
-    server = getattr(conn, "scope", {}).get("server") or (None,)
-    if is_loopback_bind_host(host) or host == server[0]:
-        return None
+    if is_loopback_bind_host(host) or host == _server_host(conn):
+        return None if is_local_origin(conn) else "cross-site"
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
         return host
-    # Count an IPv4 client the same on IPv4 and dual-stack sockets.
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
@@ -282,7 +284,8 @@ def check_api_key(conn: HTTPConnection, verify: Callable[[], bool]) -> bool:
 
     Every endpoint that accepts an API key calls this, so all of them share
     one budget per client. A locked-out client gets KeyLockout before the
-    key is compared. Clients on this machine are not limited.
+    key is compared. Clients on this machine are not limited, but pages from
+    other sites share one budget.
     """
     client = _client_key(conn)
     if client is None:
@@ -297,7 +300,6 @@ def check_api_key(conn: HTTPConnection, verify: Callable[[], bool]) -> bool:
             return True
         if state is None:
             if len(_key_failures) >= _MAX_TRACKED_CLIENTS:
-                # Drop active lockouts only when no other entry is left.
                 oldest = next(
                     (k for k, v in _key_failures.items() if v.locked_until <= now),
                     next(iter(_key_failures)),
@@ -383,6 +385,15 @@ def _bearer_token(request: Request) -> Optional[str]:
     return token.strip()
 
 
+def is_local_origin(conn: HTTPConnection) -> bool:
+    """Return whether a request names this server and no other site sent it."""
+    url = conn.url
+    if not is_loopback_bind_host(url.hostname) and url.hostname != _server_host(conn):
+        return False
+    origin = conn.headers.get("origin")
+    return origin is None or urlsplit(origin).netloc == url.netloc
+
+
 async def require_admin(request: Request) -> bool:
     """FastAPI dependency to require admin authentication.
 
@@ -405,19 +416,17 @@ async def require_admin(request: Request) -> bool:
         ... async def get_settings(is_admin: bool = Depends(require_admin)):
         ...     return {"settings": "..."}
     """
-    # Skip admin auth when skip_api_key_verification is enabled
     if _get_global_settings is not None:
         gs = _get_global_settings()
         if gs is not None and gs.auth.skip_api_key_verification:
             from ..server import _server_state
-            from ..utils.network import is_loopback_bind
 
             active_host = gs.server.host
             if getattr(_server_state, "global_settings", None) is gs:
                 bind_host = getattr(_server_state, "bind_host", None)
                 if isinstance(bind_host, str):
                     active_host = bind_host
-            if is_loopback_bind(active_host):
+            if is_loopback_bind(active_host) and is_local_origin(request):
                 return True
 
     if verify_session(request):
@@ -427,7 +436,6 @@ async def require_admin(request: Request) -> bool:
     if token is not None:
         gs = _get_global_settings() if _get_global_settings is not None else None
         main_key = gs.auth.api_key if gs is not None else None
-        # Main key only: sub keys are for the inference API.
         if main_key and check_api_key(request, lambda: verify_api_key(token, main_key)):
             return True
         logger.warning("Rejected admin API key (fp=%s)", fingerprint_key(token))
@@ -437,7 +445,6 @@ async def require_admin(request: Request) -> bool:
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    # Browser requests (Accept: text/html) get redirected to login page
     accept = request.headers.get("accept", "")
     if "text/html" in accept and _web_ui_enabled:
         raise _RedirectToLogin()

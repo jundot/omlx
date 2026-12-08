@@ -165,6 +165,13 @@ class TestDetectModelType:
 
         assert detect_model_type(tmp_path) == "llm"
 
+    def test_detect_kimi_k31_with_a_vision_tower_as_llm(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "kimi_k31", "vision_config": {"depth": 28}})
+        )
+
+        assert detect_model_type(tmp_path) == "llm"
+
     def test_detect_embedding_model_by_type(self, tmp_path):
         """Test detection of embedding model by model_type."""
         config = {
@@ -379,7 +386,11 @@ class TestDetectModelType:
 
     @pytest.mark.parametrize(
         "model_type,architecture",
-        [("cohere2_moe", "Cohere2MoeForCausalLM"), ("flint", "FlintForCausalLM")],
+        [
+            ("cohere2_moe", "Cohere2MoeForCausalLM"),
+            ("flint", "FlintForCausalLM"),
+            ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
+        ],
     )
     def test_detect_native_text_model_as_vlm(self, tmp_path, model_type, architecture):
         """Text-only families implemented by mlx-vlm route to the VLM engine."""
@@ -2349,6 +2360,65 @@ class TestHfCacheDiscovery:
             discovered
         )
 
+    @pytest.mark.parametrize(
+        "org, name, config, discovered",
+        [
+            (
+                "thinkingmachines",
+                "Inkling-2-Mini",
+                {
+                    "model_type": "inkling2_loop",
+                    "quantization_config": {"quant_method": "modelopt"},
+                },
+                True,
+            ),
+            (
+                "baidu",
+                "ERNIE-5.5-Flash-Preview",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                True,
+            ),
+            (
+                "acme",
+                "ERNIE-5.5-Channel-FP8",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [1, 128],
+                    },
+                },
+                False,
+            ),
+            (
+                "deepseek-ai",
+                "DeepSeek-V4-Flash-DSpark",
+                {
+                    "model_type": "deepseek_v4",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                False,
+            ),
+        ],
+    )
+    def test_hf_cache_repackable_release_needs_no_mlx_metadata(
+        self, tmp_path, org, name, config, discovered
+    ):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, org, name)
+        (snapshot / "config.json").write_text(json.dumps(config))
+        (snapshot / "model.safetensors").write_bytes(b"0" * 64)
+
+        assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
+
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):
         """HF cache entries with safetensors format=mlx metadata are discovered."""
         np = pytest.importorskip("numpy")
@@ -2690,6 +2760,30 @@ class TestGgufDiscovery:
         models = discover_models(tmp_path / "models", tmp_path / "gguf")
 
         assert sorted(models) == ["Q-UD-Q4_K_XL", "Tiny-4bit"]
+
+    def test_split_variant_projector_inside_the_variant_folder(
+        self, tmp_path, write_gguf
+    ):
+        org = tmp_path / "models" / "unsloth"
+        for variant in ("Q8_0", "UD-Q4_K_XL"):
+            for part in (1, 2):
+                write_gguf(
+                    org / variant / f"Q-{variant}-{part:05d}-of-00002.gguf",
+                    QWEN_GGUF,
+                )
+            write_gguf(org / variant / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+        write_gguf(org / "Text-Q4_K_M.gguf", QWEN_GGUF)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+
+        assert {
+            model_id: [path.resolve() for path in Path(info.model_path).glob("mmproj*")]
+            for model_id, info in models.items()
+        } == {
+            "Q-Q8_0": [(org / "Q8_0" / "mmproj-BF16.gguf").resolve()],
+            "Q-UD-Q4_K_XL": [(org / "UD-Q4_K_XL" / "mmproj-BF16.gguf").resolve()],
+            "Text-Q4_K_M": [],
+        }
 
     def test_gguf_folder_lists_one_model_per_gguf(self, tmp_path, write_gguf):
         models_dir = tmp_path / "models"

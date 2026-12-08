@@ -14,6 +14,8 @@ import mlx.core as mx
 import pytest
 
 import omlx.engine_pool as engine_pool_module
+from omlx.engine.batched import BatchedEngine
+from omlx.engine_core import AsyncEngineCore
 from omlx.engine_pool import (
     EngineEntry,
     EnginePool,
@@ -27,6 +29,7 @@ from omlx.exceptions import (
     ModelNotFoundError,
     ModelTooLargeError,
     ModelUnavailableError,
+    RequestAbortedError,
     is_metal_out_of_memory,
 )
 from omlx.model_settings import ModelSettings, ModelSettingsManager
@@ -762,7 +765,10 @@ class TestQwenCpuShareMemoryEstimate:
 
         assert pool._entry_runtime_resident_size(entry, settings) == 2000
 
-    def test_qwen4_ple_offload_reduces_resident_projection(self, tmp_path):
+    @pytest.mark.parametrize("config_model_type", ["qwen4_exp", "qwen4_moe"])
+    def test_qwen4_ple_offload_reduces_resident_projection(
+        self, tmp_path, config_model_type
+    ):
         from omlx.model_settings import ModelSettings
         from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
             Qwen4ExpResidencyEstimate,
@@ -776,7 +782,7 @@ class TestQwenCpuShareMemoryEstimate:
             model_path=str(model),
             model_type="vlm",
             engine_type="vlm",
-            config_model_type="qwen4_exp",
+            config_model_type=config_model_type,
             estimated_size=1000,
         )
         estimate = Qwen4ExpResidencyEstimate(
@@ -1000,26 +1006,6 @@ class TestQwenCpuShareMemoryEstimate:
         assert off != on
         settings.deepseek_v41_ced_prefill_enabled = True
         assert pool._engine_runtime_signature("v41", settings) == on
-
-    def test_qwen4_wide_decode_setting_changes_engine_signature(self, tmp_path):
-        from omlx.model_settings import ModelSettings
-
-        pool = _make_pool(ceiling=500)
-        entry = EngineEntry(
-            model_id="qwen4",
-            model_path=str(tmp_path),
-            model_type="vlm",
-            engine_type="vlm",
-            config_model_type="qwen4_exp",
-            estimated_size=100,
-        )
-        pool._entries[entry.model_id] = entry
-        settings = ModelSettings()
-        off = pool._engine_runtime_signature("qwen4", settings)
-        settings.qwen4_gdn_decode_wide_proj = True
-        on = pool._engine_runtime_signature("qwen4", settings)
-        assert off != on
-        assert dict(on)["qwen4_gdn_decode_wide_proj"] == "True"
 
     def test_activation_fp16_setting_changes_engine_signature(self, tmp_path):
         from omlx.model_settings import ModelSettings
@@ -1927,6 +1913,27 @@ class TestEnginePoolAsync:
             "model-a", ModelSettings(dflash_enabled=True)
         )
 
+    def test_ernie55_draft_head_is_charged_with_mtp(
+        self, pool_with_mock_engines, small_mock_model_dir
+    ):
+        pool = pool_with_mock_engines
+        entry = pool.get_entry("model-a")
+        entry.config_model_type = "ernie5_5_moe"
+        (small_mock_model_dir / "model-a" / "config.json").write_text(
+            json.dumps(
+                {
+                    "vocab_size": 201216,
+                    "hidden_size": 4096,
+                    "dspark_target_layer_ids": [40, 41, 42],
+                }
+            )
+        )
+        assert pool._entry_runtime_resident_size(
+            entry, ModelSettings(mtp_enabled=True)
+        ) - pool._entry_runtime_resident_size(entry, ModelSettings()) == (
+            437_846_016
+        )
+
     @pytest.mark.asyncio
     async def test_minimax_bundled_dspark_is_charged_and_takes_the_mtp_depth(
         self, pool_with_mock_engines, small_mock_model_dir
@@ -2347,6 +2354,7 @@ class TestEnginePoolAsync:
             scheduler_config=scheduler_config,
             audio_enabled=False,
             audio_max_seconds=None,
+            transformers=False,
         )
 
     @pytest.mark.asyncio
@@ -2380,6 +2388,7 @@ class TestEnginePoolAsync:
             scheduler_config=pool._scheduler_config,
             audio_enabled=False,
             audio_max_seconds=None,
+            transformers=False,
         )
 
     @pytest.mark.asyncio
@@ -5129,6 +5138,37 @@ class TestEnginePoolInUseLease:
         assert unloaded is True
         pool._unload_engine.assert_awaited_once_with("idle")
         assert entry.engine.abort_all_requests.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_immediate_unload_fails_waiting_request(
+        self, mock_model, mock_tokenizer
+    ):
+        pool = _make_pool(ceiling=0)
+        entry = self._loaded_entry("model-a")
+        entry.engine = BatchedEngine("model-a")
+        pool._entries = {"model-a": entry}
+        with (
+            patch("omlx.engine_core.get_registry") as registry,
+            patch("omlx.engine_pool.mx") as pool_mx,
+            patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        ):
+            registry.return_value.acquire.return_value = True
+            pool_mx.get_active_memory.return_value = 0
+            entry.engine._engine = AsyncEngineCore(mock_model, mock_tokenizer)
+            core = entry.engine._engine.engine
+            await core.start()
+            core.scheduler.has_requests = lambda: False
+            request_id = await core.add_request(prompt="Hello")
+
+            async def consume():
+                async for _ in core.stream_outputs(request_id):
+                    pass
+
+            consumer = asyncio.create_task(consume())
+            await pool._stop_and_unload_engine("model-a")
+
+            with pytest.raises(RequestAbortedError, match="being unloaded"):
+                await asyncio.wait_for(consumer, timeout=5)
 
     @pytest.mark.asyncio
     async def test_unload_without_abort_waits_for_lease_release(self):

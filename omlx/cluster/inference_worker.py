@@ -25,6 +25,7 @@ from typing import Any
 
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from .control_plane import RankControlPlane
+from .coordinator_route import coordinator_addresses, listen_addresses
 from .deployment import (
     decode_worker_contract,
     decode_worker_path_map,
@@ -1318,8 +1319,8 @@ def _guard_effective_stage(
     # The worker writes to stdout, which the launcher captures per rank.
     print(
         f"rank {rank} was planned {planned_layers} layers but the loader will "
-        f"take {effective_layers} ({effective_bytes / 1024**3:.1f} GiB, not "
-        f"{assignment.planned_weight_bytes / 1024**3:.1f} GiB) — guarding "
+        f"take {effective_layers} ({effective_bytes / 1024**3:.1f} GB, not "
+        f"{assignment.planned_weight_bytes / 1024**3:.1f} GB) — guarding "
         f"against what will load",
         flush=True,
     )
@@ -1405,6 +1406,22 @@ def _apply_rank_wired_limit(budget_bytes: int) -> int:
         )
         return 0
     return int(applied or 0)
+
+
+def _rank_control_plane(
+    args: argparse.Namespace, *, rank: int, world_size: int
+) -> RankControlPlane | None:
+    if not (args.control_host and args.control_port and args.control_token):
+        return None
+    addresses = coordinator_addresses(world_size, args.control_host)
+    return RankControlPlane(
+        rank=rank,
+        world_size=world_size,
+        host=addresses[rank],
+        port=args.control_port,
+        token=args.control_token,
+        listen_hosts=listen_addresses(addresses),
+    )
 
 
 def run_worker(args: argparse.Namespace) -> int:
@@ -1731,17 +1748,9 @@ def run_worker(args: argparse.Namespace) -> int:
                     world_size,
                     timeout=args.load_timeout,
                 )
-                control_context = (
-                    RankControlPlane(
-                        rank=rank,
-                        world_size=world_size,
-                        host=args.control_host,
-                        port=args.control_port,
-                        token=args.control_token,
-                    )
-                    if args.control_host and args.control_port and args.control_token
-                    else nullcontext(None)
-                )
+                control_context = _rank_control_plane(
+                    args, rank=rank, world_size=world_size
+                ) or nullcontext(None)
                 ssd_cache_dir = _prompt_cache_ssd_dir(
                     args, rank, numerics_revision_for_model(provider.model)
                 )
@@ -1855,7 +1864,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Which admission ceiling this rank measures against, matching the "
             "single-node memory guard tier. Overrides the tier carried in the "
-            "plan. A user who capped this Mac and got a rank admitting 67 GiB "
+            "plan. A user who capped this Mac and got a rank admitting 67 GB "
             "above the cap is the reason this is plumbed at all."
         ),
     )

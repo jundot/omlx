@@ -27,6 +27,8 @@ from typing import Literal
 from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
+from .model_settings import QWEN4_EXP_MODEL_TYPES
+from .patches.inkling2 import INKLING2_MODEL_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +100,12 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
     "lfm3",
     # mlx-lm ships its own deepseek_v41 without the oMLX cache and kernels.
     "deepseek_v41",
+    "ernie5_5_moe",
     "glm5_next",
     # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
     "hy_v4_vl",
     "hy_v4_flash",
+    *QWEN4_EXP_MODEL_TYPES,
     "minimax_m3",
     # The VLM engine's loader also reads the earlier oMLX layout of text-only
     # Muse Spark conversions.
@@ -113,6 +117,7 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
 # deliberately failing an mlx-vlm load and relying on the engine-pool fallback.
 # Remove a family once mlx-vlm provides its multimodal implementation.
 MLX_LM_TEXT_ONLY_MODEL_TYPES = {
+    "kimi_k31",
     "mimo_v2",
     "mimo_v2_flash",
 }
@@ -828,6 +833,9 @@ def detect_model_type(model_path: Path) -> ModelType:
                 "sidecar is present; using the LLM engine",
                 model_type,
             )
+        return "llm"
+
+    if normalized_type in QWEN4_EXP_MODEL_TYPES and not _has_vision_subconfig(config):
         return "llm"
 
     if normalized_type in VLM_NATIVE_TEXT_MODEL_TYPES:
@@ -1653,6 +1661,29 @@ def _declared_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_ernie5_5_release_config(config: dict) -> bool:
+    """True for the FP4 or FP8 ERNIE 5.5 release its loader repacks."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") == "ernie5_5_moe"
+        and config.get("quantization") is None
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "fp8"
+        and quantization.get("weight_block_size") == [128, 128]
+    )
+
+
+def is_inkling2_release_config(config: dict) -> bool:
+    """True for the ModelOpt Inkling 2 release its loader repacks."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") in INKLING2_MODEL_TYPES
+        and not isinstance(config.get("quantization"), dict)
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "modelopt"
+    )
+
+
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
@@ -1697,6 +1728,14 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         logger.info(
             f"Treating HF cache model as MLX-compatible speculative-decoding "
             f"helper: {source_repo_id}"
+        )
+        return True
+
+    if isinstance(config, dict) and (
+        is_ernie5_5_release_config(config) or is_inkling2_release_config(config)
+    ):
+        logger.info(
+            f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
         )
         return True
 
@@ -1802,8 +1841,9 @@ def _register_model(
         except Exception:
             pass
 
-        # Keep text-only capability metadata when selecting the VLM MTP engine.
-        if model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
+        if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
+            engine_type = "vlm"
+        elif model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
             engine_type = "vlm"
             logger.info(
                 "%s is text-only Gemma 4 with a merged MTP head; serving it "

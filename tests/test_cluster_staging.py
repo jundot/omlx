@@ -823,7 +823,7 @@ def test_a_transfer_that_would_not_fit_is_refused_before_copying(tmp_path):
         check_disk_for_staging(plan, tmp_path, free_bytes=50 * 1024**3)
 
     message = str(excinfo.value)
-    assert "100.0 GiB" in message and "50.0 GiB" in message
+    assert "100.0 GB" in message and "50.0 GB" in message
     assert "Free up" in message, "must say how much short it is"
 
 

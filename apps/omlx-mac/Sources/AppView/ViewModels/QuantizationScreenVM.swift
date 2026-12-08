@@ -25,15 +25,9 @@ final class QuantizationScreenVM {
     private(set) var tasks: [OQTaskDTO] = []
     private(set) var estimate: OQEstimateResponse?
 
-    // Upload state — covers the sheet + the Upload Tasks section. The token
-    // is hydrated from Keychain on `start()` and re-written after a
-    // successful `validateHFUploadToken` round-trip. We hold it in plain
-    // memory while the screen is mounted so the sheet's SecureField stays
-    // bound; it never gets persisted anywhere except the Keychain.
     var uploadTasks: [HFUploadTaskDTO] = []
     var uploadTarget: OQTaskDTO?
     var uploadCandidateModels: [HFUploadModelInfo] = []
-    var uploadToken: String = ""
     var uploadValidatedUsername: String?
     var uploadOrgs: [HFOrgInfo] = []
     var uploadNamespace: String = ""
@@ -131,11 +125,6 @@ final class QuantizationScreenVM {
 
     func start(client: OMLXClient) async {
         self.client = client
-        // Hydrate the HF token from Keychain. Silent on miss — the sheet
-        // shows an empty SecureField and the user can paste a new token.
-        if let stored = Keychain.read(), !stored.isEmpty {
-            self.uploadToken = stored
-        }
         await loadModels()
         await loadUploadCandidates()
         await loadTasks()
@@ -373,34 +362,29 @@ final class QuantizationScreenVM {
 
     // MARK: Upload actions
 
-    /// Validates the current `uploadToken` against `/api/upload/validate-token`.
-    /// On success the token is persisted to the Keychain so the next session
-    /// skips this round-trip, and the namespace defaults to the returned
-    /// username (with orgs available via the Popup in the sheet).
+    /// Validates the server's stored HF token against `/api/upload/validate-token`.
+    /// On success the namespace defaults to the returned username (with orgs
+    /// available via the Popup in the sheet).
     func validateUploadToken(client: OMLXClient) async {
-        let token = uploadToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else {
-            lastUploadError = String(localized: "quant.upload.error.empty_token",
-                                     defaultValue: "Token is empty",
-                                     comment: "Validation error when the HF token field is empty before validation")
-            return
-        }
         isValidatingToken = true
         lastUploadError = nil
         defer { isValidatingToken = false }
         do {
-            let resp = try await client.validateHFUploadToken(hfToken: token)
+            let resp = try await client.validateHFUploadToken()
             self.uploadValidatedUsername = resp.username
             self.uploadOrgs = resp.orgs
             self.uploadNamespace = resp.username
-            Keychain.write(token)
         } catch {
             self.uploadValidatedUsername = nil
             self.uploadOrgs = []
             self.uploadNamespace = ""
-            self.lastUploadError = String(localized: "quant.upload.error.validate_failed",
-                                          defaultValue: "Validate failed: \(error.omlxDescription)",
-                                          comment: "Error message when HF token validation throws. Placeholder is the underlying error description")
+            let failed = String(localized: "quant.upload.error.validate_failed",
+                                defaultValue: "Validate failed: \(error.omlxDescription)",
+                                comment: "Error message when HF token validation throws. Placeholder is the underlying error description")
+            let hint = String(localized: "quant.upload.error.validate_hint",
+                              defaultValue: "Set the Hugging Face token in Settings > Server.",
+                              comment: "Appended to the validation error to point at the screen where the HF token is set")
+            self.lastUploadError = "\(failed) \(hint)"
         }
     }
 

@@ -937,6 +937,8 @@ final class MenubarController: NSObject {
         } ?? String(localized: "menubar.alert.pid_unknown",
                     defaultValue: "unknown PID",
                     comment: "Substring used when the conflicting process PID couldn't be determined")
+
+        let canAct = conflict.isOMLX && conflict.pid != nil
         alert.informativeText = conflict.isOMLX
             ? String(localized: "menubar.alert.port_in_use.omlx",
                      defaultValue: "Another oMLX server is already running on this port (\(pidStr)). Stop it before starting a new instance, or change the port in Settings.",
@@ -944,11 +946,38 @@ final class MenubarController: NSObject {
             : String(localized: "menubar.alert.port_in_use.other",
                      defaultValue: "Another process (\(pidStr)) is listening on port \(String(port)). Choose a different port in Settings or terminate that process.",
                      comment: "Port-conflict alert body when an unrelated process owns the port")
-        alert.addButton(withTitle: String(localized: "menubar.alert.ok",
-                                          defaultValue: "OK",
-                                          comment: "Default dismiss button on the port-conflict alert"))
+
+        if canAct {
+            alert.addButton(withTitle: String(localized: "menubar.alert.take_over",
+                                              defaultValue: "Take Over",
+                                              comment: "Port-conflict alert button that adopts the already-running oMLX server instead of starting a new one"))
+            alert.addButton(withTitle: String(localized: "menubar.alert.stop_it",
+                                              defaultValue: "Stop It",
+                                              comment: "Port-conflict alert button that terminates the conflicting oMLX server"))
+            alert.addButton(withTitle: String(localized: "common.cancel", defaultValue: "Cancel"))
+        } else {
+            alert.addButton(withTitle: String(localized: "menubar.alert.ok",
+                                              defaultValue: "OK",
+                                              comment: "Default dismiss button on the port-conflict alert"))
+        }
         alert.window.level = .floating
-        alert.runModal()
+
+        guard canAct else {
+            alert.runModal()
+            return
+        }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            _ = server?.adoptExternal(conflict)
+        case .alertSecondButtonReturn:
+            guard let server else { break }
+            _ = server.adoptExternal(conflict)
+            Task { @MainActor in
+                await server.stop()
+            }
+        default:
+            lastPresentedPortConflictKey = nil
+        }
     }
 
     private func presentServerFailureAlert(message: String, logURL: URL) {

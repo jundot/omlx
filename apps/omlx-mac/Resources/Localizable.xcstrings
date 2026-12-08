@@ -206,7 +206,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "一次 web_search 调用返回多少个来源（1-10）。"
+            "value" : "一次 web_search 调用返回多少个来源（1–10）。"
           }
         }
       }
@@ -905,6 +905,12 @@
       "comment" : "Web search settings validation",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geben Sie eine ganze Zahl zwischen 1 und 10 ein."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -916,6 +922,12 @@
             "state" : "translated",
             "value" : "Inserisci un numero intero tra 1 e 10."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入 1 到 10 之间的整数。"
+          }
         }
       }
     },
@@ -923,6 +935,12 @@
       "comment" : "Web search settings validation",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geben Sie eine ganze Zahl größer als null ein."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -934,6 +952,12 @@
             "state" : "translated",
             "value" : "Inserisci un numero intero maggiore di zero."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入大于 0 的整数。"
+          }
         }
       }
     },
@@ -941,6 +965,12 @@
       "comment" : "Row label for the Claude Desktop aliases toggle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Desktop"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -948,6 +978,12 @@
           }
         },
         "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Desktop"
+          }
+        },
+        "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Claude Desktop"
@@ -1119,6 +1155,12 @@
     },
     "models.updates.check" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nach Updates suchen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1130,11 +1172,23 @@
             "state" : "translated",
             "value" : "Cerca aggiornamenti"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "检查更新"
+          }
         }
       }
     },
     "models.updates.nothing" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keine Modelle für die Update-Prüfung."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1146,11 +1200,23 @@
             "state" : "translated",
             "value" : "Nessun modello idoneo da verificare."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有符合条件的模型可检查。"
+          }
         }
       }
     },
     "models.updates.result" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verfügbare Updates: %lld · Geprüft: %lld · Fehlgeschlagen: %lld"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1162,11 +1228,23 @@
             "state" : "translated",
             "value" : "Aggiornamenti disponibili: %lld · Verificati: %lld · Non riusciti: %lld"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有可用更新：%lld · 已检查：%lld · 失败：%lld"
+          }
         }
       }
     },
     "models.updates.available" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update verfügbar"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1178,11 +1256,23 @@
             "state" : "translated",
             "value" : "Aggiornamento disponibile"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有可用更新"
+          }
         }
       }
     },
     "models.updates.details" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Dateien · %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1194,11 +1284,23 @@
             "state" : "translated",
             "value" : "%lld file · %@"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 个文件 · %@"
+          }
         }
       }
     },
     "models.updates.preview_label" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update für %@ prüfen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1210,11 +1312,23 @@
             "state" : "translated",
             "value" : "Rivedi l'aggiornamento di %@"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查看 %@ 的更新"
+          }
         }
       }
     },
     "models.updates.check_failed" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Prüfung auf Modell-Updates ist fehlgeschlagen. Die vorherigen Ergebnisse sind der letzte bekannte Stand."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1226,11 +1340,23 @@
             "state" : "translated",
             "value" : "Impossibile verificare gli aggiornamenti dei modelli. I risultati precedenti sono gli ultimi noti."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法检查模型更新。仍显示上次已知结果。"
+          }
         }
       }
     },
     "models.updates.check_error" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Modell-Updates konnten nicht geprüft werden: %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1242,11 +1368,23 @@
             "state" : "translated",
             "value" : "Impossibile verificare gli aggiornamenti dei modelli: %@"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法检查模型更新：%@"
+          }
         }
       }
     },
     "models.updates.start_error" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Modell-Update konnte nicht gestartet werden: %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1257,6 +1395,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Impossibile avviare l'aggiornamento del modello: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法开始模型更新：%@"
           }
         }
       }
@@ -1286,6 +1430,12 @@
             "state" : "translated",
             "value" : "기본값으로 초기화"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "恢复默认值"
+          }
         }
       }
     },
@@ -1313,6 +1463,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "기본값을 불러옵니다. 경로와 API 키는 유지됩니다. Apply를 눌러 저장하세요."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "恢复默认值。路径和 API 密钥会保留。点击“应用”保存。"
           }
         }
       }
@@ -1342,6 +1498,12 @@
             "state" : "translated",
             "value" : "설정 초기화"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重置设置"
+          }
         }
       }
     },
@@ -1369,6 +1531,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "설정값을 초기화했습니다. Apply를 눌러야 저장됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置已恢复为默认值。点击“应用”保存更改。"
           }
         }
       }
@@ -3119,7 +3287,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "每个项目在菜单栏显示提示处理和 Token 生成速度。点击一个查看详情和实时图表。"
+            "value" : "每个项目在菜单栏显示提示词处理和 Token 生成速度。点击一个查看详情和实时图表。"
           }
         }
       }
@@ -3587,7 +3755,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仪表盘"
+            "value" : "控制台"
           }
         }
       }
@@ -4307,7 +4475,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "运行时间"
+            "value" : "运行时长"
           }
         }
       }
@@ -7643,7 +7811,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已加载或未加载 — 服务器将按需加载"
+            "value" : "已加载或未加载——服务器将按需加载"
           }
         }
       }
@@ -7709,7 +7877,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "镜像全局设置并立即保存 — 服务使用相同模式，因此测量值保持有效"
+            "value" : "镜像全局设置并立即保存——服务使用相同模式，因此测量值保持有效"
           }
         }
       }
@@ -7919,7 +8087,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此基准测试可能需要很长时间 — 验证会在测量大小处预填充真实提示，对于大型模型可能需要很多分钟。开始时所有已加载的模型都会被卸载，中断活动请求。完成后，结果会自动应用到模型的上下文窗口设置。"
+            "value" : "此基准测试可能需要很长时间——验证会在测量大小处预填充真实提示，对于大型模型可能需要很多分钟。开始时所有已加载的模型都会被卸载，并中断正在进行的请求。完成后，结果会自动应用到模型的上下文窗口设置。"
           }
         }
       }
@@ -8267,7 +8435,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此基准测试使用 mlx-lm。VLM MTP drafter 将被忽略，结果仅衡量 LM 基线。"
+            "value" : "此基准测试使用 mlx-lm。VLM MTP 草稿模型将被忽略，结果仅衡量 LM 基线。"
           }
         },
         "zh-Hant" : {
@@ -8999,7 +9167,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "单请求 TTFT/TPOT + 连续批处理 TPS，跨上下文长度和批次大小扫描。结果保留在内存中，直到屏幕卸载。"
+            "value" : "单请求 TTFT/TPOT + 连续批处理 TPS，跨上下文长度和批次大小扫描。结果保留在内存中，直到离开该页面。"
           }
         }
       }
@@ -9491,7 +9659,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "已加载或未加载 — 服务器将按需加载"
+            "value" : "已加载或未加载——服务器将按需加载"
           }
         }
       }
@@ -9923,7 +10091,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "TTFT（毫秒）"
+            "value" : "TTFT (ms)"
           }
         }
       }
@@ -14118,7 +14286,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工具配置"
+            "value" : "工具配置档"
           }
         }
       }
@@ -14324,6 +14492,12 @@
             "state" : "translated",
             "value" : "MarkItDown"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MarkItDown"
+          }
         }
       }
     },
@@ -14347,6 +14521,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Attiva MarkItDown"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 MarkItDown"
           }
         }
       }
@@ -14372,6 +14552,12 @@
             "state" : "translated",
             "value" : "Pre-elabora gli allegati supportati prima delle richieste all'LLM."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在向 LLM 发起请求前预处理支持的文件附件。"
+          }
         }
       }
     },
@@ -14395,6 +14581,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Mostra come modello"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "作为模型显示"
           }
         }
       }
@@ -14420,6 +14612,12 @@
             "state" : "translated",
             "value" : "Espone MarkItDown negli elenchi dei modelli per richieste dirette di conversione in Markdown."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在模型列表中显示 MarkItDown，以便直接发起 Markdown 转换请求。"
+          }
         }
       }
     },
@@ -14443,6 +14641,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Dimensione max file"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最大文件大小"
           }
         }
       }
@@ -14468,6 +14672,12 @@
             "state" : "translated",
             "value" : "Rifiuta i documenti allegati più grandi prima della conversione."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "转换前拒绝大于此大小的文档附件。"
+          }
         }
       }
     },
@@ -14491,6 +14701,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "File max per richiesta"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每次请求的最大文件数"
           }
         }
       }
@@ -14516,6 +14732,12 @@
             "state" : "translated",
             "value" : "Limita i documenti allegati convertiti in una richiesta."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "限制单次请求中转换的文档附件数量。"
+          }
         }
       }
     },
@@ -14539,6 +14761,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Motore di elaborazione PDF"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PDF 处理引擎"
           }
         }
       }
@@ -14564,6 +14792,12 @@
             "state" : "translated",
             "value" : "Scegli se le richieste con documenti PDF vengono elaborate da MarkItDown o da un motore OCR."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择 PDF 文档请求由 MarkItDown 本身处理，还是由 OCR 引擎处理。"
+          }
         }
       }
     },
@@ -14587,6 +14821,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Il modello OCR selezionato non è disponibile. I PDF usano MarkItDown finché il modello non torna disponibile o non selezioni un altro motore."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所选的 OCR 模型不可用。在模型恢复可用或你选择其他引擎之前，PDF 将使用 MarkItDown。"
           }
         }
       }
@@ -14612,6 +14852,12 @@
             "state" : "translated",
             "value" : "Con MarkItDown i PDF scansionati o di sole immagini non vengono elaborati e quelli con tabelle potrebbero essere elaborati in modo errato."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择 MarkItDown 时，扫描件或纯图片 PDF 会失败，含表格的 PDF 可能无法正确处理。"
+          }
         }
       }
     },
@@ -14635,6 +14881,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Inserisci un numero intero maggiore di zero."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入大于 0 的整数。"
           }
         }
       }
@@ -14660,6 +14912,12 @@
             "state" : "translated",
             "value" : "Motori esterni"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "外部引擎"
+          }
         }
       }
     },
@@ -14684,6 +14942,12 @@
             "state" : "translated",
             "value" : "Serve un modello con un altro motore di inferenza in un processo separato. Scegli il motore per ogni modello in Impostazioni modello → Avanzate."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在独立进程中用其他推理引擎提供模型服务。在“模型设置 → 高级”中为每个模型选择引擎。"
+          }
         }
       }
     },
@@ -14691,6 +14955,12 @@
       "comment" : "Section header for the per-tool launcher grid",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anwendungen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14715,6 +14985,12 @@
       "comment" : "Subtitle for the Applications section",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modell und Launcher-Befehl für jedes Tool, das mit oMLX kommuniziert."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14739,6 +15015,12 @@
       "comment" : "Display name for the Claude Code integration",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Code"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14763,6 +15045,12 @@
       "comment" : "Hint under the tool grid while no tool is selected",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wählen Sie ein Tool aus, um seinen Launcher-Befehl zu sehen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14787,6 +15075,12 @@
       "comment" : "Row label for the per-tool default model picker",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standardmodell"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14972,6 +15266,12 @@
             "state" : "translated",
             "value" : "Prefill su Neural Engine"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "神经网络引擎预填充"
+          }
         }
       }
     },
@@ -14995,6 +15295,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Consente a Splash di eseguire parte dei prompt lunghi su Neural Engine quando è più veloce."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在速度更快时，让 Splash 把长提示词的一部分放到神经网络引擎上运行。"
           }
         }
       }
@@ -15020,6 +15326,12 @@
             "state" : "translated",
             "value" : "Salva"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用"
+          }
         }
       }
     },
@@ -15044,6 +15356,12 @@
             "state" : "translated",
             "value" : "Auto"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动"
+          }
         }
       }
     },
@@ -15064,6 +15382,12 @@
           }
         },
         "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Splash"
+          }
+        },
+        "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Splash"
@@ -15092,6 +15416,12 @@
             "state" : "translated",
             "value" : "Percorso del launcher splash o splash-m1."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "splash 或 splash-m1 启动器的路径。"
+          }
         }
       }
     },
@@ -15115,6 +15445,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Scegli launcher"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择启动器"
           }
         }
       }
@@ -15140,6 +15476,12 @@
             "state" : "translated",
             "value" : "Scegli il launcher splash o splash-m1."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择 splash 或 splash-m1 启动器。"
+          }
         }
       }
     },
@@ -15163,6 +15505,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Seleziona"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择"
           }
         }
       }
@@ -15188,6 +15536,12 @@
             "state" : "translated",
             "value" : "Annulla"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "取消"
+          }
         }
       }
     },
@@ -15211,6 +15565,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Modifica"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更改"
           }
         }
       }
@@ -15236,6 +15596,12 @@
             "state" : "translated",
             "value" : "Impostato tramite percorso"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已通过路径设置"
+          }
         }
       }
     },
@@ -15259,6 +15625,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Rilevato automaticamente"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已自动找到"
           }
         }
       }
@@ -15284,6 +15656,12 @@
             "state" : "translated",
             "value" : "Precisione della cache KV"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "KV 缓存精度"
+          }
         }
       }
     },
@@ -15307,6 +15685,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "A parità di memoria, int8 contiene circa il doppio del contesto di bf16."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在相同内存下，int8 可容纳的上下文约为 bf16 的两倍。"
           }
         }
       }
@@ -15332,6 +15716,12 @@
             "state" : "translated",
             "value" : "Precisione delle attivazioni"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "激活精度"
+          }
         }
       }
     },
@@ -15355,6 +15745,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Su M5 e successivi bf16 mantiene l'attenzione in bf16; auto lascia che Splash usi int8 dove è più veloce. Vale da Splash 1.6.1."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bf16 在 M5 及之后的芯片上让注意力保持 bf16；auto 交由 Splash 在更快时选择 int8。仅 Splash 1.6.1 及以上生效。"
           }
         }
       }
@@ -15380,6 +15776,12 @@
             "state" : "translated",
             "value" : "Applica"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用"
+          }
         }
       }
     },
@@ -15403,6 +15805,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Inserisci un numero intero di gigabyte o lascia il campo vuoto per il valore automatico."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入整数 GB，或将字段留空以自动设置。"
           }
         }
       }
@@ -15428,6 +15836,12 @@
             "state" : "translated",
             "value" : "Richieste simultanee"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "并发请求数"
+          }
         }
       }
     },
@@ -15451,6 +15865,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Quante richieste ogni modello Splash gestisce contemporaneamente. Auto usa il valore predefinito di Splash, 4. Vale da Splash 1.7.1."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "每个 Splash 模型同时处理的请求数。自动使用 Splash 的默认值 4。适用于 Splash 1.7.1 及更高版本。"
           }
         }
       }
@@ -15476,6 +15896,12 @@
             "state" : "translated",
             "value" : "Limite di memoria"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内存上限"
+          }
         }
       }
     },
@@ -15499,6 +15925,72 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Se vuoto, Splash riceve la memoria necessaria per l'intera finestra di contesto; un limite più alto lascia più spazio alla sua cache dei prefissi."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "留空时，Splash 会获得足以容纳完整上下文窗口的内存；上限越大，前缀缓存的空间越多。"
+          }
+        }
+      }
+    },
+    "integrations.splash.sparse_kv_memory" : {
+      "comment" : "Row label for the Splash sparse KV memory cache size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sparse-KV-Speicher"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sparse KV Memory"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Memoria KV sparsa"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "稀疏 KV 内存"
+          }
+        }
+      }
+    },
+    "integrations.splash.sparse_kv_memory.sub" : {
+      "comment" : "Sublabel for the Splash sparse KV memory cache size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arbeitsspeicher, den Qwen3.8-Flash-Next und Qwen4-35B-A3B für KV-Blöcke behalten, die sie von der SSD zurücklesen. Leer nutzt Splashs Minimum. Gilt ab Splash 1.4.0."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM that Qwen3.8-Flash-Next and Qwen4-35B-A3B keep for KV blocks they read back from the SSD. Empty uses Splash's minimum. Applies to Splash 1.4.0 and later."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM che Qwen3.8-Flash-Next e Qwen4-35B-A3B riservano ai blocchi KV riletti dall'SSD. Vuoto usa il minimo di Splash. Vale da Splash 1.4.0."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Qwen3.8-Flash-Next 和 Qwen4-35B-A3B 为从 SSD 读回的 KV 块保留的内存。留空则使用 Splash 的最小值。适用于 Splash 1.4.0 及更高版本。"
           }
         }
       }
@@ -15524,6 +16016,12 @@
             "state" : "translated",
             "value" : "Cache SSD"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SSD 缓存"
+          }
         }
       }
     },
@@ -15547,6 +16045,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cache dei prefissi di Splash nella cartella della cache SSD di oMLX. Se vuoto, usa la dimensione della cache SSD di oMLX; 0 la disattiva."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Splash 在 oMLX SSD 缓存文件夹中的前缀缓存。留空则沿用 oMLX 的 SSD 缓存大小；0 表示关闭。"
           }
         }
       }
@@ -15572,6 +16076,12 @@
             "state" : "translated",
             "value" : "Si applica a ogni modello Splash e la cache di un modello resta dopo lo scaricamento, quindi il totale può arrivare a questa dimensione moltiplicata per il numero di modelli Splash usati. Imposta una dimensione se ne usi più di uno."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此大小按每个 Splash 模型分别计算，模型卸载后缓存仍会保留，因此总占用最多可达此大小乘以使用过的 Splash 模型数量。使用多个 Splash 模型时请设置一个大小。"
+          }
         }
       }
     },
@@ -15595,6 +16105,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Rileva automaticamente"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动检测"
           }
         }
       }
@@ -15883,6 +16399,456 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Mistral Vibe"
+          }
+        }
+      }
+    },
+    "integrations.transformers.download" : {
+      "comment" : "Button that downloads the PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Herunterladen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download"
+          }
+        }
+      }
+    },
+    "integrations.transformers.enabled" : {
+      "comment" : "Row label for the Transformers engine switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformers-Engine aktivieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable Transformers Engine"
+          }
+        }
+      }
+    },
+    "integrations.transformers.enabled.needs_runtime" : {
+      "comment" : "Sublabel for the Transformers engine switch before the runtime is downloaded",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Laden Sie zuerst die PyTorch-Laufzeit herunter."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download the PyTorch runtime first."
+          }
+        }
+      }
+    },
+    "integrations.transformers.enabled.sub" : {
+      "comment" : "Sublabel for the Transformers engine switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch wird beim Serverstart geladen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch loads when the server starts."
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest" : {
+      "comment" : "Row label for the downloadable newer transformers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste Transformers-Version"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Latest Transformers"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.bundled" : {
+      "comment" : "Latest transformers row: the transformers version the app ships",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mitgeliefert %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bundled %@"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.checking" : {
+      "comment" : "Latest transformers row while the downloaded packages are import-checked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es wird geprüft, ob oMLX damit startet…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Checking that oMLX starts with it…"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.download" : {
+      "comment" : "Button that downloads the newest transformers from PyPI",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste Version herunterladen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download Latest"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.downloaded" : {
+      "comment" : "Latest transformers row: the downloaded transformers version",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ heruntergeladen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "downloaded %@"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.enabled" : {
+      "comment" : "Row label for the switch that puts the downloaded transformers in front of the bundled one",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste Transformers-Version verwenden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use Latest Transformers"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.in_use" : {
+      "comment" : "Tooltip on the disabled Remove button while the server uses the downloaded transformers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird vom Server verwendet. Deaktivieren und den Server neu starten, um sie zu entfernen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server is using it. Turn it off and restart the server to remove it."
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.needs_download" : {
+      "comment" : "Sublabel for the latest transformers switch before a download",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Laden Sie zuerst eine neuere Version von Transformers herunter."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download a newer transformers first."
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.packages" : {
+      "comment" : "Latest transformers row: dependencies downloaded with it",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mit %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "with %@"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.pypi" : {
+      "comment" : "Latest transformers row: the newest transformers release on PyPI",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste Version auf PyPI: %@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "latest on PyPI %@"
+          }
+        }
+      }
+    },
+    "integrations.transformers.latest.warning" : {
+      "comment" : "Warning under the latest transformers switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimentell. Wird auch von MLX-Modellen verwendet. Neustart erforderlich."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental. Also used by MLX models. Restart required."
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove" : {
+      "comment" : "Button that deletes the PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
+          }
+        }
+      }
+    },
+    "integrations.transformers.remove.in_use" : {
+      "comment" : "Tooltip on the disabled Remove button while the server uses the PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird vom Server verwendet. Die Engine deaktivieren und den Server neu starten, um sie zu entfernen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The server is using it. Turn off the engine and restart the server to remove it."
+          }
+        }
+      }
+    },
+    "integrations.transformers.restart" : {
+      "comment" : "Button that restarts the server to apply the Transformers engine switch",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server neu starten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Server"
+          }
+        }
+      }
+    },
+    "integrations.transformers.restart_notice" : {
+      "comment" : "Warning after the Transformers engine switch or runtime changes",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Starten Sie den Server neu, um diese Änderung zu übernehmen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart the server to apply this change."
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime" : {
+      "comment" : "Row label for the downloadable PyTorch runtime",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch-Laufzeit"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch Runtime"
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime.downloading" : {
+      "comment" : "PyTorch runtime download progress; placeholders are downloaded and total sizes",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ von %2$@ wird heruntergeladen…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading %1$@ of %2$@…"
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime.installed" : {
+      "comment" : "PyTorch runtime row when installed; placeholders are the version and disk size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ installiert, %2$@ auf der Festplatte."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ installed, %2$@ on disk."
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime.not_installed" : {
+      "comment" : "PyTorch runtime row before download; placeholders are the version and download size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ ist nicht in der App enthalten. Die Downloadgröße beträgt %2$@."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ is not included in the app. The download is %2$@."
+          }
+        }
+      }
+    },
+    "integrations.transformers.runtime.system" : {
+      "comment" : "PyTorch runtime row when the server already has PyTorch; placeholder is its version",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verwendet PyTorch %@ aus dieser Python-Umgebung."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uses PyTorch %@ from this Python environment."
+          }
+        }
+      }
+    },
+    "integrations.transformers.sub" : {
+      "comment" : "Subtitle for the Transformers engine section",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimentell. Chat-Modelle (bei unterstützten Vision-Modellen mit Bildeingabe), Embedding-Modelle und Reranker mit Hugging Face Transformers auf PyTorch statt MLX im oMLX-Server ausführen. Die Engine wird pro Modell unter Modelleinstellungen → Erweiterte Einstellungen ausgewählt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced."
           }
         }
       }
@@ -16598,6 +17564,12 @@
             "state" : "translated",
             "value" : "로그 항목 크기 조절"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "调整日志条目大小"
+          }
         }
       }
     },
@@ -16920,7 +17892,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅过滤页面显示，不影响日志文件的保存级别"
+            "value" : "仅过滤页面显示，不影响日志文件的保存级别。"
           }
         }
       }
@@ -17136,7 +18108,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "好"
+            "value" : "确定"
           }
         }
       }
@@ -18252,7 +19224,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开 Web 仪表盘"
+            "value" : "打开 Web 控制台"
           }
         }
       }
@@ -20980,7 +21952,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "只为 macOS 保留 2% 内存（1.5-4 GB），并可压缩其他应用的内存，让 oMLX 几乎可以使用全部内存。"
+            "value" : "只为 macOS 保留 2% 内存（1.5–4 GB），并可压缩其他应用的内存，让 oMLX 几乎可以使用全部内存。"
           }
         }
       }
@@ -21052,7 +22024,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "保留约 8% 内存（3-8 GB）空闲，供 oMLX 运行时的日常应用使用。"
+            "value" : "保留约 8% 内存（3–8 GB）空闲，供 oMLX 运行时的日常应用使用。"
           }
         }
       }
@@ -21196,7 +22168,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "保留约 20% 内存（6-16 GB）空闲，让较重的应用也能与 oMLX 同时运行。"
+            "value" : "保留约 20% 内存（6–16 GB）空闲，让较重的应用也能与 oMLX 同时运行。"
           }
         }
       }
@@ -22384,7 +23356,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "另存为新配置"
+            "value" : "另存为新配置档"
           }
         }
       }
@@ -22492,7 +23464,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无配置文件"
+            "value" : "无配置档"
           }
         }
       }
@@ -22528,7 +23500,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ 配置文件 · 在此模型上处于活动状态"
+            "value" : "%@ 配置档 · 在此模型上处于活动状态"
           }
         }
       }
@@ -22636,7 +23608,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件"
+            "value" : "工作配置档"
           }
         }
       }
@@ -22708,7 +23680,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "起草器量化 · W%1$lld G%2$lld"
+            "value" : "草稿模型量化 · W%1$lld G%2$lld"
           }
         }
       }
@@ -23320,7 +24292,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置的基础"
+            "value" : "工作配置档的基础"
           }
         }
       }
@@ -23896,7 +24868,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此配置文件未覆盖任何设置。"
+            "value" : "此配置档未覆盖任何设置。"
           }
         }
       }
@@ -23968,7 +24940,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此配置文件中的引擎级设置仅在应用于基础模型时生效 — 它们不会更改暴露的模型。"
+            "value" : "此配置档中的引擎级设置仅在应用于基础模型时生效——它们不会更改暴露的模型。"
           }
         }
       }
@@ -24004,7 +24976,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在 /v1/models 上将此配置文件作为其自己的模型 ID 提供服务，共享基础模型的引擎"
+            "value" : "在 /v1/models 上将此配置档作为其自己的模型 ID 提供服务，共享基础模型的引擎"
           }
         }
       }
@@ -24472,7 +25444,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未设置配置文件或配置文件字段留空时回退到此"
+            "value" : "未设置配置档或配置档字段留空时回退到此"
           }
         }
       }
@@ -24508,7 +25480,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%1$@ 配置文件 · 设置：%2$lld"
+            "value" : "%1$@ 配置档 · 设置：%2$lld"
           }
         }
       }
@@ -24580,7 +25552,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件 · 基于 %1$@（%2$@）"
+            "value" : "工作配置档 · 基于 %1$@（%2$@）"
           }
         }
       }
@@ -24616,7 +25588,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件 · 基于服务器默认值"
+            "value" : "工作配置档 · 基于服务器默认值"
           }
         }
       }
@@ -24760,7 +25732,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "尚无 %@ 配置文件。"
+            "value" : "尚无 %@ 配置档。"
           }
         }
       }
@@ -24832,7 +25804,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将当前另存为新配置"
+            "value" : "将当前另存为新配置档"
           }
         }
       }
@@ -24868,7 +25840,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "配置文件名"
+            "value" : "配置档名称"
           }
         }
       }
@@ -24904,7 +25876,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "将当前配置文件另存为"
+            "value" : "将当前配置档另存为"
           }
         }
       }
@@ -26524,7 +27496,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "不可用 — 源模型没有 MTP 头"
+            "value" : "不可用——源模型没有 MTP 头"
           }
         }
       }
@@ -26668,7 +27640,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "排除视觉编码器权重（约小 2-3%，仅文本输出）"
+            "value" : "排除视觉编码器权重（约小 2–3%，仅文本输出）"
           }
         }
       }
@@ -29465,38 +30437,32 @@
         }
       }
     },
-    "quant.upload_modal.token.sub" : {
-      "comment" : "Row sublabel explaining where the HF token is stored",
+    "quant.upload_modal.token.set_in_settings" : {
+      "comment" : "Row sublabel explaining where the HF token is set",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wird im macOS-Schlüsselbund gespeichert. Benötigt Schreibzugriff auf Ihr Konto."
+            "value" : "In Einstellungen > Server festlegen. Benötigt Schreibzugriff auf Ihr Konto."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stored in macOS Keychain. Needs write access to your account."
+            "value" : "Set in Settings > Server. Needs write access to your account."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Salvato nel Portachiavi di macOS. Richiede l'accesso in scrittura al tuo account."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Хранится в macOS Keychain. Нужен доступ на запись в ваш аккаунт."
+            "value" : "Impostato in Impostazioni > Server. Richiede l'accesso in scrittura al tuo account."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "存储在 macOS 钥匙串中。需要对你账户的写入权限。"
+            "value" : "在“设置 > 服务器”中设置。需要对你账户的写入权限。"
           }
         }
       }
@@ -29848,42 +30814,6 @@
         }
       }
     },
-    "quant.upload.error.empty_token" : {
-      "comment" : "Validation error when the HF token field is empty before validation",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Token ist leer."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Token is empty"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Il token è vuoto"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Токен пуст"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "令牌为空"
-          }
-        }
-      }
-    },
     "quant.upload.error.remove_failed" : {
       "comment" : "Error when removing an upload task throws. Placeholder is the underlying error",
       "localizations" : {
@@ -30011,6 +30941,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "验证失败：%@"
+          }
+        }
+      }
+    },
+    "quant.upload.error.validate_hint" : {
+      "comment" : "Appended to the validation error to point at the screen where the HF token is set",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Legen Sie das Hugging-Face-Token unter Einstellungen > Server fest."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Set the Hugging Face token in Settings > Server."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Imposta il token Hugging Face in Impostazioni > Server."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请在“设置 > 服务器”中设置 Hugging Face 令牌。"
           }
         }
       }
@@ -30716,7 +31676,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "任何能访问此服务器的人都将可以无需 API 密钥使用推理 API、MCP 工具和网页搜索。\n\n开启此设置即表示您已知晓服务器将容易受到来自网络的攻击，理解您正在解除此安全保护，并确认已采取适当的安全措施。"
+            "value" : "任何能访问此服务器的人都将可以无需 API 密钥使用推理 API、MCP 工具和网页搜索。\n\n开启此设置即表示你已知晓服务器将容易受到来自网络的攻击，理解你正在解除此安全保护，并确认已采取适当的安全措施。"
           }
         }
       }
@@ -31868,7 +32828,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "指标 (Prometheus)"
+            "value" : "指标（Prometheus）"
           }
         }
       }
@@ -32120,7 +33080,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无更改可应用 — 两个字段均匹配当前配置。"
+            "value" : "无更改可应用——两个字段均匹配当前配置。"
           }
         }
       }
@@ -32765,7 +33725,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "0.0.0.0（所有网络）"
+            "value" : "0.0.0.0（仅 IPv4）"
           }
         }
       }
@@ -33377,7 +34337,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅每个模型 — 在配置文件上设置。"
+            "value" : "仅对单个模型生效——在配置档上设置。"
           }
         }
       }
@@ -33449,7 +34409,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅每个模型。"
+            "value" : "仅对单个模型生效。"
           }
         }
       }
@@ -33521,7 +34481,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅每个模型。"
+            "value" : "仅对单个模型生效。"
           }
         }
       }
@@ -33665,7 +34625,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务器默认值不包含 min_p；在模型配置文件上设置。"
+            "value" : "服务器默认值不包含 min_p；在模型配置档上设置。"
           }
         }
       }
@@ -33701,7 +34661,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅每个模型"
+            "value" : "仅对单个模型生效"
           }
         }
       }
@@ -33773,7 +34733,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅每个模型 — 参见 模型 → [模型] → 高级。"
+            "value" : "仅对单个模型生效——参见“模型”→“[模型]”→“高级”。"
           }
         }
       }
@@ -33845,7 +34805,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅每个模型。"
+            "value" : "仅对单个模型生效。"
           }
         }
       }
@@ -34061,7 +35021,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅每个模型 — 参见 模型 → [模型] → 高级。"
+            "value" : "仅对单个模型生效——参见“模型”→“[模型]”→“高级”。"
           }
         }
       }
@@ -34349,7 +35309,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅每个模型 — 参见 模型 → [模型] → 基础。"
+            "value" : "仅对单个模型生效——参见“模型”→“[模型]”→“基础”。"
           }
         }
       }
@@ -34566,6 +35526,126 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "从标准 Hugging Face Hub 缓存发现 MLX 兼容模型。"
+          }
+        }
+      }
+    },
+    "server.row.hf_token" : {
+      "comment" : "Row label for the write-only Hugging Face access token input",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hugging-Face-Token"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hugging Face token"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Token Hugging Face"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hugging Face 令牌"
+          }
+        }
+      }
+    },
+    "server.row.hf_token.sub" : {
+      "comment" : "Sublabel for the Hugging Face access token input",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird zum Herunterladen geschützter oder privater Modelle und zum Hochladen von Modellen verwendet."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Used to download gated or private models and to upload models."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usato per scaricare modelli con accesso limitato o privati e per caricare modelli."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "用于下载受限或私有模型，以及上传模型。"
+          }
+        }
+      }
+    },
+    "server.row.hf_token.saved" : {
+      "comment" : "Placeholder in the Hugging Face token input when a token is already stored",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gespeichert"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salvato"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已保存"
+          }
+        }
+      }
+    },
+    "server.row.hf_token.clear" : {
+      "comment" : "Button that removes the stored Hugging Face token",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除"
           }
         }
       }
@@ -34922,7 +36002,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "默认配置文件"
+            "value" : "默认配置档"
           }
         }
       }
@@ -34958,7 +36038,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "当模型没有配置文件，或配置文件留下空字段时使用的回退值"
+            "value" : "当模型没有配置档，或配置档字段留空时使用的回退值"
           }
         }
       }
@@ -35471,7 +36551,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Adaptive max depth"
+            "value" : "自适应最大深度"
           }
         }
       }
@@ -35507,7 +36587,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Automatically adjusts the draft depth up to the selected maximum."
+            "value" : "自动调整草稿深度，最高不超过所选上限。"
           }
         }
       }
@@ -35579,7 +36659,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%lld tokens"
+            "value" : "%lld 个 Token"
           }
         }
       }
@@ -35696,6 +36776,12 @@
       "comment" : "Layer count option that splits by measured speed",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35707,6 +36793,12 @@
             "state" : "translated",
             "value" : "Auto"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动"
+          }
         }
       }
     },
@@ -35714,6 +36806,12 @@
       "comment" : "Warning when the helper Mac runs on battery",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ läuft im Akkubetrieb. Prefill zieht den Akku schnell leer."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35725,6 +36823,12 @@
             "state" : "translated",
             "value" : "%@ è a batteria. Il prefill ne scarica rapidamente la carica."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 正在使用电池。预填充会快速消耗电量。"
+          }
         }
       }
     },
@@ -35732,6 +36836,12 @@
       "comment" : "Button that copies model files to a nearly full helper Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trotzdem kopieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35743,6 +36853,12 @@
             "state" : "translated",
             "value" : "Copia comunque"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仍然复制"
+          }
         }
       }
     },
@@ -35750,6 +36866,12 @@
       "comment" : "Button that copies model files to the helper Mac before the model is loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dateien jetzt kopieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35761,6 +36883,12 @@
             "state" : "translated",
             "value" : "Copia i file ora"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "立即复制文件"
+          }
         }
       }
     },
@@ -35768,6 +36896,12 @@
       "comment" : "Button that deletes older model copies on the helper Mac, then copies model files",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Löschen und kopieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35779,6 +36913,12 @@
             "state" : "translated",
             "value" : "Elimina e copia"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除并复制"
+          }
         }
       }
     },
@@ -35786,6 +36926,12 @@
       "comment" : "Picker suffix with how many layers fit on the helper Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Schichten passen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35797,6 +36943,12 @@
             "state" : "translated",
             "value" : "%lld livelli entrano"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可容纳 %lld 层"
+          }
         }
       }
     },
@@ -35804,6 +36956,12 @@
       "comment" : "Row label for choosing the Mac that helps prefill",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prefill-Beschleuniger"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35815,6 +36973,12 @@
             "state" : "translated",
             "value" : "Prefill Accelerator"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预填充加速器"
+          }
         }
       }
     },
@@ -35822,6 +36986,12 @@
       "comment" : "Row label for the number of layers the helper Mac runs",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schichten auf dem Helfer"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35833,6 +37003,12 @@
             "state" : "translated",
             "value" : "Livelli sull'helper"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "辅助设备上的层数"
+          }
         }
       }
     },
@@ -35840,6 +37016,12 @@
       "comment" : "Sublabel for the Prefill Accelerator layer count",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch teilt die Arbeit nach der gemessenen Geschwindigkeit beider Macs auf."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35851,6 +37033,12 @@
             "state" : "translated",
             "value" : "Auto ripartisce il lavoro in base alla velocità misurata di entrambi i Mac."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“自动”会根据两台 Mac 的实测速度分配工作。"
+          }
         }
       }
     },
@@ -35858,6 +37046,12 @@
       "comment" : "Added to the INT8 prefill sublabel when only the Prefill Accelerator Mac can run it",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Mac hat keine INT8-Tensoreinheiten, daher verwenden nur die Schichten auf dem Prefill-Beschleuniger-Mac INT8-Aktivierungen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35869,6 +37063,12 @@
             "state" : "translated",
             "value" : "Questo Mac non ha unità tensoriali INT8, quindi solo i livelli sul Mac Prefill Accelerator usano attivazioni INT8."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台 Mac 没有 INT8 张量单元，因此只有预填充加速器 Mac 上的层使用 INT8 激活。"
+          }
         }
       }
     },
@@ -35876,6 +37076,12 @@
       "comment" : "Warning when the chosen helper Mac already helps another model",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ hilft %@ bei %@. Wird er hier eingesetzt, endet diese Hilfe."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35887,6 +37093,12 @@
             "state" : "translated",
             "value" : "%@ sta aiutando %@ con %@. Usarlo qui interrompe quell'aiuto."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 正在协助 %@ 处理 %@。在此处使用会停止该协助。"
+          }
         }
       }
     },
@@ -35894,6 +37106,12 @@
       "comment" : "Hint when no Mac can be paired for the Prefill Accelerator",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Im Web-Dashboard auf beiden Macs unter Einstellungen > Erweitert die verteilte Inferenz aktivieren, oMLX neu starten und dann im Cluster-Tab einen Mac koppeln."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35905,6 +37123,12 @@
             "state" : "translated",
             "value" : "Nella dashboard web, attiva Impostazioni globali > Avanzate > Abilita inferenza distribuita su entrambi i Mac e riavvia oMLX, poi abbina un Mac nella scheda Cluster."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 Web 控制台中，于两台 Mac 上开启“全局设置 → 高级 → 启用分布式推理”并重启 oMLX，然后在“集群”标签中配对一台 Mac。"
+          }
         }
       }
     },
@@ -35912,6 +37136,12 @@
       "comment" : "Picker suffix for a paired Mac without room for one layer",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zu wenig Arbeitsspeicher"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35923,6 +37153,12 @@
             "state" : "translated",
             "value" : "memoria insufficiente"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内存不足"
+          }
         }
       }
     },
@@ -35930,6 +37166,12 @@
       "comment" : "Picker option that turns the Prefill Accelerator off",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35941,6 +37183,12 @@
             "state" : "translated",
             "value" : "Disattivato"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
+          }
         }
       }
     },
@@ -35948,6 +37196,12 @@
       "comment" : "Picker suffix for a paired Mac that does not answer",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "offline"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35959,6 +37213,12 @@
             "state" : "translated",
             "value" : "offline"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "离线"
+          }
         }
       }
     },
@@ -35966,6 +37226,12 @@
       "comment" : "Button opening the web dashboard's Cluster tab",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster-Tab öffnen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35977,6 +37243,12 @@
             "state" : "translated",
             "value" : "Apri la scheda Cluster"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开集群标签"
+          }
         }
       }
     },
@@ -35984,6 +37256,12 @@
       "comment" : "Button that retries starting the helper",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneut versuchen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -35995,6 +37273,12 @@
             "state" : "translated",
             "value" : "Riprova"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试"
+          }
         }
       }
     },
@@ -36002,6 +37286,12 @@
       "comment" : "Button that restarts a stopped helper",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneut starten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36013,6 +37303,12 @@
             "state" : "translated",
             "value" : "Riavvia"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新开始"
+          }
         }
       }
     },
@@ -36020,6 +37316,12 @@
       "comment" : "Prefill Accelerator status while connecting",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbinden mit %@…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36031,6 +37333,12 @@
             "state" : "translated",
             "value" : "Connessione a %@..."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在连接 %@…"
+          }
         }
       }
     },
@@ -36038,6 +37346,12 @@
       "comment" : "Prefill Accelerator status while copying files",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelldateien werden auf %@ kopiert: %@ von %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36049,6 +37363,12 @@
             "state" : "translated",
             "value" : "Copia dei file del modello su %@: %@ di %@"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在将模型文件复制到 %@：%@ / %@"
+          }
         }
       }
     },
@@ -36056,6 +37376,12 @@
       "comment" : "Prefill Accelerator copy time left, in minutes",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch ca. %lld Min."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36067,6 +37393,12 @@
             "state" : "translated",
             "value" : "circa %lld min rimanenti"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "约剩 %lld 分钟"
+          }
         }
       }
     },
@@ -36074,6 +37406,12 @@
       "comment" : "Prefill Accelerator copy time left, in seconds",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch ca. %lld Sek."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36085,6 +37423,12 @@
             "state" : "translated",
             "value" : "circa %lld s rimanenti"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "约剩 %lld 秒"
+          }
         }
       }
     },
@@ -36092,6 +37436,12 @@
       "comment" : "Prefill Accelerator status when the helper Mac lacks model files before the model is loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ benötigt %@ an Modelldateien für %lld Schichten. Diese werden kopiert, wenn dieses Modell geladen wird, oder jetzt kopieren."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36103,6 +37453,12 @@
             "state" : "translated",
             "value" : "%@ richiede %@ di file del modello per %lld livelli. Vengono copiati quando questo modello si carica, oppure copiali ora."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ 缺少 %3$lld 层所需的 %2$@ 模型文件。加载此模型时会复制，也可以现在复制。"
+          }
         }
       }
     },
@@ -36110,6 +37466,12 @@
       "comment" : "Prefill Accelerator status after copying files before the model is loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelldateien für %lld Schichten sind auf %@ bereit. Der Prefill-Beschleuniger startet, wenn dieses Modell geladen wird."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36121,6 +37483,12 @@
             "state" : "translated",
             "value" : "I file del modello per %lld livelli sono pronti su %@. Prefill Accelerator si avvia quando questo modello viene caricato."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在 %2$@ 上准备好 %1$lld 层所需的模型文件。加载此模型时会启动预填充加速器。"
+          }
         }
       }
     },
@@ -36128,6 +37496,12 @@
       "comment" : "Prefill Accelerator status suffix with the last prompt timing",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letzter Prompt: %lld Token in %@ s"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36139,6 +37513,12 @@
             "state" : "translated",
             "value" : "ultimo prompt %lld token in %@ s"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上次提示词 %1$lld tok，用时 %2$@ 秒"
+          }
         }
       }
     },
@@ -36146,6 +37526,12 @@
       "comment" : "Prefill Accelerator status asking to copy model files to a nearly full helper Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ hat wenig Speicherplatz. Beim Kopieren von %@ an Modelldateien bleiben nur %@ frei."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36157,6 +37543,12 @@
             "state" : "translated",
             "value" : "%@ ha poco spazio su disco. Copiare %@ di file del modello lascia liberi solo %@."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 磁盘空间不足。复制 %@ 的模型文件后只剩 %@ 可用。"
+          }
         }
       }
     },
@@ -36164,6 +37556,12 @@
       "comment" : "Prefill Accelerator status asking to delete older model copies on the helper Mac before copying",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ benötigt %@ an Modelldateien. Um 50 GB frei zu halten, löscht der Kopiervorgang zuerst diese älteren Modellkopien: %@. %@ bleibt frei."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36175,6 +37573,12 @@
             "state" : "translated",
             "value" : "%@ richiede %@ di file del modello. Per mantenere liberi 50 GB, la copia elimina prima queste copie di modelli più vecchie: %@. Restano liberi %@."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 需要 %@ 的模型文件。为保留 50 GB 可用空间，复制前会先删除这些较旧的模型副本：%@。仍会保留 %@ 可用。"
+          }
         }
       }
     },
@@ -36182,6 +37586,12 @@
       "comment" : "Prefill Accelerator status while the helper is unreachable",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ ist nicht erreichbar (%@). Erneuter Versuch läuft."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36193,6 +37603,12 @@
             "state" : "translated",
             "value" : "%@ non è raggiungibile (%@). Nuovo tentativo in corso."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法连接 %@（%@）。正在重试。"
+          }
         }
       }
     },
@@ -36200,6 +37616,12 @@
       "comment" : "Prefill Accelerator status suffix after a prompt went past the helper's GPU memory and ran on this Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein GPU-Arbeitsspeicher mehr für einen Prompt"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36211,6 +37633,12 @@
             "state" : "translated",
             "value" : "memoria GPU esaurita durante un prompt"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "提示词的 GPU 内存不足"
+          }
         }
       }
     },
@@ -36218,6 +37646,12 @@
       "comment" : "Prefill Accelerator status when the helper is ready",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bereit auf %@ mit %lld Schichten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36229,6 +37663,12 @@
             "state" : "translated",
             "value" : "Pronto su %@ con %lld livelli"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在 %@ 上以 %lld 层就绪"
+          }
         }
       }
     },
@@ -36236,6 +37676,12 @@
       "comment" : "Prefill Accelerator status while the helper loads layers",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lädt %lld Schichten auf %@…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36247,6 +37693,12 @@
             "state" : "translated",
             "value" : "Caricamento di %lld livelli su %@..."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在 %2$@ 上加载 %1$lld 层…"
+          }
         }
       }
     },
@@ -36254,6 +37706,12 @@
       "comment" : "Prefill Accelerator status after Stop",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gestoppt."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36265,6 +37723,12 @@
             "state" : "translated",
             "value" : "Fermato."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已停止。"
+          }
         }
       }
     },
@@ -36272,6 +37736,12 @@
       "comment" : "Prefill Accelerator status while the model is not loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Startet, wenn dieses Modell geladen wird."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36283,6 +37753,12 @@
             "state" : "translated",
             "value" : "Si avvia quando questo modello viene caricato."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载此模型时启动。"
+          }
         }
       }
     },
@@ -36290,6 +37766,12 @@
       "comment" : "Button that stops the helper",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stoppen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36301,6 +37783,12 @@
             "state" : "translated",
             "value" : "Ferma"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止"
+          }
         }
       }
     },
@@ -36308,6 +37796,12 @@
       "comment" : "Sublabel for the Prefill Accelerator picker",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein anderer Mac übernimmt die ersten Schichten langer Prompts, damit Prefill früher fertig ist. Die Dekodierung bleibt auf diesem Mac."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36319,6 +37813,12 @@
             "state" : "translated",
             "value" : "Un altro Mac esegue i primi livelli dei prompt lunghi, così il prefill termina prima. La decodifica resta su questo Mac."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另一台 Mac 会运行长提示词的前几层，因此预填充能更快完成。解码仍在这台 Mac 上进行。"
+          }
         }
       }
     },
@@ -36326,6 +37826,12 @@
       "comment" : "Picker suffix for a paired helper that needs an update",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "benötigt ein Update"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36337,53 +37843,11 @@
             "state" : "translated",
             "value" : "richiede un aggiornamento"
           }
-        }
-      }
-    },
-    "settings.acceleration.qwen4_wide_decode.label" : {
-      "comment" : "Row label for the Qwen4 extended fused decode toggle",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Erweiterte fusionierte Qwen4-Decodierung"
-          }
         },
-        "en" : {
+        "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Qwen4 Extended Fused Decode"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Decodifica fusa estesa Qwen4"
-          }
-        }
-      }
-    },
-    "settings.acceleration.qwen4_wide_decode.sub" : {
-      "comment" : "Sublabel for the Qwen4 extended fused decode toggle",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Beschleunigt das Decode bei Qwen4 oQ8e und anderen GDN-Layouts, etwa einigen älteren oQ-Downloads und Community-Modellen (bis zu 1,5 GiB mehr Arbeitsspeicher). Keine Wirkung bei aktuellen Builds von oQ2.5e bis oQ6e oder fp16, und kaum Wirkung bei aktiviertem Lightning MTP."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Speeds up decode on Qwen4 oQ8e and other GDN layouts, such as some older oQ downloads and community models (up to 1.5 GiB more memory). No effect on current oQ2.5e to oQ6e or fp16 builds, and little effect with Lightning MTP on."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Accelera la decodifica su Qwen4 oQ8e e altri layout GDN, come alcuni vecchi download oQ e modelli della community (fino a 1,5 GiB di memoria in più). Nessun effetto sulle build attuali da oQ2.5e a oQ6e o fp16, e poco effetto con Lightning MTP attivo."
+            "value" : "需要更新"
           }
         }
       }
@@ -36445,6 +37909,12 @@
             "state" : "translated",
             "value" : "Azioni delle impostazioni"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置操作"
+          }
         }
       }
     },
@@ -36468,6 +37938,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Disattiva MoE Expert Offload prima di attivare le attivazioni Float16."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 Float16 激活前，请先关闭 MoE 专家卸载。"
           }
         }
       }
@@ -36493,6 +37969,12 @@
             "state" : "translated",
             "value" : "Attivazioni Float16"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Float16 激活"
+          }
         }
       }
     },
@@ -36516,6 +37998,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Converte in float16 al caricamento le scale, le norme e gli embedding bfloat16 di questo modello. Le GPU M1 e M2 emulano bfloat16, quindi prefill e decodifica risultano più veloci. L'output può differire leggermente da bfloat16."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载时将此模型的 bfloat16 缩放、归一化和嵌入转换为 float16。M1 和 M2 GPU 会模拟 bfloat16，因此预填充和解码会更快。输出可能与 bfloat16 略有差异。"
           }
         }
       }
@@ -36911,7 +38399,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "转发到模型的聊天模板。切换\"强制\"以覆盖每次请求的值。"
+            "value" : "转发到模型的聊天模板。切换“强制”以覆盖每次请求的值。"
           }
         }
       }
@@ -37116,6 +38604,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Audio"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音频"
           }
         }
       }
@@ -37408,6 +38902,24 @@
         }
       }
     },
+    "settings.advanced.external_engine.transformers" : {
+      "comment" : "Sublabel for the engine toggle when the Transformers engine is picked or is the only engine",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimentell. Dieses Modell mit Hugging Face Transformers auf PyTorch statt MLX ausführen. Zuerst die Engine unter Einstellungen → Integrationen aktivieren."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first."
+          }
+        }
+      }
+    },
     "settings.advanced.guided_grammar.label" : {
       "comment" : "Row label for the default guided grammar toggle",
       "extractionState" : "manual",
@@ -37609,6 +39121,12 @@
             "state" : "translated",
             "value" : "Usa motore esterno"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用外部引擎"
+          }
         }
       }
     },
@@ -37633,6 +39151,12 @@
             "state" : "translated",
             "value" : "Queste impostazioni non si applicano finché il modello è eseguito da un motore esterno."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "外部引擎为此模型提供服务时，这些设置不适用。"
+          }
         }
       }
     },
@@ -37649,13 +39173,19 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Serve this model with another inference engine in its own process instead of oMLX's MLX engines."
+            "value" : "Serve this model with another inference engine instead of oMLX's MLX engines."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Esegue questo modello con un altro motore di inferenza in un processo dedicato, anziché con i motori MLX di oMLX."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在独立进程中用其他推理引擎为此模型提供服务，而不是使用 oMLX 的 MLX 引擎。"
           }
         }
       }
@@ -38393,7 +39923,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "执行 HuggingFace 自定义模型代码。仅对你信任的模型启用。仅限每模型 — 不会从配置文件继承。"
+            "value" : "执行 HuggingFace 自定义模型代码。仅对你信任的模型启用。仅对单个模型生效——不会从配置档继承。"
           }
         }
       }
@@ -38675,7 +40205,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请求未设置 max_length 时使用。Jina 重排序模型一次最多读取这么多 token 的文档，其他重排序模型将每个查询-文档对截断到此长度。"
+            "value" : "请求未设置 max_length 时使用。Jina 重排序模型一次最多读取这么多 Token 的文档，其他重排序模型将每个查询-文档对截断到此长度。"
           }
         },
         "zh-Hant" : {
@@ -39463,6 +40993,12 @@
             "state" : "translated",
             "value" : "Disattiva MoE Expert Offload prima di attivare DFlash."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 DFlash 前，请先关闭 MoE 专家卸载。"
+          }
         }
       }
     },
@@ -39497,7 +41033,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用 DFlash 前禁用 Lightning MTP。"
+            "value" : "启用 DFlash 前，请先关闭 Lightning MTP。"
           }
         }
       }
@@ -39677,7 +41213,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "3 tokens (Default)"
+            "value" : "自适应"
           }
         }
       }
@@ -40433,7 +41969,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择 token 时将最后一次循环与第一次对比。可能改善回答，但更慢且占用更多内存。"
+            "value" : "选择 Token 时将最后一次循环与第一次对比。可能改善回答，但更慢且占用更多内存。"
           }
         }
       }
@@ -40901,7 +42437,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "共享目标分词器的助手起草器。"
+            "value" : "共享目标分词器的助手草稿模型。"
           }
         }
       }
@@ -40973,7 +42509,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用外部起草器（Gemma 4 assistant 或 Qwen MTP）加速单个请求。"
+            "value" : "使用外部草稿模型（Gemma 4 assistant 或 Qwen MTP）加速单个请求。"
           }
         }
       }
@@ -41215,6 +42751,12 @@
             "state" : "translated",
             "value" : "Torna alle impostazioni del modello"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回模型设置"
+          }
         }
       }
     },
@@ -41370,6 +42912,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Quota dei pesi degli esperti mantenuta in memoria (5-95%)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "常驻内存的专家权重比例（5–95%）。"
           }
         }
       }
@@ -42001,6 +43549,12 @@
             "state" : "translated",
             "value" : "Disattiva le attivazioni Float16 prima di attivare MoE Expert Offload."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 MoE 专家卸载前，请先关闭 Float16 激活。"
+          }
         }
       }
     },
@@ -42024,6 +43578,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Disattiva DFlash prima di attivare MoE Expert Offload."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 MoE 专家卸载前，请先关闭 DFlash。"
           }
         }
       }
@@ -42049,6 +43609,12 @@
             "state" : "translated",
             "value" : "Disattiva Lightning MTP prima di attivare MoE Expert Offload."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 MoE 专家卸载前，请先关闭 Lightning MTP。"
+          }
         }
       }
     },
@@ -42072,6 +43638,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Disattiva VLM MTP prima di attivare MoE Expert Offload."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 MoE 专家卸载前，请先关闭 VLM MTP。"
           }
         }
       }
@@ -42107,7 +43679,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用 MTP 前禁用 DFlash。"
+            "value" : "启用 MTP 前，请先关闭 DFlash。"
           }
         }
       }
@@ -42132,6 +43704,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Disattiva MoE Expert Offload prima di attivare Lightning MTP."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 Lightning MTP 前，请先关闭 MoE 专家卸载。"
           }
         }
       }
@@ -42167,7 +43745,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用 MTP 前禁用 TurboQuant KV。"
+            "value" : "启用 MTP 前，请先关闭 TurboQuant KV。"
           }
         }
       }
@@ -42203,7 +43781,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用 Lightning MTP 前禁用 VLM MTP。"
+            "value" : "启用 Lightning MTP 前，请先关闭 VLM MTP。"
           }
         }
       }
@@ -42275,7 +43853,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "全局配置文件"
+            "value" : "全局配置档"
           }
         }
       }
@@ -42311,7 +43889,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型配置文件 · %@"
+            "value" : "模型配置档 · %@"
           }
         }
       }
@@ -42347,7 +43925,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无配置文件"
+            "value" : "无配置档"
           }
         }
       }
@@ -42383,7 +43961,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "预设配置文件"
+            "value" : "预设配置档"
           }
         }
       }
@@ -42419,7 +43997,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务器默认配置文件"
+            "value" : "服务器默认配置档"
           }
         }
       }
@@ -42455,7 +44033,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "未设置配置文件或配置文件字段留空时使用"
+            "value" : "未设置配置档或配置档字段留空时使用"
           }
         }
       }
@@ -42527,7 +44105,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "工作配置文件"
+            "value" : "工作配置档"
           }
         }
       }
@@ -42635,7 +44213,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "10% — 激进（约 5-7 倍，有一定质量损失）"
+            "value" : "10% — 激进（约 5–7 倍，有一定质量损失）"
           }
         }
       }
@@ -42851,7 +44429,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用此功能前禁用 VLM MTP。"
+            "value" : "启用此功能前，请先关闭 VLM MTP。"
           }
         }
       }
@@ -42877,6 +44455,12 @@
             "state" : "translated",
             "value" : "Prefill ANE"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 预填充"
+          }
         }
       }
     },
@@ -42900,6 +44484,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Prefill CED"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CED 预填充"
           }
         }
       }
@@ -42925,6 +44515,12 @@
             "state" : "translated",
             "value" : "Non usato con motore esterno"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "外部引擎下不使用"
+          }
         }
       }
     },
@@ -42948,6 +44544,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld kwargs"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 个参数"
           }
         }
       }
@@ -42973,6 +44575,12 @@
             "state" : "translated",
             "value" : "MoE Offload %@%%"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MoE 卸载 %@%%"
+          }
         }
       }
     },
@@ -42997,29 +44605,11 @@
             "state" : "translated",
             "value" : "Disattivato"
           }
-        }
-      }
-    },
-    "settings.summary.qwen4_wide_decode" : {
-      "comment" : "Short name of Qwen4 extended fused decode in the Acceleration row value",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fused Decode (erweitert)"
-          }
         },
-        "en" : {
+        "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Extended Fused Decode"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Decodifica fusa estesa"
+            "value" : "关闭"
           }
         }
       }
@@ -43044,6 +44634,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Limite risultati strumenti"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "工具结果上限"
           }
         }
       }
@@ -43806,6 +45402,12 @@
             "state" : "translated",
             "value" : "Prefill INT8"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8 预填充"
+          }
         }
       }
     },
@@ -43829,6 +45431,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "TurboQuant %@ bit"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "TurboQuant %@ 位"
           }
         }
       }
@@ -43864,7 +45472,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用 VLM MTP 前禁用 DFlash。"
+            "value" : "启用 VLM MTP 前，请先关闭 DFlash。"
           }
         }
       }
@@ -43889,6 +45497,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Disattiva MoE Expert Offload prima di attivare VLM MTP."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 VLM MTP 前，请先关闭 MoE 专家卸载。"
           }
         }
       }
@@ -43924,7 +45538,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用 VLM MTP 前禁用 Lightning MTP。"
+            "value" : "启用 VLM MTP 前，请先关闭 Lightning MTP。"
           }
         }
       }
@@ -43960,7 +45574,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用 VLM MTP 前禁用 SpecPrefill。"
+            "value" : "启用 VLM MTP 前，请先关闭 SpecPrefill。"
           }
         }
       }
@@ -43996,7 +45610,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "启用 VLM MTP 前禁用 TurboQuant KV。"
+            "value" : "启用 VLM MTP 前，请先关闭 TurboQuant KV。"
           }
         }
       }
@@ -44032,7 +45646,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择助手起草器…"
+            "value" : "选择助手草稿模型…"
           }
         }
       }
@@ -45008,7 +46622,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务器空闲 — 无模型已加载"
+            "value" : "服务器空闲——未加载模型"
           }
         }
       }
@@ -45341,6 +46955,12 @@
       "comment" : "Button that stops lending this Mac to another Mac's prefill",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stoppen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -45352,6 +46972,12 @@
             "state" : "translated",
             "value" : "Ferma"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止"
+          }
         }
       }
     },
@@ -45359,6 +46985,12 @@
       "comment" : "Banner shown while this Mac runs another Mac's prefill helper",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Mac hilft %@ beim Prompt-Prefill: %lld Schichten von %@. Es endet, wenn %@ das Modell entlädt."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -45369,6 +47001,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Questo Mac sta aiutando %@ con il prefill dei prompt: %lld livelli di %@. Si ferma quando %@ scarica il modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台 Mac 正在协助 %1$@ 进行预填充：%3$@ 的 %2$lld 层。%4$@ 卸载该模型后即停止。"
           }
         }
       }
@@ -45512,7 +47150,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务器运行时间"
+            "value" : "服务器运行时长"
           }
         }
       }
@@ -47165,7 +48803,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "预填充处理（不含已缓存）"
+            "value" : "提示词处理（不含已缓存）"
           }
         }
       }
@@ -47882,6 +49520,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "稳定版接收经过测试的发布。测试版更快获得新功能。"
+          }
+        }
+      }
+    },
+    "status.updates.channel.installed_sub" : {
+      "comment" : "Update channel sublabel when the installed build widens the selected channel; placeholder is the channel name",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enthält %@-Updates für die installierte Version"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Includes %@ updates for the installed build"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Include gli aggiornamenti %@ per la versione installata"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Включает обновления %@ для установленной версии"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包含已安装版本对应的%@更新"
           }
         }
       }
@@ -50182,7 +51856,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此密钥也是你的 Web 仪表盘登录密码。"
+            "value" : "此密钥也是你的 Web 控制台登录密码。"
           }
         }
       }
@@ -50398,7 +52072,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "打开 Web 仪表盘"
+            "value" : "打开 Web 控制台"
           }
         }
       }
@@ -50506,7 +52180,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oMLX 正在本地 http://127.0.0.1:%@ 上运行。打开 Web 仪表盘下载第一个模型、管理设置并连接你的编程工具。"
+            "value" : "oMLX 正在本地 http://127.0.0.1:%@ 上运行。打开 Web 控制台下载第一个模型、管理设置并连接你的编程工具。"
           }
         }
       }
@@ -50542,7 +52216,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务器已启动。仪表盘已就绪。"
+            "value" : "服务器已启动。控制台已就绪。"
           }
         }
       }
@@ -51226,7 +52900,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "选择模型存储位置、选择端口，并创建你将从应用和 Web 仪表盘使用的 API 密钥。"
+            "value" : "选择模型存储位置、选择端口，并创建你将从应用和 Web 控制台使用的 API 密钥。"
           }
         }
       }
@@ -52156,7 +53830,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "资料库"
+            "value" : "模型库"
           }
         },
         "zh-Hant" : {
@@ -52194,6 +53868,12 @@
             "state" : "translated",
             "value" : "닫기"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭"
+          }
         }
       }
     },
@@ -52223,6 +53903,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "기본값으로 초기화…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "恢复默认值…"
           }
         }
       }
@@ -52254,6 +53940,12 @@
             "state" : "translated",
             "value" : "최적 설정 적용…"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用最佳设置…"
+          }
         }
       }
     },
@@ -52283,6 +53975,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "커스텀 레시피 적용…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用自定义配方…"
           }
         }
       }
@@ -52314,6 +54012,12 @@
             "state" : "translated",
             "value" : "이 모델의 모든 설정을 초기화할까요?"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要重置此模型的所有设置吗？"
+          }
         }
       }
     },
@@ -52343,6 +54047,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "샘플링, 가속, 고정/기본 모델 플래그, 별칭, 표시 이름이 모두 기본값으로 돌아갑니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "采样、加速、固定/默认标记、别名和显示名称都将恢复为默认值。"
           }
         }
       }
@@ -52374,6 +54084,12 @@
             "state" : "translated",
             "value" : "초기화"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重置"
+          }
         }
       }
     },
@@ -52403,6 +54119,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "커스텀 레시피 적용"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用自定义配方"
           }
         }
       }
@@ -52434,6 +54156,12 @@
             "state" : "translated",
             "value" : "omlx.ai 벤치마크 상세 페이지의 Recipe 행에서 복사한 레시피를 붙여넣으세요."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "粘贴从 omlx.ai 基准测试详情页“配方”行复制的配方。"
+          }
         }
       }
     },
@@ -52463,6 +54191,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "레시피를 적용하는 중..."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在应用配方…"
           }
         }
       }
@@ -52494,6 +54228,12 @@
             "state" : "translated",
             "value" : "적용"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用"
+          }
         }
       }
     },
@@ -52523,6 +54263,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "omlx.ai에서 최고의 벤치마크 결과를 가져오는 중..."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在从 omlx.ai 获取最佳基准测试结果…"
           }
         }
       }
@@ -52554,6 +54300,12 @@
             "state" : "translated",
             "value" : "벤치마크 설정을 적용하는 중..."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在应用基准测试设置…"
+          }
         }
       }
     },
@@ -52583,6 +54335,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "적용할 벤치마크 결과를 고르세요. 같은 칩·같은 모델에서 내 메모리 이하 구성의 4k 프롬프트 최고 결과입니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "选择一条基准测试结果以应用其设置。每行是在 4k 提示词下，与此芯片和模型匹配且内存相同或更少的最佳结果。"
           }
         }
       }
@@ -52614,6 +54372,12 @@
             "state" : "translated",
             "value" : "PP 우선 (프롬프트 처리)"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最佳提示词处理（PP）"
+          }
         }
       }
     },
@@ -52643,6 +54407,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "TG 우선 (토큰 생성)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最佳 Token 生成（TG）"
           }
         }
       }
@@ -52674,6 +54444,12 @@
             "state" : "translated",
             "value" : "커스텀 레시피 적용 결과"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已应用自定义配方"
+          }
         }
       }
     },
@@ -52703,6 +54479,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "omlx.ai 최적 설정"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "来自 omlx.ai 的最佳设置"
           }
         }
       }
@@ -52734,6 +54516,12 @@
             "state" : "translated",
             "value" : "벤치마크에 동일한 사양과 모델의 결과가 없네요."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有与此设备和模型匹配的基准测试结果。"
+          }
         }
       }
     },
@@ -52763,6 +54551,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "비슷한 모델의 설정을 찾아서 커스텀 레시피를 적용해 보세요!"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在社区基准测试中查找相似模型，再用“应用自定义配方”套用其配方。"
           }
         }
       }
@@ -52794,6 +54588,12 @@
             "state" : "translated",
             "value" : "커뮤니티 벤치마크 열기"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开社区基准测试"
+          }
         }
       }
     },
@@ -52823,6 +54623,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "이미 같은 설정이라 변경된 항목이 없습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置已匹配，未做更改。"
           }
         }
       }
@@ -52854,6 +54660,12 @@
             "state" : "translated",
             "value" : "레시피의 아래 설정으로 적용되었습니다!"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以下设置已按该配方应用！"
+          }
         }
       }
     },
@@ -52883,6 +54695,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "선택한 벤치마크의 아래 설정으로 적용되었습니다!"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以下设置已按所选基准测试应用！"
           }
         }
       }
@@ -52914,6 +54732,12 @@
             "state" : "translated",
             "value" : "이 머신에서 제외된 기능"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已在此机器上跳过"
+          }
         }
       }
     },
@@ -52944,6 +54768,12 @@
             "state" : "translated",
             "value" : "적용된 설정"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已应用的设置"
+          }
         }
       }
     },
@@ -52973,6 +54803,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "다음 로드부터 새 설정이 적용됩니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型将在下次加载时使用新设置。"
           }
         }
       }
@@ -53584,7 +55420,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "⌘↩ 追问   ⌘N 新对话   ⇧⌘C 复制"
+            "value" : "⌘↩ 追问   ⌘N 新聊天   ⇧⌘C 复制"
           }
         }
       }
@@ -53656,7 +55492,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "↩ 追问   ⇧↩ 换行   ⌘N 新对话   ⇧⌘C 复制"
+            "value" : "↩ 追问   ⇧↩ 换行   ⌘N 新聊天   ⇧⌘C 复制"
           }
         }
       }
@@ -54025,6 +55861,12 @@
       "comment" : "Section header for choosing which oMLX server Ask AI uses",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54036,6 +55878,12 @@
             "state" : "translated",
             "value" : "Server"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器"
+          }
         }
       }
     },
@@ -54043,6 +55891,12 @@
       "comment" : "Row label for choosing the oMLX server Ask AI uses",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Antworten über"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54054,6 +55908,12 @@
             "state" : "translated",
             "value" : "Rispondi con"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "回答来源"
+          }
         }
       }
     },
@@ -54061,6 +55921,12 @@
       "comment" : "Sublabel for the Ask AI server choice",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server auf diesem Mac oder ein anderer oMLX-Server im Netzwerk, zum Beispiel ein Mac Studio."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54072,6 +55938,12 @@
             "state" : "translated",
             "value" : "Il server su questo Mac, oppure un altro server oMLX sulla tua rete, come un Mac Studio."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台 Mac 上的服务器，或网络中的另一台 oMLX 服务器，例如 Mac Studio。"
+          }
         }
       }
     },
@@ -54079,6 +55951,12 @@
       "comment" : "Segment: Ask AI uses the oMLX server on this Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Mac"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54090,6 +55968,12 @@
             "state" : "translated",
             "value" : "Questo Mac"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台 Mac"
+          }
         }
       }
     },
@@ -54097,6 +55981,12 @@
       "comment" : "Segment: Ask AI uses an oMLX server on the network",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anderer Server"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54108,6 +55998,12 @@
             "state" : "translated",
             "value" : "Un altro server"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "另一台服务器"
+          }
         }
       }
     },
@@ -54115,6 +56011,12 @@
       "comment" : "Row label for the other oMLX server's address",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adresse"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54126,6 +56028,12 @@
             "state" : "translated",
             "value" : "Indirizzo"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "地址"
+          }
         }
       }
     },
@@ -54133,6 +56041,12 @@
       "comment" : "Sublabel for the other oMLX server's address",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein Host, host:port oder eine https://-Adresse. Der Standardport ist 8000."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54144,6 +56058,12 @@
             "state" : "translated",
             "value" : "Un host, host:porta o un indirizzo https://. La porta predefinita è 8000."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "主机、主机:端口，或 https:// 地址。默认端口为 8000。"
+          }
         }
       }
     },
@@ -54151,6 +56071,12 @@
       "comment" : "Row label for the other oMLX server's API key",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54162,6 +56088,12 @@
             "state" : "translated",
             "value" : "Chiave API"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API 密钥"
+          }
         }
       }
     },
@@ -54169,6 +56101,12 @@
       "comment" : "Sublabel for the other oMLX server's API key",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird im Schlüsselbund gespeichert, nicht in den Einstellungen von Ask AI."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54180,6 +56118,12 @@
             "state" : "translated",
             "value" : "Salvata nel Portachiavi, non nelle impostazioni di Ask AI."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存在你的钥匙串中，而非 Ask AI 设置中。"
+          }
         }
       }
     },
@@ -54187,6 +56131,12 @@
       "comment" : "Tooltip on the eye button when the other server's API key is visible",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel ausblenden"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54198,6 +56148,12 @@
             "state" : "translated",
             "value" : "Nascondi la chiave API"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隐藏 API 密钥"
+          }
         }
       }
     },
@@ -54205,6 +56161,12 @@
       "comment" : "Tooltip on the eye button when the other server's API key is masked",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54216,6 +56178,12 @@
             "state" : "translated",
             "value" : "Mostra la chiave API"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示 API 密钥"
+          }
         }
       }
     },
@@ -54223,6 +56191,12 @@
       "comment" : "Row label for the button that checks the other oMLX server",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbindung"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54234,6 +56208,12 @@
             "state" : "translated",
             "value" : "Connessione"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "连接"
+          }
         }
       }
     },
@@ -54241,6 +56221,12 @@
       "comment" : "Button that checks the other oMLX server's address and API key",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbindung testen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54252,6 +56238,12 @@
             "state" : "translated",
             "value" : "Prova la connessione"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "测试连接"
+          }
         }
       }
     },
@@ -54259,6 +56251,12 @@
       "comment" : "Shown while Ask AI checks the other oMLX server",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird geprüft…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54270,6 +56268,12 @@
             "state" : "translated",
             "value" : "Verifica in corso…"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在检查…"
+          }
         }
       }
     },
@@ -54277,6 +56281,12 @@
       "comment" : "Shown when the other oMLX server answered; the argument is the number of chat models",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbunden. Verfügbare Chat-Modelle: %lld"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54288,6 +56298,12 @@
             "state" : "translated",
             "value" : "Connesso. Modelli di chat disponibili: %lld"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已连接。可用的聊天模型：%lld"
+          }
         }
       }
     },
@@ -54295,6 +56311,12 @@
       "comment" : "Shown when the other oMLX server's address is empty or not valid",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gültige Adresse eingeben, zum Beispiel studio.local:8000."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54306,6 +56328,12 @@
             "state" : "translated",
             "value" : "Inserisci un indirizzo valido, come studio.local:8000."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请输入有效的地址，例如 studio.local:8000。"
+          }
         }
       }
     },
@@ -54313,6 +56341,12 @@
       "comment" : "Shown when the other oMLX server asks for an API key and none is set",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server benötigt einen API-Schlüssel."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54324,6 +56358,12 @@
             "state" : "translated",
             "value" : "Il server richiede una chiave API."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器需要 API 密钥。"
+          }
         }
       }
     },
@@ -54331,6 +56371,12 @@
       "comment" : "Shown when the other oMLX server rejects the API key",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server hat diesen API-Schlüssel nicht akzeptiert."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54342,6 +56388,12 @@
             "state" : "translated",
             "value" : "Il server non ha accettato questa chiave API."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器未接受此 API 密钥。"
+          }
         }
       }
     },
@@ -54349,6 +56401,12 @@
       "comment" : "Shown when the other oMLX server does not answer; the arguments are its host and port",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@:%lld ist nicht erreichbar."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54360,6 +56418,12 @@
             "state" : "translated",
             "value" : "Impossibile raggiungere %@:%lld."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法连接 %@:%lld。"
+          }
         }
       }
     },
@@ -54367,6 +56431,12 @@
       "comment" : "Warning when Ask AI is set to another server over plain http",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Adresse verwendet http, deshalb werden der API-Schlüssel und Ihre Fragen im Netzwerk nicht verschlüsselt. Verwenden Sie ein Netzwerk, dem Sie vertrauen, oder eine https-Adresse."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54378,6 +56448,12 @@
             "state" : "translated",
             "value" : "Questo indirizzo usa http, quindi la chiave API e le tue domande non sono cifrate sulla rete. Usa una rete di cui ti fidi oppure un indirizzo https."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此地址使用 http，因此 API 密钥和你的问题在网络中不会加密。请使用你信任的网络，或改用 https 地址。"
+          }
         }
       }
     },
@@ -54385,6 +56461,12 @@
       "comment" : "Hint when Ask AI uses another server and its model list could not be loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der andere Server ist nicht erreichbar. Adresse und API-Schlüssel prüfen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54396,6 +56478,12 @@
             "state" : "translated",
             "value" : "Impossibile raggiungere l'altro server. Controlla l'indirizzo e la chiave API."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法连接另一台服务器。请检查其地址和 API 密钥。"
+          }
         }
       }
     },
@@ -54403,6 +56491,12 @@
       "comment" : "Hint when Ask AI uses another server and no valid address is entered yet",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adresse des anderen Servers eingeben, um aus seinen Modellen zu wählen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54414,6 +56508,12 @@
             "state" : "translated",
             "value" : "Inserisci l'indirizzo dell'altro server per scegliere tra i suoi modelli."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输入另一台服务器的地址，以便从中选择模型。"
+          }
         }
       }
     },
@@ -54421,6 +56521,12 @@
       "comment" : "Shown when Ask AI is set to use another server but its address is empty or not valid",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adresse des anderen Servers in den Einstellungen von Ask AI eingeben."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -54431,6 +56537,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Inserisci l'indirizzo dell'altro server nelle impostazioni di Ask AI."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 Ask AI 设置中输入另一台服务器的地址。"
           }
         }
       }
@@ -54718,7 +56830,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "多久后开始新对话"
+            "value" : "多久后开始新聊天"
           }
         }
       }
@@ -54754,7 +56866,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在此时间内重新打开提问栏，会保留上一段对话以便追问。"
+            "value" : "在此时间内重新打开提问栏，会保留上一段聊天以便追问。"
           }
         }
       }
@@ -55402,7 +57514,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "translate"
+            "value" : "翻译"
           }
         }
       }
@@ -55780,7 +57892,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "%@ 无法读取图片。带图片的问题请使用视觉模型 (VLM)。"
+            "value" : "%@ 无法读取图片。带图片的问题请使用视觉模型（VLM）。"
           }
         }
       }
@@ -56104,7 +58216,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在此模型生成期间限制整台 Mac 的 GPU 功率，范围 2 到 1000 W。只有低于平时功耗时才有效。例如，M5 Max 生成回答时约使用 25 W：10 W 可让每 token 能耗降低约 40%，5 W 约降低一半。"
+            "value" : "在此模型生成期间限制整台 Mac 的 GPU 功率，范围 2 到 1000 W。只有低于平时功耗时才有效。例如，M5 Max 生成回答时约使用 25 W：10 W 可让每 Token 能耗降低约 40%，5 W 约降低一半。"
           }
         }
       }
@@ -56248,7 +58360,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此 Mac 的 GPU 不支持功率限制。"
+            "value" : "这台 Mac 的 GPU 不支持功率限制。"
           }
         }
       }
@@ -56392,7 +58504,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "每 token 能耗"
+            "value" : "每个 Token 的能耗"
           }
         }
       }
@@ -56428,7 +58540,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "提示处理速度"
+            "value" : "提示词处理速度"
           }
         }
       }
@@ -56500,7 +58612,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "30 W 及以上几乎不影响回答速度。低于 5 W 时每 token 能耗不再下降，只会让回答变慢。最小值为 2 W。限制生效期间，其他请求和应用也会变慢。基准测试不受此限制。"
+            "value" : "30 W 及以上几乎不影响回答速度。低于 5 W 时每 Token 能耗不再下降，只会让回答变慢。最小值为 2 W。限制生效期间，其他请求和应用也会变慢。基准测试不受此限制。"
           }
         }
       }
@@ -56788,7 +58900,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "点按“测试”，然后在 macOS 询问是否从其他应用粘贴时选择“允许”。"
+            "value" : "点击“测试”，然后在 macOS 询问是否从其他应用粘贴时选择“允许”。"
           }
         }
       }
@@ -56824,7 +58936,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "若不想每次对话都被询问，请打开“系统设置 > 隐私与安全性”，为 oMLX 选择“始终允许”。"
+            "value" : "若不想每次聊天都被询问，请打开“系统设置 → 隐私与安全性”，为 oMLX 选择“始终允许”。"
           }
         }
       }
@@ -57112,7 +59224,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "占位符会在对话开始时填入。点按即可添加。"
+            "value" : "占位符会在聊天开始时填入。点击即可添加。"
           }
         }
       }
@@ -57832,7 +59944,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "网络搜索失败：%@"
+            "value" : "联网搜索失败：%@"
           }
         }
       }
@@ -58228,7 +60340,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "网络搜索"
+            "value" : "联网搜索"
           }
         }
       }
@@ -58264,7 +60376,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用控制面板设置 > 集成中设定的搜索服务。"
+            "value" : "使用 Web 控制台 → 设置 → 集成中的搜索服务。"
           }
         }
       }
@@ -58984,7 +61096,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "如果之前拒绝过，请打开“系统设置 > 隐私与安全性 > 麦克风”并开启 oMLX。"
+            "value" : "如果之前拒绝过，请打开“系统设置 → 隐私与安全性 → 麦克风”并开启 oMLX。"
           }
         }
       }
@@ -59596,7 +61708,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在任意应用中通过全局快捷键与语音模型对话。"
+            "value" : "在任意应用中通过全局快捷键与语音模型聊天。"
           }
         }
       }
@@ -59632,7 +61744,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "语音对话期间限制整台 Mac 的 GPU 功率（2 至 1000 W）。限制过低可能使回复开始变慢或断断续续。若模型也设有限制，则以较低者为准。"
+            "value" : "语音聊天期间限制整台 Mac 的 GPU 功率（2 至 1000 W）。限制过低可能使回复开始变慢或断断续续。若模型也设有限制，则以较低者为准。"
           }
         }
       }
@@ -59704,7 +61816,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "再次按下或按 Esc 结束对话。按空格键结束你的发言。"
+            "value" : "再次按下或按 Esc 结束聊天。按空格键结束你的发言。"
           }
         }
       }
@@ -59956,7 +62068,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "请在“系统设置 > 录屏与系统录音”中允许 oMLX，然后重新启动 oMLX。"
+            "value" : "请在“系统设置 → 录屏与系统录音”中允许 oMLX，然后重新启动 oMLX。"
           }
         }
       }
@@ -60028,7 +62140,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "暂时无法对话"
+            "value" : "暂时无法聊天"
           }
         }
       }
@@ -60281,6 +62393,77 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "更新已下载。请在重启前查看更新说明。"
+          }
+        }
+      }
+    },
+    "integrations.claude.desktop.sub" : {
+      "comment" : "Sublabel explaining the Claude Desktop tier-alias toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "claude-opus / claude-sonnet / claude-haiku als Aliase der Stufenmodelle bereitstellen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expose claude-opus / claude-sonnet / claude-haiku as aliases of the tier models"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将 claude-opus / claude-sonnet / claude-haiku 暴露为各档位模型的别名"
+          }
+        }
+      }
+    },
+    "common.ok" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OK"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OK"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "确定"
+          }
+        }
+      }
+    },
+    "integrations.command.copy" : {
+      "comment" : "Tooltip for the copy button on a shell command block",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Befehl kopieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy command"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "复制命令"
           }
         }
       }

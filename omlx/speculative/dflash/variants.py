@@ -123,7 +123,23 @@ def apply_partial_rope(model: nn.Module, config: dict) -> None:
 
 
 def load_mask_embedding(path: Path, hidden_size: int) -> mx.array:
-    """Read MiMo's bf16 mask vector from its torch zip archive."""
+    """Read a bf16 mask vector from ``.safetensors`` or a torch ``.pt`` zip."""
+    if path.suffix == ".safetensors":
+        tensors = mx.load(str(path))
+        if not isinstance(tensors, dict) or not tensors:
+            raise ValueError(f"{path} holds no tensors")
+        values = tensors.get("mask_embedding")
+        if values is None:
+            if len(tensors) != 1:
+                raise ValueError(f"{path} must hold a single tensor or 'mask_embedding'")
+            values = next(iter(tensors.values()))
+        if values.size != int(hidden_size):
+            raise ValueError(
+                f"{path} holds {values.size} elements, expected {hidden_size}"
+            )
+        values = values.reshape(int(hidden_size)).astype(mx.bfloat16)
+        mx.eval(values)
+        return values
     with zipfile.ZipFile(path) as archive:
         names = [name for name in archive.namelist() if name.endswith("/data/0")]
         if len(names) != 1:

@@ -13,6 +13,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..utils.fatal import is_command_buffer_error
@@ -932,6 +933,34 @@ class BlockAwarePrefixCache(CacheManager):
             self.record_cache_result(len(tokens), 0)
         logger.debug(f"Cache miss for {request_id}")
         return None, tokens
+
+    def ssd_prefetch_candidates(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+    ) -> list[tuple[Path, int]]:
+        """Return the SSD block files that fetch_cache() would read for ``tokens``.
+
+        Uses the same two lookups as fetch_cache(), but acquires no block and
+        creates no block table.
+        """
+        if self.paged_ssd_cache is None or not tokens:
+            return []
+        _ids, hashes, _ = self.paged_cache.find_shared_prefix(
+            tokens,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+        )
+        if not hashes:
+            best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+            if best_match is None:
+                return []
+            _prefix_len, _block_ids, num_blocks, chain_hashes = best_match
+            hashes = chain_hashes[:num_blocks]
+        return self.paged_ssd_cache.prefetch_candidates(list(hashes))
 
     def record_cache_result(self, num_tokens: int, cached_tokens: int) -> None:
         """Record one lookup using the tokens the caller can actually reuse."""
@@ -2083,7 +2112,12 @@ class BlockAwarePrefixCache(CacheManager):
 
                 # KVCache: shape (batch, n_kv_heads, seq_len, head_dim) - 4D
                 if len(keys.shape) == 4:
-                    seq_len = keys.shape[2]
+                    handler = CacheTypeRegistry.get_handler_by_class_name(
+                        class_name or cache_type
+                    )
+                    seq_len = keys.shape[2] + handler.start_position(
+                        layer_state.get("meta_state")
+                    )
                     logger.debug(
                         f"Found KVCache at layer {layer_idx} with seq_len={seq_len}"
                     )
@@ -2128,19 +2162,37 @@ class BlockAwarePrefixCache(CacheManager):
         # Step 3: CacheList fallback — check sub-states for seq_len
         # This handles all-CacheList models (e.g., deepseek_v32) and Hy4 Flash,
         # whose CacheList layers hold the whole sequence next to a window.
+        window_seq_len = 0
         for layer_state in cache_data:
             if (
-                layer_state.get("cache_type") == "CacheList"
-                or layer_state.get("class_name") == "CacheList"
+                layer_state.get("cache_type") != "CacheList"
+                and layer_state.get("class_name") != "CacheList"
             ):
-                sub_states = layer_state.get("state", [])
-                for sub_state in sub_states:
-                    if isinstance(sub_state, (list, tuple)) and len(sub_state) >= 2:
-                        sub_keys = sub_state[0]
-                        if hasattr(sub_keys, "shape") and len(sub_keys.shape) == 4:
-                            seq_len = sub_keys.shape[2]
-                            logger.debug(f"Using CacheList sub-cache seq_len={seq_len}")
-                            return max(seq_len, max_seq_len)
+                continue
+            names = layer_state.get("sub_class_names") or []
+            meta = layer_state.get("meta_state")
+            if (
+                not names
+                and isinstance(meta, (list, tuple))
+                and meta
+                and isinstance(meta[0], (list, tuple))
+            ):
+                names = meta[0]
+            for idx, sub_state in enumerate(layer_state.get("state", [])):
+                if not isinstance(sub_state, (list, tuple)) or len(sub_state) < 2:
+                    continue
+                sub_keys = sub_state[0]
+                if not hasattr(sub_keys, "shape") or len(sub_keys.shape) != 4:
+                    continue
+                seq_len = sub_keys.shape[2]
+                if idx < len(names) and CacheTypeRegistry.is_rotating_family(
+                    str(names[idx])
+                ):
+                    window_seq_len = window_seq_len or seq_len
+                    continue
+                logger.debug(f"Using CacheList sub-cache seq_len={seq_len}")
+                return max(seq_len, max_seq_len)
+        max_seq_len = max(max_seq_len, window_seq_len)
 
         if max_seq_len > 0:
             # Normal result for all-non-sliceable-KVCache models
@@ -2630,6 +2682,11 @@ class BlockAwarePrefixCache(CacheManager):
                         continue
 
                     keys, values = state
+                    first_row = handler.start_position(layer_state.get("meta_state"))
+                    if start_idx < first_row:
+                        block_slices.append((mx.zeros((1,)), mx.zeros((1,))))
+                        continue
+                    row_start, row_end = start_idx - first_row, end_idx - first_row
 
                     # KV cache shape: (batch, n_kv_heads, seq_len, head_dim)
                     # Slice along seq_len dimension (axis 2)
@@ -2637,11 +2694,11 @@ class BlockAwarePrefixCache(CacheManager):
                         # Handle 3D case (no batch dimension)
                         if hasattr(keys, "shape") and len(keys.shape) == 3:
                             seq_len = keys.shape[1]  # (n_kv_heads, seq_len, head_dim)
-                            actual_end = min(end_idx, seq_len)
-                            if start_idx >= actual_end:
+                            actual_end = min(row_end, seq_len)
+                            if row_start >= actual_end:
                                 continue
-                            keys_slice = keys[:, start_idx:actual_end, :]
-                            values_slice = values[:, start_idx:actual_end, :]
+                            keys_slice = keys[:, row_start:actual_end, :]
+                            values_slice = values[:, row_start:actual_end, :]
                         else:
                             logger.debug(
                                 f"Layer {layer_idx}: unexpected tensor shape for {cache_type_name}"
@@ -2649,18 +2706,18 @@ class BlockAwarePrefixCache(CacheManager):
                             continue
                     else:
                         seq_len = keys.shape[2]
-                        if end_idx > seq_len:
+                        if row_end > seq_len:
                             logger.debug(
                                 f"Block slice [{start_idx}:{end_idx}] exceeds seq_len {seq_len}"
                             )
-                            actual_end = min(end_idx, seq_len)
-                            if start_idx >= actual_end:
+                            actual_end = min(row_end, seq_len)
+                            if row_start >= actual_end:
                                 continue
-                            keys_slice = keys[:, :, start_idx:actual_end, :]
-                            values_slice = values[:, :, start_idx:actual_end, :]
+                            keys_slice = keys[:, :, row_start:actual_end, :]
+                            values_slice = values[:, :, row_start:actual_end, :]
                         else:
-                            keys_slice = keys[:, :, start_idx:end_idx, :]
-                            values_slice = values[:, :, start_idx:end_idx, :]
+                            keys_slice = keys[:, :, row_start:row_end, :]
+                            values_slice = values[:, :, row_start:row_end, :]
 
                     # Detach slices so block-level eviction can free memory
                     block_slices.append(
@@ -4793,6 +4850,7 @@ class BlockAwarePrefixCache(CacheManager):
                 if handler.supports_block_slicing:
                     # Standard concatenation for KVCache
                     concat_state = handler.concatenate_states(layer_states)
+                    concat_state["offset"] = valid_token_count
                     cache = handler.reconstruct_cache(concat_state, meta_state)
                 else:
                     # Non-sliceable cache: use latest state

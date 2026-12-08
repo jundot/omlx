@@ -7,6 +7,21 @@
 
 using namespace mlx::steel;
 
+constant bool rows_aligned [[function_constant(310)]];
+
+template <typename T>
+METAL_FUNC uint4 load_row8(const device T* src) {
+  if (rows_aligned) {
+    return *reinterpret_cast<const device uint4*>(src);
+  }
+  uint4 raw;
+  thread T* vals = reinterpret_cast<thread T*>(&raw);
+  for (short i = 0; i < 8; ++i) {
+    vals[i] = src[i];
+  }
+  return raw;
+}
+
 
 struct SparseMlaMaxOp {
   template <typename T>
@@ -245,28 +260,31 @@ template <
     for (short dchunk = 0; dchunk < D_CHUNKS; ++dchunk) {
       const int dbase = int(dchunk) * DC;
 
-      for (int elem = lane; elem < H * DC; elem += tgp_size) {
-        const int h = elem / DC;
-        const int d = elem - h * DC;
-        Qs[h * LDQ + d] = dbase < D_LATENT
-            ? q_latent_base[size_t(h) * params->Q_latent_strides[1] + dbase + d]
-            : q_pe_base[size_t(h) * params->Q_pe_strides[1] +
-                        (dbase - D_LATENT) + d];
+      for (int vi = lane; vi < H * (DC / 8); vi += tgp_size) {
+        const int h = vi / (DC / 8);
+        const int d = (vi - h * (DC / 8)) * 8;
+        const device T* src = dbase < D_LATENT
+            ? q_latent_base + size_t(h) * params->Q_latent_strides[1] + dbase + d
+            : q_pe_base + size_t(h) * params->Q_pe_strides[1] + (dbase - D_LATENT) + d;
+        *reinterpret_cast<threadgroup uint4*>(&Qs[h * LDQ + d]) = load_row8(src);
       }
 
-      for (int elem = lane; elem < BK * DC; elem += tgp_size) {
-        const int k = elem / DC;
-        const int d = elem - k * DC;
+      for (int vi = lane; vi < BK * (DC / 8); vi += tgp_size) {
+        const int k = vi / (DC / 8);
+        const int d = (vi - k * (DC / 8)) * 8;
         const int k_pos = selected[k];
-        T value = T(0);
+        uint4 raw = uint4(0);
         if (k_pos >= 0) {
-          value = dbase < D_LATENT
-              ? kv_latent_base[size_t(k_pos) * params->KV_latent_strides[2] +
-                               dbase + d]
-              : k_pe_base[size_t(k_pos) * params->K_pe_strides[2] +
-                          (dbase - D_LATENT) + d];
+          const device T* src = dbase < D_LATENT
+              ? kv_latent_base + size_t(k_pos) * params->KV_latent_strides[2] + dbase + d
+              : k_pe_base + size_t(k_pos) * params->K_pe_strides[2] + (dbase - D_LATENT) + d;
+          raw = load_row8(src);
         }
-        KVs[k + d * LDK] = value;
+        const thread T* vals = reinterpret_cast<const thread T*>(&raw);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 8; ++i) {
+          KVs[k + (d + i) * LDK] = vals[i];
+        }
       }
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -339,14 +357,14 @@ template <
     for (short vchunk = 0; vchunk < V_CHUNKS; ++vchunk) {
       const int dbase = int(vchunk) * DC;
 
-      for (int elem = lane; elem < BK * DC; elem += tgp_size) {
-        const int k = elem / DC;
-        const int d = elem - k * DC;
+      for (int vi = lane; vi < BK * (DC / 8); vi += tgp_size) {
+        const int k = vi / (DC / 8);
+        const int d = (vi - k * (DC / 8)) * 8;
         const int k_pos = selected[k];
-        KVs[k * LDV + d] = k_pos >= 0
-            ? kv_latent_base[size_t(k_pos) * params->KV_latent_strides[2] +
-                             dbase + d]
-            : T(0);
+        *reinterpret_cast<threadgroup uint4*>(&KVs[k * LDV + d]) = k_pos >= 0
+            ? load_row8(
+                  kv_latent_base + size_t(k_pos) * params->KV_latent_strides[2] + dbase + d)
+            : uint4(0);
       }
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
