@@ -190,6 +190,20 @@ private struct ExternalEnginesSection: View {
                           width: .controlNarrow)
             }
 
+            Row(label: String(localized: "integrations.splash.sparse_kv_memory",
+                              defaultValue: "Sparse KV Memory",
+                              comment: "Row label for the Splash sparse KV memory cache size"),
+                sublabel: String(localized: "integrations.splash.sparse_kv_memory.sub",
+                                 defaultValue: "RAM that Qwen3.8-Flash-Next and Qwen4-35B-A3B keep for KV blocks they read back from the SSD. Empty uses Splash's minimum. Applies to Splash 1.4.0 and later.",
+                                 comment: "Sublabel for the Splash sparse KV memory cache size")) {
+                TextInput(text: $vm.splashSparseKvMemoryGb,
+                          placeholder: String(localized: "integrations.splash.auto",
+                                              defaultValue: "Auto",
+                                              comment: "Placeholder for an automatic Splash size"),
+                          suffix: "GB",
+                          width: .controlNarrow)
+            }
+
             Row(label: String(localized: "integrations.splash.max_concurrent",
                               defaultValue: "Concurrent Requests",
                               comment: "Row label for the Splash concurrent request limit"),

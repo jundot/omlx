@@ -2551,6 +2551,9 @@ class EnginePool:
                 cache_disk_bytes=cache_disk_bytes,
                 cache_dir=cache_dir,
                 max_concurrent_requests=integrations.splash_max_concurrent_requests,
+                sparse_kv_memory_bytes=int(
+                    (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
+                ),
             ),
         )
 

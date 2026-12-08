@@ -15833,6 +15833,66 @@
         }
       }
     },
+    "integrations.splash.sparse_kv_memory" : {
+      "comment" : "Row label for the Splash sparse KV memory cache size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sparse-KV-Speicher"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sparse KV Memory"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Memoria KV sparsa"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "稀疏 KV 内存"
+          }
+        }
+      }
+    },
+    "integrations.splash.sparse_kv_memory.sub" : {
+      "comment" : "Sublabel for the Splash sparse KV memory cache size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arbeitsspeicher, den Qwen3.8-Flash-Next und Qwen4-35B-A3B für KV-Blöcke behalten, die sie von der SSD zurücklesen. Leer nutzt Splashs Minimum. Gilt ab Splash 1.4.0."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM that Qwen3.8-Flash-Next and Qwen4-35B-A3B keep for KV blocks they read back from the SSD. Empty uses Splash's minimum. Applies to Splash 1.4.0 and later."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM che Qwen3.8-Flash-Next e Qwen4-35B-A3B riservano ai blocchi KV riletti dall'SSD. Vuoto usa il minimo di Splash. Vale da Splash 1.4.0."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Qwen3.8-Flash-Next 和 Qwen4-35B-A3B 为从 SSD 读回的 KV 块保留的内存。留空则使用 Splash 的最小值。适用于 Splash 1.4.0 及更高版本。"
+          }
+        }
+      }
+    },
     "integrations.splash.ssd_cache" : {
       "comment" : "Row label for the Splash SSD cache size",
       "extractionState" : "manual",
