@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hardware-aware model recommendations for the admin downloader.
 
-Reads the oQ checkpoints published under one Hugging Face account, prices
-every build against this Mac's memory guard and Metal limit with the same
-rules the engine pool uses at load time, and groups the builds that load
-into the sections of the Recommended tab.
+Reads the oQ checkpoints published under the project's Hugging Face
+accounts, prices every build against this Mac's memory guard and Metal limit
+with the same rules the engine pool uses at load time, and groups the builds
+that load into the sections of the Recommended tab.
 """
 
 from __future__ import annotations
@@ -43,7 +43,8 @@ from .hf_downloader import (
 
 logger = logging.getLogger(__name__)
 
-RECOMMENDATION_AUTHOR = "Jundot"
+RECOMMENDATION_AUTHORS = ("mlx-community", "Jundot")
+_CURATED_AUTHOR = "Jundot"
 
 _BUILD_NAME = re.compile(
     r"^(?P<family>.+)-oQ(?P<level>\d+(?:\.\d+)?)e(?P<fp16>-fp16)?(?P<mtp>-mtp)?$"
@@ -814,6 +815,7 @@ def _family_facts(
 # Facts and per-build table bytes keyed by (repo_id, sha); a re-upload changes the sha.
 _facts_cache: dict[tuple[str, str | None], dict] = {}
 _table_cache: dict[tuple[str, str | None], int] = {}
+_uploaders: dict[str, str] = {}
 _catalog: tuple[float, float, list[Family]] | None = None
 _catalog_lock = asyncio.Lock()
 
@@ -868,19 +870,74 @@ def _assemble_family(
     )
 
 
-async def _fetch_families(author: str) -> tuple[list[Family], bool]:
-    """List the author's oQ builds and resolve each family. Returns (families, complete)."""
+def _first_commit_author(api: HfApi, repo_id: str) -> str:
+    commits = api.list_repo_commits(repo_id, token=False)
+    return (commits[-1].authors or [""])[0] if commits else ""
+
+
+async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]:
+    """List the authors' oQ builds and resolve each family. Returns (families, complete)."""
     api, endpoint = _get_hf_api()
-    rows, _ = await asyncio.wait_for(
-        asyncio.to_thread(
-            _list_models_stale_token_fallback,
-            api,
-            {"author": author, "limit": 1000, "expand": _LIST_EXPAND},
+    listings = await asyncio.gather(
+        *(
+            asyncio.wait_for(
+                asyncio.to_thread(
+                    _list_models_stale_token_fallback,
+                    api,
+                    {
+                        "author": author,
+                        "search": "oQ",
+                        "sort": "downloads",
+                        "limit": 1000,
+                        "expand": _LIST_EXPAND,
+                    },
+                ),
+                timeout=_HF_API_TIMEOUT,
+            )
+            for author in authors
         ),
-        timeout=_HF_API_TIMEOUT,
+        return_exceptions=True,
     )
+    rows: list[Any] = []
+    failed: list[BaseException] = []
+    for author, listing in zip(authors, listings):
+        if isinstance(listing, BaseException):
+            logger.warning("Could not list oQ builds from %s: %s", author, listing)
+            failed.append(listing)
+        else:
+            rows += listing[0]
+    if failed and (len(failed) == len(authors) or _catalog is not None):
+        raise failed[0]
+    rows.sort(key=lambda row: -(getattr(row, "downloads", 0) or 0))
+
+    shared = [
+        row.id
+        for row in rows
+        if not row.id.startswith(f"{_CURATED_AUTHOR}/")
+        and row.id not in _uploaders
+        and parse_build_name(row.id) is not None
+    ]
+    uploader_slots = asyncio.Semaphore(_FAMILY_FETCH_CONCURRENCY)
+
+    async def read_uploader(repo_id: str) -> None:
+        async with uploader_slots:
+            try:
+                _uploaders[repo_id] = await asyncio.wait_for(
+                    asyncio.to_thread(_first_commit_author, api, repo_id),
+                    timeout=_HF_API_TIMEOUT,
+                )
+            except Exception as e:  # noqa: BLE001 - one build must not sink the list
+                logger.warning("Could not read the uploader of %s: %s", repo_id, e)
+
+    await asyncio.gather(*(read_uploader(repo_id) for repo_id in shared))
+
     groups: dict[str, list[tuple[Any, tuple]]] = {}
     for row in rows:
+        if (
+            not row.id.startswith(f"{_CURATED_AUTHOR}/")
+            and _uploaders.get(row.id) != _CURATED_AUTHOR
+        ):
+            continue
         parsed = parse_build_name(row.id)
         if parsed is None or parsed[1] not in _RETENTION:
             continue
@@ -948,7 +1005,7 @@ async def _fetch_families(author: str) -> tuple[list[Family], bool]:
         asyncio.gather(*(resolve(groups[name]) for name in names)),
     )
     families = []
-    complete = True
+    complete = not failed and all(repo_id in _uploaders for repo_id in shared)
     for name, result in zip(names, resolved):
         if result is None:
             complete = False
@@ -965,7 +1022,7 @@ async def _fetch_families(author: str) -> tuple[list[Family], bool]:
 
 
 async def load_families(
-    author: str = RECOMMENDATION_AUTHOR,
+    authors: tuple[str, ...] = RECOMMENDATION_AUTHORS,
 ) -> tuple[list[Family], float, bool]:
     """Cached families. Returns (families, fetched_at, stale)."""
     global _catalog
@@ -974,7 +1031,7 @@ async def load_families(
         if _catalog is not None and now < _catalog[1]:
             return _catalog[2], _catalog[0], False
         try:
-            families, complete = await _fetch_families(author)
+            families, complete = await _fetch_families(authors)
         except Exception:
             if _catalog is not None:
                 logger.warning(
@@ -1025,7 +1082,7 @@ async def recommendations(memory_settings: Any) -> dict:
             "scenarios": {key: _budget_dict(b) for key, b in scenarios.items()},
         },
         "sections": sections,
-        "author": RECOMMENDATION_AUTHOR,
+        "authors": list(RECOMMENDATION_AUTHORS),
         "fetched_at": fetched_at,
         "stale": stale,
     }
