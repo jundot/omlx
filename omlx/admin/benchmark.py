@@ -2273,15 +2273,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
 
         chat = _ChatBenchmark.for_engine(engine, request.context_profile)
-        drafter = None
+        draft_path = None
         unattached = []
         if chat is None:
-            drafters = {
-                "dflash": getattr(engine, "dflash_drafter", None),
-                "vlm_mtp": getattr(engine, "vlm_mtp_drafter", None),
+            draft_paths = {
+                key: drafter.source_path
+                for key, drafter in (
+                    ("dflash", getattr(engine, "dflash_drafter", None)),
+                    ("vlm_mtp", getattr(engine, "vlm_mtp_drafter", None)),
+                )
+                if drafter is not None
             }
-            drafter = drafters["dflash"] or drafters["vlm_mtp"]
-            detached = {key for key, value in drafters.items() if value is None}
+            draft_path = draft_paths.get("dflash", draft_paths.get("vlm_mtp"))
+            detached = {"dflash", "vlm_mtp"} - draft_paths.keys()
             unattached = [flag for flag in run.feature_flags if flag["key"] in detached]
             run.feature_flags = [
                 flag for flag in run.feature_flags if flag["key"] not in detached
@@ -2470,8 +2474,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 "type": "features",
                 "features": run.feature_flags,
                 "drafter": (
-                    os.path.basename(drafter.source_path.rstrip("/"))
-                    if drafter is not None
+                    os.path.basename(draft_path.rstrip("/"))
+                    if draft_path is not None
                     else None
                 ),
                 "unattached": [flag["label"] for flag in unattached],

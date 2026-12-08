@@ -7,6 +7,7 @@ import heapq
 import json
 import logging
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -841,6 +842,27 @@ class TestBenchmarkEngineSelection:
         features = next(e for e in run.events if e["type"] == "features")
         assert features["drafter"] == "draft"
         assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_dflash_drafter_is_released_during_unload(self):
+        class Drafter:
+            source_path = "/models/draft/"
+
+        engine = _FakeBenchEngine()
+        engine.dflash_drafter = Drafter()
+        drafter_ref = weakref.ref(engine.dflash_drafter)
+        retained = []
+
+        async def unload(pool, model_id):
+            pool._engine.dflash_drafter = None
+            retained.append(drafter_ref() is not None)
+
+        settings = SimpleNamespace(dflash_enabled=True, dflash_draft_model="draft")
+        with patch.object(_FakeBenchEnginePool, "_unload_engine", unload):
+            run, _ = await self._run(settings=settings, engine=engine)
+
+        assert run.status == "completed"
+        assert retained == [False]
 
     @pytest.mark.asyncio
     async def test_force_lm_engine_overrides_vlm_mtp_auto(self):
