@@ -426,6 +426,14 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
         if (signature := getattr(module, "_omlx_lora_signature", None))
     )
+    # Multi-adapter sets add the ACTIVE member's fingerprint, so switching
+    # adapters moves the revision and the SSD sweep drops the stale blocks.
+    revisions.update(
+        f"lora-{fingerprints[getattr(module, 'active', None)]}"
+        for module in modules
+        if (fingerprints := getattr(module, "_omlx_lora_adapters", None))
+        and getattr(module, "active", None) in fingerprints
+    )
     # DeepSeek V4.1 CED prefill stores approximate decoder states.
     if any(
         type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE

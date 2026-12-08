@@ -1549,6 +1549,8 @@
   "modal.model_settings.lora_adapter": "Adattatore LoRA",
   "modal.model_settings.lora_adapter_hint": "Applica un adattatore LoRA dalle cartelle dei modelli sopra questi pesi. Si applica dopo il ricaricamento del modello.",
   "modal.model_settings.lora_adapter_none": "Nessuno",
+  "modal.model_settings.lora_adapter_add": "Adapter",
+  "modal.model_settings.lora_adapter_name": "name",
   "modal.model_settings.lora_adapter_info": "Addestrato su {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "Nessun adattatore LoRA trovato. Metti una cartella dell'adattatore (con adapter_config.json) in una cartella dei modelli.",
   "modal.model_settings.lora_adapter_unsupported": "Unsupported",

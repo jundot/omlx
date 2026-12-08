@@ -1839,7 +1839,19 @@ def _serving_model_id(
     requested_model: str | None,
 ) -> str | None:
     """Return the exact pool model selected for an LLM request."""
-    return lease.model_id or resolve_model_id(requested_model) or requested_model
+    model_id = lease.model_id or resolve_model_id(requested_model) or requested_model
+    # A "base:adapter" variant is served by its base model's engine and settings.
+    base, sep, suffix = (model_id or "").rpartition(":")
+    if sep:
+        pool = get_engine_pool()
+        names = (
+            pool.get_adapter_variant_ids(_server_state.settings_manager).get(base)
+            if pool
+            else None
+        )
+        if names and suffix in names:
+            return base
+    return model_id
 
 
 def _serving_attribution(
@@ -4030,6 +4042,25 @@ async def _list_visible_models() -> list[ModelInfo]:
             ModelInfo(id=macos_say.MODEL_ID, owned_by="omlx", model_type="audio_tts")
         )
 
+    # Named LoRA adapter sets expose model_id:name variants on one load.
+    if settings_manager:
+        base_types = {m.id: m.model_type for m in models}
+        variants = get_engine_pool().get_adapter_variant_ids(settings_manager)
+        for base_id, names in variants.items():
+            if base_id not in base_types:
+                continue
+            for name in names:
+                if name == "default":
+                    continue
+                models.append(
+                    ModelInfo(
+                        id=f"{base_id}:{name}",
+                        owned_by="omlx",
+                        model_type=base_types[base_id],
+                        max_model_len=get_max_context_window(base_id),
+                    )
+                )
+
     # Favorites first; stable sort keeps alphabetical order within groups.
     if favorite_ids:
         models.sort(key=lambda m: m.id not in favorite_ids)
@@ -4740,6 +4771,10 @@ async def create_completion(
         )
     lease = _LLMEngineLease()
     try:
+        # "base:adapter" names run the base engine with that adapter active.
+        _, request_adapter = get_engine_pool().resolve_adapter_variant(
+            request.model, _server_state.settings_manager
+        )
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
@@ -4788,6 +4823,7 @@ async def create_completion(
                                 resolved_model=resolved_model,
                                 response_id=response_id,
                                 inference_request_id=inference_request_id,
+                                adapter=request_adapter,
                                 skip_cache_store=bool(_cache_store_kwargs(http_request)),
                             ),
                             http_request=http_request,
@@ -4848,6 +4884,9 @@ async def create_completion(
             # A list prompt runs one engine request per prompt, so no single id.
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
+            # "base:adapter" selects the adapter for every prompt in this call.
+            if request_adapter is not None:
+                gen_kwargs["adapter"] = request_adapter
             # Widen the repetition-penalty look-back window when the client
             # asks for it (mlx-lm default window is 20 tokens).
             repetition_context_size = getattr(
@@ -5200,6 +5239,10 @@ async def create_chat_completion(
 
     lease = _LLMEngineLease()
     try:
+        # "base:adapter" names run the base engine with that adapter active.
+        _, request_adapter = get_engine_pool().resolve_adapter_variant(
+            request.model, _server_state.settings_manager
+        )
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
@@ -5350,6 +5393,9 @@ async def create_chat_completion(
             "xtc_probability": xtc_probability,
             "xtc_threshold": xtc_threshold,
         }
+        # "base:adapter" runs the base engine with that adapter active.
+        if request_adapter is not None:
+            chat_kwargs["adapter"] = request_adapter
 
         # Widen the repetition-penalty look-back window when the client
         # asks for it (mlx-lm default window is 20 tokens).
@@ -6246,6 +6292,7 @@ async def stream_completion(
     response_id: str | None = None,
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
+    adapter: str | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6321,6 +6368,7 @@ async def stream_completion(
         xtc_threshold=xtc_threshold,
         stop=request.stop,
         seed=request.seed,
+        adapter=adapter,
         **gen_kwargs,
     )
     if progress_request_id is not None:

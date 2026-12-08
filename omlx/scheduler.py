@@ -70,6 +70,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_cache_corruption_error,
 )
+from .lora_adapters import set_adapter
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -13863,6 +13864,15 @@ class Scheduler:
         batch_vlm_status: bool | None = None
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
+        # Track active LoRA adapter: one wrapper name per forward, so requests
+        # with different adapters never share the model at the same time.
+        # Running or prefilling requests pin the active adapter; only they
+        # decide it. With nothing in flight, the first admitted request sets it.
+        pinned = next(iter(self.running.values()), None) or (
+            self.prefilling[0] if self.prefilling else None
+        )
+        batch_adapter = pinned.adapter if pinned is not None else None
+        batch_adapter_set = pinned is not None
 
         while (
             self.waiting
@@ -14050,6 +14060,14 @@ class Scheduler:
             if batch_specprefill_status is None:
                 batch_specprefill_status = request_is_specprefill
             elif batch_specprefill_status != request_is_specprefill:
+                self.waiting.appendleft(request)
+                break
+            # Adapter homogeneity: one LoRA active per forward, so requests
+            # with different adapters never share a prefill batch.
+            if not batch_adapter_set:
+                batch_adapter = request.adapter
+                batch_adapter_set = True
+            elif batch_adapter != request.adapter:
                 self.waiting.appendleft(request)
                 break
             if request_is_specprefill and (
@@ -14701,6 +14719,13 @@ class Scheduler:
                     f"({request.num_prompt_tokens} total){cache_info}, {cache_used}"
                 )
 
+        # Point the model at the adapter this admission round committed to.
+        if batch_adapter != getattr(self, "_active_lora_adapter", None):
+            if hasattr(self.model, "named_modules"):
+                set_adapter(self.model, batch_adapter)
+                self._active_lora_adapter = batch_adapter
+                # The SSD cache numerics changed; sweep stale blocks.
+                self.refresh_ssd_layer_signature()
         return scheduled, rejected_outputs
 
     def _process_batch_responses(

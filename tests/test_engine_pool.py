@@ -1634,6 +1634,28 @@ class TestEnginePoolAsync:
         return pool
 
     @pytest.mark.asyncio
+    async def test_variant_lease_release_decrements_base(self, pool_with_mock_engines):
+        """A 'base:adapter' lease must release against the base entry."""
+        from unittest.mock import MagicMock
+        from omlx.model_settings import ModelSettings
+
+        pool = pool_with_mock_engines
+        manager = MagicMock()
+        manager.get_settings.return_value = ModelSettings(
+            lora_adapters={"tone": "/adapters/tone"}
+        )
+        pool._settings_manager = manager
+
+        engine = MagicMock(start=AsyncMock())
+        with patch("omlx.engine_pool.BatchedEngine", return_value=engine):
+            await pool.get_engine("model-a:tone", _lease=True)
+
+        entry = pool.get_entry("model-a")
+        assert entry.in_use == 1
+        await pool.release_engine("model-a:tone")
+        assert entry.in_use == 0
+
+    @pytest.mark.asyncio
     async def test_get_engine_loads_model(self, pool_with_mock_engines):
         """Test that get_engine loads the model."""
         pool = pool_with_mock_engines
@@ -6033,3 +6055,32 @@ class TestIsMetalOutOfMemory:
         outer.__cause__ = oom
 
         assert is_metal_out_of_memory(outer) is True
+
+
+def test_resolve_adapter_variant(tmp_path):
+    """model_id:name resolves to the base entry and carries the adapter tag."""
+    from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+    model = tmp_path / "sicario"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    sm = ModelSettingsManager(tmp_path)
+    sm.set_settings(
+        "sicario", ModelSettings(lora_adapters={"tone": "/a/tone", "pi": "/a/pi"})
+    )
+    pool = _make_pool(ceiling=100_000)
+    pool._entries["sicario"] = EngineEntry(
+        model_id="sicario",
+        model_path=str(model),
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1000,
+    )
+
+    assert pool.resolve_adapter_variant("sicario:tone", sm) == ("sicario", "tone")
+    assert pool.resolve_adapter_variant("sicario", sm) == ("sicario", None)
+    # Unknown suffix: the base model still answers, unadapted.
+    assert pool.resolve_adapter_variant("sicario:nope", sm) == ("sicario", None)
+    # Settings survive the manager round-trip through model_settings.json.
+    assert pool.resolve_adapter_variant("sicario:pi", ModelSettingsManager(tmp_path)) == ("sicario", "pi")
+    assert pool.get_adapter_variant_ids(sm) == {"sicario": ["tone", "pi"]}

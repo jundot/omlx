@@ -1229,3 +1229,33 @@ async def test_deleting_a_model_releases_its_helper():
         await asyncio.get_running_loop().shutdown_default_executor()
     manager.delete_settings.assert_called_once_with("ling")
     assert released == ["m5"]
+
+
+@pytest.mark.asyncio
+async def test_lora_adapter_set_saves_and_validates(tmp_path):
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    config = {"num_hidden_layers": 1, "hidden_size": 2}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    good = _write_lora_adapter(tmp_path / "tone")
+    pi = _write_lora_adapter(tmp_path / "pi")
+
+    settings = ModelSettings()
+    await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(lora_adapters={"tone": str(good), "pi": str(pi)}),
+    )
+    assert settings.lora_adapters == {"tone": str(good), "pi": str(pi)}
+
+    # One broken member rejects the whole save.
+    with pytest.raises(HTTPException) as broken:
+        await _update_settings(
+            pool,
+            ModelSettings(),
+            admin_routes.ModelSettingsRequest(
+                lora_adapters={"tone": str(good), "ghost": str(tmp_path / "ghost")}
+            ),
+        )
+    assert broken.value.status_code == 422
+    assert "ghost" in str(broken.value.detail)

@@ -810,6 +810,7 @@ class EngineCore:
         benchmark_trace: bool = False,
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
+        adapter: Optional[str] = None,
     ) -> str:
         """
         Add a request for processing.
@@ -841,6 +842,7 @@ class EngineCore:
             prompt=prompt,
             sampling_params=sampling_params,
             tools=tools,
+            adapter=adapter,
             images=images,
             videos=videos,
             vlm_inputs_embeds=vlm_inputs_embeds,
@@ -1319,6 +1321,7 @@ class EngineCore:
         self,
         prompts: List[Union[str, List[int]]],
         sampling_params: Optional[SamplingParams] = None,
+        adapter: Optional[str] = None,
     ) -> List[RequestOutput]:
         """
         Generate responses synchronously for maximum throughput.
@@ -1349,6 +1352,7 @@ class EngineCore:
                 request_id=request_id,
                 prompt=prompt,
                 sampling_params=sampling_params,
+                adapter=kwargs.get("adapter"),
             )
             self.scheduler.add_request(request)
             request_ids.append(request_id)

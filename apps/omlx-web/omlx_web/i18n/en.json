@@ -1549,6 +1549,8 @@
   "modal.model_settings.lora_adapter": "LoRA Adapter",
   "modal.model_settings.lora_adapter_hint": "Apply a LoRA adapter from the model folders on top of these weights. Applies after the model reloads.",
   "modal.model_settings.lora_adapter_none": "None",
+  "modal.model_settings.lora_adapter_add": "Adapter",
+  "modal.model_settings.lora_adapter_name": "name",
   "modal.model_settings.lora_adapter_info": "Trained on {base} · {targets}",
   "modal.model_settings.lora_adapter_empty": "No LoRA adapters found. Put an adapter folder (with adapter_config.json) in a model folder.",
   "modal.model_settings.lora_adapter_unsupported": "Unsupported",

@@ -9640,3 +9640,38 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
     scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
     extracted, _ = scheduler._extract_cache_states(detached)
     assert len(extracted) == 1
+
+
+class TestSchedulerAdapterGrouping:
+    """Requests with different LoRA adapters never share the model."""
+
+    @staticmethod
+    def _request(request_id: str, adapter: str | None):
+        from omlx.request import Request, SamplingParams
+
+        req = Request(
+            request_id=request_id,
+            prompt="hello",
+            sampling_params=SamplingParams(),
+            adapter=adapter,
+        )
+        req.prompt_token_ids = [1, 2, 3]
+        req.num_prompt_tokens = 3
+        return req
+
+    def test_waiting_queue_never_mixes_adapters(self, mock_model, mock_tokenizer):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        for rid, adapter in [("a", "tone"), ("b", "tone"), ("c", None), ("d", "tone")]:
+            scheduler.waiting.append(self._request(rid, adapter))
+        scheduled, _ = scheduler._schedule_waiting()
+        names = [r.adapter for r in scheduled]
+        assert names == ["tone", "tone"]  # stopped at the plain request, skipped "d"
+        assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
+
+    def test_running_requests_pin_the_active_adapter(self, mock_model, mock_tokenizer):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        base = self._request("base", None)
+        scheduler.running["base"] = base
+        scheduler.waiting.append(self._request("adapted", "tone"))
+        scheduled, _ = scheduler._schedule_waiting()
+        assert scheduled == []  # a mid-decode swap would corrupt the running decode

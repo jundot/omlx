@@ -1962,15 +1962,47 @@
                 } catch (_) { /* network error */ }
             },
             loraAdapterOptions() {
-                const current = this.modelSettings.lora_adapter;
                 // A saved path outside the model folders still shows as selected.
-                if (current && !this.loraAdapters.some(a => a.path === current)) {
-                    return [{ id: current, path: current, problem: null }, ...this.loraAdapters];
-                }
-                return this.loraAdapters;
+                const saved = Object.values(this.modelSettings.lora_adapters || {});
+                if (this.modelSettings.lora_adapter) saved.push(this.modelSettings.lora_adapter);
+                const extras = [...new Set(saved)]
+                    .filter(p => p && !this.loraAdapters.some(a => a.path === p))
+                    .map(p => ({ id: p, path: p, problem: null }));
+                return extras.length ? [...extras, ...this.loraAdapters] : this.loraAdapters;
             },
             loraAdapterDisabled(a) {
-                return !!a.problem && a.path !== this.modelSettings.lora_adapter;
+                const saved = Object.values(this.modelSettings.lora_adapters || {});
+                return !!a.problem && a.path !== this.modelSettings.lora_adapter && !saved.includes(a.path);
+            },
+            addLoraAdapter() {
+                const set = this.modelSettings.lora_adapters || (this.modelSettings.lora_adapters = {});
+                // A legacy single adapter becomes the set's "default".
+                if (this.modelSettings.lora_adapter && !Object.keys(set).length) {
+                    set.default = this.modelSettings.lora_adapter;
+                }
+                let name = 'adapter', i = 1;
+                while (name in set) name = 'adapter-' + (++i);
+                const first = this.loraAdapters.find(a => !a.problem);
+                set[name] = first ? first.path : '';
+            },
+            deleteLoraAdapter(name) {
+                delete this.modelSettings.lora_adapters[name];
+            },
+            renameLoraAdapter(oldName, newName) {
+                newName = newName.trim();
+                const set = this.modelSettings.lora_adapters;
+                if (!newName || newName === oldName || newName in set) return;
+                set[newName] = set[oldName];
+                delete set[oldName];
+            },
+            setLoraAdapterPath(name, path) {
+                this.modelSettings.lora_adapters[name] = path;
+            },
+            loraAdapterRow(path) {
+                return path ? this.loraAdapters.find(a => a.path === path) || null : null;
+            },
+            loraAdapterProblemFor(path) {
+                return this.loraAdapterRow(path)?.problem || '';
             },
             loraAdapterLabel(a) {
                 if (this.loraAdapterDisabled(a)) {
@@ -2394,7 +2426,8 @@
                     vlm_mtp_enabled: s.vlm_mtp_enabled || false,
                     vlm_mtp_draft_model: s.vlm_mtp_draft_model || '',
                     vlm_mtp_draft_block_size: s.vlm_mtp_draft_block_size ?? null,
-                    lora_adapter: isDiffusion ? '' : (s.lora_adapter || ''),
+                    lora_adapter: isDiffusion ? '' : (s.lora_adapters?.default || s.lora_adapter || ''),
+                    lora_adapters: isDiffusion ? null : (s.lora_adapters || null),
                     loopcd_enabled: s.loopcd_enabled === true,
                     loopcd_skip_thinking: s.loopcd_skip_thinking === true,
                     ctKwargEntries,

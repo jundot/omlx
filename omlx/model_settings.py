@@ -86,7 +86,7 @@ def resolve_lora_conflicts(data: dict) -> tuple:
     speed or placement. Used for profile merges and persisted files so
     ``ModelSettings.__post_init__`` does not reject the whole blob.
     """
-    if not data.get("lora_adapter"):
+    if not (data.get("lora_adapter") or data.get("lora_adapters")):
         return data, []
     names = [key for key, _ in _LORA_CONFLICTS if data.get(key)]
     if not names:
@@ -644,6 +644,11 @@ class ModelSettings:
     # The adapter is never served on its own; profiles can expose a variant.
     lora_adapter: Optional[str] = None
 
+    # Named LoRA adapters on one base, served as model_id:name variants from
+    # a single load. A "default" key runs for the bare model id; the plain
+    # string field syncs to it. The dict wins when both are set.
+    lora_adapters: Optional[dict] = None
+
     loopcd_enabled: bool = False
     loopcd_skip_thinking: bool = False
 
@@ -742,7 +747,13 @@ class ModelSettings:
                     "vlm_mtp decode path does not apply"
                 )
         validate_moe_expert_offload(self.to_dict())
-        if self.lora_adapter:
+        # LoRA normalization: the dict is the source of truth, and the plain
+        # string keeps whatever "default" names (or nothing, for a plain base).
+        if self.lora_adapters is None and self.lora_adapter:
+            self.lora_adapters = {"default": self.lora_adapter}
+        elif self.lora_adapters:
+            self.lora_adapter = self.lora_adapters.get("default")
+        if self.lora_adapter or self.lora_adapters:
             conflict = lora_adapter_conflict(self.to_dict())
             if conflict:
                 raise ValueError(
