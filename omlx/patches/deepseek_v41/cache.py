@@ -28,6 +28,7 @@ class DeepseekV41Cache(ArraysCache):
         self._dense = None
         self._lp = None    # host mirror of left_padding (row-backed batches)
         self._len = None   # host mirror of lengths (row-backed batches)
+        self._loop_thinking = True  # host flag: whether LoopCD applies to this request
         super().__init__(7)
         self.compress_ratio = compress_ratio
 
@@ -40,6 +41,8 @@ class DeepseekV41Cache(ArraysCache):
 
     @cache.setter
     def cache(self, value):
+        if self._rows is not None and len(self._rows) == 1:
+            self._loop_thinking = getattr(self._rows[0], "_loop_thinking", True)
         self._rows = None
         self._dense = value
 
@@ -49,6 +52,8 @@ class DeepseekV41Cache(ArraysCache):
                 # The dense layout has no per-row replay slots.
                 raise ValueError("A pending V4.1 decoder replay cannot be batched")
             dense = self.cache
+            if len(self._rows) == 1:
+                self._loop_thinking = getattr(self._rows[0], "_loop_thinking", True)
             self._rows = None
             self._dense = dense
         self._dense[idx] = value
@@ -85,6 +90,7 @@ class DeepseekV41Cache(ArraysCache):
             self._ds41_buffers = {}
         row.cache = list(self.cache)
         row._ds41_buffers = self._ds41_buffers
+        row._loop_thinking = self._loop_thinking
         return row
 
     def _as_rows(self):
@@ -96,6 +102,8 @@ class DeepseekV41Cache(ArraysCache):
 
     def _set_rows(self, rows, left_padding=None):
         self._rows, self._dense = list(rows), None
+        if len(self._rows) == 1:
+            self._loop_thinking = getattr(self._rows[0], "_loop_thinking", True)
         self._lp = None if left_padding is None else [int(v) for v in left_padding]
         self._len = None
         self._sync_padding()
@@ -108,10 +116,13 @@ class DeepseekV41Cache(ArraysCache):
         """Take back the rows a forward pass ran on (the rows extract() handed out)."""
         if self._rows is None and len(rows) == 1:
             self.cache = list(rows[0].cache)
+            self._loop_thinking = getattr(rows[0], "_loop_thinking", True)
             if getattr(rows[0], "_ds41_buffers", None) is not None:
                 self._ds41_buffers = rows[0]._ds41_buffers
             return
         self._rows, self._dense = list(rows), None
+        if len(self._rows) == 1:
+            self._loop_thinking = getattr(self._rows[0], "_loop_thinking", True)
 
     @property
     def batch_size(self):
@@ -224,6 +235,8 @@ class DeepseekV41Cache(ArraysCache):
         keep = batch_indices.tolist() if hasattr(batch_indices, "tolist") else list(batch_indices)
         keep = [int(i) for i in keep]
         self._rows = [self._rows[i] for i in keep]
+        if len(self._rows) == 1:
+            self._loop_thinking = getattr(self._rows[0], "_loop_thinking", True)
         self._dense = None
         self._lp = None if self._lp is None else [self._lp[i] for i in keep]
         self._len = None if self._len is None else [self._len[i] for i in keep]
@@ -245,6 +258,7 @@ class DeepseekV41Cache(ArraysCache):
 
     def _dense_extract(self, idx):
         result = type(self)(self.compress_ratio)
+        result._loop_thinking = self._loop_thinking
         if self.batch_size == 1 and idx in (0, -1):
             # Forward passes run on extracted rows. Share the arrays and the
             # growth registry so appends keep extending the same storage.

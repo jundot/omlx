@@ -765,6 +765,13 @@ class EnginePool:
         lora_path = getattr(runtime_settings, "lora_adapter", None)
         if lora_path and (info := adapter_info(lora_path)) is not None:
             extra += info.resident_bytes
+        loop_path = getattr(runtime_settings, "loop_adapter", None)
+        if isinstance(loop_path, str) and not loop_path.strip():
+            loop_path = None
+        if loop_path:
+            from .patches.deepseek_v41.loop import loop_adapter_resident_bytes
+
+            extra += loop_adapter_resident_bytes(loop_path)
         return base + extra
 
     def _dflash_drafter_estimated_bytes(
@@ -1517,6 +1524,24 @@ class EnginePool:
             add("vlm_mtp_draft_block_size", data.get("vlm_mtp_draft_block_size"))
 
         add("lora_adapter", data.get("lora_adapter") or None)
+
+        raw_loop_adapter = data.get("loop_adapter")
+        if isinstance(raw_loop_adapter, str) and not raw_loop_adapter.strip():
+            raw_loop_adapter = None
+        loop_adapter = raw_loop_adapter or None
+        add("loop_adapter", loop_adapter)
+        if loop_adapter:
+            add("loop_depth", data.get("loop_depth"))
+            raw_omega = data.get("loopcd_omega", 0.0)
+            if isinstance(raw_omega, (int, float)) and not isinstance(raw_omega, bool):
+                try:
+                    omega_sig: object = float(raw_omega)
+                except OverflowError:
+                    omega_sig = raw_omega
+            else:
+                omega_sig = 0.0 if raw_omega is None else raw_omega
+            add("loopcd_omega", omega_sig)
+            add("loopcd_ref", data.get("loopcd_ref", "prev"))
 
         loopcd_active = bool(data.get("loopcd_enabled", False))
         add("loopcd_enabled", loopcd_active)
@@ -4356,6 +4381,18 @@ class EnginePool:
                 raise ValueError(
                     "A LoRA adapter applies only to a language or vision-language "
                     f"model served on this Mac; remove it from {model_id}'s settings"
+                )
+            raw_loop_adapter = getattr(model_settings, "loop_adapter", None)
+            if isinstance(raw_loop_adapter, str) and not raw_loop_adapter.strip():
+                raw_loop_adapter = None
+            if raw_loop_adapter and (
+                deployment is not None
+                or entry.config_model_type != "deepseek_v41"
+                or effective_type != "vlm"
+            ):
+                raise ValueError(
+                    "A DeepSeek-V4.1 loop adapter applies only to a single-host "
+                    f"deepseek_v41 model; remove it from {model_id}'s settings"
                 )
             base_resident_size = self._entry_resident_size(entry)
             if (

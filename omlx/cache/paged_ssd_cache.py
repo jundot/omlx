@@ -426,6 +426,12 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
         if (signature := getattr(module, "_omlx_lora_signature", None))
     )
+    # Set by DeepSeek-V4.1 attach_loop: KV depends on loop adapter, depth, and LoopCD.
+    revisions.update(
+        revision
+        for module in modules
+        if (revision := getattr(module, "_omlx_loop_revision", None))
+    )
     # DeepSeek V4.1 CED prefill stores approximate decoder states.
     if any(
         type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
