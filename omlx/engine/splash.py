@@ -55,6 +55,16 @@ from .base import BaseEngine, GenerationOutput
 
 logger = logging.getLogger(__name__)
 
+# The files Splash writes in each cache namespace, besides its lock file.
+SSD_CACHE_FILES = (
+    "kv.slots",
+    "kv.records",
+    "kv-window.slots",
+    "kv-window.records",
+    "state.slots",
+    "state.records",
+)
+
 
 def scan_ssd_cache(
     root: Path, *, clear: bool = False, exclude: Iterable[Path] = ()
@@ -99,7 +109,7 @@ def scan_ssd_cache(
                         raise RuntimeError(
                             "Splash SSD cache is in use by another process; stop it and retry"
                         ) from exc
-                for name in ("kv.slots", "kv.records", "state.slots", "state.records"):
+                for name in SSD_CACHE_FILES:
                     try:
                         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                         if not stat.S_ISREG(info.st_mode):

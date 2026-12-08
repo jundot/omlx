@@ -213,6 +213,17 @@ class TestDiskCache:
         assert (folder / "notes.txt").read_text() == "keep"
         assert splash_mod.scan_ssd_cache(root) == (0, 0)
 
+    def test_scan_and_clear_reach_the_window_kv_files(self, tmp_path):
+        root = tmp_path / "splash"
+        folder = _disk_cache(root / "model")[0].parent
+        window = [folder / "kv-window.slots", folder / "kv-window.records"]
+        for path in window:
+            path.write_bytes(b"cached")
+
+        assert splash_mod.scan_ssd_cache(root)[0] == 6
+        assert splash_mod.scan_ssd_cache(root, clear=True)[0] == 6
+        assert not any(path.exists() for path in window)
+
     def test_clear_refuses_a_locked_namespace(self, tmp_path):
         root = tmp_path / "splash"
         files = _disk_cache(root / "model")
