@@ -114,6 +114,37 @@ def quad_d(code: str, ql: int) -> str:
     )
 
 
+def _quartet_words(code: str) -> tuple[list[str], list[str], int] | None:
+    s = SPEC[code]
+    if s["KS"] != 8:
+        return None
+    if s["kind"] == "syav":
+        return ["pv", "c.x", "c.y", "c.z", "c.w"], [], 0
+    nf = 2 * s["F"]
+    if nf % 4:
+        return None
+    fine = ["c.x", "c.y", "c.z", "c.w"] + [f"e[{i}]" for i in range(nf - 4)]
+    return ["pv"] + [f"e[{nf - 4 + i}]" for i in range(4)], fine, nf // 4
+
+
+def _quad_fma(code: str, ql: int, rows: int, acc) -> str:
+    i = 4 * (ql & 3)
+    cv = (
+        "const half2 lo = as_type<half2>(d & 0x00FF00FFu); "
+        "const half2 hi = as_type<half2>((d >> 8u) & 0x00FF00FFu);"
+    )
+    fm = []
+    for t in range(rows):
+        a, xb = acc(t), t * 16 + i
+        fm.append(
+            f"{a} = fma(float(xv[{xb}]), float(lo.x), {a}); "
+            f"{a} = fma(float(xv[{xb + 1}]), float(hi.x), {a}); "
+            f"{a} = fma(float(xv[{xb + 2}]), float(lo.y), {a}); "
+            f"{a} = fma(float(xv[{xb + 3}]), float(hi.y), {a});"
+        )
+    return f"{{ {quad_d(code, ql)} {cv} {' '.join(fm)} }}"
+
+
 def group_fma(code: str, rows: int = 1) -> str:
     """``group_fma``: decode one 16-quad group and FMA it into ``rows`` inputs.
 
@@ -123,22 +154,33 @@ def group_fma(code: str, rows: int = 1) -> str:
     out = [
         f"__attribute__((always_inline)) inline void group_fma(uint pv, uint4 c, thread const uint* e, {sig}, thread float* a) {{"
     ]
-    for ql in range(16):
-        f, i = ql >> 2, 4 * (ql & 3)
-        cv = (
-            "const half2 lo = as_type<half2>(d & 0x00FF00FFu); "
-            "const half2 hi = as_type<half2>((d >> 8u) & 0x00FF00FFu);"
+    words = _quartet_words(code)
+    if words is None:
+        for ql in range(16):
+            out.append("  " + _quad_fma(code, ql, rows, lambda t, f=ql >> 2: f"a[{t * 4 + f}]"))
+        out.append("}")
+        return "\n".join(out)
+    window, fine, step = words
+    names = {w: f"w{i}" for i, w in enumerate(window)}
+    names.update({w: f"f{i}" for i, w in enumerate(fine)})
+    out += [f"  uint {n} = {w};" for w, n in names.items()]
+    out += [f"  float q{t}_{k} = a[{t * 4 + k}];" for t in range(rows) for k in range(4)]
+    out.append("  #pragma clang loop unroll(disable)")
+    out.append("  for (int j = 0; j < 4; ++j) {")
+    for ql in range(4):
+        body = _quad_fma(code, ql, rows, lambda t: f"q{t}_0")
+        for word, name in names.items():
+            body = body.replace(word, name)
+        out.append("    " + body)
+    moves = [f"w{i} = w{i + 1};" for i in range(len(window) - 1)]
+    moves += [f"f{i} = f{i + step};" for i in range(len(fine) - step)]
+    for t in range(rows):
+        moves.append(
+            f"const float r{t} = q{t}_0; q{t}_0 = q{t}_1; q{t}_1 = q{t}_2; q{t}_2 = q{t}_3; q{t}_3 = r{t};"
         )
-        fm = []
-        for t in range(rows):
-            acc, xb = f"a[{t * 4 + f}]", t * 16 + i
-            fm.append(
-                f"{acc} = fma(float(xv[{xb}]), float(lo.x), {acc}); "
-                f"{acc} = fma(float(xv[{xb + 1}]), float(hi.x), {acc}); "
-                f"{acc} = fma(float(xv[{xb + 2}]), float(lo.y), {acc}); "
-                f"{acc} = fma(float(xv[{xb + 3}]), float(hi.y), {acc});"
-            )
-        out.append(f"  {{ {quad_d(code, ql)} {cv} {' '.join(fm)} }}")
+    out.append("    " + " ".join(moves))
+    out.append("  }")
+    out += [f"  a[{t * 4 + k}] = q{t}_{k};" for t in range(rows) for k in range(4)]
     out.append("}")
     return "\n".join(out)
 

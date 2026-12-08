@@ -43,10 +43,6 @@ _ROUTED_ROLES = {
 _QWEN4_ROLES = {
     **_QWEN_ROLES,
     "self_attn.indexer.index_qk_proj": "in",
-    "attn_hyper_connection.input_mix_weight_down": "own",
-    "attn_hyper_connection.input_mix_weight_up": "own",
-    "mlp_hyper_connection.input_mix_weight_down": "own",
-    "mlp_hyper_connection.input_mix_weight_up": "own",
     "ple.key_proj": "own",
     "ple.value_proj": "own",
 }

@@ -1534,6 +1534,25 @@ def _dense_verify_proj(weight):
     return run
 
 
+def _quantized_launch(linear):
+    weight, scales, biases = linear.weight, linear.scales, linear.biases
+    group_size, bits, mode = linear.group_size, linear.bits, linear.mode
+
+    def launch(x):
+        return mx.quantized_matmul(
+            x,
+            weight,
+            scales=scales,
+            biases=biases,
+            transpose=True,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        )
+
+    return launch
+
+
 def _build_qwen4_decode_plan(module):
     """Resolved operands of the fused B1/T1 decode, or None when ineligible."""
     if not _qwen4_decode_static_check(module):
@@ -1554,6 +1573,11 @@ def _build_qwen4_decode_plan(module):
         )
     else:
         fused = _one_row_fused_dense_projections(projections, dtype)
+    gates = None
+    if fused is None and all(
+        isinstance(linear, nn.QuantizedLinear) for linear in projections[2:]
+    ):
+        gates = tuple(_quantized_launch(linear) for linear in projections[2:])
     out = module.out_proj
     out_qmv = (
         one_row_qmv(
@@ -1585,6 +1609,7 @@ def _build_qwen4_decode_plan(module):
         module.head_v_dim,
         in_qmv,
         out_qmv,
+        gates,
     )
 
 
@@ -1857,7 +1882,7 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
     rows on, M5 Ultra)."""
     (
         projections, fused, conv_w, q_scale, A_log, dt_bias, norm_w, eps, out_proj,
-        hk, hv, dk, dv, _, _,
+        hk, hv, dk, dv, _, _, _,
     ) = plan
     rows = inputs.shape[0]
     verify = _qwen4_verify_plan(module) if rows <= _QWEN4_BATCH_ROW_EXACT_ROWS else None
@@ -2045,8 +2070,12 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             dv,
             in_qmv,
             out_qmv,
+            gates,
         ) = plan
-        if fused is None:
+        if gates is not None:
+            mixed_qkv, z = (linear(inputs) for linear in projections[:2])
+            b, a = (launch(inputs) for launch in gates)
+        elif fused is None:
             mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
         else:
             weights, w_scales, w_biases, split_indices, group_size, bits, mode = fused

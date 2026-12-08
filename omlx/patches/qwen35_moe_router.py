@@ -462,8 +462,8 @@ def router_gemv(weight):
     It runs MLX's one-row gemv arithmetic with one simdgroup per row (MLX
     runs four rows per simdgroup on N / 16 threadgroups). The layout is
     that gemv's: 64 < K < 16 * N and K % 128 == 0 (no guarded tail).
-    Several input rows (a verify window, at most ``_MAX_ROWS``) run in one
-    launch, each row with that one-row arithmetic.
+    Several input rows (a verify window) run in one launch, each row with
+    that one-row arithmetic.
     """
     global _GEMV_KERNEL
     if weight.ndim != 2 or weight.dtype not in (mx.bfloat16, mx.float16):
@@ -499,18 +499,6 @@ def router_gemv(weight):
         )[0]
 
     return launch
-
-
-def router_logits_row(x, weight):
-    """``x @ weight.T`` through ``router_gemv`` for one row, or None."""
-    if (
-        x.size != x.shape[-1]
-        or x.shape[-1] != weight.shape[-1]
-        or x.dtype != weight.dtype
-    ):
-        return None
-    launch = router_gemv(weight)
-    return None if launch is None else launch(x)
 
 
 def softmax_topk_eligible(logits, max_rows: int = _MAX_ROWS) -> bool:

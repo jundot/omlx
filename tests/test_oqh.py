@@ -17,7 +17,7 @@ from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
 
 from omlx import oq  # noqa: E402
 from omlx.custom_kernels.oqh import fast  # noqa: E402
-from omlx.custom_kernels.trellis import codes, encode, gemv  # noqa: E402
+from omlx.custom_kernels.trellis import codes, encode, gemm, gemv  # noqa: E402
 from omlx.lora_adapters import LoRALinear, apply_adapter  # noqa: E402
 from omlx.oqh import format as fmt  # noqa: E402
 from omlx.oqh import quantize, targets, writer  # noqa: E402
@@ -27,6 +27,7 @@ from omlx.oqh.trellis import (  # noqa: E402
     Qwen3_5BatchInvariantForward,
     TrellisExperts,
     TrellisLinear,
+    TrellisMoE,
     fold_shared,
     install,
 )
@@ -41,6 +42,10 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
 )
 from omlx.patches.mlx_vlm_glm5_next_compat import (  # noqa: E402
     decode_kernels as glm_kernels,
+)
+from omlx.patches.qwen35_moe_router import (  # noqa: E402
+    router_gemv,
+    softmax_topk_row,
 )
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed  # noqa: E402
 from omlx.prefill_helper.adapters import adapter_for  # noqa: E402
@@ -923,7 +928,7 @@ def test_trellis_checkpoint_matches_its_decoded_weights(
         assert type(layer).__name__.startswith("Oqh")
         router = mx.random.normal((8, 512)).astype(mx.bfloat16)
         layer.mlp.gate.weight = twin.layers[0].mlp.gate.weight = router
-        for rows in (3, 24):
+        for rows in (3, 24, 300):
             h = mx.random.normal((1, rows, 512)).astype(mx.bfloat16)
             assert _rel(layer.mlp(h), twin.layers[0].mlp(h)) < 0.03
 
@@ -934,7 +939,8 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
     tensors, dense = _trellis_matrix(np.random.default_rng(1), code, 256, k)
     linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
     weight = mx.array(dense.astype(np.float32))
-    for rows in (1, 3, 40):
+    assert _rel(linear.kernels()[1].weight(), weight) < 0.01
+    for rows in (1, 3, 40, gemm.EXPAND_ROWS):
         x = mx.random.normal((rows, k)).astype(mx.bfloat16)
         assert _rel(linear(x), x.astype(mx.float32) @ weight.T) < 0.02
     x = mx.random.normal((12, k)).astype(mx.bfloat16)
@@ -1284,7 +1290,7 @@ def test_trellis_moe_adds_a_float16_residual_without_bf16_rounding():
         tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
         weights.update({f"e.{proj}.{name}": mx.array(v) for name, v in tensors.items()})
     block = TrellisExperts(nn.Module(), "e", weights).kernels(2)
-    for rows in (3, 80):
+    for rows in (3, 80, 300):
         x = (mx.random.normal((rows, 512)) * 0.1).astype(mx.float16)
         inds = mx.argsort(mx.random.uniform(shape=(rows, 8)), axis=-1)[:, :2]
         scores = mx.full((rows, 2), 0.5, dtype=mx.float16)
@@ -1294,6 +1300,69 @@ def test_trellis_moe_adds_a_float16_residual_without_bf16_rounding():
         got = block(x, inds, scores, residual)
         assert got.dtype == mx.float16
         assert mx.max(mx.abs(got.astype(mx.float32) - want)).item() <= 2.0**-10
+
+
+def test_trellis_moe_verify_rows_route_like_decode_rows():
+    rng = np.random.default_rng(17)
+    experts, hidden, inter, w = 128, 512, 128, codes.SPEC["t3"]["W"]
+
+    def stack(lead, n, k, isign=None):
+        count, rot = int(np.prod(lead)), min(k & -k, 4096)
+        words = rng.integers(0, 2**32, (*lead, n, k * w // 256), dtype=np.uint64)
+        return {
+            "tq_words": words.astype(np.uint32),
+            "tq_rscale": rng.uniform(0.5, 1.5, (*lead, n)).astype(np.float32) * 1e-3,
+            "tq_osign": _sign_bits(rng, count * n).reshape(*lead, n // 128, 4),
+            "tq_isign": (
+                _sign_bits(rng, count * k).reshape(*lead, k // rot, rot // 32)
+                if isign is None
+                else isign
+            ),
+        }
+
+    isign = _sign_bits(rng, hidden).reshape(1, hidden // 32)
+    weights = {}
+    for name, tensors in (
+        ("switch_mlp.gate_up_proj", stack((experts,), 2 * inter, hidden, isign)),
+        ("switch_mlp.down_proj", stack((experts,), hidden, inter)),
+        ("shared_expert.gate_up_proj", stack((), 2 * inter, hidden, isign)),
+        ("shared_expert.down_proj", stack((), hidden, inter)),
+    ):
+        weights.update({f"m.{name}.{k}": mx.array(v) for k, v in tensors.items()})
+    block = nn.Module()
+    block.gate = nn.Linear(hidden, experts, bias=False)
+    block.shared_expert_gate = nn.Linear(hidden, 1, bias=False)
+    for linear in (block.gate, block.shared_expert_gate):
+        linear.weight = mx.array(rng.normal(0, 0.05, linear.weight.shape), mx.bfloat16)
+    block.top_k, block.norm_topk_prob = 8, True
+    moe = TrellisMoE(block, "m", weights)
+    x = mx.array(rng.normal(0, 1, (1, 12, hidden)), mx.bfloat16)
+    router = router_gemv(block.gate.weight)
+    rows = [
+        moe.kernels()(r, *softmax_topk_row(router(r), 8))
+        for r in mx.split(x, 12, axis=1)
+    ]
+    assert mx.array_equal(moe(x), mx.concatenate(rows, axis=1)).item()
+
+
+def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
+    rng = np.random.default_rng(19)
+    weights = {}
+    for proj, n, k, isign in (
+        ("gate_up_proj", 512, 512, _sign_bits(rng, 512)),
+        ("down_proj", 512, 256, None),
+    ):
+        tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
+        weights.update({f"e.{proj}.{name}": mx.array(v) for name, v in tensors.items()})
+    block = TrellisExperts(nn.Module(), "e", weights).kernels(2)
+    x = (mx.random.normal((3, 512)) * 0.1).astype(mx.bfloat16)
+    inds = mx.argsort(mx.random.uniform(shape=(3, 8)), axis=-1)[:, :2]
+    scores = mx.full((3, 2), 0.5, dtype=mx.bfloat16)
+    (parts,) = block._gate_up(x, inds)
+    first = block._summed(x, parts, inds, scores, None, mx.bfloat16)
+    mx.eval(first)
+    second = block._summed(x, parts, inds, scores, None, mx.bfloat16)
+    assert mx.array_equal(first, second).item()
 
 
 def test_trellis_modules_take_empty_inputs():
@@ -1661,6 +1730,9 @@ def test_oqh_build_serves_each_family(
     )
     built = json.loads((out / "config.json").read_text())
     assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    if family == "qwen4_exp":
+        hc = [k for k in built["quantization"] if "hyper_connection.input_mix" in k]
+        assert len(hc) == 8
     install_load_hook()
     models = {}
     for name, path in (("v2", out), ("twin", _decoded_twin(out, tmp_path / "twin"))):

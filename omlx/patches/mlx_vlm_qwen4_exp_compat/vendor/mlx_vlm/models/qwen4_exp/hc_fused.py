@@ -34,7 +34,6 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
-from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 
 from . import hc_prefill_nax
@@ -786,11 +785,10 @@ def _check_static_layout(module):
     ):
         return _ineligible("hc_norm layout")
     dtype = norm.weight.dtype
-    down = getattr(module, "input_mix_weight_down", None)
-    up = getattr(module, "input_mix_weight_up", None)
-    if isinstance(down, TrellisLinear) and isinstance(up, TrellisLinear):
-        return False
-    if not (_quantized_ok(down, dtype) and _quantized_ok(up, dtype)):
+    if not (
+        _quantized_ok(getattr(module, "input_mix_weight_down", None), dtype)
+        and _quantized_ok(getattr(module, "input_mix_weight_up", None), dtype)
+    ):
         return _ineligible(
             "projection quantisation (need affine group-size-32/64 4/5/6/8-bit "
             "with scales in the hc_norm dtype)"
@@ -1362,7 +1360,7 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             hc,
             hidden,
             module.hc_lowrank,
-            getattr(module.input_mix_weight_down, "bits", None),
+            module.input_mix_weight_down.bits,
             inject.bits if inject is not None else None,
             inject.group_size if inject is not None else None,
             write is not None,

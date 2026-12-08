@@ -8,6 +8,12 @@ M5 GPUs use the tensor unit (``GEMM_NAX``), others simdgroup 8x8 matrices
 (``GEMM_SIMD``). The epilogue subtracts ``centre * sum(x~)``, applies the row
 scale, the output Hadamard and the output signs. Small batches split K and the
 last threadgroup of a tile sums the splits.
+
+On M5 GPUs from ``EXPAND_ROWS`` rows, the matrix is instead decoded once per
+call into its input basis (``EXPAND``: centre, row scale, output Hadamard and
+signs into fp16; ``UNROTATE``: input Hadamard and signs into bf16) and the
+rows run through one MLX matmul, so no input rotation and no per-row-tile
+decode remain.
 """
 
 from __future__ import annotations
@@ -32,8 +38,7 @@ ROTATE = r"""
     const int m = int(threadgroup_position_in_grid.x);
     const int b = int(threadgroup_position_in_grid.y);
     const int rb = b * ROT;
-    const int src = PAIRS ? int(order[m]) / TOPK1 : m;
-    const device uint16_t* xm = (const device uint16_t*)x + size_t(src) * K + rb;
+    const device uint16_t* xm = (const device uint16_t*)x + size_t(m) * K + rb;
     device half* om = (device half*)y + size_t(m) * K + rb;
     float v[16];
     const device uint4* xp = (const device uint4*)(xm + tid * 16);
@@ -105,8 +110,7 @@ ROTATE_SMALL = r"""
     const int m = int(threadgroup_position_in_grid.x);
     const int b = int(threadgroup_position_in_grid.y);
     const int rb = b * ROT;
-    const int src = PAIRS ? int(order[m]) / TOPK1 : m;
-    const device uint16_t* xm = (const device uint16_t*)x + size_t(src) * K + rb;
+    const device uint16_t* xm = (const device uint16_t*)x + size_t(m) * K + rb;
     device half* om = (device half*)y + size_t(m) * K + rb;
     float v[16];
     const device uint4* xp = (const device uint4*)(xm + tid * 16);
@@ -370,6 +374,141 @@ GEMM_SIMD = r"""
     }
 """ + SPLIT_SUM
 
+EXPAND = r"""
+    constexpr int BN = 128, BK = 64, BKP = BK + 8;
+    constexpr int W4 = W / 4, NB = W4 - 4;
+    #define BWORDG(tp, i, gw) (((const device uint*)((tp) + (4 + ((i) >> 2)) * (gw)))[(i) & 3])
+    threadgroup half Ws[BN * BKP];
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const int y_col = int(threadgroup_position_in_grid.y) * BN;
+    const int k = int(threadgroup_position_in_grid.z) * BK;
+    const int dtr = int(lid) >> 4, dtc = (int(lid) >> 2) & 3, dg = int(lid) & 3;
+    const int R = y_col / 16 + dtr;
+    const int C = k / 16 + dtc;
+    const int gw = (REM > 0 && (C >> 5) == K / 512) ? REM : 32;
+    const device uint4* tp = (const device uint4*)w + size_t(R) * (K / 16) * W4 + (C >> 5) * (W4 * 32) + (C & 31);
+    const uint4 c = tp[dg * gw];
+    const uint pv = NB > 0 ? BWORDG(tp, dg == 0 ? 4 * NB - 1 : NB * dg - 1, gw) : tp[((dg + 3) & 3) * gw].w;
+    uint e[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) e[i] = i < NB ? BWORDG(tp, NB * dg + i, gw) : 0u;
+    group_store(pv, c, e, Ws + (16 * dtr + 4 * dg) * BKP + 16 * dtc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int n0 = y_col + 4 * int(lane);
+    const float r4[4] = {rs[n0], rs[n0 + 1], rs[n0 + 2], rs[n0 + 3]};
+    const uint sb = (osign[(y_col >> 5) + (lane >> 3)] >> ((4 * lane) & 31)) & 15u;
+    float z[16][4];
+    #pragma unroll
+    for (int cc = 0; cc < 16; ++cc) {
+        const int col = int(sg) * 16 + cc;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) z[cc][q] = (float(Ws[(4 * int(lane) + q) * BKP + col]) - CENTRE) * r4[q];
+        fwht128_simd(z[cc], lane);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) z[cc][q] = ((sb >> q) & 1u) ? -z[cc][q] : z[cc][q];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int cc = 0; cc < 16; ++cc)
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) Ws[(4 * int(lane) + q) * BKP + int(sg) * 16 + cc] = half(z[cc][q]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const threadgroup uint4* src = (const threadgroup uint4*)(Ws + int(lid) * BKP);
+    device uint4* dst = (device uint4*)(y + size_t(y_col + int(lid)) * K + k);
+    #pragma unroll
+    for (int j = 0; j < BK / 8; ++j) dst[j] = src[j];
+"""
+
+UNROTATE = r"""
+    constexpr int T = ROT / 16;
+    constexpr int G = ROT / 512;
+    threadgroup float xs[ROT];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const int n = int(threadgroup_position_in_grid.x);
+    const int rb = int(threadgroup_position_in_grid.y) * ROT;
+    const device half4* xp = (const device half4*)(x + size_t(n) * K + rb + tid * 16);
+    float v[16];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const half4 hv = xp[j];
+        v[4 * j] = hv.x;
+        v[4 * j + 1] = hv.y;
+        v[4 * j + 2] = hv.z;
+        v[4 * j + 3] = hv.w;
+    }
+    fwht16(v);
+    #pragma unroll
+    for (uint dl = 1; dl < 32u; dl <<= 1) {
+        const bool up = (lane & dl) != 0u;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float t = simd_shuffle_xor(v[j], dl);
+            v[j] = up ? t - v[j] : v[j] + t;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) xs[tid * 16 + j] = v[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc = rsqrt(float(ROT));
+    device bfloat* om = y + size_t(n) * K + rb;
+    for (int p = int(tid); p < 512; p += T) {
+        float o[G];
+        #pragma unroll
+        for (int g = 0; g < G; ++g) o[g] = xs[g * 512 + p];
+        #pragma unroll
+        for (int h = 1; h < G; h <<= 1) {
+            #pragma unroll
+            for (int g = 0; g < G; ++g) {
+                if ((g & h) == 0) {
+                    const float a = o[g], c = o[g + h];
+                    o[g] = a + c;
+                    o[g + h] = a - c;
+                }
+            }
+        }
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const int col = rb + g * 512 + p;
+            om[g * 512 + p] = bfloat(((isign[col >> 5] >> (col & 31)) & 1u) ? -o[g] * sc : o[g] * sc);
+        }
+    }
+"""
+
+UNROTATE_SMALL = r"""
+    constexpr int T = ROT / 16;
+    const uint tid = thread_position_in_threadgroup.x;
+    const int n = int(threadgroup_position_in_grid.x);
+    const int rb = int(threadgroup_position_in_grid.y) * ROT;
+    const device half4* xp = (const device half4*)(x + size_t(n) * K + rb + tid * 16);
+    float v[16];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const half4 hv = xp[j];
+        v[4 * j] = hv.x;
+        v[4 * j + 1] = hv.y;
+        v[4 * j + 2] = hv.z;
+        v[4 * j + 3] = hv.w;
+    }
+    fwht16(v);
+    #pragma unroll
+    for (uint dl = 1; dl < uint(T); dl <<= 1) {
+        const bool up = (tid & dl) != 0u;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float t = simd_shuffle_xor(v[j], dl);
+            v[j] = up ? t - v[j] : v[j] + t;
+        }
+    }
+    const float sc = rsqrt(float(ROT));
+    const uint sbits = (isign[(rb + int(tid) * 16) >> 5] >> ((tid & 1u) * 16u)) & 0xFFFFu;
+    device bfloat* om = y + size_t(n) * K + rb + tid * 16;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) om[j] = bfloat(((sbits >> j) & 1u) ? -v[j] * sc : v[j] * sc);
+"""
+
 _KERNELS: dict = {}
 
 
@@ -378,10 +517,38 @@ def rotate_kernel(small: bool):
     if key not in _KERNELS:
         _KERNELS[key] = mx.fast.metal_kernel(
             name=f"omlx_trellis_{key}",
-            input_names=["x", "isign", "order"],
+            input_names=["x", "isign"],
             output_names=["y", "xsumo"],
             header=codes.HELPERS,
             source=ROTATE_SMALL if small else ROTATE,
+        )
+    return _KERNELS[key]
+
+
+def _expand_kernel(code: str):
+    key = ("expand", code)
+    if key not in _KERNELS:
+        _KERNELS[key] = mx.fast.metal_kernel(
+            name=f"omlx_trellis_expand_{code}",
+            input_names=["w", "rs", "osign"],
+            output_names=["y"],
+            header=codes.HELPERS + codes.group_to_threadgroup(code, 72, halves=False),
+            source=EXPAND.replace(
+                "CENTRE", f"{codes.threadgroup_centre(code, halves=False)!r}f"
+            ),
+        )
+    return _KERNELS[key]
+
+
+def _unrotate_kernel(small: bool):
+    key = ("unrotate", small)
+    if key not in _KERNELS:
+        _KERNELS[key] = mx.fast.metal_kernel(
+            name=f"omlx_trellis_unrotate{'_small' if small else ''}",
+            input_names=["x", "isign"],
+            output_names=["y"],
+            header=codes.HELPERS,
+            source=UNROTATE_SMALL if small else UNROTATE,
         )
     return _KERNELS[key]
 
@@ -415,6 +582,9 @@ def _gemm_kernel(code: str, nax: bool):
     return _KERNELS[key]
 
 
+EXPAND_ROWS = 4096
+
+
 @functools.cache
 def _splits(k: int, tiles: int) -> int:
     if k % 512:
@@ -443,6 +613,35 @@ class DensePrefill:
             [codes.threadgroup_centre(code, halves=not self.nax)], dtype=mx.float32
         )
 
+    def expands(self, m: int) -> bool:
+        """Whether ``m`` rows run as one bf16 matmul on the decoded matrix."""
+        return self.nax and m >= EXPAND_ROWS
+
+    def weight(self) -> mx.array:
+        """The matrix in the input basis, ``[N, K]`` bf16, decoded for one call."""
+        (t,) = _expand_kernel(self.code)(
+            inputs=[self.words, self.rs, self.osign],
+            template=[
+                ("K", self.k),
+                ("W", codes.SPEC[self.code]["W"]),
+                ("REM", self.k // 16 % 32),
+            ],
+            grid=(128, self.n // 128, self.k // 64),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(self.n, self.k)],
+            output_dtypes=[mx.float16],
+        )
+        ro = self.rot_in
+        (w,) = _unrotate_kernel(ro < 512)(
+            inputs=[t, self.isign],
+            template=[("K", self.k), ("ROT", ro)],
+            grid=(self.n * (ro // 16), self.k // ro, 1),
+            threadgroup=(ro // 16, 1, 1),
+            output_shapes=[(self.n, self.k)],
+            output_dtypes=[mx.bfloat16],
+        )
+        return w
+
     def _bm(self, m: int) -> int:
         if not self.nax:
             return 32
@@ -454,8 +653,8 @@ class DensePrefill:
         bm = self._bm(m)
         mp = (m + bm - 1) // bm * bm
         return rotate_kernel(ro < 512)(
-            inputs=[x.view(mx.uint16), self.isign, self.isign],
-            template=[("K", self.k), ("ROT", ro), ("PAIRS", 0), ("TOPK1", 1)],
+            inputs=[x.view(mx.uint16), self.isign],
+            template=[("K", self.k), ("ROT", ro)],
             grid=(m * (ro // 16), self.k // ro, 1),
             threadgroup=(ro // 16, 1, 1),
             output_shapes=[(mp, self.k), (mp * (self.k // min(ro, 512)),)],

@@ -414,7 +414,7 @@ def int_input(*values: int) -> mx.array:
 
 
 class DenseDecode:
-    """``x [M, K] bf16 -> y [M, N] bf16`` for M <= 4 through one trellis matrix."""
+    """``x [..., K] bf16 -> y [..., N] bf16`` for at most 4 rows through one trellis matrix."""
 
     def __init__(self, code, n, k, words, rs, isign, osign, rot_in, parts=None):
         self.parts = parts or (n,)
@@ -439,6 +439,7 @@ class DenseDecode:
         self.signs = mx.concatenate([isign, osign])
         mx.eval(self.signs)
         self._plans = {}
+        self._starts = (0, *itertools.accumulate(self.parts))[:-1]
 
     def __call__(self, x: mx.array) -> mx.array:
         return self._launch(x)[0]
@@ -469,29 +470,24 @@ class DenseDecode:
     def _launch(self, x: mx.array) -> list[mx.array]:
         rows = x.size // self.k
         kernel, tmpl, grid, floats = self._plan(rows)
-        n, parts = self.n, self.parts
-        shape = (
-            (rows + (2 * floats + n - 1) // n, n)
-            if len(parts) == 1
-            else (rows * n + 2 * floats,)
-        )
         (out,) = kernel(
-            inputs=[self.words, x.view(mx.uint16), self.signs, self.rs],
+            inputs=[self.words, x, self.signs, self.rs],
             template=tmpl,
             grid=grid,
             threadgroup=(256, 1, 1),
-            output_shapes=[shape],
+            output_shapes=[(rows * self.n + 2 * floats,)],
             output_dtypes=[mx.bfloat16],
             init_value=0 if floats else None,
         )
-        if len(parts) == 1:
-            return [out[:rows]]
-        ends = list(itertools.accumulate(rows * p for p in parts))
-        return [y.reshape(rows, p) for y, p in zip(mx.split(out, ends), parts)]
+        lead = x.shape[:-1]
+        return [
+            mx.as_strided(out, (*lead, p), offset=rows * start)
+            for p, start in zip(self.parts, self._starts)
+        ]
 
 
 class GroupDecode(DenseDecode):
-    """Sibling matrices stacked along N with one input: ``x [M, K] -> (y_i [M, N_i])`` in one launch."""
+    """Sibling matrices stacked along N with one input: ``x [..., K] -> (y_i [..., N_i])`` in one launch."""
 
     def __call__(self, x: mx.array) -> list[mx.array]:
         return self._launch(x)

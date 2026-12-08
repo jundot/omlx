@@ -68,7 +68,7 @@ from .qsa_fast import (
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
-from . import attn_fused, hc_fused, hc_trellis
+from . import attn_fused, hc_fused
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
@@ -3229,12 +3229,8 @@ class Qwen4ExpGatedResidual(nn.Module):
             fused = None
             if hc_fused.write_enabled() and hc_fused.compatible(self, hyper_input):
                 fused = hc_fused.fused_forward(self, hyper_input, write)
-            elif hc_fused.write_enabled() and hc_trellis.compatible(self, hyper_input):
-                fused = hc_trellis.forward(self, hyper_input, write)
             elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
                 fused = hc_fused.prefill_forward(self, hyper_input, write)
-            elif not target_verify and hc_trellis.prefill_compatible(self, hyper_input):
-                fused = hc_fused.prefill_forward(self, hyper_input, write, nax=False)
             elif (
                 target_verify
                 and is_verify_armed()
@@ -3257,14 +3253,8 @@ class Qwen4ExpGatedResidual(nn.Module):
             fused = hc_fused.fused_forward(self, hyper_input)
             if fused is not None:
                 return fused
-        if hc_trellis.compatible(self, hyper_input):
-            return hc_trellis.forward(self, hyper_input)
         if not target_verify and hc_fused.prefill_compatible(self, hyper_input):
             fused = hc_fused.prefill_forward(self, hyper_input)
-            if fused is not None:
-                return fused
-        if not target_verify and hc_trellis.prefill_compatible(self, hyper_input):
-            fused = hc_fused.prefill_forward(self, hyper_input, nax=False)
             if fused is not None:
                 return fused
         if (

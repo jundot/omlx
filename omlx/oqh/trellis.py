@@ -24,7 +24,11 @@ from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe
-from ..patches.qwen35_moe_router import router_logits_row, softmax_topk_rows
+from ..patches.qwen35_moe_router import (
+    router_gemv,
+    softmax_topk_eligible,
+    softmax_topk_rows,
+)
 from ..patches.qwen35_verify_qmm import is_row_exact_armed
 from .modules import _EXACT, QMV_MAX_ROWS, _recall, remember
 from .runtime import _KEYS, _exact_forward, _rebase
@@ -102,10 +106,10 @@ class TrellisLinear(_Tensors):
         rows = x.size // x.shape[-1]
         if rows == 0:
             return mx.zeros((*x.shape[:-1], decode.n), x.dtype)
-        flat = x.reshape(rows, -1).astype(mx.bfloat16)
         if rows <= gemv.MAX_ROWS:
-            y = self._decoded(x, flat, decode)
-        elif rows <= QMV_MAX_ROWS and (
+            return self._decoded(x, decode).astype(x.dtype)
+        flat = x.reshape(rows, -1).astype(mx.bfloat16)
+        if rows <= QMV_MAX_ROWS and (
             _EXACT.depth
             or is_row_exact_armed()
             or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
@@ -114,15 +118,18 @@ class TrellisLinear(_Tensors):
             y = mx.concatenate(
                 [decode(flat[r : r + step]) for r in range(0, rows, step)]
             )
+        elif prefill.expands(rows):
+            y = flat @ prefill.weight().T
         else:
             y = prefill(flat, self._rotated(x, flat, prefill))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
-    def _decoded(self, x, flat, decode) -> mx.array:
+    def _decoded(self, x, decode) -> mx.array:
+        xb = x.astype(mx.bfloat16)
         if self._group is None:
-            return decode(flat)
+            return decode(xb)
         group, index = self._group
-        return group.output(x, index, flat)
+        return group.output(x, index, xb)
 
     def _rotated(self, x, flat, prefill) -> tuple[mx.array, mx.array]:
         key = self._input_key
@@ -202,9 +209,11 @@ def _experts(tensors: nn.Module) -> moe.Experts:
 class TrellisMoE(nn.Module):
     """Qwen3.5 / 3.6 sparse MoE block whose routed and shared experts are trellis coded.
 
-    The router ``gate`` and ``shared_expert_gate`` stay the loaded modules and
-    route as the stock block does. With ``residual``, the expert combine launch
-    adds it to the output.
+    The router ``gate`` and ``shared_expert_gate`` stay the loaded modules.
+    Decode and verify rows (up to ``QMV_MAX_ROWS``) take the router logits
+    with the one-row arithmetic, and where the fused top-k reproduces their
+    routing the gate+up launch selects the experts itself. With ``residual``,
+    the block's last launch adds it to the output.
     """
 
     def __init__(self, block: nn.Module, path: str, weights: dict):
@@ -278,13 +287,19 @@ class TrellisMoE(nn.Module):
             object.__setattr__(self, "_block", block)
         return self._block
 
-    def _route(self, x: mx.array) -> tuple[mx.array, mx.array]:
+    def _logits(self, x: mx.array) -> mx.array:
         gate = self["gate"]
-        logits = None
-        if type(gate) is nn.Linear and "bias" not in gate:
-            logits = router_logits_row(x, gate["weight"])
-        if logits is None:
-            logits = gate(x)
+        launch = None
+        if (
+            type(gate) is nn.Linear
+            and "bias" not in gate
+            and x.dtype == gate["weight"].dtype
+            and 0 < x.size // x.shape[-1] <= QMV_MAX_ROWS
+        ):
+            launch = router_gemv(gate["weight"])
+        return gate(x) if launch is None else launch(x)
+
+    def _route(self, logits: mx.array) -> tuple[mx.array, mx.array]:
         k = self.top_k
         fused = softmax_topk_rows(logits, k) if self.norm_topk_prob else None
         if fused is not None:
@@ -298,7 +313,14 @@ class TrellisMoE(nn.Module):
 
     def __call__(self, x: mx.array, residual: mx.array | None = None) -> mx.array:
         block = self.kernels()
-        inds, scores = self._route(x)
+        logits = self._logits(x)
+        if (
+            self.norm_topk_prob
+            and logits.dtype == mx.bfloat16
+            and softmax_topk_eligible(logits, QMV_MAX_ROWS)
+        ):
+            return block.routed(x, logits, residual)
+        inds, scores = self._route(logits)
         return block(x, inds, scores, residual)
 
 
