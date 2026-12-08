@@ -211,7 +211,12 @@ def test_omlx_drives_the_helper_over_its_control_channel(monkeypatch):
     supervisor = Supervisor(None, root / "run", worker=worker)
     # Every address: IPv4, and IPv6 for a cable that only has link-local.
     control = ControlServer(
-        state, ModelStore(root / "models"), supervisor, {"fake": 7}, bind=""
+        state,
+        ModelStore(root / "models"),
+        supervisor,
+        {"fake": 7},
+        oqh={"fake": (1, 2)},
+        bind="",
     )
     control.start()
     me = SimpleNamespace(node_id="studio")
@@ -225,6 +230,7 @@ def test_omlx_drives_the_helper_over_its_control_channel(monkeypatch):
         assert info["budgets"] == [48 << 30, 48 << 30]
         assert info["reserve"] == RESERVE_BYTES
         assert info["contracts"] == {"fake": 7} and info["lending"] is None
+        assert info["oqh_versions"] == {"fake": [1, 2]}
         assert info["device"] == "2x NVIDIA RTX A6000"
         assert info["links"] == [cable]
 

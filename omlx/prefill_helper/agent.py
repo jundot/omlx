@@ -332,7 +332,7 @@ def remote_info(target: AgentTarget, *, host: dict | None = None) -> dict:
         "version": info.get("version"),
         "data_protocol": info.get("data_protocol"),
         "contracts": info.get("contracts") or {},
-        "oqh": info.get("oqh") or {},
+        "oqh_versions": _oqh_versions(info),
         "budgets": budgets,
         "budget": sum(budgets),
         "reserve": info.get("reserve"),
@@ -349,6 +349,12 @@ def remote_info(target: AgentTarget, *, host: dict | None = None) -> dict:
             else None
         ),
     }
+
+
+def _oqh_versions(info: dict) -> dict[str, list[int]]:
+    single = {t: [v] for t, v in (info.get("oqh") or {}).items()}
+    versions = info.get("oqh_versions", single)
+    return {t: [int(v) for v in vs] for t, vs in versions.items()}
 
 
 def incompatible(
@@ -373,8 +379,8 @@ def incompatible(
         older = "the helper" if theirs < adapter.contract else "oMLX on this Mac"
         return f"{name} and this Mac disagree on this model family; update {older}."
     if oqh is not None:
-        reads = info.get("oqh") or {}
-        if not any(reads.get(t) == oqh for t in adapter.model_types):
+        reads = info.get("oqh_versions") or {}
+        if not any(oqh in reads.get(t, ()) for t in adapter.model_types):
             return f"{name} does not read oQh weights of this model family yet."
     return None
 

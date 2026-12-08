@@ -42,7 +42,7 @@ class ControlServer:
         supervisor: Any,
         contracts: dict[str, int],
         *,
-        oqh: dict[str, int] | None = None,
+        oqh: dict[str, tuple[int, ...]] | None = None,
         gpu_indices: list[int] | None = None,
         bind: str = "",
         port: int = 0,
@@ -166,7 +166,8 @@ class ControlServer:
                 "version": __version__,
                 "data_protocol": DATA_PROTOCOL,
                 "contracts": self.contracts,
-                "oqh": self.oqh,
+                "oqh": {t: 1 for t, versions in self.oqh.items() if 1 in versions},
+                "oqh_versions": {t: list(v) for t, v in self.oqh.items()},
                 "gpus": found,
                 "gpu_error": error,
                 "reserve": RESERVE_BYTES,
@@ -211,7 +212,7 @@ class ControlServer:
             found = checkpoint.oqh_version(
                 checkpoint.load_config(folder) if config.exists() else {}
             )
-            if found is not None and self.oqh.get(model_type) != found:
+            if found is not None and found not in self.oqh.get(model_type, ()):
                 raise RuntimeError(
                     f"this helper does not read oQh weights (version {found}) "
                     f"of {model_type}"

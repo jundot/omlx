@@ -1573,7 +1573,11 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     # oQh weights need a helper whose family reads that format version.
     assert agent.incompatible(info, DSV41, "nvidia1", oqh=1) is None
     assert "oQh" in agent.incompatible(info, DSV41, "nvidia1", oqh=2)
-    assert "oQh" in agent.incompatible({**info, "oqh": {}}, DSV41, "nvidia1", oqh=1)
+    assert "oQh" in agent.incompatible(
+        {**info, "oqh_versions": {}}, DSV41, "nvidia1", oqh=1
+    )
+    both = {**info, "oqh_versions": {"deepseek_v41": [1, 2]}}
+    assert agent.incompatible(both, DSV41, "nvidia1", oqh=2) is None
 
     # A copy stopped halfway resumes from the bytes the helper kept.
     model = tmp_path / "Model"
