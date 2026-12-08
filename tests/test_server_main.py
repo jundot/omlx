@@ -12,6 +12,7 @@ subprocess test can catch the second, because a normal import has a
 single module instance by construction.
 """
 
+import asyncio
 import json
 import os
 import subprocess
@@ -28,6 +29,8 @@ OTHER_SITES = pytest.mark.parametrize(
     "headers",
     [{"Origin": "https://attacker.example"}, {"Host": "attacker.example:8000"}],
 )
+
+from omlx.admin import routes as admin_routes
 
 
 @pytest.fixture
@@ -85,6 +88,25 @@ def test_main_reaches_uvicorn_with_model_dir(module_entry):
 def test_main_defaults_to_loopback(module_entry):
     _, uvicorn_run = module_entry
     assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"
+
+
+def test_download_refresh_keeps_updated_model_dirs(module_entry, tmp_path):
+    server, _ = module_entry
+    model = tmp_path / "new-models" / "llama"
+    model.mkdir(parents=True)
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (model / "model.safetensors").write_bytes(b"0" * 1000)
+
+    async def update_and_refresh():
+        await admin_routes.update_global_settings(
+            admin_routes.GlobalSettingsRequest(model_dirs=[str(model.parent)]),
+            is_admin=True,
+        )
+        await server.get_server_state().hf_downloader._on_complete()
+
+    asyncio.run(update_and_refresh())
+    entry = server.get_engine_pool().get_entry("llama")
+    assert entry.model_path == str(model.resolve())
 
 
 def test_main_rejects_network_bind_without_api_key(monkeypatch, tmp_path, capsys):

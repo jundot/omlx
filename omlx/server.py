@@ -2811,10 +2811,9 @@ def init_server(
     )
 
     async def _refresh_models_after_download():
-        """Re-discover models when a HuggingFace download completes."""
         if _server_state.engine_pool and _server_state.settings_manager:
             pinned = _server_state.settings_manager.get_pinned_model_ids()
-            _server_state.engine_pool.discover_models(dir_list, pinned)
+            _server_state.engine_pool.discover_models(pinned_models=pinned)
             _server_state.engine_pool.apply_settings_overrides(
                 _server_state.settings_manager
             )

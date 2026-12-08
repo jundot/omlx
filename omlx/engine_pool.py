@@ -1620,28 +1620,27 @@ class EnginePool:
                     executor.submit(_set_decode_cap, scheduler, value)
 
     def discover_models(
-        self, model_dirs: str | list[str], pinned_models: list[str] | None = None
+        self,
+        model_dirs: str | list[str] | None = None,
+        pinned_models: list[str] | None = None,
     ) -> None:
         """
         Discover models in the specified directory or directories.
 
         Args:
-            model_dirs: Path or list of paths to directories containing model subdirectories
+            model_dirs: Model directories to scan. Omit to rescan the current roots.
             pinned_models: List of model IDs to pin (never evict)
         """
-        from pathlib import Path
-
         from .model_discovery import discover_models_from_dirs
 
         if isinstance(model_dirs, str):
-            dirs = [Path(model_dirs)]
-        else:
-            dirs = [Path(d) for d in model_dirs]
-        self._model_dirs = dirs
+            self._model_dirs = [Path(model_dirs)]
+        elif model_dirs is not None:
+            self._model_dirs = [Path(d) for d in model_dirs]
 
         gguf_root = _gguf_model_root()
         adapters: dict[str, str] = {}
-        discovered = discover_models_from_dirs(dirs, gguf_root, adapters)
+        discovered = discover_models_from_dirs(self._model_dirs, gguf_root, adapters)
         self._lora_adapters = adapters
 
         pinned_set = set(pinned_models or [])
