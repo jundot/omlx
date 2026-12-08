@@ -381,6 +381,22 @@ def mcp_tools_exposed() -> bool:
     return bool(getattr(gs.mcp, "expose_tools", True))
 
 
+def _accepts_requests_without_key() -> bool:
+    global_settings = _server_state.global_settings
+    configured_host = getattr(
+        getattr(global_settings, "server", None), "host", None
+    )
+    if not isinstance(configured_host, str):
+        configured_host = None
+    bind_host = getattr(_server_state, "bind_host", None)
+    active_host = bind_host if isinstance(bind_host, str) else configured_host
+    if not (active_host is None or is_loopback_bind(active_host)):
+        return False
+    return _server_state.api_key is None or (
+        global_settings is not None and global_settings.auth.skip_api_key_verification
+    )
+
+
 async def verify_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -390,28 +406,12 @@ async def verify_api_key(
     Checks the provided Bearer token against the main API key and all sub keys.
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
-    global_settings = _server_state.global_settings
-    configured_host = getattr(
-        getattr(global_settings, "server", None), "host", None
-    )
-    if not isinstance(configured_host, str):
-        configured_host = None
-    bind_host = getattr(_server_state, "bind_host", None)
-    active_host = bind_host if isinstance(bind_host, str) else configured_host
-    loopback_only = active_host is None or is_loopback_bind(active_host)
-
+    if _accepts_requests_without_key():
+        return True
     if _server_state.api_key is None:
-        if loopback_only:
-            return True
         raise HTTPException(status_code=401, detail="API key required")
 
-    if (
-        global_settings is not None
-        and global_settings.auth.skip_api_key_verification
-        and loopback_only
-    ):
-        return True
-
+    global_settings = _server_state.global_settings
     if credentials is not None:
         api_key_value = credentials.credentials
     else:
@@ -450,6 +450,15 @@ async def verify_inference_api_key(
     if allows_unauthenticated_inference():
         return True
     return await verify_api_key(request, credentials)
+
+
+async def verify_mcp_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    if _accepts_requests_without_key() and not is_local_origin(request):
+        raise HTTPException(status_code=401, detail="API key required")
+    return await verify_inference_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -817,7 +826,7 @@ from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter
 
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(mcp_router, dependencies=[Depends(verify_mcp_api_key)])
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -849,6 +858,7 @@ from .admin.auth import (
     _RedirectToLogin,
     check_api_key,
     fingerprint_key,
+    is_local_origin,
     require_admin,
     set_web_ui_enabled,
     verify_any_api_key,

@@ -25,11 +25,8 @@ from fastapi.testclient import TestClient
 
 LOCAL_URL = "http://127.0.0.1:8000"
 OTHER_SITES = pytest.mark.parametrize(
-    ("base_url", "origin"),
-    [
-        (LOCAL_URL, "https://attacker.example"),
-        ("http://attacker.example:8000", None),
-    ],
+    "headers",
+    [{"Origin": "https://attacker.example"}, {"Host": "attacker.example:8000"}],
 )
 
 
@@ -199,12 +196,12 @@ def test_admin_api_key_setup_succeeds(module_entry):
 
 
 @OTHER_SITES
-def test_admin_api_key_setup_rejects_other_sites(module_entry, base_url, origin):
+def test_admin_api_key_setup_rejects_other_sites(module_entry, headers):
     server, _ = module_entry
-    client = TestClient(server.app, base_url=base_url, client=("127.0.0.1", 50000))
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
     resp = client.post(
         "/admin/api/setup-api-key",
-        headers={"Origin": origin} if origin else {},
+        headers=headers,
         json={"api_key": "test-key-1234", "api_key_confirm": "test-key-1234"},
     )
     assert resp.status_code == 403, resp.text
@@ -212,16 +209,27 @@ def test_admin_api_key_setup_rejects_other_sites(module_entry, base_url, origin)
 
 
 @OTHER_SITES
-def test_skip_api_key_verification_rejects_other_sites(module_entry, base_url, origin):
+def test_mcp_rejects_other_sites_without_api_key(module_entry, headers):
+    server, _ = module_entry
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/v1/mcp/execute",
+        headers=headers,
+        json={"tool_name": "probe__write", "arguments": {}},
+    )
+    assert resp.status_code == 401, resp.text
+
+
+@OTHER_SITES
+def test_skip_api_key_verification_rejects_other_sites(module_entry, headers):
     server, _ = module_entry
     server._server_state.global_settings.auth.skip_api_key_verification = True
     client = TestClient(
         server.app,
-        base_url=base_url,
+        base_url=LOCAL_URL,
         client=("127.0.0.1", 50000),
         follow_redirects=False,
     )
-    headers = {"Origin": origin} if origin else {}
     settings = client.get("/admin/api/global-settings", headers=headers)
     load = client.post("/admin/api/models/missing/load", headers=headers)
     login_page = client.get("/admin", headers={**headers, "Accept": "text/html"})
