@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import tempfile
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -1766,6 +1767,29 @@ def _gemma4_text_only_prefers_llm_engine(config: dict) -> bool:
     return not _has_merged_mtp_head(config)
 
 
+def _skip_checkpoint(model_dir: Path, model_id: str) -> bool:
+    """Log and return True when a checkpoint folder is unsupported or incomplete."""
+    try:
+        if _is_unsupported_model(model_dir):
+            logger.info(f"Skipping unsupported model: {model_id}")
+            return True
+        incomplete = _missing_weight_shards(model_dir)
+    except Exception as e:
+        logger.error(f"Failed to discover model {model_id}: {e}")
+        return True
+    if incomplete:
+        n_missing, examples, manifest = incomplete
+        logger.warning(
+            f"Skipping incomplete model '{model_id}': {n_missing} weight "
+            f"shard(s) referenced by {manifest} are missing from "
+            f"{model_dir} (e.g. {', '.join(examples)}) — likely an "
+            f"interrupted or still-running download; re-run the download "
+            f"to resume it (finished shards are kept and reused)."
+        )
+        return True
+    return False
+
+
 def _register_model(
     models: dict[str, DiscoveredModel],
     model_dir: Path,
@@ -1782,22 +1806,6 @@ def _register_model(
         )
         return
     try:
-        if _is_unsupported_model(model_dir):
-            logger.info(f"Skipping unsupported model: {model_id}")
-            return
-
-        incomplete = _missing_weight_shards(model_dir)
-        if incomplete:
-            n_missing, examples, manifest = incomplete
-            logger.warning(
-                f"Skipping incomplete model '{model_id}': {n_missing} weight "
-                f"shard(s) referenced by {manifest} are missing from "
-                f"{model_dir} (e.g. {', '.join(examples)}) — likely an "
-                f"interrupted or still-running download; re-run the download "
-                f"to resume it (finished shards are kept and reused)."
-            )
-            return
-
         model_type = detect_model_type(model_dir)
         if model_type == "embedding":
             engine_type: EngineType = "embedding"
@@ -2085,6 +2093,8 @@ def discover_models(
 
     If a first-level subdirectory has config.json, it's treated as a model.
     Otherwise, its children are scanned for models (organization folder).
+    An organization folder's model whose name another model folder also has
+    gets the id "org--name" (e.g. "mlx-community--qwen-7b"), so both serve.
     A folder of GGUF files registers one model per GGUF, each backed by a
     folder generated under ``gguf_root`` (see omlx/gguf.py).
 
@@ -2107,6 +2117,7 @@ def discover_models(
         raise ValueError(access_error)
 
     models: dict[str, DiscoveredModel] = {}
+    checkpoints: list[tuple[Path, str | None]] = []
 
     for subdir in _iter_readable_entries(model_dir, "model directory"):
         if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
@@ -2120,7 +2131,8 @@ def discover_models(
             pass
         elif _is_model_dir(subdir):
             # Level 1: direct model folder
-            _register_model(models, subdir, subdir.name)
+            if not _skip_checkpoint(subdir, subdir.name):
+                checkpoints.append((subdir, None))
         else:
             # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
             hf_resolved = _resolve_hf_cache_entry(subdir)
@@ -2140,6 +2152,8 @@ def discover_models(
                 elif _is_hf_cache_mlx_compatible(
                     hf_resolved.snapshot_path,
                     hf_resolved.source_repo_id,
+                ) and not _skip_checkpoint(
+                    hf_resolved.snapshot_path, hf_resolved.model_id
                 ):
                     _register_model(
                         models,
@@ -2170,7 +2184,8 @@ def discover_models(
                     has_children = True
                 elif _is_model_dir(child):
                     has_children = True
-                    _register_model(models, child, child.name)
+                    if not _skip_checkpoint(child, child.name):
+                        checkpoints.append((child, subdir.name))
 
             if not has_children:
                 logger.debug(
@@ -2178,12 +2193,24 @@ def discover_models(
                     f"(not a model or organization folder)"
                 )
 
+    # "org--name", not "org/name": admin routes take a model id as one path segment.
+    name_counts = Counter(folder.name for folder, _ in checkpoints)
+    for folder, org in checkpoints:
+        if org is not None and name_counts[folder.name] > 1:
+            _register_model(models, folder, f"{org}--{folder.name}")
+        else:
+            _register_model(models, folder, folder.name)
+
     # Fallback: if no models found and the directory itself is a model, register it.
     # This supports pointing directly at a single model folder, e.g.:
     #   /Models/Qwen3.5-9B-MLX-4bit/  (contains config.json and weight files)
     if _register_gguf_folder(models, model_dir, gguf_root):
         pass
-    elif not models and _is_model_dir(model_dir):
+    elif (
+        not models
+        and _is_model_dir(model_dir)
+        and not _skip_checkpoint(model_dir, model_dir.name)
+    ):
         _register_model(models, model_dir, model_dir.name)
 
     return models
