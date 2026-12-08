@@ -3872,19 +3872,28 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         for state in states:
             state.controller = None
             state.depth = requested
-    if _drafter_for(gen_batch.model) is not None or _shared_verify_width(gen_batch.model):
+    drafter = _drafter_for(gen_batch.model)
+    if drafter is not None or _shared_verify_width(gen_batch.model):
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
+        conf_depth = None
+        if (
+            drafter is not None
+            and not copied
+            and getattr(drafter, "min_conf", 0.0) > 0.0
+            and hasattr(drafter, "resolve_verify_depth")
+        ):
+            conf_depth = drafter.resolve_verify_depth(states, min_drafts=1)
         for state in states:
             if state.chain:
-                _clip_block_drafts(
-                    state,
-                    (
-                        state.controller.cur
-                        if state.controller is not None
-                        else state.depth
-                    ),
+                limit = (
+                    state.controller.cur
+                    if state.controller is not None
+                    else state.depth
                 )
+                if conf_depth is not None and not state.copy_drafts:
+                    limit = min(limit, conf_depth)
+                _clip_block_drafts(state, limit)
     _clip_to_shared_window(states)
     sync = _cluster_mtp(gen_batch.model)
     started = time.perf_counter()
@@ -3896,6 +3905,12 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
                 state.cluster_inputs_shared = True
         depths = [int(state.drafts.shape[0]) if state.chain else 1 for state in states]
         advance(gen_batch, batch_state)
+        if (
+            drafter is not None
+            and getattr(drafter, "min_conf", 0.0) > 0.0
+            and hasattr(drafter, "observe_completed_conf")
+        ):
+            drafter.observe_completed_conf(states)
         per_row = {}
         for uid in gen_batch.uids:
             state = batch_state.states[uid]
@@ -4789,10 +4804,16 @@ def _run_verify_cycle_chain(
     ):
         # A shared verify was already built from the drafts it was given. A
         # copy longer than the block is not the drafter's block to clip.
-        _clip_block_drafts(
-            state,
-            state.controller.cur if state.controller is not None else state.depth,
-        )
+        limit = state.controller.cur if state.controller is not None else state.depth
+        if (
+            not state.copy_drafts
+            and getattr(drafter, "min_conf", 0.0) > 0.0
+            and hasattr(drafter, "resolve_verify_depth")
+        ):
+            conf_depth = drafter.resolve_verify_depth([state], min_drafts=0)
+            if conf_depth is not None:
+                limit = min(limit, conf_depth)
+        _clip_block_drafts(state, limit)
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
@@ -5004,6 +5025,13 @@ def _run_verify_cycle_chain(
     # bounded). Emitting fewer verified drafts is always correct; position
     # ``m`` was itself accepted when the clamp lowers it, so its draft
     # token is a fair emit for the correction slot.
+    if (
+        drafter is not None
+        and draft_jobs is None
+        and getattr(drafter, "min_conf", 0.0) > 0.0
+        and hasattr(drafter, "observe_completed_conf")
+    ):
+        drafter.observe_completed_conf([state])
     m_gpu = m
     clamp = getattr(gen_batch.model, "mtp_clamp_accept", None)
     if m < k:

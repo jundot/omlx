@@ -4,10 +4,18 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections import deque
 
+import mlx.core as mx
+
 from ...patches.mlx_lm_mtp import batch_generator as bg
+
+VALID_CONF_MODES = ("per_step", "cumulative")
+VALID_CONF_SOURCES = ("top16", "full_lse")
+VALID_CONF_BATCH_AGGS = ("mean", "max", "min")
+VALID_CONF_SYNC_MODES = ("sync", "zero_sync")
 
 
 class AcceptanceRates:
@@ -347,3 +355,181 @@ class DraftDepthController:
             and self.exit_streak >= self.EXIT_STREAK
             and self._streak_spec >= self.EXIT_CONFIRM
         )
+
+
+def resolve_min_conf(explicit: float | None = None) -> float:
+    """Resolve per-step draft confidence threshold (0.0 disables truncation)."""
+    if explicit is not None:
+        if isinstance(explicit, bool) or not isinstance(explicit, (int, float)):
+            raise ValueError(
+                f"dflash_min_conf must be a float in [0, 1], got {explicit!r}"
+            )
+        value = float(explicit)
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"dflash_min_conf must be in [0, 1], got {value!r}")
+        return value
+    raw = os.environ.get("OMLX_DFLASH_MIN_CONF", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return value if 0.0 < value <= 1.0 else 0.0
+
+
+def _resolve_enum_opt(
+    explicit: str | None, env_var: str, valid: tuple[str, ...], default: str, field: str
+) -> str:
+    if explicit is not None:
+        val = explicit.strip().lower()
+        if val not in valid:
+            raise ValueError(f"{field} must be one of {valid}, got {explicit!r}")
+        return val
+    raw = os.environ.get(env_var, "").strip().lower()
+    return raw if raw in valid else default
+
+
+def resolve_conf_mode(explicit: str | None = None) -> str:
+    return _resolve_enum_opt(
+        explicit, "OMLX_DFLASH_CONF_MODE", VALID_CONF_MODES, "per_step", "dflash_conf_mode"
+    )
+
+
+def resolve_conf_source(explicit: str | None = None) -> str:
+    return _resolve_enum_opt(
+        explicit,
+        "OMLX_DFLASH_CONF_SOURCE",
+        VALID_CONF_SOURCES,
+        "top16",
+        "dflash_conf_source",
+    )
+
+
+def resolve_conf_batch_agg(explicit: str | None = None) -> str:
+    return _resolve_enum_opt(
+        explicit,
+        "OMLX_DFLASH_CONF_BATCH_AGG",
+        VALID_CONF_BATCH_AGGS,
+        "mean",
+        "dflash_conf_batch_agg",
+    )
+
+
+def resolve_conf_sync_mode(explicit: str | None = None) -> str:
+    return _resolve_enum_opt(
+        explicit,
+        "OMLX_DFLASH_CONF_SYNC_MODE",
+        VALID_CONF_SYNC_MODES,
+        "sync",
+        "dflash_conf_sync_mode",
+    )
+
+
+def resolve_conf_batch_ladder(
+    explicit: str | tuple[int, ...] | list[int] | None = None,
+) -> tuple[int, ...]:
+    """Resolve discrete verified-depth ladder for multi-row batches (empty = disabled)."""
+    if explicit is None:
+        raw = os.environ.get("OMLX_DFLASH_CONF_BATCH_LADDER", "").strip()
+        if not raw:
+            return ()
+        tokens = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(explicit, str):
+        raw = explicit.strip()
+        if not raw:
+            return ()
+        tokens = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        tokens = list(explicit)
+    ladder: set[int] = set()
+    for tok in tokens:
+        if isinstance(tok, bool):
+            raise ValueError(f"dflash_conf_batch_ladder entries must be positive ints, got {tok!r}")
+        try:
+            val = int(tok)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid dflash_conf_batch_ladder entry {tok!r}") from exc
+        if val <= 0:
+            raise ValueError(f"dflash_conf_batch_ladder entries must be > 0, got {val!r}")
+        ladder.add(val)
+    return tuple(sorted(ladder))
+
+
+def snap_conf_depth_to_ladder(
+    depth: int,
+    ladder: tuple[int, ...],
+    *,
+    floor: int = 1,
+    cap: int | None = None,
+) -> int:
+    """Snap ``depth`` in log2(k + 1) space to a configured NAX-aligned depth ladder."""
+    d = max(int(floor), int(depth))
+    if cap is not None:
+        d = min(d, int(cap))
+    if not ladder:
+        return d
+    valid = [r for r in ladder if r >= floor and (cap is None or r <= cap)]
+    if not valid:
+        return d
+    target = math.log2(d + 1)
+    return min(valid, key=lambda r: (abs(math.log2(r + 1) - target), r))
+
+
+def gpu_confidence_prefix_length(
+    confs_2d: mx.array,
+    *,
+    min_conf: float,
+    mode: str = "per_step",
+    batch_agg: str = "mean",
+    min_drafts: int = 0,
+) -> mx.array:
+    """Compute kept prefix length purely on GPU as an ``int32`` ``(1,)`` scalar."""
+    if mode not in VALID_CONF_MODES:
+        raise ValueError(f"unknown confidence mode {mode!r}")
+    if batch_agg not in VALID_CONF_BATCH_AGGS:
+        raise ValueError(f"unknown confidence batch_agg {batch_agg!r}")
+    arr = confs_2d.reshape(1, -1) if confs_2d.ndim == 1 else confs_2d
+    batch, length = arr.shape
+    if length == 0 or min_conf <= 0.0:
+        return mx.array([length], dtype=mx.int32)
+    clean = mx.where(mx.isfinite(arr), arr.astype(mx.float32), 0.0)
+    p = mx.clip(clean, 0.0, 1.0)
+    scores = mx.cumprod(p, axis=1) if mode == "cumulative" else p
+    if batch == 1:
+        agg = scores[0]
+    elif batch_agg == "mean":
+        agg = mx.mean(scores, axis=0)
+    elif batch_agg == "max":
+        agg = mx.max(scores, axis=0)
+    else:
+        agg = mx.min(scores, axis=0)
+    passed = (agg >= float(min_conf)).astype(mx.int32)
+    keep = mx.sum(mx.cumprod(passed)).astype(mx.int32)
+    floor = max(0, min(int(min_drafts), length))
+    if floor > 0:
+        keep = mx.maximum(keep, mx.array(floor, dtype=mx.int32))
+    return keep.reshape(1)
+
+
+def extract_draft_confidences(tokens: mx.array, accept_lps) -> mx.array | None:
+    """Extract per-position proposal probabilities from sampled draft log-q."""
+    if not accept_lps:
+        return None
+    tokens_1d = tokens.reshape(-1).astype(mx.int32)
+    n = int(tokens_1d.shape[0])
+    if n == 0:
+        return mx.zeros((0,), dtype=mx.float32)
+    if isinstance(accept_lps, bg.SparseDraftQ):
+        ids = accept_lps.ids[:n]
+        logq = accept_lps.logq[:n]
+        hit = ids == tokens_1d[:, None]
+        chosen_lq = mx.where(
+            mx.any(hit, axis=-1),
+            mx.sum(mx.where(hit, logq, 0.0), axis=-1),
+            -float("inf"),
+        )
+        return mx.exp(chosen_lq.astype(mx.float32))
+    q_rows = mx.stack(list(accept_lps)[:n])
+    chosen_lq = mx.take_along_axis(q_rows, tokens_1d[:, None], axis=-1).squeeze(-1)
+    return mx.exp(chosen_lq.astype(mx.float32))
