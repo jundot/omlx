@@ -86,6 +86,7 @@ from .model_settings import (
     ced_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    is_qwen4_exp_model_type,
     specprefill_draft,
     validate_ane_prefill,
 )
@@ -899,7 +900,9 @@ class EnginePool:
         # else take the largest percent the forced mmap fits.
         best = largest(lambda pc: fit_size(probe(pc)))
         model_type = (entry.config_model_type or "").replace("-", "_").lower()
-        if best is None and model_type in ("qwen4_exp", "deepseek_v41"):
+        if best is None and (
+            is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41"
+        ):
             mmap = largest(lambda pc: fit_size(probe(pc, True), allow_forced=True))
             if mmap is not None and table_forced(probe(mmap[0])):
                 best = mmap
@@ -947,8 +950,7 @@ class EnginePool:
     ) -> tuple[bool, bool, object | None]:
         """Resolve requested/forced Qwen4 PLE mmap mode for this process."""
 
-        model_type = (entry.config_model_type or "").replace("-", "_").lower()
-        if model_type != "qwen4_exp":
+        if not is_qwen4_exp_model_type(entry.config_model_type):
             return False, False, None
         try:
             from .patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -1355,10 +1357,6 @@ class EnginePool:
         if entry is not None:
             qwen4_offload, _, _ = self._qwen4_ple_offload_status(entry, settings)
             add("qwen4_ple_ssd_offload", qwen4_offload)
-            add(
-                "qwen4_gdn_decode_wide_proj",
-                getattr(settings, "qwen4_gdn_decode_wide_proj", False),
-            )
             v41_offload, _, _ = self._deepseek_v41_engram_offload_status(
                 entry, settings
             )
@@ -1622,28 +1620,27 @@ class EnginePool:
                     executor.submit(_set_decode_cap, scheduler, value)
 
     def discover_models(
-        self, model_dirs: str | list[str], pinned_models: list[str] | None = None
+        self,
+        model_dirs: str | list[str] | None = None,
+        pinned_models: list[str] | None = None,
     ) -> None:
         """
         Discover models in the specified directory or directories.
 
         Args:
-            model_dirs: Path or list of paths to directories containing model subdirectories
+            model_dirs: Model directories to scan. Omit to rescan the current roots.
             pinned_models: List of model IDs to pin (never evict)
         """
-        from pathlib import Path
-
         from .model_discovery import discover_models_from_dirs
 
         if isinstance(model_dirs, str):
-            dirs = [Path(model_dirs)]
-        else:
-            dirs = [Path(d) for d in model_dirs]
-        self._model_dirs = dirs
+            self._model_dirs = [Path(model_dirs)]
+        elif model_dirs is not None:
+            self._model_dirs = [Path(d) for d in model_dirs]
 
         gguf_root = _gguf_model_root()
         adapters: dict[str, str] = {}
-        discovered = discover_models_from_dirs(dirs, gguf_root, adapters)
+        discovered = discover_models_from_dirs(self._model_dirs, gguf_root, adapters)
         self._lora_adapters = adapters
 
         pinned_set = set(pinned_models or [])
@@ -2554,6 +2551,9 @@ class EnginePool:
                 cache_disk_bytes=cache_disk_bytes,
                 cache_dir=cache_dir,
                 max_concurrent_requests=integrations.splash_max_concurrent_requests,
+                sparse_kv_memory_bytes=int(
+                    (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
+                ),
             ),
         )
 
@@ -2767,24 +2767,8 @@ class EnginePool:
                 abort_requested=abort_active,
                 allow_pinned=True,
             )
-            abort_all = getattr(entry.engine, "abort_all_requests", None)
-            if abort_active and callable(abort_all):
-                try:
-                    await abort_all(
-                        reason=(
-                            f"Request aborted because model '{model_id}' is being unloaded"
-                        ),
-                        error_code="model_unloading",
-                    )
-                except TypeError:
-                    # Non-batched engines may expose the older no-argument hook.
-                    await abort_all()
-                except Exception:
-                    logger.warning(
-                        "Failed to request abort before unloading '%s'",
-                        model_id,
-                        exc_info=True,
-                    )
+            if abort_active:
+                await self._abort_requests_for_unload(entry, model_id)
 
             if await self._unload_pending_if_idle_locked(model_id):
                 return True
@@ -2794,6 +2778,26 @@ class EnginePool:
                 model_id,
             )
             return False
+
+    async def _abort_requests_for_unload(
+        self, entry: EngineEntry, model_id: str
+    ) -> None:
+        abort_all = getattr(entry.engine, "abort_all_requests", None)
+        if not callable(abort_all):
+            return
+        try:
+            await abort_all(
+                reason=f"Request aborted because model '{model_id}' is being unloaded",
+                error_code="model_unloading",
+            )
+        except TypeError:
+            await abort_all()
+        except Exception:
+            logger.warning(
+                "Failed to request abort before unloading '%s'",
+                model_id,
+                exc_info=True,
+            )
 
     def is_abort_requested(self, model_id: str | None) -> bool:
         if model_id is None:
@@ -2939,10 +2943,8 @@ class EnginePool:
                 runtime_settings,
             )
             ngram_admission_ceiling = None
-            if (entry.config_model_type or "").replace("-", "_").lower() in {
-                "qwen4_exp",
-                "deepseek_v41",
-            }:
+            model_type = (entry.config_model_type or "").replace("-", "_").lower()
+            if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
                 candidate = self._current_ceiling()
                 if candidate <= 0:
                     candidate = self._fallback_admission_ceiling()
@@ -3976,6 +3978,14 @@ class EnginePool:
         )
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
+
+        if self._entry_has_active_requests(entry):
+            await self._abort_requests_for_unload(entry, model_id)
+            deadline = time.monotonic() + 5.0
+            while (
+                self._entry_has_active_requests(entry) and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.1)
 
         try:
             await entry.engine.stop(

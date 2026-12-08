@@ -1714,6 +1714,30 @@ class TestBatchGeneratorDispatch:
         assert batch._next_tokens.tolist() == [5]
         assert not hasattr(batch, "_omlx_mtp_state")
 
+    def test_dspark_park_keeps_the_committed_cache(self, monkeypatch):
+        bg, batch, state, backbone_calls = self._make_handoff_batch(
+            monkeypatch,
+            queue_entries=[],
+            next_main=mx.array([7], dtype=mx.uint32),
+        )
+        backbone = bg._call_backbone
+
+        def dspark_taps(model, inputs, cache):
+            logits, _, _ = backbone(model, inputs, cache)
+            return logits, mx.zeros((1, inputs.shape[1], 3 * 4)), None
+
+        monkeypatch.setattr(bg, "_call_backbone", dspark_taps)
+        batch.model = SimpleNamespace(
+            _omlx_dspark_decode_enabled=True,
+            model=SimpleNamespace(norm=nn.RMSNorm(4)),
+        )
+        state.chain = True
+        state.head_history_primed = True
+        state.mtp_cache = []
+
+        assert bg._park_mtp_to_standard(batch, state) is True
+        assert backbone_calls == [1]
+
     def test_failed_reentry_probe_doubles_cooldown(self, monkeypatch):
         import mlx.core as mx
 
@@ -3958,6 +3982,12 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     drafter.context_copy = True
     copies = []
 
+    def predraft(batch, state, captured, count, anchor):
+        assert not state.copy_drafts
+        return False
+
+    monkeypatch.setattr(drafter, "predraft", predraft, raising=False)
+
     def propose(self, limit):
         done = len(self._ids) - len(prompt)
         copied = list(expected[0][done : done + limit])
@@ -3977,6 +4007,31 @@ def test_block_drafter_copies_keep_output_and_context(monkeypatch, wrong):
     # Copy cycles feed their committed rows without drafting a block.
     for uid in terminal:
         assert drafter.fed[uid] == len(output[uid])
+
+
+@pytest.mark.parametrize("align", [0, 8])
+def test_shared_block_drafts_with_context_copy(monkeypatch, align):
+    prompts, limits = [[1, 2], [10, 11]], [30, 30]
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, prompts, limits)
+    model = _drafted_counting_model(2)
+    model._omlx_mtp_commit_align = align
+    drafter = model._omlx_drafter
+    drafter.context_copy = True
+    cohorts = []
+
+    def predraft_batch(items):
+        cohorts.append([len(row.tokens[0]) for row, _, _, _, _ in items])
+        return False
+
+    monkeypatch.setattr(drafter, "predraft_batch", predraft_batch, raising=False)
+    output, _ = generate(model, prompts, limits)
+    assert output == expected
+    assert cohorts
+    assert all(len(group) == 2 for group in cohorts)
+    if align:
+        assert all(n // align == (n + 3) // align for group in cohorts for n in group)
 
 
 class IllegalThenLegalDrafter(TableDrafter):
@@ -4075,6 +4130,74 @@ def test_block_drafter_clips_sampled_draft_distributions():
     assert output[1] == list(range(12, 42))
     assert {r.finish_reason for r in terminal.values()} == {"length"}
     assert min(width for _, width in _verify_widths(model)) < 6
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
+    verify = bg._verify_stochastic
+
+    def redrawn(*args, **kwargs):
+        packet = verify(*args, **kwargs)
+        return mx.concatenate([packet[:-1], mx.zeros((1,), dtype=mx.int32)])
+
+    monkeypatch.setattr(bg, "_verify_stochastic", redrawn)
+    model = _drafted_counting_model(2)
+    drafter = model._omlx_drafter
+    calls = []
+    drafter.predraft = lambda *args: calls.append("predraft") or True
+    drafter.predraft_batch = lambda items: calls.append("predraft") or True
+    drafter.adopt_predraft = lambda *args: calls.append("adopt")
+    drafter.adopt_predraft_batch = lambda *args: calls.append("adopt")
+    drafter.discard_predraft = lambda: calls.append("discard")
+    prompts = [[1, 2], [10, 11]][:rows]
+    generate(
+        model,
+        prompts,
+        [12] * rows,
+        samplers=[make_sampler(temp=0.7, top_p=0.9) for _ in prompts],
+    )
+    assert "predraft" in calls
+    assert "adopt" not in calls
+
+
+def test_block_drafter_skips_empty_draft_jobs_on_shared_commit_boundary():
+    model = _drafted_counting_model(2)
+    model._omlx_mtp_commit_align = 4
+    drafter = model._omlx_drafter
+    orig_draft = drafter.draft
+    empty_calls = []
+    discards = []
+
+    def checked_draft(jobs):
+        if not jobs:
+            empty_calls.append(jobs)
+            raise ValueError("max() arg is an empty sequence")
+        return orig_draft(jobs)
+
+    queued = []
+
+    def predraft_batch(items):
+        queued[:] = items
+        return True
+
+    def adopt_predraft_batch(states, counts):
+        orig_draft(
+            [
+                (row, state, [c[:, :n] for c in cap], mx.repeat(anchor.reshape(-1), n), None)
+                for (row, state, cap, _, anchor), n in zip(queued, counts)
+            ]
+        )
+
+    drafter.draft = checked_draft
+    drafter.predraft_batch = predraft_batch
+    drafter.adopt_predraft_batch = adopt_predraft_batch
+    drafter.discard_predraft = lambda: discards.append(1)
+    output, terminal = generate(model, [[1, 2], [10, 11]], [12, 12])
+    assert not empty_calls
+    assert discards
+    assert output[0] == list(range(3, 15))
+    assert output[1] == list(range(12, 24))
+    assert {r.finish_reason for r in terminal.values()} == {"length"}
 
 
 def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
@@ -5603,6 +5726,24 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
     assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
 
 
+@pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])
+def test_block_drafter_widens_after_one_matched_window(short_match, width):
+    source = list(range(100, 180))
+    history = source + source[:16]
+    model = _model("qwen4")
+    model._omlx_drafter = SimpleNamespace(wide_after_one_window=short_match)
+    batch = SimpleNamespace(
+        model=model, tokens=[history], max_tokens=[128], _num_tokens=[0]
+    )
+    state = SimpleNamespace(context_copy=None)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[16:18]
+    state.context_copy.observe(2, 2)
+    batch.tokens = [history + source[16:18]]
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18 : 18 + width]
+    state.context_copy.observe(1, width)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:20]
+
+
 def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
     """On a target with 16-row windows a 15-token copy is verified whole past a
     block drafter's block of 5, and wrong copied tokens never change greedy
@@ -6824,6 +6965,146 @@ def test_coarse_draft_head_splits_qwen4_logits_source_from_chain_hidden():
     ids, _ = head.candidates(source)
     exact = lang.lm_head(source[:, -1, :])
     assert mx.argmax(exact).item() in ids.tolist()[0]
+
+
+def test_coarse_draft_head_supports_dense_bf16_lm_head_and_greedy():
+    class Mtp(nn.Module):
+        def __call__(self, hidden_states, tokens, embed_tokens, cache):
+            return hidden_states, hidden_states
+
+    class Language(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.model = SimpleNamespace(embed_tokens=None)
+            self.mtp = Mtp()
+            self.lm_head = nn.Linear(256, 1 << 16, bias=False)
+
+        def mtp_forward(self):
+            pass
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    mx.random.seed(11)
+    lang = Language()
+    lang.lm_head.weight = lang.lm_head.weight.astype(mx.bfloat16)
+    mx.eval(lang.parameters())
+
+    head = bg._coarse_draft_head(lang)
+    assert head is not None
+    assert head._w_view is not None
+
+    h = mx.random.normal((1, 1, 256)).astype(mx.bfloat16)
+    ids, lp = head.candidates(h)
+    exact = lang.lm_head(h[:, -1, :]).astype(mx.float32)
+    picked = mx.take_along_axis(exact, ids, axis=-1)
+    assert mx.allclose(lp, picked - mx.logsumexp(picked), atol=1e-3).item()
+    assert head.greedy_token(h).item() == mx.argmax(exact).item()
+
+
+def test_dense_rescore_falls_back_on_cpu(monkeypatch):
+    mx.random.seed(12)
+    head = nn.Linear(256, 1 << 16, bias=False)
+    head.weight = head.weight.astype(mx.bfloat16)
+    mx.eval(head.parameters())
+    w_view = bg._leading_row_view(head.weight)
+    assert w_view is not None
+
+    h_row = mx.random.normal((1, 256)).astype(mx.bfloat16)
+    ids = mx.array([[0, 7, 1024, 65535]], dtype=mx.int32)
+    mx.eval(h_row, ids)
+
+    monkeypatch.setattr(bg, "_DENSE_RESCORE_KERNEL", None)
+
+    def _forbid_metal(*args, **kwargs):
+        raise AssertionError("metal_kernel must not be invoked when default device is cpu")
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", _forbid_metal)
+
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        got = bg._dense_rescore(h_row, head, ids, w_view)
+        expected = (h_row @ head.weight[ids.reshape(-1)].T).astype(mx.float32)
+        mx.eval(got, expected)
+    finally:
+        mx.set_default_device(previous_device)
+    assert got.shape == expected.shape == (1, 4)
+    assert mx.array_equal(got, expected).item()
+
+
+def test_dense_rescore_falls_back_on_multi_row():
+    mx.random.seed(13)
+    head = nn.Linear(256, 1 << 16, bias=False)
+    head.weight = head.weight.astype(mx.bfloat16)
+    mx.eval(head.parameters())
+    w_view = bg._leading_row_view(head.weight)
+    assert w_view is not None
+
+    h_rows = mx.random.normal((2, 256)).astype(mx.bfloat16)
+    ids = mx.array([[0, 7, 1024, 65535]], dtype=mx.int32)
+    mx.eval(h_rows, ids)
+
+    got = bg._dense_rescore(h_rows, head, ids, w_view)
+    expected = (h_rows @ head.weight[ids.reshape(-1)].T).astype(mx.float32)
+    mx.eval(got, expected)
+    assert got.shape == expected.shape == (2, 4)
+    assert mx.array_equal(got, expected).item()
+
+
+def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
+    class Mtp(nn.Module):
+        def __call__(self, hidden_states, tokens, embed_tokens, cache):
+            return hidden_states, hidden_states
+
+    class Language(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.model = SimpleNamespace(embed_tokens=None)
+            self.mtp = Mtp()
+            self.lm_head = nn.Linear(256, 1 << 16, bias=False)
+
+        def mtp_forward(self, *args, **kwargs):
+            raise AssertionError("greedy coarse path must not call mtp_forward")
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    mx.random.seed(14)
+    lang = Language()
+    lang.lm_head.weight = lang.lm_head.weight.astype(mx.bfloat16)
+    mx.eval(lang.parameters())
+
+    greedy_calls = []
+    real_greedy = bg._CoarseDraftHead.greedy_token
+
+    def spy_greedy(self, source):
+        tok = real_greedy(self, source)
+        greedy_calls.append(tok)
+        return tok
+
+    monkeypatch.setattr(bg._CoarseDraftHead, "greedy_token", spy_greedy)
+
+    hidden = mx.random.normal((1, 2, 256)).astype(mx.bfloat16)
+    committed = mx.array([1, 2], dtype=mx.uint32)
+    mx.eval(hidden, committed)
+
+    state = bg._MtpState(uid=0, mtp_cache=[], depth=3)
+    gen_batch = SimpleNamespace(
+        model=lang,
+        samplers=[lambda lp: mx.argmax(lp, -1)],
+        logits_processors=None,
+    )
+    bg._chain_next_drafts(gen_batch, state, hidden, committed, None)
+    mx.eval(state.drafts)
+
+    expected_tok = mx.argmax(lang.lm_head(hidden[:, -1, :]).astype(mx.float32)).item()
+    assert len(greedy_calls) == 3
+    assert state.drafts.shape == (3,)
+    assert state.drafts.tolist() == [expected_tok] * 3
+    assert state.draft_accept_lps == []
+    assert state.draft_lps == []
+    assert state.hist_offset == 2
 
 
 def test_batch_park_verdict_outlives_its_cohort():

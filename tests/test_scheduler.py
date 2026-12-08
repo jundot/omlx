@@ -4736,7 +4736,9 @@ class TestSchedulerArraysCacheBlockAlignment:
         finally:
             scheduler.shutdown()
 
-    @pytest.mark.parametrize("model_type", ["qwen4_exp_text", "glm5_next"])
+    @pytest.mark.parametrize(
+        "model_type", ["qwen4_exp_text", "qwen4_moe_text", "glm5_next"]
+    )
     def test_sparse_hybrid_wide_prefill_aligns_block_size_to_4096(
         self, mock_tokenizer, tmp_path, model_type
     ):
@@ -7272,6 +7274,20 @@ class TestDetectNeedsThinkPrefix:
         )
         request = self._make_request([1, 2, 3, 4, 5])
         assert scheduler._detect_needs_think_prefix(request) is False
+
+    def test_partial_reasoning_trace_in_the_final_turn_opens_thinking(
+        self, mock_model
+    ):
+        scheduler = self._make_scheduler(
+            mock_model, think_start_id=100, think_end_id=101
+        )
+        scheduler.tokenizer.convert_tokens_to_ids = lambda token: (
+            7 if token == "<|im_start|>" else None
+        )
+        trace = self._make_request([7, 5, 6, 100, 8, 9, 10])
+        assert scheduler._detect_needs_think_prefix(trace) is True
+        earlier_turn = self._make_request([7, 100, 6, 7, 8])
+        assert scheduler._detect_needs_think_prefix(earlier_turn) is False
 
     def test_no_think_start_id_on_tokenizer(self, mock_model):
         """Tokenizer without think_start_id -> False."""

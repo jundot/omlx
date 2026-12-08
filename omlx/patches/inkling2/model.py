@@ -728,11 +728,6 @@ def _project_slice(
 
 
 def _row_slice(proj: nn.QuantizedLinear, start: int, end: int | None):
-    """A QuantizedLinear over output rows ``[start:end]`` of ``proj``.
-
-    Calling it rather than ``quantized_matmul`` lets the row-exact verify
-    patch of ``QuantizedLinear`` serve the slice. Cached per weight arrays.
-    """
     source = (proj["weight"], proj["scales"])
     cache = proj.__dict__.get("_omlx_row_slices")
     if cache is None or any(a is not b for a, b in zip(cache[0], source)):

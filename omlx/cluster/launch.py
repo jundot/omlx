@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.metadata
 import ipaddress
 import json
@@ -22,7 +23,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import Any
 
 from omlx.utils import hardware
 
+from .coordinator_route import listen_addresses
 from .deployment import ClusterDeployment, validate_ssh_target
 from .liveness import (
     _LOOPBACK_TARGETS,
@@ -999,21 +1001,34 @@ def _available_launch_ports(
     )
 
 
-def _available_control_port(host: str) -> int:
+def _available_control_port(hosts: Sequence[str]) -> int:
     """Reserve a rank-zero TCP control port on the verified cluster address."""
 
     try:
-        address = str(ipaddress.ip_address(host))
+        addresses = [str(ipaddress.ip_address(host)) for host in hosts]
     except ValueError as exc:
         raise DistributedLaunchError("rank-control host is not an IP address") from exc
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    error: OSError | None = None
+    for _ in range(16):
+        listeners: list[socket.socket] = []
         try:
-            listener.bind((address, 0))
+            port = 0
+            for address in addresses:
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listeners.append(listener)
+                listener.bind((address, port))
+                port = int(listener.getsockname()[1])
+            return port
         except OSError as exc:
-            raise DistributedLaunchError(
-                f"could not reserve rank-control port on {address}: {exc}"
-            ) from exc
-        return int(listener.getsockname()[1])
+            error = exc
+            if len(listeners) < 2 or exc.errno != errno.EADDRINUSE:
+                break
+        finally:
+            for listener in listeners:
+                listener.close()
+    raise DistributedLaunchError(
+        f"could not reserve rank-control port on {', '.join(addresses)}: {error}"
+    ) from error
 
 
 def _package_version(name: str) -> str:
@@ -2478,7 +2493,9 @@ class DistributedJobSupervisor:
         )
         self.port, self.collective_port = _available_launch_ports(self.deployment)
         control_host = self.deployment.hosts[0].ips[0]
-        self.control_port = _available_control_port(control_host)
+        self.control_port = _available_control_port(
+            listen_addresses(self.deployment.coordinator_addresses) or (control_host,)
+        )
         # The plan hash is public deployment identity, not authentication.
         # Mint a fresh launch-scoped secret so an unauthenticated peer on the
         # fabric cannot join rank control by reading the signed plan.
@@ -2743,6 +2760,14 @@ class DistributedJobSupervisor:
         )
 
     def _terminate(self, *, local_only: bool = False) -> None:
+        self._phase = "stopping"
+        try:
+            self._terminate_verified(local_only=local_only)
+        except Exception:
+            self._phase = "failed"
+            raise
+
+    def _terminate_verified(self, *, local_only: bool = False) -> None:
         """Tear the job down and *prove* the teardown worked.
 
         ``stop()`` used to report success after a best-effort SIGKILL: the
@@ -3123,7 +3148,9 @@ class DistributedJobSupervisor:
         returncode = process.poll() if process is not None else None
         phase = self._phase
         failure_reason = self._failure_reason()
-        if phase != "stopped" and (failure_reason or returncode is not None):
+        if phase != "stopped" and (
+            failure_reason or (returncode is not None and phase != "stopping")
+        ):
             phase = "failed"
             if failure_reason is None:
                 failure_reason = self._runtime_failure_reason()
