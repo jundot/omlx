@@ -46,7 +46,8 @@ final class IntegrationsScreenVM {
     /// Whole GB as text; empty means automatic.
     var splashMaxMemoryGb: String = ""
     var splashSsdCacheGb: String = ""
-    private var splashLimitsLoaded = ("", "")
+    var splashSparseKvMemoryGb: String = ""
+    private var splashLimitsLoaded = ("", "", "")
     var splashMaxConcurrentRequests: String = ""
 
     private(set) var transformers: GlobalSettingsDTO.TransformersStatus?
@@ -246,7 +247,8 @@ final class IntegrationsScreenVM {
     }
 
     var hasPendingSplashLimits: Bool {
-        (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb)) != splashLimitsLoaded
+        (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb),
+         Self.trimmed(splashSparseKvMemoryGb)) != splashLimitsLoaded
     }
 
     func beginEditingSplashPath() {
@@ -312,7 +314,9 @@ final class IntegrationsScreenVM {
                 self.splashAnePrefill     = it.splashAnePrefill ?? true
                 self.splashMaxMemoryGb    = Self.gigabytesText(it.splashMaxMemoryGb)
                 self.splashSsdCacheGb     = Self.gigabytesText(it.splashSsdCacheGb)
-                self.splashLimitsLoaded   = (self.splashMaxMemoryGb, self.splashSsdCacheGb)
+                self.splashSparseKvMemoryGb = Self.gigabytesText(it.splashSparseKvMemoryGb)
+                self.splashLimitsLoaded   = (self.splashMaxMemoryGb, self.splashSsdCacheGb,
+                                             self.splashSparseKvMemoryGb)
                 self.splashMaxConcurrentRequests = it.splashMaxConcurrentRequests.map(String.init) ?? ""
                 self.transformersEngineEnabled = it.transformersEngineEnabled ?? false
                 self.latestTransformersEnabled = it.latestTransformersEnabled ?? false
@@ -397,7 +401,8 @@ final class IntegrationsScreenVM {
             patch.latestTransformersEnabled = latestTransformersEnabled
         case .splashLimits:
             guard let memory = Self.gigabytesPatch(splashMaxMemoryGb, minimum: 1),
-                  let ssd = Self.gigabytesPatch(splashSsdCacheGb, minimum: 0) else {
+                  let ssd = Self.gigabytesPatch(splashSsdCacheGb, minimum: 0),
+                  let sparseKv = Self.gigabytesPatch(splashSparseKvMemoryGb, minimum: 1) else {
                 self.lastError = String(localized: "integrations.splash.limits.invalid",
                                         defaultValue: "Enter whole gigabytes, or leave the field empty for automatic.",
                                         comment: "Error when a Splash memory or SSD cache size is not a whole number")
@@ -405,6 +410,7 @@ final class IntegrationsScreenVM {
             }
             patch.splashMaxMemoryGb = memory
             patch.splashSsdCacheGb = ssd
+            patch.splashSparseKvMemoryGb = sparseKv
         case .markitdownEnabled:
             guard !isSavingMarkitdownVisibility, markitdownEnabled != markitdownLoaded.enabled else { return }
             patch.markitdownEnabled = markitdownEnabled
@@ -456,7 +462,8 @@ final class IntegrationsScreenVM {
                 // Reload for the launcher status the server resolved.
                 await load(client: client)
             case .splashLimits:
-                self.splashLimitsLoaded = (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb))
+                self.splashLimitsLoaded = (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb),
+                                           Self.trimmed(splashSparseKvMemoryGb))
             case .transformersEngineEnabled, .latestTransformersEnabled:
                 self.transformers = try await client.getTransformersRuntime()
             case .markitdownEnabled:

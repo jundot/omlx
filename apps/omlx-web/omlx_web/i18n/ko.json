@@ -538,6 +538,8 @@
   "settings.integrations.splash.ssd_cache": "SSD 캐시",
   "settings.integrations.splash.ssd_cache_hint": "oMLX SSD 캐시 폴더에 두는 Splash 자체 prefix 캐시이며 재시작 후에도 유지됩니다. 비워 두면 oMLX SSD 캐시 크기를 쓰고, 0이면 끕니다. oMLX SSD 캐시가 켜져 있어야 합니다.",
   "settings.integrations.splash.ssd_cache_warning": "Splash 모델마다 따로 적용되고 모델을 내려도 캐시가 남으므로, 전체 사용량은 이 크기에 사용한 Splash 모델 수를 곱한 만큼까지 커질 수 있습니다. Splash 모델을 둘 이상 쓴다면 크기를 지정하세요.",
+  "settings.integrations.splash.sparse_kv_memory": "Sparse KV memory",
+  "settings.integrations.splash.sparse_kv_memory_hint": "RAM that Qwen3.8-Flash-Next and Qwen4-35B-A3B keep for the KV blocks they read back from the SSD. A larger cache saves SSD reads in long sessions. Empty uses Splash's minimum. Needs Splash 1.4.0 or later and applies the next time the model loads.",
   "settings.integrations.splash.auto": "자동",
   "settings.integrations.splash.invalid_size": "GB 단위 크기를 입력하거나, 자동으로 두려면 비워 두세요.",
   "settings.integrations.splash.max_concurrent": "동시 요청 수",

@@ -48,6 +48,7 @@ The patch is intentionally limited to ``mlx_lm.models.qwen3_5``; mlx-vlm's
 
 from __future__ import annotations
 
+import copy
 import logging
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -134,6 +135,12 @@ def _patch_text_model_args(q35: Any) -> None:
         instance.mtp_num_hidden_layers = int(
             params.get("mtp_num_hidden_layers", 0) or 0
         )
+        raw_mtp_exp = params.get("mtp_num_experts", None)
+        instance.mtp_num_experts = int(raw_mtp_exp) if raw_mtp_exp is not None else None
+        raw_mtp_topk = params.get("mtp_num_experts_per_tok", None)
+        instance.mtp_num_experts_per_tok = (
+            int(raw_mtp_topk) if raw_mtp_topk is not None else None
+        )
         return instance
 
     args_cls.from_dict = classmethod(patched_from_dict)
@@ -174,8 +181,15 @@ def _register_mtp_classes(q35: Any) -> None:
             self.post_attention_layernorm = nn.RMSNorm(
                 args.hidden_size, eps=args.rms_norm_eps
             )
-            if args.num_experts > 0:
-                self.mlp = SparseMoeBlock(args)
+            mtp_exp = getattr(args, "mtp_num_experts", None)
+            eff_exp = int(mtp_exp) if mtp_exp is not None else args.num_experts
+            if eff_exp > 0:
+                mtp_args = copy.copy(args)
+                mtp_args.num_experts = eff_exp
+                mtp_topk = getattr(args, "mtp_num_experts_per_tok", None)
+                if mtp_topk is not None:
+                    mtp_args.num_experts_per_tok = int(mtp_topk)
+                self.mlp = SparseMoeBlock(mtp_args)
             else:
                 self.mlp = MLP(args.hidden_size, args.intermediate_size)
 
@@ -988,7 +1002,11 @@ def _patch_qwen3_5_moe() -> None:
                     if mtp_is_fused:
                         _unfuse_experts(new_weights, prefix)
                     else:
-                        _stack_per_expert(new_weights, prefix, num_experts)
+                        mtp_exp = int(
+                            getattr(self.language_model.args, "mtp_num_experts", None)
+                            or num_experts
+                        )
+                        _stack_per_expert(new_weights, prefix, mtp_exp)
 
         return self.language_model.sanitize(new_weights)
 

@@ -138,7 +138,7 @@ from ..utils.hardware import (
     parse_chip_info,
 )
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
-from ..utils.network import is_loopback_bind
+from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
     effective_update_channel,
     normalize_update_channel,
@@ -161,6 +161,7 @@ from .auth import (
     consume_auto_login_token,
     create_auto_login_token,
     create_session_token,
+    is_local_origin,
     require_admin,
     set_session_cookie,
     validate_api_key,
@@ -948,6 +949,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_activations: str | None = None
     splash_max_memory_gb: float | None = None
     splash_ssd_cache_gb: float | None = None
+    splash_sparse_kv_memory_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
     transformers_engine_enabled: bool | None = None
@@ -1925,11 +1927,11 @@ def is_admin_request(request: Request) -> bool:
     if verify_session(request):
         return True
     global_settings = _get_global_settings()
-    # Skip login only when no-auth mode is confined to loopback.
     return bool(
         global_settings is not None
         and global_settings.auth.skip_api_key_verification
         and is_loopback_bind(_active_bind_host(global_settings))
+        and is_local_origin(request)
     )
 
 
@@ -2185,39 +2187,33 @@ async def setup_api_key(
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    from ..utils.network import is_loopback_bind, is_loopback_bind_host
-
     peer_host = getattr(getattr(http_request, "client", None), "host", None)
     if (
         not is_loopback_bind(_active_bind_host(global_settings))
         or not is_loopback_bind_host(peer_host)
+        or not is_local_origin(http_request)
     ):
         raise HTTPException(
             status_code=403,
             detail="Initial API key setup is only available over loopback.",
         )
 
-    # Only allow setup if no API key is currently configured
     if global_settings and global_settings.auth.api_key:
         raise HTTPException(
             status_code=400,
             detail="API key is already configured. Use settings to change it.",
         )
 
-    # Validate confirmation match
     if request.api_key != request.api_key_confirm:
         raise HTTPException(status_code=400, detail="API keys do not match")
 
-    # Validate key format
     is_valid, error_msg = validate_api_key(request.api_key)
     if not is_valid:
         raise HTTPException(status_code=400, detail=error_msg)
 
-    # Apply to settings and runtime
     global_settings.auth.api_key = request.api_key
     _server_state.api_key = request.api_key
 
-    # Persist to file
     try:
         await _save_global_settings_async(global_settings)
     except Exception as e:
@@ -2225,7 +2221,6 @@ async def setup_api_key(
 
     logger.info("API key configured via initial setup")
 
-    # Create session token and set cookie (auto-login after setup)
     token = create_session_token()
     set_session_cookie(response, http_request, token, 86400)
 
@@ -3004,18 +2999,13 @@ async def _require_admin_or_bearer(request: Request) -> bool:
     """Allow admin session OR a valid Bearer API key (for CLI use)."""
     gs = _get_global_settings() if _get_global_settings else None
 
-    # No-auth mode is restricted to loopback-only binds.
     if gs is not None and gs.auth.skip_api_key_verification:
-        from ..utils.network import is_loopback_bind
-
-        if is_loopback_bind(_active_bind_host(gs)):
+        if is_loopback_bind(_active_bind_host(gs)) and is_local_origin(request):
             return True
 
-    # Valid admin session cookie
     if verify_session(request):
         return True
 
-    # Bearer token matching the configured API key
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer ") and gs is not None:
         token = auth_header[7:]
@@ -3303,6 +3293,8 @@ async def update_model_settings(
             detected_type = detect_model_type(Path(entry.model_path))
             entry.model_type = detected_type
             entry.engine_type = type_to_engine.get(detected_type, "batched")
+            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
+                entry.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
@@ -5371,6 +5363,7 @@ def _global_settings_response(global_settings):
             "splash_activations": global_settings.integrations.splash_activations,
             "splash_max_memory_gb": global_settings.integrations.splash_max_memory_gb,
             "splash_ssd_cache_gb": global_settings.integrations.splash_ssd_cache_gb,
+            "splash_sparse_kv_memory_gb": global_settings.integrations.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
@@ -6342,6 +6335,14 @@ async def update_global_settings(
                 status_code=400, detail="splash_ssd_cache_gb must be >= 0"
             )
         global_settings.integrations.splash_ssd_cache_gb = ssd
+        integrations_changed = True
+    if "splash_sparse_kv_memory_gb" in request.model_fields_set:
+        sparse_kv = request.splash_sparse_kv_memory_gb
+        if sparse_kv is not None and sparse_kv <= 0:
+            raise HTTPException(
+                status_code=400, detail="splash_sparse_kv_memory_gb must be > 0"
+            )
+        global_settings.integrations.splash_sparse_kv_memory_gb = sparse_kv
         integrations_changed = True
     if "splash_ane_prefill" in request.model_fields_set:
         global_settings.integrations.splash_ane_prefill = bool(

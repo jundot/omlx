@@ -30,6 +30,7 @@ except ImportError:
     HAS_MLX = False
 
 import omlx.oq as oq
+from omlx.model_discovery import discover_models
 from omlx.oq import (
     _LEVEL_BITS,
     _LEVEL_EXPERT_DOWN_BOOST,
@@ -1404,6 +1405,24 @@ class TestStreamingHelpers:
 
         assert importance is None
         assert report["missing"] == []
+
+    def test_qwen4_cache_without_final_mixer_and_head_is_recollected(self, tmp_path):
+        from omlx.oq import OQImatrixData, _oqe_cache_matches
+
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {"model_type": "qwen4_moe"},
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "qwen4_mtp_batch_positions_v1"},
+            path="unused.npz",
+        )
+
+        assert not _oqe_cache_matches(cache, signature)
 
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
         from omlx.oq import OQImatrixData, _lookup_imatrix_importance
@@ -6695,6 +6714,10 @@ class TestBuildModelSanitizerQwen4Compat:
             "apply_mlx_vlm_qwen4_exp_compat_patch",
             lambda: True,
         )
+        monkeypatch.setattr(
+            "mlx_vlm.utils.get_model_and_args",
+            MagicMock(side_effect=ValueError("Model type qwen4_exp not supported")),
+        )
         oq._build_model_sanitizer(
             {
                 "model_type": "qwen4_exp",
@@ -9551,9 +9574,10 @@ class TestStreamedCalibration:
         second = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert not first.reused and second.reused
 
+    @pytest.mark.parametrize("text_only", [False, True])
     @pytest.mark.parametrize("keep_mtp", [False, True])
     def test_output_preserves_ple_scale_and_reloads(
-        self, checkpoint, tmp_path, monkeypatch, keep_mtp
+        self, checkpoint, tmp_path, monkeypatch, keep_mtp, text_only
     ):
         from mlx.utils import tree_flatten
         from mlx_vlm.utils import load_model
@@ -9578,10 +9602,19 @@ class TestStreamedCalibration:
             imatrix_seq_length=6,
             sensitivity_map_override={0: 1, 1: 1},
             preserve_mtp=keep_mtp,
+            text_only=text_only,
         )
         configure_qwen4_exp_runtime(output, mode="resident", mtp_enabled=keep_mtp)
+        entry = discover_models(tmp_path)["output"]
+        assert (entry.model_type, entry.engine_type) == (
+            "llm" if text_only else "vlm",
+            "vlm",
+        )
         loaded = load_model(output, lazy=True, strict=True)
         parameters = dict(tree_flatten(loaded.parameters()))
+        assert any(key.startswith("vision_tower.") for key in parameters) == (
+            not text_only
+        )
         assert parameters[scale_key].item() == 0.25
         assert any(key.startswith("mtp.") for key in parameters) == keep_mtp
         assert mx.isfinite(loaded(tokens).logits).all().item()

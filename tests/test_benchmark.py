@@ -7,6 +7,7 @@ import heapq
 import json
 import logging
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -841,6 +842,27 @@ class TestBenchmarkEngineSelection:
         features = next(e for e in run.events if e["type"] == "features")
         assert features["drafter"] == "draft"
         assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_dflash_drafter_is_released_during_unload(self):
+        class Drafter:
+            source_path = "/models/draft/"
+
+        engine = _FakeBenchEngine()
+        engine.dflash_drafter = Drafter()
+        drafter_ref = weakref.ref(engine.dflash_drafter)
+        retained = []
+
+        async def unload(pool, model_id):
+            pool._engine.dflash_drafter = None
+            retained.append(drafter_ref() is not None)
+
+        settings = SimpleNamespace(dflash_enabled=True, dflash_draft_model="draft")
+        with patch.object(_FakeBenchEnginePool, "_unload_engine", unload):
+            run, _ = await self._run(settings=settings, engine=engine)
+
+        assert run.status == "completed"
+        assert retained == [False]
 
     @pytest.mark.asyncio
     async def test_force_lm_engine_overrides_vlm_mtp_auto(self):
@@ -1903,16 +1925,15 @@ class TestSanitizeUploadError:
 
         resp = self._resp(
             status=403,
-            headers={"cf-mitigated": "challenge"},
+            headers={"cf-mitigated": "challenge", "cf-ray": "a6669f9b6ec0adf8-EWR"},
             text=_CF_INTERSTITIAL,
         )
-        msg = _sanitize_upload_error(resp)
-        assert "Cloudflare" in msg
-        assert "403" in msg
-        # The raw HTML body must NOT appear in the error message.
-        assert "<!DOCTYPE" not in msg
-        assert "Just a moment" not in msg
-        assert len(msg) < 300
+        assert _sanitize_upload_error(resp) == (
+            "Cloudflare challenged this request to omlx.ai "
+            "(HTTP 403, Ray ID a6669f9b6ec0adf8-EWR). The block applies to "
+            "your network, so retrying will not help. Report it to the "
+            "maintainer."
+        )
 
     def test_cloudflare_challenge_via_body_sniff(self):
         """Header missing but body still contains the interstitial — covers

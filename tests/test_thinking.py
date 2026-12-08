@@ -5,7 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from omlx.api.thinking import ThinkingParser, extract_thinking, leading_thinking_only
+from omlx.api.thinking import (
+    ThinkingParser,
+    extract_thinking,
+    leading_thinking_only,
+    prompt_opens_thinking,
+)
 
 class TestExtractThinking:
     """Tests for non-streaming extract_thinking()."""
@@ -558,3 +563,16 @@ def test_qwen_keeps_quoted_think_tags_in_the_answer(name):
         "plan",
         answer,
     )
+
+
+def test_prompt_opens_thinking_scans_the_final_turn():
+    tokenizer = SimpleNamespace(
+        think_start="",
+        think_start_id=100,
+        think_end_id=101,
+        convert_tokens_to_ids=lambda token: 7 if token == "<|im_start|>" else None,
+    )
+    trace = [7, 5, 6, 100, 8, 9, 10]
+    assert prompt_opens_thinking(tokenizer, "", prompt_token_ids=trace)[0]
+    earlier = [7, 100, 6, 7, 8]
+    assert not prompt_opens_thinking(tokenizer, "", prompt_token_ids=earlier)[0]
