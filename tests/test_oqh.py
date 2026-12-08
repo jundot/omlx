@@ -594,6 +594,28 @@ def _tiny_qwen4_exp(tmp_path, monkeypatch):
     return source, tokens
 
 
+@pytest.mark.parametrize("streamed", [True, False])
+def test_qwen4_exp_final_mixer_and_head_imatrix(tmp_path, monkeypatch, streamed):
+    from omlx import oq
+
+    source, _ = _tiny_qwen4_exp(tmp_path, monkeypatch)
+    out = tmp_path / f"oq-{streamed}"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        4,
+        enhanced=True,
+        stream_calibration=streamed,
+        imatrix_num_samples=2,
+        imatrix_seq_length=6,
+        sensitivity_map_override={0: 1, 1: 1},
+    )
+    report = json.loads((out / "oq_imatrix_report.json").read_text())
+    assert report["missing"] == []
+    assert report["refine"]["status"] == "done"
+    assert report["refine"]["tensors"] >= 31
+
+
 @pytest.mark.parametrize("level", [3.5, 4])
 def test_qwen4_exp_experts_round_trip(tmp_path, monkeypatch, level):
     from mlx.utils import tree_flatten

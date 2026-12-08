@@ -10181,6 +10181,17 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
     )
 
 
+def _collect_qwen4_exp_lm_head_imatrix(model, hidden, collector) -> bool:
+    core = model.language_model.model
+    mixer = core.hyper_connection_mixer
+    name = "language_model.lm_head"
+    head = collector._original_modules[name]
+    mixed = mixer._forward(hidden)
+    mx.eval(mixed)
+    collector.collect_dense(name, head, mixed)
+    return name in collector.entries
+
+
 def _collect_inkling2_lm_head_imatrix(model, hidden, state, collector) -> bool:
     """Capture the head input: the last layer's mixture of all blocks, normed."""
     if not inkling2_layout.is_inkling2_model(model):
@@ -10493,6 +10504,8 @@ def _collect_imatrix_from_model(
                     mx.clear_cache()
 
                 _collect_language_model_lm_head_imatrix(model, inputs, collector)
+                if _is_qwen4_exp_config(config):
+                    _collect_qwen4_exp_lm_head_imatrix(model, inputs, collector)
                 _collect_k2_horizon_lm_head_imatrix(model, inputs, collector)
                 _collect_inkling2_lm_head_imatrix(
                     model, inputs, position_ids, collector
@@ -11281,6 +11294,80 @@ def _streamed_hy_v4_hc_head(plan, config: dict):
     return head
 
 
+_QWEN4_EXP_FINAL_MIXER_PREFIX = (
+    "language_model.model.hyper_connection_mixer."
+)
+
+
+def _streamed_qwen4_exp_final_modules(source, config):
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
+
+    plan = _streamed_source_plan(source, config)
+    head_key = "language_model.lm_head.weight"
+    keys = [key for key in plan if key.startswith(_QWEN4_EXP_FINAL_MIXER_PREFIX)]
+    if not keys or head_key not in plan:
+        return None
+    mixer = Qwen4ExpGatedResidual(
+        TextConfig.from_dict(config.get("text_config") or config), use_combine=False
+    )
+    mixer.load_weights(
+        [
+            (key[len(_QWEN4_EXP_FINAL_MIXER_PREFIX) :], plan.pop(key))
+            for key in keys
+        ],
+        strict=True,
+    )
+    head_weight = plan.pop(head_key)
+    head = nn.Linear(head_weight.shape[-1], head_weight.shape[0], bias=False)
+    head.weight = head_weight
+    mixer.eval()
+    head.eval()
+    mx.eval(mixer.parameters(), head.parameters())
+    return mixer, head
+
+
+def _collect_streamed_qwen4_exp_final(source, config, collector, working) -> int:
+    built = _streamed_qwen4_exp_final_modules(source, config)
+    if built is None:
+        return 0
+    mixer, head = built
+    before = len(collector.entries)
+    collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
+    try:
+        for hidden in working:
+            mixed = mixer._forward(hidden)
+            mx.eval(mixed)
+            collector.collect_dense("language_model.lm_head", head, mixed)
+    finally:
+        collector.restore(mixer)
+    del mixer, head, built
+    mx.clear_cache()
+    return 1 if len(collector.entries) > before else 0
+
+
+def _refine_streamed_qwen4_exp_final(source, config, working, writer, stats) -> None:
+    built = _streamed_qwen4_exp_final_modules(source, config)
+    if built is None:
+        return
+    mixer, head = built
+    collector = _OQGramCollector()
+    collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
+    modules = dict(collector._prefixed_modules)
+    try:
+        for hidden in working:
+            collector.begin_forward()
+            mixed = mixer._forward(hidden)
+            mx.eval(mixed)
+            collector.collect_dense("language_model.lm_head", head, mixed)
+        modules["language_model.lm_head"] = head
+        _refine_captured(collector, modules, writer, stats)
+    finally:
+        collector.restore(mixer)
+    del mixer, head, built, modules, collector
+    mx.clear_cache()
+
+
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     """Streamed counterpart of _collect_untied_lm_head_imatrix."""
     plan = _streamed_source_plan(source, config)
@@ -11752,10 +11839,20 @@ def _collect_imatrix_streaming(
                 },
             )
 
-        if is_glm5_next or is_hy_v4 or _stream_source_model_type(config) == "flint":
-            head_entries = _collect_streamed_untied_lm_head(
-                source, config, collector, working
-            )
+        if (
+            is_qwen4_exp
+            or is_glm5_next
+            or is_hy_v4
+            or _stream_source_model_type(config) == "flint"
+        ):
+            if is_qwen4_exp:
+                head_entries = _collect_streamed_qwen4_exp_final(
+                    source, config, collector, working
+                )
+            else:
+                head_entries = _collect_streamed_untied_lm_head(
+                    source, config, collector, working
+                )
             if round_index == 0:
                 installed += head_entries
 
@@ -12252,7 +12349,7 @@ def _refine_expert_grams(output, weight_map, quantization, names, grams, progres
 
 def _refine_head(model, layers, hidden_states, writer, stats) -> None:
     """Refine an untied lm_head applied right after the text model's final norm."""
-    norm = getattr(_find_layer_model(model, layers), "norm", None)
+    core = _find_layer_model(model, layers)
     heads = [
         (path, module)
         for path, module in model.named_modules()
@@ -12260,11 +12357,31 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
         and "mtp" not in path
         and writer.spec(path) is not None
     ]
-    if norm is None or len(heads) != 1:
+    if len(heads) != 1:
         return
     name, module = heads[0]
     weight = getattr(module, "weight", None)
     if weight is None or weight.ndim != 2:
+        return
+    if getattr(core, "hyper_connection_mixer", None) is not None:
+        mixer = core.hyper_connection_mixer
+        collector = _OQGramCollector()
+        prefix = "language_model.model.hyper_connection_mixer."
+        collector.install(mixer, name_prefix=prefix)
+        modules = dict(collector._prefixed_modules)
+        try:
+            for hidden in hidden_states:
+                collector.begin_forward()
+                mixed = mixer._forward(hidden)
+                mx.eval(mixed)
+                collector.collect_dense(name, module, mixed)
+            modules[name] = module
+            _refine_captured(collector, modules, writer, stats)
+        finally:
+            collector.restore(mixer)
+        return
+    norm = getattr(core, "norm", None)
+    if norm is None:
         return
     collector = _OQGramCollector()
     for hidden in hidden_states:
@@ -12361,7 +12478,10 @@ def _refine_oqe_resident(
         progress(layer_idx + 1, len(layers))
 
     # Dict states and hyper-connection streams build the head input differently.
-    plain = not any(isinstance(s[2], dict) or s[0].ndim != 3 for s in slots)
+    qwen4_exp = _is_qwen4_exp_config(config)
+    plain = all(s[0].ndim == 3 for s in slots) and (
+        qwen4_exp or not any(isinstance(s[2], dict) for s in slots)
+    )
     if plain and stats["skipped_layers"] == 0:
         _refine_head(model, layers, [s[0] for s in slots], writer, stats)
     del model, tokenizer
@@ -12477,6 +12597,9 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         )
         del block
         progress(layer_idx + 1, total_layers)
+
+    if is_qwen4_exp and stats["skipped_layers"] == 0:
+        _refine_streamed_qwen4_exp_final(source, config, working, writer, stats)
 
 
 def _refine_oqe_output(
