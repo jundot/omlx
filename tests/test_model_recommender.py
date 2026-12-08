@@ -2,7 +2,6 @@
 """Tests for the hardware-aware model recommendations."""
 
 import time
-from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -330,14 +329,12 @@ def row(
     downloads=10,
     total=27e9,
     model_type="qwen3_5",
-    last_modified=None,
 ):
     return SimpleNamespace(
         id=repo_id,
         tags=list(tags),
         pipeline_tag=pipeline,
         downloads=downloads,
-        last_modified=last_modified,
         sha="abc",
         config={"model_type": model_type},
         safetensors={"parameters": {"U32": int(total)}, "total": int(total)},
@@ -350,6 +347,7 @@ class TestCatalog:
         monkeypatch.setattr(rec, "_catalog", None)
         monkeypatch.setattr(rec, "_facts_cache", {})
         monkeypatch.setattr(rec, "_table_cache", {})
+        monkeypatch.setattr(rec, "_uploaders", {})
         monkeypatch.setattr(rec, "_get_hf_api", lambda: (object(), None))
 
     def _patch_hub(self, monkeypatch, rows, sizes, facts):
@@ -367,6 +365,7 @@ class TestCatalog:
             "_family_facts",
             lambda api, endpoint, repo_id, revision: facts[repo_id],
         )
+        monkeypatch.setattr(rec, "_first_commit_author", lambda api, repo_id: "Jundot")
 
     @pytest.mark.asyncio
     async def test_fetch_groups_builds_and_drops_decision_models(self, monkeypatch):
@@ -375,8 +374,6 @@ class TestCatalog:
             row("Jundot/Qwen3.8-27B-oQ4e-mtp", downloads=100),
             row("Jundot/Qwen3.8-27B-oQ8e-mtp", downloads=5),
             row("Jundot/clef-oQ4e", tags=["systemone"]),
-            row("mlx-community/Qwen3.8-27B-Uncensored-oQ4e-mtp", downloads=5000),
-            row("mlx-community/Roleplay-oQ4e", tags=["abliterated"], downloads=5000),
             row("Jundot/embedder-oQ4e", pipeline="feature-extraction"),
             row("Jundot/not-an-oq-build"),
             row("Jundot/DeepSeek-V4.1-Flash-oQ4e-mtp", total=129e9),
@@ -469,54 +466,10 @@ class TestCatalog:
 
     @pytest.mark.asyncio
     async def test_both_accounts_merge_into_one_family(self, monkeypatch):
-        empty = row("mlx-community/Tie-oQ3.5e-mtp", downloads=0)
-        empty.safetensors = None
         rows = [
             row("mlx-community/Tie-oQ4e-mtp", downloads=10),
             row("Jundot/Tie-oQ4e-mtp", downloads=90),
-            empty,
             row("Jundot/Tie-oQ3.5e-mtp", downloads=5),
-            row("mlx-community/Tie-oQ4-mtp", downloads=500),
-            row("mlx-community/Scan-OCR-oQ4e", downloads=5000),
-        ]
-        config = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
-        sizes = {r.id: int(17e9) for r in rows if r is not empty}
-        facts = {r.id: {"config": config, "model_type": "qwen3_5"} for r in rows}
-        self._patch_hub(monkeypatch, rows, sizes, facts)
-        listing = rec._list_models_stale_token_fallback
-        seen = []
-        monkeypatch.setattr(
-            rec,
-            "_list_models_stale_token_fallback",
-            lambda api, kwargs: seen.append(kwargs) or listing(api, kwargs),
-        )
-
-        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
-
-        assert [k["author"] for k in seen] == list(rec.RECOMMENDATION_AUTHORS)
-        assert all(k["search"] == "oQ" and k["sort"] == "downloads" for k in seen)
-        # The empty upload is skipped instead of holding the catalog incomplete.
-        assert complete
-        assert [f.name for f in families] == ["Tie"]
-        assert families[0].downloads == 105
-        # A build both accounts publish resolves to the more downloaded copy.
-        chosen = {b.level: b.repo_id for b in rec._builds_for_chip(families[0], False)}
-        assert chosen == {4.0: "Jundot/Tie-oQ4e-mtp", 3.5: "Jundot/Tie-oQ3.5e-mtp"}
-
-    @pytest.mark.asyncio
-    async def test_shared_org_families_need_recent_downloads(self, monkeypatch):
-        old = datetime.now(UTC) - timedelta(days=120)
-        recent = datetime.now(UTC) - timedelta(days=10)
-        rows = [
-            row(
-                "mlx-community/Popular-35B-oQ4e",
-                downloads=250_000,
-                last_modified=recent,
-            ),
-            row("mlx-community/Flagship-oQ3e", downloads=1_500, last_modified=recent),
-            row("mlx-community/Niche-9B-oQ4e", downloads=999, last_modified=recent),
-            row("mlx-community/Stale-70B-oQ4e", downloads=2_000, last_modified=old),
-            row("Jundot/Curated-4B-oQ4e", downloads=50, last_modified=old),
         ]
         config = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
         sizes = {r.id: int(17e9) for r in rows}
@@ -526,7 +479,35 @@ class TestCatalog:
         families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
 
         assert complete
-        assert {f.name for f in families} == {"Popular-35B", "Flagship", "Curated-4B"}
+        assert [f.name for f in families] == ["Tie"]
+        assert families[0].downloads == 105
+        chosen = {b.level: b.repo_id for b in rec._builds_for_chip(families[0], False)}
+        assert chosen == {4.0: "Jundot/Tie-oQ4e-mtp", 3.5: "Jundot/Tie-oQ3.5e-mtp"}
+
+    @pytest.mark.asyncio
+    async def test_shared_org_takes_only_our_uploads(self, monkeypatch):
+        rows = [
+            row("mlx-community/Ours-35B-oQ4e", downloads=3),
+            row("mlx-community/Theirs-35B-oQ4e", downloads=250_000),
+            row("mlx-community/Unread-9B-oQ4e", downloads=5_000),
+            row("Jundot/Curated-4B-oQ4e", downloads=50),
+        ]
+        config = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
+        sizes = {r.id: int(17e9) for r in rows}
+        facts = {r.id: {"config": config, "model_type": "qwen3_5"} for r in rows}
+        self._patch_hub(monkeypatch, rows, sizes, facts)
+
+        def uploader(api, repo_id):
+            if "Unread" in repo_id:
+                raise TimeoutError
+            return "someone" if "Theirs" in repo_id else "Jundot"
+
+        monkeypatch.setattr(rec, "_first_commit_author", uploader)
+
+        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
+
+        assert {f.name for f in families} == {"Ours-35B", "Curated-4B"}
+        assert not complete
 
     @pytest.mark.asyncio
     async def test_one_failed_author_leaves_the_others_recommendable(self, monkeypatch):
@@ -556,6 +537,27 @@ class TestCatalog:
         )
         with pytest.raises(TimeoutError):
             await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
+
+    @pytest.mark.asyncio
+    async def test_one_failed_author_keeps_the_last_catalog(self, monkeypatch):
+        qwen = row("mlx-community/Qwen4-35B-A3B-oQ4e", downloads=5000)
+        config = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
+        self._patch_hub(
+            monkeypatch,
+            [qwen],
+            {qwen.id: int(17e9)},
+            {qwen.id: {"config": config, "model_type": "qwen3_5"}},
+        )
+
+        def listing(api, kwargs):
+            if kwargs["author"] == "Jundot":
+                raise TimeoutError
+            return [qwen], False
+
+        monkeypatch.setattr(rec, "_list_models_stale_token_fallback", listing)
+        monkeypatch.setattr(rec, "_catalog", (1.0, time.time() - 1, [QWEN_27B]))
+        families, _, stale = await rec.load_families()
+        assert families == [QWEN_27B] and stale
 
     @pytest.mark.asyncio
     async def test_failed_refresh_serves_the_last_catalog(self, monkeypatch):

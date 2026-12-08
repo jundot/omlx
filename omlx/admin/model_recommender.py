@@ -17,7 +17,6 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from huggingface_hub import HfApi, get_session, hf_hub_url
@@ -45,7 +44,6 @@ from .hf_downloader import (
 logger = logging.getLogger(__name__)
 
 RECOMMENDATION_AUTHORS = ("mlx-community", "Jundot")
-# The project's own account; its families skip the shared-org download floor.
 _CURATED_AUTHOR = "Jundot"
 
 _BUILD_NAME = re.compile(
@@ -63,24 +61,12 @@ _RETENTION = {
     6.0: 0.99,
     8.0: 1.00,
 }
-# Decision models (/v1/systemone), OCR extractors and uncensored merges are not chat defaults.
-_EXCLUDED_TAGS = frozenset({"systemone", "ocr", "uncensored", "abliterated", "heretic"})
+# Decision models served through /v1/systemone, not chat.
+_EXCLUDED_TAGS = frozenset({"systemone"})
 _CHAT_PIPELINES = frozenset(
     {None, "", "text-generation", "image-text-to-text", "any-to-any"}
 )
-# A shared-org family needs this many last-30-day downloads and an update
-# within _SHARED_MAX_AGE, so stray and abandoned uploads earn no slot.
-_MIN_SHARED_DOWNLOADS = 1000
-_SHARED_MAX_AGE = timedelta(days=90)
-_LIST_EXPAND = [
-    "safetensors",
-    "config",
-    "tags",
-    "downloads",
-    "pipeline_tag",
-    "sha",
-    "lastModified",
-]
+_LIST_EXPAND = ["safetensors", "config", "tags", "downloads", "pipeline_tag", "sha"]
 
 _BASE_LEVEL = 4.0
 _COMFY_CONTEXT = 32 * 1024
@@ -92,7 +78,6 @@ _SMARTER_GROUP_SIZE = 2
 _FASTER_MIN_RATIO = 1.3
 # Builds below this level are never promoted into the best-match row.
 _PROMOTE_MIN_LEVEL = 3.0
-
 
 # Allocator slack and runtime buffers that are not weights or KV.
 _RUNTIME_OVERHEAD_BYTES = 512 * 1024**2
@@ -783,6 +768,7 @@ def _family_facts(
 # Facts and per-build table bytes keyed by (repo_id, sha); a re-upload changes the sha.
 _facts_cache: dict[tuple[str, str | None], dict] = {}
 _table_cache: dict[tuple[str, str | None], int] = {}
+_uploaders: dict[str, str] = {}
 _catalog: tuple[float, float, list[Family]] | None = None
 _catalog_lock = asyncio.Lock()
 
@@ -835,15 +821,9 @@ def _assemble_family(
     )
 
 
-def _recommendable(rows: list[tuple[Any, tuple]], stale_before: datetime) -> bool:
-    """Curated families always; shared-org ones when popular and recently updated."""
-    if any(row.id.startswith(f"{_CURATED_AUTHOR}/") for row, _ in rows):
-        return True
-    downloads = sum(getattr(row, "downloads", 0) or 0 for row, _ in rows)
-    updated = [d for row, _ in rows if (d := getattr(row, "last_modified", None))]
-    return downloads >= _MIN_SHARED_DOWNLOADS and (
-        not updated or max(updated) >= stale_before
-    )
+def _first_commit_author(api: HfApi, repo_id: str) -> str:
+    commits = api.list_repo_commits(repo_id, token=False)
+    return (commits[-1].authors or [""])[0] if commits else ""
 
 
 async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]:
@@ -877,34 +857,46 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
             failed.append(listing)
         else:
             rows += listing[0]
-    if len(failed) == len(authors):
+    if failed and (len(failed) == len(authors) or _catalog is not None):
         raise failed[0]
-    # Most downloaded first: it stands in for its family, wins a build both
-    # accounts publish, and has its size read first.
     rows.sort(key=lambda row: -(getattr(row, "downloads", 0) or 0))
+
+    shared = [
+        row.id
+        for row in rows
+        if not row.id.startswith(f"{_CURATED_AUTHOR}/")
+        and row.id not in _uploaders
+        and parse_build_name(row.id) is not None
+    ]
+    uploader_slots = asyncio.Semaphore(_FAMILY_FETCH_CONCURRENCY)
+
+    async def read_uploader(repo_id: str) -> None:
+        async with uploader_slots:
+            try:
+                _uploaders[repo_id] = await asyncio.wait_for(
+                    asyncio.to_thread(_first_commit_author, api, repo_id),
+                    timeout=_HF_API_TIMEOUT,
+                )
+            except Exception as e:  # noqa: BLE001 - one build must not sink the list
+                logger.warning("Could not read the uploader of %s: %s", repo_id, e)
+
+    await asyncio.gather(*(read_uploader(repo_id) for repo_id in shared))
 
     groups: dict[str, list[tuple[Any, tuple]]] = {}
     for row in rows:
+        if (
+            not row.id.startswith(f"{_CURATED_AUTHOR}/")
+            and _uploaders.get(row.id) != _CURATED_AUTHOR
+        ):
+            continue
         parsed = parse_build_name(row.id)
         if parsed is None or parsed[1] not in _RETENTION:
             continue
-        # Empty or unfinished uploads list no weights or config.
-        if not getattr(row, "config", None) or not _safetensors_parameters(
-            getattr(row, "safetensors", None)
-        ):
-            continue
-        words = {t.lower() for t in getattr(row, "tags", None) or ()}
-        if _EXCLUDED_TAGS & (words | set(parsed[0].lower().split("-"))):
+        if _EXCLUDED_TAGS & set(getattr(row, "tags", None) or ()):
             continue
         if getattr(row, "pipeline_tag", None) not in _CHAT_PIPELINES:
             continue
         groups.setdefault(parsed[0], []).append((row, parsed))
-    stale_before = datetime.now(UTC) - _SHARED_MAX_AGE
-    groups = {
-        name: rows_
-        for name, rows_ in groups.items()
-        if _recommendable(rows_, stale_before)
-    }
 
     # Separate slots, so slow table reads do not hold back the family configs.
     config_slots = asyncio.Semaphore(_FAMILY_FETCH_CONCURRENCY)
@@ -964,7 +956,7 @@ async def _fetch_families(authors: tuple[str, ...]) -> tuple[list[Family], bool]
         asyncio.gather(*(resolve(groups[name]) for name in names)),
     )
     families = []
-    complete = not failed
+    complete = not failed and all(repo_id in _uploaders for repo_id in shared)
     for name, result in zip(names, resolved):
         if result is None:
             complete = False
