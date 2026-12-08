@@ -44,7 +44,16 @@ class OqhWriter:
     progress(done, total) is called with trellis tiles after each search step.
     """
 
-    def __init__(self, refine, plan: dict, shapes: dict, scheme, shard_index, progress):
+    def __init__(
+        self,
+        refine,
+        plan: dict,
+        shapes: dict,
+        scheme,
+        shard_index,
+        progress,
+        search=None,
+    ):
         self.refine = refine
         self.scheme = scheme
         self.output = refine.output
@@ -55,7 +64,7 @@ class OqhWriter:
         self.progress = progress
         self.entries: dict[str, dict] = {}
         self.done: set[str] = set()
-        self.engine = quantize.Engine()
+        self.engine = quantize.Engine(search)
         self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}

@@ -468,6 +468,7 @@ struct PrefillHelperCandidatesDTO: Codable, Equatable, Sendable {
         var onBattery: Bool? = nil
         /// What the Mac helps now, when it is another model.
         var lending: Lending? = nil
+        var searching: Bool? = nil
 
         struct Lending: Codable, Equatable, Sendable {
             var host: String? = nil

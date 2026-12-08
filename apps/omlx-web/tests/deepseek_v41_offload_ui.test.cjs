@@ -202,12 +202,13 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
         return {ok: false, json: async () => ({detail: 'stop'})};
     };
     app.oqSelectedModelPath = 'qwen';
+    app.oqSearchHelperIds = ['spark'];
     for (const precision of ['oq', 'oqe', 'oqh']) {
         app.oqPrecision = precision;
         await app.startOQQuantization();
     }
-    assert.deepEqual(payloads.map(p => [p.enhanced, p.hadamard]),
-                     [[undefined, undefined], [true, false], [true, true]]);
+    assert.deepEqual(payloads.map(p => [p.enhanced, p.hadamard, p.search_helpers]),
+                     [[undefined, undefined, undefined], [true, false, undefined], [true, true, ['spark']]]);
     const html = fs.readFileSync(path.join(root,
         'omlx_web/templates/dashboard/_models.html'), 'utf8');
     const effect = html.match(/x-model="oqPrecision" x-effect="([^"\n]+)"/)[1];
@@ -216,5 +217,5 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     app.oqSelectedModelPath = 'llama';
     vm.runInNewContext(`with (app) { ${effect} }`, {app});
     assert.equal(app.oqPrecision, 'oqe');
-    console.log('PASS: the oQ precision sets enhanced and hadamard, and oQh falls back to oQe');
+    console.log('PASS: the oQ precision sets enhanced, hadamard and search helpers, and oQh falls back to oQe');
 })().catch(error => {console.error(error); process.exitCode = 1});

@@ -29,6 +29,7 @@ from ...oq import (
     _refine_expert_grams,
 )
 from ...oqh import format as oqh_format
+from ...oqh import remote_search
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
 from .oq_inventory import projection_inventory
 from .oqh import (
@@ -428,6 +429,7 @@ def quantize(
     imatrix_seq_length=512,
     preserve_ngram_table=False,
     hadamard=False,
+    search_helpers=(),
 ):
     from ...oq import (
         _OQ_BPW_TARGETS,
@@ -675,21 +677,26 @@ def quantize(
                 )
     oqh_report = None
     if widths:
-        oqh_report = write_oqh(
-            source,
-            writer,
-            widths,
-            shapes,
-            scores,
-            num_samples=imatrix_num_samples,
-            seq_length=imatrix_seq_length,
-            progress=lambda done, total: _emit_progress(
-                progress_callback,
-                "oqh",
-                99,
-                f"V4.1 oQh trellis encode {100 * done / max(total, 1):.0f}%",
-            ),
-        )
+        with remote_search.helper_search(search_helpers) as search:
+            oqh_report = write_oqh(
+                source,
+                writer,
+                widths,
+                shapes,
+                scores,
+                num_samples=imatrix_num_samples,
+                seq_length=imatrix_seq_length,
+                progress=lambda done, total: _emit_progress(
+                    progress_callback,
+                    "oqh",
+                    99,
+                    remote_search.progress_detail(
+                        f"V4.1 oQh trellis encode {100 * done / max(total, 1):.0f}%",
+                        search,
+                    ),
+                ),
+                search=search,
+            )
         if oqh_report["bytes"] > oqh_planned:
             raise ValueError("V4.1 oQh experts exceed their affine budget")
         report["oqh"] = {k: v for k, v in oqh_report.items() if k != "entries"}

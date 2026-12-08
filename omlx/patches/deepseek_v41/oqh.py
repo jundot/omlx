@@ -143,9 +143,9 @@ class _Unrefined:
 
 
 class _ExportWriter(OqhWriter):
-    def __init__(self, sink, plan, shapes, progress):
+    def __init__(self, sink, plan, shapes, progress, search):
         scheme = targets.DEEPSEEK_V41
-        super().__init__(_Unrefined(), plan, shapes, scheme, 0, progress)
+        super().__init__(_Unrefined(), plan, shapes, scheme, 0, progress, search)
         self.sink, self.bytes = sink, 0
 
     def _flush_oqh(self):
@@ -167,13 +167,14 @@ def write_oqh(
     seq_length: int,
     layers_per_pass: int = 2,
     progress,
+    search,
 ) -> dict:
     """Write the planned modules in oQh format version 2 from the source model.
 
     Returns {"entries": {module: config entry}, "bytes": written bytes}.
     """
     plan = targets.trellis_plan(widths, shapes, layer_scores)
-    export = _ExportWriter(writer, plan, shapes, progress)
+    export = _ExportWriter(writer, plan, shapes, progress, search)
     grams = iter_layer_grams(
         source,
         set(widths),

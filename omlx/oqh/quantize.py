@@ -198,34 +198,40 @@ def _zero_tile_states(code: str) -> tuple[mx.array, mx.array]:
     return states, fine
 
 
+def search_tiles(x: mx.array, code: str) -> tuple[mx.array, mx.array]:
+    """``(states, fine)`` of tiles ``x [B, 64, 4]`` from the Metal search.
+
+    All-zero tiles take the states found near zero.
+    """
+    live = np.flatnonzero(np.array(mx.any(x != 0, axis=(1, 2))))
+    zero_states, zero_fine = _zero_tile_states(code)
+    states = mx.repeat(zero_states, x.shape[0], axis=0)
+    fine = mx.repeat(zero_fine, x.shape[0], axis=0)
+    step = encode.chunk_tiles(code)
+    for c0 in range(0, len(live), step):
+        idx = mx.array(live[c0 : c0 + step].astype(np.int32))
+        st, fi, status = encode.search(x[idx], code)
+        mx.eval(st, fi, status)
+        failed = int(mx.sum(status != 0).item())
+        if failed:
+            raise RuntimeError(
+                f"oQh trellis search left {failed} {code} tiles unfinished"
+            )
+        states[idx] = st
+        fine[idx] = fi
+    return states, fine
+
+
 class Engine:
     """Rounds jobs in lockstep: one search per code and 16-column block step."""
 
-    def __init__(self):
+    def __init__(self, search=None):
         self.jobs: list[Job] = []
         self.tiles_done = 0
+        self.search = search or search_tiles
 
     def pending_tiles(self) -> int:
         return sum(j.tiles for j in self.jobs)
-
-    def _search(self, x: mx.array, code: str) -> tuple[mx.array, mx.array]:
-        live = np.flatnonzero(np.array(mx.any(x != 0, axis=(1, 2))))
-        zero_states, zero_fine = _zero_tile_states(code)
-        states = mx.repeat(zero_states, x.shape[0], axis=0)
-        fine = mx.repeat(zero_fine, x.shape[0], axis=0)
-        step = encode.chunk_tiles(code)
-        for c0 in range(0, len(live), step):
-            idx = mx.array(live[c0 : c0 + step].astype(np.int32))
-            st, fi, status = encode.search(x[idx], code)
-            mx.eval(st, fi, status)
-            failed = int(mx.sum(status != 0).item())
-            if failed:
-                raise RuntimeError(
-                    f"oQh trellis search left {failed} {code} tiles unfinished"
-                )
-            states[idx] = st
-            fine[idx] = fi
-        return states, fine
 
     def step(self) -> None:
         by_code: dict[str, list[Job]] = {}
@@ -234,7 +240,7 @@ class Engine:
         done = []
         for code, jobs in by_code.items():
             x = mx.concatenate([j.targets() for j in jobs])
-            states, fine = self._search(x, code)
+            states, fine = self.search(x, code)
             vals = encode.values(states, fine, code)
             start = 0
             for j in jobs:
