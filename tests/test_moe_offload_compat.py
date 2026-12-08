@@ -89,6 +89,13 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
 def test_supported_layouts_use_headers_only(tmp_path, monkeypatch, kind, per_expert):
     _checkpoint(tmp_path, kind, per_expert)
     monkeypatch.setattr(mx, "load", lambda *a, **kw: pytest.fail("Loaded tensor data"))
+    if kind == "qwen4_exp":
+        # The stock switch loads its experts as format layers: they stay
+        # resident (DEFERRED row 14).
+        from omlx.patches.moe_offload_compat import IN_QUANT_FORMAT
+
+        assert moe_offload_compatibility(tmp_path) == (False, IN_QUANT_FORMAT)
+        return
     assert moe_offload_compatibility(tmp_path) == (True, "")
 
 
@@ -155,6 +162,63 @@ def test_incompatible_checkpoint_is_hidden_and_api_rejected(tmp_path, change):
     assert error.value.status_code == 400
 
 
+def test_a_checkpoint_in_a_quant_format_loads_without_offload(tmp_path):
+    from omlx.patches.moe_offload_compat import IN_QUANT_FORMAT
+    from omlx.utils.model_loading import maybe_apply_pre_load_patches
+
+    _checkpoint(tmp_path, "olmoe")
+    config = json.loads((tmp_path / "config.json").read_text())
+    settings = SimpleNamespace(moe_expert_offload_enabled=True)
+    # One layer of a format among MLX's: none of its experts offloads.
+    config["quantization"]["model.layers.0.mlp.switch_mlp.gate_proj"] = {
+        "bits": 4,
+        "group_size": 32,
+        "mode": "oqel",
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert moe_offload_compatibility(tmp_path) == (False, IN_QUANT_FORMAT)
+    # Its load goes on without offload; another refusal stops it.
+    maybe_apply_pre_load_patches(str(tmp_path), settings)
+    config["model_type"] = "mixtral"
+    del config["quantization"]["model.layers.0.mlp.switch_mlp.gate_proj"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="not supported for this model type"):
+        maybe_apply_pre_load_patches(str(tmp_path), settings)
+
+
+@pytest.mark.parametrize(
+    ("kind", "feature"),
+    [
+        ("qwen4_exp", "dflash_enabled"),
+        ("qwen4_exp", "vlm_mtp_enabled"),
+        ("olmoe", "mtp_enabled"),
+    ],
+)
+def test_load_validates_speculation_against_actual_expert_offload(
+    tmp_path, monkeypatch, kind, feature
+):
+    from omlx.patches import mlx_lm_mtp
+    from omlx.utils.model_loading import maybe_apply_pre_load_patches
+
+    class ValidationFinishedError(Exception):
+        pass
+
+    def after_validation(active):
+        raise ValidationFinishedError()
+
+    monkeypatch.setattr(mlx_lm_mtp, "set_mtp_active", after_validation)
+    path = tmp_path / "config.json"
+    config = {"model_type": kind}
+    settings = SimpleNamespace(moe_expert_offload_enabled=True, **{feature: True})
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="MoE expert offload cannot be combined"):
+        maybe_apply_pre_load_patches(str(tmp_path), settings)
+    config["omlx_quant_formats"] = {"toy": {}}
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValidationFinishedError):
+        maybe_apply_pre_load_patches(str(tmp_path), settings)
+
+
 def test_oqh_experts_are_refused_for_other_families(tmp_path):
     _checkpoint(tmp_path, "qwen4_exp")
     raw = json.loads((tmp_path / "config.json").read_text())
@@ -218,7 +282,7 @@ def test_dense_gemma_is_hidden(tmp_path):
 
 
 def test_checkpoint_replacement_invalidates_eligibility(tmp_path):
-    tensors = _checkpoint(tmp_path)
+    tensors = _checkpoint(tmp_path, "olmoe")
     assert moe_offload_compatibility(tmp_path)[0] is True
     tensors.pop(next(iter(tensors)))
     mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)

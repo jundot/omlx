@@ -21,6 +21,7 @@ from typing import Any
 
 from ..model_discovery import _VISION_WEIGHT_PREFIXES
 from ..oqh import format as oqh_format
+from ..patches.moe_offload_compat import in_quant_format
 from .node_role import ROLES
 from .performance import ExecutionProfileName, NodePerformanceProfile
 from .staging import DEFAULT_REMOTE_PYTHON, is_local_host, run_remote_python
@@ -726,7 +727,7 @@ def _supports_tensor_parallel(config: dict[str, Any]) -> bool:
     """
 
     model_type = config.get("model_type")
-    if not isinstance(model_type, str):
+    if not isinstance(model_type, str) or in_quant_format(config):
         return False
     if oqh_format.is_oqh_config(config):
         return model_type in oqh_format.TENSOR_PARALLEL_TYPES
@@ -1167,7 +1168,7 @@ def _supports_pipeline(config: dict[str, Any]) -> bool:
     """
 
     model_type = config.get("model_type")
-    if not isinstance(model_type, str):
+    if not isinstance(model_type, str) or in_quant_format(config):
         return False
     # An architecture oMLX explicitly vouches for wins, even a VLM: the
     # minimax_m3_vl patch ships its own ``pipeline()`` and sets

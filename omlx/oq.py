@@ -13,6 +13,7 @@ import contextlib
 import copy
 import functools
 import hashlib
+import importlib
 import inspect
 import json
 import logging
@@ -23,6 +24,7 @@ import shutil
 import struct as _struct
 import sys
 import tempfile
+import contextvars
 import threading
 import time as _time
 from dataclasses import dataclass
@@ -38,12 +40,14 @@ try:
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
 
+    from omlx.formats import FormatRefusedError, LoadHookError
     from omlx.oqh import format as oqh_format
     from omlx.oqh import targets as oqh_targets
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
     from omlx.patches.ernie5_5 import oq as ernie5_5_oq
     from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
+    from omlx.patches.format_load import check_loaded
     from omlx.patches.inkling2 import apply_inkling2_patch
     from omlx.patches.inkling2 import oq_layout as inkling2_layout
     from omlx.patches.mlx_vlm_minimax_m3_compat import virtual_nvfp4 as minimax_nvfp4
@@ -54,8 +58,8 @@ except ImportError:
     HAS_MLX = False
 
 try:
+    import mlx_lm.utils
     from mlx_lm.tokenizer_utils import load as load_mlx_lm_tokenizer
-    from mlx_lm.utils import load_model
 
     from omlx.patches.muse_spark import model as muse_spark_serving
     from omlx.patches.muse_spark import oq_layout as muse_spark_layout
@@ -67,15 +71,24 @@ from omlx.model_discovery import (
     DECISION_SIDECAR_FILES,
     DECISION_SIDECAR_WEIGHTS,
     MLX_LM_TEXT_ONLY_MODEL_TYPES,
+    SOURCE_RECORDS,
+    UNVERIFIED_SUFFIX,
+    VERIFICATION,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     _has_vision_subconfig,
     decision_kind,
+    detect_model_type,
 )
 from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
 
 OQ_LEVELS = {2, 2.5, 2.7, 3, 3.5, 4, 5, 6, 8}
+# The version of the checks a run in a quant format passes before its output
+# is verified (its config's record): 1, the staged checkpoint was loaded and a
+# forward ran before publication; 0 (older outputs), the run completed and
+# nothing was checked.
+VERIFY_VERSION = 1
 
 OQ_DTYPES: tuple[str, ...] = ("bfloat16", "float16")
 
@@ -103,8 +116,7 @@ _HY_V4_ENGRAM_TABLE = ".engram_layer.multi_head_embedding.embedding"
 
 _QWEN4_EXP_NGRAM_GROUP_SIZE = 32
 _QWEN4_EXP_NGRAM_SHARD_RE = re.compile(
-    r"\.ple\.ple_embedding\.ngram_embedding\."
-    r"(?:shard_\d+|shards\.\d+)$"
+    r"\.ple\.ple_embedding\.ngram_embedding\." r"(?:shard_\d+|shards\.\d+)$"
 )
 
 
@@ -434,8 +446,7 @@ def _is_vlm_load(config: dict) -> bool:
         # mlx-lm's Inkling 2 module holds the vision tower too.
         return False
     return model_type in VLM_NATIVE_TEXT_MODEL_TYPES or (
-        _has_vision_subconfig(config)
-        and model_type not in MLX_LM_TEXT_ONLY_MODEL_TYPES
+        _has_vision_subconfig(config) and model_type not in MLX_LM_TEXT_ONLY_MODEL_TYPES
     )
 
 
@@ -2156,9 +2167,7 @@ _MTPLX_CONTRACT_ALLOWLIST = {
 _MTPLX_DELTA_NORM_ENCODINGS = {"delta", "delta_plus_one", "mlx_delta"}
 
 
-def validate_gemma4_assistant_pair(
-    base_config: dict, assistant_config: dict
-) -> None:
+def validate_gemma4_assistant_pair(base_config: dict, assistant_config: dict) -> None:
     """Validate that a Gemma 4 assistant checkpoint can be merged into a base.
 
     Raises ValueError with an operator-readable message on any mismatch so
@@ -2243,8 +2252,7 @@ def combine_gemma4_assistant_mtp(
     _atomic_write_json(output / "config.json", config)
 
     logger.info(
-        "Merged gemma4 assistant MTP head into %s "
-        "(%d tensors, %.2f GB, source=%s)",
+        "Merged gemma4 assistant MTP head into %s " "(%d tensors, %.2f GB, source=%s)",
         output.name,
         len(mtp_weights),
         mtp_size / 1e9,
@@ -3933,8 +3941,14 @@ class _DiscoveredPlan:
             if default:
                 return default[0]
             raise KeyError(key)
+        return self._materialize(key, self._plan.pop(key))
 
-        info = self._plan.pop(key)
+    def __getitem__(self, key):
+        """The tensor at ``key``, materialized as pop does, and kept in the
+        plan (iter_format_offers reads tensors that a run reads again)."""
+        return self._materialize(key, self._plan[key])
+
+    def _materialize(self, key, info):
         transform = info["transform"]
         sources = info["sources"]
         recipe = info.get("recipe") or []
@@ -4892,6 +4906,7 @@ def _normalize_text_only_in_config(config: dict) -> None:
         "eoa_token_id",
         "eoa_token_index",
         "processor_config",
+        "optiq_vision",
     ):
         config.pop(key, None)
 
@@ -5201,8 +5216,10 @@ def _build_model_sanitizer(
                             ]
                         },
                     )()
-                    _lm_proxy.sanitize = lambda weights: model_module.LanguageModel.sanitize(
-                        _lm_proxy, weights
+                    _lm_proxy.sanitize = (
+                        lambda weights: model_module.LanguageModel.sanitize(
+                            _lm_proxy, weights
+                        )
                     )
                     _vision_proxy = type("_VisionProxy", (), {})()
                     _vision_proxy.sanitize = (
@@ -5435,6 +5452,66 @@ def _copy_sidecar_tree(src: Path, dst: Path) -> None:
             shutil.copy(path, target)
 
 
+def _sidecar_is_merged(source: Path, sidecar: Path) -> bool:
+    """Whether the source's own shards already carry the sidecar file."""
+    return sidecar.parent == source.resolve() or any(
+        f.resolve() == sidecar for f in _source_weight_files(source)
+    )
+
+
+def _optiq_vision_sidecar(source: Path) -> Path | None:
+    """The config-declared OptiQ vision sidecar inside ``source``, if any.
+
+    Returns None when ``config.json`` declares no sidecar. A declaration that
+    points outside the model directory or to a non-``.safetensors`` file
+    raises ``ValueError``; a missing file raises ``FileNotFoundError``, as
+    serving's resolver does.
+    """
+    try:
+        config = json.loads((source / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    declared = config.get("optiq_vision")
+    if not isinstance(declared, dict):
+        return None
+    relative = declared.get("sidecar")
+    if not isinstance(relative, str) or not relative:
+        return None
+    root = source.resolve()
+    sidecar = (root / relative).resolve()
+    try:
+        sidecar.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(
+            "OptiQ vision sidecar must stay inside the model directory: " f"{relative}"
+        ) from exc
+    if sidecar.suffix != ".safetensors":
+        raise ValueError(f"OptiQ vision sidecar must be a safetensors file: {sidecar}")
+    if not sidecar.is_file():
+        raise FileNotFoundError(f"OptiQ vision sidecar not found: {sidecar}")
+    return sidecar
+
+
+def _normalize_optiq_vision_in_config(config: dict, source: Path) -> None:
+    """Rebase a declared OptiQ sidecar into the output, or drop a root one."""
+    declared = config.get("optiq_vision")
+    if not isinstance(declared, dict):
+        return
+    sidecar = _optiq_vision_sidecar(source)
+    if sidecar is None:
+        return
+    root = source.resolve()
+    if _sidecar_is_merged(source, sidecar):
+        config.pop("optiq_vision", None)
+        return
+    config["optiq_vision"] = {
+        **declared,
+        "sidecar": sidecar.relative_to(root).as_posix(),
+    }
+
+
 def _copy_model_sidecars(
     source: Path, output: Path, *, text_only: bool = False, model_type: str = ""
 ) -> None:
@@ -5444,7 +5521,10 @@ def _copy_model_sidecars(
     modality metadata that :func:`_normalize_text_only_in_config` drops from
     the output config. A processor config that carries an inline chat
     template is kept regardless, since that template is not modality
-    metadata and may be the only copy.
+    metadata and may be the only copy. A config-declared OptiQ vision
+    sidecar is copied from its subdirectory unless ``text_only``; a root-level
+    sidecar is not copied, and :func:`_normalize_optiq_vision_in_config` drops
+    its declaration.
     """
     for pattern in _SIDECAR_PATTERNS:
         for src_file in source.glob(pattern):
@@ -5458,6 +5538,17 @@ def _copy_model_sidecars(
 
     for py_file in source.glob("*.py"):
         shutil.copy(py_file, output / py_file.name)
+
+    if not text_only:
+        sidecar = _optiq_vision_sidecar(source)
+        if sidecar is not None and not _sidecar_is_merged(source, sidecar):
+            destination = output / sidecar.relative_to(source.resolve())
+            if destination.exists():
+                raise ValueError(
+                    f"OptiQ vision sidecar would overwrite existing file: {destination}"
+                )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sidecar, destination)
 
     compat = source / "tokenizer-compat"
     if compat.is_dir():
@@ -5652,6 +5743,9 @@ def _metal_max_buffer_bytes() -> int:
 
 _METAL_MAX_BUFFER = _metal_max_buffer_bytes()
 _QUANTIZE_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 4)
+# The most weights a format's encode is given in one call: MLX indexes an
+# array's elements with 32-bit integers.
+_LAUNCH_WEIGHTS = 1 << 30
 _LOAD_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 2)
 
 
@@ -6494,11 +6588,23 @@ def _save_oqe_imatrix(
     for name, entry in sorted(entries.items()):
         arrays[f"{name}.in_sum2"] = np.asarray(entry.in_sum2, dtype=np.float32)
         arrays[f"{name}.counts"] = np.asarray(entry.counts, dtype=np.int64)
-    np.savez_compressed(path, **arrays)
-    _imatrix_metadata_path(path).write_text(
-        json.dumps(metadata, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    # At its own name (numpy adds .npz to a name without it), and whole: a
+    # reader sees the old cache or the new one. The metadata goes last, so
+    # a cache is read with the metadata it was written with.
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f"{path.name}.tmp.", delete=False
+        ) as tmp:
+            temp_name = tmp.name
+            np.savez_compressed(tmp, **arrays)
+        Path(temp_name).replace(path)
+        temp_name = None
+    finally:
+        if temp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
+    _atomic_write_json(_imatrix_metadata_path(path), metadata)
 
 
 def _load_oqe_imatrix(path: Path) -> OQImatrixData:
@@ -6687,30 +6793,11 @@ def _imatrix_expert_coverage_sufficient(
     )
 
 
-def _lookup_imatrix_importance(
-    imatrix: OQImatrixData | None,
-    tensor_name: str,
-    shape: tuple[int, ...],
-    *,
-    config: dict | None = None,
-    strict: bool,
-    report: dict[str, Any] | None,
-):
-    if imatrix is None or not tensor_name.endswith(".weight"):
-        return None
-    if config is not None and _is_qwen4_exp_ngram_embedding_tensor(
-        tensor_name, config
-    ):
-        # The collector measures Linear/SwitchLinear input channels, not
-        # embedding rows. Do not turn the intentionally uniform PLE policy
-        # into a missing-entry error under imatrix_strict.
-        return None
-    if _is_token_embedding_tensor(tensor_name):
-        # Embedding columns are gathered by token id, not consumed as input
-        # activation channels, so a Linear-style imatrix entry cannot exist.
-        return None
-
-    base = tensor_name[: -len(".weight")]
+def _imatrix_entry(
+    imatrix: OQImatrixData, base: str, config: dict | None
+) -> OQImatrixEntry | None:
+    """The entry that weighs the inputs of module ``base``'s matrix: its own,
+    or the one it shares them with."""
     entry = imatrix.entries.get(base)
     if entry is None and config is not None:
         text_config = config.get("text_config")
@@ -6728,6 +6815,32 @@ def _lookup_imatrix_importance(
             # input-channel statistics instead of weakening strict coverage.
             wk_base = base[: -len("weights_proj")] + "wk"
             entry = imatrix.entries.get(wk_base)
+    return entry
+
+
+def _lookup_imatrix_importance(
+    imatrix: OQImatrixData | None,
+    tensor_name: str,
+    shape: tuple[int, ...],
+    *,
+    config: dict | None = None,
+    strict: bool,
+    report: dict[str, Any] | None,
+):
+    if imatrix is None or not tensor_name.endswith(".weight"):
+        return None
+    if config is not None and _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config):
+        # The collector measures Linear/SwitchLinear input channels, not
+        # embedding rows. Do not turn the intentionally uniform PLE policy
+        # into a missing-entry error under imatrix_strict.
+        return None
+    if _is_token_embedding_tensor(tensor_name):
+        # Embedding columns are gathered by token id, not consumed as input
+        # activation channels, so a Linear-style imatrix entry cannot exist.
+        return None
+
+    base = tensor_name[: -len(".weight")]
+    entry = _imatrix_entry(imatrix, base, config)
     if entry is None:
         if report is not None:
             report["missing"].append(base)
@@ -7262,6 +7375,393 @@ def _row_chunks(t, max_elems):
         yield chunk
 
 
+# The families oQ writes, and oMLX loads, in a quant format: those verified
+# with quant formats end to end (a family enters with the run that verifies
+# it). Every other is refused, under any spelling (lower case, "-" for "_"):
+# the gate fails closed. Families served by mlx-lm's own code alone come back
+# after the proof of concept (DEFERRED.md row 22).
+# Match the whole config. A text backbone is admitted bare only where verified
+# standalone (qwen3_5_moe_text); else only inside its wrapper.
+_QUANT_FORMAT_VERIFIED = frozenset(
+    {
+        ("qwen4_exp", "qwen4_exp_text"),
+    }
+)
+
+# What the audits found a family's own code to read wrongly of a format's
+# layer: a layer's quantized tensors read by hand, taken for MLX's layer or
+# for floats instead of called. oQ says it when it refuses the family; the
+# family leaves the table when a commit whose tests show each such reader
+# declining a format's layer verifies it. Keyed by model type (of the
+# checkpoint or of its text_config), or by the decision family a decision
+# model's loader serves it as (format_load.refuse_family).
+_DEEPSEEK_V4_MISREAD = (
+    "its DSpark draft reads the output head's weight by hand, as floats"
+)
+_QUANT_FORMAT_MISREAD = {
+    # Clef pools rows of its output head (models/clef.py) that
+    # DecisionBackbone.output_rows dequantizes for MLX's quantized layers
+    # and reads as float weights from any other (models/decision.py).
+    "clef": (
+        "it reads rows of its output head by hand, as MLX's quantized "
+        "layers or as floats"
+    ),
+    # Inkling2MarkovHead.fold dequantizes an nn.QuantizedLinear head
+    # and reads any other head's weight as floats (patches/inkling2/dspark.py);
+    # the head is an nn.Linear (patches/inkling2/model.py).
+    "inkling2": (
+        "its DSpark draft folds the output head into its own projection by "
+        "hand, as MLX's quantized layer or as floats"
+    ),
+    # MergedSwitchGLU._half slices gate_up's weight into mx.gather_mm on a
+    # prefill above 8 tokens when it is not MLX's QuantizedSwitchLinear
+    # (patches/raon1_mini/raon1_mini_model.py); its sanitize merges gate
+    # and up by their weight, scales and biases.
+    "raon1_mini": (
+        "its merged gate and up projection is sliced by hand on a prefill, as "
+        "MLX's quantized layer or as floats"
+    ),
+    # dspark_head_gemv binds lm_head's weight to a float kernel when its dtype
+    # is the activations' (patches/deepseek_v4/verify_qmv.py), with no test of
+    # the layer's class.
+    "deepseek_v4": _DEEPSEEK_V4_MISREAD,
+    "deepseek_v4_mtp": _DEEPSEEK_V4_MISREAD,
+    # The indexer's fused 8-bit projections (patches/glm_moe_dsa/
+    # deepseek_v32.py) read their quantization entries by hand and refuse a
+    # load where one of them is not MLX's affine.
+    "glm_moe_dsa": (
+        "its indexer fuses its projections' 8-bit affine layers by hand, and "
+        "refuses a load where one of them is a format's"
+    ),
+}
+
+
+# What a run keeps in its config for itself and does not write.
+_OQ_RUN_KEYS = (
+    "_oq_sensitivity_map",
+    "_oq_boost_map",
+    "_oq_use_budget_plan",
+    "_oq_non_quantizable",
+    "_oq_noncausal_attention",
+    "_oq_imatrix_capture_skip",
+)
+
+
+def _no_lookups() -> dict:
+    """An imatrix report of no lookup yet, as a run's starts."""
+    return {"applied": [], "missing": [], "mismatched": [], "zero_count_experts": 0}
+
+
+def _family(name: str) -> str:
+    """A model type as the family tables spell it."""
+    return name.strip().lower().replace("-", "_")
+
+
+def _unverified_family(config: dict) -> tuple[str, str] | None:
+    """(family, why) when the checkpoint whose config is ``config`` takes no
+    quant format: one whose config names no model type, or whose type (or
+    its text model's) is not a verified family, with what the audits found
+    its own code to read wrongly when they did. The config alone decides,
+    never a directory's name: a decision model, served by a loader of its
+    own, is refused there (``refuse_family``)."""
+    model_type = config.get("model_type")
+    if not isinstance(model_type, str) or not model_type.strip():
+        return "untyped", "its config names no model type"
+    text_config = config.get("text_config")
+    families = tuple(
+        _family(name)
+        for name in (
+            config.get("model_type"),
+            text_config.get("model_type") if isinstance(text_config, dict) else None,
+        )
+        if isinstance(name, str) and name.strip()
+    )
+    if any(
+        isinstance(section, dict) and section.get("model_file") is not None
+        for section in (config, text_config)
+    ):
+        return families[0], "its model_file selects a custom model implementation"
+    if families in _QUANT_FORMAT_VERIFIED and not (
+        len(families) == 1 and isinstance(text_config, dict)
+    ):
+        return None
+    from .formats import testing as format_testing
+
+    verified = {family for family, _ in format_testing.verified_extra()}
+    for family in families:
+        if family in _QUANT_FORMAT_MISREAD and family not in verified:
+            return family, _QUANT_FORMAT_MISREAD[family]
+    for family in families:
+        if family not in verified:
+            return family, _NOT_VERIFIED
+    return None
+
+
+_NOT_VERIFIED = "it is no family verified with quant formats end to end"
+
+
+def _left_affine(level: str, unloaded: list, unwalked: list) -> str:
+    """What a run with a quant format says of the matrices it offered none:
+    ``unloaded`` has the class of each one's module, which no format's layer
+    is built for, ``unwalked`` the path of each one that no module of the
+    model the checkpoint loads as holds at its shape (a family's loader
+    renames, joins or splits it, so what it would load as is not known):
+    those are named."""
+    count = len(unloaded) + len(unwalked)
+    matrices = "1 matrix stays" if count == 1 else f"{count} matrices stay"
+    whose = "its" if count == 1 else "their"
+    absent = "no module holds it" if len(unwalked) == 1 else "no module holds them"
+    classes = set(unloaded) | ({absent} if unwalked else set())
+    said = (
+        f"oQ{level}: {matrices} oQ's affine: "
+        f"a quant format's layer is not built for {whose} class "
+        f"({', '.join(sorted(classes))})"
+    )
+    if unwalked:
+        paths = sorted(unwalked)
+        more = f" and {len(paths) - 20} more" if len(paths) > 20 else ""
+        path_word, shape = ("path", "its") if len(paths) == 1 else ("paths", "their")
+        said += (
+            f"\n{path_word} that no module of the model it loads as "
+            f"holds at {shape} shape: "
+            f"{', '.join(paths[:20])}{more}"
+        )
+    return said
+
+
+def _format_reader(registered, record):
+    """The object a load reads a checkpoint of ``registered``'s mode with:
+    what its private copy accepts for ``record`` (None: that copy), checked
+    as the load checks it, before a weight is read."""
+
+    from . import formats
+
+    mode = registered.mode
+    try:
+        own = copy.deepcopy(registered)
+    except Exception as error:
+        raise ValueError(
+            f"quant format {mode!r} cannot be copied for the load ({error}): "
+            "the checkpoint would not load; report it to the plugin"
+        ) from error
+    formats._check_reader_isolation(registered, own, stage="deepcopy")
+    kept = dict(getattr(registered, "__dict__", {}))
+    try:
+        read = own.accept(record)
+    except ValueError as error:
+        raise ValueError(
+            f"quant format {mode!r} refuses the record it gives ({error}): the "
+            "checkpoint would not load; report it to the plugin"
+        ) from error
+    now = getattr(registered, "__dict__", {})
+    if any(kept.get(name, kept) is not now.get(name, kept) for name in kept | now):
+        raise ValueError(
+            f"quant format {mode!r}'s accept changes the registered format to "
+            "read the record: the checkpoint would not load; report it to the plugin"
+        )
+    read = own if read is None else read
+    formats._check_reader_isolation(registered, read, stage="accept")
+    if not (
+        isinstance(read, formats.QuantFormat)
+        and (
+            read.mode,
+            read.tensors,
+            read.shared_tensors,
+            read.codes_name,
+            read.contract,
+        )
+        == (
+            mode,
+            registered.tensors,
+            registered.shared_tensors,
+            registered.codes_name,
+            registered.contract,
+        )
+    ):
+        raise ValueError(
+            f"quant format {mode!r}'s accept returns {read!r} for the record it "
+            "gives: the checkpoint would not load; report it to the plugin"
+        )
+    return read
+
+
+def _loads_as_laid_out(fmt, reader, tensor_name, geometry, layout):
+    """Stop the run when ``fmt`` lays out the matrix ``tensor_name`` of
+    the given geometry otherwise than its checkpoint loads it: the registered
+    format lays out none, or ``reader`` (the object its accept returns for the
+    record) another layout."""
+    from . import formats
+
+    registered = formats.get(fmt.mode)
+    k, n, _, _ = geometry
+    registered_layout = layout if fmt is registered else registered.layout(*geometry)
+    loads = None if registered_layout is None else reader.layout(*geometry)
+    if loads != layout:
+        raise ValueError(
+            f"quant format {fmt.mode!r} lays out {tensor_name} ({n}, {k}) as "
+            f"{layout}, and its checkpoint loads it as {loads}: the checkpoint "
+            "would not load; report it to the plugin"
+        )
+
+
+def _encodable(shape) -> bool:
+    """Whether oQ asks a format of a tensor of ``shape``: a matrix, or a
+    stack of matrices, not empty, each matrix within one launch
+    (_LAUNCH_WEIGHTS)."""
+    return (
+        len(shape) in (2, 3)
+        and math.prod(shape) > 0
+        and shape[-2] * shape[-1] <= _LAUNCH_WEIGHTS
+    )
+
+
+def _encode_in_format(
+    fmt, tensor_name, w, importance, bits, group_size, reader=None, *, config=None
+):
+    """``w``'s tensors in the quant format ``fmt``, by name, or None when the
+    tensor stays oQ's affine: the format lays out or encodes no such matrix,
+    ``w`` is empty, neither a matrix nor a stack of matrices that fit a
+    launch (_LAUNCH_WEIGHTS; a matrix's input and tensors within
+    ``_QUANTIZE_CHUNK_BYTES``), or a tensor of the stack would not fit a
+    Metal buffer. A stack is encoded in runs of whole matrices, each run
+    within _LAUNCH_WEIGHTS and its input and tensors within
+    ``_QUANTIZE_CHUNK_BYTES`` in their own dtypes, and the runs' tensors are
+    joined here, lazily: the writer evaluates the joins once it has let the
+    source go. The tensors are checked
+    against the format's layout, which is what a checkpoint loads by."""
+    from . import formats
+
+    if not _encodable(w.shape):
+        # Not asked of the format.
+        return None
+    *stack, n, k = w.shape
+    count = stack[0] if stack else 1
+    geometry = (k, n, bits, group_size)
+    layout = fmt.layout(*geometry)
+    if reader is not None:
+        _loads_as_laid_out(fmt, reader, tensor_name, geometry, layout)
+    if layout is None:
+        return None
+    formats.check_layout(fmt, n, k, layout)
+    shared = set(fmt.shared_tensors)
+    # What one matrix holds while it is encoded: its input, and its tensors.
+    sizes = {
+        name: math.prod(shape) * (4 if dtype is None else dtype.size)
+        for name, (shape, dtype) in layout.items()
+    }
+    matrix = w.nbytes // count + sum(sizes.values())
+    max_buffer = max(
+        size if name in shared else size * count for name, size in sizes.items()
+    )
+    if matrix > _QUANTIZE_CHUNK_BYTES or max_buffer > _METAL_MAX_BUFFER:
+        return None
+    if stack:
+        run = min(_QUANTIZE_CHUNK_BYTES // matrix * n * k, _LAUNCH_WEIGHTS)
+        runs = _row_chunks_with_bounds(w, run)
+    else:
+        runs = ((0, n, w),)
+    own = stack and importance.ndim > 1  # each matrix has its importance
+    parts = []
+    for r0, r1, run in runs:
+        context = formats.EncodeContext(
+            path=tensor_name,
+            is_switch=bool(stack),
+            bits=bits,
+            group_size=group_size,
+            config={} if config is None else copy.deepcopy(config),
+        )
+        tensors = fmt.encode_layer(
+            run, importance[r0:r1] if own else importance, context
+        )
+        if tensors is None:
+            if parts:
+                raise ValueError(
+                    f"quant format {fmt.mode!r} encoded the first {r0} matrices "
+                    f"of {tensor_name} and none of the next: a stack is one layer"
+                )
+            return None
+        if not isinstance(tensors, dict) or not all(
+            isinstance(tensor, mx.array) for tensor in tensors.values()
+        ):
+            raise TypeError(
+                f"quant format {fmt.mode!r}: encode_layer gives the tensors of "
+                f"{tensor_name} as a dict of arrays by name, or None"
+            )
+        lead = (r1 - r0,) if stack else ()
+        want = {
+            name: ((*lead, *shape) if name not in shared else tuple(shape), dtype)
+            for name, (shape, dtype) in layout.items()
+        }
+        kept = {name: (tuple(t.shape), t.dtype) for name, t in tensors.items()}
+        correct = set(kept) == set(want)
+        for name, (shape, dtype) in want.items():
+            if not correct or name not in kept:
+                correct = False
+                break
+            got_shape, got_dtype = kept[name]
+            if got_shape != shape or (
+                got_dtype != dtype
+                if dtype is not None
+                else not mx.issubdtype(got_dtype, mx.floating)
+            ):
+                correct = False
+                break
+        if not correct:
+            raise ValueError(
+                f"quant format {fmt.mode!r} encoded {tensor_name} as {kept}, and "
+                f"lays it out as {want}: the checkpoint would not load"
+            )
+        if parts:
+            for name in layout:
+                first_dtype = parts[0][name].dtype
+                got_dtype = tensors[name].dtype
+                if got_dtype != first_dtype:
+                    raise ValueError(
+                        f"quant format {fmt.mode!r} encoded {tensor_name}.{name} "
+                        f"with inconsistent chunk dtypes ({first_dtype} vs "
+                        f"{got_dtype}): the checkpoint would not load"
+                    )
+        mx.eval(*tensors.values())
+        parts.append(tensors)
+        mx.synchronize()
+        mx.clear_cache()
+    if len(parts) == 1:
+        return parts[0]
+    # Joined lazily, each name's runs held by its own join alone: the writer
+    # evaluates the joins once it has let the source go. A shared tensor is
+    # one layer's, whatever the stack's runs: every run gives the same one.
+    joined = {}
+    for name in layout:
+        if name in shared:
+            for part in parts[1:]:
+                if not mx.array_equal(part[name], parts[0][name]).item():
+                    raise ValueError(
+                        f"quant format {fmt.mode!r} encoded the runs of "
+                        f"{tensor_name} with different shared tensors {name!r}: "
+                        "a stack keeps one"
+                    )
+            joined[name] = parts[0][name]
+        else:
+            joined[name] = mx.concatenate([part[name] for part in parts])
+    return joined
+
+
+def _probe_faces(layer, tensor_name, k, n):
+    """Ask the persisted reader about each face on the layer that would load."""
+    from .formats import Codes, Dot, Tile, _checked_face
+
+    reader = layer.fmt
+    for kind in (Dot, Tile, Codes):
+        name = kind.__name__.lower()
+        try:
+            _checked_face(reader, layer, k, n, kind, name)
+        except Exception as error:
+            raise ValueError(
+                f"quant format {reader.mode!r}: its {name}() fails for {tensor_name}: "
+                f"{error}"
+            ) from error
+
+
 def _quantize_chunked(w, group_size, bits, mode, importance=None):
     _MLX_MAX_ELEMS = 1 << 30
     max_elems = max(group_size, min(_QUANTIZE_CHUNK_BYTES // 2, _MLX_MAX_ELEMS))
@@ -7385,9 +7885,267 @@ def _resolve_stream_calibration(
     return (model_exceeds_ram or block_fp8) and supported
 
 
-def quantize_oq_streaming(
+def calibrate_oq_streaming(
     model_path: str,
-    output_path: str,
+    imatrix_cache_path: str,
+    oq_level: float,
+    **settings: Any,
+) -> OQImatrixData:
+    """oQe's calibration of ``model_path`` into ``imatrix_cache_path``,
+    without quantizing: what ``quantize_oq_streaming(model_path, output,
+    oq_level, enhanced=True, imatrix_cache_path=imatrix_cache_path,
+    **settings)`` collects (or reuses) before it reads a weight, by the same
+    code. That call then reuses the cache. A quant format's plugin fits from
+    it before it hands oQ its configured format (docs/quant-formats.md). A
+    calibration's reference is made beside the cache; a format writer makes
+    and pins its own ``<source>.verify.reference.{npz,json}`` pair instead.
+
+    ``settings`` are quantize_oq_streaming's other arguments, those of the
+    run that will reuse the cache (group_size, text_only, dtype,
+    preserve_mtp, trust_remote_code, the imatrix_* settings,
+    stream_calibration, sensitivity_map_override, progress_callback, ...).
+    Returns the cache's entries and metadata."""
+    if not imatrix_cache_path:
+        raise ValueError("calibrate_oq_streaming writes a cache: name its file")
+    settings["imatrix_cache_path"] = imatrix_cache_path
+    with _writing_nothing(model_path, oq_level, settings) as run:
+        _calibrate_oq_run(run)
+        _source_reference(run)
+        return run["imatrix_data"]
+
+
+@contextlib.contextmanager
+def _writing_nothing(model_path, oq_level, settings, **fixed):
+    """A run of oQe that writes no checkpoint (a calibration alone, or its
+    offers), opened as quantize_oq_streaming(model_path, output, oq_level,
+    enhanced=True, **fixed, **settings) would be: ``settings`` the run's
+    own, ``enhanced=True`` among them or not. Its output folder, and a
+    calibration proxy a model above the calibration budget needs, are made
+    beside the imatrix cache (a temporary folder without one) and removed;
+    a refused run leaves none of the folders made for the cache."""
+    if not settings.pop("enhanced", True):
+        raise ValueError("a run without a checkpoint is oQe's: enhanced is True")
+    cache = settings.get("imatrix_cache_path")
+    parent = Path(cache).parent if cache else None
+    made = []
+    if parent is not None:
+        made = [folder for folder in (parent, *parent.parents)]
+        made = made[: next(i for i, folder in enumerate(made) if folder.exists())]
+        parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(dir=parent) as scratch:
+            run = _open_oq_run(
+                model_path,
+                str(Path(scratch) / "output"),
+                oq_level,
+                enhanced=True,
+                **fixed,
+                **settings,
+            )
+            if run["normalized_model_type"] == "deepseek_v41":
+                raise ValueError(
+                    "oQ calibrates a deepseek_v41 checkpoint inside a writer of "
+                    "its own, which takes no quant format"
+                )
+            yield run
+    except BaseException:
+        # The deepest first.
+        for folder in made:
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+        raise
+
+
+class FormatOffer(NamedTuple):
+    """A matrix oQ offers a quant format: its tensor's name in the checkpoint,
+    its shape, a function that reads the source's floats of it (as the
+    writer reads them, one tensor at a time), the importance oQ hands
+    ``encode`` with it, and the bits and group size the level gives it."""
+
+    name: str
+    shape: tuple
+    load: Callable[[], Any]
+    importance: Any
+    bits: int
+    group_size: int
+
+
+def _logical_shapes(all_weights) -> dict:
+    """Each tensor's shape as the writer reads it, without reading one."""
+    if hasattr(all_weights, "plan_shape"):
+        # A plan: no iteration of its own, its keys.
+        planned = all_weights.keys()
+        return {name: tuple(all_weights.plan_shape(name)) for name in planned}
+    if hasattr(all_weights, "logical_metadata"):
+        shapes = {
+            name: tuple(shape)
+            for name, (shape, _) in all_weights.logical_metadata().items()
+        }
+        # What a sanitize set eagerly (an unreplayable one's fallback): held,
+        # and over a checkpoint's tensor of the same name.
+        shapes.update(
+            (name, tuple(tensor.shape))
+            for name, tensor in all_weights._overrides.items()
+        )
+        return shapes
+    return {name: tuple(tensor.shape) for name, tensor in all_weights.items()}
+
+
+def iter_format_offers(model_path: str, oq_level: float, quant_format, **settings):
+    """Each matrix that ``quantize_oq_streaming(model_path, output, oq_level,
+    enhanced=True, quant_format=quant_format, **settings)`` offers its quant
+    format, in the order it writes them, as a FormatOffer: decided by the
+    writer's own code after the same calibration and plan, and nothing else
+    (a matrix the format's layout or encode would then decline is offered
+    all the same). Reads the calibration weights and retains the measured
+    priorities used to assign bits. Naming ``imatrix_cache_path`` also keeps
+    the imatrix for the writer. A plugin fits its format from these, then hands
+    oQ the fitted object (docs/quant-formats.md)."""
+    if quant_format is None:
+        raise ValueError(
+            "iter_format_offers offers a quant format's matrices: name one"
+        )
+    with _writing_nothing(
+        model_path, oq_level, settings, quant_format=quant_format
+    ) as run:
+        _calibrate_oq_run(run)
+        _plan_oq_run(run)
+        all_weights = run["all_weights"]
+        folded = _muse_spark_folded_scales(
+            all_weights, run["config"], run["oq_level"], run["group_size"]
+        )
+        shapes = _logical_shapes(all_weights)
+        for name in list(all_weights.keys()):
+            if (
+                name in folded
+                or _kept_packed(run, all_weights, name) is not None
+                or _dropped(run, name)
+            ):
+                continue
+            quantized = _quantized_at(run, name, shapes[name])
+            if quantized is None:
+                continue
+            offer = _format_offer(run, name, shapes[name], *quantized)
+            if offer.offered:
+                yield FormatOffer(
+                    name,
+                    shapes[name],
+                    functools.partial(all_weights.__getitem__, name),
+                    offer.importance,
+                    quantized[0],
+                    quantized[1],
+                )
+
+
+class _OQRun(dict):
+    """A quantization's state between its phases, by name: what one phase
+    binds and a later one reads. quantize_oq_streaming runs the phases in
+    order; calibrate_oq_streaming the first two, iter_format_offers the
+    first three and the writer's decisions."""
+
+
+def _dropped(run: _OQRun, tensor_name: str) -> bool:
+    """Whether the run writes no ``tensor_name``: a vision or audio tensor
+    of a text-only run, an MTP tensor of a run that keeps none."""
+    return (
+        run["text_only"]
+        and (_is_vision_tensor(tensor_name) or _is_audio_tensor(tensor_name))
+    ) or (not run["preserve_mtp"] and _is_mtp_tensor(tensor_name))
+
+
+def _quantized_at(run: _OQRun, tensor_name: str, shape) -> tuple | None:
+    """The (bits, group size, mode) the run's level gives ``tensor_name`` of
+    ``shape``, or None for a tensor oQ does not quantize (a norm, a bias, a
+    table kept with preserve_ngram_table)."""
+    if not _should_quantize_tensor(tensor_name, shape) or (
+        run["preserve_ngram_table"]
+        and _is_qwen4_exp_ngram_embedding_tensor(tensor_name, run["config"])
+    ):
+        return None
+    return _get_predicate_bits(
+        tensor_name, run["config"], run["oq_level"], run["group_size"]
+    )
+
+
+def _oqh_target(run: _OQRun, tensor_name: str) -> bool:
+    """Whether the run's oQh pass writes ``tensor_name`` (#5317): the main
+    pass writes nothing of it. Empty plan unless the run is oQh's."""
+    return tensor_name.removesuffix(".weight") in run.get("oqh_plan", ())
+
+
+def _kept_packed(run: _OQRun, all_weights, tensor_name: str) -> dict | None:
+    """The packed form's info of a pre-quantized source tensor written as
+    the source has it (at or below the level's bits: no dequant-requant), or
+    None. An oQh target is never: the oQh pass writes it from the source."""
+    if not hasattr(all_weights, "pop_packed") or _dropped(run, tensor_name):
+        return None
+    src_info = all_weights.source_quant_info(tensor_name)
+    if src_info is None or _oqh_target(run, tensor_name):
+        return None
+    quantized = _quantized_at(run, tensor_name, all_weights.plan_shape(tensor_name))
+    if quantized is None or quantized[0] is None or quantized[0] < src_info["bits"]:
+        return None
+    return src_info
+
+
+class _Offer(NamedTuple):
+    """What the run does with a matrix it quantizes, as its format sees it:
+    whether oQ's affine takes it (its K whole groups), its importance (or
+    None), the report its lookup counts in, its layer's path, and whether
+    the format is offered it; else why not: no module of the model it loads
+    as holds it (``unwalked``), or the class that holds it loads no format
+    (``unloaded``)."""
+
+    grouped: bool
+    importance: Any
+    looked_up: dict | None
+    base: str
+    offered: bool
+    unwalked: bool
+    unloaded: str | None
+
+
+def _format_offer(run: _OQRun, tensor_name: str, shape, bits, gs, qmode) -> _Offer:
+    """The writer's decision for a matrix it quantizes, and the format's
+    offer: the source's own floats of a matrix oQe weighs, held at its path
+    and shape by a module whose class loads the format."""
+    quant_fmt = run["quant_fmt"]
+    # oQ's affine keeps a matrix whose K is whole groups. A format is asked
+    # of any matrix that oQe weighs: its groups may be its own.
+    grouped = bits is not None and shape[-1] % gs == 0
+    importance = looked_up = unloaded = None
+    offered = unwalked = False
+    base = tensor_name
+    if base.endswith(".weight"):
+        base = base[:-7]
+    if grouped or quant_fmt is not None:
+        # Outside oQ's groups a matrix is written in floats unless the format
+        # takes it: its importance is looked up for the format alone, and
+        # counted only if the format takes it.
+        looked_up = run["imatrix_report"] if grouped else _no_lookups()
+        if run["imatrix_data"] is not None and qmode == "affine":
+            importance = _lookup_imatrix_importance(
+                run["imatrix_data"],
+                tensor_name,
+                tuple(shape),
+                config=run["config"],
+                strict=run["imatrix_strict"] and grouped,
+                report=looked_up,
+            )
+        if quant_fmt is not None and importance is not None:
+            held = run["module_classes"].get(base)
+            if held is None or held[2] != tuple(shape):
+                unwalked = grouped
+            elif held[1]:
+                offered = _encodable(shape)
+            elif grouped:
+                unloaded = held[0]
+    return _Offer(grouped, importance, looked_up, base, offered, unwalked, unloaded)
+
+
+def _open_oq_run(
+    model_path: str,
+    output_path: str | Path,
     oq_level: int,
     group_size: int = 64,
     progress_callback: Callable[[str, float], None] | None = None,
@@ -7409,88 +8167,11 @@ def quantize_oq_streaming(
     stream_calibration: bool | None = None,
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
-) -> None:
-    """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
-
-    Reads tensors one at a time from safetensors, quantizes with the universal
-    predicate, and writes output shards. Never loads the full model.
-
-    Args:
-        model_path: Path to source model directory.
-        output_path: Path for output (must not exist).
-        oq_level: Quantization level from OQ_LEVELS.
-        group_size: Default quantization group size.
-        progress_callback: Optional fn(phase_name, progress_pct) for updates.
-        text_only: Skip vision encoder weights for VLM models.
-        dtype: Target fp dtype for non-quantized weights and quant scales/biases.
-            Must be "bfloat16" (default) or "float16". float16 yields ~20%
-            faster prefill on M1/M2 Apple Silicon (native fp16 support), but
-            is unsupported for DeepSeek V4.
-        preserve_mtp: Keep mtp.* tensors and config fields in the output so
-            supported models retain Lightning MTP after quantization, including
-            V4.1 DSpark draft stages used by server verification. Stashes mtp.*
-            keys around the model.sanitize() call (which would otherwise
-            strip them) and re-merges. When False (default), mtp.* tensors
-            are stripped *and* the output config's mtp_num_hidden_layers /
-            num_nextn_predict_layers are normalized to 0 to keep the
-            quantized model self-consistent.
-        auto_proxy_sensitivity: When True (default) and the source checkpoint
-            exceeds 75% of live system/Metal calibration capacity,
-            automatically build a temporary uniform 4-bit proxy on disk and
-            run sensitivity measurement on it,
-            preserving oQ's data-driven mixed-precision allocation. When
-            False, the quantization aborts on RAM-exceeding models with a
-            RuntimeError so callers always get a real sensitivity-driven
-            output. Ignored if sensitivity_model_path is set explicitly.
-        trust_remote_code: Forwarded to mlx-lm/mlx-vlm model loads when a
-            checkpoint requires custom model code.
-        enhanced: Enable oQe imatrix-weighted quantization. When False, the
-            existing oQ streaming path is unchanged.
-        imatrix_cache_path: oQe native imatrix cache path. Required when
-            enhanced is True; the admin manager supplies an automatic path.
-        imatrix_reuse_cache: Reuse a compatible imatrix cache if present.
-        imatrix_strict: Fail on missing or mismatched imatrix entries instead
-            of falling back to standard oQ quantization for those tensors.
-        imatrix_num_samples: Calibration sample count for imatrix collection.
-        imatrix_seq_length: Calibration sequence length for imatrix collection.
-        sensitivity_map_override: Optional explicit positive layer-priority
-            scores. When supplied, skips cached/measured sensitivity and the
-            sensitivity proxy path. Missing layers receive score zero. This
-            does not skip oQe imatrix calibration when enhanced is True.
-        stream_calibration: Collect the oQe imatrix by streaming one decoder
-            layer at a time from the source checkpoint instead of loading a
-            whole model. Calibrates the real weights with a single layer
-            resident, so it needs no RAM-safe proxy. Sensitivity measurement
-            streams too: fused into the same sweep when the imatrix is
-            freshly collected (one weight load serves both passes), or as a
-            standalone streamed pass on an imatrix cache hit. An existing
-            oq_sensitivity_map.json or an explicit sensitivity_model_path
-            still wins over both. None (default) auto-enables streaming when
-            the source exceeds the RAM budget. The streamed sourcer supports
-            the MiniMax-M3 (minimax_m3_vl) and Qwen4-Exp (qwen4_exp) layouts,
-            so the auto rule stays on the RAM-safe proxy for every other
-            model_type, and an explicit stream_calibration=True on an
-            unsupported layout raises a ValueError up front instead of
-            failing deep in the sourcer. Only consulted when enhanced is True.
-            Inkling 2 never builds a proxy: its packed source is calibrated
-            resident and needs that much live memory, and the DSpark draft
-            is copied with the config's mtp_config whatever preserve_mtp says.
-        preserve_ngram_table: Write the qwen4_exp N-gram PLE table
-            (``ple_embedding.ngram_embedding`` shard tensors) unquantized, in
-            the checkpoint dtype, instead of at the selected oQ level. The
-            table can then be quantized separately (its measured
-            sensitivity is far below the core's), and a passthrough leaves
-            no per-layer quantization entry so loaders treat the shards as
-            plain weights. DeepSeek V4.1 keeps its Engram tables in the
-            official FP8 storage instead of 4-bit affine. No effect on other
-            model types.
-        hadamard: Build oQh: the decoder linears become rotated uniform codes
-            with one scale per row (see omlx/oqh/format.py), quantized against
-            their input Gram. The bytes the affine plan gives them buy the
-            widths (see oqh.targets.reinvest), so the size stays the same.
-            Implies the oQe calibration. It needs the original weights, so a
-            source that only a proxy can calibrate is refused.
-    """
+    quant_format: Any = None,
+) -> _OQRun:
+    """quantize_oq_streaming's checks and its source's config, before a
+    weight is read: the arguments, the quant format and its record, the
+    families refused, the oQh targets."""
     if oq_level not in OQ_LEVELS:
         raise ValueError(
             f"Invalid oQ level {oq_level}. Must be one of {sorted(OQ_LEVELS)}"
@@ -7500,11 +8181,102 @@ def quantize_oq_streaming(
     target_dtype = mx.bfloat16 if dtype == "bfloat16" else mx.float16
     if hadamard:
         enhanced = True
+    if hadamard and quant_format is not None:
+        raise ValueError(
+            "oQh's hadamard and a quant format are different writers: pass one"
+        )
+    quant_fmt = None
+    if quant_format is not None:
+        from . import formats
 
+        given = isinstance(quant_format, formats.QuantFormat)
+        mode = quant_format.mode if given else quant_format
+        if not enhanced:
+            raise ValueError(
+                f"quant format {mode!r} encodes with oQe's importance: "
+                "pass enhanced=True"
+            )
+        if formats._mlx_runs(mode):
+            # Its checkpoint would record a format of a mode MLX's layers
+            # take, which a load refuses: MLX's modes are written as MLX's.
+            raise ValueError(
+                f"quant format {mode!r} is one of MLX's own modes: oQ "
+                "writes it without a quant format"
+            )
+        quant_fmt = formats.get(mode)
+        if quant_fmt is None:
+            raise ValueError(
+                f"no quant format is registered for mode {mode!r}: "
+                "install its plugin"
+            )
+        if given:
+            # A plugin's object, configured (a fitted table): of the class
+            # whose accept() reads the record back at load.
+            if type(quant_format) is not type(quant_fmt):
+                raise ValueError(
+                    f"quant format {mode!r} is registered as "
+                    f"{type(quant_fmt).__name__}, not {type(quant_format).__name__}: "
+                    "pass an object of the registered class"
+                )
+            if (
+                quant_format.tensors,
+                quant_format.shared_tensors,
+                quant_format.codes_name,
+                quant_format.contract,
+            ) != (
+                quant_fmt.tensors,
+                quant_fmt.shared_tensors,
+                quant_fmt.codes_name,
+                quant_fmt.contract,
+            ):
+                raise ValueError(
+                    f"quant format {mode!r} is configured with tensors "
+                    f"{quant_format.tensors}, shared "
+                    f"{quant_format.shared_tensors} and codes "
+                    f"{quant_format.codes_name!r} at contract "
+                    f"{quant_format.contract}, registered with "
+                    f"{quant_fmt.tensors}, shared {quant_fmt.shared_tensors} "
+                    f"and codes {quant_fmt.codes_name!r} at "
+                    f"{quant_fmt.contract}: "
+                    "the checkpoint would not load; report it to the plugin"
+                )
+            registered, quant_fmt = quant_fmt, quant_format
+        else:
+            registered = quant_fmt
+        quant_record = quant_fmt.record()
+        try:
+            # What config.json stores: strict JSON, in UTF-8.
+            text = json.dumps(quant_record, allow_nan=False, ensure_ascii=False)
+            kept = json.loads(text.encode("utf-8"))
+        except (TypeError, ValueError):
+            kept = None
+        if not isinstance(quant_record, dict) or kept != quant_record:
+            raise ValueError(
+                f"quant format {mode!r} gives the record {quant_record!r}, "
+                "not a dict that JSON keeps as it is: report it to the plugin"
+            )
+        # The checked copy: a record the format changes later is not stored.
+        quant_record = kept
+        # What lays the checkpoint's matrices out when it loads: the
+        # registered format says whether it lays one out, the object its
+        # accept() returns for this record lays it out.
+        reader = _format_reader(registered, copy.deepcopy(quant_record))
+
+    if imatrix_cache_path and Path(imatrix_cache_path).is_dir():
+        raise ValueError(
+            f"imatrix_cache_path {imatrix_cache_path} is a folder: name the "
+            "cache's file"
+        )
     source = Path(model_path)
     output = Path(output_path)
     if output.exists():
         raise ValueError(f"Output directory already exists: {output_path}")
+    final_output = None
+    if quant_fmt is not None:
+        # Written beside its place, where no scan serves it, until verified.
+        final_output, output = output, output.with_name(output.name + UNVERIFIED_SUFFIX)
+        if output.exists():
+            raise ValueError(f"Output directory already exists: {output}")
 
     _progress_last_log = {"time": 0.0, "pct": -100.0, "detail": ""}
 
@@ -7530,17 +8302,19 @@ def quantize_oq_streaming(
     config_path = source / "config.json"
     with open(config_path) as f:
         config = json.load(f)
-    normalized_model_type = str(config.get("model_type", "")).lower().replace(
-        "-", "_"
-    )
-    if inkling2_layout.is_inkling2(config):
-        # The model class is needed before any calibration load registers it.
-        apply_inkling2_patch()
+    normalized_model_type = str(config.get("model_type", "")).lower().replace("-", "_")
     mimo_multimodal = (
         normalized_model_type in {"mimo_v2", "mimo_v2_flash"}
         and _has_vision_subconfig(config)
         and not text_only
     )
+    own_writer = normalized_model_type in ("deepseek_v41", "muse_spark")
+    if quant_fmt is not None and own_writer:
+        raise ValueError(
+            f"oQ writes a {config.get('model_type')} checkpoint through a writer "
+            "of its own, which takes no quant format; write it without a quant "
+            "format"
+        )
     if hadamard and not oqh_targets.supports(config):
         raise ValueError(
             f"oQh does not support model_type {config.get('model_type')!r}"
@@ -7551,31 +8325,81 @@ def quantize_oq_streaming(
             f"oQh for model_type {config.get('model_type')!r} takes levels "
             f"below oQ{oqh_cap:g}"
         )
-    if normalized_model_type == "deepseek_v41":
-        from .patches.deepseek_v41.oq import quantize as quantize_v41
+    if quant_fmt is not None:
+        refused = _unverified_family(config)
+        if refused is not None:
+            fix = (
+                "name its model type in its config"
+                if refused[0] == "untyped"
+                else "have the family verified"
+            )
+            raise FormatRefusedError(
+                f"oQ writes no {refused[0]} checkpoint in it: {refused[1]}; write "
+                f"it without a quant format, or {fix}",
+                mode=quant_fmt.mode,
+            )
+        # Some checkpoints declare the native reader as their model type;
+        # others declare its ordinary backbone and ship the decision head.
+        native = normalized_model_type
+        if native not in {
+            "mimo_v2",
+            "mimo_v2_flash",
+            "clef",
+            "d1",
+            "d3",
+            "openjev",
+            "ernie5_5_moe",
+        }:
+            normalized = {**config, "model_type": normalized_model_type}
+            native = decision_kind(source, normalized, use_name_hint=False)
+            if native is None:
+                route = detect_model_type(source)
+                if route in {
+                    "embedding",
+                    "reranker",
+                    "audio_stt",
+                    "audio_tts",
+                    "audio_sts",
+                }:
+                    native = route
+        if native:
+            raise FormatRefusedError(
+                f"oQ writes no {native} checkpoint in a quant format: its native "
+                "reader cannot load format layers; write it without a quant format",
+                mode=quant_fmt.mode,
+            )
+    if inkling2_layout.is_inkling2(config):
+        # The model class is needed before any calibration load registers it.
+        apply_inkling2_patch()
+    return _OQRun(locals())
 
-        return quantize_v41(
-            source,
-            output,
-            oq_level=oq_level,
-            enhanced=enhanced,
-            group_size=group_size,
-            sensitivity_model_path=sensitivity_model_path,
-            sensitivity_map_override=sensitivity_map_override,
-            imatrix_cache_path=imatrix_cache_path,
-            imatrix_reuse_cache=imatrix_reuse_cache,
-            imatrix_strict=imatrix_strict,
-            imatrix_num_samples=imatrix_num_samples,
-            imatrix_seq_length=imatrix_seq_length,
-            preserve_mtp=preserve_mtp,
-            target_bpw=target_bpw,
-            hard_cap_bpw=hard_cap_bpw,
-            text_only=text_only,
-            dtype=dtype,
-            progress_callback=progress_callback,
-            preserve_ngram_table=preserve_ngram_table,
-            hadamard=hadamard,
-        )
+
+def _calibrate_oq_run(run: _OQRun) -> None:
+    """The source's weights indexed and oQe's calibration (the imatrix,
+    collected or read from its cache)."""
+    cb = run.get("cb")
+    config = run.get("config")
+    dtype = run.get("dtype")
+    enhanced = run.get("enhanced")
+    group_size = run.get("group_size")
+    hadamard = run.get("hadamard")
+    imatrix_cache_path = run.get("imatrix_cache_path")
+    imatrix_num_samples = run.get("imatrix_num_samples")
+    imatrix_reuse_cache = run.get("imatrix_reuse_cache")
+    imatrix_seq_length = run.get("imatrix_seq_length")
+    imatrix_strict = run.get("imatrix_strict")
+    mimo_multimodal = run.get("mimo_multimodal")
+    model_path = run.get("model_path")
+    normalized_model_type = run.get("normalized_model_type")
+    oq_level = run.get("oq_level")
+    output = run.get("output")
+    preserve_mtp = run.get("preserve_mtp")
+    sensitivity_map_override = run.get("sensitivity_map_override")
+    sensitivity_model_path = run.get("sensitivity_model_path")
+    source = run.get("source")
+    stream_calibration = run.get("stream_calibration")
+    text_only = run.get("text_only")
+    trust_remote_code = run.get("trust_remote_code")
     if (
         normalized_model_type in MLX_LM_TEXT_ONLY_MODEL_TYPES
         and _has_vision_subconfig(config)
@@ -7611,6 +8435,8 @@ def quantize_oq_streaming(
     capture_skip = _muse_spark_passthrough_capture_skip(config, oq_level, group_size)
     if capture_skip:
         config["_oq_imatrix_capture_skip"] = capture_skip
+    if not text_only:
+        _optiq_vision_sidecar(source)
 
     output.mkdir(parents=True, exist_ok=True)
 
@@ -7727,6 +8553,7 @@ def quantize_oq_streaming(
                 working_dir=str(output.parent),
                 trust_remote_code=trust_remote_code,
                 preserve_mtp=preserve_mtp,
+                text_only=text_only,
             )
             proxy_bytes = _checkpoint_storage_bytes(candidate.glob("*.safetensors"))
             proxy_resident_bytes = _calibration_resident_checkpoint_bytes(
@@ -7769,6 +8596,7 @@ def quantize_oq_streaming(
     stream_imatrix = False
     streamed_sensitivity_map: dict | None = None
     if enhanced:
+        requested_imatrix_cache = imatrix_cache_path
         if imatrix_num_samples < 1:
             raise ValueError("imatrix_num_samples must be >= 1")
         if imatrix_seq_length < 1:
@@ -7870,18 +8698,86 @@ def quantize_oq_streaming(
             "mismatched": [],
             "zero_count_experts": 0,
         }
+    run.update((k, v) for k, v in locals().items() if k != "run")
 
-    if static_sensitivity_map is not None:
-        sensitivity_map = static_sensitivity_map
-        logger.info(
-            "oQ%s: static sensitivity override applied to layers %s",
-            f"{oq_level:g}",
-            ",".join(str(idx) for idx in sensitivity_map),
-        )
-    elif sensitivity_map_path.exists():
-        sensitivity_map = json.loads(sensitivity_map_path.read_text(encoding="utf-8"))
-        logger.info(f"{sensitivity_map_path} found, skipping measuring.")
-    else:
+
+def _fitted_sensitivity(run: _OQRun, measure: Callable[[], dict]) -> dict:
+    """Use one measured priority map for a fit and the corresponding write.
+
+    Live capacity can select a different measurement route between the two.
+    The first measurement for this source, level and calibration policy
+    determines their widths. Their requested bit budgets still apply afresh.
+    """
+    import fcntl
+
+    from .settings import resolve_default_base_path
+
+    cache = run["requested_imatrix_cache"]
+    parent = Path(cache).parent if cache else resolve_default_base_path() / "cache"
+    directory = parent / ".oqe-sensitivity"
+    metadata = run["imatrix_data"].metadata
+    signature = {
+        "version": 1,
+        "source_path": str(run["source"].resolve()),
+        "source": metadata["source_hash"],
+        "corpus": metadata["calib_data_hash"],
+        "level": float(run["oq_level"]),
+        "dtype": run["dtype"],
+        "preserve_mtp": run["preserve_mtp"],
+        "stream": run["stream_calibration"],
+        "auto_proxy": run["auto_proxy_sensitivity"],
+        "trust_remote_code": run["trust_remote_code"],
+        "samples": run["imatrix_num_samples"],
+        "length": run["imatrix_seq_length"],
+    }
+    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{key}.json"
+    # Lock a stable inode. A failed measurement leaves the next caller free
+    # to retry; a concurrent writer cannot replace the fit's winning map.
+    with (directory / f"{key}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.is_file():
+            return json.loads(path.read_text())
+        scores = measure()
+        if scores:
+            _atomic_write_json(path, scores)
+        return scores
+
+
+def _plan_oq_run(run: _OQRun) -> None:
+    """The sensitivity of each layer, the plan of bits, and with a quant
+    format the class of the module that holds each matrix in the model the
+    checkpoint loads as."""
+    _calibration_budget = run.get("_calibration_budget")
+    _calibration_bytes = run.get("_calibration_bytes")
+    _cleanup_ram_safe_proxy = run.get("_cleanup_ram_safe_proxy")
+    _ensure_ram_safe_proxy = run.get("_ensure_ram_safe_proxy")
+    _model_requires_proxy = run.get("_model_requires_proxy")
+    all_weights = run.get("all_weights")
+    auto_proxy_sensitivity = run.get("auto_proxy_sensitivity")
+    cb = run.get("cb")
+    config = run.get("config")
+    dtype = run.get("dtype")
+    enhanced = run.get("enhanced")
+    group_size = run.get("group_size")
+    hadamard = run.get("hadamard")
+    hard_cap_bpw = run.get("hard_cap_bpw")
+    model_path = run.get("model_path")
+    oq_level = run.get("oq_level")
+    preserve_mtp = run.get("preserve_mtp")
+    quant_fmt = run.get("quant_fmt")
+    sensitivity_map_path = run.get("sensitivity_map_path")
+    sensitivity_model_path = run.get("sensitivity_model_path")
+    source = run.get("source")
+    static_sensitivity_map = run.get("static_sensitivity_map")
+    stream_imatrix = run.get("stream_imatrix")
+    streamed_sensitivity_map = run.get("streamed_sensitivity_map")
+    target_bpw = run.get("target_bpw")
+    text_only = run.get("text_only")
+    trust_remote_code = run.get("trust_remote_code")
+
+    def measure():
         # --- Sensitivity measurement (before sanitize-plan discovery) ---------
         # Must run before _build_model_sanitizer + _discover_sanitize_plan,
         # because the discovery pass feeds _TrackedTensor proxies through
@@ -7959,6 +8855,8 @@ def quantize_oq_streaming(
                     seq_length=256,
                     trust_remote_code=trust_remote_code,
                 )
+            except (FormatRefusedError, LoadHookError):
+                raise
             except Exception as e:
                 raise RuntimeError(
                     f"oQ{oq_level:g}: auto-proxy sensitivity failed ({e}). "
@@ -7988,31 +8886,44 @@ def quantize_oq_streaming(
                 seq_length=256,
                 trust_remote_code=trust_remote_code,
             )
+        return sensitivity_map
 
-    # Single enforcement point. Inner measurement helpers may return {} on
-    # load / calibration / layer-discovery failure; treat that as a hard
-    # error here so the rest of quantize_oq_streaming never runs without a
-    # data-driven sensitivity map.
-    if not sensitivity_map:
+    try:
+        if static_sensitivity_map is not None:
+            sensitivity_map = static_sensitivity_map
+            logger.info(
+                "oQ%s: static sensitivity override applied to layers %s",
+                f"{oq_level:g}",
+                ",".join(str(idx) for idx in sensitivity_map),
+            )
+        elif sensitivity_map_path.exists():
+            sensitivity_map = json.loads(
+                sensitivity_map_path.read_text(encoding="utf-8")
+            )
+            logger.info(f"{sensitivity_map_path} found, skipping measuring.")
+        elif quant_fmt is not None and not sensitivity_model_path:
+            sensitivity_map = _fitted_sensitivity(run, measure)
+        else:
+            sensitivity_map = measure()
+        # Single enforcement point. Inner measurement helpers may return {} on
+        # load / calibration / layer-discovery failure; treat that as a hard
+        # error here so the rest of quantize_oq_streaming never runs without a
+        # data-driven sensitivity map.
+        if not sensitivity_map:
+            raise RuntimeError(
+                f"oQ{oq_level:g}: sensitivity measurement produced no scores. "
+                "Check the preceding log lines for the root cause (model load, "
+                "calibration data, or layer discovery), and either fix it or "
+                "pass an explicit sensitivity_model_path."
+            )
+    finally:
         _cleanup_ram_safe_proxy()
-        raise RuntimeError(
-            f"oQ{oq_level:g}: sensitivity measurement produced no scores. "
-            "Check the preceding log lines for the root cause (model load, "
-            "calibration data, or layer discovery), and either fix it or "
-            "pass an explicit sensitivity_model_path."
-        )
-
-    # Calibration passes are done — drop the RAM-safe proxy (built when the
-    # source exceeds live calibration capacity; a cached sensitivity map plus
-    # an imatrix cache hit means it was never built at all).
-    _cleanup_ram_safe_proxy()
-
+    del measure
     cb(
         "loading",
         19.0 if enhanced else 15.0,
         "Preparing quantization plan",
     )
-
     # --- Sanitize-plan discovery ------------------------------------------
     if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         # The write path may reach here without any collection having run
@@ -8078,11 +8989,9 @@ def quantize_oq_streaming(
                 )
             except Exception as e2:
                 logger.warning(f"Sanitize failed ({e2}), using original names")
-
     config["_oq_non_quantizable"] = _build_non_quantizable_set(config)
     config["_oq_sensitivity_map"] = {str(k): v for k, v in sensitivity_map.items()}
     logger.info(f"oQ{oq_level:g}: sensitivity applied ({len(sensitivity_map)} layers)")
-
     named_shapes = _collect_named_weight_shapes_from_weights(all_weights)
     if text_only:
         named_shapes = {
@@ -8146,6 +9055,7 @@ def quantize_oq_streaming(
 
     # oQh widths of the decoder linears, from the bytes the affine plan gives them.
     oqh_plan: dict[str, int] = {}
+    oqh_group = None
     if hadamard:
         oqh_plan = _plan_oqh_bits(
             _budgeted_shapes(named_shapes, config),
@@ -8161,16 +9071,289 @@ def quantize_oq_streaming(
         )
 
     cb("loading", 20.0, "Starting tensor quantization")
-
-    tensor_names = list(all_weights.keys())
-    out_shard_data = {}
-    out_shard_idx = 0
-    weight_map = {}
     base_bits = _base_bits_for_level(oq_level)
     base_mode = _mode_for_bits(base_bits)
     base_gs = _gs_for_mode(base_bits, group_size)
     quantization_config = {"group_size": base_gs, "bits": base_bits, "mode": base_mode}
+    if quant_fmt is not None:
+        # The module that holds each matrix in the model the checkpoint loads
+        # as, built from the config the run writes, with each of this run's
+        # changes to the source's: the imatrix cache keeps none, so it serves
+        # every run.
+        written = _written_layout(
+            config,
+            source,
+            text_only=text_only,
+            preserve_mtp=preserve_mtp,
+            dtype=dtype,
+            quantization=quantization_config,
+        )
+        module_classes = _module_classes(
+            model_path,
+            written,
+            trust_remote_code=trust_remote_code,
+        )
+    run.update((k, v) for k, v in locals().items() if k != "run")
+
+
+def _source_reference(run: _OQRun, *, verify_dir: Path | None = None) -> Path:
+    """The file of the source's reference (oq_verify), kept beside the
+    run's calibration cache: made once per source and prompt. A writer's
+    verification pair is named apart from the collector's, which rewrites
+    the default pair when a calibration runs beside it."""
+    from .oq_verify import source_reference
+
+    source = Path(run.get("model_path"))
+    return source_reference(
+        run.get("model_path"),
+        run.get("config"),
+        # A run with a format is oQe's, so it has its cache.
+        Path(run.get("imatrix_cache_path")).parent,
+        trust_remote_code=run.get("trust_remote_code"),
+        verify_dir=verify_dir,
+        name=f"{source.name}.verify" if verify_dir is not None else None,
+    )
+
+
+def quantize_oq_streaming(
+    model_path: str,
+    output_path: str | Path,
+    oq_level: int,
+    group_size: int = 64,
+    progress_callback: Callable[[str, float], None] | None = None,
+    text_only: bool = False,
+    target_bpw: float | None = None,
+    hard_cap_bpw: float | None = None,
+    sensitivity_model_path: str = "",
+    dtype: str = "bfloat16",
+    preserve_mtp: bool = False,
+    auto_proxy_sensitivity: bool = True,
+    trust_remote_code: bool = False,
+    enhanced: bool = False,
+    imatrix_cache_path: str = "",
+    imatrix_reuse_cache: bool = True,
+    imatrix_strict: bool = False,
+    imatrix_num_samples: int = 128,
+    imatrix_seq_length: int = 512,
+    sensitivity_map_override: dict[int | str, float] | None = None,
+    stream_calibration: bool | None = None,
+    preserve_ngram_table: bool = False,
+    quant_format: Any = None,
+    hadamard: bool = False,
+) -> None:
+    """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
+
+    Reads tensors one at a time from safetensors, quantizes with the universal
+    predicate, and writes output shards. Never loads the full model.
+
+    Args:
+        model_path: Path to source model directory.
+        output_path: Path for output (must not exist).
+        oq_level: Quantization level from OQ_LEVELS.
+        group_size: Default quantization group size.
+        progress_callback: Optional fn(phase_name, progress_pct) for updates.
+        text_only: Skip vision encoder weights for VLM models.
+        dtype: Target fp dtype for non-quantized weights and quant scales/biases.
+            Must be "bfloat16" (default) or "float16". float16 yields ~20%
+            faster prefill on M1/M2 Apple Silicon (native fp16 support), but
+            is unsupported for DeepSeek V4.
+        preserve_mtp: Keep mtp.* tensors and config fields in the output so
+            supported models retain Lightning MTP after quantization, including
+            V4.1 DSpark draft stages used by server verification. Stashes mtp.*
+            keys around the model.sanitize() call (which would otherwise
+            strip them) and re-merges. When False (default), mtp.* tensors
+            are stripped *and* the output config's mtp_num_hidden_layers /
+            num_nextn_predict_layers are normalized to 0 to keep the
+            quantized model self-consistent.
+        auto_proxy_sensitivity: When True (default) and the source checkpoint
+            exceeds 75% of live system/Metal calibration capacity,
+            automatically build a temporary uniform 4-bit proxy on disk and
+            run sensitivity measurement on it,
+            preserving oQ's data-driven mixed-precision allocation. When
+            False, the quantization aborts on RAM-exceeding models with a
+            RuntimeError so callers always get a real sensitivity-driven
+            output. Ignored if sensitivity_model_path is set explicitly.
+        trust_remote_code: Forwarded to mlx-lm/mlx-vlm model loads when a
+            checkpoint requires custom model code.
+        enhanced: Enable oQe imatrix-weighted quantization. When False, the
+            existing oQ streaming path is unchanged.
+        imatrix_cache_path: oQe native imatrix cache path. Required when
+            enhanced is True; the admin manager supplies an automatic path.
+        imatrix_reuse_cache: Reuse a compatible imatrix cache if present.
+        imatrix_strict: Fail on missing or mismatched imatrix entries instead
+            of falling back to standard oQ quantization for those tensors.
+        imatrix_num_samples: Calibration sample count for imatrix collection.
+        imatrix_seq_length: Calibration sequence length for imatrix collection.
+        sensitivity_map_override: Optional explicit positive layer-priority
+            scores. When supplied, skips cached/measured sensitivity and the
+            sensitivity proxy path. Missing layers receive score zero. This
+            does not skip oQe imatrix calibration when enhanced is True.
+        stream_calibration: Collect the oQe imatrix by streaming one decoder
+            layer at a time from the source checkpoint instead of loading a
+            whole model. Calibrates the real weights with a single layer
+            resident, so it needs no RAM-safe proxy. Sensitivity measurement
+            streams too: fused into the same sweep when the imatrix is
+            freshly collected (one weight load serves both passes), or as a
+            standalone streamed pass on an imatrix cache hit. An existing
+            oq_sensitivity_map.json or an explicit sensitivity_model_path
+            still wins over both. None (default) auto-enables streaming when
+            the source exceeds the RAM budget. The streamed sourcer supports
+            the MiniMax-M3 (minimax_m3_vl) and Qwen4-Exp (qwen4_exp) layouts,
+            so the auto rule stays on the RAM-safe proxy for every other
+            model_type, and an explicit stream_calibration=True on an
+            unsupported layout raises a ValueError up front instead of
+            failing deep in the sourcer. Only consulted when enhanced is True.
+            Inkling 2 never builds a proxy: its packed source is calibrated
+            resident and needs that much live memory, and the DSpark draft
+            is copied with the config's mtp_config whatever preserve_mtp says.
+        preserve_ngram_table: Write the qwen4_exp N-gram PLE table
+            (``ple_embedding.ngram_embedding`` shard tensors) unquantized, in
+            the checkpoint dtype, instead of at the selected oQ level. The
+            table can then be quantized separately (its measured
+            sensitivity is far below the core's), and a passthrough leaves
+            no per-layer quantization entry so loaders treat the shards as
+            plain weights. DeepSeek V4.1 keeps its Engram tables in the
+            official FP8 storage instead of 4-bit affine. No effect on other
+            model types.
+        quant_format: The mode of a registered quant format, or an object
+            of the class registered for its mode, configured by a plugin
+            (docs/quant-formats.md). Each matrix that oQe has an importance
+            for is offered to the format, at the bits and group size oQ
+            gives it, and is written as the format's tensors under the
+            format's mode. What the format leaves, and every other tensor,
+            is written as without it. Requires enhanced. The oQe code
+            refinement (#5292) runs on the format's layers too when the
+            format overrides refine and can_refine admits their geometry;
+            the build's oq_imatrix_report.json reports the refined, kept and
+            skipped format layers in refine.format_layers. A format with the
+            default refine keeps the format's encoding.
+        hadamard: Build oQh: the decoder linears become rotated uniform codes
+            with one scale per row (see omlx/oqh/format.py), quantized against
+            their input Gram. The bytes the affine plan gives them buy the
+            widths (see oqh.targets.reinvest), so the size stays the same.
+            Implies the oQe calibration. It needs the original weights, so a
+            source that only a proxy can calibrate is refused. oQh is a writer
+            of its own: it refuses a quant_format.
+    """
+
+    run = _open_oq_run(**locals())
+    reader = run.get("reader")
+
+    def probe_encoded(tensor_name, shape, bits, group, encoded):
+        # Only this write, after _open_oq_run's family and native admission,
+        # may issue a token. Its reader is the one that accepted the record.
+        from .formats.linear import _PENDING_WRITE, FormatLinear, FormatSwitchLinear
+
+        layer_type = FormatSwitchLinear if len(shape) == 3 else FormatLinear
+        n, k = shape[-2:]
+        # MLX arrays support writable buffers as well as indexed assignment.
+        # Give the reader its own bytes, after the source and join runs are gone.
+        tensors = {name: mx.array(array) for name, array in encoded.items()}
+        token = object()
+        _PENDING_WRITE.construction = (
+            token,
+            layer_type,
+            reader,
+            bits,
+            group,
+            k,
+            tensors,
+        )
+        try:
+            layer = layer_type(reader, bits, group, k, tensors, _write_permit=token)
+        finally:
+            # Revoke even if an exception preceded constructor entry.
+            _PENDING_WRITE.construction = None
+        _probe_faces(layer, tensor_name, k, n)
+
+    dtype = run.get("dtype")
+    enhanced = run.get("enhanced")
+    group_size = run.get("group_size")
+    hard_cap_bpw = run.get("hard_cap_bpw")
+    imatrix_cache_path = run.get("imatrix_cache_path")
+    imatrix_num_samples = run.get("imatrix_num_samples")
+    imatrix_reuse_cache = run.get("imatrix_reuse_cache")
+    imatrix_seq_length = run.get("imatrix_seq_length")
+    imatrix_strict = run.get("imatrix_strict")
+    normalized_model_type = run.get("normalized_model_type")
+    oq_level = run.get("oq_level")
+    output = run.get("output")
+    preserve_mtp = run.get("preserve_mtp")
+    preserve_ngram_table = run.get("preserve_ngram_table")
+    progress_callback = run.get("progress_callback")
+    sensitivity_map_override = run.get("sensitivity_map_override")
+    sensitivity_model_path = run.get("sensitivity_model_path")
+    source = run.get("source")
+    target_bpw = run.get("target_bpw")
+    text_only = run.get("text_only")
+    if normalized_model_type == "deepseek_v41":
+        from .patches.deepseek_v41.oq import quantize as quantize_v41
+
+        return quantize_v41(
+            source,
+            output,
+            oq_level=oq_level,
+            enhanced=enhanced,
+            group_size=group_size,
+            sensitivity_model_path=sensitivity_model_path,
+            sensitivity_map_override=sensitivity_map_override,
+            imatrix_cache_path=imatrix_cache_path,
+            imatrix_reuse_cache=imatrix_reuse_cache,
+            imatrix_strict=imatrix_strict,
+            imatrix_num_samples=imatrix_num_samples,
+            imatrix_seq_length=imatrix_seq_length,
+            preserve_mtp=preserve_mtp,
+            target_bpw=target_bpw,
+            hard_cap_bpw=hard_cap_bpw,
+            text_only=text_only,
+            dtype=dtype,
+            progress_callback=progress_callback,
+            preserve_ngram_table=preserve_ngram_table,
+            hadamard=run.get("hadamard"),
+        )
+    _calibrate_oq_run(run)
+    if run.get("quant_fmt") is not None:
+        # Pin the source's reference before another job can replace the cache.
+        _source_reference(run, verify_dir=run["output"] / "verify")
+    _plan_oq_run(run)
+    # The writer's alone: its del below lets the source's index go.
+    all_weights = run.pop("all_weights")
+    _model_requires_proxy = run.get("_model_requires_proxy")
+    base_bits = run.get("base_bits")
+    cast_predicate = run.get("cast_predicate")
+    cb = run.get("cb")
+    config = run.get("config")
+    dtype = run.get("dtype")
+    formats = run.get("formats")
+    group_size = run.get("group_size")
+    hadamard = run.get("hadamard")
+    imatrix_report = run.get("imatrix_report")
+    mimo_multimodal = run.get("mimo_multimodal")
+    oq_level = run.get("oq_level")
+    oqh_group = run.get("oqh_group")
+    oqh_plan = run.get("oqh_plan")
+    output = run.get("output")
+    output_path = run.get("output_path")
+    final_output = run.get("final_output")
+    preserve_mtp = run.get("preserve_mtp")
+    preserve_ngram_table = run.get("preserve_ngram_table")
+    quant_fmt = run.get("quant_fmt")
+    quant_record = run.get("quant_record")
+    quantization_config = run.get("quantization_config")
+    source = run.get("source")
+    stream_imatrix = run.get("stream_imatrix")
+    target_dtype = run.get("target_dtype")
+    text_only = run.get("text_only")
+    trust_remote_code = run.get("trust_remote_code")
+    tensor_names = list(all_weights.keys())
+    out_shard_data = {}
+    out_shard_idx = 0
+    weight_map = {}
     per_layer_config = {}
+    format_layers = 0
+    format_bases = []  # the layers written in the quant format
+    unloaded = []  # the classes of matrices no format's layer loads for
+    unwalked = []  # matrices no module of the model it loads as holds
     start_time = _time.monotonic()
     last_quant_display_pct = -1
     last_quant_emit_time = 0.0
@@ -8178,9 +9361,7 @@ def quantize_oq_streaming(
     total_bytes = _progress_total_bytes(all_weights, source)
     processed_bytes = 0
 
-    folded_scales = _muse_spark_folded_scales(
-        all_weights, config, oq_level, group_size
-    )
+    folded_scales = _muse_spark_folded_scales(all_weights, config, oq_level, group_size)
     pending_scales = {}
     consumed_scales = set()
     upstream_writer = None
@@ -8205,42 +9386,21 @@ def quantize_oq_streaming(
         # Pre-quantized source tensor at or below the target precision:
         # emit the packed mxfp4/mxfp8 form unchanged (no dequant-requant).
         handled_packed = False
-        if (
-            hasattr(all_weights, "pop_packed")
-            and not (
-                text_only
-                and (_is_vision_tensor(tensor_name) or _is_audio_tensor(tensor_name))
-            )
-            and not (not preserve_mtp and _is_mtp_tensor(tensor_name))
-        ):
-            src_info = all_weights.source_quant_info(tensor_name)
-            if (
-                src_info is not None
-                and tensor_name.removesuffix(".weight") not in oqh_plan
-                and _should_quantize_tensor(
-                    tensor_name, all_weights.plan_shape(tensor_name)
-                )
-                and not (
-                    preserve_ngram_table
-                    and _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)
-                )
-            ):
-                bits, gs, qmode = _get_predicate_bits(
-                    tensor_name, config, oq_level, group_size
-                )
-                if bits is not None and bits >= src_info["bits"]:
-                    qw, scales = all_weights.pop_packed(tensor_name)
-                    tensor_bytes = qw.nbytes + scales.nbytes
-                    base = tensor_name[: -len(".weight")]
-                    out_shard_data[f"{base}.weight"] = qw
-                    out_shard_data[f"{base}.scales"] = scales
-                    per_layer_config[base] = {
-                        "bits": src_info["bits"],
-                        "group_size": src_info["group_size"],
-                        "mode": src_info["mode"],
-                    }
-                    del qw, scales
-                    handled_packed = True
+        encoded = None
+        src_info = _kept_packed(run, all_weights, tensor_name)
+        if src_info is not None:
+            qw, scales = all_weights.pop_packed(tensor_name)
+            tensor_bytes = qw.nbytes + scales.nbytes
+            base = tensor_name[: -len(".weight")]
+            out_shard_data[f"{base}.weight"] = qw
+            out_shard_data[f"{base}.scales"] = scales
+            per_layer_config[base] = {
+                "bits": src_info["bits"],
+                "group_size": src_info["group_size"],
+                "mode": src_info["mode"],
+            }
+            del qw, scales
+            handled_packed = True
 
         if not handled_packed:
             w_mx = all_weights.pop(tensor_name)
@@ -8259,53 +9419,64 @@ def quantize_oq_streaming(
             tensor_bytes = w_mx.nbytes
             shape = w_mx.shape
 
-            if text_only and (
-                _is_vision_tensor(tensor_name) or _is_audio_tensor(tensor_name)
-            ):
+            if _dropped(run, tensor_name):
+                # A text-only run's vision and audio tensors; MTP tensors when
+                # the caller asked not to preserve them (_normalize_mtp_in_config
+                # zeroes mtp_num_hidden_layers in the output config).
                 del w_mx
                 processed_bytes += tensor_bytes
                 continue
 
-            if not preserve_mtp and _is_mtp_tensor(tensor_name):
-                # Strip MTP tensors when the caller asked not to preserve them.
-                # _normalize_mtp_in_config will zero mtp_num_hidden_layers in
-                # the output config so the result stays self-consistent.
-                del w_mx
-                processed_bytes += tensor_bytes
-                continue
-
-            if _should_quantize_tensor(tensor_name, shape) and not (
-                preserve_ngram_table
-                and _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)
-            ):
-                bits, gs, qmode = _get_predicate_bits(
-                    tensor_name, config, oq_level, group_size
-                )
-
-                if tensor_name.removesuffix(".weight") in oqh_plan:
+            quantized = _quantized_at(run, tensor_name, shape)
+            if quantized is not None:
+                bits, gs, qmode = quantized
+                if _oqh_target(run, tensor_name):
                     # Written by the oQh pass from the original weights.
                     del w_mx
                     processed_bytes += tensor_bytes
                     continue
-                if bits is not None and len(shape) >= 2 and shape[-1] % gs == 0:
-                    # Cast to target dtype before quantize: scales/biases inherit
-                    # the input dtype, which drives inference speed on Apple
-                    # Silicon (M1/M2 prefer float16, M3/M4 handle both).
+                offer = _format_offer(run, tensor_name, shape, bits, gs, qmode)
+                grouped, importance, looked_up, base = offer[:4]
+                if offer.offered:
+                    encoded = _encode_in_format(
+                        quant_fmt,
+                        tensor_name,
+                        w_mx,
+                        importance,
+                        bits,
+                        gs,
+                        reader,
+                        config=run.get("config"),
+                    )
+                elif offer.unwalked:
+                    unwalked.append(base)
+                elif offer.unloaded is not None:
+                    unloaded.append(offer.unloaded)
+                if encoded is not None:
+                    if not grouped:
+                        imatrix_report["applied"] += looked_up["applied"]
+                        imatrix_report["zero_count_experts"] += looked_up[
+                            "zero_count_experts"
+                        ]
+                    for name, tensor in encoded.items():
+                        out_shard_data[f"{base}.{name}"] = tensor
+                    per_layer_config[base] = {
+                        "bits": bits,
+                        "group_size": gs,
+                        "mode": quant_fmt.mode,
+                    }
+                    format_layers += 1
+                    format_bases.append(base)
+                elif grouped:
+                    # Cast to target dtype before quantize: scales/biases
+                    # inherit the input dtype, which drives inference
+                    # speed on Apple Silicon (M1/M2 prefer float16, M3/M4
+                    # handle both).
                     if (
                         mx.issubdtype(w_mx.dtype, mx.floating)
                         and w_mx.dtype != target_dtype
                     ):
                         w_mx = w_mx.astype(target_dtype)
-                    importance = None
-                    if imatrix_data is not None and qmode == "affine":
-                        importance = _lookup_imatrix_importance(
-                            imatrix_data,
-                            tensor_name,
-                            tuple(shape),
-                            config=config,
-                            strict=imatrix_strict,
-                            report=imatrix_report,
-                        )
                     qw, scales, biases = _quantize_chunked(
                         w_mx,
                         gs,
@@ -8313,10 +9484,6 @@ def quantize_oq_streaming(
                         qmode,
                         importance=importance,
                     )
-
-                    base = tensor_name
-                    if base.endswith(".weight"):
-                        base = base[:-7]
 
                     out_shard_data[f"{base}.weight"] = qw
                     out_shard_data[f"{base}.scales"] = scales
@@ -8339,6 +9506,19 @@ def quantize_oq_streaming(
                 out_shard_data[tensor_name] = w_mx
 
             del w_mx
+            if encoded is not None:
+                # A format's joined tensors, evaluated name by name once the
+                # source stack is let go (the GPU done with it, its buffer
+                # out of MLX's cache): a join does not overlap it, and each
+                # name's runs go before the next name is joined. The shard
+                # then holds the tensors alone.
+                mx.synchronize()
+                mx.clear_cache()
+                for tensor in encoded.values():
+                    mx.eval(tensor)
+                    mx.synchronize()
+                probe_encoded(tensor_name, shape, bits, gs, encoded)
+                encoded = None
 
         current_bytes = sum(v.nbytes for v in out_shard_data.values())
         if current_bytes >= _MAX_SHARD_BYTES:
@@ -8466,6 +9646,10 @@ def quantize_oq_streaming(
                         weight_map[k] = new_name
 
     if enhanced and upstream_writer is None and not hadamard:
+        # oQe's code refinement (#5292), as upstream runs it on every oQe build.
+        # A format that overrides refine takes part, its layers refined
+        # against its own tensors; one with the default keeps its encoding.
+        refining = bool(format_bases) and _format_supports_refinement(quant_fmt)
         refine_report = _refine_oqe_output(
             source,
             output,
@@ -8476,7 +9660,48 @@ def quantize_oq_streaming(
             requires_proxy=_model_requires_proxy,
             trust_remote_code=trust_remote_code,
             progress_callback=cb,
+            skip=frozenset() if refining else frozenset(format_bases),
+            quant_fmt=quant_fmt if refining else None,
+            reader=reader if refining else None,
         )
+        if format_bases and refine_report.get("status") == "done":
+            if refining:
+                totals = refine_report.pop("format_totals", {})
+                refined = int(totals.get("refined", 0))
+                kept = int(totals.get("kept", 0))
+                before = float(totals.get("before", 0.0))
+                after = float(totals.get("after", 0.0))
+                gain = 1.0 - after / before if before > 0 else 0.0
+                refine_report["format_layers"] = {
+                    "mode": quant_fmt.mode,
+                    "refined": refined,
+                    "kept": kept,
+                    "skipped": len(format_bases) - refined - kept,
+                    "hessian_error_reduction": round(gain, 4),
+                }
+                logger.info(
+                    "oQe refine: %d format layers in quant format %s refined "
+                    "(%d kept, Hessian error -%.1f%%), %d skipped",
+                    refined,
+                    quant_fmt.mode,
+                    kept,
+                    100.0 * gain,
+                    len(format_bases) - refined - kept,
+                )
+            else:
+                refine_report.pop("format_totals", None)
+                logger.info(
+                    "oQe refine: %d layers in quant format %s skipped (format "
+                    "layers keep their encoding)",
+                    len(format_bases),
+                    quant_fmt.mode,
+                )
+                refine_report["format_layers"] = {
+                    "mode": quant_fmt.mode,
+                    "skipped": len(format_bases),
+                    "reason": "the refinement re-picks affine codes; format "
+                    "layers keep the format's encoding",
+                }
         if imatrix_report is not None:
             imatrix_report["refine"] = refine_report
 
@@ -8497,17 +9722,12 @@ def quantize_oq_streaming(
             json.dump(index, f, indent=2)
 
     output_config = dict(config)
-    for temp_key in (
-        "_oq_sensitivity_map",
-        "_oq_boost_map",
-        "_oq_use_budget_plan",
-        "_oq_non_quantizable",
-        "_oq_noncausal_attention",
-        "_oq_imatrix_capture_skip",
-    ):
+    for temp_key in _OQ_RUN_KEYS:
         output_config.pop(temp_key, None)
     if text_only:
         _normalize_text_only_in_config(output_config)
+    else:
+        _normalize_optiq_vision_in_config(output_config, source)
     # The DSpark draft is copied unchanged, so the config keeps declaring it.
     bundled_draft = inkling2_layout.is_inkling2(config) and (
         inkling2_layout.has_bundled_draft(source)
@@ -8557,6 +9777,41 @@ def quantize_oq_streaming(
         quant_info[key] = val
     output_config["quantization"] = quant_info
     output_config["quantization_config"] = quant_info
+    # A source's own records (a checkpoint written in a format) read layers
+    # this output does not have, and tell of another run's verification.
+    for key in SOURCE_RECORDS:
+        output_config.pop(key, None)
+    if quant_fmt is not None:
+        # Until the checks pass: what a crash leaves is refused at load.
+        output_config[VERIFICATION] = {
+            "verified": False,
+            "mode": quant_fmt.mode,
+            "verify_version": VERIFY_VERSION,
+            "reason": "its quantization did not complete",
+        }
+    if format_layers:
+        logger.info(
+            "oQ%s: %d layers in quant format %s",
+            f"{oq_level:g}",
+            format_layers,
+            quant_fmt.mode,
+        )
+        # What a loader needs installed to read them.
+        output_config["omlx_quant_formats"] = {
+            quant_fmt.mode: {
+                "plugin": formats.origin(quant_fmt.mode),
+                "contract": quant_fmt.contract,
+                "record": quant_record,
+            }
+        }
+    elif quant_fmt is not None:
+        logger.warning(
+            "oQ%s: quant format %s took no layer: the output is as without it",
+            f"{oq_level:g}",
+            quant_fmt.mode,
+        )
+    if unloaded or unwalked:
+        logger.warning(_left_affine(f"{oq_level:g}", unloaded, unwalked))
     if oqh_report is not None:
         output_config[oqh_format.CONFIG_KEY] = {
             "version": oqh_format.FORMAT_VERSION,
@@ -8594,6 +9849,22 @@ def quantize_oq_streaming(
 
         export_sidecars(source, output, config)
 
+    if final_output is not None:
+        from .oq_verify import verify_written_format_checkpoint
+
+        verify_written_format_checkpoint(
+            output,
+            mode=quant_fmt.mode,
+            trust_remote_code=trust_remote_code,
+        )
+        written = json.loads((output / "config.json").read_text())
+        written[VERIFICATION] = {
+            "verified": True,
+            "mode": quant_fmt.mode,
+            "verify_version": VERIFY_VERSION,
+        }
+        _atomic_write_json(output / "config.json", written)
+        output.rename(final_output)
     cb("saving", 100.0, "Quantized model saved")
     logger.info(
         f"oQ{oq_level:g} streaming: completed -> {output_path} ({total_shards} shards)"
@@ -8617,11 +9888,11 @@ _OQE_SWITCH_LINEAR_CLASSES = {"SwitchLinear", "QuantizedSwitchLinear", "ExpertPr
 
 
 def _is_oqe_switch_module(module) -> bool:
-    return (
-        type(module).__name__ in _OQE_SWITCH_LINEAR_CLASSES
-        or (type(module).__name__ == "QuantizedProjection"
-            and getattr(module.weight, "ndim", 0) == 3)
+    return type(module).__name__ in _OQE_SWITCH_LINEAR_CLASSES or (
+        type(module).__name__ == "QuantizedProjection"
+        and getattr(module.weight, "ndim", 0) == 3
     )
+
 
 _OQE_MULTI_LINEAR_CLASSES = {"MultiLinear", "QuantizedMultiLinear"}
 _OQ_CODE_MULTILINGUAL_KEYS = (
@@ -9185,8 +10456,7 @@ def _prepare_embedding_gemma2_layer_inputs(model, layers, calib_data, inputs):
         mx.abs(positions[:, None] - positions[None, :]) <= config.sliding_window
     )
     layer_masks = [
-        sliding if kind == "sliding_attention" else full
-        for kind in config.layer_types
+        sliding if kind == "sliding_attention" else full for kind in config.layer_types
     ]
     state = {
         "kind": _EMBEDDING_GEMMA2_LAYER_STATE_KIND,
@@ -9829,9 +11099,7 @@ def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False)
         positions = mx.arange(calib_data.shape[1])
         attn_scale = 1 + rope_parameters["llama_4_scaling_beta"] * mx.log(
             1
-            + mx.floor(
-                positions / rope_parameters["original_max_position_embeddings"]
-            )
+            + mx.floor(positions / rope_parameters["original_max_position_embeddings"])
         )
         state = {
             "kind": _LLAMA4_SCALED_LAYER_STATE_KIND,
@@ -9870,10 +11138,7 @@ class _ImatrixCaptureWrapper(nn.Module):
 
     def __call__(self, *args, **kwargs):
         if args:
-            if (
-                _is_oqe_switch_module(self._module)
-                and len(args) >= 2
-            ):
+            if _is_oqe_switch_module(self._module) and len(args) >= 2:
                 self._collector.collect_switch(
                     self._name, self._module, args[0], args[1]
                 )
@@ -10302,7 +11567,8 @@ def _load_muse_spark_calibration_model(model_path):
     """The text model of a Muse Spark checkpoint as oMLX serves it."""
     path = Path(model_path)
     kwargs = muse_spark_serving.load_kwargs(path, text_only=True)
-    model, _ = load_model(path, lazy=True, strict=False, **kwargs)
+    model, _ = mlx_lm.utils.load_model(path, lazy=True, strict=False, **kwargs)
+    check_loaded(model)
     return model, load_mlx_lm_tokenizer(path)
 
 
@@ -11207,7 +12473,11 @@ def _streamed_sensitivity_layer(
     )
     try:
         out_quant, _ = _forward_layer_result(
-            block, state["inputs"], layer_mask, state["position_ids"], layer_idx=layer_idx
+            block,
+            state["inputs"],
+            layer_mask,
+            state["position_ids"],
+            layer_idx=layer_idx,
         )
         if out_quant is None:
             raise RuntimeError(
@@ -11991,24 +13261,63 @@ class _OQRefineWriter:
     """Read affine tensors from the output shards and write refined ones back.
 
     A shard is rewritten after the last layer that owns a refinable tensor in it.
+    With ``quant_fmt``/``reader`` a shard's quant-format tensors refine too.
     """
 
-    def __init__(self, output: Path, weight_map: dict[str, str], quantization: dict):
+    def __init__(
+        self,
+        output: Path,
+        weight_map: dict[str, str],
+        quantization: dict,
+        skip: frozenset = frozenset(),
+        *,
+        quant_fmt=None,
+        reader=None,
+    ):
         self.output = output
         self.weight_map = weight_map
         self.quantization = quantization
+        # Layers left as written: a quant format's (their mode is never affine,
+        # _open_oq_run refuses MLX's modes, but the writer names them).
+        self.skip = skip
+        self.quant_fmt = quant_fmt
+        self.reader = quant_fmt if reader is None else reader
         self.pending: dict[str, dict[str, mx.array]] = {}
         self.last_layer: dict[str, int] = {}
         self._read_name: str | None = None
         self._read_tensors: dict[str, mx.array] = {}
         for key, shard in weight_map.items():
-            if not key.endswith(".scales") or self.spec(key[:-7]) is None:
+            base = key.rsplit(".", 1)[0]
+            if self.is_format(base):
+                if not any(key == f"{base}.{part}" for part in self._parts()):
+                    continue
+            elif not key.endswith(".scales") or self.spec(base) is None:
                 continue
-            layer = _extract_layer_index(key[:-7])
+            layer = _extract_layer_index(base)
             layer = layer if layer >= 0 else sys.maxsize
             self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer)
 
+    def _parts(self) -> tuple[str, ...]:
+        if self.quant_fmt is None:
+            return ()
+        from . import formats
+
+        return formats.all_tensor_names(self.quant_fmt)
+
+    def is_format(self, base: str) -> bool:
+        if self.quant_fmt is None or base in self.skip:
+            return False
+        entry = self.quantization.get(base)
+        if not isinstance(entry, dict) or entry.get("mode") != self.quant_fmt.mode:
+            return False
+        return all(f"{base}.{part}" in self.weight_map for part in self._parts())
+
     def spec(self, base: str) -> tuple[int, int] | None:
+        if base in self.skip:
+            return None
+        if self.is_format(base):
+            entry = self.quantization[base]
+            return int(entry["bits"]), int(entry["group_size"])
         for part in ("weight", "biases"):
             if f"{base}.{part}" not in self.weight_map:
                 return None
@@ -12026,7 +13335,20 @@ class _OQRefineWriter:
         parts = ("weight", "scales", "biases")
         return tuple(self._read_tensors[f"{base}.{part}"] for part in parts)
 
+    def read_format(self, base: str) -> dict[str, mx.array]:
+        shard = self.weight_map[f"{base}.{self.quant_fmt.codes_name}"]
+        if self._read_name != shard:
+            self._read_tensors = mx.load(str(self.output / shard))
+            self._read_name = shard
+        return {part: self._read_tensors[f"{base}.{part}"] for part in self._parts()}
+
     def write(self, base: str, packed) -> None:
+        if isinstance(packed, dict):
+            shard = self.weight_map[f"{base}.{self.quant_fmt.codes_name}"]
+            pending = self.pending.setdefault(shard, {})
+            for part, tensor in packed.items():
+                pending[f"{base}.{part}"] = tensor
+            return
         shard = self.weight_map[f"{base}.weight"]
         self.pending.setdefault(shard, {})[f"{base}.weight"] = packed
 
@@ -12059,6 +13381,148 @@ class _OQRefineWriter:
         os.replace(tmp, path)
         del tensors, pending
         mx.clear_cache()
+
+
+def _format_supports_refinement(quant_fmt) -> bool:
+    """Whether a quant format takes part in oQe's #5292 code refinement."""
+    from . import formats
+
+    if quant_fmt is None:
+        return False
+    refine = getattr(quant_fmt, "refine", None)
+    return (
+        callable(refine)
+        and refine is not formats.QuantFormat.refine
+        and getattr(refine, "__func__", None) is not formats.QuantFormat.refine
+    )
+
+
+def _format_hessian_error(reader, w, tensors, hessian, bits, group_size) -> float:
+    """The shrunk-Gram objective of decoded ``tensors`` against ``w``.
+
+    Decodes whole matrices only (a plugin's side tensors may not slice along
+    rows): 3-D stacks are chunked on the expert axis, 2-D matrices on rows.
+    A format whose weights are in a rotated basis is inverted first: ``w``
+    and ``hessian`` are in the source's plain basis."""
+    from . import formats
+    from .formats import transforms
+
+    class _DecodeProxy(dict):
+        pass
+
+    proxy = _DecodeProxy(tensors)
+    proxy.fmt = reader
+    proxy.mode = getattr(reader, "mode", None)
+    proxy.bits = bits
+    proxy.group_size = group_size
+    proxy.input_dims = int(w.shape[-1])
+    proxy.output_dims = int(w.shape[-2])
+    bound = formats.input_transform(proxy, refuse=False)
+
+    def plain(value):
+        if bound is None:
+            return value.astype(mx.float32)
+        return transforms.inverse_weight(value, *bound).astype(mx.float32)
+
+    wf = w.astype(mx.float32)
+    if wf.ndim == 2 and hessian.ndim == 3:
+        hessian = hessian[0]
+    if wf.ndim == 3:
+        shared = set(getattr(reader, "shared_tensors", ()))
+        e, n, k = wf.shape
+        chunk = max(1, _OQE_REFINE_CHUNK_ELEMS // (2 * n * k))
+        total = 0.0
+        for e0 in range(0, e, chunk):
+            e1 = min(e, e0 + chunk)
+            part = plain(
+                reader.decode(
+                    {
+                        name: tensor if name in shared else tensor[e0:e1]
+                        for name, tensor in tensors.items()
+                    },
+                    bits,
+                    group_size,
+                )
+            )
+            diff = part - wf[e0:e1]
+            grams = hessian[e0:e1] if hessian.ndim == 3 else hessian
+            total += float(mx.sum((diff @ grams) * diff))
+            del diff, part
+            mx.clear_cache()
+        return total
+    k = int(wf.shape[-1])
+    decoded = plain(reader.decode(tensors, bits, group_size))
+    rows = max(1, _OQE_REFINE_CHUNK_ELEMS // k)
+    total = 0.0
+    for r0 in range(0, wf.shape[0], rows):
+        r1 = min(wf.shape[0], r0 + rows)
+        diff = decoded[r0:r1] - wf[r0:r1]
+        total += float(mx.sum((diff @ hessian) * diff))
+        del diff
+    return total
+
+
+def _refine_format_tensors(fmt, reader, name, w, tensors, hessian, bits, group_size):
+    """A format's refine(...) for one tensor, validated fail-closed.
+
+    Returns (refined, before, after) when the answer fits the reader's layout
+    and does not raise the shrunk-Gram objective, else None (the encoded
+    tensors stand)."""
+    n, k = int(w.shape[-2]), int(w.shape[-1])
+    layout = reader.layout(k, n, bits, group_size)
+    if layout is None:
+        return None
+    experts = int(w.shape[0]) if w.ndim == 3 else None
+    if w.ndim == 2 and hessian.ndim == 3:
+        hessian = hessian[0]
+    refined = fmt.refine(
+        w,
+        {part: mx.array(tensor) for part, tensor in tensors.items()},
+        hessian,
+        bits,
+        group_size,
+    )
+    if refined is None:
+        return None
+    if not isinstance(refined, dict) or any(
+        not isinstance(tensor, mx.array) for tensor in refined.values()
+    ):
+        raise TypeError(f"refine({name}) must return a dict of arrays or None")
+    if set(refined) != set(layout):
+        raise ValueError(
+            f"refine({name}) returned {sorted(refined)}, not its layout's "
+            f"{sorted(layout)}"
+        )
+    shared = set(getattr(reader, "shared_tensors", ()))
+    for part, (shape, dtype) in layout.items():
+        want = tuple(shape) if part in shared or experts is None else (experts, *shape)
+        got = refined[part]
+        dtype_ok = (
+            got.dtype == dtype
+            if dtype is not None
+            else (
+                got.dtype == tensors[part].dtype
+                and mx.issubdtype(got.dtype, mx.floating)
+            )
+        )
+        if tuple(got.shape) != want or not dtype_ok:
+            expected = dtype if dtype is not None else tensors[part].dtype
+            raise ValueError(
+                f"refine({name}).{part} is {got.shape} {got.dtype}, not "
+                f"{want} {expected}"
+            )
+    mx.eval(*refined.values())
+    before = _format_hessian_error(reader, w, tensors, hessian, bits, group_size)
+    after = _format_hessian_error(reader, w, refined, hessian, bits, group_size)
+    if not (math.isfinite(before) and math.isfinite(after) and after <= before):
+        logger.warning(
+            "oQe refine: %s kept its format encoding (objective %s -> %s)",
+            name,
+            before,
+            after,
+        )
+        return None
+    return refined, before, after
 
 
 def _load_oqe_refine_calibration(tokenizer, num_samples: int, seq_length: int):
@@ -12102,40 +13566,96 @@ def _token_rows(tokenizer, texts, seq_length: int):
     return mx.array(ids[:usable], dtype=mx.int32).reshape(-1, seq_length)
 
 
-def _refine_switch_codes(collector, owner, targets):
+def _refine_switch_codes(collector, owner, targets, writer):
+    """Refine every target of one routed expert stack, per expert chunk.
+
+    Affine targets re-pick their packed codes; format targets call their
+    format's refine on the chunk; a mixed owner shares the chunk's hessian."""
     n_exp, in_dim = int(targets[0][1].shape[0]), int(targets[0][1].shape[-1])
     out_dim = int(targets[0][1].shape[-2])
-    parts = [[] for _ in targets]
-    sums = [[0.0, 0.0, False] for _ in targets]
+    shared = set(getattr(writer.reader, "shared_tensors", ()))
+    outputs = []
+    for target in targets:
+        if target[2] == "format":
+            outputs.append({part: [] for part in target[3]})
+        else:
+            outputs.append([])
+    sums = [[0.0, 0.0] for _ in targets]
+    changed = [False] * len(targets)
     for first, stop in collector.expert_ranges(owner, n_exp, in_dim, out_dim):
         hessian = _shrunk_gram(collector.switch_gram(owner, first, stop))
-        for i, (_, weight, packed, scales, biases, bits, gs) in enumerate(targets):
-            result = _refine_affine_codes(
-                weight[first:stop],
-                packed[first:stop],
-                scales[first:stop],
-                biases[first:stop],
-                hessian,
-                bits,
-                gs,
-            )
-            if result is None:
-                parts[i].append(packed[first:stop])
-                continue
-            parts[i].append(result[0])
+        for i, (name, weight, kind, payload, bits, gs) in enumerate(targets):
+            if kind == "affine":
+                packed, scales, biases = payload
+                result = _refine_affine_codes(
+                    weight[first:stop],
+                    packed[first:stop],
+                    scales[first:stop],
+                    biases[first:stop],
+                    hessian,
+                    bits,
+                    gs,
+                )
+                if result is None:
+                    outputs[i].append(packed[first:stop])
+                    continue
+                outputs[i].append(result[0])
+            else:
+                sub = {
+                    part: tensor if part in shared else tensor[first:stop]
+                    for part, tensor in payload.items()
+                }
+                result = _refine_format_tensors(
+                    writer.quant_fmt,
+                    writer.reader,
+                    name,
+                    weight[first:stop],
+                    sub,
+                    hessian,
+                    bits,
+                    gs,
+                )
+                if result is None:
+                    for part, tensor in sub.items():
+                        outputs[i][part].append(tensor)
+                    continue
+                for part, tensor in result[0].items():
+                    outputs[i][part].append(tensor)
             sums[i][0] += result[1]
             sums[i][1] += result[2]
-            sums[i][2] = True
+            changed[i] = True
         del hessian
         mx.clear_cache()
-    return [
-        (mx.concatenate(p, axis=0), before, after) if changed else None
-        for p, (before, after, changed) in zip(parts, sums)
-    ]
+    results = []
+    for i, (name, _weight, kind, _payload, _bits, _gs) in enumerate(targets):
+        before, after = sums[i]
+        if not changed[i]:
+            results.append(None)
+        elif kind == "affine":
+            results.append((mx.concatenate(outputs[i], axis=0), before, after))
+        else:
+            joined = {}
+            for part, chunks in outputs[i].items():
+                if part in shared:
+                    for chunk in chunks[1:]:
+                        if (
+                            chunk.dtype != chunks[0].dtype
+                            or not mx.array_equal(chunk, chunks[0]).item()
+                        ):
+                            raise ValueError(
+                                f"refine({name}) returned inconsistent shared tensor "
+                                f"{part!r} across expert chunks"
+                            )
+                    joined[part] = chunks[0]
+                else:
+                    joined[part] = mx.concatenate(chunks, axis=0)
+            results.append((joined, before, after))
+    return results
 
 
 def _refine_captured(collector, modules: dict, writer, stats: dict) -> None:
     groups: dict[str, list] = {}
+    is_format = getattr(writer, "is_format", None)
     for name, module in modules.items():
         spec = writer.spec(name)
         weight = getattr(module, "weight", None)
@@ -12144,6 +13664,23 @@ def _refine_captured(collector, modules: dict, writer, stats: dict) -> None:
         if weight.dtype not in (mx.bfloat16, mx.float16, mx.float32):
             stats["quantized"] += 1
             continue
+        if is_format is not None and is_format(name):
+            ok = writer.quant_fmt.can_refine(
+                int(weight.shape[-1]), int(weight.shape[-2]), spec[0], spec[1]
+            )
+            if type(ok) is not bool:
+                raise TypeError(
+                    f"{type(writer.quant_fmt).__name__}.can_refine returned "
+                    f"{ok!r}, not a bool"
+                )
+            if not ok:
+                continue
+            tensors = writer.read_format(name)
+            owner = collector.aliases.get(name, name)
+            groups.setdefault(owner, []).append(
+                (name, weight, "format", tensors, *spec)
+            )
+            continue
         packed, scales, biases = writer.read(name)
         if tuple(packed.shape[:-1]) != tuple(weight.shape[:-1]):
             continue
@@ -12151,30 +13688,51 @@ def _refine_captured(collector, modules: dict, writer, stats: dict) -> None:
             continue
         owner = collector.aliases.get(name, name)
         groups.setdefault(owner, []).append(
-            (name, weight, packed, scales, biases, *spec)
+            (name, weight, "affine", (packed, scales, biases), *spec)
         )
     for owner in list(groups):
         targets = groups.pop(owner)
         if owner in collector.grams:
             hessian = _shrunk_gram(collector.grams.pop(owner))
-            results = [
-                _refine_affine_codes(w, p, s, b, hessian, bits, gs)
-                for _, w, p, s, b, bits, gs in targets
-            ]
+            results = []
+            for name, w, kind, payload, bits, gs in targets:
+                if kind == "affine":
+                    results.append(_refine_affine_codes(w, *payload, hessian, bits, gs))
+                else:
+                    results.append(
+                        _refine_format_tensors(
+                            writer.quant_fmt,
+                            writer.reader,
+                            name,
+                            w,
+                            payload,
+                            hessian,
+                            bits,
+                            gs,
+                        )
+                    )
             del hessian
         elif owner in collector.switch_rows:
-            results = _refine_switch_codes(collector, owner, targets)
+            results = _refine_switch_codes(collector, owner, targets, writer)
             collector.switch_rows.pop(owner)
         else:
             continue
         for target, result in zip(targets, results):
             if result is None:
-                stats["kept"] += 1
+                if target[2] == "format":
+                    stats["format_kept"] += 1
+                else:
+                    stats["kept"] += 1
                 continue
             writer.write(target[0], result[0])
-            stats["tensors"] += 1
-            stats["before"] += result[1]
-            stats["after"] += result[2]
+            if target[2] == "format":
+                stats["format_tensors"] += 1
+                stats["format_before"] += result[1]
+                stats["format_after"] += result[2]
+            else:
+                stats["tensors"] += 1
+                stats["before"] += result[1]
+                stats["after"] += result[2]
         del targets, results
         mx.clear_cache()
 
@@ -12299,7 +13857,7 @@ def _refine_slots(block, prefix, layer_idx, run_slots, writer, stats) -> None:
 def _refine_oqe_resident(
     model_path, config, writer, stats, *, trust_remote_code, progress
 ):
-    model, tokenizer = _load_calibration_model(
+    model, tokenizer = _calibration_model(
         model_path, config, trust_remote_code=trust_remote_code
     )
     calib = _load_calibration_data(
@@ -12490,11 +14048,15 @@ def _refine_oqe_output(
     requires_proxy: bool,
     trust_remote_code: bool,
     progress_callback,
+    skip: frozenset = frozenset(),
+    quant_fmt=None,
+    reader=None,
 ) -> dict | None:
     """Hessian code refinement of a finished oQe build, written in place.
 
     It needs the original weights: the resident model, or the streamed layer walk.
     Builds calibrated through a proxy have neither and keep the plain oQe codes.
+    ``skip``: layers kept as written (a quant format's, see quantize_oq_streaming).
     """
     model_type = str(config.get("model_type", "")).replace("-", "_")
     unsupported = model_type in _OQE_REFINE_UNSUPPORTED_TYPES
@@ -12507,7 +14069,6 @@ def _refine_oqe_output(
             "has no streamed calibration walk, skipped"
         )
         return {"status": "skipped", "reason": "calibrated through a proxy"}
-
     def progress(done: int, total: int) -> None:
         frac = done / max(total, 1)
         _emit_progress(
@@ -12525,7 +14086,9 @@ def _refine_oqe_output(
             quantization,
             progress=progress,
         )
-    writer = _OQRefineWriter(output, weight_map, quantization)
+    writer = _OQRefineWriter(
+        output, weight_map, quantization, skip, quant_fmt=quant_fmt, reader=reader
+    )
     stats = {
         "tensors": 0,
         "kept": 0,
@@ -12533,6 +14096,10 @@ def _refine_oqe_output(
         "skipped_layers": 0,
         "before": 0.0,
         "after": 0.0,
+        "format_tensors": 0,
+        "format_kept": 0,
+        "format_before": 0.0,
+        "format_after": 0.0,
     }
     started = _time.monotonic()
     walk = _refine_oqe_streamed if streamed else _refine_oqe_resident
@@ -12561,7 +14128,7 @@ def _refine_oqe_output(
             "oQe refine: %d modules with quantized source weights kept their rounding",
             stats["quantized"],
         )
-    return {
+    report = {
         "status": "done",
         "tensors": stats["tensors"],
         "kept": stats["kept"],
@@ -12570,6 +14137,14 @@ def _refine_oqe_output(
         "hessian_error_reduction": round(gain, 4),
         "seconds": round(seconds, 1),
     }
+    if stats["format_tensors"] or stats["format_kept"]:
+        report["format_totals"] = {
+            "refined": stats["format_tensors"],
+            "kept": stats["format_kept"],
+            "before": stats["format_before"],
+            "after": stats["format_after"],
+        }
+    return report
 
 
 def _plan_oqh_bits(
@@ -12691,97 +14266,6 @@ def _write_oqh_output(
     }
 
 
-def _load_calibration_model(model_path: str, config: dict, *, trust_remote_code=False):
-    """Load the source model lazily for oQe calibration passes.
-
-    It applies the pre-load patches and attaches the MTP head, as the imatrix needs.
-    """
-    from omlx.utils.model_loading import (
-        _checkpoint_has_mtp_weights,
-        _has_mtp_heads,
-        maybe_apply_pre_load_patches,
-    )
-
-    is_vlm = _is_vlm_load(config)
-    has_mtp_weights = _checkpoint_has_mtp_weights(model_path)
-    has_mtp_heads = _has_mtp_heads(config)
-    calibration_settings = _calibration_model_settings(
-        config,
-        has_mtp_heads=has_mtp_heads,
-        has_mtp_weights=has_mtp_weights,
-    )
-    patch_kwargs: dict[str, Any] = {"for_vlm": is_vlm}
-    if calibration_settings is not None:
-        patch_kwargs["model_settings"] = calibration_settings
-    maybe_apply_pre_load_patches(model_path, **patch_kwargs)
-
-    restore_mtp_active = None
-    if has_mtp_heads and has_mtp_weights:
-        # Attach the MTP head on the temporary calibration model so the
-        # head-forward pass in _collect_imatrix_from_model can exercise its
-        # linears (they'd otherwise land in the imatrix "missing" list).
-        try:
-            from omlx.patches.mlx_lm_mtp import is_mtp_active, set_mtp_active
-
-            if is_vlm:
-                from omlx.patches.mlx_vlm_mtp import (
-                    apply_mlx_vlm_mtp_patch,
-                    apply_mlx_vlm_mtp_runtime_patch,
-                )
-
-                apply_mlx_vlm_mtp_patch()
-                apply_mlx_vlm_mtp_runtime_patch()
-            prev_active = is_mtp_active()
-            set_mtp_active(True)
-
-            def _restore_mtp_active():
-                set_mtp_active(prev_active)
-
-            restore_mtp_active = _restore_mtp_active
-        except Exception as e:
-            logger.debug("MTP runtime patch skipped for oQe imatrix: %s", e)
-
-    try:
-        if _is_muse_spark(config):
-            model, tokenizer = _load_muse_spark_calibration_model(model_path)
-        elif is_vlm:
-            from mlx_vlm.utils import load_model as vlm_load_model
-
-            # Calibration proxies deliberately retain SSD-mapped tensors that
-            # are consumed by model-specific mmap modules rather than owned as
-            # normal MLX parameters (Qwen4 PLE shards are the primary case).
-            # mlx-vlm exposes ``strict`` specifically for this final weight
-            # load; pass it directly instead of monkeypatching Module globally.
-            model = vlm_load_model(
-                Path(model_path),
-                lazy=True,
-                trust_remote_code=trust_remote_code,
-                strict=False,
-            )
-            from mlx_lm.tokenizer_utils import load as load_tokenizer
-
-            tokenizer = load_tokenizer(
-                Path(model_path), {"trust_remote_code": trust_remote_code}
-            )
-        else:
-            from omlx.utils.model_loading import lm_load_compat as lm_load
-
-            model, tokenizer = lm_load(
-                model_path,
-                lazy=True,
-                trust_remote_code=trust_remote_code,
-                model_config=_sensitivity_lm_config_override(config, model_path),
-            )
-    except Exception as e:
-        logger.error("oQe calibration: model load failed (%s)", e)
-        raise RuntimeError(f"oQe calibration model load failed: {e}") from e
-    finally:
-        if restore_mtp_active is not None:
-            restore_mtp_active()
-
-    return model, tokenizer
-
-
 def _collect_imatrix(
     model_path: str,
     config: dict,
@@ -12817,10 +14301,9 @@ def _collect_imatrix(
             progress_end=progress_end,
         )
 
-    model, tokenizer = _load_calibration_model(
+    model, tokenizer = _calibration_model(
         model_path, config, trust_remote_code=trust_remote_code
     )
-
     try:
         model_bytes = _calibration_resident_checkpoint_bytes(model_path, config)
         return _collect_imatrix_from_model(
@@ -12839,6 +14322,362 @@ def _collect_imatrix(
         del model, tokenizer
         mx.synchronize()
         mx.clear_cache()
+
+
+# Process-wide state that the pre-load patches set for the model they load:
+# the Lightning MTP flags, mlx-vlm's MTP attach, Qwen4-Exp's MTP and PLE
+# runtime, the context windows. The walk of a format run keeps it as it was.
+_LOAD_GLOBALS = (
+    ("omlx.patches.mlx_lm_mtp", ("_MTP_ACTIVE", "_MTP_DEPTH", "_MTP_DEPTH_FIXED")),
+    ("omlx.patches.mlx_vlm_mtp", ("_MTP_ATTACH_ENABLED",)),
+    (
+        "mlx_vlm.models.qwen4_exp.language",
+        ("_MTP_RUNTIME", "_PLE_RUNTIME_MODEL_PATH", "_PLE_RUNTIME_MODE"),
+    ),
+    ("omlx.patches.qwen35_yarn", ("_context_windows",)),
+)
+
+
+@contextlib.contextmanager
+def _load_globals_kept(config: dict):
+    """After the block, the process-wide state of ``_LOAD_GLOBALS`` as it was
+    before it (a dict in place). The modules are imported first, Qwen4-Exp's
+    for a checkpoint of it (oMLX registers it), so that one the block would
+    import is restored to what it had then."""
+    for module_name, _ in _LOAD_GLOBALS:
+        if module_name.startswith("omlx."):
+            importlib.import_module(module_name)
+    if _is_qwen4_exp_config(config):
+        from omlx.patches.mlx_vlm_qwen4_exp_compat import (
+            apply_mlx_vlm_qwen4_exp_compat_patch,
+        )
+
+        # It registers, and so imports, the module its runtime is in.
+        apply_mlx_vlm_qwen4_exp_compat_patch()
+    kept = [
+        (module, name, getattr(module, name))
+        for module_name, names in _LOAD_GLOBALS
+        if (module := sys.modules.get(module_name)) is not None
+        for name in names
+    ]
+    contents = [dict(value) for _, _, value in kept if isinstance(value, dict)]
+    try:
+        yield
+    finally:
+        for module, name, value in kept:
+            setattr(module, name, value)
+            if isinstance(value, dict):
+                value.clear()
+                value.update(contents.pop(0))
+
+
+def _written_layout(
+    config: dict,
+    source: Path,
+    *,
+    text_only: bool,
+    preserve_mtp: bool,
+    dtype: str,
+    quantization: dict,
+) -> dict:
+    """The config the run writes, but what it learns as it writes (its
+    layers' quantization entries, the formats' record, an end-of-sequence
+    token from the tokenizer): the writer's own steps on a copy of
+    ``config``, with ``quantization``, the run's own, as its quantization."""
+    written = copy.deepcopy(config)
+    for key in (*_OQ_RUN_KEYS, *SOURCE_RECORDS):
+        written.pop(key, None)
+    if text_only:
+        _normalize_text_only_in_config(written)
+    else:
+        _normalize_optiq_vision_in_config(written, source)
+    bundled_draft = inkling2_layout.is_inkling2(config) and (
+        inkling2_layout.has_bundled_draft(source)
+    )
+    if not preserve_mtp and not bundled_draft:
+        _normalize_mtp_in_config(written)
+    written["quantization"] = written["quantization_config"] = dict(quantization)
+    if _is_minimax_m3_config(config) and (
+        minimax_nvfp4.has_nvfp4_routed_experts(config)
+    ):
+        text_config = written["text_config"]
+        written["text_config"] = {**text_config, "routed_expert_scales": True}
+    _apply_output_dtype(written, dtype)
+    return written
+
+
+def _module_classes(model_path, config, *, trust_remote_code=False) -> dict:
+    """``(class, loads, shape)`` of each module of the model that a checkpoint
+    written with ``config`` loads as, by its path, which is the name the
+    checkpoint keeps its matrix under: the module's class (its module and
+    qualified name), whether a format's layer is built for it, and its
+    weight's shape (None for a module without one).
+
+    The model is built from ``config`` over a view of the source: links to
+    its files but its weights and its config, the written config, an empty
+    file of weights, and an index declaring each tensor the source holds
+    (mlx-vlm drops a module beside the language model that no weight is
+    declared for, so a module the source holds, an MTP head, is kept). It is
+    built by the library that serves the written layout, with the source's
+    pre-load patches, on the thread the engines load on (see
+    ``_walk_model``): no weight is read, no tokenizer loaded, and the
+    process-wide state the patches set is kept as it was. With no weight
+    given, the loader quantizes only the layers ``config``'s quantization
+    names (a run's has none yet): the others are the modules whose
+    ``to_quantized`` builds the checkpoint's layers."""
+    source = Path(model_path)
+    with tempfile.TemporaryDirectory(prefix="omlx-oq-walk-") as directory:
+        view = Path(directory)
+        for item in source.iterdir():
+            if item.name != "config.json" and not item.name.endswith(
+                (".safetensors", ".safetensors.index.json")
+            ):
+                (view / item.name).symlink_to(item.absolute())
+        (view / "config.json").write_text(json.dumps(config))
+        # The loaders want a file of weights: one with none, and an index
+        # that declares each tensor of the source in it.
+        mx.save_safetensors(str(view / "model.safetensors"), {})
+        weight_map = dict.fromkeys(_source_tensors(source), "model.safetensors")
+        index = view / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": weight_map}))
+        return _on_mlx_thread(
+            lambda: _walk_model(source, view, config, trust_remote_code)
+        )
+
+
+def _walk_model(source: Path, view: Path, config: dict, trust_remote_code: bool):
+    """Build, visit and close the model on its loader thread while the view exists."""
+    from .patches.format_load import loads_in_format
+
+    with (
+        _load_globals_kept(config),
+        _calibration_patches(source, config, walk=view) as is_vlm,
+    ):
+        built = {"lazy": True, "strict": False, "trust_remote_code": trust_remote_code}
+        if is_vlm:
+            from mlx_vlm import utils as vlm_utils
+
+            model = vlm_utils.load_model(view, **built)
+        else:
+            import mlx_lm.utils as lm_utils
+
+            # Without MiMo's MTP sidecar, which the model's sanitize would read.
+            model = lm_utils.load_model(
+                view,
+                model_config=_sensitivity_lm_config_override(config),
+                get_model_classes=_walk_lm_classes,
+                **built,
+            )[0]
+        try:
+            loads = {}
+            walked = {}
+            for name, module in model.named_modules():
+                cls = f"{type(module).__module__}.{type(module).__qualname__}"
+                if cls not in loads:
+                    loads[cls] = loads_in_format(cls)
+                weight = module.get("weight")
+                shape = tuple(weight.shape) if isinstance(weight, mx.array) else None
+                walked[name] = (cls, loads[cls], shape)
+            return walked
+        finally:
+            close = getattr(model, "close", None)
+            if callable(close):
+                close()
+
+
+def _walk_lm_classes(config):
+    """Construct the real mlx-lm model without sanitizing an empty weight file."""
+    from mlx_lm.utils import _get_classes
+
+    model_class, args_class = _get_classes(config)
+
+    def build(args):
+        model = model_class(args)
+        # Weight sanitizers such as Qwen3-VL's unpack a nonempty tensor tree.
+        # This instance exists only in the walk, which supplies no tensors.
+        object.__setattr__(model, "sanitize", lambda weights: weights)
+        return model
+
+    return build, args_class
+
+
+def _on_mlx_thread(load):
+    """``load()`` on the thread the engines load models on, so that the
+    process-wide state a load sets is not another load's meanwhile."""
+    if threading.current_thread().name.startswith("mlx-global"):
+        return load()
+    from .engine_core import get_mlx_executor
+
+    # The job's context travels with it: a testing.verified block's families
+    # (a contextvar) are visible to a writer's verification load, and to
+    # nothing else on the executor.
+    context = contextvars.copy_context()
+    try:
+        future = get_mlx_executor().submit(context.run, load)
+    except RuntimeError:
+        # Shut down between the two (the pool's shutdown): the next one.
+        future = get_mlx_executor().submit(context.run, load)
+    return future.result()
+
+
+def _source_tensors(source: Path) -> list[str]:
+    """The names of the tensors the checkpoint at ``source`` holds: its
+    index's, or its files' headers'."""
+    try:
+        index = json.loads((source / "model.safetensors.index.json").read_text())
+    except (OSError, ValueError):
+        index = None
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if isinstance(weight_map, dict) and weight_map:
+        return list(weight_map)
+    # None, or not one: the files' headers.
+    from safetensors import SafetensorError, safe_open
+
+    names = []
+    for shard in source.glob("*.safetensors"):
+        try:
+            with safe_open(str(shard), framework="numpy") as tensors:
+                names += tensors.keys()
+        except (OSError, SafetensorError):
+            # Its tensors are declared nowhere: mlx-vlm drops a module beside
+            # the language model that holds only them, which stays affine.
+            continue
+    return names
+
+
+@contextlib.contextmanager
+def _calibration_patches(
+    model_path, config, *, walk: Path | None = None, serving_routing: bool = False
+):
+    """For the block, the pre-load patches oQe's resident calibration loads
+    the checkpoint at ``model_path`` with, and its MTP head attached when it
+    has one; yields whether mlx-vlm loads it.
+
+    For the walk over the checkpoint a run writes (``walk``, its directory):
+    the written layout selects the serving library and the runtime MTP
+    patch. Qwen4-Exp's tables stay resident. ``serving_routing`` selects the
+    serving library for a checkpoint that is loaded, not calibrated."""
+    from omlx.utils.model_loading import (
+        _checkpoint_has_mtp_weights,
+        _has_mtp_heads,
+        maybe_apply_pre_load_patches,
+    )
+
+    if walk is None and not serving_routing:
+        is_vlm = _is_vlm_load(config)
+    else:
+        from omlx.model_discovery import (
+            _gemma4_text_only_prefers_llm_engine,
+            _gemma4_text_only_wants_vlm_engine,
+            detect_model_type,
+        )
+
+        # Inkling 2's VLM engine uses mlx-lm's model. Flash-Next's text
+        # tower and a Gemma 4 merged MTP head are implemented in mlx-vlm.
+        is_vlm = (
+            _is_qwen4_exp_config(config)
+            or _gemma4_text_only_wants_vlm_engine(config)
+            or (
+                not inkling2_layout.is_inkling2(config)
+                and not _gemma4_text_only_prefers_llm_engine(config)
+                and detect_model_type(walk or Path(model_path)) == "vlm"
+            )
+        )
+    has_mtp_weights = _checkpoint_has_mtp_weights(model_path)
+    has_mtp_heads = _has_mtp_heads(config)
+    calibration_settings = _calibration_model_settings(
+        config,
+        has_mtp_heads=has_mtp_heads,
+        has_mtp_weights=has_mtp_weights,
+    )
+    if walk is not None and calibration_settings is not None:
+        # The walk reads no weight: Qwen4-Exp's tables stay resident (none
+        # is read), and no file of the source is opened for them.
+        calibration_settings.qwen4_ple_ssd_offload = False
+    patch_kwargs: dict[str, Any] = {"for_vlm": is_vlm}
+    if calibration_settings is not None:
+        patch_kwargs["model_settings"] = calibration_settings
+    maybe_apply_pre_load_patches(walk or model_path, **patch_kwargs)
+
+    restore_mtp_active = None
+    if has_mtp_heads and has_mtp_weights:
+        # Attach the MTP head on the temporary calibration model so the
+        # head-forward pass in _collect_imatrix_from_model can exercise its
+        # linears (they'd otherwise land in the imatrix "missing" list).
+        try:
+            from omlx.patches.mlx_lm_mtp import is_mtp_active, set_mtp_active
+
+            if is_vlm:
+                from omlx.patches.mlx_vlm_mtp import (
+                    apply_mlx_vlm_mtp_patch,
+                    apply_mlx_vlm_mtp_runtime_patch,
+                )
+
+                apply_mlx_vlm_mtp_patch()
+                if walk is None and not serving_routing:
+                    apply_mlx_vlm_mtp_runtime_patch()
+                else:
+                    apply_mlx_vlm_mtp_runtime_patch(config.get("model_type"))
+            prev_active = is_mtp_active()
+            set_mtp_active(True)
+
+            def _restore_mtp_active():
+                set_mtp_active(prev_active)
+
+            restore_mtp_active = _restore_mtp_active
+        except Exception as e:
+            logger.debug("MTP runtime patch skipped for oQe imatrix: %s", e)
+
+    try:
+        yield is_vlm
+    finally:
+        if restore_mtp_active is not None:
+            restore_mtp_active()
+
+
+def _calibration_model(model_path, config, *, trust_remote_code=False):
+    """(model, tokenizer) as oQe's resident calibration loads them, lazily,
+    with the MTP head attached when the checkpoint has one: the imatrix's
+    and the code refinement's (#5292; upstream's _load_calibration_model)."""
+    with _calibration_patches(model_path, config) as is_vlm:
+        try:
+            if _is_muse_spark(config):
+                model, tokenizer = _load_muse_spark_calibration_model(model_path)
+            elif is_vlm:
+                from mlx_vlm.utils import load_model as vlm_load_model
+
+                # Calibration proxies deliberately retain SSD-mapped tensors that
+                # are consumed by model-specific mmap modules rather than owned as
+                # normal MLX parameters (Qwen4 PLE shards are the primary case).
+                # mlx-vlm exposes ``strict`` specifically for this final weight
+                # load; pass it directly instead of monkeypatching Module globally.
+                model = vlm_load_model(
+                    Path(model_path),
+                    lazy=True,
+                    trust_remote_code=trust_remote_code,
+                    strict=False,
+                )
+                check_loaded(model)
+                from mlx_lm.tokenizer_utils import load as load_tokenizer
+
+                tokenizer = load_tokenizer(
+                    Path(model_path), {"trust_remote_code": trust_remote_code}
+                )
+            else:
+                from omlx.utils.model_loading import lm_load_compat as lm_load
+
+                model, tokenizer = lm_load(
+                    model_path,
+                    lazy=True,
+                    trust_remote_code=trust_remote_code,
+                    model_config=_sensitivity_lm_config_override(config, model_path),
+                )
+        except (FormatRefusedError, LoadHookError):
+            raise
+        except Exception as e:
+            logger.error("oQe calibration: model load failed (%s)", e)
+            raise RuntimeError(f"oQe calibration model load failed: {e}") from e
+    return model, tokenizer
 
 
 def _oqe_cache_missing_mtp_entries(
@@ -13010,8 +14849,7 @@ def _load_or_collect_imatrix(
             )
         )
         raise RuntimeError(
-            "oQe imatrix collection produced no entries "
-            f"(stage={stage}: {reason})"
+            "oQe imatrix collection produced no entries " f"(stage={stage}: {reason})"
         )
     metadata = {
         **expected,
@@ -13220,6 +15058,7 @@ def _measure_sensitivity(
                 trust_remote_code=trust_remote_code,
                 strict=False,
             )
+            check_loaded(model)
             from mlx_lm.tokenizer_utils import load as load_tokenizer
 
             tokenizer = load_tokenizer(
@@ -13234,6 +15073,8 @@ def _measure_sensitivity(
                 trust_remote_code=trust_remote_code,
                 model_config=_sensitivity_lm_config_override(config, model_path),
             )
+    except (FormatRefusedError, LoadHookError):
+        raise
     except Exception as e:
         logger.error(f"Sensitivity measurement: model load failed ({e})")
         return {}
@@ -13359,6 +15200,7 @@ def _build_proxy_for_sensitivity(
     working_dir: str | None = None,
     trust_remote_code: bool = False,
     preserve_mtp: bool = False,
+    text_only: bool = False,
 ) -> Path:
     """Build a temporary uniform 4-bit proxy for calibration passes.
 
@@ -13377,6 +15219,9 @@ def _build_proxy_for_sensitivity(
     ``preserve_mtp`` keeps the MTP head in the proxy so the imatrix head
     pass can exercise its linears; sensitivity-only proxies leave it off.
 
+    ``text_only`` drops a declared OptiQ vision sidecar from the proxy config
+    and skips copying it, as a text-only calibration never reads it.
+
     The caller is responsible for deleting the returned directory.
     """
     # Reserve a unique temp name and let the streaming writer create it.
@@ -13388,6 +15233,7 @@ def _build_proxy_for_sensitivity(
         dtype=dtype,
         trust_remote_code=trust_remote_code,
         preserve_mtp=preserve_mtp,
+        text_only=text_only,
     )
     return proxy_dir
 
@@ -13399,6 +15245,7 @@ def _build_streaming_proxy_for_sensitivity(
     dtype: str,
     trust_remote_code: bool = False,
     preserve_mtp: bool = False,
+    text_only: bool = False,
 ) -> None:
     """Build a loadable 4-bit sensitivity proxy without loading the source.
 
@@ -13523,11 +15370,7 @@ def _build_streaming_proxy_for_sensitivity(
                     if _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)
                     else base_gs
                 )
-                if (
-                    pred is not False
-                    and len(shape) >= 2
-                    and shape[-1] % tensor_gs == 0
-                ):
+                if pred is not False and len(shape) >= 2 and shape[-1] % tensor_gs == 0:
                     if (
                         mx.issubdtype(w_mx.dtype, mx.floating)
                         and w_mx.dtype != target_dtype
@@ -13605,10 +15448,15 @@ def _build_streaming_proxy_for_sensitivity(
         "_oq_use_budget_plan",
         "_oq_non_quantizable",
         "_oq_imatrix_capture_skip",
+        *SOURCE_RECORDS,
     ):
         output_config.pop(temp_key, None)
     if not preserve_mtp:
         _normalize_mtp_in_config(output_config)
+    if text_only:
+        output_config.pop("optiq_vision", None)
+    else:
+        _normalize_optiq_vision_in_config(output_config, source)
     quant_info = dict(quantization_config)
     for key, val in per_layer_config.items():
         quant_info[key] = val
@@ -13618,7 +15466,7 @@ def _build_streaming_proxy_for_sensitivity(
     with open(output / "config.json", "w") as f:
         json.dump(output_config, f, indent=2, ensure_ascii=False)
 
-    _copy_model_sidecars(source, output)
+    _copy_model_sidecars(source, output, text_only=text_only)
 
 
 def _measure_sensitivity_from_quantized_model(
@@ -13688,7 +15536,9 @@ def _measure_sensitivity_from_quantized_model(
                     apply_mlx_vlm_mtp_runtime_patch()
                     prev_active = is_mtp_active()
                     set_mtp_active(True)
-                    restore_mtp_active = lambda: set_mtp_active(prev_active)  # noqa: E731
+                    restore_mtp_active = lambda: set_mtp_active(
+                        prev_active
+                    )  # noqa: E731
                 except Exception as e:
                     logger.debug(
                         f"mlx-vlm MTP runtime patch skipped for proxy sensitivity: {e}"
@@ -13707,6 +15557,7 @@ def _measure_sensitivity_from_quantized_model(
                 # Match the imatrix and non-proxy sensitivity load paths.
                 strict=False,
             )
+            check_loaded(model)
             tokenizer = load_tokenizer(
                 Path(model_path), {"trust_remote_code": trust_remote_code}
             )
@@ -13743,6 +15594,8 @@ def _measure_sensitivity_from_quantized_model(
                 lazy=True,
                 trust_remote_code=trust_remote_code,
             )
+    except (FormatRefusedError, LoadHookError):
+        raise
     except Exception as e:
         logger.error(f"Sensitivity proxy load failed ({e})")
         return {}

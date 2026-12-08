@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+import mlx_lm.utils
 from mlx.utils import tree_flatten
-from mlx_lm.utils import load_model
 
+from ...patches.format_load import check_loaded
 from ...patches.inkling2 import cache as windows
 from ...patches.inkling2 import model as inkling2
 from ...utils.model_loading import maybe_apply_pre_load_patches
@@ -163,12 +164,15 @@ class Inkling2Adapter(StageAdapter):
                 loaded.update(out)
                 return out
 
-        lm, _ = load_model(
+        lm, _ = mlx_lm.utils.load_model(
             Path(path),
             lazy=True,
             strict=False,
             get_model_classes=lambda config: (First, inkling2.ModelArgs),
         )
+        # Its layers of a format refused before anything else is said of
+        # them, or evaluated.
+        check_loaded(lm)
         missing = [n for n, _ in tree_flatten(lm.parameters()) if n not in loaded]
         if missing:
             raise ValueError(

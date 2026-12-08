@@ -111,8 +111,10 @@ _GPU_SERIAL_TESTS = {
         "test_fused_combine_sigmoid_matches_every_gate_encoding",
     },
     "test_qwen35_moe_verify_window.py": {
+        "test_a_failed_one_token_launch_keeps_windows_composed",
+        "test_a_window_launch_that_does_not_compile_falls_back_to_the_composed_verifier",
         "test_batched_decode_rows_equal_one_token_decode",
-        "test_kernel_failure_falls_back_to_the_composed_verifier",
+        "test_gate_up_qmv_window_and_batched_rows_equal_one_token_decode",
         "test_quantized_router_window_rows_equal_one_token_decode",
         "test_router_ties_and_high_experts",
         "test_top8_window_and_batched_rows_equal_one_token_decode",
@@ -534,6 +536,38 @@ def _hermetic_discovery_links(monkeypatch):
     if discovery is not None:
         monkeypatch.setattr(discovery, "interface_link", lambda ip: None)
     yield
+
+
+@pytest.fixture(autouse=True)
+def dot_defects():
+    """A quant format's defective dot(), tile() or codes() costs a model its
+    fused kernels, not its forward (omlx.formats.dot, tile, codes). A test
+    that meets one fails at its teardown, unless it removes the defect from
+    this set."""
+    from omlx.formats import testing
+
+    with testing.no_dot_defects() as defects:
+        yield defects
+
+
+@pytest.fixture(autouse=True)
+def kernel_proofs():
+    """A launch that fails keeps every kernel of its faces and shapes on the
+    composed path for the life of the process (omlx.formats.kernels.Proof).
+    Each test proves its own launches (omlx.formats.testing.fresh_proofs)."""
+    from omlx.formats import testing
+
+    with testing.fresh_proofs() as proofs:
+        yield proofs
+
+
+@pytest.fixture
+def monkeypatch(dot_defects, kernel_proofs, monkeypatch):
+    """pytest's monkeypatch, started inside the two blocks of
+    omlx.formats.testing: a test's monkeypatch.setattr of what a block
+    swapped is undone before the block ends and gives the process its own
+    back."""
+    return monkeypatch
 
 
 @pytest.fixture(autouse=True)

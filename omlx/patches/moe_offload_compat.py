@@ -29,19 +29,46 @@ _SUPPORTED_TYPES = frozenset(
 _OQH_TYPES = frozenset({"deepseek_v41"})
 
 
+# Why a checkpoint in a quant format offloads none of its experts: its
+# load goes on with every expert resident.
+IN_QUANT_FORMAT = (
+    "MoE expert offload serves no checkpoint in a quant format: it loads with "
+    "every expert resident."
+)
+
+
+def in_ported_family(config) -> bool:
+    """Whether the stock switch loads this family's matrices as format layers:
+    its experts then stay resident too (DEFERRED row 14)."""
+    from .format_load import ported_family
+
+    return ported_family(config)
+
+
+def in_quant_format(config) -> bool:
+    """Whether a checkpoint's config records or names a quant format (its
+    text model's too), or keeps a damaged record of them: a model with any
+    format's layer offloads none of its experts."""
+    from .format_load import _format_mode
+
+    return _format_mode(config) is not None
+
+
 def moe_offload_compatibility(model_path):
     """Return eligibility and a reason without loading any model tensors."""
     try:
         path = Path(model_path).expanduser().resolve()
         config = path / "config.json"
         raw = json.loads(config.read_text())
-        if raw.get("model_type") not in _SUPPORTED_TYPES:
-            return False, "MoE expert offload is not supported for this model type."
         if is_oqh_config(raw) and raw.get("model_type") not in _OQH_TYPES:
             return (
                 False,
                 "MoE expert offload does not read oQh experts of this model type.",
             )
+        if in_quant_format(raw) or in_ported_family(raw):
+            return False, IN_QUANT_FORMAT
+        if raw.get("model_type") not in _SUPPORTED_TYPES:
+            return False, "MoE expert offload is not supported for this model type."
         files = [config, *path.glob("*.safetensors")]
         index = path / "model.safetensors.index.json"
         if index.exists():

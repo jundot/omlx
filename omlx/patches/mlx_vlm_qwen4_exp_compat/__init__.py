@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,8 @@ from ...model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
 
-_VENDOR_MLX_VLM = Path(__file__).resolve().parent / "vendor" / "mlx_vlm"
+_VENDOR_MLX_VLM = (Path(__file__).resolve().parent / "vendor" / "mlx_vlm").resolve()
+_LOCK = threading.Lock()
 _APPLIED = False
 
 
@@ -29,17 +32,62 @@ def _append_package_path(package: Any, path: Path) -> None:
 
 
 def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
-    """Expose ``mlx_vlm.models.qwen4_exp`` from oMLX's vendor tree."""
-    global _APPLIED
-    if _APPLIED:
-        return False
+    """Expose ``mlx_vlm.models.qwen4_exp`` from oMLX's vendor tree.
 
-    try:
+    Returns False when already applied or when mlx-vlm itself is not
+    installed (a non-VLM environment has nothing to patch); every other
+    failure propagates, so a qwen4_exp load can never continue on a
+    half-applied patch.
+    """
+    global _APPLIED
+    with _LOCK:
+        if _APPLIED:
+            return False
+
+        # The vendor must be installed before anything imports the installed
+        # qwen4_exp: a module sys.modules already holds cannot be replaced
+        # without leaving two copies in the process, so refuse loudly and name
+        # the fix. ``maybe_apply_pre_load_patches`` installs this patch before
+        # the family module can be imported (capability detection, the served
+        # load, the worker's pre-load all go through it).
+        shadowed = sorted(
+            (
+                (name, module)
+                for name, module in list(sys.modules.items())
+                if name == "mlx_vlm.models.qwen4_exp"
+                or name.startswith("mlx_vlm.models.qwen4_exp.")
+            ),
+            key=lambda item: item[0],
+        )
+        foreign = [
+            (name, module)
+            for name, module in shadowed
+            if not getattr(module, "__file__", None)
+            or _VENDOR_MLX_VLM not in Path(module.__file__).resolve().parents
+        ]
+        if foreign:
+            name, module = foreign[0]
+            raise RuntimeError(
+                f"{name} was imported from {getattr(module, '__file__', '?')!r} "
+                "before oMLX's qwen4_exp compat patch: install the patch before "
+                "anything imports the model module (maybe_apply_pre_load_patches "
+                "does)"
+            )
+
         # transformers: import-checks remote tokenizer code; xgrammar imports torch.
         install_torch_stub()
-        import mlx_vlm
+        try:
+            import mlx_vlm
+        except ModuleNotFoundError as exc:
+            if exc.name != "mlx_vlm":
+                raise
+            logger.debug("mlx-vlm is not installed; the qwen4_exp patch is skipped")
+            return False
         import mlx_vlm.models
 
+        # From here every failure propagates: the vendor import already
+        # registers the family module, so a load that went on would run a
+        # half-patched model. The engine turns the error into PreLoadPatchError.
         _append_package_path(mlx_vlm, _VENDOR_MLX_VLM)
         _append_package_path(mlx_vlm.models, _VENDOR_MLX_VLM / "models")
         importlib.import_module("mlx_vlm.models.qwen4_exp")
@@ -58,13 +106,10 @@ def apply_mlx_vlm_qwen4_exp_compat_patch() -> bool:
         _patch_prompt_utils()
         _patch_prompt_loop()
         _patch_model_file_bypass()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Qwen4-Exp mlx-vlm registration failed: %s", exc)
-        return False
 
-    _APPLIED = True
-    logger.info("Qwen4-Exp mlx-vlm compatibility patch applied")
-    return True
+        _APPLIED = True
+        logger.info("Qwen4-Exp mlx-vlm compatibility patch applied")
+        return True
 
 
 def _patch_model_file_bypass() -> None:

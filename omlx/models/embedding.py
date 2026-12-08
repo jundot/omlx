@@ -23,6 +23,11 @@ from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.embedding_loader import load_embedding_model
 from mlx_vlm.utils import load_audio, load_config, load_processor
 
+from ..patches.format_load import (
+    apply_format_load_patch,
+    check_loaded,
+    refuse_format_checkpoint,
+)
 from ..patches.mlx_vlm_embedding_gemma2_compat import (
     apply_mlx_vlm_embedding_gemma2_compat_patch,
 )
@@ -536,6 +541,8 @@ class MLXEmbeddingModel:
         if not self.audio_enabled:
             config["audio_config"] = None
         model = load_embedding_model(model_path, config=config)
+        # Before anything runs it: no forward computes on a placeholder.
+        check_loaded(model)
         apply_mlx_vlm_embedding_gemma2_compat_patch()
         processor = load_processor(model_path, add_detokenizer=False)
         model.max_input_length = context_length
@@ -564,6 +571,10 @@ class MLXEmbeddingModel:
         """Load the model and processor/tokenizer."""
         if self._loaded:
             return
+
+        refuse_format_checkpoint(self.model_name, "embedding")
+        # Wrap library entry points too, including paths resolved from Hub IDs.
+        apply_format_load_patch()
 
         # mlx-vlm embedding models pool inside their forward and return
         # float32 text_embeds, so the declared pooling mode is not applied.
@@ -612,6 +623,8 @@ class MLXEmbeddingModel:
 
             self._using_native = False
             self._detect_input_key_remapping()
+            # Before the compile's warm-up runs it on a placeholder.
+            check_loaded(self.model)
             self._is_compiled = self._try_compile()
             self._loaded = True
             logger.info(

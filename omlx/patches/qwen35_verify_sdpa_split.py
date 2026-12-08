@@ -31,8 +31,13 @@ ops are available: one threadgroup per KV head and key split holds the rows
 of all its query heads, so each key block is read once per group. Otherwise
 blocks of four to eight rows use ``_wide_causal_sdpa``: one threadgroup per
 query head and key split holds all rows with simdgroup matrices. Both merge
-the splits in a second launch, and probabilities enter the value product in
-bf16.
+the splits in a second launch. ``_wide_causal_sdpa`` stages its
+probabilities and its value tile in FP32 (C1.2); the tensor-op path keeps
+them in the input dtype.
+
+Three-row verify blocks of the Qwen3.8-Flash-Next (qwen4_exp) geometry
+(24 query / 2 KV heads, at most 256 keys) use ``_short_causal_sdpa``: one
+launch over the exact bottom-right causal window.
 
 MTP draft chains attend through ``ChainKVCache``: chain rows stay in a short
 tail next to the head's cache, and ``prefix_tail_attention`` reads both.
@@ -68,6 +73,95 @@ def _log_engaged(q_len: int) -> None:
             "[verify-split] hd-256 causal vector attention engaged (q_len=%d)",
             q_len,
         )
+
+
+# One threadgroup owns a query row and head. Each SIMD group streams a
+# different subsequence of causal keys. The per-group partial softmax sums fit
+# in threadgroup memory (they are bounded by the key-block walk, not by
+# kv_len); the 256-key short-path limit is a performance choice, not a
+# capacity one.
+_SHORT_CAUSAL_SOURCE = """
+    constexpr uint simds = 8;
+    const uint lane = thread_index_in_simdgroup;
+    const uint group = simdgroup_index_in_threadgroup;
+    const uint head = threadgroup_position_in_grid.y;
+    const uint row = threadgroup_position_in_grid.z;
+    const int end = k_shape[2] - ROWS + int(row) + 1;
+    const device T* query = q + head * q_strides[1] + row * q_strides[2];
+    const device T* keys = k + (head / GQA) * k_strides[1];
+    const device T* values = v + (head / GQA) * v_strides[1];
+
+    float qv[8], numerator[8] = {};
+    for (uint i = 0; i < 8; ++i)
+        qv[i] = float(query[(lane * 8 + i) * q_strides[3]]) * float(scale);
+    float maximum = -INFINITY;
+    float denominator = 0.0f;
+    for (int key = int(group); key < end; key += simds) {
+        float score = 0.0f;
+        for (uint i = 0; i < 8; ++i) {
+            uint channel = lane * 8 + i;
+            score += qv[i] * float(keys[key * k_strides[2] + channel * k_strides[3]]);
+        }
+        score = simd_sum(score);
+        float next = max(maximum, score);
+        float rescale = fast::exp(maximum - next);
+        float prob = fast::exp(score - next);
+        for (uint i = 0; i < 8; ++i) {
+            float value = float(values[key * v_strides[2] + (lane*8+i) * v_strides[3]]);
+            numerator[i] = numerator[i] * rescale + prob * value;
+        }
+        denominator = denominator * rescale + prob;
+        maximum = next;
+    }
+
+    threadgroup float partial[simds][256];
+    threadgroup float maxima[simds], sums[simds];
+    if (lane == 0) {
+        maxima[group] = maximum;
+        sums[group] = denominator;
+    }
+    for (uint i = 0; i < 8; ++i)
+        partial[group][lane * 8 + i] = numerator[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint channel = group * 32 + lane;
+    float peak = -INFINITY;
+    for (uint j = 0; j < simds; ++j) peak = max(peak, maxima[j]);
+    float weighted = 0.0f, total = 0.0f;
+    for (uint j = 0; j < simds; ++j) {
+        float weight = fast::exp(maxima[j] - peak);
+        total += sums[j] * weight;
+        weighted += partial[j][channel] * weight;
+    }
+    out[(head * ROWS + row) * 256 + channel] = T(weighted / total);
+"""
+
+
+@functools.cache
+def _short_causal_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_verify_attn_short_causal",
+        input_names=["q", "k", "v", "scale"],
+        output_names=["out"],
+        source=_SHORT_CAUSAL_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+def _short_causal_sdpa(queries, keys, values, scale):
+    _, heads, rows, _ = queries.shape
+    return _short_causal_kernel()(
+        inputs=[queries, keys, values, mx.array(scale, dtype=mx.float32).reshape(())],
+        template=[
+            ("T", queries.dtype),
+            ("ROWS", rows),
+            ("GQA", heads // keys.shape[1]),
+        ],
+        grid=(256, heads, rows),
+        threadgroup=(256, 1, 1),
+        output_shapes=[queries.shape],
+        output_dtypes=[queries.dtype],
+    )[0]
 
 
 def _chunked_causal_sdpa(queries, keys, values, scale, limit: int):
@@ -190,7 +284,7 @@ _WIDE_PARTIAL = """
     constexpr int D = 256;
     constexpr int BK = 32;
     constexpr int SS = 36;   // padded partial-S row stride (floats)
-    constexpr int PS = 40;   // padded P row stride (bf16)
+    constexpr int PS = 40;   // padded P row stride (floats: C1.2 P in FP32)
     uint tid = thread_position_in_threadgroup.x;
     uint sg = tid / 32;
     uint lane = tid % 32;
@@ -206,7 +300,7 @@ _WIDE_PARTIAL = """
     int t_end = min(t_begin + chunk, T);
 
     threadgroup float Sp[4 * 8 * SS];
-    threadgroup T_ P[8 * PS];
+    threadgroup float P[8 * PS];
     threadgroup float st_m[8];
     threadgroup float st_l[8];
     threadgroup float st_a[8];
@@ -269,7 +363,7 @@ _WIDE_PARTIAL = """
             for (int e = 0; e < 2; ++e) {
                 float p = m_new == -INFINITY ? 0.0f : exp(sv[e] - m_new);
                 rsum += p;
-                P[r * PS + cp + e] = T_(p);
+                P[r * PS + cp + e] = p;
             }
             for (int off = 1; off < 16; off <<= 1)
                 rsum += simd_shuffle_xor(rsum, ushort(off));
@@ -289,15 +383,22 @@ _WIDE_PARTIAL = """
             o[j].thread_elements()[1] *= alpha;
         }
         for (int kt = 0; kt < 4; ++kt) {
-            simdgroup_matrix<T_, 8, 8> pa;
+            // C1.2: the probabilities reach the P x V product in FP32, and V
+            // is widened to FP32 before it (a bf16 P loses tail mass that a
+            // large V turns into a visible error).
+            simdgroup_matrix<float, 8, 8> pa;
             simdgroup_load(pa, P + kt * 8, PS);
             int ts = min(t0 + kt * 8, T - 8);
             // Issue the tile's value loads before the products that use them.
-            simdgroup_matrix<T_, 8, 8> vb[8];
+            simdgroup_matrix<T_, 8, 8> vt[8];
             for (int j = 0; j < 8; ++j)
-                simdgroup_load(vb[j], vh + ts * vst + j * 8, vst);
-            for (int j = 0; j < 8; ++j)
-                simdgroup_multiply_accumulate(o[j], pa, vb[j], o[j]);
+                simdgroup_load(vt[j], vh + ts * vst + j * 8, vst);
+            for (int j = 0; j < 8; ++j) {
+                simdgroup_matrix<float, 8, 8> vb;
+                vb.thread_elements()[0] = float(vt[j].thread_elements()[0]);
+                vb.thread_elements()[1] = float(vt[j].thread_elements()[1]);
+                simdgroup_multiply_accumulate(o[j], pa, vb, o[j]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1014,6 +1115,19 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         # the tile kernels below round probabilities
                         # differently.
                         out = row_exact_causal_sdpa(queries, keys, values, scale, limit)
+                    elif (
+                        # Qwen3.8-Flash-Next verify geometry (24 query / 2 KV
+                        # heads, <= 256 keys): one short causal launch; the 27B
+                        # dense 24/4 layout and every other shape fall through
+                        # to the generic paths.
+                        q_len == 3
+                        and keys.shape[:2] == (1, 2)
+                        and keys.shape[2] <= 256
+                        and queries.shape[1] == 24
+                        and getattr(values, "shape", None) == keys.shape
+                        and values.dtype == keys.dtype
+                    ):
+                        out = _short_causal_sdpa(queries, keys, values, scale)
                     elif (
                         q_len <= _WIDE_MAX_ROWS
                         and keys.shape[-2] >= _GQA_MIN_KEYS

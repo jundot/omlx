@@ -20,8 +20,10 @@ import json
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
 import mlx.core as mx
 
 from . import gguf
+from .custom_kernels.quant_matmul import fast as quant_fast
 from .engine import BaseEngine, BatchedEngine
 from .engine.decision import DecisionEngine
 from .engine.embedding import EmbeddingEngine
@@ -59,7 +62,11 @@ from .engine.transformers_engine import (
 )
 from .engine.transformers_llm import TransformersLLMEngine
 from .engine.tts import TTSEngine
-from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
+from .engine.vlm import (
+    OCR_MODEL_GENERATION_DEFAULTS,
+    PreLoadPatchError,
+    VLMBatchedEngine,
+)
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
@@ -72,6 +79,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_metal_out_of_memory,
 )
+from .formats import FormatRefusedError, LoadHookError
 from .lora_adapters import adapter_info
 from .model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
@@ -79,18 +87,18 @@ from .model_discovery import (
     format_size,
     is_realtime_stt_model,
 )
-from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     ModelSettings,
     a8_prefill_on,
-    ced_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    ced_prefill_on,
     is_qwen4_exp_model_type,
     specprefill_draft,
     validate_ane_prefill,
 )
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
+from .patches.format_load import check_engine_loader
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
     bundled_inkling2_dspark_path,
@@ -426,6 +434,9 @@ class EngineEntry:
     load_failed: bool = False  # Sticky until the next discovery refresh
     load_failure_message: str | None = None
     load_failure_at: float | None = None
+    # Recreate a typed refusal on cached retries without retaining loader frames.
+    load_refusal: Callable[[], Exception] | None = None
+    load_refusal_variant: tuple | None = None
 
 
 class EnginePool:
@@ -2011,11 +2022,30 @@ class EnginePool:
         entry.load_failed = False
         entry.load_failure_message = None
         entry.load_failure_at = None
+        entry.load_refusal = None
+        entry.load_refusal_variant = None
 
     def _mark_load_failure(self, entry: EngineEntry, exc: BaseException) -> None:
         entry.load_failed = True
         entry.load_failure_message = str(exc) or type(exc).__name__
         entry.load_failure_at = time.time()
+        if isinstance(exc, FormatRefusedError):
+            entry.load_refusal = partial(
+                FormatRefusedError,
+                exc.reason,
+                mode=exc.mode,
+                path=exc.path,
+                written=exc.written,
+                installed=exc.installed,
+            )
+        elif isinstance(exc, LoadHookError):
+            entry.load_refusal = partial(LoadHookError, entry.load_failure_message)
+        elif isinstance(exc, PreLoadPatchError):
+            entry.load_refusal = partial(
+                PreLoadPatchError, entry.load_failure_message
+            )
+        else:
+            entry.load_refusal = None
 
     def _raise_if_model_path_missing_locked(
         self, model_id: str, entry: EngineEntry
@@ -2038,6 +2068,8 @@ class EnginePool:
     def _raise_if_load_failed(self, model_id: str, entry: EngineEntry) -> None:
         if not entry.load_failed:
             return
+        if entry.load_refusal is not None:
+            raise entry.load_refusal()
         detail = entry.load_failure_message or "previous load attempt failed"
         logger.warning(
             "Skipping load retry for '%s' after cached failure: %s",
@@ -3016,6 +3048,12 @@ class EnginePool:
                     return entry.engine
 
             self._raise_if_model_path_missing_locked(model_id, entry)
+            requested_variant = (force_lm, expected_signature)
+            if (
+                entry.load_refusal is not None
+                and entry.load_refusal_variant != requested_variant
+            ):
+                self._clear_load_failure(entry)
             self._raise_if_load_failed(model_id, entry)
 
             # Pre-load admission against the memory ceiling from the
@@ -3236,11 +3274,16 @@ class EnginePool:
                     )
 
             # Now load the model
-            await self._load_engine(
-                model_id,
-                force_lm=force_lm,
-                runtime_settings=runtime_load_settings,
-            )
+            try:
+                await self._load_engine(
+                    model_id,
+                    force_lm=force_lm,
+                    runtime_settings=runtime_load_settings,
+                )
+            except (FormatRefusedError, LoadHookError, PreLoadPatchError):
+                if entry.load_refusal is not None:
+                    entry.load_refusal_variant = requested_variant
+                raise
 
             loaded = self._entries[model_id]
             if ngram_admission_override and expected_signature is not None:
@@ -4289,6 +4332,18 @@ class EnginePool:
                 raise asyncio.CancelledError
         task.result()
 
+    async def _release_loaded_engine(
+        self, entry: EngineEntry, engine: BaseEngine, resident_size: int
+    ) -> None:
+        """Take ``engine``, loaded as ``entry``'s, off it and stop it: a part of
+        its load (a drafter) was refused after it was placed."""
+        entry.engine = None
+        self._current_model_memory = max(0, self._current_model_memory - resident_size)
+        try:
+            await engine.stop()
+        except Exception as e:
+            logger.warning(f"Error stopping refused engine for {entry.model_id}: {e}")
+
     async def _load_engine(
         self,
         model_id: str,
@@ -4331,6 +4386,14 @@ class EnginePool:
             model_settings = runtime_settings
             if model_settings is None and self._settings_manager is not None:
                 model_settings = self._settings_manager.get_settings(model_id)
+            external = self.external_engine_id(model_id, model_settings)
+            engine_loader = (
+                TRANSFORMERS_ENGINE
+                if getattr(model_settings, "external_engine", None)
+                == TRANSFORMERS_ENGINE
+                else ("external" if external else effective_type)
+            )
+            check_engine_loader(entry.model_path, engine_loader)
             # A status read may have logged a forced offload long before this
             # load. Log it again next to the load.
             for kind in ("qwen4_ple_ssd_offload", "deepseek_v41_engram_ssd_offload"):
@@ -4558,6 +4621,16 @@ class EnginePool:
                 if isinstance(engine, SplashEngine):
                     await engine.stop()
                     raise
+                if isinstance(
+                    start_error,
+                    (FormatRefusedError, LoadHookError, PreLoadPatchError),
+                ):
+                    # A checkpoint's quant format refused, oMLX's load hook
+                    # unable to wrap a library's loader, or a family's
+                    # pre-load patches failed: the other library would meet
+                    # the same (or skip the patches and load the family
+                    # without them).
+                    raise
                 if transformers and (
                     version := latest_transformers(
                         get_global_settings().base_path
@@ -4599,6 +4672,14 @@ class EnginePool:
                     try:
                         await self._start_engine(engine)
                     except Exception as fallback_error:
+                        if isinstance(
+                            fallback_error,
+                            (FormatRefusedError, LoadHookError, PreLoadPatchError),
+                        ):
+                            # The other library's load of it was refused, could
+                            # not be wrapped, or failed a required pre-load
+                            # patch.
+                            raise
                         raise RuntimeError(
                             f"LM load failed (force_lm=True): {start_error}; "
                             f"VLM fallback also failed: {fallback_error}"
@@ -4635,6 +4716,14 @@ class EnginePool:
                     try:
                         await self._start_engine(engine)
                     except Exception as fallback_error:
+                        if isinstance(
+                            fallback_error,
+                            (FormatRefusedError, LoadHookError, PreLoadPatchError),
+                        ):
+                            # The other library's load of it was refused, could
+                            # not be wrapped, or failed a required pre-load
+                            # patch.
+                            raise
                         raise RuntimeError(
                             f"VLM load failed: {start_error}; "
                             f"LLM fallback also failed: {fallback_error}"
@@ -4726,6 +4815,8 @@ class EnginePool:
                     drafter = await loop.run_in_executor(
                         get_mlx_executor(), _load_dflash_sync
                     )
+                except (FormatRefusedError, LoadHookError):
+                    raise
                 except Exception as e:
                     logger.warning(
                         f"DFlash drafter load raised for {model_id} "
@@ -4757,6 +4848,8 @@ class EnginePool:
                             depth,
                             bool(fixed),
                         )
+                    except (FormatRefusedError, LoadHookError):
+                        raise
                     except Exception as e:
                         logger.warning(
                             f"MiniMax DSpark drafter load raised for {model_id}: "
@@ -4786,6 +4879,8 @@ class EnginePool:
                             depth,
                             bool(fixed),
                         )
+                    except (FormatRefusedError, LoadHookError):
+                        raise
                     except Exception as e:
                         logger.warning(
                             f"Inkling 2 DSpark drafter load raised for {model_id}: "
@@ -4816,6 +4911,8 @@ class EnginePool:
                     drafter = await loop.run_in_executor(
                         get_mlx_executor(), _load_drafter_sync
                     )
+                except (FormatRefusedError, LoadHookError):
+                    raise
                 except Exception as e:
                     logger.warning(
                         f"VLM MTP drafter load raised for {model_id} "
@@ -4908,6 +5005,18 @@ class EnginePool:
         except asyncio.CancelledError:
             if not load_completed:
                 self._schedule_failed_load_reclaim(model_id, pre_load_memory)
+            raise
+        except (
+            FormatRefusedError,
+            LoadHookError,
+            PreLoadPatchError,
+        ) as exc:
+            if load_completed:
+                load_completed = False
+                await self._release_loaded_engine(entry, engine, resident_size)
+            self._schedule_failed_load_reclaim(model_id, pre_load_memory)
+            if not entry.abort_loading and not entry_detached:
+                self._mark_load_failure(entry, exc)
             raise
         except Exception as exc:
             # A failed load can leave tens of GB of just-loaded weights

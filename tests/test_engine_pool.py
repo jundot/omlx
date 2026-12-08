@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1520,6 +1521,225 @@ class TestVLMFallback:
         assert isinstance(excinfo.value.__cause__, RuntimeError)
         assert isinstance(excinfo.value.__cause__.__cause__, TypeError)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_lm", [False, True], ids=["vlm", "force_lm"])
+    async def test_a_quant_format_refusal_is_loaded_with_no_other_library(
+        self, small_mock_model_dir, force_lm
+    ):
+        """A checkpoint whose quant format refuses it is not loaded again
+        with the other library, which would build the same layers: the
+        refusal surfaces as it was raised."""
+        from omlx.formats import FormatRefusedError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+        refusal = FormatRefusedError(
+            "written in layout 2; this plugin reads layout 1",
+            mode="myformat",
+            path=small_mock_model_dir,
+            written="my-package 0.2.0",
+            installed="my-package 0.1.0",
+        )
+        first = MagicMock()
+        first.start = AsyncMock(side_effect=refusal)
+        first.stop = AsyncMock()
+        engines = {"BatchedEngine": MagicMock(), "VLMBatchedEngine": MagicMock()}
+        engines["BatchedEngine" if force_lm else "VLMBatchedEngine"].return_value = (
+            first
+        )
+        with (
+            patch("omlx.engine_pool.BatchedEngine", engines["BatchedEngine"]),
+            patch("omlx.engine_pool.VLMBatchedEngine", engines["VLMBatchedEngine"]),
+            pytest.raises(FormatRefusedError) as excinfo,
+        ):
+            await pool._load_engine("model-a", force_lm=force_lm)
+
+        other = engines["VLMBatchedEngine" if force_lm else "BatchedEngine"]
+        other.assert_not_called()
+        assert excinfo.value is refusal
+        assert str(refusal) in str(excinfo.value)
+        assert "fallback" not in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_qwen4_exp_vlm_preload_failure_does_not_fall_back_to_llm(
+        self, small_mock_model_dir
+    ):
+        """A qwen4_exp pre-load failure is a load error: the LLM engine would
+        skip the patches and serve the family without its PLE/MTP setup."""
+        from omlx.engine.vlm import PreLoadPatchError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+        entry.config_model_type = "qwen4_exp"
+        failure = PreLoadPatchError(
+            "qwen4_exp's pre-load patches failed for model-a: boom"
+        )
+        vlm_engine = MagicMock()
+        vlm_engine.start = AsyncMock(side_effect=failure)
+        vlm_engine.stop = AsyncMock()
+        llm_engine = MagicMock()
+        with (
+            patch("omlx.engine_pool.BatchedEngine", llm_engine),
+            patch(
+                "omlx.engine_pool.VLMBatchedEngine",
+                MagicMock(return_value=vlm_engine),
+            ),
+            pytest.raises(PreLoadPatchError) as excinfo,
+        ):
+            await pool._load_engine("model-a")
+
+        llm_engine.assert_not_called()
+        assert excinfo.value is failure
+        assert "fallback" not in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_qwen4_exp_preload_failure_caches_and_retries_on_variant_change(
+        self, small_mock_model_dir
+    ):
+        """PreLoadPatchError is cached as a refusal on the same variant and
+        clears for retry when runtime_settings change."""
+        from omlx.engine.vlm import PreLoadPatchError
+        from omlx.model_settings import ModelSettings
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+        entry.config_model_type = "qwen4_exp"
+        failure = PreLoadPatchError(
+            "qwen4_exp's pre-load patches failed for model-a: boom"
+        )
+        vlm_engine = MagicMock()
+        vlm_engine.start = AsyncMock(side_effect=[failure, None])
+        vlm_engine.stop = AsyncMock()
+        s1 = ModelSettings(mtp_enabled=True)
+        s2 = ModelSettings(mtp_enabled=False)
+
+        with patch(
+            "omlx.engine_pool.VLMBatchedEngine",
+            MagicMock(return_value=vlm_engine),
+        ):
+            with pytest.raises(PreLoadPatchError) as first:
+                await pool.get_engine("model-a", runtime_settings=s1)
+            assert first.value is failure
+            assert entry.load_failed and entry.load_refusal is not None
+
+            with pytest.raises(PreLoadPatchError) as cached:
+                await pool.get_engine("model-a", runtime_settings=s1)
+            assert str(cached.value) == str(failure)
+            assert vlm_engine.start.await_count == 1
+
+            loaded = await pool.get_engine("model-a", runtime_settings=s2)
+            assert loaded is vlm_engine
+            assert vlm_engine.start.await_count == 2
+            assert not entry.load_failed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_lm", [True, False], ids=["force_lm", "vlm"])
+    async def test_qwen4_exp_force_lm_vlm_fallback_preload_failure_surfaces_as_is(
+        self, small_mock_model_dir, force_lm
+    ):
+        """A PreLoadPatchError from the fallback engine surfaces unchanged,
+        never wrapped into RuntimeError / ModelUnavailableError."""
+        from omlx.engine.vlm import PreLoadPatchError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+        entry.config_model_type = "qwen4_exp"
+        failure = PreLoadPatchError(
+            "qwen4_exp's pre-load patches failed for model-a: boom"
+        )
+        first, second = MagicMock(), MagicMock()
+        first.start = AsyncMock(side_effect=TypeError("unsupported"))
+        first.stop = AsyncMock()
+        second.start = AsyncMock(side_effect=failure)
+        second.stop = AsyncMock()
+        first_cls = "BatchedEngine" if force_lm else "VLMBatchedEngine"
+        second_cls = "VLMBatchedEngine" if force_lm else "BatchedEngine"
+        with (
+            patch(f"omlx.engine_pool.{first_cls}", return_value=first),
+            patch(f"omlx.engine_pool.{second_cls}", return_value=second),
+            pytest.raises(PreLoadPatchError) as excinfo,
+        ):
+            await pool._load_engine("model-a", force_lm=force_lm)
+
+        assert excinfo.value is failure
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_lm", [False, True], ids=["vlm", "force_lm"])
+    async def test_a_quant_format_refusal_on_the_fallback_load_surfaces_as_is(
+        self, small_mock_model_dir, force_lm
+    ):
+        """The first library fails before it reaches the layers; the other
+        one's load is refused: that refusal surfaces, not a RuntimeError."""
+        from omlx.formats import FormatRefusedError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+        refusal = FormatRefusedError("written in layout 2", mode="myformat")
+        first, second = MagicMock(), MagicMock()
+        first.start = AsyncMock(side_effect=TypeError("ModelArgs mismatch"))
+        first.stop = AsyncMock()
+        second.start = AsyncMock(side_effect=refusal)
+        first_cls = "BatchedEngine" if force_lm else "VLMBatchedEngine"
+        second_cls = "VLMBatchedEngine" if force_lm else "BatchedEngine"
+        with (
+            patch(f"omlx.engine_pool.{first_cls}", return_value=first),
+            patch(f"omlx.engine_pool.{second_cls}", return_value=second),
+            pytest.raises(FormatRefusedError) as excinfo,
+        ):
+            await pool._load_engine("model-a", force_lm=force_lm)
+
+        assert excinfo.value is refusal
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_lm", [False, True], ids=["vlm", "force_lm"])
+    @pytest.mark.parametrize("first_fails", [False, True], ids=["fallback", "first"])
+    async def test_a_load_hook_that_cannot_wrap_fails_every_load(
+        self, small_mock_model_dir, first_fails, force_lm
+    ):
+        """oMLX's load hook unable to wrap a library's loader: no other
+        library's load runs after it."""
+        from omlx.formats import LoadHookError
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+        error = LoadHookError("mlx_vlm.utils.load_model is a partial")
+        first, second = MagicMock(), MagicMock()
+        first.start = AsyncMock(
+            side_effect=error if first_fails else TypeError("ModelArgs mismatch")
+        )
+        first.stop = AsyncMock()
+        second.start = AsyncMock(side_effect=error)
+        first_cls = "BatchedEngine" if force_lm else "VLMBatchedEngine"
+        second_cls = "VLMBatchedEngine" if force_lm else "BatchedEngine"
+        with (
+            patch(f"omlx.engine_pool.{first_cls}", return_value=first),
+            patch(f"omlx.engine_pool.{second_cls}", return_value=second),
+            pytest.raises(LoadHookError) as excinfo,
+        ):
+            await pool._load_engine("model-a", force_lm=force_lm)
+
+        assert excinfo.value is error
+        assert second.start.await_count == (0 if first_fails else 1)
+
 
 class TestEnginePoolLRU:
     """Tests for LRU eviction logic."""
@@ -1982,6 +2202,162 @@ class TestEnginePoolAsync:
         assert load.call_args.args[0] == draft_path
         assert load.call_args.args[2:] == (3, False)
         engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("family", ["minimax_m3_vl", "inkling2"])
+    @pytest.mark.parametrize("failure", ["format", "hook", "ordinary", "aborted"])
+    async def test_bundled_draft_failure_preserves_the_reader_error(
+        self, pool_with_mock_engines, family, failure, monkeypatch
+    ):
+        from omlx.formats import FormatRefusedError, LoadHookError
+
+        pool = pool_with_mock_engines
+        entry = pool.get_entry("model-a")
+        entry.config_model_type = family
+        pool._scheduler_config.max_num_seqs = 1
+        path = Path(entry.model_path)
+        if family == "inkling2":
+            draft, lookup, read = path, "bundled_inkling2_dspark_path", "inkling2"
+        else:
+            draft, lookup, read = path / "dspark", "bundled_dspark_path", "minimax"
+            draft.mkdir()
+            (draft / "config.json").write_text(
+                json.dumps(
+                    {
+                        "text_config": {
+                            "hidden_size": 64,
+                            "num_hidden_layers": 1,
+                            "head_dim": 16,
+                            "num_key_value_heads": 2,
+                            "sliding_window": 32,
+                        }
+                    }
+                )
+            )
+        monkeypatch.setattr("omlx.engine_pool." + lookup, lambda _: draft)
+        error = {
+            "format": FormatRefusedError(
+                "unreadable", mode="toy", path=draft, written="old", installed="new"
+            ),
+            "hook": LoadHookError("loader has no hook"),
+            "ordinary": ValueError("missing optional draft"),
+            "aborted": FormatRefusedError("aborted load", mode="toy", path=draft),
+        }[failure]
+
+        def refuse_draft(*args, **kwargs):
+            if failure == "aborted":
+                entry.abort_loading = True
+            raise error
+
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        engine.stop = AsyncMock()
+        settings = ModelSettings(mtp_enabled=True)
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch.object(pool, "_schedule_failed_load_reclaim") as reclaim,
+            patch(
+                f"omlx.engine_pool.load_{read}_dspark_drafter", side_effect=refuse_draft
+            ) as loader,
+        ):
+            if failure == "ordinary":
+                assert (
+                    await pool.get_engine("model-a", runtime_settings=settings)
+                    is engine
+                )
+                engine.stop.assert_not_awaited()
+                reclaim.assert_not_called()
+            elif failure == "aborted":
+                with pytest.raises(type(error)) as aborted:
+                    await pool.get_engine("model-a", runtime_settings=settings)
+                assert aborted.value is error
+                assert not entry.load_failed and entry.load_refusal is None
+                engine.stop.assert_awaited_once()
+                reclaim.assert_called_once()
+            else:
+                with pytest.raises(type(error)) as first:
+                    await pool.get_engine("model-a", runtime_settings=settings)
+                assert first.value is error
+                with pytest.raises(type(error)) as cached:
+                    await pool.get_engine("model-a", runtime_settings=settings)
+                assert str(cached.value) == str(error)
+                assert cached.value is not error
+                assert entry.engine is None and entry.load_failed
+                assert entry.runtime_estimated_size is None
+                assert pool.current_model_memory == 0
+                engine.stop.assert_awaited_once()
+                reclaim.assert_called_once()
+                assert pool._load_time_observations == 0
+                await pool.prepare_cluster_reload("model-a", local_only=True)
+                assert not entry.load_failed and entry.load_refusal is None
+            loader.assert_called_once()
+            engine.set_dflash_drafter.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drafter", ["dflash", "vlm_mtp"])
+    @pytest.mark.parametrize("refusal", ["format", "hook"])
+    async def test_a_refused_drafter_takes_its_engine_off_the_entry(
+        self, pool_with_mock_engines, refusal, drafter
+    ):
+        """A drafter of a quant format refused: the model is not served
+        without it, now or at the next request."""
+        from omlx.formats import FormatRefusedError, LoadHookError
+        from omlx.model_settings import ModelSettings
+
+        pool = pool_with_mock_engines
+        pool.get_entry("model-a").config_model_type = "qwen3"
+        pool._scheduler_config.max_num_seqs = 8
+        resident = MagicMock()
+        resident.start = AsyncMock()
+        with patch("omlx.engine_pool.BatchedEngine", return_value=resident):
+            assert await pool.get_engine("model-b") is resident
+        charged = pool.current_model_memory
+        observations = pool._load_time_observations
+        assert charged > 0
+        if drafter == "dflash":
+            settings = ModelSettings(dflash_enabled=True, dflash_draft_model="/draft")
+            loader = "omlx.engine_pool.load_dflash_drafter"
+        else:
+            settings = ModelSettings(
+                vlm_mtp_enabled=True, vlm_mtp_draft_model="/assistant"
+            )
+            loader = "omlx.speculative.vlm_mtp.load_vlm_mtp_drafter"
+        engine = MagicMock()
+        engine.start = AsyncMock()
+        engine.stop = AsyncMock(
+            side_effect=RuntimeError("teardown failed") if refusal == "hook" else None
+        )
+        error = (
+            FormatRefusedError("refused", mode="toy")
+            if refusal == "format"
+            else LoadHookError("mlx_lm.utils.load_model is no function")
+        )
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+            patch(loader, side_effect=error) as load,
+        ):
+            for attempt in range(2):
+                with pytest.raises(type(error)) as raised:
+                    await pool.get_engine("model-a", runtime_settings=settings)
+                assert str(raised.value) == str(error)
+                if attempt == 0:
+                    assert raised.value is error
+        entry = pool.get_entry("model-a")
+        load.assert_called_once()
+        engine.stop.assert_awaited_once()
+        engine.set_dflash_drafter.assert_not_called()
+        engine.set_vlm_mtp_drafter.assert_not_called()
+        assert entry.engine is None and entry.load_failed
+        assert entry.runtime_estimated_size is None
+        assert entry.runtime_settle_size is None
+        assert pool.current_model_memory == charged
+        assert pool.get_entry("model-b").engine is resident
+        assert pool._load_time_observations == observations
+        # The failed optional drafter does not poison a plain target load.
+        plain = MagicMock()
+        plain.start = AsyncMock()
+        with patch("omlx.engine_pool.BatchedEngine", return_value=plain):
+            assert await pool.get_engine("model-a") is plain
 
     @pytest.mark.asyncio
     async def test_dflash_drafter_failure_reuses_requested_variant_while_leased(

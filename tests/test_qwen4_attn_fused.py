@@ -19,6 +19,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+from omlx.formats import testing
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_yarn import apply_qwen35_yarn_patch
 
@@ -252,8 +253,8 @@ def test_dense_rows_equal_mlx_path(monkeypatch, context, rows):
     attn = _attention(seed=3)
     cache = _prefill(attn, context, seed=4)
     prologues = _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11, 12))
-    # Windows whose rows share an SDPA plan take the kernels (a 16-row window
-    # at 2043 already passes the indexer's dense budget).
+    # The fused dense gate is the measured-faster route at <2K (decision 5)
+    # and serves decode and verify windows alike.
     dense = context + rows <= 2043 + 8
     if dense and attn_fused.row_plan(context + 1, context + rows) is not None:
         assert prologues == [rows, rows]
@@ -278,7 +279,9 @@ def test_masked_rows_equal_mlx_path(monkeypatch, context):
     cache = _prefill_chunked(attn, context, seed=8)
     for rows in (1, 2, 4, 8, 16):
         prologues = _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (13,))
-        assert prologues == [rows]
+        # Rule 33: the fused prologue serves one-row decode only; verify
+        # windows take the batched attention route (still equal to MLX's).
+        assert prologues == ([rows] if rows == 1 else [])
 
 
 @requires_kernels
@@ -298,7 +301,8 @@ def test_yarn_masked_rows_equal_mlx_path(monkeypatch):
     attn = _attention(seed=7, config=_YARN_CONFIG)
     cache = _prefill_chunked(attn, 2060, seed=8)
     for rows in (1, 4, 16):
-        assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (13,)) == [rows]
+        prologues = _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (13,))
+        assert prologues == ([rows] if rows == 1 else [])
 
 
 def test_fused_verify_rollback_then_decode_matches_mlx(monkeypatch):
@@ -471,13 +475,157 @@ def test_decode_prep_matches_mlx_path(monkeypatch, context, positions):
         mx.eval(out)
         return out
 
-    mx.random.seed(0)
-    x = (mx.random.normal((1, 1, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
-    got = step(x)
-    got_state = _state(cache)
-    cache.trim(1)
-    monkeypatch.setattr(attn_fused, "_DISABLED", True)
-    want = step(x)
-    want_state = _state(cache)
-    assert _bit_equal(got, want)
-    assert all(_bit_equal(g, w) for g, w in zip(got_state, want_state))
+    for seed in range(3):
+        mx.random.seed(seed)
+        x = (mx.random.normal((1, 1, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+        got = step(x)
+        got_state = _state(cache)
+        cache.trim(1)
+        monkeypatch.setattr(attn_fused, "_DISABLED", True)
+        want = step(x)
+        want_state = _state(cache)
+        cache.trim(1)
+        monkeypatch.setattr(attn_fused, "_DISABLED", False)
+        assert _bit_equal(got, want)
+        assert all(_bit_equal(g, w) for g, w in zip(got_state, want_state))
+
+
+@requires_kernels
+@pytest.mark.parametrize("rows", [1, 3, 8])
+@testing.verified("qwen4_exp")
+def test_format_attention_projections_fuse_and_match_the_generic_path(
+    monkeypatch, rows
+):
+    from omlx import formats
+    from omlx.formats.linear import FormatLinear
+    from tests.test_formats_kernels import _toy
+    from tests.test_formats_linear import _ToyFormat
+
+    formats.load()
+    face = dataclasses.replace(_toy("attention_rows"), dtypes=(mx.bfloat16,))
+    monkeypatch.setitem(formats._FORMATS, "toy", _ToyFormat(face))
+    attn = _attention(seed=147)
+    for i, (owner, name) in enumerate(
+        (
+            (attn, "q_proj"),
+            (attn, "k_proj"),
+            (attn, "v_proj"),
+            (attn.indexer, "index_qk_proj"),
+            (attn, "o_proj"),
+        )
+    ):
+        projection = owner[name]
+        n, groups = projection.scales.shape
+        k = groups * projection.group_size
+        mx.random.seed(194 + i)
+        codes = mx.random.randint(126, 131, (n, k)).astype(mx.uint8)
+        scales = mx.full((n,), 2.0**-6)
+        owner[name] = FormatLinear(
+            "toy", 8, 1, k, {"codes": codes, "group_scales": scales}
+        )
+
+    tiled = language.row_exact_qmv.quantized_linears_tiled
+    observed = []
+
+    def record(projections, x, *tile):
+        out = tiled(projections, x, *tile)
+        if out is not None:
+            observed.append(tuple(id(p) for p in projections))
+        return out
+
+    monkeypatch.setattr(language.row_exact_qmv, "quantized_linears_tiled", record)
+    cache = _prefill(attn, 0, seed=2)
+    prologues = _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (19,))
+    assert prologues == [rows]
+    # The four projections take the grouped plan's launch (no tiled call);
+    # o_proj keeps its single-plan tiled call.
+    assert observed == [(id(attn.o_proj),)]
+
+
+@requires_kernels
+@testing.verified("qwen4_exp")
+def test_format_attention_fused_output_fallback_stays_row_exact(monkeypatch):
+    """When o_proj is a FormatLinear without an exact dot face for the output
+    tile, multi-row _fused_output falls back to row_exact_qmv.quantized_linear
+    (one-row calls per row), not a multi-row matmul."""
+    from omlx import formats
+    from omlx.formats.linear import FormatLinear
+    from tests.test_formats_linear import _ToyFormat
+
+    formats.load()
+    monkeypatch.setitem(formats._FORMATS, "toy", _ToyFormat(None))
+    attn = _attention(seed=151)
+    projection = attn.o_proj
+    n, groups = projection.scales.shape
+    k = groups * projection.group_size
+    mx.random.seed(201)
+    codes = mx.random.randint(126, 131, (n, k)).astype(mx.uint8)
+    scales = mx.full((n,), 2.0**-6)
+    attn.o_proj = FormatLinear(
+        "toy", 8, 1, k, {"codes": codes, "group_scales": scales}
+    )
+
+    output = (mx.random.normal((1, 3, k)) * 0.5).astype(mx.bfloat16)
+    serial = mx.concatenate([attn.o_proj(output[:, r : r + 1]) for r in range(3)], 1)
+    mx.eval(output, serial)
+
+    ql_calls = []
+    real_ql = language.row_exact_qmv.quantized_linear
+
+    def spy_ql(linear, x):
+        ql_calls.append((linear, tuple(x.shape)))
+        return real_ql(linear, x)
+
+    seen_rows = []
+    real_call = FormatLinear.__call__
+
+    def spy_call(self, x):
+        if self is attn.o_proj:
+            seen_rows.append(x.shape[1])
+        return real_call(self, x)
+
+    monkeypatch.setattr(language.row_exact_qmv, "quantized_linear", spy_ql)
+    monkeypatch.setattr(FormatLinear, "__call__", spy_call)
+
+    got = attn._fused_output(output, 3)
+    mx.eval(got)
+    assert ql_calls == [(attn.o_proj, (1, 3, k))]
+    assert seen_rows == [1, 1, 1]
+    assert _bit_equal(got, serial)
+
+    one = attn._fused_output(output[:, :1], 1)
+    mx.eval(one)
+    assert _bit_equal(one, serial[:, :1])
+
+
+@requires_kernels
+def test_a_fused_decode_looks_up_the_group_plan_once(monkeypatch):
+    from omlx.patches import row_exact_qmv
+
+    attn = _attention(3)
+    cache = _prefill(attn, 700, 4)
+    assert attn_fused.row_plan(701, 701) is not None
+    groups = []
+    launches = []
+    real_plan = row_exact_qmv._group_plan
+    real_launch = row_exact_qmv._launch_group
+
+    def planning(linears, *args, **kwargs):
+        plan = real_plan(linears, *args, **kwargs)
+        if linears and linears[0] is attn.q_proj:
+            groups.append(plan)
+        return plan
+
+    def launching(plan, *args, **kwargs):
+        launches.append(plan)
+        return real_launch(plan, *args, **kwargs)
+
+    monkeypatch.setattr(row_exact_qmv, "_group_plan", planning)
+    monkeypatch.setattr(row_exact_qmv, "_launch_group", launching)
+    mx.random.seed(15)
+    x = (mx.random.normal((1, 1, _CONFIG.hidden_size)) * 0.5).astype(
+        mx.bfloat16
+    )
+    _step(attn, cache, x)
+    assert len(groups) == 1
+    assert groups[0] in launches

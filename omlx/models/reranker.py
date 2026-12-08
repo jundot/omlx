@@ -31,6 +31,11 @@ from ..model_discovery import (
     SUPPORTED_RERANKER_ARCHITECTURES,
     _is_causal_lm_reranker,
 )
+from ..patches.format_load import (
+    apply_format_load_patch,
+    check_loaded,
+    refuse_format_checkpoint,
+)
 from ..patches.modernbert_attention import patch_modernbert_attention
 from ..patches.qwen3_sliding_window import apply_qwen3_sliding_window_patch
 from ..utils.image import load_image
@@ -805,6 +810,10 @@ class MLXRerankerModel:
         if self._loaded:
             return
 
+        refuse_format_checkpoint(self.model_name, "reranker")
+        # Wrap library entry points too, including paths resolved from Hub IDs.
+        apply_format_load_patch()
+
         # Check architecture before loading
         self._validate_architecture()
 
@@ -852,6 +861,8 @@ class MLXRerankerModel:
                     config = self.model.config
                     self._num_labels = getattr(config, "num_labels", None)
 
+            # Before the compile's warm-up runs it on a placeholder.
+            check_loaded(self.model)
             # Try mx.compile for persistent Metal kernel caching
             self._is_compiled = self._try_compile()
 

@@ -7,6 +7,8 @@ import ctypes
 import importlib
 import json
 import mmap
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -310,14 +312,9 @@ def test_yarn_rotary_matches_mlx_lm_yarn_rope_and_is_shared_by_the_indexer():
     position_ids = mx.broadcast_to(mx.array([positions])[None], (3, 1, 3))
     # GPU sin/cos at these angles differ by ~1e-4 across chip families.
     with mx.stream(mx.cpu):
-        rotated, _ = rotary.apply_rotary(
-            queries, keys, position_ids, cast_output=False
-        )
+        rotated, _ = rotary.apply_rotary(queries, keys, position_ids, cast_output=False)
         expected = mx.concatenate(
-            [
-                yarn(queries[:, :, i : i + 1], offset=p)
-                for i, p in enumerate(positions)
-            ],
+            [yarn(queries[:, :, i : i + 1], offset=p) for i, p in enumerate(positions)],
             axis=2,
         )
         assert mx.allclose(rotated, expected, atol=1e-5).item()
@@ -343,13 +340,65 @@ def test_qwen4_exp_model_file_checkpoints_resolve_to_vendored_module(tmp_path):
     assert module is qwen4_exp
 
 
+def _composed_trust_script(tmp_path, trust_first: bool) -> str:
+    path = repr(str(tmp_path))
+    steps = [
+        "import sys",
+        "",
+        'assert "omlx.utils.model_loading" not in sys.modules, "already imported"',
+        "import mlx_vlm.utils as utils",
+        "from omlx.patches.mlx_vlm_qwen4_exp_compat import (",
+        "    apply_mlx_vlm_qwen4_exp_compat_patch,",
+        ")",
+    ]
+    if trust_first:
+        steps.append("import omlx.utils.model_loading  # noqa: F401")
+    steps.append("apply_mlx_vlm_qwen4_exp_compat_patch()")
+    if not trust_first:
+        steps.append("import omlx.utils.model_loading  # noqa: F401")
+    steps += [
+        "assert (",
+        "    getattr(utils.get_model_and_args, \"_omlx_qwen4_exp_bypass\", False)",
+        "    is " + str(trust_first) + "), \"unexpected wrapper order\"",
+        "",
+        "module, model_type = utils.get_model_and_args(",
+        '    {"model_type": "qwen4_exp", "model_file": "qwen4_exp.py"},',
+        f"    model_path={path},",
+        ")",
+        'assert model_type == "qwen4_exp", model_type',
+        'assert module.__name__ == "mlx_vlm.models.qwen4_exp", module.__name__',
+        "",
+        "try:",
+        "    utils.get_model_and_args(",
+        '        {"model_type": "custom", "model_file": "model.py"},',
+        f"        model_path={path},",
+        "    )",
+        "except ValueError as error:",
+        '    assert "Trust Remote Code" in str(error), error',
+        "else:",
+        '    raise AssertionError("a custom model_file was not refused")',
+    ]
+    return "\n".join(steps)
+
+
+@pytest.mark.parametrize("trust_first", [False, True])
+def test_model_file_trust_composes_with_the_qwen4_bypass_in_either_order(
+    tmp_path, trust_first
+):
+    """In a shard that applies the qwen4 compat first, the trust check must
+    still see that the bypass drops ``model_file`` before the registry
+    lookup; a load that trusts the model first must behave the same, and
+    other custom files stay refused in both orders."""
+    code = _composed_trust_script(tmp_path, trust_first)
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
 @pytest.mark.parametrize("quantized", [False, True])
 def test_qwen4_small_hyper_connection_fusion_fails_closed(quantized):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
         Qwen4ExpGatedResidual,
         compile_hyper_connections,
-        fuse_hyper_connection_projections,
     )
 
     config = SimpleNamespace(
@@ -361,9 +410,7 @@ def test_qwen4_small_hyper_connection_fusion_fails_closed(quantized):
     mx.random.seed(17)
     module = Qwen4ExpGatedResidual(config)
     if quantized:
-        module.input_mix_weight_down = module.input_mix_weight_down.to_quantized(
-            32, 4
-        )
+        module.input_mix_weight_down = module.input_mix_weight_down.to_quantized(32, 4)
         module.block_inject_weight = module.block_inject_weight.to_quantized(32, 4)
 
     inputs = mx.random.normal((2, 3, 64)).astype(mx.bfloat16)
@@ -371,8 +418,6 @@ def test_qwen4_small_hyper_connection_fusion_fails_closed(quantized):
     verify_eager = module(inputs, target_verify=True)
     mx.eval(*eager, *verify_eager)
 
-    assert fuse_hyper_connection_projections(module) == 0
-    assert fuse_hyper_connection_projections(module) == 0
     fused = module(inputs)
     verify_fused = module(inputs, target_verify=True)
     mx.eval(*fused, *verify_fused)
@@ -412,33 +457,6 @@ def test_qwen4_small_hyper_connection_fusion_fails_closed(quantized):
     module._compiled_forward = compiled_forward
 
 
-def test_qwen4_hyper_connection_optimizations_fail_closed():
-    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-    from mlx_vlm.models.qwen4_exp.language import (
-        Qwen4ExpGatedResidual,
-        compile_hyper_connections,
-        fuse_hyper_connection_projections,
-    )
-
-    config = SimpleNamespace(
-        hc_count=2,
-        hidden_size=32,
-        hc_lowrank=32,
-        rms_norm_eps=1e-6,
-    )
-    incompatible = Qwen4ExpGatedResidual(config)
-    incompatible.block_inject_weight = incompatible.block_inject_weight.to_quantized(
-        32, 4
-    )
-    assert fuse_hyper_connection_projections(incompatible) == 0
-    assert hasattr(incompatible, "input_mix_weight_down")
-    assert hasattr(incompatible, "block_inject_weight")
-
-    already_compiled = Qwen4ExpGatedResidual(config)
-    assert compile_hyper_connections(already_compiled) == 1
-    assert fuse_hyper_connection_projections(already_compiled) == 0
-
-
 def test_qwen4_hyper_connection_compile_covers_uncombined_mixer():
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
@@ -462,54 +480,6 @@ def test_qwen4_hyper_connection_compile_covers_uncombined_mixer():
     assert mx.allclose(eager, compiled, rtol=1e-5, atol=1e-6).item()
 
 
-def test_qwen4_resident_ple_fuses_packed_shards_exactly():
-    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-    import mlx.nn as nn
-    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
-
-    mx.random.seed(43)
-    embedding = ShardedEmbedding((8,) * 4, 64)
-    embedding.shards = [
-        nn.QuantizedEmbedding.from_embedding(
-            shard,
-            group_size=32,
-            bits=4,
-            mode="affine",
-        )
-        for shard in embedding.shards
-    ]
-    indices = mx.array([[0, 9, 17, 31, 9]], dtype=mx.int32)
-    expected = embedding(indices)
-    mx.eval(expected)
-    scales_dtype = embedding.shards[0].scales.dtype
-    loads = []
-
-    def load_sources():
-        loads.append(1)
-        # Reloaded copies with another scales dtype must not replace the shards.
-        return [
-            SimpleNamespace(
-                weight=shard.weight,
-                scales=shard.scales.astype(mx.float16),
-                biases=shard.biases,
-            )
-            for shard in embedding.shards
-        ]
-
-    assert embedding.fuse_quantized_shards(load_sources) is True
-    assert embedding.fused.scales.dtype == scales_dtype
-    assert embedding.fuse_quantized_shards(load_sources) is False
-    assert len(loads) == 1
-    assert embedding.shards == []
-    # The fused arm performs one device gather and no longer consults the host
-    # shard boundaries after load.
-    embedding.shard_offsets = ()
-    actual = embedding(indices)
-    mx.eval(actual)
-
-    assert mx.array_equal(actual, expected).item()
-
-
 def test_qwen4_exp_load_enables_hyper_connection_optimizations(monkeypatch, caplog):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     import mlx.nn as nn
@@ -519,11 +489,9 @@ def test_qwen4_exp_load_enables_hyper_connection_optimizations(monkeypatch, capl
     model = model_module.Model.__new__(model_module.Model)
     nn.Module.__init__(model)
     base_load = MagicMock(return_value="loaded")
-    fuse = MagicMock(return_value=96)
     fuse_ple = MagicMock(return_value=1)
     compile_connections = MagicMock(return_value=97)
     monkeypatch.setattr(Qwen3_5Model, "load_weights", base_load)
-    monkeypatch.setattr(model_module, "fuse_hyper_connection_projections", fuse)
     monkeypatch.setattr(model_module, "fuse_resident_ple_embeddings", fuse_ple)
     monkeypatch.setattr(model_module, "compile_hyper_connections", compile_connections)
     monkeypatch.setattr(
@@ -538,19 +506,14 @@ def test_qwen4_exp_load_enables_hyper_connection_optimizations(monkeypatch, capl
 
     assert result == "loaded"
     base_load.assert_called_once_with(weights, strict=False)
-    fuse.assert_called_once_with(model)
     fuse_ple.assert_called_once_with(model)
     compile_connections.assert_called_once_with(model)
-    assert (
-        "96 exact hybrid projection pairs, 97 compiled decode paths"
-        in caplog.text
-    )
+    assert "97 compiled decode paths" in caplog.text
+    assert "exact hybrid projection pairs" not in caplog.text
     assert "Fused 1 resident Qwen4-Exp PLE table" in caplog.text
 
 
-def test_qwen4_exp_load_skips_projection_fusion_during_mtp_verify(
-    monkeypatch, caplog
-):
+def test_qwen4_exp_load_skips_projection_fusion_during_mtp_verify(monkeypatch, caplog):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     import mlx.nn as nn
     from mlx_vlm.models.qwen3_5 import Model as Qwen3_5Model
@@ -559,11 +522,9 @@ def test_qwen4_exp_load_skips_projection_fusion_during_mtp_verify(
     model = model_module.Model.__new__(model_module.Model)
     nn.Module.__init__(model)
     base_load = MagicMock(return_value=model)
-    fuse = MagicMock(return_value=96)
     fuse_ple = MagicMock(return_value=1)
     compile_connections = MagicMock(return_value=100)
     monkeypatch.setattr(Qwen3_5Model, "load_weights", base_load)
-    monkeypatch.setattr(model_module, "fuse_hyper_connection_projections", fuse)
     monkeypatch.setattr(model_module, "fuse_resident_ple_embeddings", fuse_ple)
     monkeypatch.setattr(model_module, "compile_hyper_connections", compile_connections)
     monkeypatch.setattr(
@@ -575,14 +536,10 @@ def test_qwen4_exp_load_skips_projection_fusion_during_mtp_verify(
 
     assert model.load_weights([], strict=False) is model
 
-    fuse.assert_not_called()
     fuse_ple.assert_called_once_with(model)
     compile_connections.assert_called_once_with(model)
-    assert "Skipped Qwen4-Exp exact hybrid projections" in caplog.text
-    assert (
-        "0 exact hybrid projection pairs, 100 compiled decode paths"
-        in caplog.text
-    )
+    assert "100 compiled decode paths" in caplog.text
+    assert "exact hybrid projection pairs" not in caplog.text
 
 
 def test_qwen4_exp_sanitize_keeps_converted_norm_values():
@@ -594,9 +551,7 @@ def test_qwen4_exp_sanitize_keeps_converted_norm_values():
             text_config=SimpleNamespace(tie_word_embeddings=False, num_hidden_layers=0)
         )
     )
-    result = Model.sanitize(
-        model, {"model.language_model.norm.weight": norm}
-    )
+    result = Model.sanitize(model, {"model.language_model.norm.weight": norm})
     assert mx.array_equal(result["language_model.model.norm.weight"], norm).item()
 
 
@@ -625,8 +580,7 @@ def _qwen4_rmsnorm_sanitize_fixture(*, include_mtp=False):
     )
     for layer_idx, residual in enumerate(anchor_residuals):
         path = (
-            f"language_model.model.layers.{layer_idx}."
-            "attn_hyper_connection.hc_norm"
+            f"language_model.model.layers.{layer_idx}." "attn_hyper_connection.hc_norm"
         )
         modules.append((path, Qwen4ExpRMSNorm(4)))
         key = f"{path}.weight"
@@ -717,9 +671,7 @@ def test_qwen4_exp_sanitize_recenters_ones_centered_base_and_mtp(tmp_path, caplo
 
         # Every other gamma recentres exactly in BF16 and keeps that dtype.
         for key in target_keys:
-            assert result[key].dtype == (
-                mx.float32 if key == fp32_key else mx.bfloat16
-            )
+            assert result[key].dtype == (mx.float32 if key == fp32_key else mx.bfloat16)
             assert mx.array_equal(
                 1.0 + result[key].astype(mx.float32),
                 shifted[key].astype(mx.float32),
@@ -845,10 +797,7 @@ def test_qwen4_exp_sanitize_adds_unit_ple_scale_for_bf16_checkpoint():
     result = Model.sanitize(model, {})
 
     assert list(name for name in result if name.endswith("weight_scale")) == [key]
-    assert mx.array_equal(
-        result[key], mx.ones((1,), dtype=mx.bfloat16)
-    ).item()
-
+    assert mx.array_equal(result[key], mx.ones((1,), dtype=mx.bfloat16)).item()
 
 def test_qwen4_exp_sanitize_splits_quantized_fused_experts():
     from mlx_vlm.models.qwen4_exp.qwen4_exp import Model
@@ -1684,7 +1633,9 @@ def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
     model(prefix, cache=step_cache)
     model(prefix, cache=serial_cache)
 
-    stepped = model(mx.array([[5]], dtype=mx.int32), cache=step_cache, return_hidden=True)
+    stepped = model(
+        mx.array([[5]], dtype=mx.int32), cache=step_cache, return_hidden=True
+    )
     serial = model(mx.array([[5]], dtype=mx.int32), cache=serial_cache)
     mx.eval(stepped.logits, stepped.hidden_states, serial.logits)
 
@@ -1698,7 +1649,9 @@ def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
         assert mx.array_equal(got, want).item()
 
     # The next window verifies on top of the step and rolls back as usual.
-    verified = model(mx.array([[6, 7]], dtype=mx.int32), cache=step_cache, return_hidden=True)
+    verified = model(
+        mx.array([[6, 7]], dtype=mx.int32), cache=step_cache, return_hidden=True
+    )
     assert verified.gdn_states.active
     model.rollback_speculative_cache(
         step_cache, verified.gdn_states, accepted=0, block_size=2
@@ -1708,7 +1661,6 @@ def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
         mx.argmax(verified.logits[:, :1], axis=-1), mx.argmax(first.logits, axis=-1)
     ).item()
     assert step_cache[1].offset == serial_cache[1].offset == 5
-
 
 
 def _assert_ple_state_matches(actual_cache, expected_cache):
@@ -1818,7 +1770,9 @@ def test_qwen4_fp16_model_stays_fp16_with_bf16_ple_table():
     model = LanguageModel(config.text_config, config)
     model.update(
         tree_map(
-            lambda x: x.astype(mx.float16) if mx.issubdtype(x.dtype, mx.floating) else x,
+            lambda x: (
+                x.astype(mx.float16) if mx.issubdtype(x.dtype, mx.floating) else x
+            ),
             model.parameters(),
         )
     )
@@ -1977,9 +1931,7 @@ def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
 
-    prefix = (
-        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
-    )
+    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
     tensors = {
         f"{prefix}.shard_0.weight": mx.arange(16, dtype=mx.float32)
         .reshape(4, 4)
@@ -2002,7 +1954,9 @@ def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
     )
     values = embedding(mx.array([[1, 6]], dtype=mx.int32))
     mx.eval(values)
-    expected = mx.stack([tensors[f"{prefix}.shard_0.weight"][1], tensors[f"{prefix}.shard_1.weight"][2]])[None]
+    expected = mx.stack(
+        [tensors[f"{prefix}.shard_0.weight"][1], tensors[f"{prefix}.shard_1.weight"][2]]
+    )[None]
     assert mx.array_equal(values, expected).item()
     assert embedding.last_touched_shards == (0, 1)
     assert embedding.rows_read == 2
@@ -2156,8 +2110,7 @@ def test_disk_backed_affine_ple_supports_all_oq_bits(tmp_path, bits):
     expected_rows = []
     for shard_index in range(2):
         dense = (
-            mx.arange(4 * 160, dtype=mx.float32).reshape(4, 160) / 97
-            + shard_index * 10
+            mx.arange(4 * 160, dtype=mx.float32).reshape(4, 160) / 97 + shard_index * 10
         ).astype(mx.bfloat16)
         weight, scales, biases = mx.quantize(
             dense, group_size=32, bits=bits, mode="affine"
@@ -2225,9 +2178,13 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
     reader.rows_np = rows_np
 
     # One decode token: a row in each of the four shards.
-    indices = mx.array([[5, 2048 + 900, 2 * 2048 + 2047, 3 * 2048 + 1500]], dtype=mx.int32)
+    indices = mx.array(
+        [[5, 2048 + 900, 2 * 2048 + 2047, 3 * 2048 + 1500]], dtype=mx.int32
+    )
     values = embedding(indices)
-    assert mx.array_equal(values, mx.take(table, indices.reshape(-1), axis=0)[None]).item()
+    assert mx.array_equal(
+        values, mx.take(table, indices.reshape(-1), axis=0)[None]
+    ).item()
     advised = [event for event in events if event[0] == "advise"]
     assert len(advised) == 4 * 3 and events[: len(advised)] == advised
     for _, key, row in events[len(advised) :]:
@@ -2236,7 +2193,9 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
         row_bytes = (end - start) // entry["shape"][0]
         first = reader._data_start + start + row * row_bytes
         assert any(
-            begin % ple._PLE_PAGE_SIZE == 0 and begin <= first and first + row_bytes <= stop
+            begin % ple._PLE_PAGE_SIZE == 0
+            and begin <= first
+            and first + row_bytes <= stop
             for _, begin, stop in advised
         ), key
 
@@ -2510,6 +2469,8 @@ def test_qwen4_batch_qsa_trim_slices_indexer_arrays():
     assert batch.index_offset == 5
     assert batch.index_keys.shape[1] == 5
     assert batch.index_position_ids.shape[-1] == 5
+
+
 def _make_bound_qwen4_language_model(config):
     from mlx_vlm.models.qwen4_exp.language import LanguageModel, Qwen4ExpMTPModule
 
@@ -2577,13 +2538,25 @@ def _disk_ple(tmp_path, *, shards, rows, dims, bits=None, dtype=mx.bfloat16):
             tensors[f"{base}.weight"] = dense
             dense_rows.append(dense)
         else:
-            weight, scales, biases = mx.quantize(dense, group_size=32, bits=bits, mode="affine")
-            tensors[f"{base}.weight"], tensors[f"{base}.scales"], tensors[f"{base}.biases"] = weight, scales, biases
-            dense_rows.append(mx.dequantize(weight, scales, biases, group_size=32, bits=bits, mode="affine").astype(dtype))
+            weight, scales, biases = mx.quantize(
+                dense, group_size=32, bits=bits, mode="affine"
+            )
+            (
+                tensors[f"{base}.weight"],
+                tensors[f"{base}.scales"],
+                tensors[f"{base}.biases"],
+            ) = (weight, scales, biases)
+            dense_rows.append(
+                mx.dequantize(
+                    weight, scales, biases, group_size=32, bits=bits, mode="affine"
+                ).astype(dtype)
+            )
     mx.eval(*tensors.values(), *dense_rows)
     filename = "model-00001-of-00001.safetensors"
     mx.save_safetensors(str(tmp_path / filename), tensors, metadata={"format": "mlx"})
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {key: filename for key in tensors}}), encoding="utf-8")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: filename for key in tensors}}), encoding="utf-8"
+    )
     table = mx.concatenate(dense_rows)
     embedding = DiskBackedShardedEmbedding(tmp_path, prefix, (rows,) * shards, dims=dims)
     # Converted checkpoints store the shared scale in the checkpoint dtype.
@@ -2593,9 +2566,13 @@ def _disk_ple(tmp_path, *, shards, rows, dims, bits=None, dtype=mx.bfloat16):
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("bits", [None, 4, 5])
-def test_disk_backed_ple_gathers_a_chunk_with_one_upload_per_tensor(tmp_path, bits, dtype):
+def test_disk_backed_ple_gathers_a_chunk_with_one_upload_per_tensor(
+    tmp_path, bits, dtype
+):
     """A chunk's rows are assembled on the host and uploaded once per tensor, not once per shard."""
-    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
+    embedding, table = _disk_ple(
+        tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype
+    )
     mx.random.seed(11)
     indices = mx.random.randint(0, 24, (2, 40)).astype(mx.int32)
     mx.eval(indices)
@@ -2631,16 +2608,22 @@ def test_disk_backed_ple_prefetch_serves_the_matching_call(tmp_path):
     values_other = embedding(other)
     mx.eval(values_other)
     assert embedding.last_prefetch_hit is True
-    assert mx.array_equal(values_other, mx.take(table, other.reshape(-1), axis=0)[None]).item()
+    assert mx.array_equal(
+        values_other, mx.take(table, other.reshape(-1), axis=0)[None]
+    ).item()
     assert embedding(other) is not None and embedding.last_prefetch_hit is False
     values = embedding(first)
     mx.eval(values)
     assert embedding.last_prefetch_hit is False
-    assert mx.array_equal(values, mx.take(table, first.reshape(-1), axis=0)[None]).item()
+    assert mx.array_equal(
+        values, mx.take(table, first.reshape(-1), axis=0)[None]
+    ).item()
     values = embedding(other)
     mx.eval(values)
     assert embedding.last_prefetch_hit is False
-    assert mx.array_equal(values, mx.take(table, other.reshape(-1), axis=0)[None]).item()
+    assert mx.array_equal(
+        values, mx.take(table, other.reshape(-1), axis=0)[None]
+    ).item()
     embedding.close()
 
 
@@ -2674,7 +2657,9 @@ def test_prompt_loop_without_a_prefetch_hook_is_unchanged():
         def __call__(self, tokens, cache=None):
             forwards.append(tokens.shape[1])
 
-    PromptProcessingBatch(Model(), uids=[0], caches=[[]], prefill_step_size=3).prompt([list(range(7))])
+    PromptProcessingBatch(Model(), uids=[0], caches=[[]], prefill_step_size=3).prompt(
+        [list(range(7))]
+    )
     assert forwards == [3, 3, 1]
 
 
@@ -2707,7 +2692,6 @@ def test_ngram_prefetch_computes_the_next_chunks_indices():
     mx.eval(embedding(chunk2, cache))
     assert seen["prefetch"].shape == seen["call"].shape
     assert mx.array_equal(seen["prefetch"], seen["call"]).item()
-
 
 
 @pytest.mark.parametrize("previous", [None, [[7, 0], [0, 0], [3, 9]]])
@@ -2804,9 +2788,14 @@ def test_ple_gathers_ahead_only_with_a_prefetching_table():
     config = _tiny_config()
     model = LanguageModel(config.text_config, config)
     assert model.ple_gathers_ahead() is False
-    ple = next(layer.ple for layer in model.model.layers if getattr(layer, "ple", None) is not None)
+    ple = next(
+        layer.ple
+        for layer in model.model.layers
+        if getattr(layer, "ple", None) is not None
+    )
     ple.ple_embedding.ngram_embedding.prefetch = lambda indices: None
     assert model.ple_gathers_ahead() is True
+
 
 def test_prompt_lookahead_keeps_the_schedulers_mrope_hook(monkeypatch):
     """The scheduler wraps prompt() to set mRoPE deltas first; the lookahead loop must run under it, not over it."""
@@ -2816,7 +2805,9 @@ def test_prompt_lookahead_keeps_the_schedulers_mrope_hook(monkeypatch):
     from mlx_lm.generate import PromptProcessingBatch
 
     order = []
-    monkeypatch.setattr(scheduler, "_prepare_mrope_prompt", lambda self: order.append("before"))
+    monkeypatch.setattr(
+        scheduler, "_prepare_mrope_prompt", lambda self: order.append("before")
+    )
 
     class Model:
         def __call__(self, tokens, cache=None):
@@ -2825,7 +2816,9 @@ def test_prompt_lookahead_keeps_the_schedulers_mrope_hook(monkeypatch):
         def prefetch_ple(self, next_ids, current_ids):
             order.append(("prefetch", next_ids.shape[1]))
 
-    PromptProcessingBatch(Model(), uids=[0], caches=[[]], prefill_step_size=4).prompt([list(range(6))])
+    PromptProcessingBatch(Model(), uids=[0], caches=[[]], prefill_step_size=4).prompt(
+        [list(range(6))]
+    )
     assert order == ["before", ("prefetch", 2), ("forward", 4), ("forward", 2)]
 
 
@@ -2947,7 +2940,12 @@ def _depthwise_conv_state(monkeypatch):
 
 def _depthwise_conv(channels, taps=4, dilation=3, dtype=mx.bfloat16, bias=False):
     conv = nn.Conv1d(
-        channels, channels, kernel_size=taps, dilation=dilation, groups=channels, bias=bias
+        channels,
+        channels,
+        kernel_size=taps,
+        dilation=dilation,
+        groups=channels,
+        bias=bias,
     )
     conv.weight = (mx.random.normal(conv.weight.shape) * 0.3).astype(dtype)
     if bias:
@@ -2956,11 +2954,11 @@ def _depthwise_conv(channels, taps=4, dilation=3, dtype=mx.bfloat16, bias=False)
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize(
-    "dtype,dilation,taps",
-    [(mx.bfloat16, 3, 4), (mx.float16, 1, 4), (mx.float32, 2, 3)],
-)
-def test_ple_depthwise_conv_kernel_is_bit_equal_to_conv1d(_depthwise_conv_state, dtype, dilation, taps):
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+@pytest.mark.parametrize("dilation,taps", [(3, 4), (1, 4), (2, 3)])
+def test_ple_depthwise_conv_kernel_is_bit_equal_to_conv1d(
+    _depthwise_conv_state, dtype, dilation, taps
+):
     language = _depthwise_conv_state
     mx.random.seed(dilation * 10 + taps)
     conv = _depthwise_conv(320, taps=taps, dilation=dilation, dtype=dtype)
@@ -2976,7 +2974,9 @@ def test_ple_depthwise_conv_kernel_is_bit_equal_to_conv1d(_depthwise_conv_state,
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_ple_depthwise_conv_one_pipeline_serves_every_length(_depthwise_conv_state, monkeypatch):
+def test_ple_depthwise_conv_one_pipeline_serves_every_length(
+    _depthwise_conv_state, monkeypatch
+):
     language = _depthwise_conv_state
     names = []
     real = mx.fast.metal_kernel
@@ -2989,11 +2989,15 @@ def test_ple_depthwise_conv_one_pipeline_serves_every_length(_depthwise_conv_sta
     monkeypatch.setitem(language._DEPTHWISE_CONV_STATE, "kernel", None)
     conv = _depthwise_conv(64)
     for rows in (5, 9, 100):
-        mx.eval(language._depthwise_conv1d(conv, mx.ones((1, rows + 9, 64), mx.bfloat16)))
+        mx.eval(
+            language._depthwise_conv1d(conv, mx.ones((1, rows + 9, 64), mx.bfloat16))
+        )
     assert names == ["omlx_qwen4_depthwise_conv1d"]
 
 
-def test_ple_depthwise_conv_unsupported_layouts_use_conv1d(_depthwise_conv_state, monkeypatch):
+def test_ple_depthwise_conv_unsupported_layouts_use_conv1d(
+    _depthwise_conv_state, monkeypatch
+):
     language = _depthwise_conv_state
     calls = []
     monkeypatch.setattr(
@@ -3017,7 +3021,9 @@ def test_ple_depthwise_conv_unsupported_layouts_use_conv1d(_depthwise_conv_state
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_state, monkeypatch):
+def test_ple_depthwise_conv_validation_mismatch_disables_kernel(
+    _depthwise_conv_state, monkeypatch
+):
     language = _depthwise_conv_state
 
     class Wrong:
@@ -3031,3 +3037,806 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+def test_qwen4_resident_ple_fuses_format_shards_exactly():
+    """U31: format shards join into one FormatEmbedding, unequal rows and
+    all, read by the format's own names."""
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    from omlx.formats import testing
+    from omlx.formats.linear import FormatEmbedding
+    from tests.test_format_embedding import RowReader, _packed
+
+    mx.random.seed(45)
+    # Five shards over nine rows: 2, 2, 2, 2 and 1.
+    embedding = ShardedEmbedding((2, 2, 2, 2, 1), 8)
+    reader = RowReader()
+    rows = _packed()
+    with testing.verified("qwen4_exp"):
+        shards, start = [], 0
+        for size in embedding.shard_sizes:
+            shards.append(
+                FormatEmbedding(
+                    reader,
+                    4,
+                    8,
+                    8,
+                    {name: v[start : start + size] for name, v in rows.items()},
+                )
+            )
+            start += size
+        embedding.shards = shards
+        indices = mx.array([[8, 0, 5, 3]], dtype=mx.int32)
+        want = embedding(indices)
+        mx.eval(want)
+
+        assert embedding.fuse_quantized_shards() is True
+        fused = embedding.fused
+        assert type(fused) is FormatEmbedding and fused.fmt is reader
+        assert (fused.num_embeddings, fused.dims) == (9, 8)
+        assert embedding.shards == []
+        assert mx.array_equal(fused(indices), want).item()
+        assert mx.array_equal(fused["codes"], rows["codes"]).item()
+
+        # A shard that still holds a load's placeholder is refused.
+        pending = ShardedEmbedding((2, 2, 2, 2, 1), 8)
+        pending.shards = []
+        start = 0
+        for size in pending.shard_sizes:
+            pending.shards.append(
+                FormatEmbedding(
+                    reader,
+                    4,
+                    8,
+                    8,
+                    {
+                        name: mx.zeros_like(v[start : start + size])
+                        for name, v in rows.items()
+                    },
+                    placeholders=True,
+                )
+            )
+            start += size
+        with pytest.raises(ValueError, match="placeholder"):
+            pending.fuse_quantized_shards()
+
+        # Shards of different readers do not join.
+        other = ShardedEmbedding((2, 2, 2, 2, 1), 8)
+        other.shards = []
+        start = 0
+        for index, size in enumerate(other.shard_sizes):
+            other.shards.append(
+                FormatEmbedding(
+                    RowReader() if index == 0 else reader,
+                    4,
+                    8,
+                    8,
+                    {name: v[start : start + size] for name, v in rows.items()},
+                )
+            )
+            start += size
+        assert other.fuse_quantized_shards() is False
+
+
+def test_qwen4_resident_format_ple_uses_droppable_load_sources():
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    from omlx.formats import testing
+    from omlx.formats.linear import FormatEmbedding
+
+    rows, dims = (5, 7), 64
+    layers = []
+    for index, count in enumerate(rows):
+        mx.random.seed(50 + index)
+        w = mx.random.normal((count, dims)).astype(mx.float32)
+        packed = mx.quantize(w, group_size=64, bits=4)
+        with testing.verified("qwen4_exp"):
+            layers.append(
+                FormatEmbedding(
+                    "affine",
+                    4,
+                    64,
+                    dims,
+                    dict(zip(("weight", "scales", "biases"), packed)),
+                )
+            )
+    embedding = ShardedEmbedding(rows, dims)
+    embedding.shards = list(layers)
+    calls = []
+    provided = []
+
+    def load_sources():
+        calls.append(1)
+        provided.extend(
+            SimpleNamespace(
+                weight=layer["weight"],
+                scales=layer["scales"] + 1,
+                biases=layer["biases"] + 1,
+            )
+            for layer in layers
+        )
+        return provided
+
+    with testing.verified("qwen4_exp"):
+        assert embedding.fuse_quantized_shards(load_sources) is True
+    assert len(calls) == 1
+    fused = embedding.fused
+    for name in fused._tensors:
+        expected = mx.concatenate(
+            [getattr(source, name) for source in provided], axis=0
+        )
+        assert mx.array_equal(fused[name], expected).item()
+    shard_scales = mx.concatenate([layer["scales"] for layer in layers], axis=0)
+    assert not mx.array_equal(fused["scales"], shard_scales).item()
+
+
+def test_qwen4_resident_format_ple_falls_back_on_row_count_mismatch():
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    from omlx.formats import testing
+    from omlx.formats.linear import FormatEmbedding
+
+    rows, dims = (5, 7), 64
+    layers = []
+    for index, count in enumerate(rows):
+        mx.random.seed(70 + index)
+        w = mx.random.normal((count, dims)).astype(mx.float32)
+        packed = mx.quantize(w, group_size=64, bits=4)
+        with testing.verified("qwen4_exp"):
+            layers.append(
+                FormatEmbedding(
+                    "affine",
+                    4,
+                    64,
+                    dims,
+                    dict(zip(("weight", "scales", "biases"), packed)),
+                )
+            )
+    embedding = ShardedEmbedding(rows, dims)
+    embedding.shards = list(layers)
+
+    def swapped():
+        # The sources hold one another's rows: the join must fall back.
+        return [
+            SimpleNamespace(**{name: layers[1][name] for name in layers[1]._tensors}),
+            SimpleNamespace(**{name: layers[0][name] for name in layers[0]._tensors}),
+        ]
+
+    with testing.verified("qwen4_exp"):
+        assert embedding.fuse_quantized_shards(swapped) is True
+    for name in embedding.fused._tensors:
+        expected = mx.concatenate([layer[name] for layer in layers], axis=0)
+        assert mx.array_equal(embedding.fused[name], expected).item()
+
+    embedding = ShardedEmbedding(rows, dims)
+    embedding.shards = list(layers)
+
+    def truncated():
+        return [
+            (
+                SimpleNamespace(
+                    weight=layer["weight"],
+                    scales=layer["scales"][:3],
+                    biases=layer["biases"],
+                )
+                if index == 0
+                else SimpleNamespace(**{name: layer[name] for name in layer._tensors})
+            )
+            for index, layer in enumerate(layers)
+        ]
+
+    with testing.verified("qwen4_exp"):
+        assert embedding.fuse_quantized_shards(truncated) is True
+    for name in embedding.fused._tensors:
+        expected = mx.concatenate([layer[name] for layer in layers], axis=0)
+        assert mx.array_equal(embedding.fused[name], expected).item()
+
+    embedding = ShardedEmbedding(rows, dims)
+    embedding.shards = list(layers)
+
+    def narrowed():
+        # Same rows, another trailing width: a trailing-axis mismatch.
+        return [
+            (
+                SimpleNamespace(
+                    weight=layer["weight"],
+                    scales=mx.concatenate([layer["scales"], layer["scales"]], axis=1),
+                    biases=layer["biases"],
+                )
+                if index == 0
+                else SimpleNamespace(**{name: layer[name] for name in layer._tensors})
+            )
+            for index, layer in enumerate(layers)
+        ]
+
+    with testing.verified("qwen4_exp"):
+        assert embedding.fuse_quantized_shards(narrowed) is True
+    for name in embedding.fused._tensors:
+        expected = mx.concatenate([layer[name] for layer in layers], axis=0)
+        assert mx.array_equal(embedding.fused[name], expected).item()
+
+
+def test_qwen4_resident_format_ple_falls_back_on_mismatched_sources():
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    from omlx.formats import testing
+    from omlx.formats.linear import FormatEmbedding
+
+    rows, dims = (5, 7), 64
+    layers = []
+    for index, count in enumerate(rows):
+        mx.random.seed(60 + index)
+        w = mx.random.normal((count, dims)).astype(mx.float32)
+        packed = mx.quantize(w, group_size=64, bits=4)
+        with testing.verified("qwen4_exp"):
+            layers.append(
+                FormatEmbedding(
+                    "affine",
+                    4,
+                    64,
+                    dims,
+                    dict(zip(("weight", "scales", "biases"), packed)),
+                )
+            )
+    embedding = ShardedEmbedding(rows, dims)
+    embedding.shards = list(layers)
+
+    def load_sources():
+        return [
+            SimpleNamespace(
+                weight=layer["weight"],
+                scales=layer["scales"].astype(mx.float16),
+                biases=layer["biases"],
+            )
+            for layer in layers
+        ]
+
+    with testing.verified("qwen4_exp"):
+        assert embedding.fuse_quantized_shards(load_sources) is True
+    for name in embedding.fused._tensors:
+        expected = mx.concatenate([layer[name] for layer in layers], axis=0)
+        assert mx.array_equal(embedding.fused[name], expected).item()
+
+
+def test_uniform_affine_layout_rejects_non_uint32_weight():
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    embedding = ShardedEmbedding((8, 8), 8)
+    embedding.shards = [
+        SimpleNamespace(
+            mode="affine",
+            bits=4,
+            group_size=32,
+            weight=mx.zeros((8, 1), dtype=mx.float32),
+            scales=mx.zeros((8, 1), dtype=mx.bfloat16),
+            biases=mx.zeros((8, 1), dtype=mx.bfloat16),
+        )
+        for _ in range(2)
+    ]
+    assert embedding._uniform_affine_layout() is False
+
+
+def test_qwen4_windowed_ple_refuses_unfilled_format_shard(monkeypatch):
+    from omlx import formats
+    from omlx.formats import linear as formats_linear
+    from omlx.formats import testing
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    dims, rows = 32, 4
+    tensors = {
+        "weight": mx.zeros((rows, dims * 4 // 32), mx.uint32),
+        "scales": mx.ones((rows, dims // 32), mx.bfloat16),
+        "biases": mx.zeros((rows, dims // 32), mx.bfloat16),
+    }
+    with testing.verified("qwen4_exp"):
+        shards = [
+            formats_linear.FormatEmbedding(
+                "affine", 4, 32, dims, dict(tensors), placeholders=True
+            )
+            for _ in range(2)
+        ]
+    table = vendored_language.ShardedEmbedding((rows, rows), dims)
+    table.shards = shards
+    assert table._uniform_affine_layout() == (4, 1)
+    assert (
+        table._windowed_lookup(
+            mx.array([[0, rows]]), ((0, rows), (rows, 2 * rows))
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="placeholder"):
+        table(mx.array([[0, rows]]), ((0, rows), (rows, 2 * rows)))
+
+
+def test_qwen4_resident_format_ple_fuses_outside_load(monkeypatch):
+    from omlx import formats
+    from omlx.formats import linear as formats_linear
+    from omlx.formats import testing
+    from tests.test_format_embedding import RowReader
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    if "embedding_test" not in formats._FORMATS:
+        formats.register(RowReader())
+    dims, rows = 8, 4
+    tensors = {
+        "codes": mx.zeros((rows, dims), mx.float32),
+        "offset": mx.ones((rows, 1), mx.float32),
+    }
+    with testing.verified("qwen4_exp"):
+        shards = [
+            formats_linear.FormatEmbedding(
+                "embedding_test", 8, 1, dims, dict(tensors)
+            )
+            for _ in range(2)
+        ]
+    table = vendored_language.ShardedEmbedding((rows, rows), dims)
+    table.shards = shards
+    assert table.fuse_quantized_shards() is True
+
+
+def test_qwen4_resident_affine_ple_refuses_unfilled_later_shard(monkeypatch):
+    from omlx import formats
+    from omlx.formats import linear as formats_linear
+    from omlx.formats import testing
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    dims, rows = 32, 4
+    loaded_tensors = {
+        "weight": mx.zeros((rows, dims * 4 // 32), mx.uint32),
+        "scales": mx.ones((rows, dims // 32), mx.bfloat16),
+        "biases": mx.zeros((rows, dims // 32), mx.bfloat16),
+    }
+    placeholder_tensors = {
+        "weight": mx.zeros((rows, dims * 4 // 32), mx.uint32),
+        "scales": mx.ones((rows, dims // 32), mx.float32),
+        "biases": mx.zeros((rows, dims // 32), mx.float32),
+    }
+    with testing.verified("qwen4_exp"):
+        shards = [
+            formats_linear.FormatEmbedding(
+                "affine", 4, 32, dims, loaded_tensors, placeholders=False
+            ),
+            formats_linear.FormatEmbedding(
+                "affine", 4, 32, dims, placeholder_tensors, placeholders=True
+            ),
+        ]
+    table = vendored_language.ShardedEmbedding((rows, rows), dims)
+    table.shards = shards
+    with pytest.raises(ValueError, match="placeholder"):
+        table.fuse_quantized_shards()
+
+
+def test_qwen4_resident_format_ple_rejects_mismatched_bias_dtype(monkeypatch):
+    from omlx import formats
+    from omlx.formats import linear as formats_linear
+    from omlx.formats import testing
+    from tests.test_format_embedding import RowReader
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    if "embedding_test" not in formats._FORMATS:
+        formats.register(RowReader())
+    dims, rows = 8, 4
+    tensors = {
+        "codes": mx.zeros((rows, dims), mx.float32),
+        "offset": mx.ones((rows, 1), mx.float32),
+    }
+    with testing.verified("qwen4_exp"):
+        bad = [
+            formats_linear.FormatEmbedding(
+                "embedding_test",
+                8,
+                1,
+                dims,
+                dict(tensors),
+                bias=mx.zeros((rows,), mx.float16),
+            ),
+            formats_linear.FormatEmbedding(
+                "embedding_test",
+                8,
+                1,
+                dims,
+                dict(tensors),
+                bias=mx.zeros((rows,), mx.bfloat16),
+            ),
+        ]
+        good = [
+            formats_linear.FormatEmbedding(
+                "embedding_test",
+                8,
+                1,
+                dims,
+                dict(tensors),
+                bias=mx.ones((rows,), mx.float16),
+            )
+            for _ in range(2)
+        ]
+    bad_table = vendored_language.ShardedEmbedding((rows, rows), dims)
+    bad_table.shards = bad
+    assert bad_table.fuse_quantized_shards() is False
+
+    good_table = vendored_language.ShardedEmbedding((rows, rows), dims)
+    good_table.shards = good
+    assert good_table.fuse_quantized_shards() is True
+    assert good_table.fused["bias"].dtype == mx.float16
+    assert good_table.fused["bias"].shape == (2 * rows,)
+
+
+def test_qwen4_resident_ple_fusion_passes_checkpoint_check(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from omlx import formats
+    from omlx.formats import testing
+    from omlx.patches import format_load
+    from tests.test_format_embedding import RowReader
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    format_load.apply_format_load_patch()
+    if "embedding_test" not in formats._FORMATS:
+        formats.register(RowReader())
+    config = {
+        "model_type": "qwen4_exp",
+        "omlx_quant_formats": {"embedding_test": {}},
+        "quantization": {
+            "table.shards.0": {"mode": "embedding_test"},
+            "table.shards.1": {"mode": "embedding_test"},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    dims, rows = 8, 4
+    with testing.verified("qwen4_exp"), format_load.loading(tmp_path) as checkpoint:
+        table = vendored_language.ShardedEmbedding((rows, rows), dims)
+        shards = []
+        for _ in range(2):
+            shard = nn.Embedding(rows, dims)
+            shard.set_dtype(mx.float32)
+            built = shard.to_quantized(
+                group_size=1, bits=8, mode="embedding_test"
+            )
+            built["codes"] = mx.zeros((rows, dims), mx.float32)
+            built["offset"] = mx.ones((rows, 1), mx.float32)
+            shards.append(built)
+        table.shards = shards
+
+        class Holder(nn.Module):
+            def __init__(self, held):
+                super().__init__()
+                self.table = held
+
+        holder = Holder(table)
+        assert table.fuse_quantized_shards() is True
+        checkpoint.check(holder)
+    assert type(table.fused).__name__ == "FormatEmbedding"
+
+
+def test_qwen4_resident_ple_fusion_defers_unfilled_active_load_to_format_refused_error(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from omlx import formats
+    from omlx.formats import testing
+    from omlx.patches import format_load
+    from tests.test_format_embedding import RowReader
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    format_load.apply_format_load_patch()
+    if "embedding_test" not in formats._FORMATS:
+        formats.register(RowReader())
+    config = {
+        "model_type": "qwen4_exp",
+        "omlx_quant_formats": {"embedding_test": {}},
+        "quantization": {
+            "table.shards.0": {"mode": "embedding_test"},
+            "table.shards.1": {"mode": "embedding_test"},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    dims, rows = 8, 4
+    with testing.verified("qwen4_exp"), format_load.loading(tmp_path) as checkpoint:
+        table = vendored_language.ShardedEmbedding((rows, rows), dims)
+        shards = []
+        for idx in range(2):
+            shard = nn.Embedding(rows, dims)
+            shard.set_dtype(mx.float32)
+            built = shard.to_quantized(
+                group_size=1, bits=8, mode="embedding_test"
+            )
+            built["codes"] = mx.zeros((rows, dims), mx.float32)
+            if idx == 0:
+                built["offset"] = mx.ones((rows, 1), mx.float32)
+            shards.append(built)
+        table.shards = shards
+
+        class Holder(nn.Module):
+            def __init__(self, held):
+                super().__init__()
+                self.table = held
+
+        holder = Holder(table)
+        assert table.fuse_quantized_shards() is False
+        assert getattr(table, "fused", None) is None and len(table.shards) == 2
+        with pytest.raises(formats.FormatRefusedError) as refused:
+            checkpoint.check(holder)
+        assert "table.shards.1" in refused.value.reason
+        assert "offset" in refused.value.reason
+
+
+def test_qwen4_resident_ple_fusion_top_level_affine_mode_checks_and_refuses_sharding(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from omlx import formats
+    from omlx.formats import testing
+    from omlx.patches import format_load
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    format_load.apply_format_load_patch()
+    config = {
+        "model_type": "qwen4_exp",
+        "quantization": {"mode": "affine", "group_size": 32, "bits": 4},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    dims, rows = 32, 4
+    with testing.verified("qwen4_exp"), format_load.loading(tmp_path) as checkpoint:
+        table = vendored_language.ShardedEmbedding((rows, rows), dims)
+        shards = []
+        for _ in range(2):
+            shard = nn.Embedding(rows, dims)
+            shard.set_dtype(mx.bfloat16)
+            built = shard.to_quantized(group_size=32, bits=4, mode="affine")
+            built["weight"] = mx.zeros((rows, dims * 4 // 32), mx.uint32)
+            built["scales"] = mx.ones((rows, dims // 32), mx.bfloat16)
+            built["biases"] = mx.zeros((rows, dims // 32), mx.bfloat16)
+            shards.append(built)
+        table.shards = shards
+
+        class Holder(nn.Module):
+            def __init__(self, held):
+                super().__init__()
+                self.table = held
+
+        holder = Holder(table)
+        assert table.fuse_quantized_shards() is True
+        checkpoint.check(holder)
+    assert type(table.fused).__name__ == "FormatEmbedding"
+    with pytest.raises(formats.FormatRefusedError) as refused:
+        holder._omlx_refuse_sharding()
+    assert refused.value.mode == "affine"
+
+
+def test_qwen4_windowed_ple_rebinds_recast_shards(monkeypatch):
+    from omlx import formats
+    from omlx.formats import linear as formats_linear
+    from omlx.formats import testing
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    mx.random.seed(41)
+    dims, rows = 64, 4
+    shards = []
+    with testing.verified("qwen4_exp"):
+        for _ in range(2):
+            dense = nn.Embedding(rows, dims)
+            dense.set_dtype(mx.bfloat16)
+            stock = dense.to_quantized(group_size=32, bits=4)
+            tensors = {name: stock[name] for name in ("weight", "scales", "biases")}
+            shards.append(
+                formats_linear.FormatEmbedding("affine", 4, 32, dims, tensors)
+            )
+    table = vendored_language.ShardedEmbedding((rows, rows), dims)
+    table.shards = shards
+    indices = mx.array([[1, rows + 2]])
+    ranges = ((0, rows), (rows, 2 * rows))
+
+    def _expected():
+        full = mx.concatenate(
+            [
+                mx.dequantize(
+                    shard.weight,
+                    shard.scales,
+                    shard.biases,
+                    group_size=32,
+                    bits=4,
+                )
+                for shard in shards
+            ],
+            axis=0,
+        )
+        return full[indices]
+
+    before = table._windowed_lookup(indices, ranges)
+    expected_bf16 = _expected()
+    assert before is not None and before.dtype == mx.bfloat16
+    assert mx.array_equal(
+        before.view(mx.uint16), expected_bf16.view(mx.uint16)
+    ).item()
+    weight_before = [shard.weight for shard in shards]
+    for shard in shards:
+        shard.set_dtype(mx.float16)
+    assert all(shard.weight is orig for shard, orig in zip(shards, weight_before))
+    after = table._windowed_lookup(indices, ranges)
+    expected_fp16 = _expected()
+    assert after is not None and after.dtype == mx.float16
+    assert not mx.array_equal(
+        before.view(mx.uint16), expected_fp16.view(mx.uint16)
+    ).item()
+    assert mx.array_equal(
+        after.view(mx.uint16), expected_fp16.view(mx.uint16)
+    ).item()
+
+
+def test_qwen4_resident_ple_fusion_preserves_eval_and_no_grad(monkeypatch):
+    from omlx import formats
+    from omlx.formats import linear as formats_linear
+    from omlx.formats import testing
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as vendored_language
+
+    formats.load()
+    monkeypatch.setattr(formats, "_FORMATS", dict(formats._FORMATS))
+    dims, rows = 32, 4
+    shards = []
+    with testing.verified("qwen4_exp"):
+        for _ in range(2):
+            stock = nn.Embedding(rows, dims).to_quantized(group_size=32, bits=4)
+            tensors = {name: stock[name] for name in ("weight", "scales", "biases")}
+            shard = formats_linear.FormatEmbedding("affine", 4, 32, dims, tensors)
+            shard.eval()
+            shard.unfreeze(keys=["scales"], recurse=False)
+            shards.append(shard)
+    table = vendored_language.ShardedEmbedding((rows, rows), dims)
+    table.shards = shards
+    assert table.fuse_quantized_shards() is True
+    assert table.fused.training is False
+    assert table.fused._no_grad == {"weight", "biases"}
+
+_FP8_ROWS = [[1.0, -0.5, 0.25, -2.0], [0.125, 3.0, -1.5, 0.0]]
+
+
+def test_disk_ple_fp8_rows_decode_to_bf16():
+    """SSD reader: raw F8_E4M3 rows decode via from_fp8 (caller scales)."""
+    import numpy as np
+
+    cls = qwen4_language._SafeTensorMMap
+    codes = np.asarray(mx.to_fp8(mx.array(_FP8_ROWS, dtype=mx.bfloat16)))
+    assert codes.dtype == np.uint8
+    out = cls.to_mx(codes, "F8_E4M3")
+    expected = mx.from_fp8(mx.array(codes), dtype=mx.bfloat16)
+    mx.eval(out, expected)
+    assert out.dtype == mx.bfloat16
+    assert mx.array_equal(out, expected).item()
+    assert out.tolist() == _FP8_ROWS
+    bf16_codes = np.array([[0x3F80, 0xBF80]], dtype=np.uint16)
+    bf = cls.to_mx(bf16_codes, "BF16")
+    assert bf.dtype == mx.bfloat16
+    assert float(bf[0, 0].item()) == 1.0
+    assert float(bf[0, 1].item()) == -1.0
+
+
+def test_disk_backed_fp8_ple_reads_and_scales_rows(tmp_path):
+    """SSD PLE on an FP8 graft: F8_E4M3 shards are read from the mmap, decoded
+    with from_fp8, and scaled once by the shared weight_scale."""
+    import numpy as np
+
+    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    runtime = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    rows = {
+        f"{runtime}.shards.0.weight": _FP8_ROWS,
+        f"{runtime}.shards.1.weight": [[-1.0, 0.5, 2.0, -0.25], [4.0, -3.0, 0.0, 1.5]],
+    }
+    header, payload = {}, b""
+    for key, values in rows.items():
+        data = np.asarray(mx.to_fp8(mx.array(values, dtype=mx.bfloat16))).tobytes()
+        header[key] = {
+            "dtype": "F8_E4M3",
+            "shape": [2, 4],
+            "data_offsets": [len(payload), len(payload) + len(data)],
+        }
+        payload += data
+    blob = json.dumps(header).encode()
+    blob += b" " * ((-len(blob)) % 8)
+    filename = "model-ple-fp8-00000-of-00001.safetensors"
+    (tmp_path / filename).write_bytes(len(blob).to_bytes(8, "little") + blob + payload)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(rows, filename)}), encoding="utf-8"
+    )
+
+    embedding = qwen4_language.DiskBackedShardedEmbedding(
+        tmp_path, prefix, (2, 2), dims=4
+    )
+    try:
+        embedding.weight_scale = mx.array([0.5], dtype=mx.bfloat16)
+        values = embedding(mx.array([[3, 0]], dtype=mx.int32))
+        mx.eval(values)
+        assert values.dtype == mx.bfloat16
+        assert values.tolist() == [[[2.0, -1.5, 0.0, 0.75], [0.5, -0.25, 0.125, -1.0]]]
+        assert embedding.last_touched_shards == (0, 1)
+        assert embedding.rows_read == 2
+    finally:
+        embedding.close()
+
+
+def test_sharded_embedding_applies_shared_fp8_scale_after_decode():
+    """Resident PLE: uint8 shard values decode via from_fp8, then weight_scale."""
+    cls = qwen4_language.ShardedEmbedding
+    codes = mx.to_fp8(mx.array(_FP8_ROWS, dtype=mx.bfloat16))
+
+    class _Shard:
+        def __call__(self, indices):
+            return mx.take(codes, indices, axis=0)
+
+    embed = cls.__new__(cls)
+    embed.shards = [_Shard()]
+    embed.shard_offsets = [0, 2]
+    embed.dims = 4
+    embed.weight_scale = mx.array([0.5], dtype=mx.bfloat16)
+    indices = mx.array([1, 0])
+    out = embed(indices)
+    expected = (
+        mx.from_fp8(mx.take(codes, indices, axis=0), dtype=mx.bfloat16)
+        * embed.weight_scale
+    )
+    mx.eval(out, expected)
+    assert out.dtype == mx.bfloat16
+    assert mx.array_equal(out, expected).item()
+
+
+def test_qwen4_disarms_row_exact_but_keeps_the_wide_copy_window():
+    """Rule 33: qwen4_exp verify rows take batched routes, so the model no
+    longer opts into row-exact arithmetic; the context-copy drafter keeps its
+    15-token window through its own marker."""
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+    language, owner = _make_bound_qwen4_language_model(_tiny_config())
+    model = SimpleNamespace(language_model=language, mtp=owner.mtp)
+    assert bg._row_exact_verify(model) is False
+    assert bg._wide_copy_window(model) is True
