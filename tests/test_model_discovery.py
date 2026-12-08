@@ -2033,6 +2033,79 @@ class TestUnsupportedModels:
         (tmp_path / "config.json").write_text(json.dumps(config))
         assert _is_unsupported_model(tmp_path) is False
 
+    @pytest.mark.parametrize(
+        "model_type",
+        ["step3p7", "raon1_mini", "k2_horizon", "hy_v3", "qwen4_exp", "qwen4_exp_text"],
+    )
+    def test_runtime_patch_types_not_rejected_when_find_spec_misses(
+        self, tmp_path, monkeypatch, model_type
+    ):
+        import omlx.model_discovery as discovery
+
+        monkeypatch.setattr(discovery, "_loader_has_model", lambda *_: False, raising=False)
+        config = {"model_type": model_type}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is False
+
+    @pytest.mark.parametrize("model_type", ["ti2v", "future_diffusion_family"])
+    def test_unknown_model_type_rejected_without_architectures(
+        self, tmp_path, monkeypatch, model_type
+    ):
+        import omlx.model_discovery as discovery
+
+        monkeypatch.setattr(discovery, "_loader_has_model", lambda *_: False, raising=False)
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": model_type, "architectures": None})
+        )
+        assert _is_unsupported_model(tmp_path) is True
+
+    def test_unknown_type_allowed_when_one_loader_has_module(
+        self, tmp_path, monkeypatch
+    ):
+        import omlx.model_discovery as discovery
+
+        monkeypatch.setattr(
+            discovery,
+            "_loader_has_model",
+            lambda package, *_: package == "mlx_vlm",
+            raising=False,
+        )
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "future_chat_arch"})
+        )
+        assert _is_unsupported_model(tmp_path) is False
+
+    def test_loader_probe_failure_fails_open(self, tmp_path, monkeypatch):
+        import omlx.model_discovery as discovery
+
+        monkeypatch.setattr(discovery, "_loader_has_model", lambda *_: None, raising=False)
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "ti2v"})
+        )
+        assert _is_unsupported_model(tmp_path) is False
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"model_type": "custom", "model_file": "model.py"},
+            {"model_type": "qwen3_5", "dflash_config": {}},
+            {"model_type": "qwen3_5_mtp"},
+            {"model_type": "gemma4_assistant"},
+            {"model_type": "qwen3", "architectures": ["DFlash2DraftModel"]},
+            {"model_type": "whisper"},
+            {"model_type": "modernbert"},
+            {"model_type": "qwen3", "architectures": ["Qwen3ForSequenceClassification"]},
+        ],
+    )
+    def test_specialized_and_custom_configs_not_rejected(
+        self, tmp_path, monkeypatch, config
+    ):
+        import omlx.model_discovery as discovery
+
+        monkeypatch.setattr(discovery, "_loader_has_model", lambda *_: False, raising=False)
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is False
+
     def test_audio_models_included_in_discovery(self, tmp_path):
         """Audio models are now discovered (not skipped) with correct types."""
         # Create a normal LLM model
