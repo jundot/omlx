@@ -4960,7 +4960,6 @@ def _build_model_sanitizer(
     For VLM models, uses mlx-vlm's model class (preserves vision weights).
     For LLM models, uses mlx-lm's model class.
     Text-only conversion normally uses mlx-lm for MTP sanitization.
-    GLM-5.3, Hy4 and Qwen4-Exp use mlx-vlm even when vision is excluded.
 
     Returns:
         A function that takes a dict of weights and returns sanitized weights,

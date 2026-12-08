@@ -6696,6 +6696,10 @@ class TestBuildModelSanitizerQwen4Compat:
             "apply_mlx_vlm_qwen4_exp_compat_patch",
             lambda: True,
         )
+        monkeypatch.setattr(
+            "mlx_vlm.utils.get_model_and_args",
+            MagicMock(side_effect=ValueError("Model type qwen4_exp not supported")),
+        )
         oq._build_model_sanitizer(
             {
                 "model_type": "qwen4_exp",

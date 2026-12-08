@@ -780,6 +780,23 @@ async def test_deepseek_v41_engram_ssd_offload_is_ignored_for_other_models():
 
 
 @pytest.mark.asyncio
+async def test_auto_type_keeps_text_only_qwen4_on_the_vlm_engine(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    entry.config_model_type = "qwen4_moe"
+    entry.engine_type = "vlm"
+
+    await _update_settings(
+        pool,
+        ModelSettings(),
+        admin_routes.ModelSettingsRequest(model_type_override=None),
+    )
+
+    assert (entry.model_type, entry.engine_type) == ("llm", "vlm")
+
+
+@pytest.mark.asyncio
 async def test_qwen4_mtp_setting_accepts_embedded_head(tmp_path):
     _write_qwen4_mtp_checkpoint(tmp_path, embedded_mtp=True)
     pool, entry = _failed_pool()
