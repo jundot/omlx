@@ -3273,6 +3273,25 @@ class TestQuantizeChunked:
         got = np.linalg.eigvalsh(np.array(collector.grams["proj"]).astype(np.float64))
         assert got[0] == pytest.approx(exact, rel=1e-3)
 
+    def test_code_refinement_survives_an_idle_input_channel(self):
+        mx.random.seed(11)
+        shape = (64, 256)
+        w = (mx.random.normal(shape) * 0.1).astype(mx.bfloat16)
+        x = mx.random.normal((512, shape[-1]))
+        x = mx.concatenate([x[:, :8] * 1e-4, x[:, 8:]], axis=-1)
+        gram = mx.broadcast_to(x.T @ x, (*shape[:-2], shape[-1], shape[-1]))
+        hessian = _shrunk_gram(gram)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+
+        out = _refine_affine_codes(w, packed, scales, biases, hessian, 8, 64)
+
+        def plain_error(p):
+            err = mx.dequantize(p, scales, biases, group_size=64, bits=8) - w
+            return mx.sum(err.astype(mx.float32) ** 2).item()
+
+        assert out is not None
+        assert plain_error(out[0]) <= 2.0 * plain_error(packed)
+
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )

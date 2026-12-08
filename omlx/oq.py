@@ -7068,7 +7068,8 @@ def _weighted_affine_quantize(w, group_size: int, bits: int, importance):
     return packed, scales, biases
 
 
-# H + 3 diag(H) keeps the code refinement from overfitting the calibration data.
+# H + 3 * mean(diag(H)) * I keeps the code refinement from overfitting the
+# calibration data, and keeps h[j][j] off zero for channels that never fire.
 _OQE_REFINE_SAMPLES = 176
 _OQE_REFINE_EXTRA_SAMPLES = 16
 _OQE_REFINE_SHRINK = 3.0
@@ -7187,7 +7188,10 @@ def _shrunk_gram(gram):
     in_dim = int(gram.shape[-1])
     gram = gram.reshape(-1, in_dim, in_dim).astype(mx.float32)
     idx = mx.arange(in_dim)
-    gram = gram.at[:, idx, idx].add(_OQE_REFINE_SHRINK * gram[:, idx, idx])
+    # Toward the mean diagonal: an idle input channel leaves h[j][j] near zero
+    # while off-diagonals stay large, so q - r/(s*h[j][j]) runs to the bounds.
+    mean_diag = mx.mean(gram[:, idx, idx], axis=-1, keepdims=True)
+    gram = gram.at[:, idx, idx].add(_OQE_REFINE_SHRINK * mean_diag)
     mx.eval(gram)
     return gram
 
