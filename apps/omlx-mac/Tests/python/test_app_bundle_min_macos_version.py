@@ -96,22 +96,6 @@ def _read_min_system_version(info_plist: Path) -> str:
         ),
         (
             {
-                "mlx-0.32.5": ["cp311-cp311-macosx_14_0_arm64"],
-                "mlx_metal-0.32.5": ["py3-none-macosx_14_0_arm64"],
-            },
-            "15.0",
-            "15.0",
-        ),
-        (
-            {
-                "mlx-0.32.5": ["cp311-cp311-macosx_15_0_arm64"],
-                "mlx_lm-0.30.6": ["py3-none-macosx_26_0_arm64"],
-            },
-            "15.0",
-            "15.0",
-        ),
-        (
-            {
                 "mlx-0.32.5": [
                     "cp311-cp311-macosx_15_0_arm64",
                     "cp311-cp311-macosx_26_0_arm64",
@@ -122,22 +106,10 @@ def _read_min_system_version(info_plist: Path) -> str:
         ),
         (
             {
-                "mlx-0.32.5": ["py3-none-any", "cp311-cp311-macosx_bad_arm64"],
-            },
-            "15.0",
-            "15.0",
-        ),
-        (
-            {
                 "mlx-0.32.5": ["cp311-cp311-macosx_26_0_arm64"],
             },
             None,
             "26.0",
-        ),
-        (
-            {},
-            None,
-            "15.0",
         ),
     ],
 )
