@@ -315,6 +315,12 @@ def _clone_mtp_cache(cache: List[Any]) -> List[Any]:
         for attr, value in vars(entry).items():
             if isinstance(value, mx.array):
                 setattr(clone, attr, value + 0)
+            elif isinstance(value, tuple):
+                setattr(
+                    clone,
+                    attr,
+                    tuple(x + 0 if isinstance(x, mx.array) else x for x in value),
+                )
             elif isinstance(value, list):
                 setattr(clone, attr, list(value))
         return clone
@@ -329,6 +335,41 @@ def _flat_cache_entries(cache: List[Any]):
             yield entry
         else:
             yield from subs
+
+
+# QSA's public index accessors slice these capacity-backed tensors. Evaluate
+# the backing arrays themselves so subsequent writes do not retain lazy graphs.
+_QSA_BACKING_ATTRS = ("_index_keys", "_index_position_ids", "_pooled_index_keys")
+_CACHE_ARRAY_ATTRS = ("keys", "values", *_QSA_BACKING_ATTRS)
+_QSA_PREFILL_SYNC_TOKENS = 32768
+_QSA_CACHE_POOL_LIMIT = 192 * 1024 * 1024
+
+
+def _array_members(value: Any):
+    import mlx.core as mx
+
+    if isinstance(value, mx.array):
+        yield value
+    elif isinstance(value, tuple):
+        yield from (x for x in value if isinstance(x, mx.array))
+
+
+def _head_cache_arrays(cache: list[Any]):
+    for entry in _flat_cache_entries(cache):
+        for attr in _CACHE_ARRAY_ATTRS:
+            yield from _array_members(getattr(entry, attr, None))
+
+
+def _has_qsa_indexer(cache: list[Any]) -> bool:
+    return any(hasattr(entry, "_index_keys") for entry in _flat_cache_entries(cache))
+
+
+def _eval_qsa_chunk(arrays: list[Any]) -> None:
+    import mlx.core as mx
+
+    mx.eval(arrays)
+    if mx.get_cache_memory() > _QSA_CACHE_POOL_LIMIT:
+        mx.clear_cache()
 
 
 def _pooled(entry: Any) -> bool:
@@ -384,8 +425,7 @@ def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:
         arrays.append(snapshot.pending_hidden)
     for entry in _flat_cache_entries(snapshot.mtp_cache):
         for value in vars(entry).values():
-            if isinstance(value, mx.array):
-                arrays.append(value)
+            arrays.extend(_array_members(value))
     return arrays
 
 
@@ -1008,6 +1048,9 @@ def retain_parked_head_history(model, uid, mtp_cache, folded, pending_hidden, ca
 # Deferred decode pairs fold once this many have collected, in one head
 # forward per row (bounds the held hidden rows: ~20 KB per token on Qwen4).
 _DEFERRED_FOLD_TOKENS = 256
+_QSA_DEFERRED_FOLD_TOKENS = 2048
+_QSA_LONG_REPLAY_OFFSET = 65536
+_QSA_LONG_REPLAY_CHUNK = 256
 
 
 def _defer_decode_history(host):
@@ -1015,9 +1058,9 @@ def _defer_decode_history(host):
 
     A batched ordinary decode step would otherwise run one MTP-head forward
     per row per token (about 7% of an 8-row step on Qwen3.8-Flash-Next).
-    The pairs fold in chunks of ``_DEFERRED_FOLD_TOKENS`` and at activation,
-    through the same deferred-history path a parked batch uses; the head
-    history is the same sequence of committed pairs.
+    The pairs fold once the deferred token budget is reached and at
+    activation, through the same path a parked batch uses; the head history
+    is the same sequence of committed pairs.
     """
     ctx = _find_ctx(host)
     if (
@@ -1058,7 +1101,12 @@ def _capture_deferred_history(host, inputs, hidden, cache):
         ctx.deferred_pairs.append((paired_hidden, paired_tokens))
     ctx.pending_hidden = hidden[:, -1:]
     ctx.expected_offset = after
-    if len(ctx.deferred_pairs) >= _DEFERRED_FOLD_TOKENS:
+    fold_tokens = (
+        _QSA_DEFERRED_FOLD_TOKENS
+        if _has_qsa_indexer(ctx.mtp_cache)
+        else _DEFERRED_FOLD_TOKENS
+    )
+    if sum(int(t.shape[1]) for _, t in ctx.deferred_pairs) >= fold_tokens:
         _flush_deferred_history(host, ctx)
     return True
 
@@ -1074,27 +1122,27 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
     count = int(tokens.shape[1])
     if hidden.shape[:2] != tokens.shape:
         raise RuntimeError("Deferred hidden/token history has different lengths")
-    for start in range(0, count, chunk_size):
-        end = min(start + chunk_size, count)
+    ctx.deferred_pairs = []
+    del pairs
+    qsa = _has_qsa_indexer(ctx.mtp_cache)
+    start = 0
+    while start < count:
+        step = (
+            min(chunk_size, _QSA_LONG_REPLAY_CHUNK)
+            if qsa and ctx.folded + start >= _QSA_LONG_REPLAY_OFFSET
+            else chunk_size
+        )
+        end = min(start + step, count)
         model.mtp_forward(
             hidden[:, start:end], tokens[:, start:end], ctx.mtp_cache, logits_keep=1
         )
-        # Match prompt priming's asynchronous materialization: no CPU/GPU
-        # barrier, and the catch-up work belongs to MTP reactivation cost.
-        values = []
-        for layer in ctx.mtp_cache:
-            for part in getattr(layer, "caches", (layer,)):
-                values.extend(
-                    v
-                    for v in (
-                        getattr(part, "keys", None),
-                        getattr(part, "values", None),
-                    )
-                    if v is not None
-                )
-        mx.async_eval(values)
+        arrays = list(_head_cache_arrays(ctx.mtp_cache))
+        if qsa:
+            _eval_qsa_chunk(arrays)
+        else:
+            mx.async_eval(arrays)
+        start = end
     ctx.folded += count
-    ctx.deferred_pairs = []
 
 
 def _capture_single(
@@ -1105,8 +1153,8 @@ def _capture_single(
     ``host`` is the patched language model (mlx-lm ``TextModel`` or mlx-vlm
     ``LanguageModel``) exposing ``mtp`` / ``model.embed_tokens`` /
     ``make_mtp_cache``. ``normed`` is the trunk-normed hidden for all
-    positions of ``inputs`` (1, S, H). Host-side bookkeeping only — the head
-    forward is dispatched lazily and no GPU sync happens here.
+    positions of ``inputs`` (1, S, H). Head updates normally dispatch
+    asynchronously; long QSA prefill uses per-chunk backpressure.
 
     Call sites guard the cheap negatives (return_hidden / n_confirmed /
     inputs_embeds) before calling; everything here re-checks what is
@@ -1201,19 +1249,11 @@ def _capture_single(
     # Materialize the head-cache buffers per chunk so the fold graph never
     # accumulates across a long prefill; the (1,1,H) pending row is evaluated
     # alongside so the chunk's full hidden can be freed.
-    evals = [ctx.pending_hidden]
-    flat = []
-    for c in ctx.mtp_cache:
-        subs = getattr(c, "caches", None)
-        flat.extend(subs if subs else (c,))
-    for c in flat:
-        keys = getattr(c, "keys", None)
-        values = getattr(c, "values", None)
-        if keys is not None:
-            evals.append(keys)
-        if values is not None:
-            evals.append(values)
-    mx.async_eval(evals)
+    evals = [ctx.pending_hidden, *_head_cache_arrays(ctx.mtp_cache)]
+    if offset_after >= _QSA_PREFILL_SYNC_TOKENS and _has_qsa_indexer(ctx.mtp_cache):
+        _eval_qsa_chunk(evals)
+    else:
+        mx.async_eval(evals)
 
 
 def take_primed(model, cache, main_tok, *, uid=None, cache_offset=None):
