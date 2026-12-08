@@ -102,9 +102,15 @@ class DecisionEngine(BaseNonStreamingEngine):
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(get_mlx_executor(), model.load)
         # Only models that continue requests from cached prefixes get one (Clef
-        # and OpenJev; d3 reads its prompt with non-causal attention).
-        if self._prefix_cache_enabled and getattr(model, "prefix_reuse", False):
-            model.backbone.prefix_cache = PrefixCache(DECISION_PREFIX_CACHE_BYTES)
+        # and OpenJev; d3 reads its prompt with non-causal attention, d1 has no
+        # DecisionBackbone).
+        backbone = getattr(model, "backbone", None)
+        if (
+            self._prefix_cache_enabled
+            and backbone is not None
+            and getattr(model, "prefix_reuse", False)
+        ):
+            backbone.prefix_cache = PrefixCache(DECISION_PREFIX_CACHE_BYTES)
         self._model = model
         self._kind = kind
         logger.info(f"Decision engine started: {self._model_name}")
@@ -191,9 +197,8 @@ class DecisionEngine(BaseNonStreamingEngine):
             "loaded": self._model is not None,
             "decision_kind": self._kind,
         }
-        prefix_cache = (
-            None if self._model is None else self._model.backbone.prefix_cache
-        )
+        backbone = None if self._model is None else getattr(self._model, "backbone", None)
+        prefix_cache = None if backbone is None else backbone.prefix_cache
         if prefix_cache is not None:
             stats["prefix_cache"] = prefix_cache.stats()
         return stats
