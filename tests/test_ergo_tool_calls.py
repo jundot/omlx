@@ -155,14 +155,16 @@ def test_reader_unclosed_call_that_parses():
 def test_reader_unclosed_call_that_does_not_parse_becomes_content(caplog):
     content, _, calls = _run(['x<ctrl3>{"name":"a","argu', ""])
     assert calls == []
-    assert content == 'x{"name":"a","argu'
+    assert content.startswith("x\n\nUnfinished tool call, not executed (")
+    assert content.endswith('):\n```json\n{"name":"a","argu\n```\n')
     assert "did not parse" in caplog.text
 
 
 def test_reader_closed_invalid_json_becomes_content(caplog):
     content, _, calls = _run(["<ctrl3>{not json}<ctrl4>done"])
     assert calls == []
-    assert content == "{not json}done"
+    assert content.startswith("\n\nMalformed tool call, not executed (Expecting")
+    assert content.endswith("```json\n{not json}\n```\ndone")
     assert "did not parse" in caplog.text
 
 
@@ -435,10 +437,12 @@ def test_served_unclosed_and_invalid_calls_become_content(ergo_tokenizer):
     ids = _ids(tok, "ok", 10, '{"name":"get_weather","argu', 248)
     content, _, calls, finish = _serve(tok, ids, initial_state="normal", stream=False)
     assert calls == [] and finish == "stop"
-    assert content == 'ok{"name":"get_weather","argu'
+    assert content.startswith("ok\n\nUnfinished tool call, not executed (")
+    assert '```json\n{"name":"get_weather","argu\n```' in content
     ids = _ids(tok, 10, "{oops}", 11, 248)
     content, _, calls, finish = _serve(tok, ids, initial_state="normal", stream=False)
-    assert calls == [] and content == "{oops}" and finish == "stop"
+    assert calls == [] and finish == "stop"
+    assert "Malformed tool call, not executed" in content and "{oops}" in content
 
 
 @needs_tokenizer

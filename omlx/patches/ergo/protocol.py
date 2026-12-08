@@ -61,6 +61,11 @@ _ECHO_LINE = re.compile(
 _SENTINEL_LIMIT = 0x1000
 
 
+def _failed_call_text(payload: str, error: Exception, *, unclosed: bool) -> str:
+    what = "Unfinished tool call" if unclosed else "Malformed tool call"
+    return f"\n\n{what}, not executed ({error}):\n```json\n{payload}\n```\n"
+
+
 def sentinel_for(token_id: int) -> str:
     return chr(CONTROL_SENTINEL_BASE + token_id)
 
@@ -167,7 +172,9 @@ class ErgoResponseReader:
                 type(error).__name__,
                 error,
             )
-            return delta + self._delta_type(content=payload)
+            return self._add(
+                delta, _failed_call_text(payload, error, unclosed=unclosed)
+            )
         if unclosed:
             logger.warning("Ergo tool call was not closed before the end of output")
         return delta + self._delta_type(tool_calls=(payload,))
