@@ -4538,7 +4538,16 @@ class VLMBatchedEngine(BaseEngine):
         if image_message_ranges:
             try:
                 image_starts = None
+                num_message_images = sum(count for _, count in image_message_ranges)
+                spans = inputs.get("image_spans")
                 if (
+                    model_type == "deepseek_v41"
+                    and spans is not None
+                    and len(spans) == num_images
+                    and num_message_images == num_images
+                ):
+                    image_starts = [int(span[0]) for span in spans]
+                elif (
                     model_type in _GRID_VISION_MODELS
                     and inputs.get("image_grid_thw") is not None
                 ):
@@ -4550,7 +4559,7 @@ class VLMBatchedEngine(BaseEngine):
                     )
                     if (
                         len(image_starts) != num_images
-                        or sum(count for _, count in image_message_ranges) != num_images
+                        or num_message_images != num_images
                     ):
                         raise ValueError("Image boundary count does not match images")
                 prefix_template_kwargs = {
