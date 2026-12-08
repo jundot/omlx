@@ -116,7 +116,6 @@ class TestSharedPipFlags:
         """spaCy for the model check comes only from omlx's [audio] extra, and a
         separate mlx-audio resource pins a second revision that drifts (#4942).
         [cluster] comes along for zeroconf, which finds NVIDIA prefill helpers."""
-        assert '"audio,cluster,grammar" : "audio,cluster"' in formula
         assert 'install_spec = "#{buildpath}[#{extras}]"' in formula
         assert 'resource "mlx-audio"' not in formula
 
@@ -125,6 +124,19 @@ class TestSharedPipFlags:
         wheel; any new bare `pip install` would bypass the shared flags."""
         assert formula.count('bin/pip", "install"') == 2
         assert 'system libexec/"bin/pip", "install", "--no-deps"' in formula
+
+
+class TestGrammarOptOut:
+    def test_without_grammar_drops_the_grammar_extra(self, formula):
+        """--without-grammar keeps xgrammar (and its ~2 GB torch download) out of
+        the venv; both extras spellings must stay in sync with the option."""
+        assert 'option "without-grammar"' in formula
+        assert 'build.without?("grammar") ? "audio,cluster" : "audio,cluster,grammar"' in formula
+        assert 'return if build.without?("grammar") && build.without?("custom-kernel")' in formula
+
+    def test_post_install_skips_xgrammar_patch_without_grammar(self, formula):
+        """The dylib patch must not run when xgrammar was never installed."""
+        assert 'patch_xgrammar(python, site) unless build.without?("grammar")' in formula
 
 
 class TestCustomKernelBuild:
