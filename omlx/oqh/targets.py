@@ -139,6 +139,7 @@ _SCHEMES = {
     "qwen3_5": QWEN,
     "qwen3_5_moe": QWEN,
     "qwen4_exp": QWEN4_EXP,
+    "qwen4_moe": QWEN4_EXP,
     "glm5_next": GLM5_NEXT,
 }
 

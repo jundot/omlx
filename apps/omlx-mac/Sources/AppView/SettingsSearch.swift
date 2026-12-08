@@ -80,6 +80,7 @@ enum SettingsSearch {
             ("server.row.base_path", "directory folder data settings logs"),
             ("server.row.models_directories", "folder storage model path"),
             ("server.row.hf_cache", "HF hub discovery"),
+            ("server.row.hf_token", "HF hub gated private download upload"),
         ])
         add(.server, ["server.section.advanced"], [
             ("server.advanced.max_audio_upload_size", "file limit MB speech"),

@@ -635,7 +635,11 @@ def _mock_global_settings(api_key=None):
 
 def _loopback_http_request():
     """Create the request state accepted by the loopback-only setup endpoint."""
-    return SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    return SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        url=SimpleNamespace(hostname="127.0.0.1"),
+        headers={},
+    )
 
 
 def _patch_getter(mock_settings):

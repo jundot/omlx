@@ -484,9 +484,10 @@ async def test_reload_setting_on_busy_engine_defers_unload():
 
 
 @pytest.mark.asyncio
-async def test_qwen_ane_prefill_accepts_qwen38_config_type():
+@pytest.mark.parametrize("config_type", ["qwen3_8", "qwen4_exp", "qwen4_moe"])
+async def test_qwen_ane_prefill_accepts_supported_config_types(config_type):
     pool, entry = _failed_pool()
-    entry.config_model_type = "qwen3_8"
+    entry.config_model_type = config_type
     settings = ModelSettings()
 
     await _update_settings(
@@ -629,6 +630,7 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("qwen3_8", True),
         ("qwen4_exp", True),
         ("Qwen4-Exp", True),
+        ("qwen4_moe", True),
         ("qwen4", False),
         ("qwen4_exp_x", False),
         ("deepseek_v41", True),
@@ -749,24 +751,6 @@ async def test_qwen4_ple_ssd_offload_is_ignored_for_other_models():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model_type", "expected"), [("qwen4_exp", True), ("qwen3_5_moe", False)]
-)
-async def test_qwen4_wide_decode_is_persisted_for_qwen4_only(model_type, expected):
-    pool, entry = _failed_pool()
-    entry.config_model_type = model_type
-    settings = ModelSettings()
-
-    await _update_settings(
-        pool,
-        settings,
-        admin_routes.ModelSettingsRequest(qwen4_gdn_decode_wide_proj=True),
-    )
-
-    assert settings.qwen4_gdn_decode_wide_proj is expected
-
-
-@pytest.mark.asyncio
 async def test_deepseek_v41_engram_ssd_offload_is_persisted_for_v41_only():
     pool, entry = _failed_pool()
     entry.config_model_type = "deepseek_v41"
@@ -793,6 +777,23 @@ async def test_deepseek_v41_engram_ssd_offload_is_ignored_for_other_models():
     )
 
     assert settings.deepseek_v41_engram_ssd_offload is False
+
+
+@pytest.mark.asyncio
+async def test_auto_type_keeps_text_only_qwen4_on_the_vlm_engine(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    entry.config_model_type = "qwen4_moe"
+    entry.engine_type = "vlm"
+
+    await _update_settings(
+        pool,
+        ModelSettings(),
+        admin_routes.ModelSettingsRequest(model_type_override=None),
+    )
+
+    assert (entry.model_type, entry.engine_type) == ("llm", "vlm")
 
 
 @pytest.mark.asyncio

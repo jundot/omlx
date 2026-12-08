@@ -38,6 +38,7 @@ def test_shim_reproduces_the_bundled_interpreter_environment(tmp_path):
             "PYTHONHOME": "/Applications/oMLX.app/Contents/Resources/Python/cpython-3.11",
             "PYTHONPATH": "/Applications/oMLX.app/Contents/Resources",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
             "OMLX_BASE_PATH": "/tmp/custom omlx",
         },
     )
@@ -50,6 +51,7 @@ def test_shim_reproduces_the_bundled_interpreter_environment(tmp_path):
     )
     assert "export PYTHONPATH=/Applications/oMLX.app/Contents/Resources" in script
     assert "export PYTHONDONTWRITEBYTECODE=1" in script
+    assert "export PYTHONNOUSERSITE=1" in script
     # A path with a space must survive the shell, so this one is quoted.
     assert "export OMLX_BASE_PATH='/tmp/custom omlx'" in script
     assert script.rstrip().endswith(

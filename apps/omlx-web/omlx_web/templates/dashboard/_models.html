@@ -278,18 +278,6 @@
                                                       bg-white font-mono text-xs"
                                         >
                                     </div>
-                                    <div class="w-full sm:w-48">
-                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">
-                                            {{ t('models.downloader.hf_token') }} <span class="text-neutral-400 normal-case">{{ t('models.downloader.hf_token_optional') }}</span>
-                                        </label>
-                                        <input type="password" x-model="hfToken"
-                                               @keydown.enter="startHFDownload()"
-                                               placeholder="hf_..."
-                                               class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
-                                                      focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
-                                                      bg-white font-mono text-xs"
-                                        >
-                                    </div>
                                     <button @click="startHFDownload()"
                                             :disabled="hfDownloading || !hfRepoId.trim()"
                                             class="px-6 py-2.5 bg-neutral-900 text-white text-sm font-semibold rounded-full
@@ -1854,39 +1842,10 @@
                                 <i data-lucide="key" class="w-4 h-4 text-neutral-400"></i>
                                 <span x-text="window.t('models.uploader.hf_token_label')"></span>
                             </h4>
-                            <div class="flex flex-col sm:flex-row sm:items-center gap-3">
-                                <div class="flex-1 relative">
-                                    <input type="password"
-                                           x-model="uploadHfToken"
-                                           @input="uploadTokenValidated = false; uploadHfUsername = ''; uploadHfOrgs = [];"
-                                           :placeholder="window.t('models.uploader.hf_token_placeholder')"
-                                           class="w-full px-4 py-2.5 text-sm rounded-lg border border-neutral-200
-                                                  focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400 outline-none
-                                                  transition-all bg-neutral-50">
-                                </div>
-                                <button @click="validateUploadToken()"
-                                        :disabled="!uploadHfToken || uploadTokenValidating"
-                                        class="px-5 py-2.5 text-sm font-medium rounded-lg transition-all flex items-center gap-2
-                                               disabled:opacity-50 disabled:cursor-not-allowed"
-                                        :class="uploadTokenValidated
-                                            ? 'bg-green-50 text-green-700 border border-green-200'
-                                            : 'bg-neutral-900 text-white hover:bg-neutral-800'">
-                                    <template x-if="uploadTokenValidating">
-                                        <span class="inline-flex animate-spin"><i data-lucide="loader-2" class="w-4 h-4"></i></span>
-                                    </template>
-                                    <template x-if="!uploadTokenValidating && uploadTokenValidated">
-                                        <i data-lucide="check" class="w-4 h-4"></i>
-                                    </template>
-                                    <template x-if="!uploadTokenValidating && !uploadTokenValidated">
-                                        <i data-lucide="shield-check" class="w-4 h-4"></i>
-                                    </template>
-                                    <span x-text="uploadTokenValidating
-                                        ? window.t('models.uploader.validating')
-                                        : (uploadTokenValidated
-                                            ? window.t('models.uploader.validated').replace('{username}', uploadHfUsername)
-                                            : window.t('models.uploader.validate_button'))"></span>
-                                </button>
-                            </div>
+                            <p x-show="uploadTokenValidated" x-cloak class="flex items-center gap-2 text-sm text-green-700">
+                                <i data-lucide="check" class="w-4 h-4"></i>
+                                <span x-text="window.t('models.uploader.validated').replace('{username}', uploadHfUsername)"></span>
+                            </p>
                             <!-- Namespace selector (shown after validation) -->
                             <div x-show="uploadTokenValidated" x-cloak class="mt-4">
                                 <label class="text-xs font-medium text-neutral-500 mb-1.5 block" x-text="window.t('models.uploader.namespace_label')"></label>
@@ -1902,6 +1861,9 @@
                             </div>
                             <!-- Error message -->
                             <div x-show="uploadError" x-cloak class="mt-3 px-3 py-2 text-xs text-red-700 bg-red-50 rounded-lg border border-red-100" x-text="uploadError"></div>
+                            <button x-show="!uploadTokenValidated" x-cloak @click="setSettingsTab('global')"
+                                    class="mt-2 text-xs font-medium text-neutral-600 underline hover:text-neutral-900"
+                                    x-text="window.t('models.uploader.open_settings')"></button>
                             <!-- Success message -->
                             <div x-show="uploadSuccess" x-cloak class="mt-3 px-3 py-2 text-xs text-green-700 bg-green-50 rounded-lg border border-green-100" x-text="uploadSuccess"></div>
                         </div>

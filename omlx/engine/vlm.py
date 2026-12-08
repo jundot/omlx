@@ -52,10 +52,12 @@ from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
 from ..lora_adapters import apply_adapter
 from ..model_settings import (
+    QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
     ced_prefill_on,
+    is_qwen4_exp_model_type,
     specprefill_draft,
 )
 from ..models.vlm import VLMModelAdapter
@@ -63,6 +65,7 @@ from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
+from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -356,6 +359,42 @@ def _apply_ernie5_5_reasoning_mode(
         )
 
 
+_QWEN4_MOE_EFFORT_ALIASES: dict[str, str] = {
+    "off": "off",
+    "none": "off",
+    "no_think": "off",
+    "minimal": "low",
+    "low": "low",
+    "moderate": "high",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+    "maximum": "xhigh",
+    "ultra": "xhigh",
+}
+
+
+def _apply_qwen4_moe_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    if model_type != "qwen4_moe":
+        return
+    effort = template_kwargs.get("reasoning_effort")
+    if not isinstance(effort, str):
+        return
+    normalized = effort.strip().lower()
+    if not normalized:
+        template_kwargs.pop("reasoning_effort", None)
+        return
+    mapped = _QWEN4_MOE_EFFORT_ALIASES.get(normalized)
+    if mapped is not None:
+        # Qwen4ChatEncoder rejects enable_thinking alongside a differing reasoning_effort.
+        template_kwargs.pop("enable_thinking", None)
+        template_kwargs["reasoning_effort"] = mapped
+
+
 def _apply_template_thinking_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
@@ -365,6 +404,7 @@ def _apply_template_thinking_mode(
     _apply_hy_v4_reasoning_mode(model_type, template_kwargs)
     _apply_inkling2_reasoning_mode(model_type, template_kwargs)
     _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
+    _apply_qwen4_moe_reasoning_mode(model_type, template_kwargs)
 
 
 def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id: Any):
@@ -720,8 +760,15 @@ def _strip_vision_config_if_orphaned(model_dir: Path):
 
     original_load_config = _vu.load_config
     original_update_module_configs = _vu.update_module_configs
+    original_sanitize_weights = _vu.sanitize_weights
     original_load_weights = _nn.Module.load_weights
     warned = False
+
+    def _present_component_sanitize(model_obj, weights, config=None):
+        # mlx-vlm: load_model calls sanitize on the bare class when the config is None.
+        if config is None and isinstance(model_obj, type):
+            return weights
+        return original_sanitize_weights(model_obj, weights, config)
 
     def _text_capable_load_config(path, **kwargs):
         cfg = original_load_config(path, **kwargs)
@@ -767,12 +814,14 @@ def _strip_vision_config_if_orphaned(model_dir: Path):
 
     _vu.load_config = _text_capable_load_config
     _vu.update_module_configs = _patched_update_module_configs
+    _vu.sanitize_weights = _present_component_sanitize
     _nn.Module.load_weights = _vision_filtering_load_weights
     try:
         yield
     finally:
         _vu.load_config = original_load_config
         _vu.update_module_configs = original_update_module_configs
+        _vu.sanitize_weights = original_sanitize_weights
         _nn.Module.load_weights = original_load_weights
 
 
@@ -1209,7 +1258,7 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
     the point expected by the upstream loader: before ``nn.quantize``.
     """
     model_type = _read_config_model_type(model_dir)
-    if model_type not in ("qwen4_exp", "glm5_next"):
+    if not (is_qwen4_exp_model_type(model_type) or model_type == "glm5_next"):
         yield
         return
 
@@ -1351,12 +1400,11 @@ _QWEN_VISION_MODELS = {
     "prism_hadamard_qwen35",  # Ternary Bonsai 2 keeps the Qwen3.5 vision tower.
     "qwen3_vl",
     "qwen3_vl_moe",
-    "qwen4_exp",  # Reuses the Qwen3.5/Qwen3-VL vision tower verbatim.
     "qwen2_vl",
     "qwen2_5_vl",
     "mimo_v2",
     "mimo_v2_flash",
-}
+} | QWEN4_EXP_MODEL_TYPES
 
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
 _GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
@@ -1406,6 +1454,30 @@ def _grid_image_token_starts(
         starts.append(start)
         offset += count
     return starts
+
+
+def _splice_media_token_ids(
+    token_ids: tuple[int, ...],
+    media_ids: list[int],
+    start: int,
+    end: int,
+    blocks_per_marker: list[int],
+) -> list[int]:
+    spliced: list[int] = []
+    blocks = iter(blocks_per_marker)
+    offset = i = 0
+    while i < len(token_ids):
+        if token_ids[i] != start:
+            spliced.append(token_ids[i])
+            i += 1
+            continue
+        stop = offset
+        for _ in range(next(blocks)):
+            stop = media_ids.index(end, stop) + 1
+        spliced.extend(media_ids[offset:stop])
+        offset = stop
+        i += 3
+    return spliced
 
 
 # Conservative fallback upper bound on image-placeholder tokens per image
@@ -2152,7 +2224,7 @@ class VLMBatchedEngine(BaseEngine):
                     load_kwargs = {
                         "trust_remote_code": self._trust_remote_code,
                     }
-                    if model_type == QWEN4_EXP_MODEL_TYPE:
+                    if is_qwen4_exp_model_type(model_type):
                         load_kwargs["lazy"] = True
                     # Expert offload wraps BEFORE materialization so non-resident
                     # experts never load; keep the load lazy only when the feature
@@ -2172,6 +2244,8 @@ class VLMBatchedEngine(BaseEngine):
         self._vlm_model, self._processor = await loop.run_in_executor(
             get_mlx_executor(), _load_vlm_sync
         )
+        if self.model_type == "qwen4_moe":
+            install_segment_chat(self._processor)
 
         from ..models.vlm import restore_bonsai_quantized_modules
 
@@ -2672,15 +2746,8 @@ class VLMBatchedEngine(BaseEngine):
         try:
             from ..patches.qwen35_gdn_prework import (
                 apply_qwen35_gdn_prework_patch,
-                configure_qwen4_decode,
             )
 
-            configure_qwen4_decode(
-                self._vlm_model,
-                wide_projections=bool(
-                    getattr(self._model_settings, "qwen4_gdn_decode_wide_proj", False)
-                ),
-            )
             apply_qwen35_gdn_prework_patch()
         except Exception:
             logger.debug("Qwen GDN prework patch not applied", exc_info=True)
@@ -3848,16 +3915,25 @@ class VLMBatchedEngine(BaseEngine):
                     )
 
             token_ids: List[int] = []
-            chunks = prompt.split(marker)
-            for k, chunk in enumerate(chunks):
-                if chunk:
-                    enc = tokenizer(chunk, add_special_tokens=False)
-                    token_ids.extend(enc["input_ids"])
-                if k < len(chunks) - 1:
-                    t, h, w = grids[k]
-                    token_ids.append(vs_id)
-                    token_ids.extend([it_id] * ((t * h * w) // merge_sq))
-                    token_ids.append(ve_id)
+            if isinstance(prompt, TokenizedPrompt):
+                pads = iter(grids)
+                for token in prompt.token_ids:
+                    if token == it_id:
+                        t, h, w = next(pads)
+                        token_ids.extend([it_id] * ((t * h * w) // merge_sq))
+                    else:
+                        token_ids.append(token)
+            else:
+                chunks = prompt.split(marker)
+                for k, chunk in enumerate(chunks):
+                    if chunk:
+                        enc = tokenizer(chunk, add_special_tokens=False)
+                        token_ids.extend(enc["input_ids"])
+                    if k < len(chunks) - 1:
+                        t, h, w = grids[k]
+                        token_ids.append(vs_id)
+                        token_ids.extend([it_id] * ((t * h * w) // merge_sq))
+                        token_ids.append(ve_id)
 
             combined = mx.concatenate(feats, axis=0)
             pad_total = sum(1 for t in token_ids if t == it_id)
@@ -4179,9 +4255,19 @@ class VLMBatchedEngine(BaseEngine):
                 "image or audio input.",
                 field="messages",
             )
-        if model_type == QWEN4_EXP_MODEL_TYPE and num_audios > 0:
+        if is_qwen4_exp_model_type(model_type) and num_audios > 0:
             raise InvalidRequestError(
                 "Qwen4-Exp supports text and image input but not audio.",
+                field="messages",
+            )
+        if (
+            is_qwen4_exp_model_type(model_type)
+            and (num_images or num_videos)
+            and "vision_tower" not in self._vlm_model
+        ):
+            raise InvalidRequestError(
+                "This checkpoint is a text-only conversion and does not support "
+                "image or video input.",
                 field="messages",
             )
 
@@ -4349,6 +4435,46 @@ class VLMBatchedEngine(BaseEngine):
                 inputs = fast
         if inputs is None and isinstance(prompt, TokenizedPrompt):
             inputs = {"input_ids": mx.array([prompt.token_ids])}
+            if num_images or num_videos:
+                config = self._vlm_model.config
+                processor = self._processor
+                pads = {
+                    config.image_token_id: processor.image_token,
+                    config.video_token_id: processor.video_token,
+                }
+                markers = [token for token in prompt.token_ids if token in pads]
+                media = prepare_inputs(
+                    processor,
+                    images=images if images else None,
+                    videos=videos if videos else None,
+                    prompts=[
+                        "".join(
+                            processor.vision_start_token
+                            + pads[token]
+                            + processor.vision_end_token
+                            for token in markers
+                        )
+                    ],
+                )
+                video_grid = media.get("video_grid_thw")
+                frames = iter(
+                    video_grid[:, 0].tolist() if video_grid is not None else []
+                )
+                token_ids = _splice_media_token_ids(
+                    prompt.token_ids,
+                    media["input_ids"][0].tolist(),
+                    config.vision_start_token_id,
+                    config.vision_end_token_id,
+                    [
+                        next(frames) if token == config.video_token_id else 1
+                        for token in markers
+                    ],
+                )
+                inputs = {
+                    **media,
+                    "input_ids": mx.array([token_ids]),
+                    "attention_mask": mx.ones((1, len(token_ids)), dtype=mx.int32),
+                }
         if inputs is None:
             prompts = [prompt] if isinstance(prompt, str) else prompt
             # A text-only chat template renders images as prose, and the

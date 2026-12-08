@@ -52,6 +52,7 @@ from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
+from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
@@ -70,6 +71,7 @@ from .exceptions import (
     is_cache_corruption_error,
 )
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
+from .model_settings import is_qwen4_exp_model_type
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -2335,13 +2337,15 @@ def opened_think_end(
     start_ids: list[int] | tuple[int, ...],
     end_ids: list[int] | tuple[int, ...],
     marker_pairs: dict[int, int] | None = None,
+    turn_start: int | None = None,
 ) -> tuple[int, ...] | None:
     """Return the end marker of the think block the prompt leaves open, or None.
 
     With ``marker_pairs`` (start token -> end token), the last of the final
     three tokens that is a marker decides. Otherwise the last ``start_ids``
     among the final tokens opens a block unless ``end_ids``, or the first
-    token of an ``end_ids`` cut short by the prompt end, follows it.
+    token of an ``end_ids`` cut short by the prompt end, follows it. Given
+    ``turn_start``, that search spans from that index instead of the tail.
     """
     if marker_pairs:
         for token in reversed(prompt_token_ids[-3:]):
@@ -2353,7 +2357,11 @@ def opened_think_end(
     start, end = list(start_ids), list(end_ids)
     if not start:
         return None
-    tail = list(prompt_token_ids[-max(3, len(start) + 2) :])
+    tail = (
+        list(prompt_token_ids[turn_start:])
+        if turn_start is not None
+        else list(prompt_token_ids[-max(3, len(start) + 2) :])
+    )
     for index in range(len(tail) - len(start), -1, -1):
         if tail[index : index + len(start)] == start:
             after = tail[index + len(start) :]
@@ -3654,7 +3662,7 @@ class Scheduler:
             # Wider chunks feed the Qwen3.5 MoE expert GEMMs more rows. Dense
             # Qwen3.5 gains under 2% and keeps the default chunk and block.
             is_qwen35_moe = model_type.startswith("qwen3_5_moe")
-            is_qwen4 = model_type.startswith("qwen4_exp")
+            is_qwen4 = is_qwen4_exp_model_type(model_type)
             if is_qwen4:
                 from .custom_kernels.attention import fast
 
@@ -3720,7 +3728,7 @@ class Scheduler:
                 model_type = str(
                     getattr(getattr(self.model, "config", None), "model_type", "") or ""
                 )
-            if not model_type.startswith("qwen4_exp"):
+            if not is_qwen4_exp_model_type(model_type):
                 return 0
             from .custom_kernels.attention import fast
             from .custom_kernels.nax import is_nax_available
@@ -6076,7 +6084,22 @@ class Scheduler:
             )
             floor = chunk if Scheduler._prefill_shares_memory(self, request_id) else 0
             if current + total + chunk > target:
-                plans, total = plan(False)
+                exact_plans, exact_total = plan(False)
+                pool = self._last_mlx_cache_memory_bytes
+                if (
+                    current + exact_total + floor > target
+                    and current - pool + exact_total + floor <= target
+                ):
+                    _sync_and_clear_cache(self._stream)
+                    logger.info(
+                        "Cleared %.2fGB of pooled Metal buffers to reserve "
+                        "prefill capacity for %d tokens",
+                        pool / 1024**3,
+                        int(tokens),
+                    )
+                    current = self._current_usage_bytes()
+                if current + total + chunk > target:
+                    plans, total = exact_plans, exact_total
             if current + total + floor > target:
                 # Once per prompt; the check repeats every chunk.
                 if getattr(self, "_reserve_skip_logged", None) == id(cache_list):
@@ -9356,7 +9379,12 @@ class Scheduler:
             return False
         end_ids = self._resolve_think_end_token_ids() or ()
         return (
-            opened_think_end(request.prompt_token_ids, think_start_ids, end_ids)
+            opened_think_end(
+                request.prompt_token_ids,
+                think_start_ids,
+                end_ids,
+                turn_start=final_turn_start(self.tokenizer, request.prompt_token_ids),
+            )
             is not None
         )
 
