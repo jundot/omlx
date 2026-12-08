@@ -10187,7 +10187,6 @@ def _collect_qwen4_exp_lm_head_imatrix(model, hidden, collector) -> bool:
     name = "language_model.lm_head"
     head = collector._original_modules[name]
     mixed = mixer._forward(hidden)
-    mx.eval(mixed)
     collector.collect_dense(name, head, mixed)
     return name in collector.entries
 
@@ -11299,7 +11298,9 @@ _QWEN4_EXP_FINAL_MIXER_PREFIX = (
 )
 
 
-def _streamed_qwen4_exp_final_modules(source, config):
+def _streamed_qwen4_exp_final_modules(
+    source, config, *, materialize_head: bool = True
+):
     from mlx_vlm.models.qwen4_exp.config import TextConfig
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
 
@@ -11318,17 +11319,24 @@ def _streamed_qwen4_exp_final_modules(source, config):
         ],
         strict=True,
     )
-    head_weight = plan.pop(head_key)
-    head = nn.Linear(head_weight.shape[-1], head_weight.shape[0], bias=False)
-    head.weight = head_weight
+    if materialize_head:
+        head_weight = plan.pop(head_key)
+        head = nn.Linear(head_weight.shape[-1], head_weight.shape[0], bias=False)
+        head.weight = head_weight
+    else:
+        head = nn.Linear(mixer.hidden_size, 1, bias=False)
     mixer.eval()
     head.eval()
-    mx.eval(mixer.parameters(), head.parameters())
+    mx.eval(mixer.parameters())
+    if materialize_head:
+        mx.eval(head.parameters())
     return mixer, head
 
 
 def _collect_streamed_qwen4_exp_final(source, config, collector, working) -> int:
-    built = _streamed_qwen4_exp_final_modules(source, config)
+    built = _streamed_qwen4_exp_final_modules(
+        source, config, materialize_head=False
+    )
     if built is None:
         return 0
     mixer, head = built
@@ -11337,7 +11345,6 @@ def _collect_streamed_qwen4_exp_final(source, config, collector, working) -> int
     try:
         for hidden in working:
             mixed = mixer._forward(hidden)
-            mx.eval(mixed)
             collector.collect_dense("language_model.lm_head", head, mixed)
     finally:
         collector.restore(mixer)
@@ -11358,7 +11365,6 @@ def _refine_streamed_qwen4_exp_final(source, config, working, writer, stats) -> 
         for hidden in working:
             collector.begin_forward()
             mixed = mixer._forward(hidden)
-            mx.eval(mixed)
             collector.collect_dense("language_model.lm_head", head, mixed)
         modules["language_model.lm_head"] = head
         _refine_captured(collector, modules, writer, stats)
