@@ -104,7 +104,6 @@ def _think_end_token_ids(tokenizer) -> list[int] | None:
     return None
 
 
-# ChatML/Qwen, Llama 3, Gemma and DeepSeek V4 turn openers.
 _TURN_START_TAGS = (
     "<|im_start|>",
     "<|start_header_id|>",
@@ -114,11 +113,7 @@ _TURN_START_TAGS = (
 
 
 def final_turn_start(tokenizer, prompt_token_ids: Sequence[int]) -> int | None:
-    """Return the index of the last chat turn marker, or None.
-
-    None also covers a tokenizer that resolves no marker, so a caller can fall
-    back to its own tail rule.
-    """
+    """Return the index of the last chat turn marker, or None."""
     markers = {
         token_id
         for token_id in (

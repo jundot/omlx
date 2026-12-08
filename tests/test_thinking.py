@@ -566,16 +566,13 @@ def test_qwen_keeps_quoted_think_tags_in_the_answer(name):
 
 
 def test_prompt_opens_thinking_scans_the_final_turn():
-    """A partial reasoning trace reads as open, and only that turn (#4591)."""
     tokenizer = SimpleNamespace(
         think_start="",
         think_start_id=100,
         think_end_id=101,
         convert_tokens_to_ids=lambda token: 7 if token == "<|im_start|>" else None,
     )
-    # <|im_start|>assistant\n\n17*20 = 340 and 17*3 = 51, so
     trace = [7, 5, 6, 100, 8, 9, 10]
     assert prompt_opens_thinking(tokenizer, "", prompt_token_ids=trace)[0]
-    # The same marker inside an earlier turn belongs to that turn.
     earlier = [7, 100, 6, 7, 8]
     assert not prompt_opens_thinking(tokenizer, "", prompt_token_ids=earlier)[0]

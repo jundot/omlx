@@ -7275,31 +7275,19 @@ class TestDetectNeedsThinkPrefix:
         request = self._make_request([1, 2, 3, 4, 5])
         assert scheduler._detect_needs_think_prefix(request) is False
 
-    def _make_turn_aware_scheduler(self, mock_model):
-        """Scheduler whose tokenizer resolves the ChatML turn opener."""
-        from conftest import MockTokenizer
-
-        tokenizer = MockTokenizer()
-        tokenizer.think_start_id = 100
-        tokenizer.think_end_id = 101
-        tokenizer.convert_tokens_to_ids = lambda token: (
+    def test_partial_reasoning_trace_in_the_final_turn_opens_thinking(
+        self, mock_model
+    ):
+        scheduler = self._make_scheduler(
+            mock_model, think_start_id=100, think_end_id=101
+        )
+        scheduler.tokenizer.convert_tokens_to_ids = lambda token: (
             7 if token == "<|im_start|>" else None
         )
-        return Scheduler(model=mock_model, tokenizer=tokenizer)
-
-    def test_partial_reasoning_trace_opens_thinking(self, mock_model):
-        """<think> further back than the last 3 tokens still opens (#4591)."""
-        scheduler = self._make_turn_aware_scheduler(mock_model)
-        # <|im_start|>assistant\n\n17*20 = 340 and 17*3 = 51, so
-        request = self._make_request([7, 5, 6, 100, 8, 9, 10])
-        assert scheduler._detect_needs_think_prefix(request) is True
-
-    def test_a_marker_in_an_earlier_turn_does_not_open_thinking(self, mock_model):
-        """A think marker outside the final turn belongs to that turn (#4591)."""
-        scheduler = self._make_turn_aware_scheduler(mock_model)
-        # <|im_start|>system ... <think> ... <|im_end|>\n<|im_start|>assistant
-        request = self._make_request([7, 100, 6, 7, 8])
-        assert scheduler._detect_needs_think_prefix(request) is False
+        trace = self._make_request([7, 5, 6, 100, 8, 9, 10])
+        assert scheduler._detect_needs_think_prefix(trace) is True
+        earlier_turn = self._make_request([7, 100, 6, 7, 8])
+        assert scheduler._detect_needs_think_prefix(earlier_turn) is False
 
     def test_no_think_start_id_on_tokenizer(self, mock_model):
         """Tokenizer without think_start_id -> False."""

@@ -52,6 +52,7 @@ from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
+from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
@@ -9376,16 +9377,13 @@ class Scheduler:
 
         if not think_start_ids or not request.prompt_token_ids:
             return False
-        from .api.thinking import final_turn_start
-
         end_ids = self._resolve_think_end_token_ids() or ()
-        turn_start = final_turn_start(self.tokenizer, request.prompt_token_ids)
         return (
             opened_think_end(
                 request.prompt_token_ids,
                 think_start_ids,
                 end_ids,
-                turn_start=turn_start,
+                turn_start=final_turn_start(self.tokenizer, request.prompt_token_ids),
             )
             is not None
         )
