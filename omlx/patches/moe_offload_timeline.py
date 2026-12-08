@@ -18,6 +18,13 @@ layer in load order. ``count`` is the step's size: routes for ``layer`` and
 MLX arrays are lazy, so ``layer`` covers building the layer's graph and
 every wait inside it, not the GPU work that graph triggers later.
 
+The same file also takes ``note`` lines: one JSON object per line with a
+``note`` kind, ``layer``, ``t_ns`` and the kind's own fields. ``mem`` notes
+sample MLX active memory, the MLX buffer pool and the process
+``phys_footprint`` at a point inside a layer call; ``route`` notes record a
+decode layer call's routes, misses, evictions and router look-ahead (see
+``OffloadSwitchGLU._forward_overlap``).
+
 Off unless the variable is set; each site then costs one module-level bool.
 The counters belong to the process, so requests that run at the same time
 share one file.
@@ -40,6 +47,7 @@ ON = PATH is not None
 _CAPACITY = 1 << 21
 _lock = threading.Lock()
 _events: list[tuple[str, int, int, int, int]] = []
+_notes: list[dict] = []
 _dropped = 0
 
 now = time.perf_counter_ns
@@ -54,6 +62,37 @@ def record(span: str, layer: int, count: int, start_ns: int) -> None:
             _events.append((span, layer, count, start_ns, end_ns))
         else:
             _dropped += 1
+
+
+def note(kind: str, layer: int, **fields) -> None:
+    """Record a point-in-time ``kind`` note for ``layer``."""
+    global _dropped
+    fields.update(note=kind, layer=layer, t_ns=now())
+    with _lock:
+        if len(_notes) < _CAPACITY:
+            _notes.append(fields)
+        else:
+            _dropped += 1
+
+
+def sample_memory(where: str, layer: int) -> None:
+    """Note MLX active and pooled bytes and the process footprint.
+
+    The footprint is one ``proc_pid_rusage`` call (a few microseconds); the MLX
+    counters are plain reads, so a sample does not wait for the GPU.
+    """
+    import mlx.core as mx
+
+    from ..utils.proc_memory import get_phys_footprint
+
+    note(
+        "mem",
+        layer,
+        where=where,
+        active=int(mx.get_active_memory()),
+        pool=int(mx.get_cache_memory()),
+        footprint=int(get_phys_footprint()),
+    )
 
 
 def json_line(span: str, layer: int, count: int, start_ns: int, end_ns: int) -> str:
@@ -73,18 +112,20 @@ def json_line(span: str, layer: int, count: int, start_ns: int, end_ns: int) -> 
 
 
 def flush() -> str | None:
-    """Append the recorded spans to the file; return a one-line report."""
-    global _events, _dropped
+    """Append the recorded spans and notes to the file; return a one-line report."""
+    global _events, _notes, _dropped
     if not ON:
         return None
     with _lock:
         events, _events = _events, []
+        notes, _notes = _notes, []
         dropped, _dropped = _dropped, 0
-    if not events:
+    if not events and not notes:
         return None
     try:
         with open(PATH, "a", encoding="utf-8") as f:
             f.writelines(json_line(*event) for event in events)
+            f.writelines(json.dumps(n, separators=(",", ":")) + "\n" for n in notes)
     except OSError as error:
         return f"could not write {PATH}: {error}"
-    return f"{len(events)} spans, {dropped} dropped -> {PATH}"
+    return f"{len(events)} spans, {len(notes)} notes, {dropped} dropped -> {PATH}"

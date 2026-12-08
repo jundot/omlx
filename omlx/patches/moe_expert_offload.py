@@ -479,6 +479,8 @@ class ExpertCache:
         self._calls = 0
         self.hits = self.misses = 0
         self.fetched_bytes = 0
+        # Experts evicted since the last timeline route note.
+        self.evicted: list[int] = []
         self._allocate(self.full_capacity)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
 
@@ -645,6 +647,8 @@ class ExpertCache:
         scores[np.isin(self.slot_expert, list(protected))] = np.inf
         slot = int(np.argmin(scores))
         old_e = int(self.slot_expert[slot])
+        if _timeline.ON:
+            self.evicted.append(old_e)
         del self.slot_of[old_e]
         self.slot_expert[slot] = -1
         self.map[old_e] = -1
@@ -904,6 +908,10 @@ class OffloadSwitchGLU(nn.Module):
         # Fetch/compute overlap in decode: the GPU stays busy while slow
         # reads of missing experts are pending.
         self._overlap = True
+        # Timeline only: ``(gate, top_k)`` of the next wrapped layers, whose
+        # routers are applied to this layer's input to record what a
+        # look-ahead predictor would have fetched.
+        self.lookahead: tuple = ()
 
     def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
         c = self.cache
@@ -944,8 +952,18 @@ class OffloadSwitchGLU(nn.Module):
         instead of 0.5 ms per expert at 2.8 MB experts).
         """
         c = self.cache
+        predicted = ()
+        if _timeline.ON and self.lookahead:
+            # Submitted before the routing readback so it rides the same sync.
+            predicted = tuple(
+                mx.argpartition(gate(x), kth=-top_k, axis=-1)[..., -top_k:]
+                for gate, top_k in self.lookahead
+            )
+            mx.async_eval(*predicted)
         flat = c._routes(indices)  # the sync
         hit = [e in c.slot_of for e in flat]  # residency before any install
+        if _timeline.ON:
+            _timeline.sample_memory("routed", c.layer)
         hit_pos = [p for p, h in enumerate(hit) if h]
         flat_x = x.reshape(-1, x.shape[-1])
         k = indices.shape[-1]
@@ -959,6 +977,20 @@ class OffloadSwitchGLU(nn.Module):
             return y_hit
 
         slow = c._ensure_ids(flat, on_slow_read)
+        if _timeline.ON:
+            _timeline.sample_memory("ensured", c.layer)
+            _timeline.note(
+                "route",
+                c.layer,
+                k=k,
+                routes=flat,
+                misses=[e for e, h in zip(flat, hit) if not h],
+                evicted=c.evicted,
+                free=len(c.free),
+                slow=slow,
+                predicted=[p.reshape(-1).tolist() for p in predicted],
+            )
+            c.evicted = []
         if y_hit is None:  # fast reads, or no resident route: one gather
             out = self._glu(mx.expand_dims(x, (-2, -3)), mx.take(c.map, indices))
             out = out.squeeze(-2)
@@ -1089,6 +1121,7 @@ class OffloadSwitchGLU(nn.Module):
         start = _timeline.now()
         out = self._dispatch(x, indices)
         _timeline.record("layer", self.cache.layer, indices.size, start)
+        _timeline.sample_memory("layer_end", self.cache.layer)
         return out
 
     def _dispatch(self, x: mx.array, indices: mx.array) -> mx.array:
@@ -1284,6 +1317,17 @@ def _resolve_store_view(
     return view, None
 
 
+_LOOKAHEAD_LAYERS = 2
+
+
+def _link_lookahead_routers(routers: list) -> None:
+    """Give each wrapper the routers of the next wrapped layers (timeline only)."""
+    for i, (wrapper, _, _) in enumerate(routers):
+        ahead = routers[i + 1 : i + 1 + _LOOKAHEAD_LAYERS]
+        if all(gate is not None and top_k for _, gate, top_k in ahead):
+            wrapper.lookahead = tuple((gate, top_k) for _, gate, top_k in ahead)
+
+
 def apply_moe_expert_offload(
     model,
     model_path: str | Path,
@@ -1345,6 +1389,7 @@ def apply_moe_expert_offload(
             model, model_dir, resident_fraction, mirrors=mirrors
         )
     total_bytes = resident_bytes = layers = 0
+    routers = []  # (wrapper, its block's router, top_k), in layer order
     staging_sizes = {}
     staging_requested = (
         is_qwen4_exp_model_type(kind)
@@ -1392,6 +1437,8 @@ def apply_moe_expert_offload(
                 p.nbytes for _, _, p in new.cache._plans(0)
             ).items():
                 staging_sizes[size] = max(staging_sizes.get(size, 0), count)
+        block = (getattr(parent, "gate", None), getattr(parent, "top_k", None))
+        routers.append((new, *block))
         if isinstance(parent, nn.Module):
             setattr(parent, key, new)  # registers via Module.__setattr__
         else:
@@ -1401,6 +1448,9 @@ def apply_moe_expert_offload(
         # to total RAM, so drain per layer to bound the load transient
         # (same reasoning as the gate/up fusion patch, #2304).
         _sync_and_clear_cache()
+
+    if _timeline.ON:
+        _link_lookahead_routers(routers)
 
     if staging_sizes:
         sizes = [

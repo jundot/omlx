@@ -30,12 +30,21 @@ def recording(tmp_path, monkeypatch):
     monkeypatch.setattr(timeline, "ON", True)
     monkeypatch.setattr(timeline, "PATH", str(path))
     monkeypatch.setattr(timeline, "_events", [])
+    monkeypatch.setattr(timeline, "_notes", [])
     monkeypatch.setattr(timeline, "_dropped", 0)
     return path
 
 
-def _spans(path):
+def _lines(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _spans(path):
+    return [line for line in _lines(path) if "span" in line]
+
+
+def _notes(path, kind):
+    return [line for line in _lines(path) if line.get("note") == kind]
 
 
 class TestFormat:
@@ -61,7 +70,7 @@ class TestFormat:
 
     def test_flush_appends_and_reports_each_batch_once(self, recording):
         timeline.record("read", 3, 4096, timeline.now())
-        assert timeline.flush() == f"1 spans, 0 dropped -> {recording}"
+        assert timeline.flush() == f"1 spans, 0 notes, 0 dropped -> {recording}"
         assert timeline.flush() is None  # nothing new: no second report
         timeline.record("ensure", 3, 1, timeline.now())
         timeline.flush()
@@ -73,7 +82,15 @@ class TestFormat:
         monkeypatch.setattr(timeline, "_CAPACITY", 2)
         for _ in range(5):
             timeline.record("read", 0, 1, timeline.now())
-        assert timeline.flush() == f"2 spans, 3 dropped -> {recording}"
+        assert timeline.flush() == f"2 spans, 0 notes, 3 dropped -> {recording}"
+
+    def test_notes_carry_their_kind_layer_and_time(self, recording):
+        before = timeline.now()
+        timeline.note("route", 5, routes=[1, 2])
+        assert timeline.flush() == f"0 spans, 1 notes, 0 dropped -> {recording}"
+        (note,) = _lines(recording)
+        assert note.pop("t_ns") >= before
+        assert note == {"note": "route", "layer": 5, "routes": [1, 2]}
 
     def test_unwritable_path_is_reported_not_raised(self, recording, monkeypatch):
         monkeypatch.setattr(timeline, "PATH", str(recording.parent / "missing" / "t"))
@@ -81,13 +98,18 @@ class TestFormat:
         assert timeline.flush().startswith("could not write ")
 
 
-def _wrapped(tmp_path, n_layers=2):
+def _wrapped(tmp_path, n_layers=2, routers=False):
+    """Wrapped layers of a tiny MoE; ``routers`` gives each block a ``gate``
+    and ``top_k`` beside its experts, the Qwen MoE block layout."""
     from omlx.patches.moe_expert_offload import apply_moe_expert_offload
 
     class _Experts(nn.Module):
         def __init__(self, glu):
             super().__init__()
             self.switch_glu = glu
+            if routers:
+                self.gate = nn.Linear(D, E, bias=False)
+                self.top_k = K
 
     class _Layer(nn.Module):
         def __init__(self, glu):
@@ -114,6 +136,8 @@ def _wrapped(tmp_path, n_layers=2):
     mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
     model = _MiniMoE(glus)
     assert apply_moe_expert_offload(model, tmp_path, 0.25) == n_layers
+    if routers:
+        return model
     return [layer.experts.switch_glu for layer in model.layers]
 
 
@@ -202,3 +226,57 @@ class TestOffloadSpans:
         monkeypatch.setattr(timeline, "ON", False)
         (glu,) = _wrapped(tmp_path, n_layers=1)
         assert glu.cache._reader() is meo.CheckpointExpertStore.read
+
+
+@needs_mlx
+class TestDecodeNotes:
+    def test_route_note_records_misses_evictions_and_lookahead(
+        self, tmp_path, recording
+    ):
+        """Each decode layer call notes its routes, which of them missed, the
+        experts its reservations evicted, and the next layers' routers applied
+        to its input."""
+        model = _wrapped(tmp_path, n_layers=3, routers=True)
+        blocks = [layer.experts for layer in model.layers]
+        glu = blocks[0].switch_glu
+        assert [len(b.switch_glu.lookahead) for b in blocks] == [2, 1, 0]
+        x = mx.random.normal((1, 1, D))
+        capacity = glu.cache.capacity
+        for e in range(0, capacity + 2, K):  # fill every slot, then evict
+            mx.eval(glu(x, mx.array([[[e, e + 1]]], dtype=mx.int32)))
+        timeline.flush()
+        notes = _notes(recording, "route")
+        assert [n["routes"] for n in notes] == [
+            [e, e + 1] for e in range(0, capacity + 2, K)
+        ]
+        assert all(n["misses"] == n["routes"] for n in notes)
+        assert [n["evicted"] for n in notes[:-1]] == [[]] * (len(notes) - 1)
+        assert len(notes[-1]["evicted"]) == K
+        assert notes[-1]["free"] == 0
+
+        expected = [
+            mx.argpartition(b.gate(x), kth=-K, axis=-1)[..., -K:].reshape(-1).tolist()
+            for b in blocks[1:]
+        ]
+        assert notes[0]["predicted"] == expected
+
+    def test_memory_samples_bracket_each_decode_call(self, tmp_path, recording):
+        (glu,) = _wrapped(tmp_path, n_layers=1)
+        x = mx.random.normal((1, 1, D))
+        mx.eval(glu(x, mx.array([[[3, 9]]], dtype=mx.int32)))
+        timeline.flush()
+        samples = _notes(recording, "mem")
+        assert [s["where"] for s in samples] == ["routed", "ensured", "layer_end"]
+        assert all(s["active"] > 0 and s["pool"] >= 0 for s in samples)
+
+    def test_notes_leave_the_output_unchanged(self, tmp_path, monkeypatch):
+        x = mx.random.normal((1, 1, D))
+        idx = mx.array([[[3, 9]]], dtype=mx.int32)
+        outputs = []
+        for on in (False, True):
+            monkeypatch.setattr(timeline, "ON", on)
+            monkeypatch.setattr(timeline, "PATH", str(tmp_path / "t.jsonl"))
+            model = _wrapped(tmp_path, n_layers=2, routers=True)
+            glu = model.layers[0].experts.switch_glu
+            outputs.append(glu(x, idx))
+        assert mx.array_equal(*outputs).item()
