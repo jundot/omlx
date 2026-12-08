@@ -616,6 +616,86 @@ def test_qwen4_exp_final_mixer_and_head_imatrix(tmp_path, monkeypatch, streamed)
     assert report["refine"]["tensors"] >= 31
 
 
+def _tiny_qwen4_final_mixer():
+    from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
+
+    # _tiny_config installs the vendored Qwen4-Exp model first.
+    cfg = _tiny_config()
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
+
+    return Qwen4ExpGatedResidual(cfg.text_config, use_combine=False)
+
+
+def test_qwen4_exp_imatrix_keeps_mixer_when_head_capture_is_skipped():
+    from omlx import oq
+
+    mixer = _tiny_qwen4_final_mixer()
+    root = nn.Module()
+    root.language_model = nn.Module()
+    root.language_model.model = nn.Module()
+    root.language_model.model.hyper_connection_mixer = mixer
+    root.language_model.lm_head = nn.Linear(32, 64, bias=False)
+    collector = oq.OQImatrixCollector(skip=frozenset({"language_model.lm_head"}))
+    collector.install(root)
+    down = "language_model.model.hyper_connection_mixer.input_mix_weight_down"
+    try:
+        assert (
+            oq._collect_qwen4_exp_lm_head_imatrix(
+                root, mx.random.normal((1, 3, 64)), collector
+            )
+            is False
+        )
+        assert down in collector.entries
+    finally:
+        collector.restore(root)
+
+
+def test_qwen4_exp_refine_without_head_spec_still_processes_mixer():
+    from omlx import oq
+
+    mixer = _tiny_qwen4_final_mixer()
+    root = nn.Module()
+    root.language_model = nn.Module()
+    root.language_model.model = nn.Module()
+    core = root.language_model.model
+    core.hyper_connection_mixer = mixer
+    core.layers = []
+    root.language_model.lm_head = nn.Linear(32, 64, bias=False)
+    down = "language_model.model.hyper_connection_mixer.input_mix_weight_down"
+    weight = mixer.input_mix_weight_down.weight
+    packed, scales, biases = mx.quantize(weight, group_size=64, bits=4)
+    reads, writes = [], []
+
+    class Writer:
+        def spec(self, name):
+            return (4, 64) if name == down else None
+
+        def read(self, name):
+            reads.append(name)
+            return packed, scales, biases
+
+        def write(self, name, value):
+            writes.append(name)
+
+    stats = {
+        "tensors": 0,
+        "kept": 0,
+        "before": 0.0,
+        "after": 0.0,
+        "quantized": 0,
+    }
+    oq._refine_head(
+        root,
+        core.layers,
+        [mx.random.normal((1, 3, 64))],
+        Writer(),
+        stats,
+    )
+    assert reads == [down]
+    assert stats["tensors"] + stats["kept"] == 1
+    assert writes == ([down] if stats["tensors"] else [])
+
+
 @pytest.mark.parametrize("level", [3.5, 4])
 def test_qwen4_exp_experts_round_trip(tmp_path, monkeypatch, level):
     from mlx.utils import tree_flatten

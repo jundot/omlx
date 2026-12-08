@@ -10185,8 +10185,10 @@ def _collect_qwen4_exp_lm_head_imatrix(model, hidden, collector) -> bool:
     core = model.language_model.model
     mixer = core.hyper_connection_mixer
     name = "language_model.lm_head"
-    head = collector._original_modules[name]
+    head = collector._original_modules.get(name)
     mixed = mixer._forward(hidden)
+    if head is None:
+        return False
     collector.collect_dense(name, head, mixed)
     return name in collector.entries
 
@@ -12354,8 +12356,9 @@ def _refine_expert_grams(output, weight_map, quantization, names, grams, progres
 
 
 def _refine_head(model, layers, hidden_states, writer, stats) -> None:
-    """Refine an untied lm_head applied right after the text model's final norm."""
+    """Refine an untied head and any Qwen4 mixer applied before it."""
     core = _find_layer_model(model, layers)
+    mixer = getattr(core, "hyper_connection_mixer", None)
     heads = [
         (path, module)
         for path, module in model.named_modules()
@@ -12363,14 +12366,14 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
         and "mtp" not in path
         and writer.spec(path) is not None
     ]
-    if len(heads) != 1:
+    if len(heads) > 1 or (mixer is None and len(heads) != 1):
         return
-    name, module = heads[0]
-    weight = getattr(module, "weight", None)
-    if weight is None or weight.ndim != 2:
-        return
-    if getattr(core, "hyper_connection_mixer", None) is not None:
-        mixer = core.hyper_connection_mixer
+    name, module = heads[0] if heads else (None, None)
+    if module is not None:
+        weight = getattr(module, "weight", None)
+        if weight is None or weight.ndim != 2:
+            return
+    if mixer is not None:
         collector = _OQGramCollector()
         prefix = "language_model.model.hyper_connection_mixer."
         collector.install(mixer, name_prefix=prefix)
@@ -12379,9 +12382,10 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
             for hidden in hidden_states:
                 collector.begin_forward()
                 mixed = mixer._forward(hidden)
-                mx.eval(mixed)
-                collector.collect_dense(name, module, mixed)
-            modules[name] = module
+                if module is not None:
+                    collector.collect_dense(name, module, mixed)
+            if module is not None:
+                modules[name] = module
             _refine_captured(collector, modules, writer, stats)
         finally:
             collector.restore(mixer)
