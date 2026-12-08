@@ -1406,6 +1406,24 @@ class TestStreamingHelpers:
         assert importance is None
         assert report["missing"] == []
 
+    def test_qwen4_cache_without_final_mixer_and_head_is_recollected(self, tmp_path):
+        from omlx.oq import OQImatrixData, _oqe_cache_matches
+
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {"model_type": "qwen4_moe"},
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "qwen4_mtp_batch_positions_v1"},
+            path="unused.npz",
+        )
+
+        assert not _oqe_cache_matches(cache, signature)
+
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
         from omlx.oq import OQImatrixData, _lookup_imatrix_importance
 
