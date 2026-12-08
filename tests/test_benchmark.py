@@ -1925,16 +1925,15 @@ class TestSanitizeUploadError:
 
         resp = self._resp(
             status=403,
-            headers={"cf-mitigated": "challenge"},
+            headers={"cf-mitigated": "challenge", "cf-ray": "a6669f9b6ec0adf8-EWR"},
             text=_CF_INTERSTITIAL,
         )
-        msg = _sanitize_upload_error(resp)
-        assert "Cloudflare" in msg
-        assert "403" in msg
-        # The raw HTML body must NOT appear in the error message.
-        assert "<!DOCTYPE" not in msg
-        assert "Just a moment" not in msg
-        assert len(msg) < 300
+        assert _sanitize_upload_error(resp) == (
+            "Cloudflare challenged this request to omlx.ai "
+            "(HTTP 403, Ray ID a6669f9b6ec0adf8-EWR). The block applies to "
+            "your network, so retrying will not help. Report it to the "
+            "maintainer."
+        )
 
     def test_cloudflare_challenge_via_body_sniff(self):
         """Header missing but body still contains the interstitial — covers
