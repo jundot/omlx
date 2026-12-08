@@ -448,6 +448,10 @@ class ModelSettings:
         dflash_draft_quant_enabled: Enable draft model quantization.
         dflash_draft_quant_weight_bits: Quantization weight bits (2, 4, 8).
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
+        dflash_draft_head_bits: Bits of the lm_head an Inkling 2 drafter drafts
+            with (None = the quantization weight bits when quantization is
+            enabled, else the target's head; 0 = always the target's head).
+            Verify keeps the target's head, so only proposals change.
         dflash_draft_window_size: Context tokens the drafter attends to
             (None = the draft checkpoint's sliding_window, else 2048).
         dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default,
@@ -605,6 +609,7 @@ class ModelSettings:
     dflash_draft_quant_enabled: Optional[bool] = None
     dflash_draft_quant_weight_bits: Optional[int] = None  # 2, 4, 8
     dflash_draft_quant_group_size: Optional[int] = None  # 32, 64, 128
+    dflash_draft_head_bits: int | None = None  # 0, 2-6, 8 (Inkling 2 only)
     # None uses the draft checkpoint's sliding_window.
     dflash_draft_window_size: Optional[int] = None
     dflash_block_size: Optional[int] = None

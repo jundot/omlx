@@ -153,6 +153,28 @@ def quantize_drafter(model: nn.Module, *, bits: int, group_size: int) -> int:
     return quantized
 
 
+def draft_head(head: nn.Module, bits: int, group_size: int) -> nn.Module:
+    """``head`` re-quantized to ``bits`` for drafting when it holds more bits.
+
+    The target keeps its own head for verify, so only proposals change."""
+    if isinstance(head, nn.QuantizedLinear):
+        if head.bits <= bits:
+            return head
+        weight = mx.dequantize(
+            head.weight,
+            head.scales,
+            head.get("biases"),
+            head.group_size,
+            head.bits,
+            mode=head.mode,
+        )
+    else:
+        weight = head.weight
+    linear = nn.Linear(weight.shape[1], weight.shape[0], bias=False)
+    linear.weight = weight
+    return nn.QuantizedLinear.from_linear(linear, group_size=group_size, bits=bits)
+
+
 def _target_float_dtype(target_model: Any):
     """Float dtype of the target's token embedding (its scales when quantized)."""
     language_model = getattr(target_model, "language_model", target_model)
@@ -262,6 +284,7 @@ def load_dflash_drafter(
     quant_enabled: bool = False,
     quant_bits: int = 4,
     quant_group_size: int = 64,
+    head_bits: int | None = None,
     verify_mode: str | None = None,
     window_size: int | None = None,
 ) -> DFlashDrafter:
@@ -269,7 +292,9 @@ def load_dflash_drafter(
 
     ``target_model`` is the mlx-vlm model whose ``language_model`` owns the
     embeddings and lm_head the drafter borrows. ``window_size`` overrides the
-    checkpoint's context window.
+    checkpoint's context window. ``head_bits`` sets the bits of the lm_head an
+    Inkling 2 drafter drafts with (see ``draft_head``): ``None`` follows
+    ``quant_bits`` when ``quant_enabled``, ``0`` keeps the target's head.
     """
     adaptive = resolve_verify_mode(verify_mode)
     inkling2_target = False
@@ -338,6 +363,16 @@ def load_dflash_drafter(
     language_model = getattr(target_model, "language_model", target_model)
     if inkling2_target:
         model.lm_head = language_model.lm_head
+        if head_bits is None:
+            head_bits = quant_bits if quant_enabled else 0
+        if head_bits:
+            model.lm_head = draft_head(model.lm_head, head_bits, quant_group_size)
+            if model.lm_head is not language_model.lm_head:
+                logger.info(
+                    "DFlash drafter drafts with its own lm_head at %d bits (group %d)",
+                    head_bits,
+                    quant_group_size,
+                )
     block = resolve_block_size(
         model,
         block_size,

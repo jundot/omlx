@@ -528,6 +528,7 @@ class ModelSettingsRequest(BaseModel):
     dflash_draft_quant_enabled: bool | None = None
     dflash_draft_quant_weight_bits: int | None = None
     dflash_draft_quant_group_size: int | None = None
+    dflash_draft_head_bits: int | None = None
     dflash_draft_window_size: int | None = None
     dflash_block_size: int | None = None
     dflash_verify_mode: str | None = None
@@ -551,6 +552,13 @@ class ModelSettingsRequest(BaseModel):
     trust_remote_code: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+
+    @field_validator("dflash_draft_head_bits")
+    @classmethod
+    def validate_dflash_draft_head_bits(cls, value: int | None) -> int | None:
+        if value is not None and value not in (0, 2, 3, 4, 5, 6, 8):
+            raise ValueError("dflash_draft_head_bits must be 0, 2, 3, 4, 5, 6, or 8")
+        return value
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -1205,6 +1213,7 @@ def _sanitize_diffusion_settings_dict(settings: dict) -> None:
         "dflash_draft_quant_enabled",
         "dflash_draft_quant_weight_bits",
         "dflash_draft_quant_group_size",
+        "dflash_draft_head_bits",
         "dflash_draft_window_size",
         "dflash_block_size",
         "dflash_verify_mode",
@@ -1307,6 +1316,7 @@ def _sanitize_diffusion_model_settings(settings) -> None:
     settings.dflash_draft_quant_enabled = None
     settings.dflash_draft_quant_weight_bits = None
     settings.dflash_draft_quant_group_size = None
+    settings.dflash_draft_head_bits = None
     settings.dflash_draft_window_size = None
     settings.dflash_block_size = None
     settings.dflash_verify_mode = None
@@ -3607,6 +3617,8 @@ async def update_model_settings(
             if request.dflash_draft_quant_group_size is not None
             else None
         )
+    if "dflash_draft_head_bits" in sent:
+        current_settings.dflash_draft_head_bits = request.dflash_draft_head_bits
     if "dflash_draft_window_size" in sent:
         # 0 / None / negative -> use the checkpoint's window.
         value = request.dflash_draft_window_size
@@ -3859,6 +3871,7 @@ async def update_model_settings(
         or "dflash_draft_quant_enabled" in sent
         or "dflash_draft_quant_weight_bits" in sent
         or "dflash_draft_quant_group_size" in sent
+        or "dflash_draft_head_bits" in sent
         or "dflash_draft_window_size" in sent
         or "dflash_block_size" in sent
         or "dflash_verify_mode" in sent
