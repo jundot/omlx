@@ -5855,18 +5855,35 @@ async def test_stream_thinking_length_channels(api, with_tools):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
-async def test_stream_unclosed_thinking_tool_turn_keeps_reasoning(api):
-    text = "<think>Need the lookup tool."
+@pytest.mark.parametrize(
+    ("text", "finish_reason", "tool_calls"),
+    [
+        (
+            "<think>Need the lookup tool.",
+            "tool_calls",
+            [{"name": "lookup", "arguments": "{}"}],
+        ),
+        (
+            "<think>Need the lookup tool.<tool_call>\n<function=lookup>\n"
+            "</function>\n</tool_call>",
+            "stop",
+            None,
+        ),
+    ],
+)
+async def test_stream_unclosed_thinking_tool_turn_keeps_reasoning(
+    api, text, finish_reason, tool_calls
+):
     engine = MockBaseEngine()
     engine.set_stream_outputs(
         [
             MockGenerationOutput(
                 text=text,
                 new_text=text,
-                finish_reason="tool_calls",
+                finish_reason=finish_reason,
                 completion_tokens=8,
                 finished=True,
-                tool_calls=[{"name": "lookup", "arguments": "{}"}],
+                tool_calls=tool_calls,
             )
         ]
     )

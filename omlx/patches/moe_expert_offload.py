@@ -174,13 +174,13 @@ class CheckpointExpertStore:
     def plan_expert(self, name: str, expert: int) -> _ReadPlan:
         """Plan one expert's slab of a stacked ``[num_experts, ...]`` tensor."""
         _, _, shape, _ = self._specs[name]
-        slab = int(np.prod(shape[1:]))
+        slab = math.prod(shape[1:])
         return self._plan(name, expert * slab, slab, shape[1:])
 
     def plan_tensor(self, name: str) -> _ReadPlan:
         """Plan a whole tensor (per-expert checkpoint layouts)."""
         _, _, shape, _ = self._specs[name]
-        return self._plan(name, 0, int(np.prod(shape)), shape)
+        return self._plan(name, 0, math.prod(shape), shape)
 
     @staticmethod
     def read(plan: _ReadPlan) -> bytes:

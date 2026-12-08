@@ -877,6 +877,7 @@ class _MtpState:
     draft_lps: List[Any] = field(default_factory=list)
     draft_accept_lps: List[Any] = field(default_factory=list)
     draft_keep: Optional[Any] = None
+    block_drafts: Optional[Any] = None
     # MTP-head cache offset at cycle start. Chain entries beyond this offset
     # are speculative and trimmed at commit; committed history is re-appended
     # from verify-forward hidden rows so the head sees a dense, committed-only
@@ -3775,6 +3776,8 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             factory = getattr(
                 _dspark_host(gen_batch.model), "make_mtp_depth_controller", None
             )
+            if factory is None and hasattr(drafter, "depth_controller_factory"):
+                factory = drafter.depth_controller_factory(gen_batch)
             if factory is not None:
                 state.controller = factory(depth)
             else:
@@ -4631,13 +4634,11 @@ def _nucleus_support(sampler, combined_lp):
     return ids, logp, exact
 
 
-def _verify_stochastic(
-    sampler, combined_lp, drafts, draft_accept_lps, *, allow_nucleus=True
-):
+def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps):
     """``_stochastic_verify_tokens`` packet plus a trailing 1 when it is valid."""
     import mlx.core as mx
 
-    if allow_nucleus and int(drafts.shape[0]) > 0 and _nucleus_verify_eligible(
+    if int(drafts.shape[0]) > 0 and _nucleus_verify_eligible(
         sampler, combined_lp.shape[-1]
     ):
         ids, logp, exact = _nucleus_support(sampler, combined_lp)
@@ -4735,6 +4736,11 @@ def _max_verify_rows(model: Any) -> Optional[int]:
     return None
 
 
+def _tokens_to_commit_boundary(gen_batch):
+    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+    return align - len(gen_batch.tokens[0]) % align if align > 0 else 0
+
+
 def _context_copy_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -4762,7 +4768,10 @@ def _context_copy_drafts(
                 cap > _context_copy.MAX_COPY
                 if cap is not None
                 else _row_exact_verify(gen_batch.model)
-            )
+            ),
+            wide_after_one_window=getattr(
+                _drafter_for(gen_batch.model), "wide_after_one_window", False
+            ),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -4927,6 +4936,7 @@ def _run_verify_cycle_chain(
     # settles this cycle; plain single-row cycles only.
     can_predraft = (
         drafter is not None
+        and not copy_cycle
         and procs is None
         and draft_jobs is None
         and commit_cache is None
@@ -5028,9 +5038,6 @@ def _run_verify_cycle_chain(
                     combined_lp,
                     state.drafts,
                     state.draft_accept_lps,
-                    allow_nucleus=not (
-                        can_predraft and callable(getattr(drafter, "predraft", None))
-                    ),
                 )
             if can_predraft:
                 m_arr = result[:1]
@@ -5057,6 +5064,9 @@ def _run_verify_cycle_chain(
             if not verify_packet[-1]:
                 # The dense redraw can choose a different row or correction.
                 prepared_block = None
+                if predrafted:
+                    drafter.discard_predraft()
+                    predrafted = False
             host = _settled_verify(
                 verify_packet,
                 sampler,
@@ -5095,9 +5105,7 @@ def _run_verify_cycle_chain(
     # Apply boundary alignment after the rollback clamp so its final accepted
     # count remains authoritative. If alignment itself requires more rollback,
     # re-run the model clamp against the shorter accepted prefix.
-    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
-    emitted = len(gen_batch.tokens[0])
-    to_boundary = ((emitted // align) + 1) * align - emitted if align > 0 else 0
+    to_boundary = _tokens_to_commit_boundary(gen_batch)
     if 0 < to_boundary < m:
         m = to_boundary
         if callable(clamp):
@@ -5144,7 +5152,7 @@ def _run_verify_cycle_chain(
     # A clamp can put the final verify token on the boundary, while a full
     # accept can put its bonus token there. Neither token is present in the
     # backbone cache yet, so materialize it before the queue reaches it.
-    materialize_boundary_emit = align > 0 and to_boundary > 0 and to_boundary == m + 1
+    materialize_boundary_emit = to_boundary == m + 1
     state.boundary_emit_pending = materialize_boundary_emit
     if materialize_boundary_emit:
         draft_jobs = None
@@ -5245,6 +5253,9 @@ def _run_verify_cycle_chain(
 
     def finish(shared_commit_ms=0.0):
         finish_t0 = time.perf_counter()
+        note_block = getattr(state.controller, "note_block", None)
+        if note_block is not None and not copy_cycle:
+            note_block(state, k, m_gpu if m == m_gpu else None, emit_last_id)
         # --- commit: queue emits + cache rollback ---
         for j in range(m):
             # Report the target row each accepted draft was verified against.

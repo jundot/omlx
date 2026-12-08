@@ -205,6 +205,32 @@ class TestEstimates:
         }
         assert rec.kv_cache_cost(hybrid) == (2 * 4 * 256 * 4, 0)
 
+        looped_local = {
+            "text_config": {
+                "num_hidden_layers": 24,
+                "local_layer_ids": [i for i in range(24) if (i + 1) % 6 != 0],
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "sliding_window_size": 1024,
+                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
+            }
+        }
+        assert rec.kv_cache_cost(looped_local) == (
+            8 * 8 * 128 * 4,
+            40 * 1024 * 8 * 128 * 4,
+        )
+        assert rec.kv_cache_cost(
+            {
+                "num_hidden_layers": 2,
+                "local_layer_ids": [0],
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "swa_num_key_value_heads": 16,
+                "swa_head_dim": 64,
+                "sliding_window_size": 512,
+            }
+        ) == (8 * 128 * 4, 512 * 16 * 64 * 4)
+
     def test_active_params_drop_unrouted_experts(self):
         config = {
             "num_hidden_layers": 4,
@@ -216,7 +242,58 @@ class TestEstimates:
         }
         routed = 3 * 8 * 3 * 100 * 10
         assert rec.active_params(config, 100_000) == 100_000 - routed * 3 // 4
+        assert (
+            rec.active_params(
+                {
+                    "num_hidden_layers": 4,
+                    "moe_layer_freq": [0, 1, 1, 1],
+                    "hidden_size": 100,
+                    "intermediate_size": 10,
+                    "n_routed_experts": 8,
+                    "num_experts_per_tok": 2,
+                },
+                100_000,
+            )
+            == 100_000 - routed * 3 // 4
+        )
         assert rec.active_params({"num_hidden_layers": 4}, 100_000) == 100_000
+
+    def test_loop_factor_prices_smarts_and_speed(self, monkeypatch):
+        budget = rec.memory_scenarios(mac(monkeypatch, 64))["now"]
+        base = make_family("loop-12B", 12.0, {4: 8.0}, active_b=3.0)
+        looped = Family(**{**base.__dict__, "loop_factor": 2.0})
+
+        fit_base = rec.evaluate(base, base.builds[0], budget, 400)
+        fit_loop = rec.evaluate(looped, looped.builds[0], budget, 400)
+
+        assert fit_loop.smarts == pytest.approx(fit_base.smarts + 0.4)
+        assert fit_loop.tokens_per_second == pytest.approx(
+            fit_base.tokens_per_second / 2.0
+        )
+
+    def test_looped_family_assembles_from_inkling_config(self):
+        r = row("Jundot/Inkling-2-Mini-oQ4e-mtp", model_type="inkling2_loop")
+        config = {
+            "text_config": {
+                "num_hidden_layers": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "local_layer_ids": [i for i in range(24) if (i + 1) % 6 != 0],
+                "sliding_window_size": 1024,
+                "model_max_length": 1_048_576,
+                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
+            }
+        }
+        fam = rec._assemble_family(
+            "Inkling-2-Mini",
+            [(r, rec.parse_build_name(r.id))],
+            {"config": config, "model_type": "inkling2_loop"},
+            {r.id: int(16.8e9)},
+            {r.id: 0},
+        )
+        assert fam is not None
+        assert fam.loop_factor == pytest.approx(2.0)
+        assert fam.max_context == 1_048_576
 
 
 class TestSections:
@@ -347,11 +424,17 @@ class TestCatalog:
         monkeypatch.setattr(rec, "_catalog", None)
         monkeypatch.setattr(rec, "_facts_cache", {})
         monkeypatch.setattr(rec, "_table_cache", {})
+        monkeypatch.setattr(rec, "_uploaders", {})
         monkeypatch.setattr(rec, "_get_hf_api", lambda: (object(), None))
 
     def _patch_hub(self, monkeypatch, rows, sizes, facts):
         monkeypatch.setattr(
-            rec, "_list_models_stale_token_fallback", lambda api, kwargs: (rows, False)
+            rec,
+            "_list_models_stale_token_fallback",
+            lambda api, kwargs: (
+                [r for r in rows if r.id.split("/", 1)[0] == kwargs["author"]],
+                False,
+            ),
         )
         monkeypatch.setattr(rec, "_blob_bytes_for_repos", AsyncMock(return_value=sizes))
         monkeypatch.setattr(
@@ -359,6 +442,7 @@ class TestCatalog:
             "_family_facts",
             lambda api, endpoint, repo_id, revision: facts[repo_id],
         )
+        monkeypatch.setattr(rec, "_first_commit_author", lambda api, repo_id: "Jundot")
 
     @pytest.mark.asyncio
     async def test_fetch_groups_builds_and_drops_decision_models(self, monkeypatch):
@@ -394,7 +478,7 @@ class TestCatalog:
         }
         self._patch_hub(monkeypatch, rows, sizes, facts)
 
-        families, complete = await rec._fetch_families("Jundot")
+        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
 
         by_name = {f.name: f for f in families}
         assert set(by_name) == {"Qwen3.8-27B", "DeepSeek-V4.1-Flash"}
@@ -430,7 +514,7 @@ class TestCatalog:
 
         monkeypatch.setattr(rec, "_ngram_table_bytes", table_bytes)
 
-        families, complete = await rec._fetch_families("Jundot")
+        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
 
         # oQ8 keeps an 8-bit table; a build whose table is unknown waits for a retry.
         tables = {b.level: b.table_bytes for b in families[0].builds}
@@ -456,6 +540,101 @@ class TestCatalog:
         assert fit_ssd.tokens_per_second == pytest.approx(
             fit_resident.tokens_per_second * 0.4
         )
+
+    @pytest.mark.asyncio
+    async def test_both_accounts_merge_into_one_family(self, monkeypatch):
+        rows = [
+            row("mlx-community/Tie-oQ4e-mtp", downloads=10),
+            row("Jundot/Tie-oQ4e-mtp", downloads=90),
+            row("Jundot/Tie-oQ3.5e-mtp", downloads=5),
+        ]
+        config = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
+        sizes = {r.id: int(17e9) for r in rows}
+        facts = {r.id: {"config": config, "model_type": "qwen3_5"} for r in rows}
+        self._patch_hub(monkeypatch, rows, sizes, facts)
+
+        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
+
+        assert complete
+        assert [f.name for f in families] == ["Tie"]
+        assert families[0].downloads == 105
+        chosen = {b.level: b.repo_id for b in rec._builds_for_chip(families[0], False)}
+        assert chosen == {4.0: "Jundot/Tie-oQ4e-mtp", 3.5: "Jundot/Tie-oQ3.5e-mtp"}
+
+    @pytest.mark.asyncio
+    async def test_shared_org_takes_only_our_uploads(self, monkeypatch):
+        rows = [
+            row("mlx-community/Ours-35B-oQ4e", downloads=3),
+            row("mlx-community/Theirs-35B-oQ4e", downloads=250_000),
+            row("mlx-community/Unread-9B-oQ4e", downloads=5_000),
+            row("Jundot/Curated-4B-oQ4e", downloads=50),
+        ]
+        config = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
+        sizes = {r.id: int(17e9) for r in rows}
+        facts = {r.id: {"config": config, "model_type": "qwen3_5"} for r in rows}
+        self._patch_hub(monkeypatch, rows, sizes, facts)
+
+        def uploader(api, repo_id):
+            if "Unread" in repo_id:
+                raise TimeoutError
+            return "someone" if "Theirs" in repo_id else "Jundot"
+
+        monkeypatch.setattr(rec, "_first_commit_author", uploader)
+
+        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
+
+        assert {f.name for f in families} == {"Ours-35B", "Curated-4B"}
+        assert not complete
+
+    @pytest.mark.asyncio
+    async def test_one_failed_author_leaves_the_others_recommendable(self, monkeypatch):
+        qwen = row("Jundot/Qwen3.8-27B-oQ4e-mtp", downloads=8)
+        config = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
+        self._patch_hub(
+            monkeypatch,
+            [qwen],
+            {qwen.id: int(17e9)},
+            {qwen.id: {"config": config, "model_type": "qwen3_5"}},
+        )
+
+        def listing(api, kwargs):
+            if kwargs["author"] == "mlx-community":
+                raise TimeoutError
+            return [qwen], False
+
+        monkeypatch.setattr(rec, "_list_models_stale_token_fallback", listing)
+        families, complete = await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
+        assert [f.name for f in families] == ["Qwen3.8-27B"]
+        assert not complete
+
+        monkeypatch.setattr(
+            rec,
+            "_list_models_stale_token_fallback",
+            lambda api, kwargs: (_ for _ in ()).throw(TimeoutError()),
+        )
+        with pytest.raises(TimeoutError):
+            await rec._fetch_families(rec.RECOMMENDATION_AUTHORS)
+
+    @pytest.mark.asyncio
+    async def test_one_failed_author_keeps_the_last_catalog(self, monkeypatch):
+        qwen = row("mlx-community/Qwen4-35B-A3B-oQ4e", downloads=5000)
+        config = {"num_hidden_layers": 4, "num_key_value_heads": 2, "head_dim": 64}
+        self._patch_hub(
+            monkeypatch,
+            [qwen],
+            {qwen.id: int(17e9)},
+            {qwen.id: {"config": config, "model_type": "qwen3_5"}},
+        )
+
+        def listing(api, kwargs):
+            if kwargs["author"] == "Jundot":
+                raise TimeoutError
+            return [qwen], False
+
+        monkeypatch.setattr(rec, "_list_models_stale_token_fallback", listing)
+        monkeypatch.setattr(rec, "_catalog", (1.0, time.time() - 1, [QWEN_27B]))
+        families, _, stale = await rec.load_families()
+        assert families == [QWEN_27B] and stale
 
     @pytest.mark.asyncio
     async def test_failed_refresh_serves_the_last_catalog(self, monkeypatch):

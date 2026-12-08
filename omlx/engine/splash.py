@@ -47,6 +47,7 @@ from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
+from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
@@ -158,6 +159,7 @@ PLE_ROW_CACHE_BYTES = 237 * 1024 * 1024
 _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
+SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -281,7 +283,8 @@ _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
-_REQUIRED_MODEL_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
+_PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
+_TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
 _PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
@@ -350,6 +353,10 @@ class SplashBinary:
     @property
     def accepts_max_concurrent_requests(self) -> bool:
         return self.version_tuple >= MAX_CONCURRENT_REQUESTS_VERSION
+
+    @property
+    def accepts_sparse_kv_memory(self) -> bool:
+        return self.version_tuple >= SPARSE_KV_MEMORY_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -678,6 +685,14 @@ class SplashTarget:
         return SPLASH_YARN_CONTEXT
 
 
+def _tokenizer_dir(model_path: Path, family: str | None) -> Path:
+    if family == _QWEN4_FAMILY and not (model_path / "tokenizer.json").is_file():
+        compat = model_path / "tokenizer-compat"
+        if (compat / "tokenizer.json").is_file():
+            return compat
+    return model_path
+
+
 def _check_model(
     path: Path, configured_binary: str | None
 ) -> tuple[SplashBinary, str, dict] | str:
@@ -714,7 +729,8 @@ def _check_model(
         problem = _quantization_problem(config, binary)
         if problem:
             return problem
-    missing = [name for name in _REQUIRED_MODEL_FILES if not (path / name).is_file()]
+    tokenizer = _tokenizer_dir(path, family)
+    missing = [name for name in _TOKENIZER_FILES if not (tokenizer / name).is_file()]
     if missing:
         return f"Splash needs {', '.join(missing)} in the model folder"
     return binary, family, text
@@ -809,24 +825,28 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     """Bytes of the weights Splash loads: the safetensors, or for a GGUF its
     file and the projector Splash pairs it with."""
     config = _read_config(path) or {}
+    version = _version_tuple(splash_version or "")
+    streams_ple = (
+        version is not None
+        and version >= PLE_STREAM_VERSION
+        and splash_family(config) in _PLE_STREAM_FAMILIES
+    )
     source = _gguf_source(config)
     if source is None:
         nested = sum((path / name).stat().st_size for name in _nested_shards(path))
-        return _safetensors_bytes(path) + nested
-    projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
-    # A family without a vision tower never loads the projector.
-    loaded = projectors[:1] if splash_has_vision(config) else []
-    parts = source.get("parts") or []
-    size = sum((path / name).stat().st_size for name in [*parts, *loaded])
-    version = _version_tuple(splash_version or "")
-    if (
-        version is not None
-        and version >= PLE_STREAM_VERSION
-        and splash_family(config) == "Qwen3.8-Flash-Next"
-    ):
-        table = sum(tensor_bytes(path / part, _PLE_TENSOR) for part in parts)
-        size -= table - min(table, PLE_ROW_CACHE_BYTES)
-    return size
+        size = _safetensors_bytes(path) + nested
+        table = qwen4_exp_residency_estimate(path).ple_bytes if streams_ple else 0
+    else:
+        projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
+        loaded = projectors[:1] if splash_has_vision(config) else []
+        parts = source.get("parts") or []
+        size = sum((path / name).stat().st_size for name in [*parts, *loaded])
+        table = (
+            sum(tensor_bytes(path / part, _PLE_TENSOR) for part in parts)
+            if streams_ple
+            else 0
+        )
+    return size - (table - min(table, PLE_ROW_CACHE_BYTES))
 
 
 def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
@@ -913,6 +933,11 @@ def _snapshot_additions(model_path: Path) -> dict[str, Path | bytes]:
         index = {**index, "weight_map": weight_map}
         additions[_SHARD_INDEX] = json.dumps(index, indent=2).encode()
     config = _read_config(model_path) or {}
+    tokenizer = _tokenizer_dir(model_path, splash_family(config))
+    if tokenizer != model_path:
+        for name in (*_TOKENIZER_FILES, "chat_template.jinja"):
+            if (tokenizer / name).is_file():
+                additions[name] = tokenizer / name
     if (
         splash_has_vision(config)
         and splash_family(config) != _INKLING2_FAMILY
@@ -973,9 +998,8 @@ def stage_model(model_path: Path, repo_id: str, hub_dir: Path) -> Path:
             link.symlink_to(path.resolve())
         for name, source in additions.items():
             entry = partial / name
+            entry.unlink(missing_ok=True)
             if isinstance(source, bytes):
-                # Replace the link: writing through it changes the model file.
-                entry.unlink(missing_ok=True)
                 entry.write_bytes(source)
             else:
                 entry.symlink_to(source.resolve())
@@ -1309,6 +1333,7 @@ class SplashOptions:
     cache_disk_bytes: int = 0
     cache_dir: Path | None = None
     max_concurrent_requests: int | None = None
+    sparse_kv_memory_bytes: int = 0
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1425,8 +1450,9 @@ class SplashEngine(BaseEngine):
     # -- lifecycle -----------------------------------------------------------------
 
     def _load_tokenizer(self) -> None:
-        self._tokenizer = AutoTokenizer.from_pretrained(str(self._path))
         config = _read_config(self._path) or {}
+        tokenizer = _tokenizer_dir(self._path, splash_family(config))
+        self._tokenizer = AutoTokenizer.from_pretrained(str(tokenizer))
         self._model_type = config.get("model_type")
 
     def _serve_command(self, port: int) -> list[str]:
@@ -1480,6 +1506,11 @@ class SplashEngine(BaseEngine):
                 "--max-concurrent-requests",
                 str(options.max_concurrent_requests),
             ]
+        if (
+            options.sparse_kv_memory_bytes > 0
+            and self._target.binary.accepts_sparse_kv_memory
+        ):
+            command += ["--sparse-kv-memory", str(options.sparse_kv_memory_bytes)]
         if options.cache_disk_bytes > 0 and options.cache_dir is not None:
             command += [
                 "--max-cache-disk",
@@ -1987,14 +2018,7 @@ class SplashEngine(BaseEngine):
 
     def _weights_bytes(self) -> int:
         if self._weights_size is None:
-            if _gguf_source(_read_config(self._path) or {}) is not None:
-                self._weights_size = _weight_bytes(
-                    self._path, self._target.binary.version
-                )
-            else:
-                self._weights_size = sum(
-                    f.stat().st_size for f in _model_files(self._path)
-                )
+            self._weights_size = _weight_bytes(self._path, self._target.binary.version)
         return self._weights_size
 
     def _reported_memory(self, key: str) -> int:

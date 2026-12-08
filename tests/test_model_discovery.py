@@ -165,6 +165,13 @@ class TestDetectModelType:
 
         assert detect_model_type(tmp_path) == "llm"
 
+    def test_detect_kimi_k31_with_a_vision_tower_as_llm(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "kimi_k31", "vision_config": {"depth": 28}})
+        )
+
+        assert detect_model_type(tmp_path) == "llm"
+
     def test_detect_embedding_model_by_type(self, tmp_path):
         """Test detection of embedding model by model_type."""
         config = {
@@ -2753,6 +2760,30 @@ class TestGgufDiscovery:
         models = discover_models(tmp_path / "models", tmp_path / "gguf")
 
         assert sorted(models) == ["Q-UD-Q4_K_XL", "Tiny-4bit"]
+
+    def test_split_variant_projector_inside_the_variant_folder(
+        self, tmp_path, write_gguf
+    ):
+        org = tmp_path / "models" / "unsloth"
+        for variant in ("Q8_0", "UD-Q4_K_XL"):
+            for part in (1, 2):
+                write_gguf(
+                    org / variant / f"Q-{variant}-{part:05d}-of-00002.gguf",
+                    QWEN_GGUF,
+                )
+            write_gguf(org / variant / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+        write_gguf(org / "Text-Q4_K_M.gguf", QWEN_GGUF)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+
+        assert {
+            model_id: [path.resolve() for path in Path(info.model_path).glob("mmproj*")]
+            for model_id, info in models.items()
+        } == {
+            "Q-Q8_0": [(org / "Q8_0" / "mmproj-BF16.gguf").resolve()],
+            "Q-UD-Q4_K_XL": [(org / "UD-Q4_K_XL" / "mmproj-BF16.gguf").resolve()],
+            "Text-Q4_K_M": [],
+        }
 
     def test_gguf_folder_lists_one_model_per_gguf(self, tmp_path, write_gguf):
         models_dir = tmp_path / "models"

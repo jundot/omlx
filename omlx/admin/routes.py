@@ -136,8 +136,13 @@ from ..utils.hardware import (
     parse_chip_info,
 )
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
-from ..utils.network import is_loopback_bind
-from ..utils.release_check import normalize_update_channel, select_latest_release
+from ..utils.network import is_loopback_bind, is_loopback_bind_host
+from ..utils.release_check import (
+    effective_update_channel,
+    normalize_update_channel,
+    select_latest_release,
+)
+from ..utils.tls import normalize_tls_path
 from ..websearch import (
     DDGS_TEXT_BACKENDS,
     DEFAULT_MAX_RESULTS,
@@ -152,6 +157,7 @@ from .auth import (
     check_api_key,
     compare_keys,
     create_session_token,
+    is_local_origin,
     require_admin,
     validate_api_key,
     verify_any_api_key,
@@ -815,6 +821,11 @@ class GlobalSettingsRequest(BaseModel):
     distributed_inference_enabled: bool | None = None
     max_audio_upload_size: str | None = None
 
+    tls_enabled: bool | None = None
+    tls_port: int | None = None
+    tls_cert_file: str | None = None
+    tls_key_file: str | None = None
+
     # Model settings
     model_dirs: list[str] | None = None
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
@@ -862,6 +873,7 @@ class GlobalSettingsRequest(BaseModel):
 
     # HuggingFace settings
     hf_endpoint: str | None = None
+    hf_token: str | None = None
     hf_cache_enabled: bool | None = None
 
     # ModelScope settings
@@ -925,6 +937,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_activations: str | None = None
     splash_max_memory_gb: float | None = None
     splash_ssd_cache_gb: float | None = None
+    splash_sparse_kv_memory_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
     transformers_engine_enabled: bool | None = None
@@ -1016,7 +1029,7 @@ class HFUploadRequest(BaseModel):
 
     model_path: str
     repo_id: str
-    hf_token: str
+    hf_token: str = ""
     readme_source_path: str = ""
     auto_readme: bool = True
     redownload_notice: bool = False
@@ -1026,7 +1039,7 @@ class HFUploadRequest(BaseModel):
 class HFValidateTokenRequest(BaseModel):
     """Request model for validating a HuggingFace token."""
 
-    hf_token: str
+    hf_token: str = ""
 
 
 # =============================================================================
@@ -1450,7 +1463,9 @@ def _apply_log_level_runtime(level: str) -> None:
     logging.getLogger("uvicorn.access").setLevel(log_level)
 
 
-async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
+async def _apply_model_dirs_runtime(
+    model_dirs: list[str], *, writable: bool = True
+) -> tuple[bool, str]:
     """
     Apply model directories change at runtime by re-scanning models.
 
@@ -1478,9 +1493,13 @@ async def _apply_model_dirs_runtime(model_dirs: list[str]) -> tuple[bool, str]:
         return False, "At least one model directory is required"
 
     primary_path = Path(model_dirs[0]).expanduser().resolve()
-    write_error = model_directory_write_error(primary_path, create=True)
-    if write_error is not None:
-        return False, write_error
+    dir_error = (
+        model_directory_write_error(primary_path, create=True)
+        if writable or not primary_path.exists()
+        else model_directory_access_error(primary_path)
+    )
+    if dir_error is not None:
+        return False, dir_error
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
@@ -1571,7 +1590,7 @@ async def _reload_models() -> tuple[bool, str]:
     model_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Unload all, re-discover, re-apply overrides
-    success, msg = await _apply_model_dirs_runtime(model_dirs)
+    success, msg = await _apply_model_dirs_runtime(model_dirs, writable=False)
     if not success:
         return False, msg
 
@@ -1888,11 +1907,11 @@ def is_admin_request(request: Request) -> bool:
     if verify_session(request):
         return True
     global_settings = _get_global_settings()
-    # Skip login only when no-auth mode is confined to loopback.
     return bool(
         global_settings is not None
         and global_settings.auth.skip_api_key_verification
         and is_loopback_bind(_active_bind_host(global_settings))
+        and is_local_origin(request)
     )
 
 
@@ -2154,39 +2173,33 @@ async def setup_api_key(
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    from ..utils.network import is_loopback_bind, is_loopback_bind_host
-
     peer_host = getattr(getattr(http_request, "client", None), "host", None)
     if (
         not is_loopback_bind(_active_bind_host(global_settings))
         or not is_loopback_bind_host(peer_host)
+        or not is_local_origin(http_request)
     ):
         raise HTTPException(
             status_code=403,
             detail="Initial API key setup is only available over loopback.",
         )
 
-    # Only allow setup if no API key is currently configured
     if global_settings and global_settings.auth.api_key:
         raise HTTPException(
             status_code=400,
             detail="API key is already configured. Use settings to change it.",
         )
 
-    # Validate confirmation match
     if request.api_key != request.api_key_confirm:
         raise HTTPException(status_code=400, detail="API keys do not match")
 
-    # Validate key format
     is_valid, error_msg = validate_api_key(request.api_key)
     if not is_valid:
         raise HTTPException(status_code=400, detail=error_msg)
 
-    # Apply to settings and runtime
     global_settings.auth.api_key = request.api_key
     _server_state.api_key = request.api_key
 
-    # Persist to file
     try:
         await _save_global_settings_async(global_settings)
     except Exception as e:
@@ -2194,14 +2207,13 @@ async def setup_api_key(
 
     logger.info("API key configured via initial setup")
 
-    # Create session token and set cookie (auto-login after setup)
     token = create_session_token()
     response.set_cookie(
         key="omlx_admin_session",
         value=token,
         httponly=True,
         samesite="lax",
-        max_age=86400,  # 24 hours
+        max_age=86400,
     )
 
     return {"success": True, "message": "API key configured successfully"}
@@ -2472,6 +2484,8 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
+    if model_type == "qwen4_moe":
+        return ["off", "low", "high", "xhigh"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
@@ -2960,18 +2974,13 @@ async def _require_admin_or_bearer(request: Request) -> bool:
     """Allow admin session OR a valid Bearer API key (for CLI use)."""
     gs = _get_global_settings() if _get_global_settings else None
 
-    # No-auth mode is restricted to loopback-only binds.
     if gs is not None and gs.auth.skip_api_key_verification:
-        from ..utils.network import is_loopback_bind
-
-        if is_loopback_bind(_active_bind_host(gs)):
+        if is_loopback_bind(_active_bind_host(gs)) and is_local_origin(request):
             return True
 
-    # Valid admin session cookie
     if verify_session(request):
         return True
 
-    # Bearer token matching the configured API key
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer ") and gs is not None:
         token = auth_header[7:]
@@ -3003,7 +3012,7 @@ async def load_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None:
+    if entry.engine is not None and not entry.pending_unload_reason:
         return {
             "status": "ok",
             "model_id": model_id,
@@ -3259,6 +3268,8 @@ async def update_model_settings(
             detected_type = detect_model_type(Path(entry.model_path))
             entry.model_type = detected_type
             entry.engine_type = type_to_engine.get(detected_type, "batched")
+            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
+                entry.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
@@ -5253,6 +5264,7 @@ def _global_settings_response(global_settings):
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
             "hf_cache_enabled": global_settings.huggingface.hf_cache_enabled,
+            "token_set": bool(global_settings.huggingface.token),
             "hf_cache_path": str(global_settings.get_hf_cache_dir()),
         },
         "modelscope": {
@@ -5263,6 +5275,12 @@ def _global_settings_response(global_settings):
             "https_proxy": global_settings.network.https_proxy,
             "no_proxy": global_settings.network.no_proxy,
             "ca_bundle": global_settings.network.ca_bundle,
+        },
+        "tls": {
+            "enabled": global_settings.tls.enabled,
+            "port": global_settings.tls.port,
+            "cert_file": global_settings.tls.cert_file,
+            "key_file": global_settings.tls.key_file,
         },
         "sampling": {
             "max_context_window": global_settings.sampling.max_context_window,
@@ -5319,6 +5337,7 @@ def _global_settings_response(global_settings):
             "splash_activations": global_settings.integrations.splash_activations,
             "splash_max_memory_gb": global_settings.integrations.splash_max_memory_gb,
             "splash_ssd_cache_gb": global_settings.integrations.splash_ssd_cache_gb,
+            "splash_sparse_kv_memory_gb": global_settings.integrations.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
@@ -6040,13 +6059,25 @@ async def update_global_settings(
         logger.info(
             f"HuggingFace endpoint updated to: " f"{request.hf_endpoint or '(default)'}"
         )
+    if request.hf_token is not None:
+        global_settings.huggingface.token = request.hf_token
+        if request.hf_token:
+            os.environ["HF_TOKEN"] = request.hf_token
+        elif "HF_TOKEN" in os.environ:
+            del os.environ["HF_TOKEN"]
+        runtime_applied.append("hf_token")
+        logger.info(
+            "HuggingFace token %s", "set" if request.hf_token else "cleared"
+        )
     if request.hf_cache_enabled is not None:
         if global_settings.huggingface.hf_cache_enabled != request.hf_cache_enabled:
             global_settings.huggingface.hf_cache_enabled = request.hf_cache_enabled
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs()
             ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
+            success, msg = await _apply_model_dirs_runtime(
+                effective_dirs, writable=False
+            )
             if not success:
                 raise HTTPException(
                     status_code=400,
@@ -6278,6 +6309,14 @@ async def update_global_settings(
                 status_code=400, detail="splash_ssd_cache_gb must be >= 0"
             )
         global_settings.integrations.splash_ssd_cache_gb = ssd
+        integrations_changed = True
+    if "splash_sparse_kv_memory_gb" in request.model_fields_set:
+        sparse_kv = request.splash_sparse_kv_memory_gb
+        if sparse_kv is not None and sparse_kv <= 0:
+            raise HTTPException(
+                status_code=400, detail="splash_sparse_kv_memory_gb must be > 0"
+            )
+        global_settings.integrations.splash_sparse_kv_memory_gb = sparse_kv
         integrations_changed = True
     if "splash_ane_prefill" in request.model_fields_set:
         global_settings.integrations.splash_ane_prefill = bool(
@@ -6536,6 +6575,15 @@ async def update_global_settings(
     if pending_embedding_batch_size is not None:
         previous_embedding_batch_size = global_settings.scheduler.embedding_batch_size
         global_settings.scheduler.embedding_batch_size = pending_embedding_batch_size
+
+    if request.tls_enabled is not None:
+        global_settings.tls.enabled = request.tls_enabled
+    if request.tls_port is not None:
+        global_settings.tls.port = request.tls_port
+    if request.tls_cert_file is not None:
+        global_settings.tls.cert_file = normalize_tls_path(request.tls_cert_file)
+    if request.tls_key_file is not None:
+        global_settings.tls.key_file = normalize_tls_path(request.tls_key_file)
 
     # Validate settings
     errors = global_settings.validate()
@@ -7520,6 +7568,10 @@ async def get_server_stats(
     global_settings = _get_global_settings()
     host = global_settings.server.host if global_settings else "127.0.0.1"
     port = global_settings.server.port if global_settings else 8000
+    scheme = "http"
+    if global_settings and global_settings.tls.enabled:
+        scheme = "https"
+        port = global_settings.tls.port
     api_key_set = bool(global_settings and global_settings.auth.api_key)
 
     from ..utils.install import get_cli_prefix
@@ -7533,6 +7585,7 @@ async def get_server_stats(
 
     return {
         **snapshot,
+        "scheme": scheme,
         "host": host,
         "port": port,
         "api_key_set": api_key_set,
@@ -10305,7 +10358,7 @@ async def check_update(
     global _update_cache, _update_cache_time
 
     now = time.time()
-    channel = _read_update_channel()
+    channel = effective_update_channel(_read_update_channel(), _omlx_version)
 
     if not isinstance(_update_cache, dict) or _update_cache is None:
         _update_cache = {}
@@ -10540,7 +10593,7 @@ async def validate_upload_token(
     if _hf_uploader is None:
         raise HTTPException(status_code=503, detail="HF Uploader not initialized")
     try:
-        result = await _hf_uploader.validate_token(request.hf_token)
+        result = await _hf_uploader.validate_token(request.hf_token or None)
         return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -10568,7 +10621,7 @@ async def start_upload(
         task = await _hf_uploader.start_upload(
             model_path=request.model_path,
             repo_id=request.repo_id,
-            token=request.hf_token,
+            token=request.hf_token or None,
             readme_source_path=request.readme_source_path,
             auto_readme=request.auto_readme,
             redownload_notice=request.redownload_notice,

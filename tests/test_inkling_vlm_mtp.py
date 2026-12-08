@@ -928,9 +928,12 @@ def _inkling2_affine8_cache(model):
     ]
 
 
+@pytest.mark.parametrize("bf16", [False, True], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("affine8", [False, True], ids=["dense", "affine8"])
-def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count(affine8):
+def test_inkling2_batch_verify_rolls_each_row_back_to_its_own_count(affine8, bf16):
     model = _inkling2_tiny(sliding_window_size=16, rel_extent=16, **_TINY_LOOPCD)
+    if bf16:
+        model = _bf16(model)
     make_cache = (
         (lambda: _inkling2_affine8_cache(model)) if affine8 else model.make_cache
     )

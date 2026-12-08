@@ -1620,28 +1620,27 @@ class EnginePool:
                     executor.submit(_set_decode_cap, scheduler, value)
 
     def discover_models(
-        self, model_dirs: str | list[str], pinned_models: list[str] | None = None
+        self,
+        model_dirs: str | list[str] | None = None,
+        pinned_models: list[str] | None = None,
     ) -> None:
         """
         Discover models in the specified directory or directories.
 
         Args:
-            model_dirs: Path or list of paths to directories containing model subdirectories
+            model_dirs: Model directories to scan. Omit to rescan the current roots.
             pinned_models: List of model IDs to pin (never evict)
         """
-        from pathlib import Path
-
         from .model_discovery import discover_models_from_dirs
 
         if isinstance(model_dirs, str):
-            dirs = [Path(model_dirs)]
-        else:
-            dirs = [Path(d) for d in model_dirs]
-        self._model_dirs = dirs
+            self._model_dirs = [Path(model_dirs)]
+        elif model_dirs is not None:
+            self._model_dirs = [Path(d) for d in model_dirs]
 
         gguf_root = _gguf_model_root()
         adapters: dict[str, str] = {}
-        discovered = discover_models_from_dirs(dirs, gguf_root, adapters)
+        discovered = discover_models_from_dirs(self._model_dirs, gguf_root, adapters)
         self._lora_adapters = adapters
 
         pinned_set = set(pinned_models or [])
@@ -2552,6 +2551,9 @@ class EnginePool:
                 cache_disk_bytes=cache_disk_bytes,
                 cache_dir=cache_dir,
                 max_concurrent_requests=integrations.splash_max_concurrent_requests,
+                sparse_kv_memory_bytes=int(
+                    (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
+                ),
             ),
         )
 
@@ -2765,24 +2767,8 @@ class EnginePool:
                 abort_requested=abort_active,
                 allow_pinned=True,
             )
-            abort_all = getattr(entry.engine, "abort_all_requests", None)
-            if abort_active and callable(abort_all):
-                try:
-                    await abort_all(
-                        reason=(
-                            f"Request aborted because model '{model_id}' is being unloaded"
-                        ),
-                        error_code="model_unloading",
-                    )
-                except TypeError:
-                    # Non-batched engines may expose the older no-argument hook.
-                    await abort_all()
-                except Exception:
-                    logger.warning(
-                        "Failed to request abort before unloading '%s'",
-                        model_id,
-                        exc_info=True,
-                    )
+            if abort_active:
+                await self._abort_requests_for_unload(entry, model_id)
 
             if await self._unload_pending_if_idle_locked(model_id):
                 return True
@@ -2792,6 +2778,26 @@ class EnginePool:
                 model_id,
             )
             return False
+
+    async def _abort_requests_for_unload(
+        self, entry: EngineEntry, model_id: str
+    ) -> None:
+        abort_all = getattr(entry.engine, "abort_all_requests", None)
+        if not callable(abort_all):
+            return
+        try:
+            await abort_all(
+                reason=f"Request aborted because model '{model_id}' is being unloaded",
+                error_code="model_unloading",
+            )
+        except TypeError:
+            await abort_all()
+        except Exception:
+            logger.warning(
+                "Failed to request abort before unloading '%s'",
+                model_id,
+                exc_info=True,
+            )
 
     def is_abort_requested(self, model_id: str | None) -> bool:
         if model_id is None:
@@ -3972,6 +3978,14 @@ class EnginePool:
         )
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
+
+        if self._entry_has_active_requests(entry):
+            await self._abort_requests_for_unload(entry, model_id)
+            deadline = time.monotonic() + 5.0
+            while (
+                self._entry_has_active_requests(entry) and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.1)
 
         try:
             await entry.engine.stop(

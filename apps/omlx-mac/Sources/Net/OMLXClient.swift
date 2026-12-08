@@ -529,8 +529,8 @@ final class OMLXClient: ObservableObject {
 
     // PR 13 — HF Upload (merged into QuantizationScreen)
 
-    func validateHFUploadToken(hfToken: String) async throws -> HFValidateTokenResponse {
-        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest(hfToken: hfToken))
+    func validateHFUploadToken() async throws -> HFValidateTokenResponse {
+        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest())
     }
 
     func listHFUploadModels() async throws -> HFUploadModelsResponse {

@@ -77,7 +77,7 @@ _QWEN4_DECODE_QMV = True
 _QWEN4_VERIFY_FUSED = True
 # Rows of a batched one-token decode per step launch, and the widest batch
 # whose projections run per row (bit-identical to each row decoded alone).
-_QWEN4_BATCH_DECODE_MAX_ROWS = 16
+_QWEN4_BATCH_DECODE_MAX_ROWS = 64
 _QWEN4_BATCH_ROW_EXACT_ROWS = 3
 # The verify's rollback records skip the per-step recurrent states (S-1 x 3 MB per
 # layer, written on every verify and read only on a partial accept): a commit
@@ -1820,8 +1820,6 @@ def _qwen4_state_after(
 
 
 def _qwen4_batch_decode_state_eligible(module, inputs, cache, dtype) -> bool:
-    """2..16 one-token ``dtype`` rows against canonical per-row conv and
-    recurrent states, outside a speculative transaction."""
     if not (
         isinstance(inputs, mx.array)
         and inputs.ndim == 3
