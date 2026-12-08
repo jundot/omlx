@@ -157,6 +157,7 @@ from .auth import (
     check_api_key,
     compare_keys,
     create_session_token,
+    is_local_origin,
     require_admin,
     validate_api_key,
     verify_any_api_key,
@@ -1909,6 +1910,7 @@ def is_admin_request(request: Request) -> bool:
         global_settings is not None
         and global_settings.auth.skip_api_key_verification
         and is_loopback_bind(_active_bind_host(global_settings))
+        and is_local_origin(request)
     )
 
 
@@ -2174,6 +2176,7 @@ async def setup_api_key(
     if (
         not is_loopback_bind(_active_bind_host(global_settings))
         or not is_loopback_bind_host(peer_host)
+        or not is_local_origin(http_request)
     ):
         raise HTTPException(
             status_code=403,
@@ -2971,7 +2974,7 @@ async def _require_admin_or_bearer(request: Request) -> bool:
     gs = _get_global_settings() if _get_global_settings else None
 
     if gs is not None and gs.auth.skip_api_key_verification:
-        if is_loopback_bind(_active_bind_host(gs)):
+        if is_loopback_bind(_active_bind_host(gs)) and is_local_origin(request):
             return True
 
     if verify_session(request):

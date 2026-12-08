@@ -21,6 +21,16 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
+
+LOCAL_URL = "http://127.0.0.1:8000"
+OTHER_SITES = pytest.mark.parametrize(
+    ("base_url", "origin"),
+    [
+        (LOCAL_URL, "https://attacker.example"),
+        ("http://attacker.example:8000", None),
+    ],
+)
 
 
 @pytest.fixture
@@ -176,17 +186,48 @@ def test_main_wires_global_settings(module_entry):
 def test_admin_api_key_setup_succeeds(module_entry):
     # Reporter's repro for #2282: boot via python -m, submit the initial
     # API-key setup form. Must not 500 on a missing GlobalSettings.
-    from fastapi.testclient import TestClient
-
     server, _ = module_entry
-    client = TestClient(server.app, client=("127.0.0.1", 50000))
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
     resp = client.post(
         "/admin/api/setup-api-key",
+        headers={"Origin": LOCAL_URL},
         json={"api_key": "test-key-1234", "api_key_confirm": "test-key-1234"},
     )
     assert resp.status_code == 200, resp.text
     assert resp.json().get("success") is True
     assert server._server_state.api_key == "test-key-1234"
+
+
+@OTHER_SITES
+def test_admin_api_key_setup_rejects_other_sites(module_entry, base_url, origin):
+    server, _ = module_entry
+    client = TestClient(server.app, base_url=base_url, client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/admin/api/setup-api-key",
+        headers={"Origin": origin} if origin else {},
+        json={"api_key": "test-key-1234", "api_key_confirm": "test-key-1234"},
+    )
+    assert resp.status_code == 403, resp.text
+    assert server._server_state.api_key is None
+
+
+@OTHER_SITES
+def test_skip_api_key_verification_rejects_other_sites(module_entry, base_url, origin):
+    server, _ = module_entry
+    server._server_state.global_settings.auth.skip_api_key_verification = True
+    client = TestClient(
+        server.app,
+        base_url=base_url,
+        client=("127.0.0.1", 50000),
+        follow_redirects=False,
+    )
+    headers = {"Origin": origin} if origin else {}
+    settings = client.get("/admin/api/global-settings", headers=headers)
+    load = client.post("/admin/api/models/missing/load", headers=headers)
+    login_page = client.get("/admin", headers={**headers, "Accept": "text/html"})
+    assert settings.status_code == 401, settings.text
+    assert load.status_code == 401, load.text
+    assert login_page.status_code == 200
 
 
 MODULE_ENTRY_PROBE = textwrap.dedent("""
@@ -204,7 +245,9 @@ MODULE_ENTRY_PROBE = textwrap.dedent("""
 
     def probe(app, **kwargs):
         run_signature.bind(app, **kwargs)
-        setup = TestClient(app, client=("127.0.0.1", 50000)).post(
+        setup = TestClient(
+            app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)
+        ).post(
             "/admin/api/setup-api-key",
             json={"api_key": KEY, "api_key_confirm": KEY},
         )

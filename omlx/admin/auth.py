@@ -383,6 +383,15 @@ def _bearer_token(request: Request) -> Optional[str]:
     return token.strip()
 
 
+def is_local_origin(conn: HTTPConnection) -> bool:
+    """Return whether a request names a loopback host and no other site sent it."""
+    url = conn.url
+    if not is_loopback_bind_host(url.hostname):
+        return False
+    origin = conn.headers.get("origin")
+    return origin is None or origin == f"{url.scheme}://{url.netloc}"
+
+
 async def require_admin(request: Request) -> bool:
     """FastAPI dependency to require admin authentication.
 
@@ -415,7 +424,7 @@ async def require_admin(request: Request) -> bool:
                 bind_host = getattr(_server_state, "bind_host", None)
                 if isinstance(bind_host, str):
                     active_host = bind_host
-            if is_loopback_bind(active_host):
+            if is_loopback_bind(active_host) and is_local_origin(request):
                 return True
 
     if verify_session(request):

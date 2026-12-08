@@ -174,6 +174,8 @@ class TestSkipAdminAuth:
         admin_auth._get_global_settings = lambda: gs
         try:
             mock_request = MagicMock()
+            mock_request.url.hostname = "127.0.0.1"
+            mock_request.headers = {}
             mock_request.cookies.get.return_value = None  # No session cookie
             result = asyncio.run(admin_auth.require_admin(mock_request))
             assert result is True
