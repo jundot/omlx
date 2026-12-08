@@ -279,9 +279,16 @@ def _request_suppress_tokens(
             if not isinstance(stop_str, str) or not stop_str:
                 continue
             try:
-                seq = tokenizer.encode(stop_str, add_special_tokens=False)
-            except TypeError:
-                seq = tokenizer.encode(stop_str)
+                try:
+                    seq = tokenizer.encode(stop_str, add_special_tokens=False)
+                except TypeError:
+                    seq = tokenizer.encode(stop_str)
+            except Exception:
+                logger.debug(
+                    "Could not encode stop string for pad-token override",
+                    exc_info=True,
+                )
+                continue
             if len(seq) == 1:
                 explicit_stops.add(int(seq[0]))
     return suppressed - (demoted_pad_ids & explicit_stops)
