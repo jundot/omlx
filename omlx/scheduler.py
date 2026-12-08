@@ -206,6 +206,7 @@ def _contains_pooling_cache(snapshot_cache: list[Any]) -> bool:
 
 def _apply_suppress_token_ids(logits: Any, suppress_token_ids: tuple[int, ...]) -> Any:
     if suppress_token_ids:
+        logits = mx.array(logits)
         logits[..., list(suppress_token_ids)] = mx.array(float("-inf"))
     return logits
 
@@ -244,6 +245,12 @@ def _make_suppressing_sampler(
             # mlx-vlm passes raw logits for the first bonus and normalized
             # log-probs on verify walks. Renormalize after masking so the
             # fused top-p/top-k threshold sees the remaining mass.
+            # Accumulate in FP32 so BF16 logits that differ by one ULP do
+            # not collapse to the same normalized value before top-k.
+            normalized_dtype = (
+                mx.float32 if masked.dtype == mx.bfloat16 else masked.dtype
+            )
+            masked = masked.astype(normalized_dtype)
             masked = masked - mx.logsumexp(masked, axis=-1, keepdims=True)
         return sampler(masked)
 

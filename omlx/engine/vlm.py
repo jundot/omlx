@@ -5155,7 +5155,12 @@ class VLMBatchedEngine(BaseEngine):
             frequency_penalty=kwargs.get("frequency_penalty", 0.0),
             stop=stop or [],
             ignore_eos=bool(kwargs.get("ignore_eos", False)),
-            stop_token_ids=extra_stop_ids or None,
+            stop_token_ids=list(
+                dict.fromkeys(
+                    [*(kwargs.get("stop_token_ids") or []), *extra_stop_ids]
+                )
+            )
+            or None,
             thinking_budget=kwargs.get("thinking_budget", None),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
@@ -5279,7 +5284,12 @@ class VLMBatchedEngine(BaseEngine):
             frequency_penalty=kwargs.get("frequency_penalty", 0.0),
             stop=stop or [],
             ignore_eos=bool(kwargs.get("ignore_eos", False)),
-            stop_token_ids=extra_stop_ids or None,
+            stop_token_ids=list(
+                dict.fromkeys(
+                    [*(kwargs.get("stop_token_ids") or []), *extra_stop_ids]
+                )
+            )
+            or None,
             thinking_budget=kwargs.get("thinking_budget", None),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),

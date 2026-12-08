@@ -3610,6 +3610,79 @@ class TestVLMEngineFrequencyPenalty:
         assert call_kwargs["sampling_params"].frequency_penalty == 0.42
 
 
+class TestVLMEngineStopTokenIds:
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("ocr", [False, True])
+    async def test_generate_paths_merge_caller_and_ocr_stop_ids(
+        self, streaming, ocr
+    ):
+        engine = _make_loaded_engine(
+            model_type="deepseekocr" if ocr else "test-vlm"
+        )
+        engine._resolve_ocr_stop_token_ids = MagicMock(return_value=[99])
+        engine._engine.add_request = AsyncMock(return_value="req-1")
+        engine._engine.abort_request = AsyncMock(return_value=True)
+        engine._engine.generate = AsyncMock(
+            return_value=SimpleNamespace(
+                output_text="hi",
+                prompt_tokens=5,
+                completion_tokens=2,
+                finish_reason="stop",
+                tool_calls=None,
+                logprobs=None,
+                cached_tokens=0,
+                first_token_at=None,
+            )
+        )
+
+        async def _one_output_stream(_request_id):
+            yield SimpleNamespace(
+                output_text="ok",
+                new_text="ok",
+                prompt_tokens=1,
+                completion_tokens=1,
+                finished=True,
+                finish_reason="stop",
+                tool_calls=None,
+                logprobs=None,
+                cached_tokens=0,
+            )
+
+        engine._engine.stream_outputs = _one_output_stream
+        executor = ThreadPoolExecutor(max_workers=1) if streaming else None
+        if executor is not None:
+            engine._engine._mlx_executor = executor
+
+        def _mock_process(messages, tools, kwargs):
+            return "<prompt>", None, {}, None, 0, []
+
+        try:
+            if streaming:
+                with patch.object(
+                    engine, "_process_chat_messages", side_effect=_mock_process
+                ):
+                    async for _ in engine.stream_chat(
+                        [{"role": "user", "content": "hello"}],
+                        stop_token_ids=[248044],
+                    ):
+                        pass
+                params = engine._engine.add_request.call_args.kwargs[
+                    "sampling_params"
+                ]
+            else:
+                await engine.generate("hello", stop_token_ids=[248044])
+                params = engine._engine.generate.call_args.kwargs["sampling_params"]
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=False)
+
+        assert params.stop_token_ids == ([248044, 99] if ocr else [248044])
+
+
 # ---------------------------------------------------------------------------
 # TestCaptureVLMPositionState
 # ---------------------------------------------------------------------------

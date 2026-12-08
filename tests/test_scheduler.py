@@ -3079,9 +3079,11 @@ class TestSchedulerSuppressTokens:
 
         assert processors
         logits = mx.array([[0.0, 4.0, 100.0, 2.0]])
+        original = logits.tolist()
         masked = processors[-1](mx.array([1]), logits)
         mx.eval(masked)
 
+        assert logits.tolist() == original
         assert float(masked[0, 2].item()) == float("-inf")
         assert float(masked[0, 1].item()) == 4.0
 
@@ -3209,6 +3211,25 @@ class TestSchedulerSuppressTokens:
         assert [i for i in range(32) if math.isfinite(float(filtered[0, i]))] == list(
             range(1, 11)
         )
+
+    def test_vlm_mtp_suppressing_sampler_fp32_avoids_bf16_tie(self):
+        def base_sampler(logprobs):
+            from omlx.utils.sampling import apply_top_p_top_k
+
+            return mx.argmax(apply_top_p_top_k(logprobs, 0.95, 1), axis=-1)
+
+        sampler = scheduler_module._make_suppressing_sampler(
+            base_sampler, {4}, renormalize=True
+        )
+        raw = mx.zeros((1, 4096), dtype=mx.bfloat16)
+        raw[0, 2] = mx.array(0.0390625, dtype=mx.bfloat16)
+        raw[0, 3] = mx.array(0.046875, dtype=mx.bfloat16)
+        raw[0, 4] = 99.0
+
+        token = sampler(raw)
+        mx.eval(token)
+
+        assert int(token.item()) == 3
 
     def test_vlm_mtp_suppressing_sampler_keeps_logprobs_normalized(self):
         seen = []
