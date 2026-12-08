@@ -205,6 +205,32 @@ class TestEstimates:
         }
         assert rec.kv_cache_cost(hybrid) == (2 * 4 * 256 * 4, 0)
 
+        looped_local = {
+            "text_config": {
+                "num_hidden_layers": 24,
+                "local_layer_ids": [i for i in range(24) if (i + 1) % 6 != 0],
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "sliding_window_size": 1024,
+                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
+            }
+        }
+        assert rec.kv_cache_cost(looped_local) == (
+            8 * 8 * 128 * 4,
+            40 * 1024 * 8 * 128 * 4,
+        )
+        assert rec.kv_cache_cost(
+            {
+                "num_hidden_layers": 2,
+                "local_layer_ids": [0],
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "swa_num_key_value_heads": 16,
+                "swa_head_dim": 64,
+                "sliding_window_size": 512,
+            }
+        ) == (8 * 128 * 4, 512 * 16 * 64 * 4)
+
     def test_active_params_drop_unrouted_experts(self):
         config = {
             "num_hidden_layers": 4,
@@ -216,7 +242,58 @@ class TestEstimates:
         }
         routed = 3 * 8 * 3 * 100 * 10
         assert rec.active_params(config, 100_000) == 100_000 - routed * 3 // 4
+        assert (
+            rec.active_params(
+                {
+                    "num_hidden_layers": 4,
+                    "moe_layer_freq": [0, 1, 1, 1],
+                    "hidden_size": 100,
+                    "intermediate_size": 10,
+                    "n_routed_experts": 8,
+                    "num_experts_per_tok": 2,
+                },
+                100_000,
+            )
+            == 100_000 - routed * 3 // 4
+        )
         assert rec.active_params({"num_hidden_layers": 4}, 100_000) == 100_000
+
+    def test_loop_factor_prices_smarts_and_speed(self, monkeypatch):
+        budget = rec.memory_scenarios(mac(monkeypatch, 64))["now"]
+        base = make_family("loop-12B", 12.0, {4: 8.0}, active_b=3.0)
+        looped = Family(**{**base.__dict__, "loop_factor": 2.0})
+
+        fit_base = rec.evaluate(base, base.builds[0], budget, 400)
+        fit_loop = rec.evaluate(looped, looped.builds[0], budget, 400)
+
+        assert fit_loop.smarts == pytest.approx(fit_base.smarts + 0.4)
+        assert fit_loop.tokens_per_second == pytest.approx(
+            fit_base.tokens_per_second / 2.0
+        )
+
+    def test_looped_family_assembles_from_inkling_config(self):
+        r = row("Jundot/Inkling-2-Mini-oQ4e-mtp", model_type="inkling2_loop")
+        config = {
+            "text_config": {
+                "num_hidden_layers": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "local_layer_ids": [i for i in range(24) if (i + 1) % 6 != 0],
+                "sliding_window_size": 1024,
+                "model_max_length": 1_048_576,
+                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
+            }
+        }
+        fam = rec._assemble_family(
+            "Inkling-2-Mini",
+            [(r, rec.parse_build_name(r.id))],
+            {"config": config, "model_type": "inkling2_loop"},
+            {r.id: int(16.8e9)},
+            {r.id: 0},
+        )
+        assert fam is not None
+        assert fam.loop_factor == pytest.approx(2.0)
+        assert fam.max_context == 1_048_576
 
 
 class TestSections:
