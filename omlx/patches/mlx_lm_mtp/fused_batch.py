@@ -540,7 +540,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 batch._token_context[index] = row._token_context[0]
         if whole_batch:
             batch.prompt_cache = cache
-    if draft_jobs is not None:
+    if draft_jobs:
         if drafter is not None:
             results = greedy_results if greedy_results is not None else stochastic_results
             counts = [int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs]

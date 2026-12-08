@@ -4160,6 +4160,46 @@ def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
     assert "adopt" not in calls
 
 
+def test_block_drafter_skips_empty_draft_jobs_on_shared_commit_boundary():
+    model = _drafted_counting_model(2)
+    model._omlx_mtp_commit_align = 4
+    drafter = model._omlx_drafter
+    orig_draft = drafter.draft
+    empty_calls = []
+    discards = []
+
+    def checked_draft(jobs):
+        if not jobs:
+            empty_calls.append(jobs)
+            raise ValueError("max() arg is an empty sequence")
+        return orig_draft(jobs)
+
+    queued = []
+
+    def predraft_batch(items):
+        queued[:] = items
+        return True
+
+    def adopt_predraft_batch(states, counts):
+        orig_draft(
+            [
+                (row, state, [c[:, :n] for c in cap], mx.repeat(anchor.reshape(-1), n), None)
+                for (row, state, cap, _, anchor), n in zip(queued, counts)
+            ]
+        )
+
+    drafter.draft = checked_draft
+    drafter.predraft_batch = predraft_batch
+    drafter.adopt_predraft_batch = adopt_predraft_batch
+    drafter.discard_predraft = lambda: discards.append(1)
+    output, terminal = generate(model, [[1, 2], [10, 11]], [12, 12])
+    assert not empty_calls
+    assert discards
+    assert output[0] == list(range(3, 15))
+    assert output[1] == list(range(12, 24))
+    assert {r.finish_reason for r in terminal.values()} == {"length"}
+
+
 def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
     mx.random.seed(seed)
     model = qwen3.Model(
