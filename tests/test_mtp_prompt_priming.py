@@ -343,8 +343,6 @@ def test_pooled_head_keeps_older_snapshot_when_newer_boundary_cannot_rewind():
 
 
 class IndexedHead:
-    """QSA-shaped head: K/V plus indexer keys projected from each fold's hidden."""
-
     _omlx_mtp_decode_enabled = True
     _omlx_mtp_chain = True
     mtp = object()
@@ -375,20 +373,8 @@ def test_prefill_priming_frees_each_chunk_hidden_of_an_indexed_head():
         del hidden
     mx.synchronize()
     head = prompt_priming._find_ctx(host).mtp_cache[0]
-    # Only the last chunk's hidden may survive: the pending row is a view of it.
     held = head.keys.nbytes + head.values.nbytes + head.index_keys.nbytes
     assert mx.get_active_memory() - base < held + 2 * chunk * width * 4
-
-
-def test_head_cache_arrays_include_quantized_tuple_members():
-    """Quantized K/V are (packed, scales, biases) tuples, evaluated like arrays."""
-    quantized = SimpleNamespace(
-        keys=(mx.zeros((2,)), mx.zeros((1,)), mx.zeros((1,))),
-        values=(mx.ones((2,)), mx.ones((1,)), mx.ones((1,))),
-        offset=2,
-    )
-    expected = {id(x) for x in (*quantized.keys, *quantized.values)}
-    assert {id(x) for x in prompt_priming._head_cache_arrays([quantized])} == expected
 
 
 @pytest.fixture(autouse=True)

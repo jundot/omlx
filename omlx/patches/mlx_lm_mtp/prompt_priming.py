@@ -48,6 +48,8 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
+import mlx.core as mx
+
 from ...prefill.packed import PackedBatch, packed_batch_of
 
 logger = logging.getLogger(__name__)
@@ -376,11 +378,6 @@ def _cache_at_offset(cache: List[Any], target: int) -> Optional[List[Any]]:
 
 
 def _head_cache_arrays(cache: list[Any]) -> list[Any]:
-    # QSA heads keep indexer keys and positions beside K/V, and quantized K/V
-    # are tuples. Any array left lazy chains every fold of the prompt into the
-    # first decode step.
-    import mlx.core as mx
-
     arrays = []
     for entry in _flat_cache_entries(cache):
         for value in vars(entry).values():
