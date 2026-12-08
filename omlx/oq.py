@@ -11874,6 +11874,8 @@ def _collect_imatrix_streaming(
 
 
 _OQE_REFINE_SEQ_LENGTH = 512
+# mlx: one float32 matmul over thousands of rows drifts far enough to make the Gram of two large, correlated channels indefinite; sums of 512-row products stay at rounding error.
+_OQE_REFINE_GRAM_ROWS = 512
 _OQE_REFINE_EXPERT_BYTES = 4 << 30
 # Quantizing an expert range keeps about this many float32 copies of its weights
 # alive (input, rotation, error, error @ H, ...); down projections have few
@@ -11918,9 +11920,10 @@ class _OQGramCollector(OQImatrixCollector):
             if int(x.shape[-1]) != in_dim or not self._first_reader(name, x):
                 return
             rows = x.reshape(-1, in_dim).astype(mx.float32)
-            gram = rows.T @ rows
-            if name in self.grams:
-                gram = gram + self.grams[name]
+            gram = self.grams.get(name, mx.zeros((in_dim, in_dim), mx.float32))
+            for start in range(0, rows.shape[0], _OQE_REFINE_GRAM_ROWS):
+                part = rows[start : start + _OQE_REFINE_GRAM_ROWS]
+                gram = gram + part.T @ part
             mx.eval(gram)
             self.grams[name] = gram
         except Exception as e:
