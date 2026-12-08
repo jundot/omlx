@@ -1,0 +1,9 @@
+oMLX
+Copyright 2025 oMLX contributors
+
+This product includes code adapted from FITQ (https://github.com/Morrowmake/fitq),
+Copyright 2026 Morrowmake, licensed under the Apache License, Version 2.0:
+omlx/custom_kernels/trellis/encode.py (trellis tile search) and
+omlx/oqh/quantize.py (rounding recipe). Both files are modified for oMLX.
+The oQh format version 2 decoders follow the FITQ format specification
+(FORMAT.md), licensed under CC BY 4.0.

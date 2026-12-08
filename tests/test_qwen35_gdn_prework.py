@@ -12,6 +12,7 @@ from types import ModuleType, SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.models.qwen3_5 import language
@@ -22,6 +23,7 @@ from mlx_vlm.speculative.ops import linear as linear_ops
 
 from omlx.patches import qwen35_gdn_prework as prework_mod
 from omlx.utils.hardware import get_apple_gpu_generation
+from tests.test_qwen4_hc_fused import _trellis_linear
 
 
 @pytest.fixture(autouse=True)
@@ -1250,16 +1252,23 @@ def _real_qwen4_decode_module(
     module.norm.weight = (1 + mx.random.normal((DV,)) * 0.1).astype(dtype)
     module.A_log = (mx.random.normal((value_heads,)) * 0.5).astype(dtype)
     module.dt_bias = (mx.random.normal((value_heads,)) * 0.5).astype(dtype)
+    trellis = signatures == "trellis"
     for name, rows, (bits, group) in zip(
         ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"),
         (conv_dim, value_heads * DV, value_heads, value_heads),
-        signatures or ((None, None),) * 4,
+        ((8, 64),) * 4 if trellis else signatures or ((None, None),) * 4,
     ):
         setattr(module, name, _random_projection(hidden, rows, bits, group, dtype))
     out_bits, out_group = (5, 128) if signatures else (None, None)
     module.out_proj = _random_projection(
         value_heads * DV, hidden, out_bits, out_group, dtype
     )
+    if trellis:
+        rng = np.random.default_rng(seed)
+        module.in_proj_qkv = _trellis_linear(rng, conv_dim, hidden)
+        isign = module.in_proj_qkv["tq_isign"]
+        module.in_proj_z = _trellis_linear(rng, value_heads * DV, hidden, isign)
+        module.out_proj = _trellis_linear(rng, hidden, value_heads * DV)
     module.eval()
     mx.eval(module.parameters())
     return module
@@ -1544,7 +1553,7 @@ def test_qwen4_fused_verify_equals_per_op_verify_and_rollback(
     [(2, mx.bfloat16), (4, mx.float16), (5, mx.bfloat16), (9, mx.float16)],
 )
 @pytest.mark.parametrize("hidden, value_heads", [(2560, HV), (2048, 32)])
-@pytest.mark.parametrize("signatures", [((6, 64),) * 4, None])
+@pytest.mark.parametrize("signatures", [((6, 64),) * 4, None, "trellis"])
 def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
     monkeypatch, qwen4_verify, dtype, rows, hidden, value_heads, signatures
 ):

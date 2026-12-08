@@ -42,6 +42,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..oqh.trellis import TrellisLinear
 from . import qwen35_gdn_verify_fused, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
@@ -1377,6 +1378,11 @@ def _canonical_dense_projection(linear, rows, dtype, in_dim):
 def _canonical_projection(linear, rows, dtype, in_dim):
     if _canonical_dense_projection(linear, rows, dtype, in_dim):
         return True
+    if isinstance(linear, TrellisLinear):
+        return (
+            linear["tq_words"].shape[0] == rows
+            and linear["tq_isign"].size * 32 == in_dim
+        )
     # The q4 prefill routing reclasses these projections to a QuantizedLinear
     # subclass; the fused decode reads their packed storage, not their forward.
     if not isinstance(linear, nn.QuantizedLinear) or linear.mode != "affine":
@@ -1669,6 +1675,10 @@ def _qwen4_verify_out_tile_8bit(rows):
     return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
+def _stacked_projections(projections, x):
+    return mx.concatenate([linear(x) for linear in projections], axis=-1)
+
+
 def _build_qwen4_verify_plan(module):
     if not _qwen4_decode_static_check(module):
         return None
@@ -1687,7 +1697,10 @@ def _build_qwen4_verify_plan(module):
         return None
     out = module.out_proj
     fused = _one_row_fused_projections(projections, dtype)
-    if fused is None:
+    if isinstance(module.in_proj_qkv, TrellisLinear):
+        in_rows = functools.partial(_stacked_projections, projections)
+        out_rows = out
+    elif fused is None:
         dense_fused = _one_row_fused_dense_projections(projections, dtype)
         if dense_fused is None or type(out) is not nn.Linear:
             return None

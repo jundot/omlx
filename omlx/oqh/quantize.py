@@ -1,232 +1,251 @@
-"""oQh quantization of one tensor against its input Gram.
+# SPDX-License-Identifier: Apache-2.0
+# Portions Copyright 2026 Morrowmake (https://github.com/Morrowmake/fitq), adapted for oMLX.
+# Licensed under the Apache License, Version 2.0. Rounding recipe from FITQ fitq/convert/rounding.py and trellis.py; batched jobs and planner Grams are new.
+"""oQh trellis rounding: block LDLQ around the tile search, many matrices at once.
 
-The weight is rotated into the oQh basis, rounded to uniform levels with one
-scale per row, its codes re-picked by the oQe Hessian refinement, and the row
-scale refit by least squares under the same Hessian. quantize_affine keeps
-group scales and biases instead: the oQe quantizer runs on the rotated weight,
-weighted by the rotated Gram's diagonal, before the same refinement.
+A job is one matrix or a stack of experts ``[E, N, K]`` with the Gram of its
+input (one per expert for experts). The weight is rotated into the stored
+basis (signed Hadamard blocks of ``rot_in`` inputs and 128 outputs), each row
+takes the fp16 RMS of its rotated values as its scale, and the 16-column
+blocks are rounded in order: a block is searched as 16 x 16 tiles, and its
+error feeds the later columns through the upper factor ``U`` of the damped
+inverse Gram (``H^-1 = U^T U``, lazy windows of 128 columns). The Engine
+searches the current block of every pending job of one code in the same
+launches.
 """
 
 from __future__ import annotations
 
-import math
+import functools
+from concurrent.futures import ThreadPoolExecutor
 
 import mlx.core as mx
 import numpy as np
 
-from .. import oq
+from ..custom_kernels.trellis import codes, encode
 from . import format as fmt
 
-# Row-scale candidates around the RMS, as multiples of the Gaussian-optimal step.
-_RTN_FACTORS = np.linspace(0.6, 1.4, 41)
-_REFIT_ROW_ELEMS = 1 << 25
-_GROUP = 64
+ROT_OUT = 128
+_LAZY = 128
+_DAMP = 0.01
+_POOL = ThreadPoolExecutor(8)
+_NEAR_ZERO_TILE = np.random.default_rng(0).standard_normal((1, 64, 4)) * 1e-4
 
-_LEVEL_STEPS: dict[int, float] = {}
+
+def rot_in_for(k: int) -> int:
+    """The input rotation block of a matrix with ``k`` inputs."""
+    return min(k & -k, 4096)
 
 
-def rotate(x: mx.array, signs: mx.array, block: int) -> mx.array:
-    """Signed block Hadamard of the last axis in float32, for offline use."""
-    shape = x.shape
-    y = x.astype(mx.float32) * signs.astype(mx.float32)
-    y = y.reshape(*shape[:-1], shape[-1] // block, block)
+def negative_signs(key: str, n: int) -> np.ndarray:
+    """The rotation signs of ``key`` as a mask of the negative ones."""
+    return fmt.make_signs(key, n) < 0
+
+
+def pack_signs(neg: np.ndarray, block: int) -> np.ndarray:
+    """``[n]`` negative mask -> uint32 bits ``[n / block, block / 32]``, bit set for -1."""
+    bits = np.packbits(neg.astype(np.uint8), bitorder="little").view("<u4")
+    return np.ascontiguousarray(bits.reshape(-1, block // 32))
+
+
+def _rotate(w: mx.array, neg: np.ndarray, block: int) -> mx.array:
+    sign = mx.array(np.where(neg, -1.0, 1.0).astype(np.float32))
+    shape = w.shape
+    y = (w * sign).reshape(*shape[:-1], shape[-1] // block, block)
     return mx.hadamard_transform(y).reshape(shape)
 
 
-def rotate_gram(gram: mx.array, signs: mx.array, block: int) -> mx.array:
-    """The Gram of rotated inputs: R G R^T for R = H_b diag(signs)."""
-    s = signs.astype(mx.float32)
-    g = gram.astype(mx.float32) * s[:, None] * s[None, :]
-    g = rotate(
-        mx.swapaxes(rotate(g, mx.ones_like(s), block), -1, -2), mx.ones_like(s), block
-    )
-    return (g + mx.swapaxes(g, -1, -2)) * 0.5
+def stored_basis(w: mx.array, ineg: np.ndarray, oneg: np.ndarray) -> mx.array:
+    """``V W U^T`` of ``w [E, N, K]`` with output signs ``oneg [E, N]``, in float32."""
+    y = _rotate(w.astype(mx.float32), ineg, rot_in_for(w.shape[-1]))
+    yt = mx.swapaxes(y, -1, -2)
+    sign = mx.array(np.where(oneg, -1.0, 1.0).astype(np.float32))[:, None, :]
+    shape = yt.shape
+    yt = (yt * sign).reshape(*shape[:-1], shape[-1] // ROT_OUT, ROT_OUT)
+    return mx.swapaxes(mx.hadamard_transform(yt).reshape(shape), -1, -2)
 
 
-def level_step(bits: int) -> float:
-    """MSE-optimal step of 2**bits symmetric uniform levels for unit-variance values."""
-    step = _LEVEL_STEPS.get(bits)
-    if step is None:
-        x = np.random.default_rng(0).standard_normal(1_000_000)
-        base = np.arange(1 << bits) - ((1 << bits) - 1) / 2
-        best = (math.inf, 1.0)
-        for d in np.linspace(0.05, 1.5, 1451):
-            u = base * d
-            edges = (u[1:] + u[:-1]) / 2
-            err = float(np.mean((x - u[np.searchsorted(edges, x)]) ** 2))
-            if err < best[0]:
-                best = (err, float(d))
-        step = _LEVEL_STEPS[bits] = best[1]
-    return step
-
-
-def _bf16(x: mx.array) -> mx.array:
-    return x.astype(mx.bfloat16).astype(mx.float32)
-
-
-def _round_rows(wr: mx.array, bits: int):
-    """Nearest-level codes and the bf16 row scale with the lowest squared error."""
-    qmax = (1 << bits) - 1
-    center = qmax / 2.0
-    rms = mx.sqrt(mx.mean(wr * wr, axis=-1))
-    step = level_step(bits)
-    best_err = best_s = best_q = None
-    for f in _RTN_FACTORS:
-        s = _bf16(rms * float(f * step))
-        safe = mx.where(s > 0, s, mx.ones_like(s))
-        q = mx.clip(mx.round(wr / safe[..., None] + center), 0, qmax)
-        err = mx.sum((s[..., None] * (q - center) - wr) ** 2, axis=-1)
-        if best_err is None:
-            best_err, best_s, best_q = err, s, q
-        else:
-            take = err < best_err
-            best_err = mx.where(take, err, best_err)
-            best_s = mx.where(take, s, best_s)
-            best_q = mx.where(take[..., None], q, best_q)
-        mx.eval(best_err, best_s, best_q)
-    return best_q, best_s
-
-
-def _refit_scales(
-    wr: mx.array, codes: mx.array, scale: mx.array, hr: mx.array, bits: int
-):
-    """argmin_s (W - s C) H (W - s C)^T per row, rounded to bf16."""
-    center = ((1 << bits) - 1) / 2.0
-    n_exp, n_rows, n_in = wr.shape
-    rows = max(1, _REFIT_ROW_ELEMS // (n_exp * n_in))
-    out = []
-    for r0 in range(0, n_rows, rows):
-        c = codes[:, r0 : r0 + rows] - center
-        hc = c @ hr
-        num = mx.sum(hc * wr[:, r0 : r0 + rows], axis=-1)
-        den = mx.sum(hc * c, axis=-1)
-        s = scale[:, r0 : r0 + rows]
-        fit = mx.where(den > 0, num / mx.where(den > 0, den, mx.ones_like(den)), s)
-        out.append(_bf16(mx.where(fit > 0, fit, s)))
-        mx.eval(out[-1])
-    return mx.concatenate(out, axis=1)
-
-
-def _objective(wr, codes, scale, hr, bits) -> float:
-    center = ((1 << bits) - 1) / 2.0
-    err = scale[..., None] * (codes - center) - wr
-    return float(mx.sum((err @ hr) * err).item())
-
-
-def quantize(weight: mx.array, gram: mx.array, bits: int, signs: mx.array, block: int):
-    """oQh codes and row scales of one (rows, in) or (experts, rows, in) weight.
-
-    gram: the matching _shrunk_gram output (1 or experts, in, in) in the plain basis.
-    Returns (packed uint32, rscale bfloat16, objective before, objective after).
-    """
-    if bits not in fmt.SUPPORTED_BITS:
-        raise ValueError(f"oQh bits must be one of {fmt.SUPPORTED_BITS}, got {bits}")
-    lead = weight.shape[:-1]
-    n_in = int(weight.shape[-1])
-    w3 = weight.reshape(-1, *weight.shape[-2:]) if weight.ndim == 3 else weight[None]
-    n_exp, n_rows = int(w3.shape[0]), int(w3.shape[1])
-    wr = rotate(w3, signs, block)
-    hr = rotate_gram(gram, signs, block)
-    mx.eval(wr, hr)
-    codes, scale = _round_rows(wr, bits)
-    before = _objective(wr, codes, scale, hr, bits)
-
-    center = ((1 << bits) - 1) / 2.0
-    gs = _GROUP if n_in % _GROUP == 0 else 32
-    group_scale = mx.repeat(scale[..., None], n_in // gs, axis=-1)
-    one = mx.ones((1, 1, 1), mx.float32)
-    packed = oq._pack_affine_codes(
-        codes.reshape(-1, n_in), one, mx.zeros_like(one), gs, bits
-    )
-    refined = oq._refine_affine_codes(
-        wr, packed, group_scale, -center * group_scale, hr, bits, gs
-    )
-    if refined is not None:
-        packed = refined[0].reshape(-1, packed.shape[-1])
-        codes = oq._unpack_affine_codes(packed, bits, gs, n_in).reshape(
-            n_exp, n_rows, n_in
-        )
-    scale = _refit_scales(wr, codes, scale, hr, bits)
-    after = _objective(wr, codes, scale, hr, bits)
-    packed = packed.reshape(*lead, -1)
-    rscale = scale.reshape(*lead).astype(mx.bfloat16)
-    mx.eval(packed, rscale)
-    return packed, rscale, before, after
-
-
-def quantize_affine(
-    weight: mx.array,
-    gram: mx.array,
-    bits: int,
-    signs: mx.array,
-    block: int,
-    group_size: int,
-):
-    """Rotated codes with group scales and biases of one weight, as quantize().
-
-    Returns (packed uint32, scales, biases, objective before, objective after).
-    """
-    if bits not in fmt.SUPPORTED_BITS:
-        raise ValueError(f"oQh bits must be one of {fmt.SUPPORTED_BITS}, got {bits}")
-    lead = weight.shape[:-1]
-    w3 = weight.reshape(-1, *weight.shape[-2:]) if weight.ndim == 3 else weight[None]
-    wr = rotate(w3, signs, block)
-    hr = rotate_gram(gram, signs, block)
-    mx.eval(wr, hr)
-    importance = mx.diagonal(hr, axis1=-2, axis2=-1)
-    if w3.shape[0] == 1:
-        wr, importance = wr[0], importance[0]
-    packed, scales, biases = oq._quantize_chunked(
-        wr, group_size, bits, "affine", importance=importance
-    )
-    refined = oq._refine_affine_codes(wr, packed, scales, biases, hr, bits, group_size)
-    if refined is None:
-        deq = mx.dequantize(packed, scales, biases, group_size=group_size, bits=bits)
-        err = deq - wr
-        err = err.astype(mx.float32).reshape(-1, *w3.shape[-2:])
-        before = after = mx.sum((err @ hr) * err).item()
+def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    d = np.diagonal(h).copy()
+    dead = d <= 0
+    if dead.all():
+        h = np.eye(h.shape[0])
+        dead[:] = False
     else:
-        packed, before, after = refined
-    mx.eval(packed)
-    return (
-        packed.reshape(*lead, -1),
-        scales.reshape(*lead, -1),
-        biases.reshape(*lead, -1),
-        before,
-        after,
-    )
+        h[dead, :] = 0
+        h[:, dead] = 0
+        h[np.diag_indices_from(h)] += _DAMP * d[~dead].mean()
+        h[dead, dead] = 1.0
+    upper = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1]
+    return np.linalg.inv(upper), dead
 
 
-def dequantize_affine(
-    packed: mx.array,
-    scales: mx.array,
-    biases: mx.array,
-    bits: int,
-    signs: mx.array,
-    block: int,
-):
-    """The float32 weight a group-scale oQh tensor stands for, in the plain basis."""
-    n_in = int(packed.shape[-1]) * 32 // bits
-    group_size = n_in // int(scales.shape[-1])
-    wr = mx.dequantize(packed, scales, biases, group_size=group_size, bits=bits)
-    wr = wr.astype(mx.float32)
-    shape = wr.shape
-    w = mx.hadamard_transform(wr.reshape(*shape[:-1], n_in // block, block))
-    return w.reshape(shape) * signs.astype(mx.float32)
+def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.ndarray]:
+    """``U``, the inverses of its 16 x 16 diagonal blocks and the dead inputs.
+
+    ``grams [E, K, K]`` are input Grams in the plain basis. They are rotated
+    like the weight's inputs and factored in float64 on the CPU. A dead input
+    (zero diagonal) gets weight zero; an all-zero Gram stands for the identity.
+    """
+    k = grams.shape[-1]
+    g = _rotate(grams.astype(mx.float32), ineg, rot_in_for(k))
+    g = _rotate(mx.swapaxes(g, -1, -2), ineg, rot_in_for(k))
+    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
+    parts = list(_POOL.map(_factor, list(g)))
+    u = np.stack([p[0] for p in parts]).astype(np.float32)
+    dead = np.stack([p[1] for p in parts])
+    nb = k // 16
+    blocks = u.reshape(len(u), nb, 16, nb, 16)[:, np.arange(nb), :, np.arange(nb), :]
+    ub = np.linalg.inv(np.transpose(blocks, (1, 0, 2, 3)).astype(np.float64))
+    return mx.array(u), mx.array(ub.astype(np.float32)), dead
 
 
-def dequantize(
-    packed: mx.array, rscale: mx.array, bits: int, signs: mx.array, block: int
-):
-    """The float32 weight an oQh tensor stands for, in the plain basis."""
-    n_in = int(packed.shape[-1]) * 32 // bits
-    gs = _GROUP if n_in % _GROUP == 0 else 32
-    center = ((1 << bits) - 1) / 2.0
-    codes = oq._unpack_affine_codes(packed, bits, gs, n_in)
-    wr = rscale.astype(mx.float32)[..., None] * (codes - center)
-    # The rotation is orthogonal and symmetric per block: R^T = diag(signs) H_b.
-    shape = wr.shape
-    w = mx.hadamard_transform(wr.reshape(*shape[:-1], n_in // block, block)).reshape(
-        shape
-    )
-    return w * signs.astype(mx.float32)
+def _row_scales(wr: mx.array) -> mx.array:
+    rms = mx.sqrt(mx.mean(wr * wr, axis=-1))
+    return rms.astype(mx.float16).astype(mx.float32)
+
+
+class Job:
+    """One matrix or expert stack ``w [E, N, K]`` rounded with its factored Grams."""
+
+    def __init__(self, code, w, ineg, oneg, factors, on_done):
+        self.code, self.ineg, self.oneg, self.on_done = code, ineg, oneg, on_done
+        u, ub, dead = factors
+        wr = stored_basis(w, ineg, oneg)
+        if dead.any():
+            wr = wr * mx.array((~dead).astype(np.float32))[:, None, :]
+        self.e, self.n, self.k = wr.shape
+        self.scale = _row_scales(wr)
+        mx.eval(wr, self.scale)
+        self._inv = mx.where(self.scale > 0, 1.0 / self.scale, 0.0)[:, :, None]
+        self.states, self.fines = [], []
+        self._steps = self._blocks(wr, u, ub)
+        self.block = next(self._steps)
+
+    @property
+    def tiles(self) -> int:
+        return self.e * self.n // 16
+
+    def _blocks(self, wr, u, ub):
+        rest = wr
+        for i1 in range(0, self.k, _LAZY):
+            i2 = min(i1 + _LAZY, self.k)
+            w1, rest = rest[:, :, : i2 - i1], rest[:, :, i2 - i1 :]
+            errs = []
+            for j in range(0, i2 - i1, 16):
+                wb = w1[:, :, j : j + 16]
+                err = (wb - (yield wb)) @ ub[:, (i1 + j) // 16]
+                if j + 16 < i2 - i1:
+                    later = err @ u[:, i1 + j : i1 + j + 16, i1 + j + 16 : i2]
+                    w1 = mx.concatenate(
+                        [w1[:, :, : j + 16], w1[:, :, j + 16 :] - later], 2
+                    )
+                errs.append(err)
+            if i2 < self.k:
+                rest = rest - mx.concatenate(errs, 2) @ u[:, i1:i2, i2:]
+
+    def targets(self) -> mx.array:
+        """The current block as tiles ``[E N / 16, 64, 4]`` in code units of each row."""
+        return (self.block * self._inv).reshape(-1, 64, 4)
+
+    def feed(self, states, fine, vals) -> bool:
+        """Take the searched block; False once the last block is in."""
+        self.states.append(states)
+        self.fines.append(fine)
+        rounded = vals.reshape(self.e, self.n, 16) * self.scale[:, :, None]
+        try:
+            self.block = self._steps.send(rounded)
+        except StopIteration:
+            self.block = None
+            return False
+        return True
+
+    def finish(self) -> None:
+        nb = self.k // 16
+        states = np.stack([np.array(s) for s in self.states], 1)
+        fines = np.stack([np.array(f) for f in self.fines], 1)
+        self.states = self.fines = None
+        per = self.n // 16 * nb
+        words = [
+            codes.repack(
+                encode.tile_words(
+                    states.reshape(self.e, per, 64)[e],
+                    fines.reshape(self.e, per, 64)[e],
+                    self.code,
+                ),
+                self.code,
+                self.n,
+                self.k,
+            ).reshape(self.n, -1)
+            for e in range(self.e)
+        ]
+        rot_in = rot_in_for(self.k)
+        self.on_done(
+            {
+                "tq_words": np.stack(words),
+                "tq_rscale": np.array(self.scale) * np.float32(encode.UNIT[self.code]),
+                "tq_isign": pack_signs(self.ineg, rot_in),
+                "tq_osign": np.stack([pack_signs(o, ROT_OUT) for o in self.oneg]),
+            }
+        )
+
+
+@functools.cache
+def _zero_tile_states(code: str) -> tuple[mx.array, mx.array]:
+    states, fine, status = encode.search(mx.array(_NEAR_ZERO_TILE, mx.float32), code)
+    if status.item():
+        raise RuntimeError(f"oQh trellis search found no {code} states near zero")
+    return states, fine
+
+
+class Engine:
+    """Rounds jobs in lockstep: one search per code and 16-column block step."""
+
+    def __init__(self):
+        self.jobs: list[Job] = []
+        self.tiles_done = 0
+
+    def pending_tiles(self) -> int:
+        return sum(j.tiles for j in self.jobs)
+
+    def _search(self, x: mx.array, code: str) -> tuple[mx.array, mx.array]:
+        live = np.flatnonzero(np.array(mx.any(x != 0, axis=(1, 2))))
+        zero_states, zero_fine = _zero_tile_states(code)
+        states = mx.repeat(zero_states, x.shape[0], axis=0)
+        fine = mx.repeat(zero_fine, x.shape[0], axis=0)
+        step = encode.chunk_tiles(code)
+        for c0 in range(0, len(live), step):
+            idx = mx.array(live[c0 : c0 + step].astype(np.int32))
+            st, fi, status = encode.search(x[idx], code)
+            mx.eval(st, fi, status)
+            failed = int(mx.sum(status != 0).item())
+            if failed:
+                raise RuntimeError(
+                    f"oQh trellis search left {failed} {code} tiles unfinished"
+                )
+            states[idx] = st
+            fine[idx] = fi
+        return states, fine
+
+    def step(self) -> None:
+        by_code: dict[str, list[Job]] = {}
+        for job in self.jobs:
+            by_code.setdefault(job.code, []).append(job)
+        done = []
+        for code, jobs in by_code.items():
+            x = mx.concatenate([j.targets() for j in jobs])
+            states, fine = self._search(x, code)
+            vals = encode.values(states, fine, code)
+            start = 0
+            for j in jobs:
+                stop = start + j.tiles
+                if not j.feed(states[start:stop], fine[start:stop], vals[start:stop]):
+                    done.append(j)
+                start = stop
+            mx.eval([j.block for j in jobs if j.block is not None])
+            self.tiles_done += x.shape[0]
+        for job in done:
+            self.jobs.remove(job)
+            job.finish()
+        # mlx: freed buffers stay cached until a same-size request reuses them, and the steps keep changing sizes.
+        mx.clear_cache()

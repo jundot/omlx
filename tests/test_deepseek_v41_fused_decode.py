@@ -23,8 +23,8 @@ from mlx_lm.generate import BatchGenerator
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
-from omlx.oqh import quantize as oqh_quantize
 from omlx.oqh.modules import OqhSwitchLinear
+from omlx.oqh.trellis import TrellisExperts, install
 from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_nax, head
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
@@ -33,6 +33,7 @@ from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedEx
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
 from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
 from tests.test_deepseek_v41 import run_two_ranks
+from tests.test_oqh import _quantize, _sign_bits, _trellis_experts, _trellis_linear
 
 _NEEDS_OQH = pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 
@@ -83,9 +84,8 @@ def _oqh_experts(weight, bits, key, row_parallel):
     n_exp, rows, cols = weight.shape
     block = oqh_format.block_for(cols, row_parallel)
     signs = mx.array(oqh_format.make_signs(key, cols)).astype(mx.float32)
-    gram = mx.broadcast_to(mx.eye(cols), (n_exp, cols, cols))
     m = OqhSwitchLinear(cols, rows, n_exp, bits, block)
-    m.weight, m.rscale, _, _ = oqh_quantize.quantize(weight.astype(mx.float32), gram, bits, signs, block)
+    m.update(_quantize(weight, bits, signs, block))
     m.oqh_signs = signs.reshape(-1, block).astype(mx.bfloat16)
     return m
 
@@ -108,6 +108,33 @@ def _release_parameters():
     _parameter.cache_clear()
 
 
+def _trellis(model, seed):
+    c, rng = model._config, np.random.default_rng(seed)
+    for layer in model.layers:
+        att, ffn = layer.attn, layer.ffn
+        signs = {"in": _sign_bits(rng, c.dim), "post": _sign_bits(rng, c.dim)}
+        for owner, name, role in [
+            (att, "wq_a", "in"), (att, "wkv", "in"), (att, "wq_b", None), (att, "wo_b", None),
+            (att.get("compressor"), "wkv", None), (att.get("compressor"), "wgate", None),
+            (att.get("indexer"), "wq_b", None), (att.get("indexer"), "wk", None),
+            (ffn.shared_experts, "w1", "post"), (ffn.shared_experts, "w3", "post"),
+            (ffn.shared_experts, "w2", None),
+        ]:
+            if owner is not None and name in owner:
+                setattr(owner, name, _trellis_linear(rng, *owner[name].weight.shape, signs.get(role)))
+        weights = {}
+        for proj, n, k, isign in [
+            ("gate_up_proj", 2 * c.moe_inter_dim, c.dim, signs["post"]),
+            ("down_proj", c.dim, c.moe_inter_dim, None),
+        ]:
+            tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
+            weights.update({f"e.{proj}.{t}": mx.array(v) for t, v in tensors.items()})
+        ffn.experts = TrellisExperts(ffn.experts, "e", weights)
+    install(model)
+    mx.eval(model.parameters())
+    return model
+
+
 def build(seed=4121, fmt="mxfp", **overrides):
     model = LanguageModel(replace(config(), **overrides))
     model.load_weights(
@@ -127,17 +154,21 @@ def build(seed=4121, fmt="mxfp", **overrides):
 
     for layer in model.layers:
         att, ffn = layer.attn, layer.ffn
-        for name in ("wq_a", "wkv", "wq_b", "wo_b"):
-            role = name
-            setattr(att, name, quantized(getattr(att, name).weight, 8, "mxfp8"))
         # convert.py dequantizes the FP8 checkpoint's wo_a to bf16: exactly MXFP8 values
         packed, scales = mx.quantize(att.wo_a.weight, group_size=32, bits=8, mode="mxfp8")[:2]
         att.wo_a.weight = mx.dequantize(packed, scales, None, group_size=32, bits=8, mode="mxfp8", dtype=mx.bfloat16)
+        if fmt == "trellis":
+            continue
+        for name in ("wq_a", "wkv", "wq_b", "wo_b"):
+            role = name
+            setattr(att, name, quantized(getattr(att, name).weight, 8, "mxfp8"))
         for name in ("w1", "w2", "w3"):
             role = name
             setattr(ffn.experts, name, quantized(getattr(ffn.experts, name).weight, 4, "mxfp4"))
             role = "shared_experts"
             setattr(ffn.shared_experts, name, quantized(getattr(ffn.shared_experts, name).weight, 8, "mxfp8"))
+    if fmt == "trellis":
+        return _trellis(model, seed)
     mx.eval(model.parameters())
     return model
 
@@ -173,6 +204,7 @@ def shared_build():
         ("affine", True, 384),
         pytest.param("oqh", False, 256, marks=_NEEDS_OQH),
         pytest.param("oqh", True, 256, marks=_NEEDS_OQH),
+        ("trellis", False, 256),
     ],
 )
 def test_fused_decode_matches_unfused_block(monkeypatch, fmt, tiles, inter):
@@ -651,6 +683,7 @@ def test_batched_engram_projects_each_request_like_a_single_request(batch):
         pytest.param(2, 0, 11, "affine", id="full-window-2-0-affine"),
         pytest.param(2, 0, 2, "mxfp", id="filling-window-2-0-mxfp"),
         pytest.param(6, 3, 2, "affine", id="filling-window-6-3-affine"),
+        pytest.param(6, 3, 11, "trellis", id="full-window-6-3-trellis"),
     ],
 )
 def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted, prompt_length, fmt):
@@ -690,13 +723,14 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
     assert mx.array_equal(model(nxt, cache=verified), model(nxt, cache=accepted_only)).item()
 
 
-def test_requests_verified_together_match_their_batched_decode():
+@pytest.mark.parametrize("fmt", ["mxfp", "trellis"])
+def test_requests_verified_together_match_their_batched_decode(fmt):
     """mtp_verify_rows gives each request bit for bit the logits that decoding the same
     requests token by token as a batch gives, and after rolling back to the same accepted
     count the caches continue exactly like that batch's."""
     from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 
-    model = verify_exact(build(vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
+    model = verify_exact(build(fmt=fmt, vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
     rng = np.random.default_rng(37)
     # One request with a full window, one still filling it; different positions.
     prompts = [rng.integers(3, 60, 11).tolist(), rng.integers(3, 60, 2).tolist()]

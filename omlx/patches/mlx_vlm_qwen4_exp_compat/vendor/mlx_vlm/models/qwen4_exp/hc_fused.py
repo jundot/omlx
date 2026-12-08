@@ -1360,7 +1360,7 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             hc,
             hidden,
             module.hc_lowrank,
-            module.input_mix_weight_down.bits,
+            getattr(module.input_mix_weight_down, "bits", None),
             inject.bits if inject is not None else None,
             inject.group_size if inject is not None else None,
             write is not None,

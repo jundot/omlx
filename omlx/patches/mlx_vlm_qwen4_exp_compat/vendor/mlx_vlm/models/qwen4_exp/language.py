@@ -29,6 +29,7 @@ from omlx.memory_monitor import (
     qwen4_text_mrope_broadcast as _broadcast_text_mrope_position_ids,
 )
 
+from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
@@ -67,7 +68,7 @@ from .qsa_fast import (
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
-from . import attn_fused, hc_fused
+from . import attn_fused, hc_fused, hc_trellis
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
@@ -3042,6 +3043,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return False
         if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
             return False
+        if all(isinstance(proj, TrellisLinear) for proj in projs):
+            return True
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
             return (
                 row_exact_qmv._group_plan(
@@ -3075,7 +3078,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         rows = x.shape[1]
         indexer = self.indexer
         projs = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
-        if isinstance(self.q_proj, nn.QuantizedLinear):
+        if isinstance(self.q_proj, TrellisLinear):
+            q_out, k_out, v_out, index_out = (proj(x) for proj in projs)
+        elif isinstance(self.q_proj, nn.QuantizedLinear):
             q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
                 projs,
                 x,
@@ -3224,8 +3229,12 @@ class Qwen4ExpGatedResidual(nn.Module):
             fused = None
             if hc_fused.write_enabled() and hc_fused.compatible(self, hyper_input):
                 fused = hc_fused.fused_forward(self, hyper_input, write)
+            elif hc_fused.write_enabled() and hc_trellis.compatible(self, hyper_input):
+                fused = hc_trellis.forward(self, hyper_input, write)
             elif not target_verify and hc_fused.prefill_compatible(self, hyper_input):
                 fused = hc_fused.prefill_forward(self, hyper_input, write)
+            elif not target_verify and hc_trellis.prefill_compatible(self, hyper_input):
+                fused = hc_fused.prefill_forward(self, hyper_input, write, nax=False)
             elif (
                 target_verify
                 and is_verify_armed()
@@ -3248,8 +3257,14 @@ class Qwen4ExpGatedResidual(nn.Module):
             fused = hc_fused.fused_forward(self, hyper_input)
             if fused is not None:
                 return fused
+        if hc_trellis.compatible(self, hyper_input):
+            return hc_trellis.forward(self, hyper_input)
         if not target_verify and hc_fused.prefill_compatible(self, hyper_input):
             fused = hc_fused.prefill_forward(self, hyper_input)
+            if fused is not None:
+                return fused
+        if not target_verify and hc_trellis.prefill_compatible(self, hyper_input):
+            fused = hc_fused.prefill_forward(self, hyper_input, nax=False)
             if fused is not None:
                 return fused
         if (

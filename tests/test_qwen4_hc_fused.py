@@ -14,12 +14,15 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.trellis import codes
+from omlx.oqh.trellis import TrellisLinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 hc_fused = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_fused")
+hc_trellis = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_trellis")
 language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 
 
@@ -69,6 +72,41 @@ def _module(
             projection.biases = (
                 mx.random.normal(projection.biases.shape) * 0.005
             ).astype(dtype)
+    mx.eval(module.parameters())
+    return module
+
+
+def _trellis_linear(rng, n, k, isign=None, gain=1.0):
+    def bits(*shape):
+        return rng.integers(0, 2**32, shape, dtype=np.uint64).astype(np.uint32)
+
+    rot = min(k & -k, 4096)
+    tensors = {
+        "tq_words": bits(n, k * codes.SPEC["t6"]["W"] // 256),
+        "tq_rscale": (rng.uniform(0.8, 1.2, n) * gain / (60 * k**0.5)).astype(np.float32),
+        "tq_isign": bits(k // rot, rot // 32) if isign is None else isign,
+        "tq_osign": bits(n // 128, 4),
+    }
+    return TrellisLinear("p", {f"p.{a}": mx.array(v) for a, v in tensors.items()})
+
+
+def _trellis_module(use_combine, hidden=256, lowrank=128):
+    rng = np.random.default_rng(11)
+    width = HC * hidden
+    module = language.Qwen4ExpGatedResidual.__new__(language.Qwen4ExpGatedResidual)
+    nn.Module.__init__(module)
+    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, lowrank
+    module.hc_norm = language.Qwen4ExpRMSNorm(width, group_size=hidden, eps=1e-6)
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.05).astype(mx.bfloat16)
+    module.input_mix_weight_down = _trellis_linear(rng, lowrank, width, gain=4.0)
+    module.input_mix_weight_up = _trellis_linear(rng, width, lowrank, gain=2.0)
+    if use_combine:
+        inject = nn.QuantizedLinear(width, HC, bias=False, group_size=64, bits=8)
+        weight = (mx.random.normal((HC, width)) * 2 / width**0.5).astype(mx.bfloat16)
+        inject.weight, inject.scales, inject.biases = mx.quantize(
+            weight, group_size=64, bits=8
+        )
+        module.block_inject_weight = inject
     mx.eval(module.parameters())
     return module
 
@@ -1914,3 +1952,50 @@ def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
         assert calls == [((6, 4, width), False), ((6, 4, width), True)]
     finally:
         set_verify_qmm_armed(False)
+
+
+def test_trellis_kernels_refuse_a_source_without_their_pattern(monkeypatch):
+    monkeypatch.setattr(hc_trellis, "_STORE", "    no such store\n")
+    monkeypatch.setattr(hc_trellis, "_KERNELS", {})
+    with pytest.raises(ValueError, match="0 copies"):
+        hc_trellis._kernel("act", "t4", 1, False)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("use_combine", [True, False])
+def test_trellis_rows_match_canonical_and_serial_decode(monkeypatch, use_combine):
+    mx.random.seed(20261208)
+    module = _trellis_module(use_combine)
+    hidden = module.hidden_size
+    decode = Mock(wraps=hc_trellis.forward)
+    prefill = Mock(wraps=hc_fused.prefill_forward)
+    monkeypatch.setattr(hc_trellis, "forward", decode)
+    monkeypatch.setattr(hc_fused, "prefill_forward", prefill)
+    for rows, verify in ((6, True), (24, False)):
+        x = mx.random.normal((1, rows, HC * hidden)).astype(mx.bfloat16)
+        branch = mx.random.normal((1, rows, hidden)).astype(mx.bfloat16)
+        gate = mx.random.uniform(0.5, 1.5, (1, rows, HC)).astype(mx.bfloat16)
+        set_verify_qmm_armed(verify, row_exact=True)
+        try:
+            got = module(x, target_verify=verify, write=(branch, gate))
+            hyper = language._hc_write(x, branch, gate)
+            canon = module._forward(hyper, target_verify=verify)
+        finally:
+            set_verify_qmm_armed(False)
+        if not use_combine:
+            got, canon = (*got, None), (canon, None, None)
+        assert mx.array_equal(got[1], hyper).item()
+        max_ulps, mean_ulps = _ulps(got[0], canon[0])
+        assert max_ulps <= 16 and mean_ulps <= 0.5
+        if use_combine:
+            assert _ulps(got[2], canon[2])[0] <= 4
+        assert (decode if verify else prefill).call_count == 1
+        if not verify:
+            continue
+        serial = [
+            module(x[:, i : i + 1], write=(branch[:, i : i + 1], gate[:, i : i + 1]))
+            for i in range(rows)
+        ]
+        for index in (0, 2) if use_combine else (0,):
+            rows_alone = mx.concatenate([out[index] for out in serial], axis=1)
+            assert mx.array_equal(got[index], rows_alone).item()
