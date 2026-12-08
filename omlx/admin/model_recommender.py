@@ -149,7 +149,6 @@ class Family:
     audio: bool
     downloads: int
     builds: tuple[Build, ...] = field(default=())
-    # Layer visits per token over layer count; looped cores run more than once.
     loop_factor: float = 1.0
 
 
@@ -263,7 +262,6 @@ def _table_goes_to_ssd(resident: int, mmap: int, budget: Budget) -> bool:
 def dense_equivalent_params(family: Family) -> float:
     """Dense size an MoE behaves like, in billions of parameters."""
     total = family.total_params / 1e9
-    # A looped core spends its extra weight reads on extra compute per token.
     active = family.active_params * family.loop_factor / 1e9
     return total**0.6 * active**0.4
 
@@ -715,7 +713,6 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
     shared = int(text.get("num_kv_shared_layers") or 0)
     if 0 < shared < layers:
         layer_types = layer_types[: layers - shared]
-    # Looped models allocate separate cache state for every core-layer visit.
     start, end, passes = _loop_range(text, len(layer_types))
     if passes > 1:
         layer_types = (

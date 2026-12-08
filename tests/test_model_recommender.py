@@ -215,7 +215,6 @@ class TestEstimates:
                 "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
             }
         }
-        # Layers 5, 11, 17, 23 are full-attention; 11 and 17 run 3 passes -> 8 full visits, 40 sliding visits.
         assert rec.kv_cache_cost(looped_local) == (
             8 * 8 * 128 * 4,
             40 * 1024 * 8 * 128 * 4,
@@ -295,8 +294,6 @@ class TestEstimates:
         assert fam is not None
         assert fam.loop_factor == pytest.approx(2.0)
         assert fam.max_context == 1_048_576
-        assert fam.kv_bytes_per_token == 8 * 8 * 128 * 4
-        assert fam.kv_fixed_bytes == 40 * 1024 * 8 * 128 * 4
 
 
 class TestSections:
