@@ -265,7 +265,6 @@ def _client_key(conn: HTTPConnection) -> str | None:
     host = getattr(getattr(conn, "client", None), "host", None)
     if not isinstance(host, str):
         return "unknown"
-    # A peer with the local socket address is this machine on a LAN-IP bind.
     server = getattr(conn, "scope", {}).get("server") or (None,)
     if is_loopback_bind_host(host) or host == server[0]:
         return None
@@ -273,7 +272,6 @@ def _client_key(conn: HTTPConnection) -> str | None:
         address = ipaddress.ip_address(host)
     except ValueError:
         return host
-    # Count an IPv4 client the same on IPv4 and dual-stack sockets.
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
@@ -297,7 +295,6 @@ def check_api_key(conn: HTTPConnection, verify: Callable[[], bool]) -> bool:
             return True
         if state is None:
             if len(_key_failures) >= _MAX_TRACKED_CLIENTS:
-                # Drop active lockouts only when no other entry is left.
                 oldest = next(
                     (k for k, v in _key_failures.items() if v.locked_until <= now),
                     next(iter(_key_failures)),

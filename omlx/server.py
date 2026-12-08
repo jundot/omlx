@@ -390,9 +390,6 @@ async def verify_api_key(
     Checks the provided Bearer token against the main API key and all sub keys.
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
-    from .admin.auth import check_api_key, fingerprint_key, verify_any_api_key
-    from .utils.network import is_loopback_bind
-
     global_settings = _server_state.global_settings
     configured_host = getattr(
         getattr(global_settings, "server", None), "host", None
@@ -403,13 +400,11 @@ async def verify_api_key(
     active_host = bind_host if isinstance(bind_host, str) else configured_host
     loopback_only = active_host is None or is_loopback_bind(active_host)
 
-    # A missing key is accepted only when the configured bind is loopback-only.
     if _server_state.api_key is None:
         if loopback_only:
             return True
         raise HTTPException(status_code=401, detail="API key required")
 
-    # Skip verification if enabled
     if (
         global_settings is not None
         and global_settings.auth.skip_api_key_verification
@@ -417,16 +412,13 @@ async def verify_api_key(
     ):
         return True
 
-    # Extract API key from Bearer token or x-api-key header
     if credentials is not None:
         api_key_value = credentials.credentials
     else:
-        # Fallback: check x-api-key header (Anthropic SDK compatibility)
         api_key_value = request.headers.get("x-api-key")
         if api_key_value is None:
             raise HTTPException(status_code=401, detail="API key required")
 
-    # Check main key and sub keys
     sub_keys = (
         global_settings.auth.sub_keys
         if global_settings is not None
@@ -853,7 +845,14 @@ except ImportError:
     pass
 
 # Include admin routes
-from .admin.auth import _RedirectToLogin, require_admin, set_web_ui_enabled
+from .admin.auth import (
+    _RedirectToLogin,
+    check_api_key,
+    fingerprint_key,
+    require_admin,
+    set_web_ui_enabled,
+    verify_any_api_key,
+)
 from .admin.routes import (
     configured_api_key,
     configured_custom_theme,
