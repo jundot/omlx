@@ -52,7 +52,7 @@ The first oQe run of a model collects the imatrix and saves it in `.oqe_imatrix`
 
 oQh is a variant of oQe for the Qwen3.5, Qwen3.6 and Qwen3.8 dense and MoE models, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash and ERNIE 5.5 Flash. It gives the same file size as oQe at the same level with lower error. In Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash and ERNIE 5.5 Flash only the routed experts change; the other layers keep their current format and their fast kernels. DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only. Experts that the oQe plan keeps in their original FP4 format stay in that format in oQh too. Turn on **Rotated codes (oQh)** in the oQe section; the output name ends in `h`, for example `Qwen3.5-9B-oQ2.5h`.
 
-oQh is an oMLX format. It needs the oQh kernels, which `make install`, `make dev` and the app build include. mlx-lm, mlx-vlm and other MLX apps cannot load it, and Splash, A8 prefill, ANE prefill and MoE expert offload do not run it. The Prefill Accelerator runs oQh models on Mac helpers and on CUDA helpers that list the model's family as oQh capable (Qwen3.5 / 3.6 / 3.8 dense, Qwen3.8 Flash-Next, GLM-5.3 and DeepSeek V4.1). In a cluster, GLM-5.3 and DeepSeek V4.1 oQh models run tensor parallel on up to two nodes; other oQh models do not run tensor parallel.
+oQh is an oMLX format. It needs the oQh kernels, which `make install`, `make dev` and the app build include. mlx-lm, mlx-vlm and other MLX apps cannot load it, and Splash, A8 prefill and ANE prefill do not run it. The Prefill Accelerator runs oQh models on Mac helpers and on CUDA helpers that list the model's family as oQh capable (Qwen3.5 / 3.6 / 3.8 dense, Qwen3.8 Flash-Next, GLM-5.3 and DeepSeek V4.1). In a cluster, GLM-5.3 and DeepSeek V4.1 oQh models run tensor parallel on up to two nodes; other oQh models do not run tensor parallel. MoE expert offload streams the oQh routed experts of DeepSeek V4.1: it reads each projection's row scales and the shared rotation signs from the checkpoint and runs the same kernels as a resident model.
 
 How it differs from oQe:
 
@@ -119,6 +119,10 @@ Sample selection uses a fixed seed, so repeated runs on the same model see the s
 | Reuse imatrix cache, Imatrix cache path | Control where the imatrix is stored and whether a compatible one is reused |
 | Calibration samples, Sequence length | How much text oQe runs for the imatrix |
 | Strict imatrix coverage | Stops with an error when a tensor has no imatrix entry, instead of quantizing that tensor with standard oQ |
+
+Qwen3.8-Flash-Next text-only exports use the mlx-vlm engine to serve text requests. The exported model advertises text input only.
+
+Inkling 2 checkpoints with a bundled DSpark drafter show **Bundled DSpark drafter** instead of the MTP preservation toggle. The drafter is automatically preserved during quantization.
 
 ## Memory and disk
 

@@ -120,6 +120,8 @@ class TestLoginPageSkipAuth:
         original = _patch_getter(gs)
         try:
             mock_request = MagicMock()
+            mock_request.url.hostname = "127.0.0.1"
+            mock_request.headers = {}
             with patch("omlx.admin.routes.verify_session", return_value=False):
                 result = asyncio.run(webui.login_page(request=mock_request))
                 assert result.status_code == 302

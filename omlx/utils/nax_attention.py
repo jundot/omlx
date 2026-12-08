@@ -978,7 +978,7 @@ def _run_edges(
             output_dtypes=[q.dtype, mx.float32],
         )
         if has_band and not last and (i + 1) % _BANDED_EVAL_PASSES == 0:
-            mx.eval(state)
+            mx.async_eval(state)
     # [B, qL, H, DV] rows viewed as [B, H, qL, DV], like MLX's SDPA output.
     return out.transpose(0, 2, 1, 3)
 

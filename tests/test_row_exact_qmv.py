@@ -414,3 +414,19 @@ def test_grouped_tiles_fall_back_when_this_gpu_gets_the_unrolled_tile_wrong(monk
     for linear, observed in zip(linears, outputs):
         assert _bit_equal(observed, _serial(linear, x))
     assert list(row_exact_qmv._UNROLLED_VERDICTS.values()) == [False]
+
+
+def test_shared_row_plan_unrolls_and_falls_back_when_miscompiled(monkeypatch):
+    n_shared = 8 * row_exact_qmv._SHARED_ROWS_MIN_TILES
+    linear = _linear(2048, n_shared, 6, 64, seed=11)
+    x = mx.random.normal((1, 4, 2048)).astype(mx.bfloat16)
+    expected = _serial(linear, x)
+    assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), expected)
+    assert list(row_exact_qmv._UNROLLED_VERDICTS.values()) == [True]
+
+    row_exact_qmv._UNROLLED_VERDICTS.clear()
+    linear2 = _linear(2048, n_shared, 6, 64, seed=12)
+    expected2 = _serial(linear2, x)
+    monkeypatch.setattr(row_exact_qmv, "_kernel", _miscompiled(row_exact_qmv._kernel))
+    assert _bit_equal(row_exact_qmv.quantized_linear(linear2, x), expected2)
+    assert list(row_exact_qmv._UNROLLED_VERDICTS.values()) == [False]

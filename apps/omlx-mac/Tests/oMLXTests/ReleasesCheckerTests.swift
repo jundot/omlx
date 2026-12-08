@@ -56,6 +56,14 @@ final class ReleasesCheckerTests: XCTestCase {
         XCTAssertEqual(selected?.tagName, "v0.4.1.dev1")
     }
 
+    func testEffectiveChannelFollowsInstalledBuild() {
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.stable, currentVersion: "0.4.0"), .stable)
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.stable, currentVersion: "0.4.0rc1"), .releaseCandidate)
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.stable, currentVersion: "0.4.1.dev1"), .dev)
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.releaseCandidate, currentVersion: "0.4.1.dev1"), .dev)
+        XCTAssertEqual(ReleasesChecker.effectiveChannel(.dev, currentVersion: "0.4.0"), .dev)
+    }
+
     func testFindMatchingDMGSupportsMacOSRangeAssets() {
         let sequoia = "oMLX-0.4.4-macos15-sequoia.dmg"
         let tahoeAndNext = "oMLX-0.4.4-macos26-27.dmg"

@@ -1223,7 +1223,7 @@ private struct AdvancedPage: View {
         // server excludes them from profiles) and save on commit. The other
         // rows are profile fields that auto-save after a short pause.
         ListGroup {
-            if showsLLMRows, let engines = vm.model?.externalEngines, !engines.isEmpty {
+            if !vm.isDiffusionModel, let engines = vm.model?.externalEngines, !engines.isEmpty {
                 ExternalEngineRow(vm: vm, client: client, engines: engines)
             }
             // Security-sensitive row — flagged red to match the HTML
@@ -1908,8 +1908,19 @@ private struct ExternalEngineRow: View {
         if let selected, !selected.compatible, let reason = selected.reason, !reason.isEmpty {
             return reason
         }
-        if usableEngine == nil, let reason = engines.first?.reason, !reason.isEmpty {
-            return reason
+        if usableEngine == nil {
+            let reasons = engines.compactMap { engine in
+                engine.reason.flatMap { $0.isEmpty ? nil : engines.count > 1 ? "\(engine.label): \($0)" : $0 }
+            }
+            if !reasons.isEmpty { return reasons.joined(separator: " ") }
+        }
+        if let selected, let note = selected.note, !note.isEmpty {
+            return note
+        }
+        if (selected?.id ?? engines.first?.id) == "transformers" {
+            return String(localized: "settings.advanced.external_engine.transformers",
+                          defaultValue: "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first.",
+                          comment: "Sublabel for the engine toggle when the Transformers engine is picked or is the only engine")
         }
         if isGGUF {
             return String(localized: "settings.advanced.external_engine.gguf",
@@ -1917,7 +1928,7 @@ private struct ExternalEngineRow: View {
                           comment: "Sublabel for the external engine toggle of a GGUF model")
         }
         return String(localized: "settings.advanced.external_engine.sub",
-                      defaultValue: "Serve this model with another inference engine in its own process instead of oMLX's MLX engines.",
+                      defaultValue: "Serve this model with another inference engine instead of oMLX's MLX engines.",
                       comment: "Sublabel for the external engine toggle")
     }
 
@@ -2386,8 +2397,6 @@ private struct AccelerationSection: View {
                 }
             }
 
-            // Family-specific kernels. CED prefill and extended fused decode
-            // are per-model choices outside profiles, so they save on commit.
             if vm.isDeepseekV41 {
                 Row(label: String(localized: "settings.acceleration.ced_prefill.label",
                                   defaultValue: "CED Prefill Acceleration (DeepSeek V4.1)",
@@ -2395,22 +2404,9 @@ private struct AccelerationSection: View {
                     sublabel: String(localized: "settings.acceleration.ced_prefill.sub",
                                      defaultValue: "Improves prefill speed by approximately 74–79% in tested configurations. Uses the model’s Causal Encoder–Decoder architecture to reduce decoder prefill computation.",
                                      comment: "Sublabel for the DeepSeek V4.1 CED prefill toggle"),
-                    isLast: !vm.isQwen4Exp && !vm.showsA8Prefill) {
+                    isLast: !vm.showsA8Prefill) {
                     RowSwitch(isOn: vm.bind($vm.deepseekV41CedPrefillEnabled, save: {
                         Task { await vm.save(.deepseekV41CedPrefill, client: client) }
-                    }))
-                }
-            }
-            if vm.isQwen4Exp {
-                Row(label: String(localized: "settings.acceleration.qwen4_wide_decode.label",
-                                  defaultValue: "Qwen4 Extended Fused Decode",
-                                  comment: "Row label for the Qwen4 extended fused decode toggle"),
-                    sublabel: String(localized: "settings.acceleration.qwen4_wide_decode.sub",
-                                     defaultValue: "Speeds up decode on Qwen4 oQ8e and other GDN layouts, such as some older oQ downloads and community models (up to 1.5 GiB more memory). No effect on current oQ2.5e to oQ6e or fp16 builds, and little effect with Lightning MTP on.",
-                                     comment: "Sublabel for the Qwen4 extended fused decode toggle"),
-                    isLast: !vm.showsA8Prefill) {
-                    RowSwitch(isOn: vm.bind($vm.qwen4GdnDecodeWideProj, save: {
-                        Task { await vm.save(.qwen4GdnDecodeWideProj, client: client) }
                     }))
                 }
             }
@@ -2447,7 +2443,7 @@ private struct AccelerationSection: View {
     }
 
     private var hasFamilyRows: Bool {
-        vm.isDeepseekV41 || vm.isQwen4Exp || vm.showsA8Prefill
+        vm.isDeepseekV41 || vm.showsA8Prefill
     }
 
     private var a8PrefillSublabel: String {

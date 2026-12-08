@@ -15,7 +15,11 @@ import omlx.admin.auth as admin_auth
 import omlx.admin.routes as admin_routes
 
 
-_LOOPBACK_REQUEST = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+_LOOPBACK_REQUEST = SimpleNamespace(
+    client=SimpleNamespace(host="127.0.0.1"),
+    url=SimpleNamespace(hostname="127.0.0.1"),
+    headers={},
+)
 
 
 def _mock_global_settings(api_key=None):
@@ -174,6 +178,8 @@ class TestSkipAdminAuth:
         admin_auth._get_global_settings = lambda: gs
         try:
             mock_request = MagicMock()
+            mock_request.url.hostname = "127.0.0.1"
+            mock_request.headers = {}
             mock_request.cookies.get.return_value = None  # No session cookie
             result = asyncio.run(admin_auth.require_admin(mock_request))
             assert result is True
@@ -392,6 +398,10 @@ class TestCheckUpdate:
         admin_routes._UPDATE_PREFS_PATH = Path(
             "/tmp/omlx-test-missing-update-prefs.json"
         )
+
+    @pytest.fixture(autouse=True)
+    def _stable_install(self, monkeypatch):
+        monkeypatch.setattr(admin_routes, "_omlx_version", "0.4.0")
 
     @pytest.mark.asyncio
     async def test_prerelease_not_shown(self):

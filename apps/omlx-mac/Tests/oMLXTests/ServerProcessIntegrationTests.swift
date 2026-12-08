@@ -245,6 +245,42 @@ final class ServerProcessIntegrationTests: XCTestCase {
         }
     }
 
+    func testAdoptExternalServerAndStopKillsIt() async throws {
+        let runtime = try PythonRuntime.resolve()
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let port = Self.findFreePort()
+
+        let external = ServerProcess(runtime: runtime, port: port, basePath: base)
+        addTeardownBlock { @MainActor in await external.stop(timeout: 2) }
+        try external.start()
+        try await waitForPort(port)
+        let externalPID = try XCTUnwrap(external.pid)
+
+        let controller = ServerProcess(runtime: runtime, port: port, basePath: base)
+        guard case .portConflict(let conflict) = try controller.start() else {
+            return XCTFail("Expected .portConflict when starting against an occupied port.")
+        }
+        XCTAssertTrue(conflict.isOMLX, "dev_server.py answers /health with the oMLX body and should be detected as oMLX.")
+        XCTAssertEqual(conflict.pid, externalPID)
+
+        XCTAssertTrue(controller.adoptExternal(conflict))
+        if case .running(let pid) = controller.state {
+            XCTAssertEqual(pid, externalPID)
+        } else {
+            XCTFail("adoptExternal should transition to .running; state=\(controller.state)")
+        }
+        XCTAssertEqual(controller.pid, externalPID, "pid should surface the adopted pid, not an owned Process.")
+
+        await controller.stop(timeout: 5)
+        if case .stopped = controller.state {} else {
+            XCTFail("controller didn't transition to .stopped after stop(); state=\(controller.state)")
+        }
+        XCTAssertFalse(Self.isPortInUse(port: port),
+                       "stop() on the adopting instance must kill the external pid via killExternal, not no-op.")
+    }
+
     func testOfflinePortApplyDoesNotNeedHTTPOrStartServer() async throws {
         try await checkOfflinePortApply(occupied: false)
     }
@@ -369,18 +405,105 @@ final class ServerProcessIntegrationTests: XCTestCase {
     }
 }
 
+final class ServerLogRotationTests: XCTestCase {
+    private var dir: URL!
+    private var logURL: URL { dir.appendingPathComponent("server.log") }
+
+    override func setUpWithError() throws {
+        dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-rotate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func archiveNames() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            .filter { $0.hasPrefix("server.log.") }
+            .sorted()
+    }
+
+    func testNonEmptyLogIsArchivedAndLogPathFreedForFreshLog() throws {
+        try "crash output".write(to: logURL, atomically: true, encoding: .utf8)
+
+        ServerLogRotation.rotateIfNeeded(at: logURL)
+
+        let archives = try archiveNames()
+        XCTAssertEqual(archives.count, 1)
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent(archives[0]), encoding: .utf8),
+            "crash output"
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path),
+                       "server.log must be free for doStart() to recreate.")
+    }
+
+    func testEmptyLogIsNotArchived() throws {
+        try Data().write(to: logURL)
+
+        ServerLogRotation.rotateIfNeeded(at: logURL)
+
+        XCTAssertEqual(try archiveNames(), [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logURL.path))
+    }
+
+    func testTrimDeletesOnlyTimestampedArchivesAndSparesDecoys() throws {
+        for day in 1...9 {
+            try "old".write(
+                to: dir.appendingPathComponent(String(format: "server.log.2026-01-%02d-000000", day)),
+                atomically: true, encoding: .utf8
+            )
+        }
+        let decoys = ["server.log.2025-pre-upgrade", "server.log.old", "server.log.2026-12-6-143015.log"]
+        for decoy in decoys {
+            try "user data".write(to: dir.appendingPathComponent(decoy), atomically: true, encoding: .utf8)
+        }
+        try "fresh crash".write(to: logURL, atomically: true, encoding: .utf8)
+
+        ServerLogRotation.rotateIfNeeded(at: logURL)
+
+        let decoyPaths = decoys.map { dir.appendingPathComponent($0).path }
+        XCTAssertEqual(try archiveNames().count, ServerLogRotation.archiveLimit + decoys.count)
+        for deleted in ["server.log.2026-01-01-000000", "server.log.2026-01-02-000000", "server.log.2026-01-03-000000"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(deleted).path),
+                           "\(deleted) is the oldest archive and must be trimmed.")
+        }
+        for path in decoyPaths {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "Decoys that are not `server.log.<timestamp>` must never be deleted.")
+        }
+    }
+}
+
 @MainActor
 final class StartupNoticeTests: XCTestCase {
-    func testNoticeUpdatesEndpointAndIsConsumedOnce() throws {
+    func testNoticeTakesTheSavedEndpointAndIsConsumedOnce() throws {
         let runtime = PythonRuntime(
             executable: URL(fileURLWithPath: "/usr/bin/python3"),
             homebrewPaths: [], pythonPath: [], pythonHome: nil, isBundled: false
         )
-        let server = ServerProcess(runtime: runtime, bindAddress: "192.168.1.10", port: 18150)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("omlx-notice-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let settings = base.appendingPathComponent("settings.json")
+        let server = ServerProcess(
+            runtime: runtime, bindAddress: "192.168.1.10", port: 18150, basePath: base
+        )
         let services = AppServices(server: server)
-        let url = server.prepareStartupNotice()
-        defer { try? FileManager.default.removeItem(at: url) }
+
+        try #"{"server": {"host": "192.168.1.10"}}"#.write(to: settings, atomically: true, encoding: .utf8)
+        var url = server.prepareStartupNotice()
         XCTAssertNil(server.consumeStartupNotice())
+        try "oMLX could not start with transformers 9.0".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(server.consumeStartupNotice(), "oMLX could not start with transformers 9.0")
+        XCTAssertEqual(server.bindAddress, "192.168.1.10")
+
+        try #"{"server": {"host": "127.0.0.1"}}"#.write(to: settings, atomically: true, encoding: .utf8)
+        url = server.prepareStartupNotice()
+        defer { try? FileManager.default.removeItem(at: url) }
         try "Server access is now limited to this Mac".write(to: url, atomically: true, encoding: .utf8)
         XCTAssertEqual(server.consumeStartupNotice(), "Server access is now limited to this Mac")
         XCTAssertEqual(server.bindAddress, "127.0.0.1")

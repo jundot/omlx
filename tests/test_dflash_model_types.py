@@ -10,8 +10,11 @@ from omlx.utils.model_loading import dflash_batched_supported, dflash_compatibil
     ("model_type", "engine_type"),
     [
         ("qwen3_5_moe", "vlm"),
+        ("qwen4_moe", "vlm"),
         ("minicpmv4_7", "vlm"),
         ("qwen3_moe", "batched"),
+        ("inkling2", "vlm"),
+        ("inkling2_loop", "vlm"),
     ],
 )
 def test_supported_targets(model_type, engine_type):
@@ -27,7 +30,7 @@ def test_minicpm_v47_is_a_vlm_target_only():
 
 @pytest.mark.parametrize(
     ("model_type", "engine_type"),
-    [("llama", "vlm"), (None, "vlm"), ("minicpmv4_7", None)],
+    [("qwen4_exp", "vlm"), ("qwen4_moe", "batched"), ("llama", "vlm"), (None, "vlm"), ("minicpmv4_7", None)],
 )
 def test_unsupported_targets_report_their_model_type(model_type, engine_type):
     supported, reason = dflash_compatibility(model_type, engine_type)

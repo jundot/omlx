@@ -1,6 +1,7 @@
 """Affine4 numerics, native dispatch, and packed cache lifecycle."""
 
 import functools
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -19,6 +20,7 @@ from omlx.affine4 import (
     BatchAffine8KVCache,
 )
 from omlx.patches import turboquant_attention
+from omlx.scheduler import Scheduler
 
 
 def random(shape, dtype=mx.float16, seed=0):
@@ -807,3 +809,24 @@ def test_trim_rows_keeps_each_row_through_filter_and_extend():
     batch.extend(Affine8KVCache.merge([joiner]))
     assert batch._row_ends is None
     assert same(0, references[2]) and same(1, references[0]) and same(2, joiner)
+
+
+@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
+    monkeypatch.setattr(Scheduler, "_prefill_peak_target", lambda self: 0)
+    scheduler = SimpleNamespace(_stream=mx.default_stream(mx.default_device()))
+    cache, ref = cache_class(), cache_class()
+    first = random((1, 2, 3, 128), seed=1), random((1, 2, 3, 128), seed=2)
+    cache.update_and_fetch(*first)
+    ref.update_and_fetch(*first)
+    assert Scheduler._reserve_prefill_capacity(scheduler, [cache], 16384) == 1
+    keys = cache.keys
+    for i, start in enumerate([*range(3, 16384, 2048), 16384]):
+        n = 1 if start == 16384 else min(2048, 16384 - start)
+        chunk = random((1, 2, n, 128), seed=10 + i), random((1, 2, n, 128), seed=50 + i)
+        cache.update_and_fetch(*chunk)
+        ref.update_and_fetch(*chunk)
+    assert cache.keys is keys
+    for got, want in zip(cache.state, ref.state):
+        for a, b in zip(got, want):
+            assert mx.array_equal(a, b)

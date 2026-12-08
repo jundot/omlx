@@ -1265,13 +1265,16 @@ def _filled_caches():
     return keys, kv, inner, rotating, pool, [kv, CacheList(inner, pool), rotating]
 
 
-def _reserve_ctx(*, current=0, cap=0, floor_transient=0, headroom=1.0, busy=False):
+def _reserve_ctx(
+    *, current=0, pool=0, cap=0, floor_transient=0, headroom=1.0, busy=False
+):
     mx = sched_mod.mx
     charged = []
     return SimpleNamespace(
         charged=charged,
         running={"other": object()} if busy else {},
         _stream=mx.default_stream(mx.default_device()),
+        _last_mlx_cache_memory_bytes=pool,
         _memory_hard_limit_bytes=cap,
         _prefill_headroom_safety=headroom,
         _PREFILL_HEADROOM_SAFETY=Scheduler._PREFILL_HEADROOM_SAFETY,
@@ -1307,6 +1310,44 @@ def test_prefill_reserve_sizes_growing_caches_once():
     assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 0
 
 
+def test_prefill_reserve_adds_decode_headroom_for_long_prompts():
+    mx = sched_mod.mx
+    keys, kv, inner, rotating, pool, caches = _filled_caches()
+    ns = _reserve_ctx()
+
+    with patch.object(sched_mod, "_sync_and_clear_cache"):
+        assert Scheduler._reserve_prefill_capacity(ns, caches, 290_000) == 3
+    for c in (kv, inner):
+        assert c.keys.shape[2] == c.values.shape[2] == 290_048 + 4352
+        assert c.offset == 3
+        assert bool(mx.array_equal(c.keys[..., :3, :], keys))
+    assert pool._pool_buf.shape[1] == (290_000 + 4352) // 4
+    assert rotating.keys.shape[2] == 3
+    per_token = (kv.keys.nbytes + kv.values.nbytes) // kv.keys.shape[2]
+    assert sched_mod._reserved_spare_bytes([kv]) == (294_400 - 3) * per_token
+    assert sched_mod._reserved_spare_bytes([kv], 290_000) == (290_048 - 3) * per_token
+    assert Scheduler._reserve_prefill_capacity(ns, caches, 290_000) == 0
+
+
+def test_prefill_reserve_drops_decode_headroom_without_room_for_a_chunk():
+    cap = 10 * _GB
+    _, kv, _, _, _, caches = _filled_caches()
+    per_token = (kv.keys.nbytes + kv.values.nbytes) // kv.keys.shape[2]
+    exact = 2 * (290_048 - 256) * per_token
+    pool = caches[1].caches[1]
+    hook = pool.prefill_capacity_bytes(290_000)
+    spare = 2 * 4352 * per_token + pool.prefill_capacity_bytes(294_352) - hook
+
+    for room, capacity in ((1024, 290_048), (8192, 290_048 + 4352)):
+        _, kv, _, _, _, caches = _filled_caches()
+        ns = _reserve_ctx(
+            current=cap - exact - hook - spare - room, cap=cap, floor_transient=4096
+        )
+        with patch.object(sched_mod, "_sync_and_clear_cache"):
+            assert Scheduler._reserve_prefill_capacity(ns, caches, 290_000) == 3
+        assert kv.keys.shape[2] == capacity
+
+
 def test_prefill_reserve_keeps_room_for_a_floor_chunk():
     """With other requests in flight, a reserve that would starve their next
     chunk falls back to growth; a lone prompt only has to fit itself."""
@@ -1332,6 +1373,21 @@ def test_prefill_reserve_keeps_room_for_a_floor_chunk():
     ns = _reserve_ctx(current=10 * _GB - 1024**2, cap=10 * _GB, floor_transient=1024**2)
     with patch.object(sched_mod, "_sync_and_clear_cache"):
         assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
+
+
+def test_prefill_reserve_releases_a_pool_that_blocks_it():
+    _, kv, _, _, pool, caches = _filled_caches()
+    usage = [10 * _GB]
+    ns = _reserve_ctx(pool=_GB, cap=10 * _GB)
+    ns._current_usage_bytes = lambda: usage[0]
+
+    def release(stream=None):
+        usage[0] = 9 * _GB
+
+    with patch.object(sched_mod, "_sync_and_clear_cache", side_effect=release):
+        assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
+    assert kv.keys.shape[2] == 768
+    assert pool._pool_buf.shape[1] == 150
 
 
 @pytest.mark.parametrize(
@@ -1851,7 +1907,7 @@ def test_generic_prefill_loop_submits_chunks_with_fixed_reclaim_charge(
     else:
         ns._do_external_prefill(req, prompt, cache)
 
-    assert submitted == [192, 192, 192, 192, 192, 64]
+    assert submitted == [192, 192, 192, 160, 160, 128]
     assert all(layer.offset == len(prompt) - 1 for layer in cache)
     # Sized once for the whole prompt after the first chunk; step growth
     # would have ended at 1216.

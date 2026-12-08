@@ -13,6 +13,22 @@ def clamp_prefill_chunk_to_boundary(
     return max(1, min(chunk_tokens, next_boundary - cache_tokens))
 
 
+def spread_throttled_chunk(
+    throttled_tokens: int, span_tokens: int, grid_tokens: int
+) -> int:
+    """Size even chunks for a throttled span that ends at a stop.
+
+    A ``throttled_tokens`` below the span is on the ``grid_tokens`` grid, as
+    the throttle returns it. The result stays on that grid, is at most
+    ``throttled_tokens``, and covers the span in as many forwards.
+    """
+    if throttled_tokens >= span_tokens:
+        return throttled_tokens
+    span_units = -(-span_tokens // grid_tokens)
+    forwards = -(-span_units // (throttled_tokens // grid_tokens))
+    return -(-span_units // forwards) * grid_tokens
+
+
 def should_emit_prefill_boundary(
     *, total_tokens: int, block_size: int, last_emitted_tokens: int
 ) -> bool:

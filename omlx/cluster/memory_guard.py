@@ -305,7 +305,7 @@ def current_usage_bytes() -> int:
 
 
 def _gib(value: int) -> str:
-    return f"{value / 1024**3:.1f} GiB"
+    return f"{value / 1024**3:.1f} GB"
 
 
 def _holder(role: str, safety: float | None) -> str:
@@ -556,8 +556,8 @@ class LoadMemoryWatchdog:
             current=self._budget,
             message=(
                 f"{_where(self._rank, self._node_id)} reached "
-                f"{observed / 1024**3:.1f} GiB while loading, above the "
-                f"{self._budget / 1024**3:.1f} GiB it was admitted at — "
+                f"{observed / 1024**3:.1f} GB while loading, above the "
+                f"{self._budget / 1024**3:.1f} GB it was admitted at — "
                 f"stopping this rank before macOS stops the Mac. {_REMEDY}"
             ),
         )

@@ -71,6 +71,7 @@ from omlx.model_discovery import (
     _has_vision_subconfig,
     decision_kind,
 )
+from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ _OQ_DEFAULT_GROUP_SIZE = 64
 _GLM_INDEXER_Q8 = {"bits": 8, "group_size": 64, "mode": "affine"}
 _GLM_INDEXER_PROJECTIONS = ("wq_b", "wk", "weights_proj")
 _MINIMAX_INDEXER_PROJECTIONS = ("index_q_proj", "index_k_proj")
+_NEMOTRON_H_MODEL_TYPES = ("nemotron_h", "nemotron_h_puzzle")
 _HY_V4_MODEL_TYPES = ("hy_v4_vl", "hy_v4_flash")
 _HY_V4_INDEXER_PROJECTIONS = (
     ".self_attn.indexer.wq_b",
@@ -112,7 +114,7 @@ def _is_qwen4_exp_config(config: dict) -> bool:
     if not isinstance(text_config, dict):
         text_config = {}
     return any(
-        str(model_type or "").lower().startswith("qwen4_exp")
+        is_qwen4_exp_model_type(model_type)
         for model_type in (config.get("model_type"), text_config.get("model_type"))
     )
 
@@ -742,6 +744,7 @@ def _is_token_embedding_tensor(path: str) -> bool:
             ".tok_embeddings.weight",
             ".word_embeddings.weight",
             ".wte.weight",
+            "backbone.embeddings.weight",
             f"{inkling2_layout.EMBED_PATH}.weight",
         )
     )
@@ -843,6 +846,9 @@ def universal_quant_predicate(
         return False
 
     if "shared_expert_gate" in path and "gate_proj" not in path:
+        return {"bits": 8, "group_size": 64, "mode": "affine"}
+
+    if _is_qwen4_exp_config(config) and "hyper_connection" in path:
         return {"bits": 8, "group_size": 64, "mode": "affine"}
 
     # Shared experts run for every token and must keep their precision floor
@@ -1022,6 +1028,8 @@ def universal_quant_predicate(
 
 def _is_vision_tensor(name: str) -> bool:
     """Check if a tensor belongs to the vision encoder/projector."""
+    if name.startswith("mlp1."):
+        return True
     return any(
         p in name
         for p in (
@@ -4528,11 +4536,13 @@ def _is_inkling2_dir(path: str | Path) -> bool:
 
 def _source_weight_files(model_path: str | Path) -> list[Path]:
     source = Path(model_path)
-    files = sorted(
-        f
-        for f in source.glob("*.safetensors")
-        if f.name not in DECISION_SIDECAR_WEIGHTS
-    )
+    index_path = source / "model.safetensors.index.json"
+    if index_path.exists():
+        with open(index_path) as f:
+            shards = {source / name for name in json.load(f)["weight_map"].values()}
+    else:
+        shards = set(source.glob("*.safetensors"))
+    files = sorted(f for f in shards if f.name not in DECISION_SIDECAR_WEIGHTS)
     if inkling2_layout.has_bundled_draft(source) and _is_inkling2_dir(source):
         files = [f for f in files if not inkling2_layout.is_draft_file(f)]
     sidecar = source / "mtp" / "model_mtp.safetensors"
@@ -4950,7 +4960,6 @@ def _build_model_sanitizer(
     For VLM models, uses mlx-vlm's model class (preserves vision weights).
     For LLM models, uses mlx-lm's model class.
     Text-only conversion normally uses mlx-lm for MTP sanitization.
-    GLM-5.3 requires mlx-vlm even when vision weights are excluded.
 
     Returns:
         A function that takes a dict of weights and returns sanitized weights,
@@ -4984,7 +4993,11 @@ def _build_model_sanitizer(
         or model_type in VLM_NATIVE_TEXT_MODEL_TYPES
     ) and not (
         mlx_lm_text_only
-        or (text_only and model_type not in ("glm5_next", *_HY_V4_MODEL_TYPES))
+        or (
+            text_only
+            and model_type
+            not in ("glm5_next", *_HY_V4_MODEL_TYPES, *QWEN4_EXP_MODEL_TYPES)
+        )
     )
 
     # Serving normally registers oMLX's vendored Qwen4 implementation before
@@ -5373,6 +5386,7 @@ _SIDECAR_PATTERNS = (
     "tokenizer_config.json",
     "special_tokens_map.json",
     "tokenizer.model",
+    "tiktoken.model",
     "generation_config.json",
     "chat_template.json",
     "chat_template.jinja",
@@ -5387,6 +5401,7 @@ _SIDECAR_PATTERNS = (
 _MULTIMODAL_SIDECAR_PATTERNS = (
     "preprocessor_config.json",
     "processor_config.json",
+    "video_preprocessor_config.json",
 )
 
 
@@ -5446,6 +5461,10 @@ def _copy_model_sidecars(
 
     for py_file in source.glob("*.py"):
         shutil.copy(py_file, output / py_file.name)
+
+    compat = source / "tokenizer-compat"
+    if compat.is_dir():
+        _copy_sidecar_tree(compat, output / compat.name)
 
     # LFM3 speech decoding loads its codec separately from the model weights.
     if not text_only and model_type == "lfm3_omni":
@@ -6445,13 +6464,19 @@ def _source_imatrix_signature(
         # captured activations cannot be reused.
         signature["layer_walk"] = "conv_mask_v1"
     elif _is_qwen4_exp_config(config):
-        signature["layer_walk"] = "qwen4_mtp_batch_positions_v1"
+        signature["layer_walk"] = "qwen4_mtp_final_mixer_lm_head_v2"
     elif str(config.get("model_type", "")).lower() == "deepseek_v41":
         signature["layer_walk"] = "deepseek_v41_full_forward_v1"
     elif str(config.get("model_type", "")).lower() == "glm5_next":
         # GLM-5.3 needs its mHC-expanded layer walk plus the untied output-head
         # capture. Older caches completed without either and must not be reused.
         signature["layer_walk"] = "glm5_next_hc_moe_lm_head_v4"
+    elif model_type in _NEMOTRON_H_MODEL_TYPES or (
+        isinstance(config.get("llm_config"), dict)
+        and str(config["llm_config"].get("model_type", "")).lower()
+        in _NEMOTRON_H_MODEL_TYPES
+    ):
+        signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
         # parameter name, boolean and sliding-window masks, per-row position
@@ -7992,7 +8017,7 @@ def quantize_oq_streaming(
     )
 
     # --- Sanitize-plan discovery ------------------------------------------
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         # The write path may reach here without any collection having run
         # (imatrix cache hit + sensitivity override), so the vendored
         # mlx_vlm.models.qwen4_exp package may not be exposed yet. Without
@@ -8007,7 +8032,9 @@ def quantize_oq_streaming(
         preserve_mtp=preserve_mtp,
     )
     source_model_type = _stream_source_model_type(config)
-    if sanitize_fn is None and source_model_type in {"qwen4_exp", "glm5_next"}:
+    if sanitize_fn is None and (
+        is_qwen4_exp_model_type(source_model_type) or source_model_type == "glm5_next"
+    ):
         raise RuntimeError(
             f"no model sanitizer for {source_model_type}: refusing to quantize on raw "
             "checkpoint keys (the recipe's tensor rules would not match)"
@@ -8502,7 +8529,9 @@ def quantize_oq_streaming(
         try:
             from transformers import AutoTokenizer
 
-            _tok = AutoTokenizer.from_pretrained(str(source))
+            _tok = AutoTokenizer.from_pretrained(
+                str(source), trust_remote_code=trust_remote_code
+            )
             if hasattr(_tok, "eos_token_id") and _tok.eos_token_id is not None:
                 # Some models have multiple EOS tokens
                 eos_ids = getattr(_tok, "additional_special_tokens_ids", [])
@@ -8922,6 +8951,12 @@ def _find_model_layers(model):
     elif hasattr(model, "backbone") and hasattr(model.backbone, "embeddings"):
         embed_fn = model.backbone.embeddings
         layers = model.layers
+    elif (
+        getattr(getattr(model, "language_model", None), "model_type", None)
+        in _NEMOTRON_H_MODEL_TYPES
+    ):
+        embed_fn = model.language_model.backbone.embeddings
+        layers = model.language_model.layers
 
     return embed_fn, layers
 
@@ -9095,7 +9130,7 @@ def _prepare_qwen4_exp_layer_inputs(model, layers, calib_data, inputs):
         return None
     args = getattr(layer_model, "args", None)
     model_type = str(getattr(args, "model_type", "")).lower()
-    if not model_type.startswith("qwen4_exp"):
+    if not is_qwen4_exp_model_type(model_type):
         return None
 
     hc_count = _object_config_int(args, "hc_count")
@@ -9510,7 +9545,7 @@ def _is_recurrent_layer(layer) -> bool:
         return not bool(layer.is_global)
     if hasattr(layer, "is_attention_layer"):
         return not bool(layer.is_attention_layer)
-    return False
+    return getattr(layer, "block_type", None) == "M"
 
 
 # Layer or attention attributes that mark a sliding-window layer.
@@ -10114,6 +10149,8 @@ class OQImatrixCollector:
 def _collect_untied_lm_head_imatrix(core, hidden, collector, name) -> bool:
     """Capture normalized head inputs without materializing vocabulary logits."""
     norm = getattr(core, "norm", None)
+    if norm is None:
+        norm = getattr(core, "norm_f", None)
     if core is None or norm is None:
         return False
     module = collector._original_modules.get(name)
@@ -10128,6 +10165,12 @@ def _collect_untied_lm_head_imatrix(core, hidden, collector, name) -> bool:
 
 
 def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
+    text_model = getattr(model, "language_model", model)
+    if getattr(text_model, "model_type", None) in _NEMOTRON_H_MODEL_TYPES:
+        name = "language_model.lm_head" if text_model is not model else "lm_head"
+        return _collect_untied_lm_head_imatrix(
+            getattr(text_model, "backbone", None), hidden, collector, name
+        )
     model_type = str(getattr(model, "model_type", ""))
     if model_type not in ("glm5_next", "flint", *_HY_V4_MODEL_TYPES):
         return False
@@ -10139,6 +10182,18 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
     return _collect_untied_lm_head_imatrix(
         core, hidden, collector, "language_model.lm_head"
     )
+
+
+def _collect_qwen4_exp_lm_head_imatrix(model, hidden, collector) -> bool:
+    core = model.language_model.model
+    mixer = core.hyper_connection_mixer
+    name = "language_model.lm_head"
+    head = collector._original_modules.get(name)
+    mixed = mixer._forward(hidden)
+    if head is None:
+        return False
+    collector.collect_dense(name, head, mixed)
+    return name in collector.entries
 
 
 def _collect_inkling2_lm_head_imatrix(model, hidden, state, collector) -> bool:
@@ -10453,6 +10508,8 @@ def _collect_imatrix_from_model(
                     mx.clear_cache()
 
                 _collect_language_model_lm_head_imatrix(model, inputs, collector)
+                if _is_qwen4_exp_config(config):
+                    _collect_qwen4_exp_lm_head_imatrix(model, inputs, collector)
                 _collect_k2_horizon_lm_head_imatrix(model, inputs, collector)
                 _collect_inkling2_lm_head_imatrix(
                     model, inputs, position_ids, collector
@@ -10628,7 +10685,8 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "qwen4_exp", "glm5_next", "muse_spark", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint"}
+    | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
 )
@@ -10664,7 +10722,7 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         from omlx.patches.hy_v4.language import DecoderLayer
 
         return ModelConfig.from_dict(config).text_config, DecoderLayer
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         from mlx_vlm.models.qwen4_exp.config import TextConfig
         from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
 
@@ -10785,7 +10843,7 @@ def _iter_streamed_layer_blocks(
     the block; the generator drops its own reference before popping the
     next layer so at most one layer's weights are ever resident here.
     """
-    is_qwen4_exp = _stream_source_model_type(config) == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(_stream_source_model_type(config))
     args, layer_cls = _streamed_text_args(
         source, config, trust_remote_code=trust_remote_code
     )
@@ -11100,7 +11158,7 @@ def _streamed_sensitivity_state(
             "position_ids": {"kind": _GLM5_NEXT_LAYER_STATE_KIND},
             "scores": {},
         }
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         inputs, layer_masks, position_ids = _streamed_qwen4_exp_state(
             config, calib_data, inputs
         )
@@ -11238,6 +11296,92 @@ def _streamed_hy_v4_hc_head(plan, config: dict):
     head.eval()
     mx.eval(head.parameters())
     return head
+
+
+_QWEN4_EXP_FINAL_MIXER_PREFIX = (
+    "language_model.model.hyper_connection_mixer."
+)
+
+
+def _streamed_qwen4_exp_final_modules(
+    source, config, *, materialize_head: bool = True
+):
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
+
+    plan = _streamed_source_plan(source, config)
+    head_key = "language_model.lm_head.weight"
+    keys = [key for key in plan if key.startswith(_QWEN4_EXP_FINAL_MIXER_PREFIX)]
+    if not keys or head_key not in plan:
+        return None
+    mixer = Qwen4ExpGatedResidual(
+        TextConfig.from_dict(config.get("text_config") or config), use_combine=False
+    )
+    mixer.load_weights(
+        [
+            (key[len(_QWEN4_EXP_FINAL_MIXER_PREFIX) :], plan.pop(key))
+            for key in keys
+        ],
+        strict=True,
+    )
+    if materialize_head:
+        head_weight = plan.pop(head_key)
+        head = nn.Linear(head_weight.shape[-1], head_weight.shape[0], bias=False)
+        head.weight = head_weight
+    else:
+        head = nn.Linear(mixer.hidden_size, 1, bias=False)
+    mixer.eval()
+    head.eval()
+    mx.eval(mixer.parameters())
+    if materialize_head:
+        mx.eval(head.parameters())
+    return mixer, head
+
+
+def _collect_streamed_qwen4_exp_final(source, config, collector, working) -> int:
+    built = _streamed_qwen4_exp_final_modules(
+        source, config, materialize_head=False
+    )
+    if built is None:
+        return 0
+    mixer, head = built
+    before = len(collector.entries)
+    collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
+    try:
+        for hidden in working:
+            mixed = mixer._forward(hidden)
+            collector.collect_dense("language_model.lm_head", head, mixed)
+    finally:
+        collector.restore(mixer)
+    del mixer, head, built
+    mx.clear_cache()
+    return 1 if len(collector.entries) > before else 0
+
+
+def _refine_streamed_qwen4_exp_final(source, config, working, writer, stats) -> None:
+    built = _streamed_qwen4_exp_final_modules(source, config)
+    if built is None:
+        return
+    _refine_qwen4_exp_final(*built, working, writer, stats)
+    del built
+    mx.clear_cache()
+
+
+def _refine_qwen4_exp_final(mixer, head, hidden_states, writer, stats) -> None:
+    collector = _OQGramCollector()
+    collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
+    modules = dict(collector._prefixed_modules)
+    try:
+        for hidden in hidden_states:
+            collector.begin_forward()
+            mixed = mixer._forward(hidden)
+            if head is not None:
+                collector.collect_dense("language_model.lm_head", head, mixed)
+        if head is not None:
+            modules["language_model.lm_head"] = head
+        _refine_captured(collector, modules, writer, stats)
+    finally:
+        collector.restore(mixer)
 
 
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
@@ -11423,7 +11567,8 @@ def _collect_imatrix_streaming(
     collect_mtp = (
         require_mtp_entries
         and (
-            _stream_source_model_type(config) in ("qwen4_exp", "glm5_next")
+            is_qwen4_exp_model_type(_stream_source_model_type(config))
+            or _stream_source_model_type(config) == "glm5_next"
             or _is_qwen3_5_stream(config)
         )
         and _has_mtp_heads(config)
@@ -11461,7 +11606,7 @@ def _collect_imatrix_streaming(
     # per-family masks. Each round re-sources it and embeds only its own rows,
     # so one round of layer-0 inputs is resident, not the whole adaptive draw.
     calib_data = calib_data[:max_samples]
-    is_qwen4_exp = _stream_source_model_type(config) == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(_stream_source_model_type(config))
     if is_qwen4_exp:
         # Must precede stage 0: the sanitize-plan discovery inside
         # _streamed_embed_weight needs mlx_vlm.models.qwen4_exp resolvable.
@@ -11710,10 +11855,20 @@ def _collect_imatrix_streaming(
                 },
             )
 
-        if is_glm5_next or is_hy_v4 or _stream_source_model_type(config) == "flint":
-            head_entries = _collect_streamed_untied_lm_head(
-                source, config, collector, working
-            )
+        if (
+            is_qwen4_exp
+            or is_glm5_next
+            or is_hy_v4
+            or _stream_source_model_type(config) == "flint"
+        ):
+            if is_qwen4_exp:
+                head_entries = _collect_streamed_qwen4_exp_final(
+                    source, config, collector, working
+                )
+            else:
+                head_entries = _collect_streamed_untied_lm_head(
+                    source, config, collector, working
+                )
             if round_index == 0:
                 installed += head_entries
 
@@ -12209,8 +12364,9 @@ def _refine_expert_grams(output, weight_map, quantization, names, grams, progres
 
 
 def _refine_head(model, layers, hidden_states, writer, stats) -> None:
-    """Refine an untied lm_head applied right after the text model's final norm."""
-    norm = getattr(_find_layer_model(model, layers), "norm", None)
+    """Refine an untied head and any Qwen4 mixer applied before it."""
+    core = _find_layer_model(model, layers)
+    mixer = getattr(core, "hyper_connection_mixer", None)
     heads = [
         (path, module)
         for path, module in model.named_modules()
@@ -12218,11 +12374,18 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
         and "mtp" not in path
         and writer.spec(path) is not None
     ]
-    if norm is None or len(heads) != 1:
+    if len(heads) > 1 or (mixer is None and len(heads) != 1):
         return
-    name, module = heads[0]
-    weight = getattr(module, "weight", None)
-    if weight is None or weight.ndim != 2:
+    name, module = heads[0] if heads else (None, None)
+    if module is not None:
+        weight = getattr(module, "weight", None)
+        if weight is None or weight.ndim != 2:
+            return
+    if mixer is not None:
+        _refine_qwen4_exp_final(mixer, module, hidden_states, writer, stats)
+        return
+    norm = getattr(core, "norm", None)
+    if norm is None:
         return
     collector = _OQGramCollector()
     for hidden in hidden_states:
@@ -12319,14 +12482,19 @@ def _refine_oqe_resident(
         progress(layer_idx + 1, len(layers))
 
     # Dict states and hyper-connection streams build the head input differently.
-    plain = not any(isinstance(s[2], dict) or s[0].ndim != 3 for s in slots)
+    qwen4_exp = _is_qwen4_exp_config(config)
+    plain = all(s[0].ndim == 3 for s in slots) and (
+        qwen4_exp or not any(isinstance(s[2], dict) for s in slots)
+    )
     if plain and stats["skipped_layers"] == 0:
         _refine_head(model, layers, [s[0] for s in slots], writer, stats)
     del model, tokenizer
 
 
 def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, progress):
-    tokenizer = load_mlx_lm_tokenizer(Path(source))
+    tokenizer = load_mlx_lm_tokenizer(
+        Path(source), {"trust_remote_code": trust_remote_code}
+    )
     calib = _load_calibration_data(
         tokenizer,
         dataset=_OQE_REFINE_CALIB_DATASET,
@@ -12337,7 +12505,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         logger.warning("oQe refine: no calibration data, skipped")
         return
     model_type = _stream_source_model_type(config)
-    is_qwen4_exp = model_type == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(model_type)
     is_glm5_next = model_type == "glm5_next"
     if is_qwen4_exp:
         _qwen4_exp_apply_compat_patch()
@@ -12433,6 +12601,9 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         )
         del block
         progress(layer_idx + 1, total_layers)
+
+    if is_qwen4_exp and stats["skipped_layers"] == 0:
+        _refine_streamed_qwen4_exp_final(source, config, working, writer, stats)
 
 
 def _refine_oqe_output(
@@ -12716,7 +12887,9 @@ def _load_calibration_model(model_path: str, config: dict, *, trust_remote_code=
             )
             from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             from omlx.utils.model_loading import lm_load_compat as lm_load
 
@@ -12914,7 +13087,11 @@ def _load_or_collect_imatrix(
         # indirection below does not apply: it calibrates the real weights.
         from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-        tokenizer = load_tokenizer(Path(model_path))
+        if is_qwen4_exp_model_type(_stream_source_model_type(config)):
+            _qwen4_exp_apply_compat_patch()
+        tokenizer = load_tokenizer(
+            Path(model_path), {"trust_remote_code": trust_remote_code}
+        )
         entries, collection_metadata = _collect_imatrix_streaming(
             model_path,
             tokenizer,
@@ -13172,7 +13349,9 @@ def _measure_sensitivity(
             )
             from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             from omlx.utils.model_loading import lm_load_compat as lm_load
 
@@ -13231,9 +13410,9 @@ def _measure_sensitivity_streaming(
     source = Path(model_path)
     from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-    tokenizer = load_tokenizer(source)
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         _qwen4_exp_apply_compat_patch()
+    tokenizer = load_tokenizer(source, {"trust_remote_code": trust_remote_code})
     embed_weight = _streamed_embed_weight(source, config)
     state = _streamed_sensitivity_state(
         tokenizer,
@@ -13655,7 +13834,9 @@ def _measure_sensitivity_from_quantized_model(
                 # Match the imatrix and non-proxy sensitivity load paths.
                 strict=False,
             )
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             # Mirror the main quantize path's MTP patch sequence so an
             # MTP-bearing quantized proxy (e.g. a Qwen3.5 LLM oQ output with

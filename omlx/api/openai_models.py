@@ -518,6 +518,7 @@ class ChatCompletionResponse(BaseModel):
     model: str
     choices: List[ChatCompletionChoice]
     usage: Usage = Field(default_factory=Usage)
+    serving_model_id: Optional[str] = None
 
 
 # =============================================================================
@@ -557,6 +558,8 @@ class CompletionRequest(BaseModel):
     # Cap reasoning/thinking tokens (parity with /v1/chat/completions)
     thinking_budget: Optional[int] = Field(default=None, ge=0)
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
+    logprobs: Optional[int] = None
+    echo: Optional[bool] = None
 
     @field_validator("stop", mode="before")
     @classmethod

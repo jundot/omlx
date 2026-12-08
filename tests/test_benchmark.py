@@ -7,6 +7,7 @@ import heapq
 import json
 import logging
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -788,7 +789,7 @@ class _FakeBenchEnginePool:
 
 
 class TestBenchmarkEngineSelection:
-    async def _run(self, *, settings=None, force_lm_engine=False):
+    async def _run(self, *, settings=None, force_lm_engine=False, engine=None):
         run = BenchmarkRun(
             bench_id="bench-test",
             request=BenchmarkRequest(
@@ -798,7 +799,7 @@ class TestBenchmarkEngineSelection:
                 force_lm_engine=force_lm_engine,
             ),
         )
-        pool = _FakeBenchEnginePool(settings)
+        pool = _FakeBenchEnginePool(settings, engine)
         with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
             await run_benchmark(run, pool)
         return run, pool
@@ -809,8 +810,10 @@ class TestBenchmarkEngineSelection:
             vlm_mtp_enabled=True,
             vlm_mtp_draft_model="draft-model",
         )
+        engine = _FakeBenchEngine()
+        engine.vlm_mtp_drafter = SimpleNamespace(source_path="/models/draft-model")
 
-        run, pool = await self._run(settings=settings)
+        run, pool = await self._run(settings=settings, engine=engine)
 
         assert pool.force_lm_values == [False]
         assert run.experimental_features == ["vlm_mtp"]
@@ -827,6 +830,41 @@ class TestBenchmarkEngineSelection:
         assert run.status == "completed"
 
     @pytest.mark.asyncio
+    async def test_auto_uses_vlm_engine_for_dflash(self):
+        settings = SimpleNamespace(dflash_enabled=True, dflash_draft_model="draft")
+        engine = _FakeBenchEngine()
+        engine.dflash_drafter = SimpleNamespace(source_path="/models/draft/")
+
+        run, pool = await self._run(settings=settings, engine=engine)
+
+        assert pool.force_lm_values == [False]
+        assert run.experimental_features == ["dflash"]
+        features = next(e for e in run.events if e["type"] == "features")
+        assert features["drafter"] == "draft"
+        assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_dflash_drafter_is_released_during_unload(self):
+        class Drafter:
+            source_path = "/models/draft/"
+
+        engine = _FakeBenchEngine()
+        engine.dflash_drafter = Drafter()
+        drafter_ref = weakref.ref(engine.dflash_drafter)
+        retained = []
+
+        async def unload(pool, model_id):
+            pool._engine.dflash_drafter = None
+            retained.append(drafter_ref() is not None)
+
+        settings = SimpleNamespace(dflash_enabled=True, dflash_draft_model="draft")
+        with patch.object(_FakeBenchEnginePool, "_unload_engine", unload):
+            run, _ = await self._run(settings=settings, engine=engine)
+
+        assert run.status == "completed"
+        assert retained == [False]
+
+    @pytest.mark.asyncio
     async def test_force_lm_engine_overrides_vlm_mtp_auto(self):
         settings = SimpleNamespace(
             vlm_mtp_enabled=True,
@@ -836,7 +874,9 @@ class TestBenchmarkEngineSelection:
         run, pool = await self._run(settings=settings, force_lm_engine=True)
 
         assert pool.force_lm_values == [True]
-        assert run.experimental_features == ["vlm_mtp"]
+        assert run.experimental_features == []
+        features = next(e for e in run.events if e["type"] == "features")
+        assert features["unattached"] == ["VLM MTP"]
         assert run.status == "completed"
 
     @pytest.mark.asyncio
@@ -859,7 +899,7 @@ class TestBenchmarkEngineSelection:
         run, pool = await self._run(settings=settings)
 
         assert pool.force_lm_values == [True]
-        assert run.experimental_features == ["vlm_mtp"]
+        assert run.experimental_features == []
         assert run.status == "completed"
 
     @pytest.mark.asyncio
@@ -1885,16 +1925,15 @@ class TestSanitizeUploadError:
 
         resp = self._resp(
             status=403,
-            headers={"cf-mitigated": "challenge"},
+            headers={"cf-mitigated": "challenge", "cf-ray": "a6669f9b6ec0adf8-EWR"},
             text=_CF_INTERSTITIAL,
         )
-        msg = _sanitize_upload_error(resp)
-        assert "Cloudflare" in msg
-        assert "403" in msg
-        # The raw HTML body must NOT appear in the error message.
-        assert "<!DOCTYPE" not in msg
-        assert "Just a moment" not in msg
-        assert len(msg) < 300
+        assert _sanitize_upload_error(resp) == (
+            "Cloudflare challenged this request to omlx.ai "
+            "(HTTP 403, Ray ID a6669f9b6ec0adf8-EWR). The block applies to "
+            "your network, so retrying will not help. Report it to the "
+            "maintainer."
+        )
 
     def test_cloudflare_challenge_via_body_sniff(self):
         """Header missing but body still contains the interstitial — covers

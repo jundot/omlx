@@ -206,6 +206,7 @@ def _raise_request_output_error(output: RequestOutput) -> None:
 
 
 _global_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_global_torch_executor: concurrent.futures.ThreadPoolExecutor | None = None
 _engines_on_own_queues: "weakref.WeakSet[EngineCore]" = weakref.WeakSet()
 _warned_own_queues = False
 
@@ -292,6 +293,20 @@ def get_mlx_executor() -> concurrent.futures.ThreadPoolExecutor:
             thread_name_prefix="mlx-global",
         )
     return _global_mlx_executor
+
+
+def get_torch_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Get or create the process-wide PyTorch executor (lazy singleton).
+
+    Every Transformers engine runs its PyTorch work on this one thread.
+    """
+    global _global_torch_executor
+    if _global_torch_executor is None:
+        _global_torch_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="torch-mps",
+        )
+    return _global_torch_executor
 
 
 def shutdown_mlx_executor() -> None:
@@ -985,15 +1000,19 @@ class EngineCore:
         # aborts as fresh progress, hiding a stuck scheduler from the
         # enforcer's escalation logic.
         pending_aborts: set[str] = set()
+        requests: dict[str, Request] = {}
         sched_for_filter = self.scheduler
         if sched_for_filter is not None:
             pending_aborts = set(
                 getattr(sched_for_filter, "_pending_abort_ids", None) or ()
             )
+            requests = sched_for_filter.requests
         request_ids = [
             rid
             for rid in self._output_collectors
-            if rid not in self._finished_at and rid not in pending_aborts
+            if rid not in self._finished_at
+            and rid not in pending_aborts
+            and not ((request := requests.get(rid)) and request.is_finished())
         ]
         ceiling = 0
         watermark = 0

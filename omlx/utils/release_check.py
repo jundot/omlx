@@ -11,11 +11,11 @@ from packaging.version import InvalidVersion, Version
 UPDATE_CHANNEL_STABLE = "stable"
 UPDATE_CHANNEL_RELEASE_CANDIDATE = "release_candidate"
 UPDATE_CHANNEL_DEV = "dev"
-UPDATE_CHANNELS = {
+UPDATE_CHANNELS = (
     UPDATE_CHANNEL_STABLE,
     UPDATE_CHANNEL_RELEASE_CANDIDATE,
     UPDATE_CHANNEL_DEV,
-}
+)
 
 
 def normalize_update_channel(channel: str | None) -> str:
@@ -25,6 +25,15 @@ def normalize_update_channel(channel: str | None) -> str:
     if channel == "dev" or channel == "nightly":
         return UPDATE_CHANNEL_DEV
     return UPDATE_CHANNEL_STABLE
+
+
+def effective_update_channel(channel: str, current_version: str) -> str:
+    version = Version(current_version)
+    return next(
+        candidate
+        for candidate in UPDATE_CHANNELS[UPDATE_CHANNELS.index(channel) :]
+        if _release_allowed_for_channel({}, version, candidate)
+    )
 
 
 def select_latest_stable_release(

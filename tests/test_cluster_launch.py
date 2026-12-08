@@ -564,6 +564,35 @@ def test_supervisor_stop_handles_reused_group_permission_error(
     assert supervisor.status().phase == "stopped"
 
 
+def test_supervisor_status_stays_stopping_while_teardown_runs(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    supervisor._phase = "ready"
+    supervisor.process = _fake_launcher()
+    observed = []
+
+    def record_group_exit(_pgid, _timeout):
+        status = supervisor.status()
+        observed.append((status.phase, status.returncode))
+        return True
+
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(launch, "_wait_for_process_group_exit", record_group_exit)
+    monkeypatch.setattr(launch.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(supervisor, "_sweep_rank_leftovers", lambda **_kw: [])
+
+    supervisor.stop()
+
+    assert observed == [("stopping", 0)]
+    assert supervisor.status().phase == "stopped"
+
+
 def test_remote_preflight_uses_prompt_free_noninteractive_ssh(monkeypatch):
     calls = []
     versions = _local_runtime_versions()
