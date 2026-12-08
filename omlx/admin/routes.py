@@ -3267,6 +3267,8 @@ async def update_model_settings(
             detected_type = detect_model_type(Path(entry.model_path))
             entry.model_type = detected_type
             entry.engine_type = type_to_engine.get(detected_type, "batched")
+            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
+                entry.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
