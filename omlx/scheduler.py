@@ -231,15 +231,60 @@ def _make_suppress_logits_processor(
 def _make_suppressing_sampler(
     sampler: Callable[[Any], Any],
     suppress_token_ids: set[int],
+    *,
+    renormalize: bool = True,
 ) -> Callable[[Any], Any]:
     suppress_tuple = tuple(sorted(int(t) for t in suppress_token_ids))
     if not suppress_tuple:
         return sampler
 
     def _sample(logits: Any) -> Any:
-        return sampler(_apply_suppress_token_ids(logits, suppress_tuple))
+        masked = _apply_suppress_token_ids(logits, suppress_tuple)
+        if renormalize:
+            # mlx-vlm passes raw logits for the first bonus and normalized
+            # log-probs on verify walks. Renormalize after masking so the
+            # fused top-p/top-k threshold sees the remaining mass.
+            masked = masked - mx.logsumexp(masked, axis=-1, keepdims=True)
+        return sampler(masked)
 
     return _sample
+
+
+def _request_suppress_tokens(
+    sampling_params: SamplingParams,
+    model_suppress_tokens: set[int],
+    demoted_pad_ids: set[int],
+    tokenizer: Any = None,
+) -> set[int]:
+    """Model suppressions minus pads this request explicitly stops on.
+
+    ``ignore_eos`` asks for forced-length generation, so it restores demoted
+    pads as ordinary tokens. An explicit ``stop_token_ids`` entry or a
+    single-token ``stop`` string is likewise a request-level decision to make
+    that token a stop.
+    """
+    suppressed = set(model_suppress_tokens)
+    if not demoted_pad_ids:
+        return suppressed
+    if getattr(sampling_params, "ignore_eos", False):
+        return suppressed - demoted_pad_ids
+    explicit_stops = {
+        int(token) for token in (sampling_params.stop_token_ids or ())
+    }
+    stop_strings = getattr(sampling_params, "stop", None)
+    if isinstance(stop_strings, str):
+        stop_strings = [stop_strings]
+    if tokenizer is not None and stop_strings:
+        for stop_str in stop_strings:
+            if not isinstance(stop_str, str) or not stop_str:
+                continue
+            try:
+                seq = tokenizer.encode(stop_str, add_special_tokens=False)
+            except TypeError:
+                seq = tokenizer.encode(stop_str)
+            if len(seq) == 1:
+                explicit_stops.add(int(seq[0]))
+    return suppressed - (demoted_pad_ids & explicit_stops)
 
 
 @dataclass
@@ -3854,6 +3899,16 @@ class Scheduler:
         )
         return eos_ids - dropped
 
+    def _request_suppress_tokens(
+        self, sampling_params: SamplingParams
+    ) -> set[int]:
+        return _request_suppress_tokens(
+            sampling_params,
+            getattr(self, "_model_suppress_tokens", set()),
+            getattr(self, "_generation_config_pad_ids", set()),
+            getattr(self, "tokenizer", None),
+        )
+
     def _load_model_suppress_tokens(self) -> set[int]:
         """Load suppress_tokens from generation_config.json if available.
 
@@ -4072,7 +4127,7 @@ class Scheduler:
         )
 
         suppress_processor = _make_suppress_logits_processor(
-            self._model_suppress_tokens
+            self._request_suppress_tokens(sampling_params)
         )
         if suppress_processor is not None:
             logits_processors.append(suppress_processor)
@@ -9025,7 +9080,7 @@ class Scheduler:
             )
 
         suppress_processor = _make_suppress_logits_processor(
-            self._model_suppress_tokens
+            self._request_suppress_tokens(sampling_params)
         )
         if suppress_processor is not None:
             logits_processors.append(suppress_processor)
@@ -12254,7 +12309,21 @@ class Scheduler:
             )
             return None
 
-        mtp_sampler = _make_suppressing_sampler(sampler, self._model_suppress_tokens)
+        sampling_params = request.sampling_params
+        mtp_sampler = _make_suppressing_sampler(
+            sampler,
+            _request_suppress_tokens(
+                sampling_params,
+                getattr(self, "_model_suppress_tokens", set()),
+                getattr(self, "_generation_config_pad_ids", set()),
+                getattr(self, "tokenizer", None),
+            ),
+            renormalize=(
+                getattr(sampling_params, "temperature", 0.0) > 0
+                and 0 < getattr(sampling_params, "top_p", 1.0) < 1.0
+                and getattr(sampling_params, "top_k", 0) > 0
+            ),
+        )
         proc_sampler: MTPProcessingSampler | None = None
         if mtp_processors:
             proc_sampler = MTPProcessingSampler(
