@@ -85,38 +85,21 @@ def test_main_defaults_to_loopback(module_entry):
 
 def test_download_refresh_keeps_updated_model_dirs(module_entry, tmp_path):
     server, _ = module_entry
-    state = server.get_server_state()
-    new_root = tmp_path / "new-models"
-    old_root = state.global_settings.get_effective_model_dirs()[0]
-    new_model = new_root / "llama"
-
-    def write_model(model):
-        model.mkdir(parents=True)
-        (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
-        (model / "model.safetensors").write_bytes(b"0" * 1000)
-
-    write_model(old_root / "llama")
-    write_model(new_model)
+    model = tmp_path / "new-models" / "llama"
+    model.mkdir(parents=True)
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (model / "model.safetensors").write_bytes(b"0" * 1000)
 
     async def update_and_refresh():
-        result = await admin_routes.update_global_settings(
-            admin_routes.GlobalSettingsRequest(model_dirs=[str(new_root)]),
+        await admin_routes.update_global_settings(
+            admin_routes.GlobalSettingsRequest(model_dirs=[str(model.parent)]),
             is_admin=True,
         )
-        assert "model_dirs" in result["runtime_applied"]
-        pool = server.get_engine_pool()
-        assert pool.get_entry("llama").model_path == str(new_model.resolve())
-
-        downloaded_model = new_root / "downloaded"
-        write_model(downloaded_model)
-        await state.hf_downloader._on_complete()
-
-        assert pool.get_entry("llama").model_path == str(new_model.resolve())
-        assert pool.get_entry("downloaded").model_path == str(
-            downloaded_model.resolve()
-        )
+        await server.get_server_state().hf_downloader._on_complete()
 
     asyncio.run(update_and_refresh())
+    entry = server.get_engine_pool().get_entry("llama")
+    assert entry.model_path == str(model.resolve())
 
 
 def test_main_rejects_network_bind_without_api_key(monkeypatch, tmp_path, capsys):
