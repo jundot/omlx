@@ -49,6 +49,9 @@ from .engine.splash import (
     splash_repo_id,
 )
 from .engine.splash import (
+    fit_ssd_cache as fit_splash_ssd_cache,
+)
+from .engine.splash import (
     scan_ssd_cache as scan_splash_ssd_cache,
 )
 from .engine.sts import STSEngine
@@ -2502,6 +2505,21 @@ class EnginePool:
                 cache_disk_bytes = int(integrations.splash_ssd_cache_gb * 1024**3)
             slug = splash_repo_id(entry.model_id).split("/", 1)[1]
             cache_dir = Path(cfg.paged_ssd_cache_dir) / "splash" / slug
+            if cache_disk_bytes > 0:
+                running = [
+                    other.engine
+                    for other in self._entries.values()
+                    if other is not entry
+                    and isinstance(other.engine, SplashEngine)
+                    and other.engine.ssd_cache_dir
+                ]
+                room = cache_disk_bytes - sum(e.ssd_cache_bytes for e in running)
+                cache_disk_bytes = fit_splash_ssd_cache(
+                    cache_dir.parent,
+                    cache_dir,
+                    max(room, 0),
+                    held=[e.ssd_cache_dir for e in running],
+                )
         # Only an explicit limit goes to Splash; otherwise Splash fits the
         # context to its budget and the server adopts what it planned.
         requested_context = getattr(model_settings, "max_context_window", None)

@@ -224,6 +224,50 @@ class TestDiskCache:
         assert splash_mod.scan_ssd_cache(root, clear=True)[0] == 6
         assert not any(path.exists() for path in window)
 
+    def test_fit_clears_cold_caches_least_recently_written_first(self, tmp_path):
+        root = tmp_path / "splash"
+        old = _disk_cache(root / "old")
+        newer = _disk_cache(root / "newer")
+        own = _disk_cache(root / "model")
+        for files, written in ((old, 1000), (newer, 2000)):
+            for path in files:
+                os.utime(path, (written, written))
+        size = sum(path.stat().st_blocks * 512 for path in own)
+
+        quota = splash_mod.fit_ssd_cache(root, root / "model", 2 * size)
+
+        assert quota == size
+        assert not any(path.exists() for path in old)
+        assert all(path.exists() for path in newer + own)
+
+    def test_fit_keeps_locked_and_held_caches(self, tmp_path):
+        root = tmp_path / "splash"
+        locked = _disk_cache(root / "other-process")
+        held = _disk_cache(root / "running")
+        _disk_cache(root / "model")
+        size = sum(path.stat().st_blocks * 512 for path in locked)
+        with (locked[0].parent / "lock").open("r+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            quota = splash_mod.fit_ssd_cache(
+                root, root / "model", size + size // 2, held=[root / "running"]
+            )
+
+        assert quota == size // 2
+        assert all(path.exists() for path in locked + held)
+
+    def test_fit_clears_the_models_own_cache_when_no_room_is_left(self, tmp_path):
+        root = tmp_path / "splash"
+        held = _disk_cache(root / "running")
+        own = _disk_cache(root / "model")
+
+        quota = splash_mod.fit_ssd_cache(
+            root, root / "model", 0, held=[root / "running"]
+        )
+
+        assert quota == 0
+        assert [path.exists() for path in own] == [False] * len(own)
+        assert all(path.exists() for path in held)
+
     def test_clear_refuses_a_locked_namespace(self, tmp_path):
         root = tmp_path / "splash"
         files = _disk_cache(root / "model")
@@ -2013,6 +2057,69 @@ class TestEnginePool:
             entry, ModelSettings(external_engine="splash"), "vlm"
         )
         assert engine._options.cache_disk_bytes == 0
+
+    def test_ssd_cache_is_one_total_for_all_splash_models(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash")
+        pool, entry = _pool(tmp_path)
+        pool._get_final_ceiling = lambda: 200 * GIB
+        cfg = pool._scheduler_config
+        cfg.paged_ssd_cache_dir = str(tmp_path / "ssd")
+        cfg.paged_ssd_cache_max_size = 50 * GIB
+        cfg.hot_cache_only = False
+        root = tmp_path / "ssd" / "splash"
+        cold = _disk_cache(root / "unloaded")
+        running = EngineEntry(
+            model_id="running",
+            model_path=str(tmp_path / "models" / "running"),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=GIB,
+        )
+        running.engine = _engine(
+            tmp_path, cache_dir=root / "running", cache_disk_bytes=20 * GIB
+        )
+        pool._entries[running.model_id] = running
+
+        engine = pool._external_engine_for(
+            entry, ModelSettings(external_engine="splash"), "vlm"
+        )
+
+        assert engine._options.cache_disk_bytes == 30 * GIB - sum(
+            path.stat().st_blocks * 512 for path in cold
+        )
+
+    def test_running_quotas_that_fill_the_total_clear_cold_caches(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash")
+        pool, entry = _pool(tmp_path)
+        pool._get_final_ceiling = lambda: 200 * GIB
+        cfg = pool._scheduler_config
+        cfg.paged_ssd_cache_dir = str(tmp_path / "ssd")
+        cfg.paged_ssd_cache_max_size = 20 * GIB
+        cfg.hot_cache_only = False
+        root = tmp_path / "ssd" / "splash"
+        cold = _disk_cache(root / "unloaded")
+        running = EngineEntry(
+            model_id="running",
+            model_path=str(tmp_path / "models" / "running"),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=GIB,
+        )
+        running.engine = _engine(
+            tmp_path, cache_dir=root / "running", cache_disk_bytes=20 * GIB
+        )
+        pool._entries[running.model_id] = running
+
+        engine = pool._external_engine_for(
+            entry, ModelSettings(external_engine="splash"), "vlm"
+        )
+
+        assert engine._options.cache_disk_bytes == 0
+        assert [path.exists() for path in cold] == [False] * len(cold)
 
     def test_budget_stays_under_the_admission_target(
         self, tmp_path, launchers, global_settings
