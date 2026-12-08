@@ -9654,8 +9654,16 @@ async def stream_responses_api(
     try:
         async for output in engine_stream:
             stream_state.prefilling = False
-            if first_token_time is None and output.new_text:
-                first_token_time = time.perf_counter()
+            if first_token_time is None:
+                produced_at = getattr(output, "first_token_at", None)
+                if produced_at is None:
+                    produced_at = getattr(output, "generated_at", None)
+                if produced_at is not None:
+                    first_token_time = float(produced_at)
+                elif (
+                    output.new_text or output.tool_calls or output.completion_tokens > 0
+                ):
+                    first_token_time = time.perf_counter()
             last_output = output
             if output.new_text:
                 accumulated_text += output.new_text

@@ -3991,6 +3991,46 @@ class TestStreamingHelperFunctions:
         assert caplog.text.count("Unclosed tool-call envelope at end of stream") == 1
 
     @pytest.mark.asyncio
+    async def test_responses_tool_only_stream_records_timing(self, monkeypatch):
+        """Tool-only responses should split prefill and generation at the first token."""
+        from omlx.api.responses_models import ResponsesRequest
+        from omlx.server import stream_responses_api
+        from omlx.server_metrics import ServerMetrics
+
+        metrics = ServerMetrics()
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
+        ticks = iter([100.0, 102.0])
+        monkeypatch.setattr("omlx.server.time.perf_counter", lambda: next(ticks))
+        engine = MockBaseEngine()
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    new_text="",
+                    first_token_at=100.5,
+                    completion_tokens=1,
+                    finished=True,
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        {"id": "call_1", "name": "read_file", "arguments": "{}"}
+                    ],
+                )
+            ]
+        )
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+
+        async for _ in stream_responses_api(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            store_response=False,
+        ):
+            pass
+
+        assert metrics.total_requests == 1
+        assert metrics.total_prefill_duration == 0.5
+        assert metrics.total_generation_duration == 1.5
+
+    @pytest.mark.asyncio
     async def test_stream_responses_api_recovers_unclosed_paired_envelope(self, caplog):
         """Responses deltas and terminal text should agree after recovery."""
         from omlx.api.responses_models import ResponsesRequest
