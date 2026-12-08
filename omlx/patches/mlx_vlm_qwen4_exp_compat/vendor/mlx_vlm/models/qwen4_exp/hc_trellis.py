@@ -187,6 +187,8 @@ def _build_plan(module) -> _Plan | None:
     inject = module.get("block_inject_weight")
     down = module.get("input_mix_weight_down")
     up = module.get("input_mix_weight_up")
+    if not (isinstance(down, TrellisLinear) and isinstance(up, TrellisLinear)):
+        return None
     if (
         hidden % 128
         or module["hc_norm"]["weight"].dtype != mx.bfloat16
@@ -194,6 +196,7 @@ def _build_plan(module) -> _Plan | None:
         or _trellis_shape(up) != (hc * hidden, module.hc_lowrank)
         or not (inject is None or hc_fused._quantized_ok(inject, mx.bfloat16))
     ):
+        hc_fused._ineligible("trellis projection layout")
         return None
     return _Plan(down.kernels()[0], up.kernels()[0], hc, hidden)
 

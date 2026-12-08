@@ -1963,8 +1963,12 @@ def test_trellis_kernels_refuse_a_source_without_their_pattern(monkeypatch):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("use_combine", [True, False])
-def test_trellis_rows_match_canonical_and_serial_decode(monkeypatch, use_combine):
+def test_trellis_rows_match_canonical_and_serial_decode(
+    monkeypatch, caplog, use_combine
+):
     mx.random.seed(20261208)
+    monkeypatch.setattr(hc_fused, "_INELIGIBLE_LOGGED", False)
+    caplog.set_level("INFO", logger=hc_fused.logger.name)
     module = _trellis_module(use_combine)
     hidden = module.hidden_size
     decode = Mock(wraps=hc_trellis.forward)
@@ -1999,3 +2003,4 @@ def test_trellis_rows_match_canonical_and_serial_decode(monkeypatch, use_combine
         for index in (0, 2) if use_combine else (0,):
             rows_alone = mx.concatenate([out[index] for out in serial], axis=1)
             assert mx.array_equal(got[index], rows_alone).item()
+    assert not [r for r in caplog.records if "kernels not used" in r.getMessage()]
