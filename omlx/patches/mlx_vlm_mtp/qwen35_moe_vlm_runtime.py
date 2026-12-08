@@ -543,9 +543,10 @@ def _patch_vlm_outer_model_sanitize(q35moe_outer: Any) -> None:
                 if f"{prefix}.switch_mlp.gate_proj.weight" in weights:
                     continue
                 if not _unfuse_layer_experts(weights, prefix):
-                    mtp_exp = int(
-                        getattr(self.config.text_config, "mtp_num_experts", None)
-                        or num_experts
+                    mtp_exp = sum(
+                        k.startswith(f"{prefix}.experts.")
+                        and k.endswith(".gate_proj.weight")
+                        for k in weights
                     )
                     _stack_per_expert(weights, prefix, mtp_exp)
 
