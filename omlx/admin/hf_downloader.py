@@ -252,7 +252,7 @@ def _unsupported_repo_reason(model_info) -> str | None:
     )
 
 
-def _check_remote_chat_architecture(
+def _check_remote_model_support(
     repo_id: str, model_info, token: str | None, endpoint: str | None = None
 ) -> None:
     siblings = getattr(model_info, "siblings", None)
@@ -276,7 +276,7 @@ def _check_remote_chat_architecture(
         )
         with open(config_path) as f:
             config = json.load(f)
-        reason = _unsupported_model_config_reason(config, repo_files=repo_files)
+        reason = _unsupported_model_config_reason(config)
     except Exception as e:
         # Metadata inspection must never turn a downloadable repo into a
         # failed task because of a transient Hub or malformed-config error.
@@ -2106,7 +2106,7 @@ class HFDownloader(_QueuePersistenceMixin):
                     if unsupported:
                         raise _UnsupportedRepoError(unsupported)
                     await asyncio.to_thread(
-                        _check_remote_chat_architecture,
+                        _check_remote_model_support,
                         task.repo_id,
                         model_info,
                         hf_token or None,

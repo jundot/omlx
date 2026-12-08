@@ -3921,7 +3921,7 @@ class TestXetHTTPFallback:
             await downloader._run_download(task.task_id, "")
 
         assert task.status == DownloadStatus.FAILED
-        assert "no loadable architecture" in task.error
+        assert "not supported by oMLX" in task.error
         snapshot.assert_not_called()
 
     @pytest.mark.asyncio
@@ -3951,11 +3951,14 @@ class TestXetHTTPFallback:
         assert task.status == DownloadStatus.COMPLETED
 
     @pytest.mark.asyncio
-    async def test_supported_remote_config_allows_download(self, model_dir, tmp_path):
-        import omlx.model_discovery as discovery
-
+    @pytest.mark.parametrize(
+        "model_type", ["future_chat_arch", "zamba2", "youtu", "funasr"]
+    )
+    async def test_supported_remote_config_allows_download(
+        self, model_dir, tmp_path, model_type
+    ):
         config_path = tmp_path / "config.json"
-        config_path.write_text(json.dumps({"model_type": "future_chat_arch"}))
+        config_path.write_text(json.dumps({"model_type": model_type}))
         api = MagicMock()
         info = self._remote_model_info()
         api.model_info.return_value = info
@@ -3967,8 +3970,6 @@ class TestXetHTTPFallback:
             "omlx.admin.hf_downloader._get_hf_api", return_value=(api, None)
         ), patch(
             "omlx.admin.hf_downloader.hf_hub_download", return_value=str(config_path)
-        ), patch.object(
-            discovery, "_loader_has_model", return_value=True, create=True
         ), patch(
             "omlx.admin.hf_downloader.snapshot_download", return_value=[]
         ):
@@ -3977,22 +3978,23 @@ class TestXetHTTPFallback:
         assert task.status == DownloadStatus.COMPLETED
 
     @pytest.mark.parametrize(
-        ("config", "files"),
+        "config",
         [
-            ({"model_type": "custom"}, {"adapter_config.json"}),
-            ({"model_type": "unknown_gguf"}, {"model.gguf"}),
-            ({"model_type": "d3"}, {"readout.safetensors"}),
-            ({"model_type": "qwen3_vl"}, set()),
-            ({"model_type": "whisper"}, set()),
-            ({"model_type": "modernbert"}, set()),
+            {"model_type": "custom"},
+            {"model_type": "unknown_gguf"},
+            {"model_type": "d3"},
+            {"model_type": "qwen3_vl"},
+            {"model_type": "whisper"},
+            {"model_type": "modernbert"},
+            {"model_type": "zamba2"},
+            {"model_type": "youtu"},
+            {"model_type": "funasr"},
         ],
     )
-    def test_remote_specialized_repos_not_rejected(self, config, files):
+    def test_remote_non_generation_configs_not_rejected(self, config):
         from omlx.model_discovery import _unsupported_model_config_reason
 
-        assert (
-            _unsupported_model_config_reason(config, repo_files=files) is None
-        )
+        assert _unsupported_model_config_reason(config) is None
 
     @pytest.mark.asyncio
     async def test_zero_byte_stall_waits_for_xet_exit_before_fallback(

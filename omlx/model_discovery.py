@@ -16,8 +16,6 @@ Supports:
 """
 
 import contextlib
-import functools
-import importlib.util
 import json
 import logging
 import re
@@ -121,27 +119,6 @@ MLX_LM_TEXT_ONLY_MODEL_TYPES = {
     "kimi_k31",
     "mimo_v2",
     "mimo_v2_flash",
-}
-
-# Registered by oMLX immediately before loading; these may not exist in the
-# installed mlx-lm/mlx-vlm distributions yet.
-_OMLX_RUNTIME_MODEL_TYPES = {
-    "bailing_hybrid",
-    "glm_moe_dsa",
-    "hy_v3",
-    "hy_v4_flash",
-    "hy_v4_vl",
-    "k2_horizon",
-    "kimi_k31",
-    "laguna",
-    "mimo_v2",
-    "mimo_v2_flash",
-    "minimax_m3",
-    "minimax_m3_vl",
-    "qwen4_exp",
-    "qwen4_moe",
-    "raon1_mini",
-    "step3p7",
 }
 
 _MIMO_VISION_SIDECAR = Path("omnimodal/vision_encoder.safetensors")
@@ -337,6 +314,54 @@ RERANKER_ARCHITECTURES = SUPPORTED_RERANKER_ARCHITECTURES | UNSUPPORTED_RERANKER
 UNSUPPORTED_ARCHITECTURES: set[str] = {"Florence2ForConditionalGeneration"}
 UNSUPPORTED_MODEL_TYPES: set[str] = {"florence2"}
 
+# Known generation checkpoints are not chat LLMs. Keep this list limited to
+# families that are positively identified: an absent mlx-lm/mlx-vlm module is
+# not evidence of incompatibility because oMLX also serves Transformers
+# engines and user-selected model-type overrides (#6149). "diffusion_gemma" is
+# intentionally absent because mlx-vlm serves it natively as a chat model.
+UNSUPPORTED_MODEL_TYPES |= {
+    "ti2v",  # Wan2.2 text->image->video
+    "audiovideo",  # LTX-2.5 audio+video transformer
+    "audio_video",
+    "flux",
+    "flux2",
+    "flux3",
+    "sd3",
+    "sd3_5",
+    "stable_diffusion",
+    "stable_diffusion_xl",
+    "hunyuan_video",
+    "cogvideox",
+    "mochi",
+    "ltx",
+    "ltx_video",
+    "wan",
+    "sana",
+    "pixart_alpha",
+    "pixart_sigma",
+    "auraflow",
+    "kolors",
+    "lumina",
+    "lumina_next",
+    "playground",
+    "qwen_image",
+    "ideogram4",
+    "llada_image",
+    "moss_image",
+}
+UNSUPPORTED_ARCHITECTURES |= {
+    "WanModel",
+    "WanTransformer3DModel",
+    "LTXVideoTransformer3DModel",
+    "FluxTransformer2DModel",
+    "SD3Transformer2DModel",
+    "HunyuanVideoTransformer3DModel",
+    "CogVideoXTransformer3DModel",
+    "MochiTransformer3DModel",
+    "PixArtTransformer2DModel",
+    "AuraFlowTransformer2DModel",
+    "SanaTransformer2DModel",
+}
 
 # ---------------------------------------------------------------------------
 # Audio model detection — dynamically loaded from mlx-audio when available
@@ -495,90 +520,11 @@ def _config_architectures(config: dict) -> tuple[str, ...]:
     return tuple(arch for arch in architectures if isinstance(arch, str))
 
 
-@functools.lru_cache(maxsize=None)
-def _loader_model_registry(package: str):
-    try:
-        utils = importlib.import_module(f"{package}.utils")
-        return (
-            getattr(utils, "MODEL_REMAPPING", {}),
-            getattr(utils, "MODEL_ARCHITECTURE_REMAPPING", {}),
-        )
-    except Exception:
-        return None
-
-
-@functools.lru_cache(maxsize=512)
-def _loader_has_model(package: str, model_type: str, architectures: tuple[str, ...]):
-    registry = _loader_model_registry(package)
-    if registry is None:
-        return None
-    remapping, architecture_remapping = registry
-    normalized = model_type.lower().replace("-", "_")
-    resolved = normalized
-    if package == "mlx_lm":
-        for architecture in architectures:
-            remapped = architecture_remapping.get((model_type, architecture))
-            if remapped is not None:
-                resolved = remapped
-                break
-        else:
-            resolved = remapping.get(
-                model_type, remapping.get(normalized, normalized)
-            )
-    else:
-        resolved = remapping.get(
-            model_type.lower(), remapping.get(normalized, normalized)
-        )
-    if not isinstance(resolved, str) or not resolved.isidentifier():
-        return None
-    try:
-        return importlib.util.find_spec(f"{package}.models.{resolved}") is not None
-    except Exception:
-        return None
-
-
-def _chat_loader_unsupported_reason(config: dict) -> str | None:
-    raw_model_type = config.get("model_type")
-    if not isinstance(raw_model_type, str) or not raw_model_type:
-        return None
-    normalized = raw_model_type.lower().replace("-", "_")
-    runtime_normalized = normalized.removesuffix("_text")
-    if (
-        (
-            runtime_normalized.startswith("deepseek_v4")
-            and not runtime_normalized.startswith("deepseek_v41")
-        )
-        or normalized in _OMLX_RUNTIME_MODEL_TYPES
-        or runtime_normalized in _OMLX_RUNTIME_MODEL_TYPES
-        or normalized in VLM_MODEL_TYPES
-        or normalized in VLM_NATIVE_TEXT_MODEL_TYPES
-        or normalized in MLX_LM_TEXT_ONLY_MODEL_TYPES
-        or normalized in INKLING2_MODEL_TYPES
-    ):
-        return None
-
-    architectures = _config_architectures(config)
-    available = []
-    for package in ("mlx_lm", "mlx_vlm"):
-        has_model = _loader_has_model(package, raw_model_type, architectures)
-        if has_model is None:
-            return None
-        available.append(has_model)
-    if any(available):
-        return None
-    return (
-        f"model_type {raw_model_type!r} has no loadable architecture in "
-        "mlx-lm or mlx-vlm"
-    )
-
-
-def _unsupported_model_config_reason(
-    config: dict, *, repo_files: set[str] | None = None
-) -> str | None:
+def _unsupported_model_config_reason(config: dict) -> str | None:
+    """Return the known unsupported generation family described by config."""
     if not isinstance(config, dict):
         return None
-    architectures = _config_architectures(config)
-    for architecture in architectures:
+    for architecture in _config_architectures(config):
         if architecture in UNSUPPORTED_ARCHITECTURES:
             return f"architecture {architecture!r} is not supported by oMLX"
 
@@ -593,48 +539,11 @@ def _unsupported_model_config_reason(
         or raw_model_type in UNSUPPORTED_MODEL_TYPES
     ):
         return f"model_type {raw_model_type!r} is not supported by oMLX"
-
-    if (
-        config.get("model_file")
-        or config.get("auto_map")
-        or config.get("speculators_model_type")
-        or is_helper_model_config(config)
-    ):
-        return None
-
-    # Remote checks lack the local directory/name hints used by detection.
-    if (
-        normalized in EMBEDDING_MODEL_TYPES
-        or normalized in AMBIGUOUS_EMBEDDING_MODEL_TYPES
-        or normalized in AUDIO_STT_MODEL_TYPES
-        or normalized in AUDIO_TTS_MODEL_TYPES
-        or normalized in AUDIO_STS_MODEL_TYPES
-        or normalized in REALTIME_VOICE_MODEL_TYPES
-        or normalized in {"lfm3_vl", "lfm3_omni"}
-    ):
-        return None
-    if any(
-        architecture in RERANKER_ARCHITECTURES
-        or architecture in EMBEDDING_ARCHITECTURES
-        or architecture in MULTIMODAL_RERANKER_ARCHITECTURES
-        or architecture in MULTIMODAL_EMBEDDING_ARCHITECTURES
-        or architecture in AUDIO_STT_ARCHITECTURES
-        or architecture in AUDIO_TTS_ARCHITECTURES
-        or architecture in AUDIO_STS_ARCHITECTURES
-        for architecture in architectures
-    ):
-        return None
-    if repo_files and (
-        any(name in repo_files for name in DECISION_SIDECAR_FILES)
-        or "adapter_config.json" in repo_files
-        or any(name.endswith(".gguf") for name in repo_files)
-    ):
-        return None
-    return _chat_loader_unsupported_reason(config)
+    return None
 
 
 def _is_unsupported_model(model_path: Path) -> bool:
-    """Return whether a parsed checkpoint has no oMLX-supported chat loader."""
+    """Return whether config positively identifies a known unsupported family."""
     config_path = model_path / "config.json"
     if not config_path.exists():
         return False
@@ -644,34 +553,7 @@ def _is_unsupported_model(model_path: Path) -> bool:
             config = json.load(f)
     except (json.JSONDecodeError, IOError):
         return False
-    if not isinstance(config, dict):
-        return False
-
-    architectures = _config_architectures(config)
-    if any(arch in UNSUPPORTED_ARCHITECTURES for arch in architectures):
-        return True
-    raw_model_type = config.get("model_type", "")
-    normalized = (
-        raw_model_type.lower().replace("-", "_")
-        if isinstance(raw_model_type, str)
-        else ""
-    )
-    if (
-        normalized in UNSUPPORTED_MODEL_TYPES
-        or raw_model_type in UNSUPPORTED_MODEL_TYPES
-    ):
-        return True
-    if (
-        config.get("model_file")
-        or config.get("auto_map")
-        or is_helper_model_config(config)
-    ):
-        return False
-
-    model_kind = detect_model_type(model_path)
-    if model_kind not in {"llm", "vlm"}:
-        return False
-    return _chat_loader_unsupported_reason(config) is not None
+    return _unsupported_model_config_reason(config) is not None
 
 
 def _model_name_hint(model_path: Path) -> str:
@@ -938,7 +820,7 @@ def detect_model_type(model_path: Path) -> ModelType:
         return "decision"
 
     # Check architectures field for reranker first (more specific)
-    architectures = list(_config_architectures(config))
+    architectures = config.get("architectures", [])
     for arch in architectures:
         if arch in RERANKER_ARCHITECTURES:
             return "reranker"

@@ -19,6 +19,7 @@ from omlx.model_discovery import (
     _read_model_context_length,
     _register_model,
     _resolve_hf_cache_entry,
+    _unsupported_model_config_reason,
     _vision_weight_bytes,
     decision_kind,
     detect_model_type,
@@ -2034,55 +2035,68 @@ class TestUnsupportedModels:
         assert _is_unsupported_model(tmp_path) is False
 
     @pytest.mark.parametrize(
-        "model_type",
-        ["step3p7", "raon1_mini", "k2_horizon", "hy_v3", "qwen4_exp", "qwen4_exp_text"],
+        "config",
+        [
+            {
+                "model_type": "zamba2",
+                "architectures": ["Zamba2ForCausalLM"],
+            },
+            {
+                "model_type": "youtu",
+                "architectures": ["YoutuForCausalLM"],
+            },
+            {
+                "model_type": "youtu",
+                "architectures": ["YoutuForCausalLM"],
+                "auto_map": {"AutoModelForCausalLM": "modeling_youtu.YoutuForCausalLM"},
+            },
+            {"model_type": "funasr"},
+        ],
     )
-    def test_runtime_patch_types_not_rejected_when_find_spec_misses(
-        self, tmp_path, monkeypatch, model_type
-    ):
-        import omlx.model_discovery as discovery
+    def test_transformers_and_override_families_not_rejected(self, tmp_path, config):
+        """Absence of an mlx-lm/vlm module does not mean unsupportable (#6149)."""
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is False
+        assert _unsupported_model_config_reason(config) is None
 
-        monkeypatch.setattr(discovery, "_loader_has_model", lambda *_: False, raising=False)
+    @pytest.mark.parametrize(
+        "model_type",
+        ["flux2", "flux3", "qwen_image", "ideogram4", "llada_image", "moss_image"],
+    )
+    def test_image_generation_pipeline_types_are_unsupported(
+        self, tmp_path, model_type
+    ):
+        """These ship as generation pipelines in mlx-vlm, not chat models."""
         config = {"model_type": model_type}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is True
+        assert _unsupported_model_config_reason(config) is not None
+
+    @pytest.mark.parametrize(
+        "model_type",
+        [
+            "step3p7",
+            "raon1_mini",
+            "k2_horizon",
+            "hy_v3",
+            "qwen4_exp",
+            "qwen4_exp_text",
+            "future_model_family",
+        ],
+    )
+    def test_unlisted_model_types_are_allowed(self, tmp_path, model_type):
+        """The deny-list must not turn unknown loaders into false rejections."""
+        config = {"model_type": model_type, "architectures": None}
         (tmp_path / "config.json").write_text(json.dumps(config))
         assert _is_unsupported_model(tmp_path) is False
 
-    @pytest.mark.parametrize("model_type", ["ti2v", "future_diffusion_family"])
-    def test_unknown_model_type_rejected_without_architectures(
-        self, tmp_path, monkeypatch, model_type
+    def test_known_generation_type_still_rejected_without_architectures(
+        self, tmp_path
     ):
-        import omlx.model_discovery as discovery
-
-        monkeypatch.setattr(discovery, "_loader_has_model", lambda *_: False, raising=False)
         (tmp_path / "config.json").write_text(
-            json.dumps({"model_type": model_type, "architectures": None})
+            json.dumps({"model_type": "ti2v", "architectures": None})
         )
         assert _is_unsupported_model(tmp_path) is True
-
-    def test_unknown_type_allowed_when_one_loader_has_module(
-        self, tmp_path, monkeypatch
-    ):
-        import omlx.model_discovery as discovery
-
-        monkeypatch.setattr(
-            discovery,
-            "_loader_has_model",
-            lambda package, *_: package == "mlx_vlm",
-            raising=False,
-        )
-        (tmp_path / "config.json").write_text(
-            json.dumps({"model_type": "future_chat_arch"})
-        )
-        assert _is_unsupported_model(tmp_path) is False
-
-    def test_loader_probe_failure_fails_open(self, tmp_path, monkeypatch):
-        import omlx.model_discovery as discovery
-
-        monkeypatch.setattr(discovery, "_loader_has_model", lambda *_: None, raising=False)
-        (tmp_path / "config.json").write_text(
-            json.dumps({"model_type": "ti2v"})
-        )
-        assert _is_unsupported_model(tmp_path) is False
 
     @pytest.mark.parametrize(
         "config",
@@ -2097,12 +2111,7 @@ class TestUnsupportedModels:
             {"model_type": "qwen3", "architectures": ["Qwen3ForSequenceClassification"]},
         ],
     )
-    def test_specialized_and_custom_configs_not_rejected(
-        self, tmp_path, monkeypatch, config
-    ):
-        import omlx.model_discovery as discovery
-
-        monkeypatch.setattr(discovery, "_loader_has_model", lambda *_: False, raising=False)
+    def test_specialized_and_custom_configs_not_rejected(self, tmp_path, config):
         (tmp_path / "config.json").write_text(json.dumps(config))
         assert _is_unsupported_model(tmp_path) is False
 
