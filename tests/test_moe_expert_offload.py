@@ -1112,6 +1112,24 @@ class TestParallelFetch:
         patch.setattr(meo.mx, "eval", evaluate)
         patch.setattr(cache, "_install", write)
 
+    @staticmethod
+    def _slow_reads(patch, meo, seconds):
+        """Delay every expert read: the byte reads and the overlap path's direct slot reads."""
+        import time
+
+        read, read_into = meo.CheckpointExpertStore.read, meo._pread_exact_into
+
+        def slow_read(plan):
+            time.sleep(seconds)
+            return read(plan)
+
+        def slow_read_into(fd, offset, dest):
+            time.sleep(seconds)
+            return read_into(fd, offset, dest)
+
+        patch.setattr(meo.CheckpointExpertStore, "read", staticmethod(slow_read))
+        patch.setattr(meo, "_pread_exact_into", slow_read_into)
+
     def test_expert_major_prefill_reads_next_chunk_before_eval(
         self, tmp_path, monkeypatch
     ):
@@ -1153,16 +1171,14 @@ class TestParallelFetch:
         assert kinds[first + 1] == "eval"  # Then its eval, after the read-ahead
         assert order.index(("write", order[first][1][0])) > first + 1
 
-    def test_overlap_dispatches_gather_before_the_first_write(
+    def test_overlap_dispatches_resident_gather_first_and_writes_no_slot(
         self, tmp_path, monkeypatch
     ):
         """Fetch/compute overlap on slow reads: the resident routes' gather is
-        dispatched before any slot write and evaluated before the first one,
-        the layer's output is dispatched last, and the output is bit-identical
-        to the resident model either way. Keepalive pulses interleave while
-        the reads are pending; they do not change the order of the three."""
-        import time
-
+        dispatched first and the layer's output last, the misses are read
+        straight into their slots (no slot write, so nothing to wait for
+        before one), and the output is bit-identical to the resident model
+        either way. Keepalive pulses interleave while the reads are pending."""
         import omlx.patches.moe_expert_offload as meo
 
         glu = _make_glu(seed=12)
@@ -1172,11 +1188,6 @@ class TestParallelFetch:
         idx = mx.array([[[0, 9]]], dtype=mx.int32)  # 0 hits, 9 misses
         ref = glu(x, idx)
         mx.eval(ref)
-        read = meo.CheckpointExpertStore.read
-
-        def slow_read(plan):
-            time.sleep(0.01)
-            return read(plan)
 
         def run(overlap):
             model, cache = self._wrap(tmp_path, glu, "4", monkeypatch)
@@ -1185,9 +1196,7 @@ class TestParallelFetch:
             w(x, warm)
             order = []
             with monkeypatch.context() as patch:
-                patch.setattr(
-                    meo.CheckpointExpertStore, "read", staticmethod(slow_read)
-                )
+                self._slow_reads(patch, meo, 0.01)
                 self._record_calls(patch, meo, cache, order)
                 out = w(x, idx)
             mx.eval(out)
@@ -1197,12 +1206,8 @@ class TestParallelFetch:
         off, off_order, off_counts = run(False)
         assert bool(mx.array_equal(ref, on)) and bool(mx.array_equal(ref, off))
         kinds = [kind for kind, _ in on_order]
-        assert kinds[0] == "dispatch"  # the resident gather, first
-        (y_hit,) = on_order[0][1]
-        before_write = on_order[: kinds.index("write")]
-        assert any(
-            a is y_hit for kind, args in before_write if kind == "eval" for a in args
-        )  # ... and evaluated before the first slot write
+        assert kinds[0] == "dispatch", on_order  # the resident gather, first
+        assert "write" not in kinds, kinds
         assert on_order[-1][0] == "dispatch" and on_order[-1][1][0] is on  # output
         assert off_order == [("write", 9)]
         assert on_counts == off_counts == (1, 3)
@@ -1211,8 +1216,9 @@ class TestParallelFetch:
         self, tmp_path, monkeypatch
     ):
         """Reads that land within the grace (page cache, fast storage) leave
-        the step as it is with the overlap off: no gather before the write,
-        no keepalive, no early dispatch, and the same bytes."""
+        the step serial: no early gather, no keepalive, no early dispatch,
+        and the same bytes. The overlap path still reads into the slot
+        directly, so it writes no slot."""
         import omlx.patches.moe_expert_offload as meo
 
         monkeypatch.setattr(meo, "_OVERLAP_GRACE_S", 5.0)  # every read is fast
@@ -1239,7 +1245,8 @@ class TestParallelFetch:
         on, on_order = run(True)
         off, off_order = run(False)
         assert bool(mx.array_equal(ref, on)) and bool(mx.array_equal(ref, off))
-        assert on_order == off_order == [("write", 9)]
+        assert on_order == [], on_order
+        assert off_order == [("write", 9)], off_order
 
     def test_overlap_keeps_gpu_busy_while_reads_are_pending(
         self, tmp_path, monkeypatch
@@ -1247,7 +1254,6 @@ class TestParallelFetch:
         """While the overlap path waits on slow reads it keeps submitting GPU
         work (the keepalive); the output stays bit-identical to the resident
         model, and with the overlap off nothing is submitted."""
-        import time
 
         import omlx.patches.moe_expert_offload as meo
 
@@ -1258,11 +1264,6 @@ class TestParallelFetch:
         idx = mx.array([[[0, 9]]], dtype=mx.int32)  # 0 hits, 9 misses
         ref = glu(x, idx)
         mx.eval(ref)
-        read = meo.CheckpointExpertStore.read
-
-        def slow_read(plan):
-            time.sleep(0.02)
-            return read(plan)
 
         def run(overlap):
             model, _ = self._wrap(tmp_path, glu, "4", monkeypatch)
@@ -1272,9 +1273,7 @@ class TestParallelFetch:
             submitted = []
             async_eval = mx.async_eval
             with monkeypatch.context() as patch:
-                patch.setattr(
-                    meo.CheckpointExpertStore, "read", staticmethod(slow_read)
-                )
+                self._slow_reads(patch, meo, 0.02)
                 patch.setattr(
                     meo.mx,
                     "async_eval",
@@ -1290,13 +1289,42 @@ class TestParallelFetch:
         assert n_on > 2 + 5  # the gather and the output, plus pulses during the reads
         assert n_off == 0
 
+    def test_failed_direct_read_frees_its_slot(self, tmp_path, monkeypatch):
+        """A miss whose read fails leaves its slot half written: the slot goes
+        back to the free list, the expert is not published, and the evicted
+        expert is gone too."""
+        import omlx.patches.moe_expert_offload as meo
+
+        glu = _make_glu(seed=16)
+        _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
+        model, cache = self._wrap(tmp_path, glu, "4", monkeypatch)
+        w = model.layers[0].experts.switch_glu
+        x = mx.random.normal((1, 1, D))
+        w(x, mx.array([[[0, 1]]], dtype=mx.int32))
+        free_before = len(cache.free)
+        read_into = meo._pread_exact_into
+
+        def fail_some(fd, offset, dest):
+            if len(dest) == cache._plans(9)[0][2].nbytes:
+                raise OSError("injected read failure")
+            return read_into(fd, offset, dest)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(meo, "_pread_exact_into", fail_some)
+            with pytest.raises(OSError, match="injected"):
+                w(x, mx.array([[[0, 9]]], dtype=mx.int32))
+        assert 9 not in cache.slot_of
+        assert len(cache.free) == free_before, (cache.free, free_before)
+        assert all(cache.slot_expert[s] == -1 for s in cache.free)
+        out = w(x, mx.array([[[0, 9]]], dtype=mx.int32))  # recovers on retry
+        assert bool(mx.array_equal(out, glu(x, mx.array([[[0, 9]]], dtype=mx.int32))))
+
     def test_overlap_matches_serial_cache_state(self, tmp_path, monkeypatch):
         """Overlap on and off are indistinguishable in everything but timing:
         outputs, slot contents, LRU order and counters, over decode steps that
         hit, miss and evict, whether the reads are slow (every step with a
         miss overlaps) or fast (every step stays serial). With the serial
         reader the overlap stays off."""
-        import time
 
         import omlx.patches.moe_expert_offload as meo
 
@@ -1306,11 +1334,6 @@ class TestParallelFetch:
         steps = [(mx.random.normal((2, 1, D)), _ri(2, 1, K)) for _ in range(6)]
         refs = [glu(x, i) for x, i in steps]
         mx.eval(*refs)
-        read = meo.CheckpointExpertStore.read
-
-        def slow_read(plan):
-            time.sleep(0.003)
-            return read(plan)
 
         def run(overlap, workers, slow=False):
             model, cache = self._wrap(tmp_path, glu, workers, monkeypatch)
@@ -1321,9 +1344,7 @@ class TestParallelFetch:
             outs = []
             with monkeypatch.context() as patch:
                 if slow:
-                    patch.setattr(
-                        meo.CheckpointExpertStore, "read", staticmethod(slow_read)
-                    )
+                    self._slow_reads(patch, meo, 0.003)
                 else:
                     patch.setattr(meo, "_OVERLAP_GRACE_S", 5.0)
                 patch.setattr(
@@ -1406,17 +1427,9 @@ class TestRealGeometry:
         """Slow reads split mixed decode steps into a resident and a missing
         gather; at real dimensions every row still matches the resident
         model's single gather."""
-        import time
-
         import omlx.patches.moe_expert_offload as meo
 
-        read = meo.CheckpointExpertStore.read
-
-        def slow_read(plan):
-            time.sleep(0.002)
-            return read(plan)
-
-        monkeypatch.setattr(meo.CheckpointExpertStore, "read", staticmethod(slow_read))
+        TestParallelFetch._slow_reads(monkeypatch, meo, 0.002)
         _, wrapped, glu = self._fresh(setup, 0.25)
         split = []
         glu_routes = wrapped._glu_routes

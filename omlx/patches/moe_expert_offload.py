@@ -89,6 +89,35 @@ def _pread_exact(fd: int, offset: int, nbytes: int) -> bytes:
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
+def _pread_exact_into(fd: int, offset: int, dest: memoryview) -> int:
+    got = 0
+    while got < len(dest):
+        n = os.preadv(fd, [dest[got:]], offset + got)
+        if not n:
+            raise OSError(f"short read of {len(dest)} bytes at {offset}")
+        got += n
+    return got
+
+
+def _read_into(plan: _ReadPlan, dest: memoryview) -> int:
+    """Read the plan's bytes into ``dest``; same replica routing as ``read``."""
+    if plan.copies is None:
+        return _pread_exact_into(plan.fd, plan.offset, dest)
+    return plan.copies.read(
+        plan.nbytes, lambda fd: _pread_exact_into(fd, plan.offset, dest)
+    )
+
+
+def _timed_read_into(layer: int):
+    def timed(plan: _ReadPlan, dest: memoryview) -> int:
+        start = _timeline.now()
+        n = _read_into(plan, dest)
+        _timeline.record("read", layer, plan.nbytes, start)
+        return n
+
+    return timed
+
+
 # safetensors dtype tag -> (numpy transport dtype, mlx dtype to view as).
 # bf16 has no numpy equivalent, so it travels as raw uint16 and is
 # reinterpreted on the mlx side; everything else converts directly.
@@ -576,15 +605,44 @@ class ExpertCache:
             for name, field, plan in self._plans(e)
         ]
 
+    def _submit_into(self, pool, e: int, slot: int) -> list:
+        """Start reading expert ``e`` straight into ``slot`` of the resident tables.
+
+        The bytes land in the arrays' own memory, past MLX: any graph that
+        still reads the slot sees them, so the caller must hold the only
+        pending reference to it (see :meth:`_ensure_ids`).
+        """
+        read = _timed_read_into(self.layer) if _timeline.ON else _read_into
+        return [
+            (
+                name,
+                field,
+                plan,
+                pool.submit(read, plan, self._slot_bytes(name, field, slot, plan)),
+            )
+            for name, field, plan in self._plans(e)
+        ]
+
+    def _slot_bytes(
+        self, name: str, field: int, slot: int, plan: _ReadPlan
+    ) -> memoryview:
+        table = memoryview(self.resident[name][field]).cast("B")
+        row = table.nbytes // self.capacity
+        if row != plan.nbytes:
+            raise ValueError(
+                f"{name} field {field}: slot row is {row} bytes but the checkpoint "
+                f"slab is {plan.nbytes}; the resident layout does not match the shard"
+            )
+        return table[slot * row : (slot + 1) * row]
+
     def _reserve(self, protected=frozenset()) -> int:
         """Claim a slot, evicting the lowest-count expert outside ``protected``."""
         if self.free:
             return self.free.pop()
         scores = self.score[self.slot_expert]
-        for e in protected:
-            slot = self.slot_of.get(e)
-            if slot is not None:
-                scores[slot] = np.inf
+        # By slot owner rather than slot_of: a slot still loading belongs to
+        # its expert before the expert is published.
+        scores[np.isin(self.slot_expert, list(protected))] = np.inf
         slot = int(np.argmin(scores))
         old_e = int(self.slot_expert[slot])
         del self.slot_of[old_e]
@@ -614,12 +672,15 @@ class ExpertCache:
             # A partial write invalidates the evicted expert too.
             self.free.append(slot)
             raise
+        self._publish(e, slot)
+        return slot
+
+    def _publish(self, e: int, slot: int) -> None:
         self.slot_of[e] = slot
         self.slot_expert[slot] = e
         self.map[e] = slot
         self.fetched_bytes += self.expert_bytes
         self.warm = len(self.slot_of) == self.n_experts
-        return slot
 
     def ensure(self, idx: mx.array) -> None:
         """Make every expert in ``idx`` resident; misses never evict the call's experts.
@@ -661,6 +722,17 @@ class ExpertCache:
         call's reads are waited on with the GPU kept busy (see
         :meth:`OffloadSwitchGLU._forward_overlap`). Returns whether that
         happened. ``pending`` holds reads from :meth:`_read_ahead`.
+
+        The decode overlap path reads each miss straight into a slot reserved
+        when its read is issued, so there is no slot write to wait for and no
+        barrier. That is safe only because the call starts with the routing
+        readback, and the routes depend on the tokens the previous step
+        sampled (or on the cache the previous prefill chunk evaluated): every
+        earlier gather over this layer's slots has run by then. The only
+        graph dispatched during the call, the resident routes' gather, never
+        reads a slot being evicted. The expert-major prefill path builds
+        several lazy gathers over the same slots before any is evaluated, so
+        it keeps the copy-on-write slot writes.
         """
         start = _timeline.now() if _timeline.ON else 0
         self._bind_staging()
@@ -686,6 +758,8 @@ class ExpertCache:
         sent = 0
         keepalive = barrier = None
         slow = False
+        direct = on_slow_read is not None and pool is not None and not pending
+        loading: dict[int, int] = {}  # expert -> slot its reads land in
 
         def prefetch(upto: int) -> None:
             nonlocal sent
@@ -694,7 +768,13 @@ class ExpertCache:
             while sent < min(upto, len(misses)):
                 e = misses[sent]
                 sent += 1
-                if e not in pending:
+                if e in pending:
+                    continue
+                if direct:
+                    slot = loading[e] = self._reserve(protected)
+                    self.slot_expert[slot] = e
+                    pending[e] = self._submit_into(pool, e, slot)
+                else:
                     pending[e] = self._submit(pool, e)
 
         try:
@@ -721,6 +801,12 @@ class ExpertCache:
                     keepalive.wait([f for _, _, _, f in group])
                     if _timeline.ON:
                         _timeline.record("keepalive", self.layer, len(group), waited)
+                if direct:
+                    for _, _, _, f in group:
+                        f.result()
+                    self._publish(e, loading.pop(e))
+                    del pending[e], group
+                    continue
                 if barrier is not None:
                     mx.eval(barrier)  # right before the first slot write
                     barrier = None
@@ -732,6 +818,10 @@ class ExpertCache:
                 del pending[e], group
         finally:
             _drain(pending)
+            # A slot whose reads did not all land holds a mix of two experts.
+            for slot in loading.values():
+                self.slot_expert[slot] = -1
+                self.free.append(slot)
         # No mx.eval here: installs are already-materialized host arrays, and
         # evaluating every resident tensor on every miss measured 22% slower
         # at identical peak memory. Prefill's transient is bounded by the
