@@ -867,6 +867,14 @@ def maybe_apply_pre_load_patches(
         if apply_k2_horizon_patch():
             logger.info("K2 Horizon pre-load patch applied for %s", model_name)
 
+    if model_type == "ergo":
+        # Registers the architecture (when absent) and the <ctrl3>/<ctrl4>
+        # tool parser before mlx-lm resolves either during load.
+        from ..patches.ergo import apply_ergo_patch
+
+        if apply_ergo_patch():
+            logger.info("Ergo pre-load patch applied for %s", model_name)
+
     if model_type == "hy_v3":
         from ..patches.hy_v3 import apply_hy_v3_patch
 
