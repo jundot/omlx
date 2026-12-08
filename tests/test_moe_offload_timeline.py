@@ -120,8 +120,9 @@ def _wrapped(tmp_path, n_layers=2):
 @needs_mlx
 class TestOffloadSpans:
     def test_decode_step_records_its_steps_in_order(self, tmp_path, recording):
-        """A decode step with misses: the routing readback, the reads and the
-        slot writes all lie inside the ensure, and the ensure inside the layer."""
+        """A decode step with misses: the routing readback and the ensure lie
+        inside the layer, and the reads inside the ensure. The reads land in
+        their slots, so the step records no install."""
         first, second = _wrapped(tmp_path)
         x = mx.random.normal((1, 1, D))
         idx = mx.array([[[3, 9]]], dtype=mx.int32)
@@ -136,8 +137,8 @@ class TestOffloadSpans:
         (layer,), (routing,), (ensure,) = by["layer"], by["routing"], by["ensure"]
         assert (layer["count"], routing["count"], ensure["count"]) == (K, K, 2)
         assert sum(s["count"] for s in by["read"]) == first.cache.fetched_bytes
-        assert len(by["install"]) == 2  # one per missing expert
-        for inner in [routing, ensure, *by["install"]]:
+        assert by["install"] == []
+        for inner in [routing, ensure]:
             assert layer["start_ns"] <= inner["start_ns"]
             assert inner["end_ns"] <= layer["end_ns"]
         for read in by["read"]:  # issued by the ensure, on the IO pool
@@ -182,13 +183,13 @@ class TestOffloadSpans:
         x = mx.random.normal((1, 1, D))
         mx.eval(glu(x, mx.array([[[0, 1]]], dtype=mx.int32)))
         timeline.flush()
-        read = meo.CheckpointExpertStore.read
+        read_into = meo._pread_exact_into
 
-        def slow_read(plan):
+        def slow_read_into(fd, offset, dest):
             time.sleep(0.02)
-            return read(plan)
+            return read_into(fd, offset, dest)
 
-        monkeypatch.setattr(meo.CheckpointExpertStore, "read", staticmethod(slow_read))
+        monkeypatch.setattr(meo, "_pread_exact_into", slow_read_into)
         mx.eval(glu(x, mx.array([[[0, 9]]], dtype=mx.int32)))  # 0 hits, 9 misses
         timeline.flush()
         waits = [s for s in _spans(recording) if s["span"] == "keepalive"]
