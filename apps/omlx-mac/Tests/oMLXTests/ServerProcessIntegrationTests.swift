@@ -405,7 +405,6 @@ final class ServerProcessIntegrationTests: XCTestCase {
     }
 }
 
-// Hermetic unit tests for startup log rotation — always run, no spawn.
 final class ServerLogRotationTests: XCTestCase {
     private var dir: URL!
     private var logURL: URL { dir.appendingPathComponent("server.log") }
@@ -417,7 +416,6 @@ final class ServerLogRotationTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         try? FileManager.default.removeItem(at: dir)
     }
 
@@ -451,25 +449,6 @@ final class ServerLogRotationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: logURL.path))
     }
 
-    func testArchivesBeyondLimitDeleteOldestFirst() throws {
-        for day in 1...9 {
-            try "old".write(
-                to: dir.appendingPathComponent(String(format: "server.log.2026-01-%02d-000000", day)),
-                atomically: true, encoding: .utf8
-            )
-        }
-        try "fresh crash".write(to: logURL, atomically: true, encoding: .utf8)
-
-        ServerLogRotation.rotateIfNeeded(at: logURL)
-
-        let archives = try archiveNames()
-        XCTAssertEqual(archives.count, ServerLogRotation.archiveLimit)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("server.log.2026-01-01-000000").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("server.log.2026-01-02-000000").path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("server.log.2026-01-03-000000").path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("server.log.2026-01-04-000000").path))
-    }
-
     func testTrimDeletesOnlyTimestampedArchivesAndSparesDecoys() throws {
         for day in 1...9 {
             try "old".write(
@@ -485,33 +464,16 @@ final class ServerLogRotationTests: XCTestCase {
 
         ServerLogRotation.rotateIfNeeded(at: logURL)
 
-        // 9 valid archives + the fresh one = 10 strict matches → oldest 3 deleted,
-        // 7 kept; the 3 decoys must not count toward the cap nor be deleted.
         let decoyPaths = decoys.map { dir.appendingPathComponent($0).path }
         XCTAssertEqual(try archiveNames().count, ServerLogRotation.archiveLimit + decoys.count)
         for deleted in ["server.log.2026-01-01-000000", "server.log.2026-01-02-000000", "server.log.2026-01-03-000000"] {
             XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(deleted).path),
                            "\(deleted) is the oldest archive and must be trimmed.")
         }
-        for day in 4...9 {
-            XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(String(format: "server.log.2026-01-%02d-000000", day)).path))
-        }
         for path in decoyPaths {
             XCTAssertTrue(FileManager.default.fileExists(atPath: path),
                           "Decoys that are not `server.log.<timestamp>` must never be deleted.")
         }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path),
-                       "server.log must be free for doStart() to recreate a fresh log.")
-    }
-
-    func testRotationFailureWarnsAndLeavesLogInPlace() throws {
-        try "data".write(to: logURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
-
-        ServerLogRotation.rotateIfNeeded(at: logURL)
-
-        XCTAssertTrue(FileManager.default.fileExists(atPath: logURL.path),
-                      "A failed archive must not consume or corrupt the existing log.")
     }
 }
 

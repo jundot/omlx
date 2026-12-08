@@ -709,19 +709,12 @@ final class ServerProcess: @unchecked Sendable {
 // MARK: - Startup log rotation
 
 enum ServerLogRotation {
-    // Mirrors the structured logger's default retention_days (omlx/settings.py).
     static let archiveLimit = 7
 
-    // Anchored at both ends: only the zero-padded, fixed-width stamps this
-    // code writes count as archives. User files like `server.log.old` or an
-    // unpadded `server.log.2026-12-6-143015.log` are never trimmed.
     private static let stampRegex = try! NSRegularExpression(
         pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$"
     )
 
-    /// Archives a non-empty child log as `<name>.<timestamp>` and trims
-    /// archives beyond `archiveLimit`. Never throws: a rotation failure must
-    /// not prevent server startup, so it warns and leaves the log in place.
     static func rotateIfNeeded(at logURL: URL) {
         do {
             let fm = FileManager.default
