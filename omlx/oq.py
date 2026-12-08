@@ -11359,21 +11359,26 @@ def _refine_streamed_qwen4_exp_final(source, config, working, writer, stats) -> 
     built = _streamed_qwen4_exp_final_modules(source, config)
     if built is None:
         return
-    mixer, head = built
+    _refine_qwen4_exp_final(*built, working, writer, stats)
+    del built
+    mx.clear_cache()
+
+
+def _refine_qwen4_exp_final(mixer, head, hidden_states, writer, stats) -> None:
     collector = _OQGramCollector()
     collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
     modules = dict(collector._prefixed_modules)
     try:
-        for hidden in working:
+        for hidden in hidden_states:
             collector.begin_forward()
             mixed = mixer._forward(hidden)
-            collector.collect_dense("language_model.lm_head", head, mixed)
-        modules["language_model.lm_head"] = head
+            if head is not None:
+                collector.collect_dense("language_model.lm_head", head, mixed)
+        if head is not None:
+            modules["language_model.lm_head"] = head
         _refine_captured(collector, modules, writer, stats)
     finally:
         collector.restore(mixer)
-    del mixer, head, built, modules, collector
-    mx.clear_cache()
 
 
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
@@ -12374,21 +12379,7 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
         if weight is None or weight.ndim != 2:
             return
     if mixer is not None:
-        collector = _OQGramCollector()
-        prefix = "language_model.model.hyper_connection_mixer."
-        collector.install(mixer, name_prefix=prefix)
-        modules = dict(collector._prefixed_modules)
-        try:
-            for hidden in hidden_states:
-                collector.begin_forward()
-                mixed = mixer._forward(hidden)
-                if module is not None:
-                    collector.collect_dense(name, module, mixed)
-            if module is not None:
-                modules[name] = module
-            _refine_captured(collector, modules, writer, stats)
-        finally:
-            collector.restore(mixer)
+        _refine_qwen4_exp_final(mixer, module, hidden_states, writer, stats)
         return
     norm = getattr(core, "norm", None)
     if norm is None:
