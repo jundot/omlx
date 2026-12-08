@@ -60,6 +60,10 @@ brew tap jundot/omlx https://github.com/jundot/omlx
 brew install jundot/omlx/omlx --with-custom-kernel   # With native custom kernels (needs full Xcode)
 # No full Xcode? brew install jundot/omlx/omlx installs without the kernels
 
+# Structured output pulls xgrammar, which drags in ~2 GB of torch. Skip it if you
+# never use grammars/reasoning parsers:
+brew install jundot/omlx/omlx --without-grammar
+
 # Upgrade to the latest version
 brew update && brew upgrade omlx
 
