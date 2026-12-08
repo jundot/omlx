@@ -41,7 +41,11 @@ _GATHER_ROWS_PER_EXPERT = 4
 # MoE families whose packed rows match their single-request chunks. Qwen MoE
 # routers and shared-expert gates pick kernels by row count at any length, so
 # holding their short rows back would cost throughput without a match.
-_EXACT_MOE_FAMILIES = {"glm5_next", "hy_v3"}
+_EXACT_MOE_FAMILIES = {"glm5_next", "hy_v3", "deepseek_v41"}
+# Families where contended packing only joins companions whose whole remainder
+# fits inside the remaining cap (e.g. CED models where partial companion slices
+# break tail alignment and mix encoder-only + decoder steps past the stall cap).
+_CONTENDED_FINISH_ONLY_FAMILIES = {"deepseek_v41"}
 
 _active_batch: contextvars.ContextVar[PackedBatch | None] = contextvars.ContextVar(
     "omlx_packed_batch", default=None
@@ -56,6 +60,7 @@ class PackedRow:
     tokens: mx.array
     cache: list[Any]
     rope_delta: float = 0.0
+    next_prefill_tokens: int | None = None
 
 
 class PackedBatch:
@@ -274,6 +279,11 @@ def _hy_v3_row_ops():
     return [h.MoEGate, h.MLP]
 
 
+def _deepseek_v41_mixers():
+    # DeepSeek V4.1 dispatches PackedRows directly in LanguageModel._forward.
+    return []
+
+
 # Families keyed by model type: VLM adapters by the wrapped language model,
 # mlx-lm models by ``args.model_type``. A family is added once its packed rows
 # are checked against single-request chunks on the real model.
@@ -283,6 +293,7 @@ _VLM_FAMILIES = {
     "qwen4_exp": _qwen4_exp_mixers,
     "qwen4_moe": _qwen4_exp_mixers,
     "glm5_next": _glm5_next_mixers,
+    "deepseek_v41": _deepseek_v41_mixers,
 }
 _MLX_LM_FAMILIES = {"qwen3_5_moe": _mlx_lm_qwen3_5_mixers, "hy_v3": _hy_v3_mixers}
 _ROW_OPS = {"glm5_next": _glm5_next_row_ops, "hy_v3": _hy_v3_row_ops}
@@ -316,15 +327,27 @@ def install_packed_prefill(model: Any) -> bool:
 
 def packed_min_row_tokens(model: Any) -> int:
     """Shortest chunk that may share a forward with other rows."""
-    args = getattr(getattr(model, "_language_model", model), "args", None)
+    language = getattr(model, "_language_model", model)
+    args = (
+        getattr(language, "args", None)
+        or getattr(language, "_config", None)
+        or getattr(model, "args", None)
+    )
     experts = getattr(args, "n_routed_experts", None) or getattr(
         args, "num_experts", None
     )
-    top_k = getattr(args, "num_experts_per_tok", None)
+    top_k = getattr(args, "num_experts_per_tok", None) or getattr(
+        args, "n_activated_experts", None
+    )
     if packed_prefill_family(model) in _EXACT_MOE_FAMILIES and experts and top_k:
         gather_rows = -(-_GATHER_ROWS_PER_EXPERT * int(experts) // int(top_k))
         return max(_MIN_PACKED_ROW_TOKENS, gather_rows)
     return _MIN_PACKED_ROW_TOKENS
+
+
+def packed_contended_finish_only(family: str | None) -> bool:
+    """Whether contended packing skips companions that cannot finish in the cap."""
+    return family in _CONTENDED_FINISH_ONLY_FAMILIES
 
 
 def _cache_offset(cache: list[Any]) -> int:
@@ -372,8 +395,12 @@ def run_packed_prefill(model: Any, rows: Sequence[PackedRow]) -> Any:
         position_ids = _position_ids(model, batch)
         if position_ids is not None:
             kwargs["position_ids"] = position_ids
-        if is_qwen4_exp_model_type(model.model_type):
+        if is_qwen4_exp_model_type(model.model_type) or model.model_type == "deepseek_v41":
             kwargs["skip_logits"] = True
+        if model.model_type == "deepseek_v41" and any(
+            row.next_prefill_tokens is not None for row in batch.rows
+        ):
+            kwargs["_ced_prefill"] = True
         return model._language_model(inputs, cache=caches, **kwargs)
     finally:
         _active_batch.reset(token)
