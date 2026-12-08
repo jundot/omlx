@@ -434,116 +434,28 @@ def _write_engine_commits(omlx_pkg_dir: Path):
         print(f"  Generated _engine_commits.json: {list(commits.keys())}")
 
 
-_MLX_WHEEL_DISTS = frozenset({"mlx", "mlx_metal"})
-_MACOS_WHEEL_TAG_RE = re.compile(
-    r"^Tag:\s*\S+-macosx_(\d+)_(\d+)_\S+\s*$", re.IGNORECASE
-)
-_PLIST_BUDDY = Path("/usr/libexec/PlistBuddy")
-
-
-def _parse_version_tuple(version: str) -> tuple[int, ...] | None:
-    parts = version.strip().split(".")
-    if not parts or any(not p.isdigit() for p in parts):
-        return None
-    return tuple(int(p) for p in parts)
-
-
-def _compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
-    width = max(len(left), len(right))
-    padded_left = left + (0,) * (width - len(left))
-    padded_right = right + (0,) * (width - len(right))
-    if padded_left < padded_right:
-        return -1
-    if padded_left > padded_right:
-        return 1
-    return 0
-
-
-def _wheel_min_macos_version(wheel_file: Path) -> tuple[int, int] | None:
-    versions: list[tuple[int, int]] = []
-    for line in wheel_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-        match = _MACOS_WHEEL_TAG_RE.match(line.strip())
-        if match:
-            versions.append((int(match.group(1)), int(match.group(2))))
-    return min(versions) if versions else None
-
-
-def resolve_bundle_min_macos_version(
-    site_packages: Path,
-    info_plist: Path | None = None,
-    default_version: str = "15.0",
-) -> str:
-    """Return the minimum macOS version required by the staged app bundle.
-
-    Takes the maximum of the app's existing LSMinimumSystemVersion and the
-    macOS wheel platform tags of the embedded mlx and mlx-metal distributions.
-    """
-    best_str = default_version
-    if info_plist is not None and info_plist.is_file():
-        with info_plist.open("rb") as f:
-            plist_data = plistlib.load(f)
-        existing = plist_data.get("LSMinimumSystemVersion")
-        if isinstance(existing, str) and _parse_version_tuple(existing) is not None:
-            best_str = existing.strip()
-
-    best_tuple = _parse_version_tuple(best_str) or (15, 0)
-    if not site_packages.is_dir():
-        return best_str
-
-    for entry in sorted(site_packages.iterdir()):
-        if not entry.is_dir() or not entry.name.endswith(".dist-info"):
-            continue
-        dist_stem = entry.name[: -len(".dist-info")]
-        dist_name = dist_stem.rsplit("-", 1)[0].lower().replace("-", "_")
-        if dist_name not in _MLX_WHEEL_DISTS:
-            continue
-        wheel_file = entry / "WHEEL"
-        if not wheel_file.is_file():
-            continue
-        wheel_ver = _wheel_min_macos_version(wheel_file)
-        if wheel_ver is not None and _compare_versions(wheel_ver, best_tuple) > 0:
-            best_tuple = wheel_ver
-            best_str = f"{wheel_ver[0]}.{wheel_ver[1]}"
-
-    return best_str
+_MACOS_WHEEL_TAG_RE = re.compile(r"^Tag: \S+-macosx_(\d+)_(\d+)_\S+$", re.M)
 
 
 def sync_bundle_min_macos_version(info_plist: Path, site_packages: Path) -> str:
-    """Update LSMinimumSystemVersion in Info.plist to match embedded MLX wheels."""
-    if not info_plist.is_file():
-        raise FileNotFoundError(f"Info.plist not found: {info_plist}")
-
-    version = resolve_bundle_min_macos_version(site_packages, info_plist)
-    if _PLIST_BUDDY.is_file():
-        set_result = subprocess.run(
-            [
-                str(_PLIST_BUDDY),
-                "-c",
-                f"Set :LSMinimumSystemVersion {version}",
-                str(info_plist),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if set_result.returncode != 0:
-            subprocess.run(
-                [
-                    str(_PLIST_BUDDY),
-                    "-c",
-                    f"Add :LSMinimumSystemVersion string {version}",
-                    str(info_plist),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        return version
-
     with info_plist.open("rb") as f:
-        plist_data = plistlib.load(f)
-    plist_data["LSMinimumSystemVersion"] = version
-    with info_plist.open("wb") as f:
-        plistlib.dump(plist_data, f)
+        current = plistlib.load(f)["LSMinimumSystemVersion"]
+    versions = [tuple(int(p) for p in current.split("."))]
+    for pattern in ("mlx-*.dist-info/WHEEL", "mlx_metal-*.dist-info/WHEEL"):
+        for wheel in site_packages.glob(pattern):
+            tags = _MACOS_WHEEL_TAG_RE.findall(wheel.read_text())
+            if tags:
+                versions.append(min((int(a), int(b)) for a, b in tags))
+    version = ".".join(str(p) for p in max(versions))
+    subprocess.run(
+        [
+            "/usr/libexec/PlistBuddy",
+            "-c",
+            f"Set :LSMinimumSystemVersion {version}",
+            str(info_plist),
+        ],
+        check=True,
+    )
     return version
 
 
