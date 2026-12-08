@@ -439,7 +439,9 @@ class DensePrefill:
         self.code, self.n, self.k, self.rot_in = code, n, k, rot_in
         self.nax = is_nax_available()
         self.words, self.rs, self.isign, self.osign = words, rs, isign, osign
-        self.cf = mx.array([codes.CENTRE[code]], dtype=mx.float32)
+        self.cf = mx.array(
+            [codes.threadgroup_centre(code, halves=not self.nax)], dtype=mx.float32
+        )
 
     def _bm(self, m: int) -> int:
         if not self.nax:

@@ -945,9 +945,12 @@ class MoEBlock:
         self.osd_gu = mx.concatenate(osd_gu)
         self.osd_dn = mx.concatenate(osd_dn)
         self.isd_dn = mx.concatenate(isd_dn)
-        centres = [codes.CENTRE[code], codes.CENTRE[self.shared_code]]
-        self.cf_prefill = mx.array(centres, dtype=mx.float32)
         self.nax = is_nax_available()
+        centres = [
+            codes.threadgroup_centre(c, halves=not self.nax)
+            for c in (code, self.shared_code)
+        ]
+        self.cf_prefill = mx.array(centres, dtype=mx.float32)
         self.bm = 32 if self.nax else 16
         self._tmpl_gu = self._tmpl(hidden, self.kr, self.rot_gu, 2 * inter)
         self._tmpl_dn = self._tmpl(inter, self.kr_dn, self.rot_dn, hidden) + [

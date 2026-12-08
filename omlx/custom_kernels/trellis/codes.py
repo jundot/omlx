@@ -143,9 +143,18 @@ def group_fma(code: str, rows: int = 1) -> str:
     return "\n".join(out)
 
 
+def threadgroup_centre(code: str, halves: bool) -> float:
+    """The centre of the fp16 values ``group_store`` writes."""
+    return CENTRE[code] + (0.0 if halves else 256.0)
+
+
 def group_to_threadgroup(code: str, row_stride: int, halves: bool) -> str:
     """``group_store``: decode one group (or, with ``halves``, half of it chosen
-    by ``h``) into threadgroup fp16 bytes, rows ``row_stride`` halves apart."""
+    by ``h``) into threadgroup fp16 values, rows ``row_stride`` halves apart.
+
+    A half group is stored as its bytes. A whole group is stored as
+    ``256 + byte``, built from the fp16 bit pattern (exponent 2^8, the byte in
+    the top mantissa bits) without an integer conversion."""
     if not halves:
         out = [
             "__attribute__((always_inline)) inline void group_store(uint pv, uint4 c, thread const uint* e, threadgroup half* o) {"
@@ -153,8 +162,10 @@ def group_to_threadgroup(code: str, row_stride: int, halves: bool) -> str:
         for ql in range(16):
             f, i = ql >> 2, 4 * (ql & 3)
             out.append(
-                f"  {{ {quad_d(code, ql)} *(threadgroup half4*)(o + {f} * {row_stride} + {i}) "
-                "= half4(as_type<uchar4>(d)); }"
+                f"  {{ {quad_d(code, ql)} "
+                "const half2 l = as_type<half2>(((d << 2u) & 0x03FC03FCu) | 0x5C005C00u); "
+                "const half2 h = as_type<half2>(((d >> 6u) & 0x03FC03FCu) | 0x5C005C00u); "
+                f"*(threadgroup half4*)(o + {f} * {row_stride} + {i}) = half4(l.x, h.x, l.y, h.y); }}"
             )
         out.append("}")
         return "\n".join(out)
