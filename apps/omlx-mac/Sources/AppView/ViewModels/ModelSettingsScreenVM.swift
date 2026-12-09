@@ -229,7 +229,6 @@ final class ModelSettingsScreenVM {
     static let vlmMtpDrafterConfigModelTypes: Set<String> = [
         "gemma4_assistant", "gemma4_unified_assistant", "qwen3_5_mtp",
     ]
-    /// DFlash drafters whose names carry no "dflash" token.
     static let dflashDrafterConfigModelTypes: Set<String> = [
         "muse_glimmer_assistant",
     ]
@@ -1323,8 +1322,6 @@ final class ModelSettingsScreenVM {
                     comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker"))
     }
 
-    /// Options for the DFlash draft-model picker: local DFlash drafters, or
-    /// every LLM/VLM when none is found, as the web modal does.
     func dflashDraftModelOptions() -> [(String, String)] {
         let base = allModels.filter { m in
             m.id != modelID && m.virtual != true
