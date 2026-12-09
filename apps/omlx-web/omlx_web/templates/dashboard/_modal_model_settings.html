@@ -628,7 +628,7 @@
                                             class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="">{{ t('modal.model_settings.draft_model_placeholder') }}</option>
                                         <template x-for="m in dflashDraftModelCandidates()" :key="m.id">
-                                            <option :value="m.model_path || m.id" x-text="m.id" :selected="modelSettings.dflash_draft_model === (m.model_path || m.id)"></option>
+                                            <option :value="m.model_path || m.id" x-text="m.display_name || m.id" :selected="modelSettings.dflash_draft_model === (m.model_path || m.id)"></option>
                                         </template>
                                     </select>
                                 </div>
@@ -674,7 +674,7 @@
                                         class="w-full px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-black bg-white">
                                     <option value="">{{ t('modal.model_settings.vlm_mtp_draft_model_placeholder') }}</option>
                                     <template x-for="m in vlmMtpDraftModelCandidates()" :key="m.id">
-                                        <option :value="m.id" x-text="m.id"></option>
+                                        <option :value="m.id" x-text="m.display_name || m.id"></option>
                                     </template>
                                 </select>
                                 <label class="block text-xs font-medium text-neutral-600 mt-2">{{ t('modal.model_settings.vlm_mtp_block_size') }}</label>
@@ -1785,7 +1785,7 @@
                                             class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="">{{ t('modal.model_settings.draft_model_placeholder') }}</option>
                                         <template x-for="m in specPrefillDraftModelCandidates()" :key="m.id">
-                                            <option :value="m.model_path || m.id" x-text="m.id" :selected="modelSettings.specprefill_draft_model === (m.model_path || m.id)"></option>
+                                            <option :value="m.model_path || m.id" x-text="m.display_name || m.id" :selected="modelSettings.specprefill_draft_model === (m.model_path || m.id)"></option>
                                         </template>
                                     </select>
                                     <p class="text-xs text-neutral-400 mt-1">{{ t('modal.model_settings.specprefill_draft_model_hint') }}</p>
