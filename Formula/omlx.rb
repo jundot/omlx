@@ -1,8 +1,8 @@
 class Omlx < Formula
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/jundot/omlx"
-  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.3.tar.gz"
-  sha256 "ccc4939f6ee9ec57a56b8b26333d1e5c0f5b4723d8165ba33cb87832ddac01ac"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"
+  sha256 "29cdb943e36971bf6db9680c9b4ce5fe6d83325dcf5bc946644c641e131f30a6"
   license "Apache-2.0"
 
   head "https://github.com/jundot/omlx.git", branch: "main"
@@ -36,6 +36,7 @@ class Omlx < Formula
     run [opt_bin/"omlx", "serve"]
     keep_alive true
     working_dir var
+    process_type :interactive
     log_path var/"log/omlx.log"
     error_log_path var/"log/omlx.log"
     # launchd KeepAlive respawns the process, so it is a supervisor in the

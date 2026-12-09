@@ -26,30 +26,20 @@ import numpy as np
 from ...oq import (
     _OQE_REFINE_SAMPLES,
     _OQE_REFINE_SEQ_LENGTH,
-    _OQRefineWriter,
-    _refine_affine_codes,
-    _shrunk_gram,
+    _refine_expert_grams,
 )
 from ...oqh import format as oqh_format
-from ...oqh import targets as oqh_targets
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
 from .oq_inventory import projection_inventory
 from .oqh import (
     expert_layer,
-    expert_owner,
-    float_experts,
     iter_expert_grams,
     plan_widths,
     planned_bytes,
     write_experts,
 )
 from .sharding import ShardWriter
-from .storage import (
-    ENGRAM_FP8_SCALE_DTYPES,
-    ENGRAM_FP8_WEIGHT_DTYPES,
-    TensorFile,
-    decode_array,
-)
+from .storage import TensorFile, decode_array
 
 logger = logging.getLogger(__name__)
 
@@ -143,31 +133,8 @@ def source_budget(
         with (source / filename).open("rb") as f:
             size = struct.unpack("<Q", f.read(8))[0]
             headers[filename] = json.loads(f.read(size))
-    tables = source_engram_tables(mapping, config)
-    engram_params = engram_bytes = 0
-    engram_keys = set()
-    for table in tables.values():
-        weight_key = table["weight_key"]
-        info = headers[mapping[weight_key]][weight_key]
-        shape, dtype = info["shape"], info["dtype"]
-        count = math.prod(shape) * (2 if dtype in ("I8", "U8") else 1)
-        engram_params += count
-        if engram_bits is None:
-            for field in ("weight_key", "scale_key", "bias_key"):
-                key = table[field]
-                if key is not None:
-                    start, end = headers[mapping[key]][key]["data_offsets"]
-                    engram_bytes += end - start
-        else:
-            if len(shape) != 2 or shape[-1] % 32:
-                raise ValueError("Engram rows must divide into 32-channel groups")
-            engram_bytes += count * engram_bits // 8 + count // 32 * 4
-        engram_keys.update(
-            weight_key.removesuffix(".weight") + suffix
-            for suffix in (".weight", ".scale", ".scales", ".biases")
-        )
-
     params = output_bytes = draft_tensors = 0
+    engram_params = engram_bytes = 0
     for name, filename in mapping.items():
         if name.startswith("mtp."):
             if not preserve_mtp:
@@ -176,10 +143,21 @@ def source_budget(
         if text_only and name.startswith(("vision.", "aligner.", "image_")):
             continue
         info = headers[filename][name]
-        if name in engram_keys or name.endswith(".scale"):
+        if ".engram.embed." in name and engram_bits is None:
+            engram_bytes += info["data_offsets"][1] - info["data_offsets"][0]
+            if name.endswith(".weight"):
+                engram_params += math.prod(info["shape"])
+            continue
+        if name.endswith(".scale"):
             continue
         shape, dtype = info["shape"], info["dtype"]
         count = math.prod(shape) * (2 if dtype in ("I8", "U8") else 1)
+        if ".engram.embed." in name:
+            if len(shape) != 2 or shape[-1] % 32:
+                raise ValueError("Engram rows must divide into 32-channel groups")
+            engram_params += count
+            engram_bytes += count * engram_bits // 8 + count // 32 * 4
+            continue
         params += count
         if dtype.startswith("F8_E4M3"):
             output_bytes += (
@@ -353,14 +331,12 @@ def copy_engram(
         scales = located[1][2]
         rows, width = weight["shape"]
         if (
-            weight["dtype"] not in ENGRAM_FP8_WEIGHT_DTYPES
-            or scales["dtype"] not in ENGRAM_FP8_SCALE_DTYPES
+            not weight["dtype"].startswith("F8_E4M3")
+            or not scales["dtype"].startswith("F8_E8M0")
             or scales["shape"] != [rows, width // 32]
         ):
             raise ValueError("Only FP8 Engram tables with E8M0 block scales copy")
         mode = "mxfp8"
-    elif weight["dtype"] not in {"BF16", "F16", "F32"}:
-        raise ValueError("Only dense floating-point Engram tables copy without a scale")
     header, offset = {}, 0
     for name, _, entry, _, length in located:
         header[f"{module_name}.{name}"] = {
@@ -418,73 +394,34 @@ def refine_experts(source, destination, weight_map, quantized, progress=None):
         and ".ffn.experts." in name
         and spec.get("mode") == "affine"
     }
-    stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0}
     if not names:
         return {"status": "skipped", "reason": "no affine routed experts"}
-    layers = {expert_layer(name) for name in names}
-    # The writer only sees these tensors: V4.1 specs have no global default for
-    # the rest, and flushing a shard keeps every tensor it does not rewrite.
-    expert_map = {k: v for k, v in weight_map.items() if k.rsplit(".", 1)[0] in names}
-    writer = _OQRefineWriter(Path(destination), expert_map, quantized)
     grams = iter_expert_grams(
         source,
-        layers,
+        {expert_layer(name) for name in names},
         num_samples=_OQE_REFINE_SAMPLES,
         seq_length=_OQE_REFINE_SEQ_LENGTH,
     )
-    for done, (i, experts, collector) in enumerate(grams, start=1):
-        for part in ("w1", "w3", "w2"):
-            name = f"language_model.layers.{i}.ffn.experts.{part}"
-            if name not in names:
-                continue
-            owner = expert_owner(collector, name)
-            module = getattr(experts, part)
-            packed, scales, biases = writer.read(name)
-            bits, group_size = writer.spec(name)
-            n_exp, out_dim, in_dim = (
-                int(packed.shape[0]),
-                int(packed.shape[1]),
-                int(packed.shape[2]) * 32 // bits,
+    return _refine_expert_grams(
+        destination,
+        weight_map,
+        quantized,
+        names,
+        (
+            (
+                i,
+                {
+                    f"language_model.layers.{i}.ffn.experts.{part}": getattr(
+                        experts, part
+                    )
+                    for part in ("w1", "w3", "w2")
+                },
+                collector,
             )
-            parts, before, after, changed = [], 0.0, 0.0, False
-            for first, stop in collector.expert_ranges(owner, n_exp, in_dim, out_dim):
-                hessian = _shrunk_gram(collector.switch_gram(owner, first, stop))
-                result = _refine_affine_codes(
-                    float_experts(module, first, stop),
-                    packed[first:stop],
-                    scales[first:stop],
-                    biases[first:stop],
-                    hessian,
-                    bits,
-                    group_size,
-                )
-                del hessian
-                if result is None:
-                    parts.append(packed[first:stop])
-                else:
-                    parts.append(result[0])
-                    before, after, changed = before + result[1], after + result[2], True
-                mx.clear_cache()
-            if changed:
-                writer.write(name, mx.concatenate(parts))
-                stats["tensors"] += 1
-                stats["before"] += before
-                stats["after"] += after
-            else:
-                stats["kept"] += 1
-        writer.layer_done(i)
-        if progress is not None:
-            progress(done, len(layers))
-        logger.info("V4.1 oQe refine: layer %d done (%d/%d)", i, done, len(layers))
-    writer.finish()
-    gain = 1.0 - stats["after"] / stats["before"] if stats["before"] > 0 else 0.0
-    logger.info(
-        "V4.1 oQe refine: %d expert tensors refined (%d kept), Hessian error -%.1f%%",
-        stats["tensors"],
-        stats["kept"],
-        100.0 * gain,
+            for i, experts, collector in grams
+        ),
+        progress,
     )
-    return {"status": "done", **stats, "hessian_error_reduction": round(gain, 4)}
 
 
 def quantize(
@@ -509,28 +446,20 @@ def quantize(
     imatrix_seq_length=512,
     preserve_ngram_table=False,
     hadamard=False,
-    engram_mode="auto",
 ):
     from ...oq import (
         _OQ_BPW_TARGETS,
         _emit_progress,
-        _engram_output_bits,
         _get_predicate_bits,
         _lookup_imatrix_importance,
+        _offload_table_bits,
         _validate_v41_oq_settings,
     )
 
     _validate_v41_oq_settings(oq_level, dtype, group_size)
-    if hadamard and oq_level >= oqh_targets.DEEPSEEK_V41.max_level:
-        raise ValueError(
-            "V4.1 oQh re-rounds the routed experts below oQ4; oQ4 keeps the "
-            "source FP4 experts"
-        )
     # Engram sits outside the bit budget and calibration reads the source
     # checkpoint, so keeping it at source precision changes no other tensor.
-    if preserve_ngram_table:
-        engram_mode = "preserve"
-    engram_bits = _engram_output_bits(engram_mode, oq_level)
+    engram_bits = None if preserve_ngram_table else _offload_table_bits(oq_level)
     if oq_level == 4 and (sensitivity_model_path or sensitivity_map_override):
         raise ValueError(
             "V4.1 original-precision oQ4 does not use sensitivity overrides"
@@ -638,7 +567,7 @@ def quantize(
     projection_start = engram_start + engram_span
     for i, (name, table) in enumerate(tables.items()):
         if engram_bits is not None and _get_predicate_bits(
-            name + ".weight", config, oq_level, 64, engram_mode
+            name + ".weight", config, oq_level, 64
         ) != (engram_bits, 32, "affine"):
             raise ValueError("V4.1 Engram policy differs from Qwen4-Exp")
         filename = f".model-engram-{i:02d}.safetensors"

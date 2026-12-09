@@ -155,6 +155,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     struct HuggingFaceDTO: Codable, Equatable, Sendable {
         let endpoint: String
         let hfCacheEnabled: Bool?
+        let tokenSet: Bool?
     }
 
     /// Mirrors `omlx.settings.SamplingSettings`. The full server surface
@@ -210,14 +211,54 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let splashActivations: String?
         let splashMaxMemoryGb: Double?
         let splashSsdCacheGb: Double?
+        let splashSparseKvMemoryGb: Double?
         let splashAnePrefill: Bool?
         let splashMaxConcurrentRequests: Int?
+        let splashStrictThinking: Bool?
+        let transformersEngineEnabled: Bool?
+        let latestTransformersEnabled: Bool?
     }
 
     /// Read-only `external_engines` block: the launcher each external engine
     /// would run on this Mac, and the models it serves now.
     struct ExternalEnginesStatus: Codable, Equatable, Sendable {
         let splash: SplashStatus?
+        let transformers: TransformersStatus?
+    }
+
+    struct TransformersStatus: Codable, Equatable, Sendable {
+        let torchVersion: String?
+        let restartRequired: Bool
+        let runtime: TorchRuntime
+        let latest: LatestTransformers
+
+        struct TorchRuntime: Codable, Equatable, Sendable {
+            let state: String
+            let version: String
+            let downloadBytes: Int
+            let downloadedBytes: Int
+            let sizeBytes: Int?
+            let error: String?
+            let active: Bool
+        }
+
+        struct LatestTransformers: Codable, Equatable, Sendable {
+            let state: String
+            let version: String?
+            let packages: [String]
+            let downloadBytes: Int
+            let downloadedBytes: Int
+            let error: String
+            let bundledVersion: String?
+            let activeVersion: String?
+            let failure: String
+            let restartRequired: Bool
+        }
+    }
+
+    struct LatestTransformersOnPyPI: Codable, Equatable, Sendable {
+        let version: String
+        let newer: Bool
     }
 
     struct SplashStatus: Codable, Equatable, Sendable {
@@ -336,8 +377,12 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var splashActivations: String? = nil
     var splashMaxMemoryGb: PatchOptionalInt? = nil
     var splashSsdCacheGb: PatchOptionalInt? = nil
+    var splashSparseKvMemoryGb: PatchOptionalInt? = nil
     var splashAnePrefill: Bool? = nil
     var splashMaxConcurrentRequests: PatchOptionalInt? = nil
+    var splashStrictThinking: Bool? = nil
+    var transformersEngineEnabled: Bool? = nil
+    var latestTransformersEnabled: Bool? = nil
 
     /// Path to an MCP server config file. Empty string clears the field on
     /// the server (`global_settings.mcp.config_path = None`). Shared across
@@ -373,6 +418,9 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// HF_ENDPOINT env var to the HF default (huggingface.co). Patches in-
     /// place via `omlx/admin/routes.py:2804`.
     var hfEndpoint: String? = nil
+    /// Hugging Face access token. Empty string clears the stored token.
+    /// The server never returns it; `huggingface.token_set` reports presence.
+    var hfToken: String? = nil
     /// Discover MLX-compatible models from the standard Hugging Face Hub
     /// local cache. Server default is true.
     var hfCacheEnabled: Bool? = nil

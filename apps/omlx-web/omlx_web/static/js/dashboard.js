@@ -182,6 +182,7 @@
             globalSettings: {
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
+                tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
                 model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
@@ -189,7 +190,7 @@
                 sampling: { max_context_window: 32768, max_context_window_policy: null, max_tokens: 32768, temperature: 1.0, top_p: 0.95, top_k: 0, repetition_penalty: 1.0 },
                 mcp: { config_path: '', expose_tools: true },
                 usage: { usage_history: true },
-                huggingface: { endpoint: '', hf_cache_enabled: true, hf_cache_path: '' },
+                huggingface: { endpoint: '', hf_cache_enabled: true, hf_cache_path: '', token_set: false },
                 network: { http_proxy: '', https_proxy: '', no_proxy: '', ca_bundle: '' },
                 auth: { api_key_set: false, api_key: '', skip_api_key_verification: false, allow_unauthenticated_inference: false, sub_keys: [] },
                 claude_code: { mode: 'cloud', opus_model: null, sonnet_model: null, haiku_model: null, desktop_enabled: false },
@@ -222,11 +223,21 @@
                     splash_activations: 'bf16',
                     splash_max_memory_gb: null,
                     splash_ssd_cache_gb: null,
+                    splash_sparse_kv_memory_gb: null,
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
+                    splash_strict_thinking: false,
+                    transformers_engine_enabled: false,
+                    latest_transformers_enabled: false,
                 },
                 external_engines: {
                     splash: { available: false, path: null, auto_detected: null, version: null, label: null, reason: '', install_hint: '', models: [] },
+                    transformers: {
+                        torch_version: null,
+                        restart_required: false,
+                        runtime: { state: 'not_installed', version: '', download_bytes: 0, downloaded_bytes: 0, size_bytes: null, error: '', active: false },
+                        latest: { state: 'not_installed', version: null, packages: [], size_bytes: null, download_bytes: 0, downloaded_bytes: 0, error: '', bundled_version: null, active_version: null, failure: '', restart_required: false },
+                    },
                 },
                 ui: { language: 'en', dashboard_layout: null },
                 idle_timeout: { idle_timeout_seconds: null },
@@ -238,6 +249,9 @@
             // Splash launcher path row: manual entry when not detected or changed
             splashPath: { editing: false, draft: '', error: '', saving: false },
             splashOptionsError: '',
+            transformersError: '',
+            transformersPolling: false,
+            latestTransformersPypi: null,
             // Claude Desktop gateway profile state (macOS auto-config)
             claudeDesktop: { configured: false, working: false, message: '' },
             // Engines selectable for the DDGS Custom provider (ddgs 9.14.1 text registry)
@@ -393,6 +407,7 @@
                 avg_prefill_tps: 0.0,
                 avg_generation_tps: 0.0,
                 total_requests: 0,
+                scheme: 'http',
                 host: '127.0.0.1',
                 port: 8000,
                 api_key_set: false,
@@ -499,6 +514,7 @@
             showHfMirrorModal: false,
             hfMirrorEndpoint: '',
             hfMirrorSaving: false,
+            hfTokenInput: '',
 
             // Update check state
             updateAvailable: false,
@@ -509,7 +525,6 @@
 
             // HF Downloader state
             hfRepoId: '',
-            hfToken: '',
             hfDownloading: false,
             hfTasks: [],
             hfModels: [],
@@ -638,7 +653,7 @@
             oqDtype: 'bfloat16',
             oqSensitivityModelPath: '',
             oqPreserveMtp: false,
-            oqEngramPrecision: 'auto',
+            oqPreserveNgram: false,
             oqMtpAssistantPath: '',
             oqEnhanced: false,
             oqHadamard: false,
@@ -647,12 +662,10 @@
             oqeStrictImatrix: false,
 
             // oQ Uploader state
-            uploadHfToken: localStorage.getItem('omlx-hf-upload-token') || '',
             uploadHfUsername: '',
             uploadHfOrgs: [],
             uploadHfNamespace: '',
             uploadTokenValidated: false,
-            uploadTokenValidating: false,
             uploadOqModels: [],
             uploadAllModels: [],
             uploadOqModelsLoaded: false,
@@ -704,6 +717,8 @@
             benchUploading: false,
             benchUploadSkipped: null,  // { reason, features } from the upload_skipped event
             benchUploadFlags: [],      // [{key, label}] acceleration active during the run
+            benchDrafter: null,
+            benchUnattached: [],
             // { bench_id, model_id } when the server reports a running bench
             // that is NOT the one this tab is displaying. Drives the "another
             // bench is running" banner.
@@ -714,6 +729,9 @@
             // Config of the run on screen; the form may already describe a queued one.
             benchRun: null,
             benchCompleted: [],
+            throughputWindowMs: 5 * 60 * 1000,
+            avgGenTps: 0,
+            avgPrefillTps: 0,
 
             // Bench sub-tab & dropdown
             benchTab: 'throughput',
@@ -816,6 +834,7 @@
                 // Apply theme
                 this.applyTheme();
                 this.applyTabStateFromUrl();
+                localStorage.removeItem('omlx-hf-upload-token');
 
                 await Promise.all([
                     this.loadGlobalSettings(),
@@ -928,6 +947,9 @@
                     }
                     if (this.modelsTab === 'quantizer') {
                         loads.push(this.loadOQModels());
+                    }
+                    if (this.modelsTab === 'uploader' && !this.uploadTokenValidated) {
+                        loads.push(this.validateUploadToken());
                     }
                     if (this.msInitialized && this.msAvailable) {
                         loads.push(this.loadMSTasks());
@@ -1187,6 +1209,7 @@
                     this.loadOQModels();
                 }
                 if (tab === 'uploader') {
+                    if (!this.uploadTokenValidated) this.validateUploadToken();
                     if (!this.uploadOqModelsLoaded) this.loadUploadOqModels();
                     this.loadUploadTasks();
                 }
@@ -1312,6 +1335,7 @@
                             ...this.globalSettings,
                             ...data,
                             server: { ...this.globalSettings.server, ...data.server },
+                            tls: { ...this.globalSettings.tls, ...data.tls },
                             model: { ...this.globalSettings.model, ...data.model, model_dirs: modelDirs },
                             memory: { ...this.globalSettings.memory, ...data.memory },
                             scheduler: { ...this.globalSettings.scheduler, ...data.scheduler },
@@ -1483,6 +1507,10 @@
                             gpu_keep_warm_idle_window: this.globalSettings.server.gpu_keep_warm_idle_window,
                             distributed_inference_enabled: this.globalSettings.server.distributed_inference_enabled,
                             max_audio_upload_size: this.globalSettings.server.max_audio_upload_size,
+                            tls_enabled: this.globalSettings.tls.enabled,
+                            tls_port: this.globalSettings.tls.port,
+                            tls_cert_file: this.globalSettings.tls.cert_file,
+                            tls_key_file: this.globalSettings.tls.key_file,
                             model_dirs: this.globalSettings.model.model_dirs.filter(d => d.trim()),
                             model_fallback: this.globalSettings.model.model_fallback,
                             hide_helper_models: this.globalSettings.model.hide_helper_models,
@@ -1943,7 +1971,13 @@
                 }
                 return this.loraAdapters;
             },
+            loraAdapterDisabled(a) {
+                return !!a.problem && a.path !== this.modelSettings.lora_adapter;
+            },
             loraAdapterLabel(a) {
+                if (this.loraAdapterDisabled(a)) {
+                    return [a.id, window.t('modal.model_settings.lora_adapter_unsupported')].join(' · ');
+                }
                 const parts = [a.id];
                 if (a.rank) parts.push('r' + a.rank);
                 if (a.size_formatted) parts.push(a.size_formatted);
@@ -2283,12 +2317,8 @@
                         s.deepseek_v41_ced_prefill_enabled !== false,
                     deepseek_v41_ced_prefill_supported:
                         String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_') === 'deepseek_v41',
-                    qwen4_gdn_decode_wide_proj:
-                        s.qwen4_gdn_decode_wide_proj === true,
                     activation_fp16_enabled: s.activation_fp16_enabled === true,
                     activation_fp16_supported: model?.activation_fp16_supported === true,
-                    qwen4_gdn_decode_wide_proj_supported:
-                        String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_') === 'qwen4_exp',
                     deepseek_v41_engram_ssd_offload: model?.deepseek_v41_engram_ssd_offload_forced === true
                         || s.deepseek_v41_engram_ssd_offload === true,
                     deepseek_v41_engram_ssd_offload_requested:
@@ -3468,7 +3498,7 @@
             isA8PrefillModel(model) {
                 const type = String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_');
                 // Exact matches: only these validated families have routed-expert A8.
-                return ['qwen4_exp', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl'].includes(type)
+                return ['qwen4_exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl'].includes(type)
                     || ['qwen3_5', 'qwen3_6', 'qwen3_8'].some(prefix => type.startsWith(prefix));
             },
 
@@ -3640,8 +3670,6 @@
                     prefill_helper_layers: ms.prefill_helper_node_id && ms.prefill_helper_layers
                         ? parseInt(ms.prefill_helper_layers, 10)
                         : null,
-                    qwen4_gdn_decode_wide_proj:
-                        !!ms.qwen4_gdn_decode_wide_proj,
                     activation_fp16_enabled: !!ms.activation_fp16_enabled,
                     deepseek_v41_engram_ssd_offload:
                         ms.deepseek_v41_engram_ssd_offload_forced
@@ -4338,7 +4366,7 @@
                 const sonnetModel = this.globalSettings.claude_code.sonnet_model || 'select-a-model';
                 const haikuModel = this.globalSettings.claude_code.haiku_model || 'select-a-model';
                 const parts = [];
-                parts.push(this.shellEnvAssign('ANTHROPIC_BASE_URL', `http://${this.displayHost}:${port}`));
+                parts.push(this.shellEnvAssign('ANTHROPIC_BASE_URL', `${this.stats.scheme}://${this.displayHost}:${port}`));
                 if (authToken) {
                     parts.push(this.shellEnvAssign('ANTHROPIC_AUTH_TOKEN', authToken));
                 }
@@ -4859,8 +4887,10 @@
                             splash_activations: this.globalSettings.integrations.splash_activations,
                             splash_max_memory_gb: this.globalSettings.integrations.splash_max_memory_gb,
                             splash_ssd_cache_gb: this.globalSettings.integrations.splash_ssd_cache_gb,
+                            splash_sparse_kv_memory_gb: this.globalSettings.integrations.splash_sparse_kv_memory_gb,
                             splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
                             splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
+                            splash_strict_thinking: this.globalSettings.integrations.splash_strict_thinking,
                         }),
                     });
                     if (!response.ok) {
@@ -4910,7 +4940,7 @@
                     const response = await fetch('/admin/api/hf/download', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ repo_id: repoId, hf_token: this.hfToken }),
+                        body: JSON.stringify({ repo_id: repoId }),
                     });
                     const data = await response.json().catch(() => ({}));
                     if (!response.ok) {
@@ -4929,7 +4959,14 @@
                 const engines = this.modelSettings.external_engines || [];
                 const selected = engines.find(e => e.id === this.effectiveExternalEngine());
                 if (selected) return selected.compatible ? '' : selected.reason;
-                return engines.some(e => e.compatible) ? '' : (engines[0]?.reason || '');
+                if (engines.some(e => e.compatible)) return '';
+                return engines.map(e => engines.length > 1 ? `${e.label}: ${e.reason}` : e.reason).join(' ');
+            },
+
+            externalEngineNote() {
+                const engines = this.modelSettings.external_engines || [];
+                const selected = engines.find(e => e.id === this.effectiveExternalEngine());
+                return selected?.compatible ? (selected.note || '') : '';
             },
 
             // Saves a Splash size in GB; empty means automatic. A value the
@@ -4973,6 +5010,123 @@
                     this.loadModels();
                 }
                 this.splashPath.saving = false;
+            },
+
+            get transformersStatus() {
+                return this.globalSettings.external_engines.transformers;
+            },
+
+            torchRuntimeText() {
+                const engine = this.transformersStatus;
+                const runtime = engine.runtime;
+                const size = (bytes) => this.formatSizeBytes(bytes);
+                if (engine.torch_version && !runtime.active) {
+                    return window.t('settings.integrations.transformers.runtime_system').replace('{version}', engine.torch_version);
+                }
+                if (runtime.state === 'installing') {
+                    return window.t('settings.integrations.transformers.runtime_downloading')
+                        .replace('{done}', size(runtime.downloaded_bytes)).replace('{total}', size(runtime.download_bytes));
+                }
+                if (runtime.state === 'installed') {
+                    return window.t('settings.integrations.transformers.runtime_installed')
+                        .replace('{version}', runtime.version).replace('{size}', size(runtime.size_bytes));
+                }
+                return window.t('settings.integrations.transformers.runtime_hint')
+                    .replace('{version}', runtime.version).replace('{size}', size(runtime.download_bytes));
+            },
+
+            async transformersRuntimeRequest(method, path) {
+                this.transformersError = '';
+                try {
+                    const response = await fetch('/admin/api/transformers-runtime' + path, { method });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        this.transformersError = data.detail || window.t('settings.integrations.save_failed');
+                        return;
+                    }
+                    this.globalSettings.external_engines.transformers = data;
+                } catch (err) {
+                    this.transformersError = String(err);
+                }
+            },
+
+            get latestTransformers() {
+                return this.transformersStatus.latest;
+            },
+
+            latestTransformersText() {
+                const latest = this.latestTransformers;
+                const key = (name) => window.t('settings.integrations.transformers.' + name);
+                if (latest.state === 'installing') {
+                    if (latest.download_bytes && latest.downloaded_bytes >= latest.download_bytes) return key('latest_checking');
+                    return key('runtime_downloading')
+                        .replace('{done}', this.formatSizeBytes(latest.downloaded_bytes)).replace('{total}', this.formatSizeBytes(latest.download_bytes));
+                }
+                const parts = [key('latest_bundled').replace('{version}', latest.bundled_version)];
+                if (latest.version) parts.push(key('latest_downloaded').replace('{version}', latest.version));
+                if (this.latestTransformersPypi?.version) parts.push(key('latest_pypi').replace('{version}', this.latestTransformersPypi.version));
+                return parts.join(' · ');
+            },
+
+            async loadLatestTransformersPypi() {
+                if (this.latestTransformersPypi) return;
+                this.latestTransformersPypi = { version: '', newer: false, error: '' };
+                try {
+                    const response = await fetch('/admin/api/transformers-runtime/latest/pypi');
+                    const data = await response.json().catch(() => ({}));
+                    this.latestTransformersPypi = response.ok ? data : { version: '', newer: false, error: data.detail || window.t('settings.integrations.save_failed') };
+                } catch (err) {
+                    this.latestTransformersPypi = { version: '', newer: false, error: String(err) };
+                }
+            },
+
+            async removeLatestTransformers() {
+                const latest = this.latestTransformers;
+                const message = window.t('settings.integrations.transformers.latest_remove_confirm')
+                    .replace('{version}', latest.version).replace('{size}', this.formatSizeBytes(latest.size_bytes));
+                if (!window.confirm(message)) return;
+                await this.transformersRuntimeRequest('DELETE', '/latest');
+                await this.loadGlobalSettings();
+            },
+
+            async pollTransformersStatus() {
+                if (this.transformersPolling) return;
+                this.transformersPolling = true;
+                while (this.transformersStatus.runtime.state === 'installing' || this.latestTransformers.state === 'installing') {
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                    await this.transformersRuntimeRequest('GET', '');
+                }
+                this.transformersPolling = false;
+            },
+
+            async removeTorchRuntime() {
+                const size = this.formatSizeBytes(this.transformersStatus.runtime.size_bytes);
+                if (!window.confirm(window.t('settings.integrations.transformers.remove_confirm').replace('{size}', size))) return;
+                await this.transformersRuntimeRequest('DELETE', '');
+                await this.loadGlobalSettings();
+                this.loadModels();
+            },
+
+            async toggleTransformersSetting(key) {
+                const enabled = !this.globalSettings.integrations[key];
+                let error = '';
+                try {
+                    const response = await fetch('/admin/api/global-settings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ [key]: enabled }),
+                    });
+                    if (response.ok) {
+                        this.globalSettings.integrations[key] = enabled;
+                    } else {
+                        error = (await response.json().catch(() => ({}))).detail || window.t('settings.integrations.save_failed');
+                    }
+                } catch (err) {
+                    error = String(err);
+                }
+                await this.transformersRuntimeRequest('GET', '');
+                this.transformersError = error;
+                this.loadModels();
             },
 
             ddgsBackendChecked(name) {
@@ -5055,6 +5209,7 @@
                     if (response.ok) {
                         const data = await response.json();
                         this.stats = { ...this.stats, ...data };
+                        this.recordThroughputSample();
                     } else if (response.status === 401) {
                         window.location.href = '/admin';
                     }
@@ -5077,6 +5232,26 @@
                 } catch (err) {
                     console.error('Failed to load stats:', err);
                 }
+            },
+
+            recordThroughputSample() {
+                const now = Date.now();
+                let gen = 0;
+                let prefill = 0;
+                for (const m of (this.stats.active_models?.models || [])) {
+                    for (const g of (m.generating || [])) gen += g.tokens_per_second || 0;
+                    for (const p of (m.prefilling || [])) prefill += p.speed || 0;
+                }
+                const buf = this._throughputSamples || (this._throughputSamples = []);
+                if (gen > 0 || prefill > 0) buf.push({ t: now, gen, prefill });
+                const cutoff = now - this.throughputWindowMs;
+                while (buf.length && buf[0].t < cutoff) buf.shift();
+                const avg = (key) => {
+                    const xs = buf.filter(x => x[key] > 0);
+                    return xs.length ? xs.reduce((a, x) => a + x[key], 0) / xs.length : 0;
+                };
+                this.avgGenTps = avg('gen');
+                this.avgPrefillTps = avg('prefill');
             },
 
             async clearStats() {
@@ -5563,6 +5738,8 @@
                 this.benchUploading = false;
                 this.benchUploadSkipped = null;
                 this.benchUploadFlags = [];
+                this.benchDrafter = null;
+                this.benchUnattached = [];
                 this.benchRunExternal = this.benchExternalEnabled
                     ? { base_url: this.externalBaseUrl.trim(), model: this.externalModel.trim() }
                     : null;
@@ -5683,6 +5860,10 @@
                                 current: data.current,
                                 total: data.total,
                             };
+                        } else if (data.type === 'features') {
+                            this.benchUploadFlags = data.features || [];
+                            this.benchDrafter = data.drafter || null;
+                            this.benchUnattached = data.unattached || [];
                         } else if (data.type === 'result') {
                             // SSE replay-on-subscribe re-delivers every event on
                             // every reconnect (incl. page refresh), so append-only
@@ -5724,7 +5905,6 @@
                             }
                         } else if (data.type === 'upload_done') {
                             this.benchUploadDone = data.data;
-                            this.benchUploadFlags = data.data.feature_flags || [];
                             this.benchUploading = false;
                             this.benchRunning = false;
                             this.benchProgress = null;
@@ -6296,6 +6476,8 @@
                 this.benchUploadDone = null;
                 this.benchUploadSkipped = null;
                 this.benchUploadFlags = [];
+                this.benchDrafter = null;
+                this.benchUnattached = [];
                 this.benchProgress = null;
                 this.benchError = '';
                 this.connectBenchSSE(other.bench_id);
@@ -8068,6 +8250,28 @@
                 this.showHfMirrorModal = true;
             },
 
+            async saveHfToken(token) {
+                try {
+                    const response = await fetch('/admin/api/global-settings', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ hf_token: token }),
+                    });
+                    if (response.ok) {
+                        this.globalSettings.huggingface.token_set = !!token;
+                        this.hfTokenInput = '';
+                        this.uploadTokenValidated = false;
+                    } else if (response.status === 401) {
+                        window.location.href = '/admin';
+                    } else {
+                        const data = await response.json();
+                        alert(this.formatApiError(data.detail) || window.t('js.error.save_failed'));
+                    }
+                } catch (err) {
+                    console.error('Failed to save HF token:', err);
+                }
+            },
+
             async saveHfMirrorEndpoint() {
                 this.hfMirrorSaving = true;
                 try {
@@ -8148,7 +8352,6 @@
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             repo_id: repoId,
-                            hf_token: this.hfToken,
                             files,
                         }),
                         signal: controller.signal,
@@ -8243,7 +8446,7 @@
                     const response = await fetch('/admin/api/hf/updates', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ repo_ids: this.hfUpdateRepoIds, hf_token: this.hfToken }),
+                        body: JSON.stringify({ repo_ids: this.hfUpdateRepoIds }),
                     });
                     if (response.status === 401) {
                         window.location.href = '/admin';
@@ -8296,8 +8499,6 @@
                 try {
                     const response = await fetch(`/admin/api/hf/retry/${taskId}`, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ hf_token: this.hfToken || '' }),
                     });
                     if (response.ok) {
                         await this.loadHFTasks();
@@ -8419,7 +8620,7 @@
                     preserve_mtp: this.oqSelectedModelHasMtp() && this.oqPreserveMtp,
                     mtp_assistant_model_path: this.oqMtpAssistantCandidates().some(m => m.path === this.oqMtpAssistantPath)
                         ? this.oqMtpAssistantPath : '',
-                    engram_precision: this.oqSelectedEngramPrecision(),
+                    preserve_ngram_table: this.oqPreservesNgram(),
                 };
             },
 
@@ -8580,25 +8781,14 @@
                 return model?.model_type || '';
             },
 
-            oqEngramPrecisionChoices() {
-                const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
-                const table = model?.engram_precision;
-                const source = table?.source_precision;
-                const autoBits = table?.auto_bits?.[this.oqLevel];
-                const suffix16 = {bf16: 'BF16', fp16: 'FP16'}[source];
-                const labels = {
-                    auto: autoBits
-                        ? window.t('models.oq.engramPrecisionAutoBits').replace('{bits}', autoBits)
-                        : window.t('models.oq.engramPrecisionAuto'),
-                    8: window.t('models.oq.engramPrecision8') + (source === 'fp8' ? ' (FP8)' : ' (MLX affine)'),
-                    16: window.t('models.oq.engramPrecision16') + (suffix16 ? ' (' + suffix16 + ')' : ''),
-                };
-                return (table?.available || ['auto']).map(value => ({value, label: labels[value]}));
+            oqSelectedModelHasNgramTable() {
+                const type = (this.oqSelectedModelType() || '')
+                    .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
+                return type === 'deepseek_v41' || type === 'qwen4_exp' || type === 'qwen4_moe';
             },
 
-            oqSelectedEngramPrecision() {
-                return this.oqEngramPrecisionChoices().some(choice => choice.value === this.oqEngramPrecision)
-                    ? this.oqEngramPrecision : 'auto';
+            oqPreservesNgram() {
+                return this.oqSelectedModelHasNgramTable() && this.oqPreserveNgram;
             },
 
             oqAvailableLevels() {
@@ -8607,10 +8797,6 @@
             },
 
             oqApplyModelPolicy() {
-                if (this._oqEngramModelPath !== this.oqSelectedModelPath) {
-                    this._oqEngramModelPath = this.oqSelectedModelPath;
-                    this.oqEngramPrecision = 'auto';
-                }
                 if (this.oqSelectedModelType() !== 'deepseek_v41') return;
                 if (!this.oqAvailableLevels().includes(this.oqLevel)) this.oqLevel = 4;
                 this.oqDtype = 'bfloat16';
@@ -8625,7 +8811,6 @@
             oqSelectedModelSupportsOqh() {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 if (!model?.oqh_supported) return false;
-                // DeepSeek V4.1 takes oQh below oQ4 only.
                 return model.oqh_max_level == null || this.oqLevel < model.oqh_max_level;
             },
 
@@ -8641,6 +8826,11 @@
             oqSelectedModelHasMtp() {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 return model?.has_mtp_heads || false;
+            },
+
+            oqSelectedModelHasBundledDspark() {
+                const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
+                return model?.has_bundled_dspark || false;
             },
 
             oqEstimatedMemory() {
@@ -8708,14 +8898,12 @@
             // =================================================================
 
             async validateUploadToken() {
-                if (!this.uploadHfToken || this.uploadTokenValidating) return;
-                this.uploadTokenValidating = true;
                 this.uploadError = '';
                 try {
                     const response = await fetch('/admin/api/upload/validate-token', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ hf_token: this.uploadHfToken }),
+                        body: '{}',
                     });
                     const data = await response.json().catch(() => ({}));
                     if (response.ok) {
@@ -8723,7 +8911,6 @@
                         this.uploadHfOrgs = data.orgs || [];
                         this.uploadHfNamespace = this.uploadHfUsername;
                         this.uploadTokenValidated = true;
-                        localStorage.setItem('omlx-hf-upload-token', this.uploadHfToken);
                         this.loadUploadOqModels();
                     } else {
                         this.uploadError = data.detail || window.t('models.uploader.invalid_token');
@@ -8731,8 +8918,6 @@
                     }
                 } catch (err) {
                     this.uploadError = window.t('js.error.connection_error');
-                } finally {
-                    this.uploadTokenValidating = false;
                 }
             },
 
@@ -8773,7 +8958,6 @@
                         body: JSON.stringify({
                             model_path: this.uploadModalModelPath,
                             repo_id: this.uploadModalRepoId,
-                            hf_token: this.uploadHfToken,
                             readme_source_path: this.uploadReadmeSource,
                             auto_readme: this.uploadAutoReadme,
                             redownload_notice: this.uploadRedownloadNotice && this.uploadReadmeSource === '',
@@ -9401,8 +9585,7 @@
                 };
                 try {
                     const params = new URLSearchParams({ repo_id: repoId });
-                    const headers = this.hfToken ? { 'X-HF-Token': this.hfToken } : {};
-                    const response = await fetch(`/admin/api/hf/model-info?${params}`, { headers, signal: controller.signal });
+                    const response = await fetch(`/admin/api/hf/model-info?${params}`, { signal: controller.signal });
                     if (response.ok) {
                         this.hfModelDetail = await response.json();
                         this.resetHfSelection();

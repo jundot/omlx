@@ -110,6 +110,7 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
+from .api.grammar import compile_qwen4_grammar
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -222,7 +223,7 @@ from .api.utils import (
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
-from .engine.vlm import MINIMAX_M3_MODEL_TYPES
+from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.decision import DecisionEngine
@@ -246,6 +247,7 @@ from .exceptions import (
     SchedulerQueueFullError,
 )
 from .model_settings import (
+    ModelSettings,
     forced_ct_keys,
     merge_chat_template_request_kwargs,
     specprefill_draft,
@@ -379,6 +381,22 @@ def mcp_tools_exposed() -> bool:
     return bool(getattr(gs.mcp, "expose_tools", True))
 
 
+def _accepts_requests_without_key() -> bool:
+    global_settings = _server_state.global_settings
+    configured_host = getattr(
+        getattr(global_settings, "server", None), "host", None
+    )
+    if not isinstance(configured_host, str):
+        configured_host = None
+    bind_host = getattr(_server_state, "bind_host", None)
+    active_host = bind_host if isinstance(bind_host, str) else configured_host
+    if not (active_host is None or is_loopback_bind(active_host)):
+        return False
+    return _server_state.api_key is None or (
+        global_settings is not None and global_settings.auth.skip_api_key_verification
+    )
+
+
 async def verify_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -388,43 +406,19 @@ async def verify_api_key(
     Checks the provided Bearer token against the main API key and all sub keys.
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
-    from .admin.auth import check_api_key, fingerprint_key, verify_any_api_key
-    from .utils.network import is_loopback_bind
-
-    global_settings = _server_state.global_settings
-    configured_host = getattr(
-        getattr(global_settings, "server", None), "host", None
-    )
-    if not isinstance(configured_host, str):
-        configured_host = None
-    bind_host = getattr(_server_state, "bind_host", None)
-    active_host = bind_host if isinstance(bind_host, str) else configured_host
-    loopback_only = active_host is None or is_loopback_bind(active_host)
-
-    # A missing key is accepted only when the configured bind is loopback-only.
+    if _accepts_requests_without_key():
+        return True
     if _server_state.api_key is None:
-        if loopback_only:
-            return True
         raise HTTPException(status_code=401, detail="API key required")
 
-    # Skip verification if enabled
-    if (
-        global_settings is not None
-        and global_settings.auth.skip_api_key_verification
-        and loopback_only
-    ):
-        return True
-
-    # Extract API key from Bearer token or x-api-key header
+    global_settings = _server_state.global_settings
     if credentials is not None:
         api_key_value = credentials.credentials
     else:
-        # Fallback: check x-api-key header (Anthropic SDK compatibility)
         api_key_value = request.headers.get("x-api-key")
         if api_key_value is None:
             raise HTTPException(status_code=401, detail="API key required")
 
-    # Check main key and sub keys
     sub_keys = (
         global_settings.auth.sub_keys
         if global_settings is not None
@@ -456,6 +450,15 @@ async def verify_inference_api_key(
     if allows_unauthenticated_inference():
         return True
     return await verify_api_key(request, credentials)
+
+
+async def verify_mcp_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    if _accepts_requests_without_key() and not is_local_origin(request):
+        raise HTTPException(status_code=401, detail="API key required")
+    return await verify_inference_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -823,7 +826,7 @@ from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter
 
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(mcp_router, dependencies=[Depends(verify_mcp_api_key)])
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -851,7 +854,15 @@ except ImportError:
     pass
 
 # Include admin routes
-from .admin.auth import _RedirectToLogin, require_admin, set_web_ui_enabled
+from .admin.auth import (
+    _RedirectToLogin,
+    check_api_key,
+    fingerprint_key,
+    is_local_origin,
+    require_admin,
+    set_web_ui_enabled,
+    verify_any_api_key,
+)
 from .admin.routes import (
     configured_api_key,
     configured_custom_theme,
@@ -1266,18 +1277,34 @@ async def prefill_memory_exceeded_handler(
     return JSONResponse(status_code=status_code, content=content)
 
 
+def _metal_compiler_daemon_down(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if "MTLCompilerService" in str(exc):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: FastAPIRequest, exc: Exception):
     """Log unhandled exceptions as 500 errors."""
+    status_code, message = 500, "Internal server error"
+    if _metal_compiler_daemon_down(exc):
+        status_code = 503
+        message = (
+            "Apple's Metal shader compiler service is unreachable; "
+            "restart the oMLX server, and restart the Mac if it recurs."
+        )
     logger.error(
-        "%s %s → 500 (unhandled): %s",
+        "%s %s → %d (unhandled): %s",
         request.method,
         request.url.path,
+        status_code,
         exc,
         exc_info=exc,
     )
-    content = _error_body_for(request, "Internal server error", 500)
-    return JSONResponse(status_code=500, content=content)
+    content = _error_body_for(request, message, status_code)
+    return JSONResponse(status_code=status_code, content=content)
 
 
 _TEXTUAL_BODY_CONTENT_TYPES = (
@@ -1815,6 +1842,15 @@ def _serving_model_id(
     return lease.model_id or resolve_model_id(requested_model) or requested_model
 
 
+def _serving_attribution(
+    resolved_model: str | None,
+    requested_model: str | None,
+) -> str | None:
+    if resolved_model == resolve_model_id(requested_model):
+        return None
+    return resolved_model
+
+
 async def get_embedding_engine(model: str) -> EmbeddingEngine:
     """
     Get embedding engine for the specified model.
@@ -1901,6 +1937,20 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
         lease.model_id = leased[0]
     lease.limit_gpu_power(_resolve_gpu_power_limit(None, model))
     return engine
+
+
+def _resolve_max_tokens(
+    req_max_tokens: int | None,
+    model_settings: ModelSettings | None,
+    ocr_defaults: dict | None,
+) -> int:
+    if req_max_tokens is not None:
+        return req_max_tokens
+    if model_settings is not None and model_settings.max_tokens is not None:
+        return model_settings.max_tokens
+    if ocr_defaults and "max_tokens" in ocr_defaults:
+        return ocr_defaults["max_tokens"]
+    return _server_state.sampling.max_tokens
 
 
 def get_sampling_params(
@@ -2031,16 +2081,7 @@ def get_sampling_params(
     else:
         frequency_penalty = 0.0
 
-    # Max tokens is an output length cap, not a sampling knob. Honor request
-    # bounds even when force_sampling pins token-selection parameters.
-    if req_max_tokens is not None:
-        max_tokens = req_max_tokens
-    elif model_settings and model_settings.max_tokens is not None:
-        max_tokens = model_settings.max_tokens
-    elif ocr_defaults and "max_tokens" in ocr_defaults:
-        max_tokens = ocr_defaults["max_tokens"]
-    else:
-        max_tokens = global_sampling.max_tokens
+    max_tokens = _resolve_max_tokens(req_max_tokens, model_settings, ocr_defaults)
 
     # XTC probability: request > default (0.0 = disabled)
     xtc_probability = req_xtc_probability if req_xtc_probability is not None else 0.0
@@ -2770,10 +2811,9 @@ def init_server(
     )
 
     async def _refresh_models_after_download():
-        """Re-discover models when a HuggingFace download completes."""
         if _server_state.engine_pool and _server_state.settings_manager:
             pinned = _server_state.settings_manager.get_pinned_model_ids()
-            _server_state.engine_pool.discover_models(dir_list, pinned)
+            _server_state.engine_pool.discover_models(pinned_models=pinned)
             _server_state.engine_pool.apply_settings_overrides(
                 _server_state.settings_manager
             )
@@ -3456,6 +3496,7 @@ async def health(response: Response):
         "default_model": _server_state.default_model,
         "engine_pool": pool_status,
         "mcp": mcp_info,
+        "pid": os.getpid(),
     }
 
 
@@ -4042,8 +4083,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         m["reasoning_levels"] = reasoning_levels(m)
         source_model_id = m.get("source_model_id") or model_id
 
-        # Resolve effective max_tokens: model setting > global default
-        max_tokens = _server_state.sampling.max_tokens
+        ms = None
         if _server_state.settings_manager:
             sm = _server_state.settings_manager
             if hasattr(sm, "get_settings_for_request"):
@@ -4058,12 +4098,12 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
                 m["model_alias"] = base_ms.model_alias
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
-            if ms and ms.max_tokens is not None:
-                max_tokens = ms.max_tokens
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
-        m["max_tokens"] = max_tokens
+        m["max_tokens"] = _resolve_max_tokens(
+            None, ms, _get_ocr_defaults(source_model_id)
+        )
     return status
 
 
@@ -4118,7 +4158,7 @@ async def load_model_public(model_id: str, _: bool = Depends(verify_api_key)):
     entry = _server_state.engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is not None:
+    if entry.engine is not None and not entry.pending_unload_reason:
         return {
             "status": "ok",
             "model_id": model_id,
@@ -4682,6 +4722,17 @@ async def create_completion(
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
+    unsupported = [
+        name
+        for name, value in (("logprobs", request.logprobs), ("echo", request.echo))
+        if value
+    ]
+    if unsupported:
+        names = " and ".join(unsupported)
+        raise InvalidRequestError(
+            f"{names} not supported on /v1/completions; use /v1/chat/completions "
+            "for logprobs or drop the flag."
+        )
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -4902,15 +4953,17 @@ async def create_completion(
                 ),
             ).model_dump_json(exclude_none=True)
 
+        completion_headers = None
+        if len(prompts) == 1:
+            completion_headers = {_REQUEST_ID_HEADER: inference_request_id}
+            serving_attribution = _serving_attribution(resolved_model, request.model)
+            if serving_attribution:
+                completion_headers["x-omlx-serving-model"] = serving_attribution
         return await _json_response_or_keepalive(
             http_request,
             _build_completion(),
             lease=lease,
-            headers=(
-                {_REQUEST_ID_HEADER: inference_request_id}
-                if len(prompts) == 1
-                else None
-            ),
+            headers=completion_headers,
         )
     except BaseException:
         await lease.release()
@@ -5154,6 +5207,7 @@ async def create_chat_completion(
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
+        serving_attribution = _serving_attribution(resolved_model, request.model)
 
         # Get per-model settings
         max_tool_result_tokens = None
@@ -5397,6 +5451,8 @@ async def create_chat_completion(
                 "Cache-Control": "no-cache",
                 _REQUEST_ID_HEADER: inference_request_id,
             }
+            if serving_attribution:
+                sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             return StreamingResponse(
@@ -5508,6 +5564,9 @@ async def create_chat_completion(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -5550,6 +5609,7 @@ async def create_chat_completion(
 
             return ChatCompletionResponse(
                 model=request.model,
+                serving_model_id=serving_attribution,
                 choices=[
                     ChatCompletionChoice(
                         message=AssistantMessage(
@@ -5595,6 +5655,8 @@ async def create_chat_completion(
             ).model_dump_json(exclude_none=True)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
+        if serving_attribution:
+            json_headers["x-omlx-serving-model"] = serving_attribution
         if response_format_warning:
             json_headers["Warning"] = response_format_warning
         return await _json_response_or_keepalive(
@@ -5886,6 +5948,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "harmony"
     if reasoning_parser is None and engine.model_type in INKLING2_MODEL_TYPES:
         return "inkling2"
+    if reasoning_parser is None and engine.model_type == "qwen4_moe":
+        return "qwen4"
     return reasoning_parser
 
 
@@ -5904,6 +5968,18 @@ def _compile_with_structural_tag(
     import xgrammar as xgr
 
     ct_kwargs = chat_template_kwargs or {}
+    if reasoning_parser == "qwen4":
+        template_kwargs = dict(ct_kwargs)
+        _apply_qwen4_moe_reasoning_mode("qwen4_moe", template_kwargs)
+        return compile_qwen4_grammar(
+            compiler,
+            fmt,
+            thinking=(
+                template_kwargs.get("enable_thinking") is not False
+                and template_kwargs.get("reasoning_effort") != "off"
+            ),
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+        )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
@@ -6583,6 +6659,8 @@ def _nonstream_recovery_text(
     output: GenerationOutput,
     tokenizer: object,
     tools: object,
+    *,
+    start_in_thinking: bool,
 ) -> tuple[str | None, bool]:
     """Return (recovered answer, withheld_payload).
 
@@ -6601,6 +6679,7 @@ def _nonstream_recovery_text(
     _, generated = extract_thinking(
         output.text or "",
         truncated=output.finish_reason == "length",
+        start_in_thinking=start_in_thinking,
         leading_only=leading_thinking_only(tokenizer),
     )
     probe = ToolCallStreamFilter(tokenizer, tools=tools)
@@ -7013,7 +7092,8 @@ async def stream_chat_completion(
     if stream_content:
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
-            has_tool_calls=bool(last_output and last_output.tool_calls),
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
             if thinking_filter:
@@ -7636,7 +7716,8 @@ async def stream_anthropic_messages(
     # Flush remaining buffered content from thinking parser
     thinking_delta, content_delta = thinking_parser.finish(
         truncated=last_output is not None and last_output.finish_reason == "length",
-        has_tool_calls=bool(last_output and last_output.tool_calls),
+        has_tool_calls=bool(last_output and last_output.tool_calls)
+        or (thinking_filter is not None and thinking_filter.call_markup_seen),
     )
     if thinking_delta:
         if thinking_filter:
@@ -7918,14 +7999,18 @@ async def _prepare_anthropic_prompt(
     ms = get_model_settings_for_request(request.model)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
+    effort = request.output_config.effort if request.output_config else None
+    if getattr(request.thinking, "type", None) == "disabled":
+        effort = None
     merged_ct_kwargs = merge_chat_template_request_kwargs(
         ms,
-        request.chat_template_kwargs,
+        merge_reasoning_effort_chat_template_kwargs(
+            request.chat_template_kwargs, effort
+        ),
     )
     forced_keys = forced_ct_keys(ms)
     _entry = get_engine_pool().get_entry(resolved_model)
 
-    # Pass Anthropic thinking config to chat template (except forced keys)
     if hasattr(request, "thinking") and request.thinking:
         if "enable_thinking" not in forced_keys:
             thinking_type = getattr(request.thinking, "type", None)
@@ -7933,7 +8018,6 @@ async def _prepare_anthropic_prompt(
                 merged_ct_kwargs["enable_thinking"] = True
             elif thinking_type == "disabled":
                 merged_ct_kwargs["enable_thinking"] = False
-            # MiniMax M3 templates have a separate adaptive thinking_mode.
             if (
                 thinking_type == "adaptive"
                 and "thinking_mode" not in forced_keys
@@ -8331,6 +8415,9 @@ async def create_anthropic_message(
                     output,
                     engine.tokenizer,
                     internal_tools,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -8416,6 +8503,7 @@ async def count_anthropic_tokens(
             tools=request.tools,
             tool_choice=request.tool_choice,
             thinking=request.thinking,
+            output_config=request.output_config,
         )
         prompt = await _prepare_anthropic_prompt(temp_request, engine, resolved_model)
         input_tokens, _ = await _prepare_prompt_off_loop(
@@ -9159,6 +9247,9 @@ async def create_response(
                     output,
                     engine.tokenizer,
                     tools_for_template,
+                    start_in_thinking=_chat_prompt_opens_thinking(
+                        engine, messages, chat_kwargs
+                    ),
                 )
                 if recovered is not None:
                     cleaned_text = recovered
@@ -9638,7 +9729,8 @@ async def stream_responses_api(
     if stream_content:
         thinking_delta, content_delta = thinking_parser.finish(
             truncated=last_output is not None and last_output.finish_reason == "length",
-            has_tool_calls=bool(last_output and last_output.tool_calls),
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
             if thinking_filter:

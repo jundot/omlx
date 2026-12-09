@@ -19,8 +19,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+
+from omlx.engine.tts import TTSEngine
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -250,6 +253,63 @@ class TestTTSPresetVoiceRouting:
             pass
 
         assert captured == ["ryan", "ryan"]
+
+
+class TestTTSCfgScale:
+    @staticmethod
+    def _engine(captured: list, declares_cfg_scale: bool):
+        audio = [SimpleNamespace(audio=np.zeros(100, dtype=np.float32))]
+
+        class GuidedTTS:
+            sample_rate = 24000
+
+            def generate(
+                self,
+                *,
+                text,
+                verbose=False,
+                stream=False,
+                streaming_interval=2.0,
+                cfg_scale=1.3,
+                **kw,
+            ):
+                captured.append(cfg_scale)
+                return audio
+
+        class PlainTTS:
+            sample_rate = 24000
+
+            def generate(
+                self,
+                *,
+                text,
+                verbose=False,
+                stream=False,
+                streaming_interval=2.0,
+                **kw,
+            ):
+                captured.append(kw.get("cfg_scale"))
+                return audio
+
+        engine = TTSEngine("tts")
+        engine._model = GuidedTTS() if declares_cfg_scale else PlainTTS()
+        return engine
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("declares_cfg_scale", "expected"), [(True, 2.0), (False, None)]
+    )
+    async def test_cfg_scale_reaches_only_models_that_declare_it(
+        self, declares_cfg_scale, expected
+    ):
+        captured: list = []
+        engine = self._engine(captured, declares_cfg_scale)
+
+        await engine.synthesize("hello", cfg_scale=2.0)
+        async for _ in engine.stream_synthesize_pcm("hello", cfg_scale=2.0):
+            pass
+
+        assert captured == [expected, expected]
 
 
 class TestTTSEndpointBasic:
@@ -609,6 +669,7 @@ class TestTTSStreaming:
                 "top_p": 0.9,
                 "repetition_penalty": 1.05,
                 "max_tokens": 512,
+                "cfg_scale": 2.0,
                 "stream": True,
             },
         )
@@ -621,6 +682,7 @@ class TestTTSStreaming:
             assert call.kwargs.get("top_p") == 0.9
             assert call.kwargs.get("repetition_penalty") == 1.05
             assert call.kwargs.get("max_tokens") == 512
+            assert call.kwargs.get("cfg_scale") == 2.0
 
     def test_streaming_rejects_non_wav_response_format(self, server_tts_client):
         """The response_format guard covers the streaming path too."""
@@ -687,6 +749,7 @@ class TestTTSStreaming:
                 "input": long_input,
                 "voice": "Vivian",
                 "language": "English",
+                "cfg_scale": 2.0,
                 "stream": True,
                 "streaming_interval": 0.25,
             },
@@ -698,6 +761,7 @@ class TestTTSStreaming:
         assert calls[0][0] == long_input
         assert calls[0][1]["voice"] == "Vivian"
         assert calls[0][1]["language"] == "English"
+        assert calls[0][1]["cfg_scale"] == 2.0
         assert calls[0][1]["streaming_interval"] == 0.25
 
     def test_native_streaming_uses_low_latency_default_interval(
@@ -1563,6 +1627,7 @@ class TestTTSGenParamsEndpoint:
                 "top_p": 0.95,
                 "repetition_penalty": 1.1,
                 "max_tokens": 1024,
+                "cfg_scale": 2.0,
             },
         )
         synthesize: AsyncMock = mock_pool.get_engine.return_value.synthesize
@@ -1573,6 +1638,7 @@ class TestTTSGenParamsEndpoint:
         assert call_kwargs.get("top_p") == 0.95
         assert call_kwargs.get("repetition_penalty") == 1.1
         assert call_kwargs.get("max_tokens") == 1024
+        assert call_kwargs.get("cfg_scale") == 2.0
 
     def test_gen_params_default_none(self, server_tts_client):
         """Without gen params in request, they're passed as None."""

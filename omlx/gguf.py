@@ -6,7 +6,7 @@ generated folder under ``<base path>/gguf`` with a config.json derived from
 the file's header and links to the file and its vision projectors, so
 discovery, settings and the engines handle it like any other model folder.
 
-A GGUF of the qwen35, flint or inkling2 tokenizer profile also gets a tokenizer.json
+A GGUF of the qwen35, qwen4, flint or inkling2 tokenizer profile also gets a tokenizer.json
 derived from its header, as Splash (https://github.com/incoai/splash,
 Apache-2.0) derives it in install/gguf.py.
 """
@@ -50,6 +50,7 @@ PROJECTOR_PREFERENCE = ("bf16", "f16", "f32")
 _MAX_KEYS = 1 << 20
 _MAX_STRING = 64 << 20
 _MAX_ARRAY = 1 << 26
+_MAX_TENSORS = 1 << 24
 
 _SCALARS = {
     0: "<B",
@@ -81,7 +82,7 @@ _HF_MODEL_TYPES = {
 CONFIG_FILE = "config.json"
 _CHAT_TEMPLATE_FILE = "chat_template.jinja"
 _GENERATION_CONFIG_FILE = "generation_config.json"
-_FOLDER_LAYOUT = 6
+_FOLDER_LAYOUT = 8
 
 # The qwen35 pre-tokenizer: Qwen2's letter class extended to combining
 # marks, then byte-level BPE.
@@ -110,6 +111,7 @@ _INKLING2_PATTERN = (
 )
 _TOKENIZER_PROFILES: dict[str, tuple[tuple[str, ...], bool, bool]] = {
     "qwen35": ((_QWEN35_PATTERN,), True, False),
+    "qwen4": ((_QWEN35_PATTERN,), False, True),
     "flint": (_FLINT_PATTERNS, False, False),
     "inkling2": ((_INKLING2_PATTERN,), False, True),
 }
@@ -267,6 +269,15 @@ def _variant_ggufs(folder: Path) -> list[Path]:
     ]
 
 
+def _projectors(folder: Path) -> tuple[Path, ...]:
+    return tuple(
+        sorted(
+            (path for path in _root_ggufs(folder) if file_kind(path.name) == "mmproj"),
+            key=lambda path: projector_rank(path.name),
+        )
+    )
+
+
 def _model_ggufs(folder: Path) -> list[Path]:
     return _root_ggufs(folder) + _variant_ggufs(folder)
 
@@ -291,12 +302,7 @@ def find_models(folder: Path) -> list[GgufModel]:
     """
     files = _model_ggufs(folder)
     groups = split_file_groups([path.relative_to(folder).as_posix() for path in files])
-    projectors = tuple(
-        sorted(
-            (path for path in files if file_kind(path.name) == "mmproj"),
-            key=lambda path: projector_rank(path.name),
-        )
-    )
+    projectors = _projectors(folder)
     split_parts: dict[str, list[Path]] = {}
     models: list[GgufModel] = []
     for path in files:
@@ -326,7 +332,8 @@ def find_models(folder: Path) -> list[GgufModel]:
                 count,
             )
             continue
-        models.append(GgufModel(prefix, tuple(parts), projectors, folder))
+        paired = _projectors(parts[0].parent) or projectors
+        models.append(GgufModel(prefix, tuple(parts), paired, folder))
     return sorted(models, key=lambda model: model.model_id)
 
 
@@ -426,6 +433,33 @@ def read_metadata(
     return metadata
 
 
+def tensor_bytes(path: Path, name: str) -> int:
+    """Bytes a GGUF stores for tensor ``name`` with its padding, or 0."""
+    with open(path, "rb") as stream:
+        reader = _Reader(stream)
+        reader.take(8)
+        count = reader.length(_MAX_TENSORS)
+        alignment = 32
+        for _ in range(reader.length(_MAX_KEYS)):
+            key = reader.string()
+            value = reader.value(reader.scalar("<I"), keep=False)
+            if key == "general.alignment":
+                alignment = value
+        start = None
+        offsets = []
+        for _ in range(count):
+            tensor = reader.string()
+            stream.seek(8 * reader.scalar("<I") + 4, os.SEEK_CUR)
+            offsets.append(reader.scalar("<Q"))
+            if tensor == name:
+                start = offsets[-1]
+        header = stream.tell()
+        data = os.fstat(stream.fileno()).st_size - header - -header % alignment
+    if start is None:
+        return 0
+    return min((offset for offset in offsets if offset > start), default=data) - start
+
+
 def _int(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
@@ -504,9 +538,14 @@ def derive_config(
     text["model_type"] = f"{hf_type}_text" if hf_type else arch
     config: dict[str, Any] = {"model_type": hf_type or arch, "text_config": text}
     if projector is not None:
-        vision = {"model_type": projector.get("general.architecture") or "clip"}
-        if isinstance(projector.get("clip.projector_type"), str):
-            vision["projector_type"] = projector["clip.projector_type"]
+        if inkling:
+            vision = {"model_type": "inkling2_vision"}
+            if text.get("hidden_size") is not None:
+                vision["text_hidden_size"] = text["hidden_size"]
+        else:
+            vision = {"model_type": projector.get("general.architecture") or "clip"}
+            if isinstance(projector.get("clip.projector_type"), str):
+                vision["projector_type"] = projector["clip.projector_type"]
         config["vision_config"] = vision
     return config
 

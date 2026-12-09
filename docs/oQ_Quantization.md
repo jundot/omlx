@@ -50,15 +50,15 @@ The first oQe run of a model collects the imatrix and saves it in `.oqe_imatrix`
 
 ## oQh
 
-oQh is a variant of oQe for the Qwen3.5, Qwen3.6 and Qwen3.8 dense and MoE models, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4 and Hy4-flash. It gives the same file size as oQe at the same level with lower error. In Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4 and Hy4-flash only the routed experts change; the other layers keep their current format and their fast kernels. DeepSeek V4.1 takes oQh below oQ4 only, because oQ4 keeps the original FP4 experts. Turn on **Rotated codes (oQh)** in the oQe section; the output name ends in `h`, for example `Qwen3.5-9B-oQ2.5h`.
+oQh is a variant of oQe for the Qwen3.5, Qwen3.6 and Qwen3.8 dense and MoE models, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash and ERNIE 5.5 Flash. It gives the same file size as oQe at the same level with lower error. In Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash and ERNIE 5.5 Flash only the routed experts change; the other layers keep their current format and their fast kernels. DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only. Experts that the oQe plan keeps in their original FP4 format stay in that format in oQh too. Turn on **Rotated codes (oQh)** in the oQe section; the output name ends in `h`, for example `Qwen3.5-9B-oQ2.5h`.
 
-oQh is an oMLX format. It needs the oQh kernels, which `make install`, `make dev` and the app build include. mlx-lm, mlx-vlm and other MLX apps cannot load it, and Splash, A8 prefill, ANE prefill and MoE expert offload do not run it. The Prefill Accelerator runs oQh models on Mac helpers and on CUDA helpers that list the model's family as oQh capable (Qwen3.5 / 3.6 / 3.8 dense, Qwen3.8 Flash-Next, GLM-5.3 and DeepSeek V4.1). In a cluster, GLM-5.3 and DeepSeek V4.1 oQh models run tensor parallel on up to two nodes; other oQh models do not run tensor parallel.
+oQh is an oMLX format. It needs the oQh kernels, which `make install`, `make dev` and the app build include. mlx-lm, mlx-vlm and other MLX apps cannot load it, and Splash, A8 prefill and ANE prefill do not run it. The Prefill Accelerator runs oQh models on Mac helpers and on CUDA helpers that list the model's family as oQh capable (Qwen3.5 / 3.6 / 3.8 dense, Qwen3.8 Flash-Next, GLM-5.3 and DeepSeek V4.1). In a cluster, GLM-5.3 and DeepSeek V4.1 oQh models run tensor parallel on up to two nodes; other oQh models do not run tensor parallel. MoE expert offload streams the oQh routed experts of DeepSeek V4.1: it reads each projection's row scales and the shared rotation signs from the checkpoint and runs the same kernels as a resident model.
 
 How it differs from oQe:
 
 - Affine quantization stores a scale and an offset for every group of 64 weights, about 0.5 bits per weight. oQh rotates the input of each decoder linear layer with a signed Walsh-Hadamard transform and stores the weights in that rotated basis as integer codes with one scale per output row.
 - At the same bit width, one scale per row rounds less accurately than group scales. The bytes oQh saves buy one more bit, first for the tensors with the fewest bits, until the file is the size of the oQe plan.
-- From oQ4 up, the Qwen models, GLM-5.3 and Hy4 keep a scale and an offset for every 128 rotated weights instead of the row scale, and run on the regular affine kernels. At 4 bits that measured about 9% lower KL than the row scale at the same size; at 2 and 3 bits the row scale is better. DeepSeek V4.1 takes oQh below oQ4 only, so it always keeps the row scale.
+- From oQ4 up, the Qwen models, GLM-5.3 and Hy4 keep a scale and an offset for every 128 rotated weights instead of the row scale, and run on the regular affine kernels. At 4 bits that measured about 9% lower KL than the row scale at the same size; at 2 and 3 bits the row scale is better. DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only, so they always keep the row scale.
 - The rounded values are then re-picked against each layer's output error, as in oQe.
 - The norm and activation kernels write the rotated input next to their normal output, so the rotation adds almost no work at run time.
 
@@ -112,13 +112,17 @@ Sample selection uses a fixed seed, so repeated runs on the same model see the s
 | Enhanced quantization (oQe) | Uses the imatrix when rounding. Recommended |
 | Text Only | Leaves out the vision encoder of a vision-language model and writes a text-only model |
 | Preserve MTP weights | Keeps the MTP heads so Lightning MTP works after quantization. Adds `-mtp` to the name |
-| Engram table precision | `Auto` follows the existing oQ policy. Where supported by the source and loader, `8-bit` writes MLX affine from floating-point tables or copies the source FP8 values and scales. `16-bit` copies source BF16 or FP16 bytes. Explicit choices add `-engram8` or `-engram16` to the output name. DeepSeek V4.1 FP8 copies use the existing `-ngram` suffix |
+| Keep original Engram tables | DeepSeek V4.1 and Qwen4 (qwen4_exp/qwen4_moe). Copies the Engram tables, or the Qwen4 n-gram PLE table, at their original precision instead of quantizing them. The output is larger on disk, and memory use with SSD N-gram Offload stays the same. Adds `-ngram` to the name |
 | Combine other model's MTP head | Grafts an MTP head from another checkpoint of the same architecture, or a Gemma 4 assistant model, into the output |
 | Non-quant weight dtype | bfloat16 (default) or float16 for unquantized weights and quantization scales. float16 adds `-fp16` to the name |
 | Sensitivity Model | Measures sensitivity on an already quantized copy of the model to use about 4x less memory |
 | Reuse imatrix cache, Imatrix cache path | Control where the imatrix is stored and whether a compatible one is reused |
 | Calibration samples, Sequence length | How much text oQe runs for the imatrix |
 | Strict imatrix coverage | Stops with an error when a tensor has no imatrix entry, instead of quantizing that tensor with standard oQ |
+
+Qwen3.8-Flash-Next text-only exports use the mlx-vlm engine to serve text requests. The exported model advertises text input only.
+
+Inkling 2 checkpoints with a bundled DSpark drafter show **Bundled DSpark drafter** instead of the MTP preservation toggle. The drafter is automatically preserved during quantization.
 
 ## Memory and disk
 
@@ -137,19 +141,9 @@ oQ works with models that mlx-lm or mlx-vlm can load, including MoE and vision-l
 
 Models that are already MLX-quantized cannot be used as a source.
 
-In the web quantizer, **Engram table precision** controls the offloaded
-Engram or N-gram PLE tables independently of the model's oQ level.
-**Auto** follows the existing oQ policy and shows the table bit width for
-the selected level. For example, Hy4 Flash at oQ3.5e shows **Auto (4-bit)**.
-The output-size preview includes the selected table precision. The 8-bit
-and 16-bit choices appear only when supported by the source checkpoint
-and its SSD loader.
-
 Some models have their own rules:
 
-- **DeepSeek V4.1:** oQ2, oQ2.5, oQ2.7, oQ3 and oQ4 with bfloat16 output, from the original checkpoint. oQ4 keeps the original FP4/FP8 projection precision. Engram tables are 4-bit at `Auto`. The legacy API parameter `preserve_ngram_table=true` still copies the original tables and keeps the `-ngram` suffix.
-- **Hy4 Flash:** BF16 Engram can be copied with 16-bit, independently of the backbone output dtype. Explicit 8-bit affine uses BF16 scales and biases for the SSD loader.
-- **Qwen Flash-Next:** The 8-bit option on a source FP8 N-gram PLE copies the table shards and their shared weight scale. The 16-bit option preserves BF16 or FP16 table storage.
+- **DeepSeek V4.1:** oQ3, oQ3e, oQ4 and oQ4e with bfloat16 output, from the original checkpoint. oQ4 keeps the original FP4/FP8 projection precision and quantizes the Engram tables to 4-bit unless Keep original Engram tables is on.
 - **DeepSeek V4:** float16 output is not supported.
 
 ## Benchmarks

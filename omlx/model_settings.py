@@ -42,7 +42,21 @@ MAX_LIGHTNING_MTP_DRAFT_TOKENS = 8
 # qwen4_exp (Qwen3.8-Flash-Next) drafts from its embedded native head, whose
 # experts the generic SwitchGLU adapter leaves resident (see
 # apply_moe_expert_offload's mtp_resident).
-MOE_OFFLOAD_MTP_MODEL_TYPES = ("deepseek_v41", "glm5_next", "qwen4_exp")
+MOE_OFFLOAD_MTP_MODEL_TYPES = (
+    "deepseek_v41",
+    "glm5_next",
+    "qwen4_exp",
+    "qwen4_moe",
+    "inkling2_loop",
+)
+
+QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
+
+
+def is_qwen4_exp_model_type(model_type: str | None) -> bool:
+    """True for checkpoints served by the vendored Qwen4-Exp implementation."""
+    model_type = str(model_type or "").lower().replace("-", "_")
+    return model_type.removesuffix("_text") in QWEN4_EXP_MODEL_TYPES
 
 
 # Paths that run the targeted projections from the checkpoint weights, or
@@ -121,6 +135,8 @@ def ane_prefill_backend(model_type: str | None) -> str | None:
     if model_type == "k2_horizon":
         return "k2"
     if model_type.startswith(("qwen3_5", "qwen3_6", "qwen3_8")):
+        return "qwen"
+    if is_qwen4_exp_model_type(model_type):
         return "qwen"
     return None
 
@@ -261,14 +277,20 @@ def a8_prefill_on(settings: Any) -> bool:
     return bool(_setting(settings, "a8_prefill_enabled"))
 
 
-_A8_EXACT_MODEL_TYPES = ("qwen4_exp", "deepseek_v41", "minimax_m3", "minimax_m3_vl")
+_A8_EXACT_MODEL_TYPES = (
+    "qwen4_exp",
+    "qwen4_moe",
+    "deepseek_v41",
+    "minimax_m3",
+    "minimax_m3_vl",
+)
 
 
 def oq_a8_model_supported(config_type: str | None) -> bool:
     """True for the model families the A8 prefill paths can route.
 
     Qwen3.5/3.6/3.8 match by prefix. Qwen3.8-Flash-Next (``qwen4_exp``),
-    DeepSeek V4.1 and MiniMax M3/M3.1 match exactly: only those validated
+    ``qwen4_moe``, DeepSeek V4.1 and MiniMax M3/M3.1 match exactly: only those validated
     checkpoint families have routed-expert A8, so a ``qwen4`` prefix would
     admit unvalidated models.
     """
@@ -414,7 +436,7 @@ class ModelSettings:
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
         specprefill_threshold: Min tokens to trigger SpecPrefill.
-        dflash_enabled: Enable DFlash speculative decoding. Qwen3.5-family,
+        dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.5-family,
             Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
             Glimmer VLM targets, draft inside the batched engine (Lightning
             MTP verify path with greedy or sampled acceptance; Qwen3, Laguna,
@@ -428,7 +450,8 @@ class ModelSettings:
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
         dflash_draft_window_size: Context tokens the drafter attends to
             (None = the draft checkpoint's sliding_window, else 2048).
-        dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default).
+        dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default,
+            at most 4 for a causal DFlash2 checkpoint).
         dflash_verify_mode: "adaptive", "dflash" or "off" (None = "adaptive").
             "adaptive" verifies the number of drafts per cycle that the
             Lightning MTP depth controllers pick from measured cost and
@@ -487,9 +510,6 @@ class ModelSettings:
     # through mmap. The runtime may force this on when resident loading cannot
     # fit under the configured model-memory ceiling but mmap loading can.
     qwen4_ple_ssd_offload: bool = False
-    # Qwen4-Exp only: admit any canonical affine GDN projection recipe to the
-    # fused one-row decode route, not only the oQe allow-list.
-    qwen4_gdn_decode_wide_proj: bool = False
     deepseek_v41_engram_ssd_offload: bool = False
     hy4_engram_ssd_offload: bool = False
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the

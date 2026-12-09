@@ -4,10 +4,13 @@
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import omlx.admin.routes as admin_routes
 from omlx.admin.oq_manager import OQManager, QuantStatus, QuantTask
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
 @pytest.fixture
@@ -214,6 +217,48 @@ class TestOQManagerMtpDetection:
 
         [model_info] = source_models
         assert model_info["has_mtp_heads"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_sidecar", [True, False])
+    async def test_inkling2_bundled_dspark_is_distinct_from_mtp(
+        self, tmp_path, with_sidecar
+    ):
+        model = self._write_model(
+            tmp_path,
+            "Inkling-2-Mini",
+            index_weight_map={"model.embed_tokens.weight": "model.safetensors"},
+        )
+        (model / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "inkling2_loop",
+                    "text_config": {
+                        "num_hidden_layers": 24,
+                        "loop_config": {
+                            "core_start": 6,
+                            "core_end": 18,
+                            "num_passes": 3,
+                        },
+                    },
+                    "mtp_config": {
+                        "num_hidden_layers": 3,
+                        "markov_head_type": "rnn_hidden",
+                        "target_layer_ids": [5, 23, 41, 48],
+                    },
+                    "quantization_config": {"quant_method": "modelopt"},
+                }
+            )
+        )
+        if with_sidecar:
+            (model / "mtp.safetensors").write_bytes(b"\x00" * 4096)
+
+        source_models, _ = await OQManager(
+            model_dirs=[str(tmp_path)]
+        ).list_quantizable_models()
+
+        [source] = source_models
+        assert source["has_bundled_dspark"] is with_sidecar
+        assert source["has_mtp_heads"] is False
 
     @pytest.mark.asyncio
     async def test_start_quantization_disables_preserve_mtp_without_weights(
@@ -649,6 +694,36 @@ async def test_start_rejects_output_dir_of_active_task(fp_model_dir, monkeypatch
         await manager.start_quantization(str(twin), 4)
 
 
+@pytest.mark.asyncio
+async def test_start_route_uses_model_trust_remote_code(
+    fp_model_dir, tmp_path, monkeypatch
+):
+    source = fp_model_dir / "Llama-3B"
+    calls = []
+
+    def _fake_quantize(model_path, output_path, *args, **kwargs):
+        calls.append(kwargs)
+        Path(output_path).mkdir(parents=True)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+    manager = OQManager(model_dirs=[str(fp_model_dir)])
+    settings_manager = ModelSettingsManager(tmp_path)
+    settings_manager.set_settings("Llama-3B", ModelSettings(trust_remote_code=True))
+    pool = SimpleNamespace(
+        _entries={"Llama-3B": SimpleNamespace(model_path=str(source))}
+    )
+    monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: settings_manager)
+
+    result = await admin_routes.start_oq_quantization(
+        admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+    )
+    await manager._active_tasks[result["task"]["task_id"]]
+
+    assert [call["trust_remote_code"] for call in calls] == [True]
+
+
 class TestOQManagerHfCacheDiscovery:
     """HF cache models (non-MLX) should appear as quantization sources."""
 
@@ -873,23 +948,7 @@ async def test_v41_preserve_ngram_table_names_output_and_reaches_export(
     source = tmp_path / "DeepSeek-V4.1"
     source.mkdir()
     (source / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
-    key = "layers.1.engram.embed"
-    header = {
-        f"{key}.weight": {
-            "dtype": "F8_E4M3",
-            "shape": [2, 32],
-            "data_offsets": [0, 64],
-        },
-        f"{key}.scale": {
-            "dtype": "F8_E8M0",
-            "shape": [2, 1],
-            "data_offsets": [64, 66],
-        },
-    }
-    encoded = json.dumps(header).encode()
-    (source / "model.safetensors").write_bytes(
-        len(encoded).to_bytes(8, "little") + encoded + bytes(66)
-    )
+    (source / "model.safetensors").write_bytes(bytes(64))
     calls = []
 
     def _fake_quantize(model_path, output_path, *args, **kwargs):
@@ -899,84 +958,47 @@ async def test_v41_preserve_ngram_table_names_output_and_reaches_export(
     monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
     manager = OQManager(model_dirs=[str(tmp_path)])
     task = await manager.start_quantization(
-        str(source), 4, enhanced=True, preserve_ngram_table=True, engram_precision="16"
+        str(source), 4, enhanced=True, preserve_ngram_table=True
     )
     await manager._active_tasks[task.task_id]
 
     assert task.status is QuantStatus.COMPLETED
     assert task.output_name == "DeepSeek-V4.1-oQ4e-ngram"
     assert [call["preserve_ngram_table"] for call in calls] == [True]
-    assert [call["engram_precision"] for call in calls] == ["auto"]
-    with pytest.raises(ValueError, match="Output directory already exists"):
-        await manager.start_quantization(
-            str(source), 4, enhanced=True, engram_precision="8"
-        )
 
 
 @pytest.mark.asyncio
-async def test_engram_formats_are_checked_in_model_list_and_start(
-    tmp_path, monkeypatch
-):
-    source = tmp_path / "Qwen-Flash-Next"
+async def test_qwen4_preserve_ngram_table_reaches_export(tmp_path, monkeypatch):
+    source = tmp_path / "Qwen4-35B-A3B"
     source.mkdir()
-    config = {"model_type": "qwen4_exp"}
-    (source / "config.json").write_text(json.dumps(config))
-    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
-    header = {
-        f"{prefix}.shard_0.weight": {
-            "dtype": "F8_E4M3",
-            "shape": [2, 32],
-            "data_offsets": [0, 64],
-        },
-        f"{prefix}.weight_scale": {
-            "dtype": "BF16",
-            "shape": [1],
-            "data_offsets": [64, 66],
-        },
-    }
-    encoded = json.dumps(header).encode()
-    (source / "model.safetensors").write_bytes(
-        len(encoded).to_bytes(8, "little") + encoded + bytes(66)
-    )
+    (source / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    (source / "model.safetensors").write_bytes(bytes(64))
+    calls = []
+
+    def _fake_quantize(model_path, output_path, *args, **kwargs):
+        calls.append(kwargs)
+        Path(output_path).mkdir(parents=True)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
     manager = OQManager(model_dirs=[str(tmp_path)])
-    sources, _ = await manager.list_quantizable_models()
-    assert sources[0]["engram_precision"] == {
-        "source_precision": "fp8",
-        "available": ["auto", "8"],
-        "auto_bits": {
-            "2": 4,
-            "2.5": 4,
-            "2.7": 4,
-            "3": 4,
-            "3.5": 4,
-            "4": 4,
-            "5": 5,
-            "6": 6,
-            "8": 8,
-        },
-    }
-    with pytest.raises(ValueError, match="16-bit Engram export is not supported"):
-        await manager.start_quantization(str(source), 4, engram_precision="16")
-    assert not manager._active_tasks
-
-    async def noop(task_id):
-        pass
-
-    monkeypatch.setattr(manager, "_run_quantization", noop)
-    task = await manager.start_quantization(str(source), 4, engram_precision="8")
+    task = await manager.start_quantization(
+        str(source), 4, preserve_ngram_table=True
+    )
     await manager._active_tasks[task.task_id]
-    assert task.output_name == "Qwen-Flash-Next-oQ4-engram8"
-    assert task.to_dict()["engram_precision"] == "8"
+
+    assert task.status is QuantStatus.COMPLETED
+    assert task.output_name == "Qwen4-35B-A3B-oQ4-ngram"
+    assert [call["preserve_ngram_table"] for call in calls] == [True]
 
 
 @pytest.mark.asyncio
-async def test_preserve_ngram_table_is_rejected_outside_v41(tmp_path):
+async def test_preserve_ngram_table_is_rejected_outside_supported_families(tmp_path):
     source = tmp_path / "Llama"
     source.mkdir()
     (source / "config.json").write_text(json.dumps({"model_type": "llama"}))
     (source / "model.safetensors").write_bytes(bytes(64))
     manager = OQManager(model_dirs=[str(tmp_path)])
-    with pytest.raises(ValueError, match="only available for DeepSeek V4.1"):
+    with pytest.raises(ValueError, match="only available for DeepSeek V4.1 and Qwen4"):
         await manager.start_quantization(str(source), 4, preserve_ngram_table=True)
     assert not manager._active_tasks
 
@@ -1031,85 +1053,3 @@ class TestOQManagerUnreadableEntries:
         source_models, _ = await manager.list_quantizable_models()
 
         assert sorted(m["name"] for m in source_models) == ["Llama-3B", "Qwen-7B"]
-
-
-@pytest.mark.parametrize(
-    "damage", ["missing shard", "missing tensor", "short tensor", "invalid config"]
-)
-def test_engram_source_errors_match_estimate_and_start(tmp_path, monkeypatch, damage):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from omlx.admin import routes
-
-    source = tmp_path / "Hy4"
-    source.mkdir()
-    config = {"model_type": "hy_v4_flash", "text_config": {"engram_layer_ids": [1]}}
-    (source / "config.json").write_text(
-        json.dumps([] if damage == "invalid config" else config)
-    )
-    key = "model.layers.0.engram_layer.multi_head_embedding.embedding.weight"
-    (source / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {key: "engram.safetensors"}})
-    )
-    if damage != "missing shard":
-        name = "other.weight" if damage == "missing tensor" else key
-        header = json.dumps(
-            {
-                name: {"dtype": "BF16", "shape": [2, 64], "data_offsets": [0, 128]},
-            }
-        ).encode()
-        (source / "engram.safetensors").write_bytes(
-            len(header).to_bytes(8, "little") + header + bytes(128)
-        )
-
-    app = FastAPI()
-    app.include_router(routes.router)
-    app.dependency_overrides[routes.require_admin] = lambda: True
-    manager = OQManager([str(tmp_path)])
-    monkeypatch.setattr(routes, "_oq_manager", manager)
-    options = {"model_path": str(source), "oq_level": 4, "engram_precision": "16"}
-    with TestClient(app) as client:
-        preview = client.get("/admin/api/oq/estimate", params=options)
-        start = client.post("/admin/api/oq/start", json=options)
-    assert preview.status_code == start.status_code == 400
-    assert preview.json()["detail"] == start.json()["detail"]
-    if damage != "invalid config":
-        assert key in start.json()["detail"]
-    else:
-        assert "config.json must be an object" in start.json()["detail"]
-    assert not manager._tasks
-
-
-@pytest.mark.parametrize(
-    ("model_type", "option", "expected"),
-    [
-        ("qwen4_exp", {"preserve_ngram_table": True}, "only available for DeepSeek"),
-        ("deepseek_v41", {"text_only": True}, "preserves the vision encoder"),
-        ("deepseek_v41", {"group_size": 32}, "group_size=64"),
-    ],
-)
-def test_engram_api_routes_reject_the_same_incompatible_options(
-    tmp_path, monkeypatch, model_type, option, expected
-):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from omlx.admin import routes
-
-    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
-    (tmp_path / "model.safetensors").write_bytes(bytes(64))
-
-    app = FastAPI()
-    app.include_router(routes.router)
-    app.dependency_overrides[routes.require_admin] = lambda: True
-    manager = OQManager([str(tmp_path)])
-    monkeypatch.setattr(routes, "_oq_manager", manager)
-    options = {"model_path": str(tmp_path), "oq_level": 4, **option}
-    with TestClient(app) as client:
-        preview = client.get("/admin/api/oq/estimate", params=options)
-        start = client.post("/admin/api/oq/start", json=options)
-    assert preview.status_code == start.status_code == 400
-    assert preview.json()["detail"] == start.json()["detail"]
-    assert expected in start.json()["detail"]
-    assert not manager._tasks

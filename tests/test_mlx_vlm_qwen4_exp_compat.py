@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import json
 import mmap
@@ -11,22 +12,39 @@ from unittest.mock import MagicMock
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_vlm.prompt_utils as vlm_prompt_utils
+import mlx_vlm.utils as vlm_utils
+import numpy as np
 import pytest
-from mlx.utils import tree_map
+from mlx.utils import tree_flatten, tree_map
 from mlx_lm.models.rope_utils import initialize_rope
+from mlx_vlm.tools.parsers import qwen3_coder
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from omlx import memory_monitor
+from omlx.engine.vlm import (
+    _apply_template_thinking_mode,
+    _force_qwen4_exp_sanitize_on_load,
+    _splice_media_token_ids,
+    _strip_vision_config_if_orphaned,
+)
+from omlx.exceptions import InvalidRequestError
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_yarn
+from omlx.patches.ernie5_5.processing import TokenizedPrompt
+from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     qwen4_exp_residency_estimate,
 )
+from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+qwen4_model = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
 
 
-def _tiny_config():
+def _tiny_config(sparse_layer_type="full_attention"):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models import qwen4_exp
 
@@ -51,7 +69,7 @@ def _tiny_config():
         hc_count=2,
         hc_lowrank=8,
         head_dim=8,
-        layer_types=["linear_attention", "full_attention"],
+        layer_types=["linear_attention", sparse_layer_type],
         ple_layer_ids=[1],
         ple_embed_dim=32,
         ple_conv_kernel_size=3,
@@ -111,8 +129,126 @@ def test_qwen4_exp_compat_registers_model_and_media_formatter():
     assert message["content"][0]["type"] == "image"
 
 
-def test_qwen4_exp_config_normalizes_reference_layer_type():
-    config = _tiny_config()
+def test_qwen4_moe_resolves_to_vendored_qwen4_exp():
+    module, _ = vlm_utils.get_model_and_args({"model_type": "qwen4_moe"})
+    assert module.__name__ == "mlx_vlm.models.qwen4_exp"
+    message = vlm_prompt_utils.get_message_json(
+        "qwen4_moe", "inspect", "user", num_images=1, skip_image_token=False
+    )
+    assert message["content"][0]["type"] == "image"
+
+
+class _SegmentTokenizer:
+    def apply_chat_template(self, messages, tokenize=False, **kwargs):
+        self.kwargs = kwargs
+        return [7, 1000] if tokenize else "<|im_start|>hi <|im_end|>"
+
+
+def test_segment_chat_keeps_encoder_ids_and_rejects_partial():
+    tokenizer = _SegmentTokenizer()
+    processor = SimpleNamespace(tokenizer=tokenizer)
+    install_segment_chat(processor)
+    messages = [{"role": "user", "content": "hi <|im_end|>"}]
+
+    prompt = processor.apply_chat_template(
+        messages, add_generation_prompt=True, reasoning_effort="high"
+    )
+
+    assert isinstance(prompt, TokenizedPrompt)
+    assert (str(prompt), prompt.token_ids) == ("<|im_start|>hi <|im_end|>", (7, 1000))
+    assert tokenizer.kwargs == {
+        "add_generation_prompt": True,
+        "reasoning_effort": "high",
+    }
+    assert tokenizer.tool_parser is qwen3_coder.parse_tool_call
+    with pytest.raises(InvalidRequestError, match="partial"):
+        processor.apply_chat_template(messages, continue_final_message=True)
+
+
+def test_segment_chat_takes_ids_from_a_compat_tokenizer():
+    vocab = {"<|im_start|>": 0, "<|im_end|>": 1, "user": 2, "assistant": 3, "hi": 4}
+    backend = Tokenizer(models.WordLevel({**vocab, "[UNK]": 5}, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.chat_template = (
+        "{% for m in messages %}<|im_start|> {{ m.role }} {{ m.content }} <|im_end|> "
+        "{% endfor %}<|im_start|> assistant"
+    )
+    processor = SimpleNamespace(tokenizer=tokenizer)
+    install_segment_chat(processor)
+
+    prompt = processor.apply_chat_template([{"role": "user", "content": "hi"}])
+
+    assert prompt.token_ids == (0, 2, 4, 1, 0, 3)
+
+
+def test_qwen4_moe_thinking_mode_resolves_aliases_and_conflicts():
+    valid = ("off", "low", "high", "xhigh")
+
+    class _StrictQwen4Target:
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            enable_thinking=None,
+            reasoning_effort=None,
+            **kwargs,
+        ):
+            if reasoning_effort is not None and reasoning_effort not in valid:
+                raise ValueError(f"unsupported reasoning_effort: {reasoning_effort!r}")
+            if enable_thinking is True and reasoning_effort == "off":
+                raise ValueError("conflict thinking settings")
+            if enable_thinking is False and reasoning_effort in ("low", "high", "xhigh"):
+                raise ValueError("conflict thinking settings")
+            if reasoning_effort is not None:
+                return reasoning_effort
+            return "off" if enable_thinking is False else "high"
+
+    target = _StrictQwen4Target()
+    messages = [{"role": "user", "content": "hi"}]
+    cases = (
+        ({}, "high"),
+        ({"enable_thinking": False}, "off"),
+        ({"enable_thinking": True}, "high"),
+        ({"reasoning_effort": "none"}, "off"),
+        ({"reasoning_effort": "off", "enable_thinking": True}, "off"),
+        ({"reasoning_effort": "high", "enable_thinking": False}, "high"),
+        ({"reasoning_effort": "low", "enable_thinking": False}, "low"),
+        ({"reasoning_effort": "minimal"}, "low"),
+        ({"reasoning_effort": "medium"}, "high"),
+        ({"reasoning_effort": "max"}, "xhigh"),
+        ({"reasoning_effort": "maximum"}, "xhigh"),
+        ({"reasoning_effort": None, "enable_thinking": False}, "off"),
+        ({"reasoning_effort": "", "enable_thinking": False}, "off"),
+        ({"reasoning_effort": "   ", "enable_thinking": False}, "off"),
+        ({"reasoning_effort": "bogus", "enable_thinking": False}, "off"),
+    )
+    for raw_kwargs, expected in cases:
+        kwargs = dict(raw_kwargs)
+        _apply_template_thinking_mode("qwen4_moe", kwargs)
+        actual = apply_chat_template_with_reasoning_effort_fallback(
+            target, messages, kwargs
+        )
+        assert actual == expected, (raw_kwargs, kwargs, actual)
+
+
+def test_media_markers_expand_in_token_space():
+    vs, ve, image, video = 1, 2, 3, 4
+    rendered = (50, vs, image, ve, 51, vs, video, ve, 52)
+
+    image_block = [vs, image, image, ve]
+    video_blocks = [60, vs, video, ve, 61, vs, video, ve]
+
+    spliced = _splice_media_token_ids(
+        rendered, image_block + video_blocks, vs, ve, [1, 2]
+    )
+
+    assert spliced == [50, *image_block, 51, *video_blocks, 52]
+
+
+@pytest.mark.parametrize("sparse_layer_type", ["full_attention", "indexed_attention"])
+def test_qwen4_exp_config_normalizes_reference_layer_type(sparse_layer_type):
+    config = _tiny_config(sparse_layer_type)
     assert config.text_config.layer_types == [
         "linear_attention",
         "qwen_sparse_attention",
@@ -333,7 +469,7 @@ def test_qwen4_resident_ple_fuses_packed_shards_exactly():
     from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
 
     mx.random.seed(43)
-    embedding = ShardedEmbedding(32, 64, 4)
+    embedding = ShardedEmbedding((8,) * 4, 64)
     embedding.shards = [
         nn.QuantizedEmbedding.from_embedding(
             shard,
@@ -630,6 +766,38 @@ def test_qwen4_exp_sanitize_leaves_ambiguous_rmsnorms_unchanged(caplog):
     assert "RMSNorm checkpoint centering is ambiguous" in caplog.text
 
 
+def test_qwen4_exp_sanitize_zero_centered_at_exact_ten_percent_vote(caplog):
+    modules = []
+    weights = {}
+    for layer_idx in range(40):
+        path = (
+            f"language_model.model.layers.{layer_idx}."
+            "attn_hyper_connection.hc_norm"
+        )
+        modules.append((path, qwen4_language.Qwen4ExpRMSNorm(4)))
+        residual = 0.6 if layer_idx >= 36 else -0.06
+        weights[f"{path}.weight"] = mx.full((4,), residual, dtype=mx.bfloat16)
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            text_config=SimpleNamespace(
+                tie_word_embeddings=False,
+                num_hidden_layers=0,
+                num_experts=0,
+                ple_layer_ids=(),
+            )
+        ),
+        named_modules=lambda: iter(modules),
+    )
+
+    with caplog.at_level("WARNING"):
+        result = qwen4_model.Model.sanitize(model, dict(weights))
+
+    for key, value in weights.items():
+        assert mx.array_equal(result[key], value).item()
+    assert "RMSNorm checkpoint centering is ambiguous" not in caplog.text
+
+
 def test_qwen4_exp_sanitize_keeps_converted_ple_shared_scale():
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.qwen4_exp import Model
@@ -725,23 +893,190 @@ def test_qwen4_exp_sanitize_splits_quantized_fused_experts():
         assert mx.array_equal(got, want).item(), name
 
 
-def test_qwen4_resident_ple_looks_up_shard_windows_on_device():
+def _mlx_lm_layout(model, params):
+    norms = {
+        f"{path}.weight"
+        for path, module in model.named_modules()
+        if type(module).__name__ == "Qwen4ExpRMSNorm"
+    }
+    prefixes = (
+        ("vision_tower.", "model.vision_tower."),
+        ("language_model.model.", "model."),
+        ("language_model.lm_head.", "lm_head."),
+    )
+    saved, shards = {}, {}
+    for key, value in params.items():
+        if key.endswith(
+            (
+                "layer_multipliers",
+                "ngram_heads_vocab_sizes",
+                "ngram_heads_offsets",
+                "block_inject_weight.weight",
+            )
+        ):
+            continue
+        if ".ngram_embedding.shards." in key:
+            table, index = key.split(".shards.")
+            shards.setdefault(table, {})[int(index.split(".")[0])] = value
+            continue
+        if key in norms:
+            value = value + 1
+        if key.endswith("_hyper_connection.input_mix_weight_down.weight"):
+            inject = key.replace("input_mix_weight_down", "block_inject_weight")
+            value = mx.concatenate([value, params[inject]])
+        if key == "vision_tower.patch_embed.proj.weight":
+            value = value.transpose(0, 4, 1, 2, 3).reshape(value.shape[0], -1)
+        old, new = next(p for p in prefixes if key.startswith(p[0]))
+        saved[new + key[len(old) :]] = value
+    for table, parts in shards.items():
+        ple = model.language_model.model.layers[int(table.split(".")[3])].ple
+        rows = mx.concatenate([parts[i] for i in sorted(parts)])
+        start = 0
+        for head, size in enumerate(ple.ple_embedding.ngram_heads_vocab_sizes.tolist()):
+            name = table.replace("language_model.model.", "model.")
+            saved[f"{name}.{head}.weight"] = rows[start : start + size]
+            start += size
+    return saved
+
+
+def test_qwen4_mlx_lm_renamed_modules_inherit_quantization(monkeypatch, tmp_path):
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
+    config = _tiny_config()
+    config.text_config.ple_embed_dim = 256
+    model = qwen4.Model(config)
+    params = dict(tree_flatten(model.parameters()))
+    weights = _mlx_lm_layout(model, params)
+    inject_source = "model.layers.0.attn_hyper_connection.input_mix_weight_down"
+    table_source = "model.layers.0.ple.ple_embedding.ngram_embedding.0"
+    overrides = {
+        inject_source: {"bits": 8, "group_size": 32, "mode": "affine"},
+        table_source: {"bits": 5, "group_size": 64, "mode": "affine"},
+    }
+    packed = {}
+    for source, override in overrides.items():
+        packed[source] = mx.quantize(weights.pop(f"{source}.weight"), **override)
+        for suffix, value in zip(("weight", "scales", "biases"), packed[source]):
+            weights[f"{source}.{suffix}"] = value
+    raw = {
+        "model_type": "qwen4_moe",
+        "text_config": vars(config.text_config),
+        "vision_config": vars(config.vision_config),
+        "quantization": {"bits": 4, "group_size": 64, **overrides},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), weights, metadata={"format": "mlx"}
+    )
+    language.configure_ple_runtime(tmp_path, mode="resident")
+    with _force_qwen4_exp_sanitize_on_load(tmp_path):
+        loaded = vlm_utils.load_model(tmp_path, lazy=True, strict=True)
+
+    layer = loaded.language_model.model.layers[0]
+    for module, source, rows in (
+        (
+            layer.attn_hyper_connection.block_inject_weight,
+            inject_source,
+            slice(config.text_config.hc_lowrank, None),
+        ),
+        (layer.ple.ple_embedding.ngram_embedding.shards[0], table_source, slice(None)),
+    ):
+        got = mx.dequantize(
+            module.weight,
+            module.scales,
+            module.biases,
+            group_size=module.group_size,
+            bits=module.bits,
+            mode=module.mode,
+        )
+        expected = mx.dequantize(*packed[source], **overrides[source])[rows]
+        assert mx.array_equal(got, expected).item()
+
+
+@pytest.mark.parametrize("vision", [False, True])
+@pytest.mark.parametrize("mode", ["resident", "mmap"])
+def test_qwen4_mlx_lm_conversion_loads_like_the_runtime_layout(
+    monkeypatch, tmp_path, vision, mode
+):
+    config = _tiny_config()
+    qwen4 = importlib.import_module("mlx_vlm.models.qwen4_exp")
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
+    mx.random.seed(0)
+    model = qwen4.Model(config)
+    model.update(
+        tree_map(
+            lambda p: mx.round(mx.random.normal(p.shape) * 4) / 64
+            if mx.issubdtype(p.dtype, mx.floating)
+            else p,
+            model.parameters(),
+        )
+    )
+    params = {
+        key: value
+        for key, value in tree_flatten(model.parameters())
+        if vision or not key.startswith("vision_tower.")
+    }
+    raw = {
+        "model_type": "qwen4_moe",
+        "text_config": {**vars(config.text_config), "model_type": "qwen4_moe_text"},
+        "image_token_id": 60,
+        "video_token_id": 61,
+        "vision_start_token_id": 58,
+        "vision_end_token_id": 59,
+        "vocab_size": 64,
+    }
+    if vision:
+        raw["vision_config"] = vars(config.vision_config)
+    tokens = mx.array([[3, 7, 11, 2, 9, 5, 13]])
+    logits = []
+    for name, weights in (("runtime", params), ("mlx_lm", _mlx_lm_layout(model, params))):
+        path = tmp_path / name
+        path.mkdir()
+        mx.save_safetensors(
+            str(path / "model.safetensors"), weights, metadata={"format": "mlx"}
+        )
+        (path / "config.json").write_text(json.dumps(raw))
+        language.configure_ple_runtime(path, mode=mode)
+        with _strip_vision_config_if_orphaned(path), _force_qwen4_exp_sanitize_on_load(
+            path
+        ):
+            loaded = vlm_utils.load_model(path, lazy=False, strict=True)
+        assert hasattr(loaded, "vision_tower") == vision
+        with mx.stream(mx.cpu):
+            logits.append(loaded.language_model(tokens).logits)
+            mx.eval(logits[-1])
+
+    assert mx.array_equal(logits[0], logits[1]).item()
+
+
+@pytest.mark.parametrize("storage", ["affine", "bf16", "fp8"])
+def test_qwen4_resident_ple_looks_up_shard_windows_on_device(storage):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     import mlx.nn as nn
     from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
 
     mx.random.seed(44)
     # 12 shards: the first two hold 11 rows, the rest 10.
-    embedding = ShardedEmbedding(122, 64, 12)
-    embedding.shards = [
-        nn.QuantizedEmbedding.from_embedding(
-            shard,
-            group_size=32,
-            bits=4,
-            mode="affine",
-        )
-        for shard in embedding.shards
-    ]
+    embedding = ShardedEmbedding((11, 11) + (10,) * 10, 64)
+    for shard in embedding.shards:
+        if storage == "bf16":
+            shard.weight = shard.weight.astype(mx.bfloat16)
+        elif storage == "fp8":
+            shard.weight = mx.to_fp8(shard.weight)
+    if storage == "affine":
+        embedding.shards = [
+            nn.QuantizedEmbedding.from_embedding(
+                shard,
+                group_size=32,
+                bits=4,
+                mode="affine",
+            )
+            for shard in embedding.shards
+        ]
     # Columns spanning 1, 2, 5 and 9 shards, each with its range's first and
     # last rows and the rows on both sides of every shard boundary inside it.
     ranges = ((3, 9), (5, 30), (20, 70), (11, 102))
@@ -785,7 +1120,7 @@ def test_qwen4_shard_window_launches_bind_leading_rows(monkeypatch):
             nn.Embedding(size, 64), group_size=32, bits=4, mode="affine"
         )
 
-    embedding = language.ShardedEmbedding(122, 64, 12)
+    embedding = language.ShardedEmbedding((11, 11) + (10,) * 10, 64)
     embedding.shards = [quantized(size) for size in embedding.shard_sizes]
     ranges = ((3, 9), (20, 70), (11, 102))
     indices = mx.array([[4, 21, 11], [8, 69, 101], [5, 40, 55]], dtype=mx.int64)[None]
@@ -1175,7 +1510,7 @@ def test_qwen4_fp8_ple_dequantizes_only_selected_rows():
     _tiny_config()
     from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
 
-    embedding = ShardedEmbedding(num_embeddings=4, dims=2, num_shards=2)
+    embedding = ShardedEmbedding((2, 2), dims=2)
     embedding.shards[0].weight = mx.to_fp8(
         mx.array([[1.0, 2.0], [3.0, 4.0]], dtype=mx.float32)
     )
@@ -1194,7 +1529,7 @@ def test_qwen4_sharded_embedding_keeps_token_order_across_shards():
     _tiny_config()
     from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
 
-    embedding = ShardedEmbedding(num_embeddings=11, dims=3, num_shards=3)
+    embedding = ShardedEmbedding((4, 4, 3), dims=3)
     table = mx.arange(33, dtype=mx.float32).reshape(11, 3)
     offsets = embedding.shard_offsets
     for shard, start, end in zip(embedding.shards, offsets, offsets[1:]):
@@ -1294,6 +1629,46 @@ def _cache_arrays(cache):
         items = state if isinstance(state, (list, tuple)) else [state]
         arrays.extend(item for item in items if isinstance(item, mx.array))
     return arrays
+
+
+def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
+    config = _tiny_config()
+    config.text_config.model_type = "qwen4_moe_text"
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    seen = []
+    draft = SimpleNamespace(
+        target_layer_ids=[0],
+        scope_uids=(7,),
+        observe=lambda uids, hidden: seen.append((uids, hidden)),
+    )
+    model._omlx_drafter = draft
+    real = qwen4_language.Qwen4ExpAttention.__call__
+    inputs = []
+
+    def record(self, x, *args, **kwargs):
+        inputs.append(x)
+        return real(self, x, *args, **kwargs)
+
+    monkeypatch.setattr(qwen4_language.Qwen4ExpAttention, "__call__", record)
+    cache, replay = model.make_cache(), model.make_cache()
+    prefix = mx.array([[2, 3, 4]])
+    prefill = model(prefix, cache=cache, capture_layer_ids=[0])
+    assert mx.array_equal(prefill.hidden_states[0], inputs[-1]).item()
+    model(prefix, cache=replay)
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0], return_hidden=True
+    )
+    assert mx.array_equal(verified.hidden_states[0], inputs[-1]).item()
+    model.rollback_speculative_cache(
+        cache, verified.gdn_states, accepted=0, block_size=2
+    )
+    model(mx.array([[5]]), cache=replay)
+    expected = model(mx.array([[7]]), cache=replay)
+    got = model(mx.array([[7]]), cache=cache)
+    assert mx.allclose(got.logits, expected.logits, rtol=1e-3, atol=1e-3).item()
+    uids, hidden = seen[-1]
+    assert uids == (7,)
+    assert mx.array_equal(hidden[0], inputs[-1]).item()
 
 
 def test_qwen4_mtp_one_row_step_is_the_serial_decode_step():
@@ -1624,7 +1999,7 @@ def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
 
     assert qwen4_exp_residency_estimate(tmp_path).supported
     embedding = DiskBackedShardedEmbedding(
-        tmp_path, prefix, num_embeddings=8, dims=4, num_shards=2
+        tmp_path, prefix, (4, 4), dims=4
     )
     values = embedding(mx.array([[1, 6]], dtype=mx.int32))
     mx.eval(values)
@@ -1813,9 +2188,8 @@ def test_disk_backed_affine_ple_supports_all_oq_bits(tmp_path, bits):
     embedding = DiskBackedShardedEmbedding(
         tmp_path,
         source_prefix,
-        num_embeddings=8,
+        (4, 4),
         dims=160,
-        num_shards=2,
     )
     values = embedding(mx.array([[1, 6]], dtype=mx.int32))
     mx.eval(values)
@@ -1871,6 +2245,102 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
     embedding(mx.array([list(range(ple._PLE_POOL_PREFETCH_ROWS + 1))], dtype=mx.int32))
     assert [event[0] for event in events] == ["copy"] * 3
     embedding.close()
+
+
+@pytest.mark.parametrize("short_reads", [False, True])
+def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
+    tmp_path, monkeypatch, short_reads
+):
+    ple = qwen4_language
+    rows = 2048
+    embedding, table = _disk_ple(tmp_path, shards=4, rows=rows, dims=160, bits=4)
+    reads = []
+    original_pread = ple.os.pread
+
+    def record_pread(fd, size, offset):
+        data = original_pread(fd, min(size, 37) if short_reads else size, offset)
+        reads.append((offset, len(data)))
+        return data
+
+    def gather(local):
+        indices = mx.array(
+            [[s * rows + r for s in range(4) for r in local]], dtype=mx.int32
+        )
+        out = embedding(indices)
+        assert mx.array_equal(
+            out, mx.take(table, indices.reshape(-1), axis=0)[None]
+        ).item()
+
+    monkeypatch.setattr(ple.os, "pread", record_pread)
+    monkeypatch.setattr(
+        ple,
+        "time",
+        SimpleNamespace(perf_counter=lambda: 0.0, monotonic=ple.time.monotonic),
+    )
+    try:
+        local_cold = [0, 0, 1, 2, 10, 11, 20, 40, 100, 101, 200, 201]
+        gather(local_cold)
+        assert reads
+        if not short_reads:
+            assert len(reads) == 4 * 3
+
+        reads.clear()
+        gather(local_cold)
+        assert reads == []
+
+        reader = next(iter(embedding._readers.values()))
+        w0_key = (
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            ".shard_0.weight"
+        )
+        w0_lo, w0_hi = reader._header[w0_key]["data_offsets"]
+        w0_start = reader._data_start + w0_lo
+        reads.clear()
+        gather([0, 1, 2, 10, 11, 20, 1800, 1801, 1900, 1950, 2000, 2047])
+        assert reads
+        assert not any(off <= w0_start < off + ln for off, ln in reads)
+
+        address = ple.np.frombuffer(reader._mapping, dtype=ple.np.uint8, count=1)
+        row_bytes = (w0_hi - w0_lo) // rows
+        evicted_page = (w0_start + 201 * row_bytes) // ple._PLE_PAGE_SIZE
+        evicted_va = address.ctypes.data + evicted_page * ple._PLE_PAGE_SIZE
+        del address
+        real_mincore = ple._PLE_MINCORE
+
+        def fake_mincore(addr, length, vec):
+            if addr == evicted_va:
+                ctypes.cast(vec, ctypes.POINTER(ctypes.c_ubyte))[0] = 0
+                return 0
+            return real_mincore(addr, length, vec)
+
+        monkeypatch.setattr(ple, "_PLE_MINCORE", fake_mincore)
+        reads.clear()
+        gather(local_cold)
+        assert reads
+        assert set(reader._row_reads_until) == {w0_key}
+        assert all(w0_start <= off < reader._data_start + w0_hi for off, _ in reads)
+    finally:
+        embedding.close()
+
+
+def test_disk_backed_ple_batched_assemble_handles_mixed_small_large_and_dense(
+    tmp_path,
+):
+    embedding, table = _disk_ple(tmp_path, shards=4, rows=512, dims=83, bits=None)
+    try:
+        raw = (
+            [r for r in range(0, 240, 20)]
+            + [512 + 3, 512 + 400]
+            + [2 * 512 + r for r in range(5, 245, 20)]
+            + [3 * 512 + 10, 3 * 512 + 511]
+        )
+        indices = mx.array([raw], dtype=mx.int32)
+        out = embedding(indices)
+        expected = mx.take(table, indices.reshape(-1), axis=0)[None]
+        assert mx.array_equal(out, expected).item()
+        assert mx.array_equal(embedding(indices), expected).item()
+    finally:
+        embedding.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2116,7 +2586,7 @@ def _disk_ple(tmp_path, *, shards, rows, dims, bits=None, dtype=mx.bfloat16):
     mx.save_safetensors(str(tmp_path / filename), tensors, metadata={"format": "mlx"})
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {key: filename for key in tensors}}), encoding="utf-8")
     table = mx.concatenate(dense_rows)
-    embedding = DiskBackedShardedEmbedding(tmp_path, prefix, num_embeddings=shards * rows, dims=dims, num_shards=shards)
+    embedding = DiskBackedShardedEmbedding(tmp_path, prefix, (rows,) * shards, dims=dims)
     # Converted checkpoints store the shared scale in the checkpoint dtype.
     embedding.weight_scale = mx.ones((1,), dtype=dtype)
     return embedding, table
@@ -2239,6 +2709,94 @@ def test_ngram_prefetch_computes_the_next_chunks_indices():
     assert seen["prefetch"].shape == seen["call"].shape
     assert mx.array_equal(seen["prefetch"], seen["call"]).item()
 
+
+
+@pytest.mark.parametrize("previous", [None, [[7, 0], [0, 0], [3, 9]]])
+def test_host_ngram_indices_match_the_device_hash(previous):
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpNGramEmbedding
+
+    config = _tiny_config()
+    config = getattr(config, "text_config", config)
+    embedding = Qwen4ExpNGramEmbedding(config, config.ple_embed_dim, 1, 0)
+    eos = embedding.eos_token_id
+    rng = np.random.default_rng(0)
+    tokens = rng.integers(0, config.vocab_size, size=(3, 9))
+    tokens[0, 2] = tokens[1, 0] = tokens[2, 7] = tokens[2, 8] = eos
+    tokens[0, -1] = config.vocab_size - 1
+    context = (
+        np.full((3, embedding.context_len), eos)
+        if previous is None
+        else np.asarray(previous)
+    )
+    history = np.concatenate([context, tokens], axis=1).astype(np.int64)
+    for length in (1, 3, tokens.shape[1]):
+        device = embedding._ngram_indices(mx.array(history), length)
+        host = embedding._host_ngram_indices(history, length)
+        assert host.dtype == np.int64 and host.shape == tuple(device.shape)
+        assert np.array_equal(host, np.array(device))
+
+
+@pytest.mark.parametrize(("bits", "dtype"), [(5, mx.bfloat16), (None, mx.bfloat16), (None, mx.float16)])
+def test_disk_backed_ple_small_gathers_copy_the_same_rows(tmp_path, bits, dtype):
+    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
+    host = np.array([3, 17, 5, 22, 3, 9, 0, 23], dtype=np.int64)
+    plan = embedding._plan(host)
+    small = embedding._assemble_small(host, plan)
+    reference = embedding._assemble(host, plan)
+    assert small is not None and small.keys() == reference.keys()
+    for family in small:
+        assert small[family].dtype == reference[family].dtype
+        assert np.array_equal(small[family], reference[family])
+    values = embedding.gather_host(host, (2, 4))
+    assert mx.array_equal(values, mx.take(table, mx.array(host), axis=0).reshape(2, 4, 64)).item()
+    embedding.close()
+
+
+def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
+    embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=5)
+    indices = np.array([[3, 17, 5], [22, 3, 9]], dtype=np.int64)
+    embedding.prefetch(mx.array(indices))
+    values = embedding.gather_host(indices.reshape(-1), indices.shape)
+    mx.eval(values)
+    assert embedding.last_prefetch_hit is True
+    assert values.shape == (2, 3, 64)
+    assert mx.array_equal(values, embedding(mx.array(indices))).item()
+    assert embedding.last_prefetch_hit is False
+    with pytest.raises(IndexError):
+        embedding.gather_host(np.array([24], dtype=np.int64), (1,))
+    with pytest.raises(IndexError):
+        embedding.gather_host(np.array([-1], dtype=np.int64), (1,))
+    embedding.close()
+
+
+def test_tiny_model_forward_is_unchanged_with_host_hashed_ple():
+    from mlx_vlm.models.qwen4_exp.language import LanguageModel
+
+    config = _tiny_config()
+    model = LanguageModel(config.text_config, config)
+    mx.eval(model.parameters())
+    ple = next(layer.ple for layer in model.model.layers if getattr(layer, "ple", None) is not None)
+    embedding = ple.ple_embedding
+    inner = embedding.ngram_embedding
+    used = []
+
+    class HostTable:
+        def gather_host(self, host, shape):
+            used.append(host.size)
+            return inner(mx.array(host).reshape(shape), embedding._head_row_ranges)
+
+    outputs = []
+    for table in (inner, HostTable()):
+        embedding.ngram_embedding = table
+        cache = model.make_cache()
+        steps = [model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=cache).logits]
+        for token in (5, 6, 7):
+            steps.append(model(mx.array([[token]], dtype=mx.int32), cache=cache).logits)
+        mx.eval(steps)
+        outputs.append(steps)
+    assert len(used) == 4
+    for a, b in zip(*outputs):
+        assert mx.array_equal(a, b).item()
 
 
 def test_ple_gathers_ahead_only_with_a_prefetching_table():

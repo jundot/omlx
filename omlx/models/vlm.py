@@ -27,6 +27,8 @@ import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.cache import RotatingKVCache
 
+from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+
 logger = logging.getLogger(__name__)
 
 
@@ -78,7 +80,9 @@ def restore_bonsai_quantized_modules(model: nn.Module) -> int:
 
 
 # Language models whose forward accepts ``skip_logits`` for cache-only prefill.
-_SKIP_LOGITS_MODEL_TYPES = frozenset({"qwen4_exp", "hy_v4_vl", "hy_v4_flash"})
+_SKIP_LOGITS_MODEL_TYPES = (
+    frozenset({"hy_v4_vl", "hy_v4_flash", "ernie5_5_moe"}) | QWEN4_EXP_MODEL_TYPES
+)
 
 # M-RoPE language models whose layer caches are CacheLists (the position offset
 # lives on the first child) and whose rope parameters nest per attention kind.
@@ -241,9 +245,9 @@ class VLMModelAdapter(nn.Module):
         return "vlm"
 
     @property
-    def dense_kv_attention(self) -> bool:
-        """Whether the language model's attention reads dense keys and values."""
-        return getattr(self._language_model, "dense_kv_attention", False) is True
+    def affine8_kv_attention(self) -> bool:
+        """Whether the language model's attention reads dense or affine8 caches only."""
+        return getattr(self._language_model, "affine8_kv_attention", False) is True
 
     @property
     def supports_skip_lm_head(self) -> bool:
@@ -530,7 +534,7 @@ class VLMModelAdapter(nn.Module):
         if self._uses_minimax_m3_positions:
             return seq_positions
         if (
-            self.model_type == "qwen4_exp"
+            is_qwen4_exp_model_type(self.model_type)
             and qwen4_text_prefill_positions
             and batch_size == 1
         ):
@@ -703,7 +707,7 @@ class VLMModelAdapter(nn.Module):
                 # scalar offset is the batch-one case the proof is bound to.
                 qwen4_text_prefill_positions = prefill_text_positions or (
                     step_text_positions
-                    and self.model_type == "qwen4_exp"
+                    and is_qwen4_exp_model_type(self.model_type)
                     and isinstance(offsets, (int, float))
                     and offsets >= _step_text_positions_min_context()
                 )

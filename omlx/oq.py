@@ -42,6 +42,8 @@ try:
     from omlx.oqh import targets as oqh_targets
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
+    from omlx.patches.ernie5_5 import oq as ernie5_5_oq
+    from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
     from omlx.patches.inkling2 import apply_inkling2_patch
     from omlx.patches.inkling2 import oq_layout as inkling2_layout
     from omlx.patches.mlx_vlm_minimax_m3_compat import virtual_nvfp4 as minimax_nvfp4
@@ -69,6 +71,7 @@ from omlx.model_discovery import (
     _has_vision_subconfig,
     decision_kind,
 )
+from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +84,7 @@ _OQ_DEFAULT_GROUP_SIZE = 64
 _GLM_INDEXER_Q8 = {"bits": 8, "group_size": 64, "mode": "affine"}
 _GLM_INDEXER_PROJECTIONS = ("wq_b", "wk", "weights_proj")
 _MINIMAX_INDEXER_PROJECTIONS = ("index_q_proj", "index_k_proj")
+_NEMOTRON_H_MODEL_TYPES = ("nemotron_h", "nemotron_h_puzzle")
 _HY_V4_MODEL_TYPES = ("hy_v4_vl", "hy_v4_flash")
 _HY_V4_INDEXER_PROJECTIONS = (
     ".self_attn.indexer.wq_b",
@@ -110,7 +114,7 @@ def _is_qwen4_exp_config(config: dict) -> bool:
     if not isinstance(text_config, dict):
         text_config = {}
     return any(
-        str(model_type or "").lower().startswith("qwen4_exp")
+        is_qwen4_exp_model_type(model_type)
         for model_type in (config.get("model_type"), text_config.get("model_type"))
     )
 
@@ -373,8 +377,8 @@ def _validate_v41_oq_settings(oq_level, dtype="bfloat16", group_size=64):
         raise ValueError(
             f"DeepSeek V4.1 does not support oQ{oq_level:g}/oQ{oq_level:g}e. "
             "Choose oQ2, oQ2.5, oQ2.7, oQ3 or oQ4, with or without e. oQ4 "
-            "preserves the original FP4/FP8 projection precision, and Auto "
-            "quantizes Engram tables to 4 bits at every level."
+            "preserves the original FP4/FP8 projection precision, and every "
+            "level quantizes Engram tables to 4 bits."
         )
     if dtype != "bfloat16" or group_size != 64:
         raise ValueError(
@@ -467,7 +471,7 @@ def _uses_quantized_source_sensitivity(config: dict) -> bool:
         return True
     return quant_method == "fp8" and (
         _is_deepseek_v4_config(config)
-        or config.get("model_type") == "bailing_hybrid"
+        or config.get("model_type") in ("bailing_hybrid", "ernie5_5_moe")
         or (
             config.get("model_type") in {"mimo_v2", "mimo_v2_flash"}
             and quantization_config.get("store_dtype") == "mxfp4"
@@ -686,6 +690,30 @@ def _indexer_q8_override(path: str, config: dict) -> dict | None:
     )
 
 
+_ERNIE5_5_FLOAT_WEIGHTS = (
+    "embed_tokens",
+    "lm_head",
+    "compressor.wkv",
+    "compressor.wgate",
+    "indexer.wk",
+    "indexer.weights_proj",
+    "embed_q",
+    "unembed_out",
+    "mapping_proj",
+)
+_ERNIE5_5_SOURCE_SPEC = {"bits": 8, "group_size": 32, "mode": "mxfp8"}
+
+
+def _ernie5_5_fixed_spec(path: str, config: dict) -> dict | bool | None:
+    if config.get("model_type") != "ernie5_5_moe":
+        return None
+    if _is_routed_expert(path) and not _is_mtp_tensor(path):
+        return None
+    if path.endswith(_ERNIE5_5_FLOAT_WEIGHTS) or _is_moe_router(path):
+        return False
+    return dict(_ERNIE5_5_SOURCE_SPEC)
+
+
 def _is_hy_v4_engram_table(path: str, config: dict) -> bool:
     """Hy4-flash's hashed n-gram tables (about 31.7 GB each in BF16).
 
@@ -716,6 +744,7 @@ def _is_token_embedding_tensor(path: str) -> bool:
             ".tok_embeddings.weight",
             ".word_embeddings.weight",
             ".wte.weight",
+            "backbone.embeddings.weight",
             f"{inkling2_layout.EMBED_PATH}.weight",
         )
     )
@@ -762,6 +791,10 @@ def universal_quant_predicate(
     non_quantizable = config.get("_oq_non_quantizable", set())
     if path in non_quantizable:
         return False
+
+    fixed = _ernie5_5_fixed_spec(path, config)
+    if fixed is not None:
+        return fixed
 
     indexer_override = _indexer_q8_override(path, config)
     if indexer_override is not None:
@@ -813,6 +846,9 @@ def universal_quant_predicate(
         return False
 
     if "shared_expert_gate" in path and "gate_proj" not in path:
+        return {"bits": 8, "group_size": 64, "mode": "affine"}
+
+    if _is_qwen4_exp_config(config) and "hyper_connection" in path:
         return {"bits": 8, "group_size": 64, "mode": "affine"}
 
     # Shared experts run for every token and must keep their precision floor
@@ -992,6 +1028,8 @@ def universal_quant_predicate(
 
 def _is_vision_tensor(name: str) -> bool:
     """Check if a tensor belongs to the vision encoder/projector."""
+    if name.startswith("mlp1."):
+        return True
     return any(
         p in name
         for p in (
@@ -1133,407 +1171,6 @@ def _offload_table_bits(oq_level) -> int:
     return max(_base_bits_for_level(oq_level), _OFFLOAD_TABLE_MIN_BITS)
 
 
-# Explicit precision choice for SSD-offloaded Engram / N-gram PLE tables.
-# "auto" keeps the existing oQ policy; "8" means an 8-bit table (affine for
-# float sources, original FP8 for FP8 sources); "16" keeps the original float
-# dtype. The on-disk dtype, not the checkpoint name, decides what is allowed.
-_ENGRAM_PRECISION_CHOICES = ("auto", "8", "16")
-
-
-def _is_v41_engram_config(config):
-    return str(config.get("model_type", "")).replace("-", "_").lower() == "deepseek_v41"
-
-
-def _is_offload_table_tensor(tensor_name: str, config: dict) -> bool:
-    """True for Engram / N-gram PLE tables kept outside the resident bit budget."""
-    return (
-        _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)
-        or (_is_v41_engram_config(config) and ".engram.embed." in tensor_name)
-        or _is_hy_v4_engram_table(tensor_name, config)
-    )
-
-
-class _StoredEngramTensor(NamedTuple):
-    path: Path
-    dtype: str
-    shape: tuple[int, ...]
-    offset: int
-    size: int
-
-
-def _qwen_ple_scale_key(weight_key):
-    return weight_key.split(".ngram_embedding.", 1)[0] + ".ngram_embedding.weight_scale"
-
-
-def _declared_engram_layers(config):
-    text = config.get("text_config")
-    if not isinstance(text, dict):
-        text = config
-    if _is_qwen4_exp_config(config):
-        layers = text.get("ple_layer_ids", ())
-        first_layer = 1
-    elif _is_v41_engram_config(config):
-        layers = config.get("engram_layer_ids", text.get("engram_layer_ids", ()))
-        first_layer = 0
-    elif config.get("model_type") == "hy_v4_flash":
-        layers = text.get("engram_layer_ids", ())
-        first_layer = 1
-    else:
-        return ()
-    if layers is None:
-        return ()
-    if not isinstance(layers, (tuple, list)) or any(
-        type(layer) is not int or layer < first_layer for layer in layers
-    ):
-        raise ValueError("Invalid Engram layer IDs in the model configuration")
-    return layers
-
-
-def _check_engram_table_coverage(weights, config):
-    """Check declared layer/shard slots independently of the checkpoint index."""
-    layers = _declared_engram_layers(config)
-    if not layers:
-        return
-    if _is_qwen4_exp_config(config):
-        text = config.get("text_config") or config
-        parts = text.get("split_ngram_parts", 128)
-        if type(parts) is not int or parts < 1:
-            raise ValueError("Qwen PLE split_ngram_parts must be a positive integer")
-        pattern = (
-            r"\.layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding"
-            r"\.shard(?:_|s\.)(\d+)\.weight$"
-        )
-        expected = {(layer - 1, part) for layer in layers for part in range(parts)}
-    elif _is_v41_engram_config(config):
-        pattern = r"\.layers\.(\d+)\.engram\.embed\.weight$"
-        expected = {(layer,) for layer in layers}
-    else:
-        pattern = (
-            r"\.layers\.(\d+)\.engram_layer\.multi_head_embedding\.embedding\.weight$"
-        )
-        expected = {(layer - 1,) for layer in layers}
-
-    found = set()
-    for key in weights:
-        match = re.search(pattern, "." + key)
-        if match is None:
-            raise ValueError(f"Unexpected Engram table key: {key}")
-        slot = tuple(map(int, match.groups()))
-        if slot not in expected:
-            raise ValueError(f"Engram table is not declared in the model config: {key}")
-        if slot in found:
-            raise ValueError(f"Duplicate Engram table for {key}")
-        found.add(slot)
-    if missing := expected - found:
-        first = min(missing)
-        raise ValueError(
-            f"Missing {len(missing)} Engram table(s) from the index; "
-            f"first missing layer/shard (zero-based): {first}"
-        )
-
-
-def _engram_source_tensors(source, config):
-    from .patches.deepseek_v41.residency import header_with_offset
-
-    def header(path):
-        try:
-            stat = path.stat()
-            entries, offset = header_with_offset(
-                str(path), stat.st_size, stat.st_mtime_ns
-            )
-            return entries, offset, stat.st_size
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"Cannot read Engram shard {path.name}: {exc}") from exc
-
-    index = source / "model.safetensors.index.json"
-    if index.is_file():
-        try:
-            mapping = json.loads(index.read_text())["weight_map"]
-            if not isinstance(mapping, dict):
-                raise ValueError("weight_map must be an object")
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid Engram checkpoint index: {exc}") from exc
-    else:
-        mapping = {
-            key: file.name
-            for file in _source_weight_files(source)
-            for key in header(file)[0]
-        }
-
-    weights = [
-        key
-        for key in mapping
-        if key.endswith(".weight") and _is_offload_table_tensor(key, config)
-    ]
-    _check_engram_table_coverage(weights, config)
-    companions = set()
-    for key in weights:
-        base = key.removesuffix(".weight")
-        companions.update(
-            base + suffix
-            for suffix in (".scale", ".scales", ".biases", ".weight_scale_inv")
-        )
-        if ".ngram_embedding." in key:
-            companions.add(_qwen_ple_scale_key(key))
-    tensors = {}
-    headers = {}
-    for key in sorted(set(weights) | (companions & mapping.keys())):
-        try:
-            file = source / mapping[key]
-            if file not in headers:
-                headers[file] = header(file)
-            entries, offset, file_size = headers[file]
-            entry = entries[key]
-            start, end = entry["data_offsets"]
-            shape, dtype = tuple(entry["shape"]), entry["dtype"]
-            if not isinstance(dtype, str):
-                raise ValueError("invalid dtype")
-            if not all(type(dim) is int and dim > 0 for dim in shape):
-                raise ValueError("invalid shape")
-            if (
-                type(start) is not int
-                or type(end) is not int
-                or not 0 <= start < end <= file_size - offset
-            ):
-                raise ValueError("invalid data offsets")
-            item_sizes = {
-                "BF16": 2,
-                "F16": 2,
-                "F32": 4,
-                "U32": 4,
-                "I8": 1,
-                "U8": 1,
-            }
-            item_size = item_sizes.get(dtype)
-            if dtype.startswith(("F8_E4M3", "F8_E8M0")):
-                item_size = 1
-            if item_size and math.prod(shape) * item_size != end - start:
-                raise ValueError("shape and stored byte count disagree")
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid Engram tensor {key}: {exc}") from exc
-        tensors[key] = _StoredEngramTensor(
-            file, dtype, shape, offset + start, end - start
-        )
-    return weights, tensors
-
-
-def detect_engram_table_precision(model_path, config=None) -> dict:
-    """Inspect the indexed tables and their scale layouts without loading weights."""
-    from .patches.deepseek_v41.storage import (
-        ENGRAM_FP8_SCALE_DTYPES,
-        ENGRAM_FP8_WEIGHT_DTYPES,
-    )
-
-    source = Path(model_path)
-    if config is None:
-        config = json.loads((source / "config.json").read_text())
-    model_type = config.get("model_type")
-    qwen = _is_qwen4_exp_config(config)
-    v41 = _is_v41_engram_config(config)
-    hy4 = model_type == "hy_v4_flash"
-    result = {"source_precision": "none", "available": ["auto"], "tensors": {}}
-    if not (qwen or v41 or hy4):
-        return result
-
-    weights, tensors = _engram_source_tensors(source, config)
-    if not weights:
-        return result
-    precisions = set()
-    modes = {"8": set(), "16": set()}
-    auto_affine = True
-    float_types = {"BF16": "bf16", "F16": "fp16", "F32": "fp32"}
-    for key in weights:
-        tensor = tensors[key]
-        base = key.removesuffix(".weight")
-        scale = tensors.get(base + ".scale") or tensors.get(base + ".scales")
-        bias = tensors.get(base + ".biases")
-        inv_scale = tensors.get(base + ".weight_scale_inv")
-        shared = tensors.get(_qwen_ple_scale_key(key)) if qwen else None
-        dtype, shape = tensor.dtype, tensor.shape
-        precision = float_types.get(dtype, "unknown")
-        mode8 = mode16 = None
-        if len(shape) == 2 and all(shape):
-            rows, width = shape
-            valid_shared = (
-                shared is not None
-                and shared.dtype in float_types
-                and shared.shape == (1,)
-            )
-            if (
-                dtype in float_types
-                and not (scale or bias or inv_scale)
-                and (shared is None or valid_shared)
-            ):
-                if width % 32 == 0:
-                    mode8 = "affine8"
-                if (
-                    dtype in ("BF16", "F16")
-                    and (not hy4 or dtype == "BF16")
-                    and (not v41 or width % 32 == 0)
-                ):
-                    mode16 = "preserve"
-            elif dtype.startswith("F8_E4M3"):
-                precision = "fp8"
-                if (
-                    qwen
-                    and dtype == "F8_E4M3"
-                    and valid_shared
-                    and not (scale or bias or inv_scale)
-                ):
-                    mode8 = "preserve_fp8"
-                if (
-                    v41
-                    and dtype in ENGRAM_FP8_WEIGHT_DTYPES
-                    and not (bias or inv_scale)
-                    and scale
-                    and scale.dtype in ENGRAM_FP8_SCALE_DTYPES
-                    and width % 32 == 0
-                    and scale.shape == (rows, width // 32)
-                ):
-                    mode8 = "preserve_fp8"
-            elif dtype == "U32" and scale and bias:
-                precision = "affine"
-            elif (
-                dtype in ("U8", "I8")
-                and scale
-                and not bias
-                and scale.dtype.startswith("F8_E8M0")
-                and width % 16 == 0
-                and scale.shape == (rows, width // 16)
-            ):
-                precision = "mxfp4"
-        precisions.add(precision)
-        auto_affine &= mode8 is not None and shape[-1] % 32 == 0
-        modes["8"].add(mode8)
-        modes["16"].add(mode16)
-    result["source_precision"] = precisions.pop() if len(precisions) == 1 else "mixed"
-    result["modes"] = {
-        choice: next(iter(options))
-        for choice, options in modes.items()
-        if len(options) == 1 and None not in options
-    }
-    result["available"].extend(result["modes"])
-    result["auto_affine"] = auto_affine
-    result["tensors"] = tensors
-    return result
-
-
-def resolve_engram_precision(
-    model_path, config, requested="auto", preserve_ngram_table=False
-) -> dict:
-    """Resolve the requested choice into a table recipe and any raw copies."""
-    if requested not in _ENGRAM_PRECISION_CHOICES:
-        raise ValueError(
-            f"Invalid Engram precision {requested!r}. "
-            f"Must be one of {_ENGRAM_PRECISION_CHOICES}"
-        )
-    v41 = _is_v41_engram_config(config)
-    qwen = _is_qwen4_exp_config(config)
-    if (
-        requested == "auto"
-        and not preserve_ngram_table
-        and not _declared_engram_layers(config)
-    ):
-        return {"mode": "auto", "tensors": {}}
-
-    detected = detect_engram_table_precision(model_path, config)
-    if preserve_ngram_table and (v41 or qwen):
-        modes = detected.get("modes", {})
-        mode = next(
-            (
-                candidate
-                for candidate in ("preserve_fp8", "preserve")
-                if candidate in modes.values()
-            ),
-            None,
-        )
-        if mode is None:
-            raise ValueError(
-                "Cannot retain Engram tables in this checkpoint's stored format"
-            )
-        return {"mode": mode, "tensors": detected["tensors"]}
-
-    if requested == "auto":
-        if v41 and not detected.get("auto_affine"):
-            raise ValueError("Auto cannot quantize this DeepSeek V4.1 Engram layout")
-        return {"mode": "auto", "tensors": {}}
-
-    mode = detected.get("modes", {}).get(requested)
-    if mode is None:
-        raise ValueError(
-            f"{requested}-bit Engram export is not supported for the "
-            f"{detected['source_precision']} table layout in this checkpoint"
-        )
-    tensors = detected["tensors"] if mode in ("preserve", "preserve_fp8") else {}
-    return {"mode": mode, "tensors": tensors}
-
-
-def _engram_output_bits(mode, oq_level):
-    if mode in ("preserve", "preserve_fp8"):
-        return None
-    return 8 if mode == "affine8" else _offload_table_bits(oq_level)
-
-
-def _engram_copy_targets(tensors, sanitize_plan=None):
-    """Carry stored bytes under the output keys chosen by the sanitizer."""
-    if not tensors or sanitize_plan is None:
-        return tensors
-    copies = {}
-    matched = set()
-    for name, spec in sanitize_plan.items():
-        sources = spec["sources"]
-        if not any(key in tensors for key in sources):
-            continue
-        if (
-            len(sources) != 1
-            or spec["transform"] != "passthrough"
-            or spec.get("recipe")
-        ):
-            raise ValueError(f"Cannot preserve transformed Engram tensor {name}")
-        key = sources[0]
-        if key in matched:
-            raise ValueError(f"Cannot preserve duplicated Engram tensor {key}")
-        copies[name] = tensors[key]
-        matched.add(key)
-    if matched != tensors.keys():
-        missing = sorted(tensors.keys() - matched)
-        raise ValueError(
-            f"Missing Engram tensors in streaming sanitize plan: {missing}"
-        )
-    return copies
-
-
-def _write_engram_source_shard(destination, tensors):
-    """Copy safetensors slices byte for byte without materializing MLX arrays."""
-    header = {"__metadata__": {"format": "mlx"}}
-    offset = 0
-    for key, tensor in tensors.items():
-        header[key] = {
-            "dtype": tensor.dtype,
-            "shape": tensor.shape,
-            "data_offsets": [offset, offset + tensor.size],
-        }
-        offset += tensor.size
-    encoded = json.dumps(header, separators=(",", ":")).encode()
-    encoded += b" " * (-len(encoded) % 8)
-    with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
-        partial = Path(temporary) / destination.name
-        with partial.open("wb") as out:
-            out.write(_struct.pack("<Q", len(encoded)))
-            out.write(encoded)
-            for tensor in tensors.values():
-                with tensor.path.open("rb") as source:
-                    source.seek(tensor.offset)
-                    remaining = tensor.size
-                    while remaining:
-                        chunk = source.read(min(remaining, 8 << 20))
-                        if not chunk:
-                            raise ValueError(f"Truncated Engram source: {tensor.path}")
-                        out.write(chunk)
-                        remaining -= len(chunk)
-        partial.rename(destination)
-
-
 def _budgeted_shapes(named_shapes: dict[str, tuple], config: dict) -> dict[str, tuple]:
     """Return the shapes that compete for the level's bit budget.
 
@@ -1550,6 +1187,7 @@ def _budgeted_shapes(named_shapes: dict[str, tuple], config: dict) -> dict[str, 
         and not _is_vision_tensor(path)
         and not _is_audio_tensor(path)
         and not _is_lfm3_speech_module(path, config)
+        and _ernie5_5_fixed_spec(path, config) is None
     }
 
 
@@ -2444,7 +2082,6 @@ def resolve_output_name(
     enhanced: bool = False,
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
-    engram_precision: str = "auto",
 ) -> str:
     """Generate output model name: strip existing quant suffixes, append oQ tag.
 
@@ -2465,7 +2102,7 @@ def resolve_output_name(
             + preserve_mtp -> "DeepSeek-V4.1-Flash-oQ4e-ngram-mtp"
     """
     pattern = re.compile(
-        r"-(oQ[\d.]+[eh]?|[0-9]+[_-]?bit|fp\d+|bf\d+|engram(?:8|16)|ngram|mtp)$",
+        r"-(oQ[\d.]+[eh]?|[0-9]+[_-]?bit|fp\d+|bf\d+|ngram|mtp)$",
         flags=re.IGNORECASE,
     )
     base = model_name
@@ -2480,8 +2117,6 @@ def resolve_output_name(
         suffix += "-fp16"
     if preserve_ngram_table:
         suffix += "-ngram"
-    elif engram_precision in ("8", "16"):
-        suffix += f"-engram{engram_precision}"
     if preserve_mtp:
         suffix += "-mtp"
     return f"{base}{suffix}"
@@ -3463,6 +3098,8 @@ class _TrackedTensor:
             while axis < len(new_shape):
                 result_shape.append(new_shape[axis])
                 axis += 1
+            if split_info is not None and self.as_expr() is None:
+                return self._unreplayable(shape=result_shape)
             if split_info is not None:
                 ax, idx_n, total = split_info
                 return _TrackedTensor(
@@ -3478,6 +3115,8 @@ class _TrackedTensor:
             dim = new_shape[0] if new_shape else 0
             length = self._slice_length(dim, idx) if dim > 0 else 0
             half = self._detect_half_split(dim, idx) if dim > 0 else None
+            if half is not None and self.as_expr() is None:
+                return self._unreplayable(shape=[length] + new_shape[1:])
             if half is not None:
                 return _TrackedTensor(
                     [length] + new_shape[1:],
@@ -3587,7 +3226,7 @@ class _TrackedTensor:
             axes_list = list(axes)
         axes_list = [a % self.ndim if a < 0 else a for a in axes_list]
         new_shape = tuple(self.shape[a] for a in axes_list)
-        if self.transform == "nested_unreplayable":
+        if self.transform == "nested_unreplayable" or self.as_expr() is None:
             return self._unreplayable(shape=new_shape)
         return _TrackedTensor(
             new_shape,
@@ -3606,14 +3245,7 @@ class _TrackedTensor:
 
     @property
     def T(self):
-        axes = tuple(reversed(range(self.ndim)))
-        return _TrackedTensor(
-            tuple(reversed(self.shape)),
-            self.dtype,
-            list(self.sources),
-            "transpose",
-            recipe=list(self.recipe) + [("transpose", axes)],
-        )
+        return self.transpose()
 
     @property
     def size(self):
@@ -3843,24 +3475,12 @@ def _discover_sanitize_plan_locked(sanitize_fn, lazy_index):
                         )
                     )
                 return parts
-            # list of indices
-            parts = []
-            prev = 0
-            idxs = list(indices_or_sections) + [tensor.shape[axis]]
-            for i, idx in enumerate(idxs):
-                sh = list(tensor.shape)
-                sh[axis] = idx - prev
-                if tensor.transform == "nested_unreplayable":
-                    parts.append(tensor._unreplayable(shape=sh))
-                    prev = idx
-                    continue
-                parts.append(
-                    _TrackedTensor(
-                        sh, tensor.dtype, list(tensor.sources), f"split_{i}", axis=axis
-                    )
-                )
-                prev = idx
-            return parts
+            axis %= tensor.ndim
+            bounds = [0, *indices_or_sections, tensor.shape[axis]]
+            return [
+                tensor[(slice(None),) * axis + (slice(start, stop),)]
+                for start, stop in zip(bounds, bounds[1:])
+            ]
         return _orig["split"](tensor, indices_or_sections, axis=axis)
 
     def _fake_moveaxis(tensor, src_ax, dst_ax):
@@ -4535,7 +4155,6 @@ def estimate_bpw_and_size(
     text_only: bool = False,
     dtype: str = "bfloat16",
     mtp_assistant_model_path: str = "",
-    engram_precision: str = "auto",
 ) -> dict:
     """Calculate precise effective bpw and output size by scanning actual tensors.
 
@@ -4547,8 +4166,8 @@ def estimate_bpw_and_size(
         preserve_mtp: When True, mtp.* tensors are kept (counted toward
             output size) instead of being skipped. Mirrors the matching
             argument in ``quantize_oq_streaming``.
-        preserve_ngram_table: Price DeepSeek V4.1 Engram tables at their
-            source bytes, as ``quantize_oq_streaming`` stores them.
+        preserve_ngram_table: Price DeepSeek V4.1 Engram tables or Qwen4
+            PLE n-gram shards at their source bytes, as ``quantize_oq_streaming`` stores them.
         oq_level: Target oQ level (base bits).
         group_size: Quantization group size.
         text_only: Omit vision and audio tensors from the output.
@@ -4564,18 +4183,10 @@ def estimate_bpw_and_size(
     with open(config_path) as f:
         config = json.load(f)
 
-    if not isinstance(config, dict):
-        raise ValueError("Model config.json must be an object")
     if dtype not in OQ_DTYPES:
         raise ValueError(f"Invalid dtype {dtype!r}. Must be one of {OQ_DTYPES}")
     _validate_oq_dtype_for_model(config, dtype)
-    if preserve_ngram_table and not _is_v41_engram_config(config):
-        raise ValueError(
-            "Keeping the original Engram tables is only available for DeepSeek V4.1"
-        )
-    engram_plan = resolve_engram_precision(
-        source, config, engram_precision, preserve_ngram_table
-    )
+    ernie5_5_oq.check_level(config, oq_level)
     if text_only and decision_kind(source, config) == "d3":
         raise ValueError("Decision 3.0 requires its vision encoder")
 
@@ -4614,13 +4225,12 @@ def estimate_bpw_and_size(
         mapping = json.loads((source / "model.safetensors.index.json").read_text())[
             "weight_map"
         ]
-        engram_bits = _engram_output_bits(engram_plan["mode"], oq_level)
         budget = source_budget(
             source,
             config,
             mapping,
             preserve_mtp=preserve_mtp,
-            engram_bits=engram_bits,
+            engram_bits=None if preserve_ngram_table else _offload_table_bits(oq_level),
         )
         remaining = budget["remaining_weights"]
         # Allocations below oQ4 are not known until calibration. Quote their
@@ -4727,10 +4337,6 @@ def estimate_bpw_and_size(
     # the per-tensor pricing loop below (the flag changes which predicate
     # branch answers).
     config["_oq_use_budget_plan"] = oq_level in _OQ_BPW_TARGETS
-    engram_mode = engram_plan["mode"]
-    engram_copies = _engram_copy_targets(
-        engram_plan["tensors"], plan_view._plan if plan_view is not None else None
-    )
 
     # Pre-quantized tensors that pass through in source precision (mirrors
     # the decision in quantize_oq_streaming, evaluated pre-boost).
@@ -4741,7 +4347,7 @@ def estimate_bpw_and_size(
         if _info is None:
             continue
         _floor_bits, _, _ = _get_predicate_bits(
-            f"{_path}.weight", _pre_boost_config, oq_level, group_size, engram_mode
+            f"{_path}.weight", _pre_boost_config, oq_level, group_size
         )
         if _floor_bits is not None and _floor_bits >= _info["bits"]:
             fixed_overrides[_path] = {
@@ -4786,19 +4392,13 @@ def estimate_bpw_and_size(
         for d in shape:
             n_elements *= d
 
-        if name in engram_copies:
-            tensor_bytes = engram_copies[name].size
-            total_params += n_elements
-            total_weighted_bits += tensor_bytes * 8
-            total_output_bytes += tensor_bytes
-            continue
-
         total_params += n_elements
         bits, gs, mode = (None, None, None)
-        if _should_quantize_tensor(name, shape):
-            bits, gs, mode = _get_predicate_bits(
-                name, config, oq_level, group_size, engram_mode
-            )
+        if _should_quantize_tensor(name, shape) and not (
+            preserve_ngram_table
+            and _is_qwen4_exp_ngram_embedding_tensor(name, config)
+        ):
+            bits, gs, mode = _get_predicate_bits(name, config, oq_level, group_size)
 
         src_info = _source_quant_info(name) if bits is not None else None
         if src_info is not None and bits >= src_info["bits"]:
@@ -4939,11 +4539,13 @@ def _is_inkling2_dir(path: str | Path) -> bool:
 
 def _source_weight_files(model_path: str | Path) -> list[Path]:
     source = Path(model_path)
-    files = sorted(
-        f
-        for f in source.glob("*.safetensors")
-        if f.name not in DECISION_SIDECAR_WEIGHTS
-    )
+    index_path = source / "model.safetensors.index.json"
+    if index_path.exists():
+        with open(index_path) as f:
+            shards = {source / name for name in json.load(f)["weight_map"].values()}
+    else:
+        shards = set(source.glob("*.safetensors"))
+    files = sorted(f for f in shards if f.name not in DECISION_SIDECAR_WEIGHTS)
     if inkling2_layout.has_bundled_draft(source) and _is_inkling2_dir(source):
         files = [f for f in files if not inkling2_layout.is_draft_file(f)]
     sidecar = source / "mtp" / "model_mtp.safetensors"
@@ -5361,7 +4963,6 @@ def _build_model_sanitizer(
     For VLM models, uses mlx-vlm's model class (preserves vision weights).
     For LLM models, uses mlx-lm's model class.
     Text-only conversion normally uses mlx-lm for MTP sanitization.
-    GLM-5.3 requires mlx-vlm even when vision weights are excluded.
 
     Returns:
         A function that takes a dict of weights and returns sanitized weights,
@@ -5378,6 +4979,8 @@ def _build_model_sanitizer(
         from mlx_vlm.models.flint import Model, ModelConfig
 
         return Model(ModelConfig.from_dict(config)).sanitize
+    if config.get("model_type") == "ernie5_5_moe":
+        return ernie5_5_oq.sanitizer(config)
     architectures = config.get("architectures", [])
     # Detect VLMs by the canonical vision-subconfig predicate (used everywhere
     # else in oq.py), not just the ForConditionalGeneration arch name. OCR VLMs
@@ -5393,7 +4996,11 @@ def _build_model_sanitizer(
         or model_type in VLM_NATIVE_TEXT_MODEL_TYPES
     ) and not (
         mlx_lm_text_only
-        or (text_only and model_type not in ("glm5_next", *_HY_V4_MODEL_TYPES))
+        or (
+            text_only
+            and model_type
+            not in ("glm5_next", *_HY_V4_MODEL_TYPES, *QWEN4_EXP_MODEL_TYPES)
+        )
     )
 
     # Serving normally registers oMLX's vendored Qwen4 implementation before
@@ -5782,6 +5389,7 @@ _SIDECAR_PATTERNS = (
     "tokenizer_config.json",
     "special_tokens_map.json",
     "tokenizer.model",
+    "tiktoken.model",
     "generation_config.json",
     "chat_template.json",
     "chat_template.jinja",
@@ -5796,6 +5404,7 @@ _SIDECAR_PATTERNS = (
 _MULTIMODAL_SIDECAR_PATTERNS = (
     "preprocessor_config.json",
     "processor_config.json",
+    "video_preprocessor_config.json",
 )
 
 
@@ -5855,6 +5464,10 @@ def _copy_model_sidecars(
 
     for py_file in source.glob("*.py"):
         shutil.copy(py_file, output / py_file.name)
+
+    compat = source / "tokenizer-compat"
+    if compat.is_dir():
+        _copy_sidecar_tree(compat, output / compat.name)
 
     # LFM3 speech decoding loads its codec separately from the model weights.
     if not text_only and model_type == "lfm3_omni":
@@ -5952,20 +5565,12 @@ def _is_mtp_protected_tensor(name: str) -> bool:
 
 
 def _get_predicate_bits(
-    tensor_name: str,
-    config: dict,
-    oq_level: int,
-    group_size: int,
-    engram_mode: str = "auto",
+    tensor_name: str, config: dict, oq_level: int, group_size: int
 ) -> tuple:
     """Get quantization bits, group_size, and mode for a tensor.
 
     Returns:
         (bits, group_size, mode) or (None, None, None) if not quantized.
-
-    ``engram_mode`` overrides the offload-table policy: "affine8" forces
-    8-bit affine, while "preserve"/"preserve_fp8" leave the table unquantized
-    so the streaming loop copies it through.
     """
     # See _is_mtp_protected_tensor for why these tensors stay full precision.
     if _is_mtp_protected_tensor(tensor_name):
@@ -5978,11 +5583,14 @@ def _get_predicate_bits(
     # and use the group-32 layout published by existing Qwen4-Exp
     # quantizations. Embeddings have no input-channel imatrix entry; the
     # streaming loop deliberately applies ordinary affine quantization.
-    if _is_offload_table_tensor(tensor_name, config):
-        if engram_mode in ("preserve", "preserve_fp8"):
-            return None, None, None
-        if engram_mode == "affine8":
-            return 8, _QWEN4_EXP_NGRAM_GROUP_SIZE, "affine"
+    if (
+        _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)
+        or (
+            config.get("model_type") == "deepseek_v41"
+            and ".engram.embed" in tensor_name
+        )
+        or _is_hy_v4_engram_table(tensor_name, config)
+    ):
         return _offload_table_bits(oq_level), _QWEN4_EXP_NGRAM_GROUP_SIZE, "affine"
 
     result = universal_quant_predicate(tensor_name, None, config, oq_level)
@@ -6103,6 +5711,7 @@ class _LazyTensorIndex:
         self._modelopt_nvfp4_experts = bool(
             config and _is_muse_spark_modelopt_nvfp4(config)
         )
+        self._ernie5_5 = bool(config and config.get("model_type") == "ernie5_5_moe")
         self._index = {}
         for sf_path in weight_files:
             with open(sf_path, "rb") as f:
@@ -6326,7 +5935,15 @@ class _LazyTensorIndex:
                 "group_size": 32,
                 "mode": "mxfp8",
             }
-        if not sk.endswith(".scale"):
+        if self._ernie5_5 and sk.endswith("_scale_inv"):
+            if w_dtype == "F8_E4M3" and s_dtype == "F32":
+                return {
+                    "kind": "fp8_ue8m0",
+                    "bits": 8,
+                    "group_size": 32,
+                    "mode": "mxfp8",
+                }
+        elif not sk.endswith(".scale"):
             return None
         # FP4-packed experts (DeepSeek V4): int8 bytes carry 2 fp4 values
         # each, e8m0 scale per 32 logical values -> 16 bytes per group.
@@ -6420,6 +6037,10 @@ class _LazyTensorIndex:
                 scale_raw = mx.repeat(scale_raw, col_rep, -1)
             if row_rep > 1:
                 scale_raw = mx.repeat(scale_raw, row_rep, 0)
+        elif info["kind"] == "fp8_ue8m0":
+            packed, scale_raw, exact = ernie5_5_repack(weight_raw, scale_raw)
+            if not exact.item():
+                raise ValueError(f"FP8 block scales of {wk} are not powers of two")
         mx.eval(packed, scale_raw)
         return packed, scale_raw
 
@@ -6846,13 +6467,19 @@ def _source_imatrix_signature(
         # captured activations cannot be reused.
         signature["layer_walk"] = "conv_mask_v1"
     elif _is_qwen4_exp_config(config):
-        signature["layer_walk"] = "qwen4_mtp_batch_positions_v1"
+        signature["layer_walk"] = "qwen4_mtp_final_mixer_lm_head_v2"
     elif str(config.get("model_type", "")).lower() == "deepseek_v41":
         signature["layer_walk"] = "deepseek_v41_full_forward_v1"
     elif str(config.get("model_type", "")).lower() == "glm5_next":
         # GLM-5.3 needs its mHC-expanded layer walk plus the untied output-head
         # capture. Older caches completed without either and must not be reused.
         signature["layer_walk"] = "glm5_next_hc_moe_lm_head_v4"
+    elif model_type in _NEMOTRON_H_MODEL_TYPES or (
+        isinstance(config.get("llm_config"), dict)
+        and str(config["llm_config"].get("model_type", "")).lower()
+        in _NEMOTRON_H_MODEL_TYPES
+    ):
+        signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
         # parameter name, boolean and sliding-window masks, per-row position
@@ -7788,7 +7415,6 @@ def quantize_oq_streaming(
     stream_calibration: bool | None = None,
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
-    engram_precision: str = "auto",
 ) -> None:
     """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
 
@@ -7855,22 +7481,21 @@ def quantize_oq_streaming(
             Inkling 2 never builds a proxy: its packed source is calibrated
             resident and needs that much live memory, and the DSpark draft
             is copied with the config's mtp_config whatever preserve_mtp says.
-        preserve_ngram_table: Legacy option. DeepSeek V4.1 copies source
-            Engram tables as stored, overriding engram_precision. The legacy
-            Qwen4-Exp option skips affine quantization; use engram_precision
-            to keep the actual on-disk bytes.
+        preserve_ngram_table: Write the qwen4_exp N-gram PLE table
+            (``ple_embedding.ngram_embedding`` shard tensors) unquantized, in
+            the checkpoint dtype, instead of at the selected oQ level. The
+            table can then be quantized separately (its measured
+            sensitivity is far below the core's), and a passthrough leaves
+            no per-layer quantization entry so loaders treat the shards as
+            plain weights. DeepSeek V4.1 keeps its Engram tables in the
+            official FP8 storage instead of 4-bit affine. No effect on other
+            model types.
         hadamard: Build oQh: the decoder linears become rotated uniform codes
             with one scale per row (see omlx/oqh/format.py), quantized against
             their input Gram. The bytes the affine plan gives them buy the
             widths (see oqh.targets.reinvest), so the size stays the same.
             Implies the oQe calibration. It needs the original weights, so a
             source that only a proxy can calibrate is refused.
-        engram_precision: Precision for SSD-offloaded Engram / N-gram PLE
-            tables: "auto" (default) follows the oQ level policy, "8" stores
-            an 8-bit table (affine for float sources, original FP8 for FP8
-            sources), and "16" keeps the original float dtype. Choices are
-            validated against the actual safetensors dtype. ``preserve_ngram_table``
-            remains a backward-compatible alias for keeping source tables.
     """
     if oq_level not in OQ_LEVELS:
         raise ValueError(
@@ -7911,10 +7536,6 @@ def quantize_oq_streaming(
     config_path = source / "config.json"
     with open(config_path) as f:
         config = json.load(f)
-    engram_plan = resolve_engram_precision(
-        source, config, engram_precision, preserve_ngram_table
-    )
-    engram_mode = engram_plan["mode"]
     normalized_model_type = str(config.get("model_type", "")).lower().replace(
         "-", "_"
     )
@@ -7929,6 +7550,12 @@ def quantize_oq_streaming(
     if hadamard and not oqh_targets.supports(config):
         raise ValueError(
             f"oQh does not support model_type {config.get('model_type')!r}"
+        )
+    oqh_cap = hadamard and oqh_targets.scheme_for(config).max_level
+    if oqh_cap and oq_level >= oqh_cap:
+        raise ValueError(
+            f"oQh for model_type {config.get('model_type')!r} takes levels "
+            f"below oQ{oqh_cap:g}"
         )
     if normalized_model_type == "deepseek_v41":
         from .patches.deepseek_v41.oq import quantize as quantize_v41
@@ -7954,7 +7581,6 @@ def quantize_oq_streaming(
             progress_callback=progress_callback,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
-            engram_mode=engram_mode,
         )
     if (
         normalized_model_type in MLX_LM_TEXT_ONLY_MODEL_TYPES
@@ -7968,6 +7594,7 @@ def quantize_oq_streaming(
         )
         text_only = True
     _validate_oq_dtype_for_model(config, dtype)
+    ernie5_5_oq.check_level(config, oq_level)
     if decision_kind(source, config) == "d3":
         if text_only:
             raise ValueError(
@@ -8393,7 +8020,7 @@ def quantize_oq_streaming(
     )
 
     # --- Sanitize-plan discovery ------------------------------------------
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         # The write path may reach here without any collection having run
         # (imatrix cache hit + sensitivity override), so the vendored
         # mlx_vlm.models.qwen4_exp package may not be exposed yet. Without
@@ -8408,7 +8035,9 @@ def quantize_oq_streaming(
         preserve_mtp=preserve_mtp,
     )
     source_model_type = _stream_source_model_type(config)
-    if sanitize_fn is None and source_model_type in {"qwen4_exp", "glm5_next"}:
+    if sanitize_fn is None and (
+        is_qwen4_exp_model_type(source_model_type) or source_model_type == "glm5_next"
+    ):
         raise RuntimeError(
             f"no model sanitizer for {source_model_type}: refusing to quantize on raw "
             "checkpoint keys (the recipe's tensor rules would not match)"
@@ -8418,7 +8047,6 @@ def quantize_oq_streaming(
     # (mlx_lm_mtp/qwen35_model.py and mlx_vlm_mtp/qwen35_vlm_model.py)
     # keep mtp.* in the output and apply the +1 RMSNorm shift to MTP
     # norms. No stash/merge wrapper needed — the patch covers both paths.
-    engram_copies = engram_plan["tensors"]
     if sanitize_fn is not None:
         try:
             plan = _discover_sanitize_plan(sanitize_fn, all_weights)
@@ -8428,10 +8056,6 @@ def quantize_oq_streaming(
                 f"{len(all_weights)} output tensors"
             )
         except Exception as e:
-            if engram_copies:
-                raise RuntimeError(
-                    "Cannot preserve Engram without a streaming sanitize plan"
-                ) from e
             if inkling2_layout.is_inkling2(config):
                 raise RuntimeError(
                     f"oQ{oq_level:g}: Inkling 2 sanitize-plan discovery failed "
@@ -8460,11 +8084,6 @@ def quantize_oq_streaming(
                 )
             except Exception as e2:
                 logger.warning(f"Sanitize failed ({e2}), using original names")
-
-    engram_copies = _engram_copy_targets(
-        engram_copies,
-        all_weights._plan if isinstance(all_weights, _DiscoveredPlan) else None,
-    )
 
     config["_oq_non_quantizable"] = _build_non_quantizable_set(config)
     config["_oq_sensitivity_map"] = {str(k): v for k, v in sensitivity_map.items()}
@@ -8535,7 +8154,11 @@ def quantize_oq_streaming(
     oqh_plan: dict[str, int] = {}
     if hadamard:
         oqh_plan = _plan_oqh_bits(
-            _budgeted_shapes(named_shapes, config), config, oq_level, group_size
+            _budgeted_shapes(named_shapes, config),
+            config,
+            oq_level,
+            group_size,
+            all_weights.source_quant_info,
         )
         oqh_group = oqh_targets.scheme_for(config).group_size(oq_level)
         logger.info(
@@ -8545,7 +8168,7 @@ def quantize_oq_streaming(
 
     cb("loading", 20.0, "Starting tensor quantization")
 
-    tensor_names = [key for key in all_weights if key not in engram_copies]
+    tensor_names = list(all_weights.keys())
     out_shard_data = {}
     out_shard_idx = 0
     weight_map = {}
@@ -8604,12 +8227,12 @@ def quantize_oq_streaming(
                     tensor_name, all_weights.plan_shape(tensor_name)
                 )
                 and not (
-                    engram_mode in ("preserve", "preserve_fp8")
-                    and _is_offload_table_tensor(tensor_name, config)
+                    preserve_ngram_table
+                    and _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)
                 )
             ):
                 bits, gs, qmode = _get_predicate_bits(
-                    tensor_name, config, oq_level, group_size, engram_mode
+                    tensor_name, config, oq_level, group_size
                 )
                 if bits is not None and bits >= src_info["bits"]:
                     qw, scales = all_weights.pop_packed(tensor_name)
@@ -8657,18 +8280,12 @@ def quantize_oq_streaming(
                 processed_bytes += tensor_bytes
                 continue
 
-            # Hy4 SSD storage uses BF16 for dense Engram and affine metadata.
-            storage_dtype = (
-                mx.bfloat16
-                if _is_hy_v4_engram_table(tensor_name, config)
-                else target_dtype
-            )
             if _should_quantize_tensor(tensor_name, shape) and not (
-                engram_mode in ("preserve", "preserve_fp8")
-                and _is_offload_table_tensor(tensor_name, config)
+                preserve_ngram_table
+                and _is_qwen4_exp_ngram_embedding_tensor(tensor_name, config)
             ):
                 bits, gs, qmode = _get_predicate_bits(
-                    tensor_name, config, oq_level, group_size, engram_mode
+                    tensor_name, config, oq_level, group_size
                 )
 
                 if tensor_name.removesuffix(".weight") in oqh_plan:
@@ -8680,6 +8297,11 @@ def quantize_oq_streaming(
                     # Cast to target dtype before quantize: scales/biases inherit
                     # the input dtype, which drives inference speed on Apple
                     # Silicon (M1/M2 prefer float16, M3/M4 handle both).
+                    storage_dtype = (
+                        mx.bfloat16
+                        if _is_hy_v4_engram_table(tensor_name, config)
+                        else target_dtype
+                    )
                     if (
                         mx.issubdtype(w_mx.dtype, mx.floating)
                         and w_mx.dtype != storage_dtype
@@ -8720,13 +8342,11 @@ def quantize_oq_streaming(
                         per_layer_config[base] = layer_cfg
                 else:
                     if cast_predicate is None or cast_predicate(tensor_name):
-                        w_mx = _cast_passthrough_tensor(
-                            tensor_name, w_mx, storage_dtype
-                        )
+                        w_mx = _cast_passthrough_tensor(tensor_name, w_mx, target_dtype)
                     out_shard_data[tensor_name] = w_mx
             else:
                 if cast_predicate is None or cast_predicate(tensor_name):
-                    w_mx = _cast_passthrough_tensor(tensor_name, w_mx, storage_dtype)
+                    w_mx = _cast_passthrough_tensor(tensor_name, w_mx, target_dtype)
                 out_shard_data[tensor_name] = w_mx
 
             del w_mx
@@ -8808,7 +8428,7 @@ def quantize_oq_streaming(
         upstream_writer.finish()
     if out_shard_data:
         total_shards = out_shard_idx + 1
-        if total_shards == 1 and not engram_copies:
+        if total_shards == 1:
             shard_name = "model.safetensors"
         else:
             shard_name = f"model-{out_shard_idx + 1:05d}-of-PLACEHOLDER.safetensors"
@@ -8818,16 +8438,6 @@ def quantize_oq_streaming(
             weight_map[k] = shard_name
         out_shard_idx += 1
         del out_shard_data
-
-    # Group copies by source shard to keep the original table granularity.
-    source_shards = {}
-    for key, tensor in engram_copies.items():
-        source_shards.setdefault(tensor.path, {})[key] = tensor
-    for tensors in source_shards.values():
-        shard_name = f"model-{out_shard_idx + 1:05d}-of-PLACEHOLDER.safetensors"
-        _write_engram_source_shard(output / shard_name, tensors)
-        weight_map.update(dict.fromkeys(tensors, shard_name))
-        out_shard_idx += 1
 
     oqh_report = None
     if hadamard:
@@ -8854,7 +8464,7 @@ def quantize_oq_streaming(
         out_shard_idx = oqh_report.pop("shards")
 
     total_shards = out_shard_idx
-    if total_shards > 1 or engram_copies:
+    if total_shards > 1:
         for i in range(total_shards):
             old_name = f"model-{i + 1:05d}-of-PLACEHOLDER.safetensors"
             new_name = f"model-{i + 1:05d}-of-{total_shards:05d}.safetensors"
@@ -8888,17 +8498,7 @@ def quantize_oq_streaming(
     has_decision_head = any(
         (source / name).is_file() for name in DECISION_SIDECAR_WEIGHTS
     )
-    # Hy4 SSD offload locates the table through the index even in a single shard.
-    has_hy4_engram = _is_hy_v4_config(config) and any(
-        _is_hy_v4_engram_table(name, config) for name in weight_map
-    )
-    if (
-        total_shards > 1
-        or engram_copies
-        or engram_mode == "affine8"
-        or has_decision_head
-        or has_hy4_engram
-    ):
+    if total_shards > 1 or has_decision_head:
         total_size = sum(f.stat().st_size for f in output.glob("*.safetensors"))
         index = {
             "metadata": {"total_size": total_size},
@@ -8937,7 +8537,9 @@ def quantize_oq_streaming(
         try:
             from transformers import AutoTokenizer
 
-            _tok = AutoTokenizer.from_pretrained(str(source))
+            _tok = AutoTokenizer.from_pretrained(
+                str(source), trust_remote_code=trust_remote_code
+            )
             if hasattr(_tok, "eos_token_id") and _tok.eos_token_id is not None:
                 # Some models have multiple EOS tokens
                 eos_ids = getattr(_tok, "additional_special_tokens_ids", [])
@@ -9357,6 +8959,12 @@ def _find_model_layers(model):
     elif hasattr(model, "backbone") and hasattr(model.backbone, "embeddings"):
         embed_fn = model.backbone.embeddings
         layers = model.layers
+    elif (
+        getattr(getattr(model, "language_model", None), "model_type", None)
+        in _NEMOTRON_H_MODEL_TYPES
+    ):
+        embed_fn = model.language_model.backbone.embeddings
+        layers = model.language_model.layers
 
     return embed_fn, layers
 
@@ -9530,7 +9138,7 @@ def _prepare_qwen4_exp_layer_inputs(model, layers, calib_data, inputs):
         return None
     args = getattr(layer_model, "args", None)
     model_type = str(getattr(args, "model_type", "")).lower()
-    if not model_type.startswith("qwen4_exp"):
+    if not is_qwen4_exp_model_type(model_type):
         return None
 
     hc_count = _object_config_int(args, "hc_count")
@@ -9945,7 +9553,7 @@ def _is_recurrent_layer(layer) -> bool:
         return not bool(layer.is_global)
     if hasattr(layer, "is_attention_layer"):
         return not bool(layer.is_attention_layer)
-    return False
+    return getattr(layer, "block_type", None) == "M"
 
 
 # Layer or attention attributes that mark a sliding-window layer.
@@ -10549,6 +10157,8 @@ class OQImatrixCollector:
 def _collect_untied_lm_head_imatrix(core, hidden, collector, name) -> bool:
     """Capture normalized head inputs without materializing vocabulary logits."""
     norm = getattr(core, "norm", None)
+    if norm is None:
+        norm = getattr(core, "norm_f", None)
     if core is None or norm is None:
         return False
     module = collector._original_modules.get(name)
@@ -10563,6 +10173,12 @@ def _collect_untied_lm_head_imatrix(core, hidden, collector, name) -> bool:
 
 
 def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
+    text_model = getattr(model, "language_model", model)
+    if getattr(text_model, "model_type", None) in _NEMOTRON_H_MODEL_TYPES:
+        name = "language_model.lm_head" if text_model is not model else "lm_head"
+        return _collect_untied_lm_head_imatrix(
+            getattr(text_model, "backbone", None), hidden, collector, name
+        )
     model_type = str(getattr(model, "model_type", ""))
     if model_type not in ("glm5_next", "flint", *_HY_V4_MODEL_TYPES):
         return False
@@ -10574,6 +10190,18 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
     return _collect_untied_lm_head_imatrix(
         core, hidden, collector, "language_model.lm_head"
     )
+
+
+def _collect_qwen4_exp_lm_head_imatrix(model, hidden, collector) -> bool:
+    core = model.language_model.model
+    mixer = core.hyper_connection_mixer
+    name = "language_model.lm_head"
+    head = collector._original_modules.get(name)
+    mixed = mixer._forward(hidden)
+    if head is None:
+        return False
+    collector.collect_dense(name, head, mixed)
+    return name in collector.entries
 
 
 def _collect_inkling2_lm_head_imatrix(model, hidden, state, collector) -> bool:
@@ -10888,6 +10516,8 @@ def _collect_imatrix_from_model(
                     mx.clear_cache()
 
                 _collect_language_model_lm_head_imatrix(model, inputs, collector)
+                if _is_qwen4_exp_config(config):
+                    _collect_qwen4_exp_lm_head_imatrix(model, inputs, collector)
                 _collect_k2_horizon_lm_head_imatrix(model, inputs, collector)
                 _collect_inkling2_lm_head_imatrix(
                     model, inputs, position_ids, collector
@@ -11063,7 +10693,8 @@ _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
 # and an explicit stream_calibration request for one fails fast (see
 # _resolve_stream_calibration). Keep this in lockstep with the sourcer above.
 _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
-    {"minimax_m3_vl", "qwen4_exp", "glm5_next", "muse_spark", "flint"}
+    {"minimax_m3_vl", "glm5_next", "muse_spark", "flint"}
+    | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
 )
@@ -11099,7 +10730,7 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         from omlx.patches.hy_v4.language import DecoderLayer
 
         return ModelConfig.from_dict(config).text_config, DecoderLayer
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         from mlx_vlm.models.qwen4_exp.config import TextConfig
         from mlx_vlm.models.qwen4_exp.language import Qwen4ExpDecoderLayer
 
@@ -11220,7 +10851,7 @@ def _iter_streamed_layer_blocks(
     the block; the generator drops its own reference before popping the
     next layer so at most one layer's weights are ever resident here.
     """
-    is_qwen4_exp = _stream_source_model_type(config) == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(_stream_source_model_type(config))
     args, layer_cls = _streamed_text_args(
         source, config, trust_remote_code=trust_remote_code
     )
@@ -11535,7 +11166,7 @@ def _streamed_sensitivity_state(
             "position_ids": {"kind": _GLM5_NEXT_LAYER_STATE_KIND},
             "scores": {},
         }
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         inputs, layer_masks, position_ids = _streamed_qwen4_exp_state(
             config, calib_data, inputs
         )
@@ -11673,6 +11304,92 @@ def _streamed_hy_v4_hc_head(plan, config: dict):
     head.eval()
     mx.eval(head.parameters())
     return head
+
+
+_QWEN4_EXP_FINAL_MIXER_PREFIX = (
+    "language_model.model.hyper_connection_mixer."
+)
+
+
+def _streamed_qwen4_exp_final_modules(
+    source, config, *, materialize_head: bool = True
+):
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
+
+    plan = _streamed_source_plan(source, config)
+    head_key = "language_model.lm_head.weight"
+    keys = [key for key in plan if key.startswith(_QWEN4_EXP_FINAL_MIXER_PREFIX)]
+    if not keys or head_key not in plan:
+        return None
+    mixer = Qwen4ExpGatedResidual(
+        TextConfig.from_dict(config.get("text_config") or config), use_combine=False
+    )
+    mixer.load_weights(
+        [
+            (key[len(_QWEN4_EXP_FINAL_MIXER_PREFIX) :], plan.pop(key))
+            for key in keys
+        ],
+        strict=True,
+    )
+    if materialize_head:
+        head_weight = plan.pop(head_key)
+        head = nn.Linear(head_weight.shape[-1], head_weight.shape[0], bias=False)
+        head.weight = head_weight
+    else:
+        head = nn.Linear(mixer.hidden_size, 1, bias=False)
+    mixer.eval()
+    head.eval()
+    mx.eval(mixer.parameters())
+    if materialize_head:
+        mx.eval(head.parameters())
+    return mixer, head
+
+
+def _collect_streamed_qwen4_exp_final(source, config, collector, working) -> int:
+    built = _streamed_qwen4_exp_final_modules(
+        source, config, materialize_head=False
+    )
+    if built is None:
+        return 0
+    mixer, head = built
+    before = len(collector.entries)
+    collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
+    try:
+        for hidden in working:
+            mixed = mixer._forward(hidden)
+            collector.collect_dense("language_model.lm_head", head, mixed)
+    finally:
+        collector.restore(mixer)
+    del mixer, head, built
+    mx.clear_cache()
+    return 1 if len(collector.entries) > before else 0
+
+
+def _refine_streamed_qwen4_exp_final(source, config, working, writer, stats) -> None:
+    built = _streamed_qwen4_exp_final_modules(source, config)
+    if built is None:
+        return
+    _refine_qwen4_exp_final(*built, working, writer, stats)
+    del built
+    mx.clear_cache()
+
+
+def _refine_qwen4_exp_final(mixer, head, hidden_states, writer, stats) -> None:
+    collector = _OQGramCollector()
+    collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
+    modules = dict(collector._prefixed_modules)
+    try:
+        for hidden in hidden_states:
+            collector.begin_forward()
+            mixed = mixer._forward(hidden)
+            if head is not None:
+                collector.collect_dense("language_model.lm_head", head, mixed)
+        if head is not None:
+            modules["language_model.lm_head"] = head
+        _refine_captured(collector, modules, writer, stats)
+    finally:
+        collector.restore(mixer)
 
 
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
@@ -11858,7 +11575,8 @@ def _collect_imatrix_streaming(
     collect_mtp = (
         require_mtp_entries
         and (
-            _stream_source_model_type(config) in ("qwen4_exp", "glm5_next")
+            is_qwen4_exp_model_type(_stream_source_model_type(config))
+            or _stream_source_model_type(config) == "glm5_next"
             or _is_qwen3_5_stream(config)
         )
         and _has_mtp_heads(config)
@@ -11896,7 +11614,7 @@ def _collect_imatrix_streaming(
     # per-family masks. Each round re-sources it and embeds only its own rows,
     # so one round of layer-0 inputs is resident, not the whole adaptive draw.
     calib_data = calib_data[:max_samples]
-    is_qwen4_exp = _stream_source_model_type(config) == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(_stream_source_model_type(config))
     if is_qwen4_exp:
         # Must precede stage 0: the sanitize-plan discovery inside
         # _streamed_embed_weight needs mlx_vlm.models.qwen4_exp resolvable.
@@ -12145,10 +11863,20 @@ def _collect_imatrix_streaming(
                 },
             )
 
-        if is_glm5_next or is_hy_v4 or _stream_source_model_type(config) == "flint":
-            head_entries = _collect_streamed_untied_lm_head(
-                source, config, collector, working
-            )
+        if (
+            is_qwen4_exp
+            or is_glm5_next
+            or is_hy_v4
+            or _stream_source_model_type(config) == "flint"
+        ):
+            if is_qwen4_exp:
+                head_entries = _collect_streamed_qwen4_exp_final(
+                    source, config, collector, working
+                )
+            else:
+                head_entries = _collect_streamed_untied_lm_head(
+                    source, config, collector, working
+                )
             if round_index == 0:
                 installed += head_entries
 
@@ -12360,6 +12088,12 @@ class _OQGramCollector(OQImatrixCollector):
             used += cost
         yield first, n_experts
 
+    def owner(self, name: str) -> str:
+        owner = self.aliases.get(name, name)
+        if owner not in self.switch_rows:
+            raise RuntimeError(f"oQe: no calibration input for {name}")
+        return owner
+
     def switch_gram(self, name: str, first: int, stop: int):
         rows, row_ids, experts = self._merged_rows(name)
         keep = (experts >= first) & (experts < stop)
@@ -12566,9 +12300,81 @@ def _refine_captured(collector, modules: dict, writer, stats: dict) -> None:
         mx.clear_cache()
 
 
+def _float_experts(module, first: int, stop: int) -> mx.array:
+    if "scales" not in module:
+        return module.weight[first:stop].astype(mx.float32)
+    biases = module.get("biases")
+    return mx.dequantize(
+        module.weight[first:stop],
+        module.scales[first:stop],
+        None if biases is None else biases[first:stop],
+        group_size=module.group_size,
+        bits=module.bits,
+        mode=module.mode,
+    ).astype(mx.float32)
+
+
+def _refine_expert_grams(output, weight_map, quantization, names, grams, progress):
+    expert_map = {k: v for k, v in weight_map.items() if k.rsplit(".", 1)[0] in names}
+    writer = _OQRefineWriter(Path(output), expert_map, quantization)
+    layer_count = len({_extract_layer_index(name) for name in names})
+    stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0}
+    for done, (layer, modules, collector) in enumerate(grams, start=1):
+        for name, module in modules.items():
+            if name not in names:
+                continue
+            owner = collector.owner(name)
+            packed, scales, biases = writer.read(name)
+            bits, group_size = writer.spec(name)
+            n_exp, out_dim = int(packed.shape[0]), int(packed.shape[1])
+            in_dim = int(packed.shape[2]) * 32 // bits
+            parts, before, after, changed = [], 0.0, 0.0, False
+            for first, stop in collector.expert_ranges(owner, n_exp, in_dim, out_dim):
+                hessian = _shrunk_gram(collector.switch_gram(owner, first, stop))
+                result = _refine_affine_codes(
+                    _float_experts(module, first, stop),
+                    packed[first:stop],
+                    scales[first:stop],
+                    biases[first:stop],
+                    hessian,
+                    bits,
+                    group_size,
+                )
+                del hessian
+                if result is None:
+                    parts.append(packed[first:stop])
+                else:
+                    parts.append(result[0])
+                    before, after, changed = before + result[1], after + result[2], True
+                mx.clear_cache()
+            if changed:
+                writer.write(name, mx.concatenate(parts))
+                stats["tensors"] += 1
+                stats["before"] += before
+                stats["after"] += after
+            else:
+                stats["kept"] += 1
+        writer.layer_done(layer)
+        if progress is not None:
+            progress(done, layer_count)
+        logger.info(
+            "oQe expert refine: layer %d done (%d/%d)", layer, done, layer_count
+        )
+    writer.finish()
+    gain = 1.0 - stats["after"] / stats["before"] if stats["before"] > 0 else 0.0
+    logger.info(
+        "oQe expert refine: %d tensors refined (%d kept), Hessian error -%.1f%%",
+        stats["tensors"],
+        stats["kept"],
+        100.0 * gain,
+    )
+    return {"status": "done", **stats, "hessian_error_reduction": round(gain, 4)}
+
+
 def _refine_head(model, layers, hidden_states, writer, stats) -> None:
-    """Refine an untied lm_head applied right after the text model's final norm."""
-    norm = getattr(_find_layer_model(model, layers), "norm", None)
+    """Refine an untied head and any Qwen4 mixer applied before it."""
+    core = _find_layer_model(model, layers)
+    mixer = getattr(core, "hyper_connection_mixer", None)
     heads = [
         (path, module)
         for path, module in model.named_modules()
@@ -12576,11 +12382,18 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
         and "mtp" not in path
         and writer.spec(path) is not None
     ]
-    if norm is None or len(heads) != 1:
+    if len(heads) > 1 or (mixer is None and len(heads) != 1):
         return
-    name, module = heads[0]
-    weight = getattr(module, "weight", None)
-    if weight is None or weight.ndim != 2:
+    name, module = heads[0] if heads else (None, None)
+    if module is not None:
+        weight = getattr(module, "weight", None)
+        if weight is None or weight.ndim != 2:
+            return
+    if mixer is not None:
+        _refine_qwen4_exp_final(mixer, module, hidden_states, writer, stats)
+        return
+    norm = getattr(core, "norm", None)
+    if norm is None:
         return
     collector = _OQGramCollector()
     for hidden in hidden_states:
@@ -12677,14 +12490,19 @@ def _refine_oqe_resident(
         progress(layer_idx + 1, len(layers))
 
     # Dict states and hyper-connection streams build the head input differently.
-    plain = not any(isinstance(s[2], dict) or s[0].ndim != 3 for s in slots)
+    qwen4_exp = _is_qwen4_exp_config(config)
+    plain = all(s[0].ndim == 3 for s in slots) and (
+        qwen4_exp or not any(isinstance(s[2], dict) for s in slots)
+    )
     if plain and stats["skipped_layers"] == 0:
         _refine_head(model, layers, [s[0] for s in slots], writer, stats)
     del model, tokenizer
 
 
 def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, progress):
-    tokenizer = load_mlx_lm_tokenizer(Path(source))
+    tokenizer = load_mlx_lm_tokenizer(
+        Path(source), {"trust_remote_code": trust_remote_code}
+    )
     calib = _load_calibration_data(
         tokenizer,
         dataset=_OQE_REFINE_CALIB_DATASET,
@@ -12695,7 +12513,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         logger.warning("oQe refine: no calibration data, skipped")
         return
     model_type = _stream_source_model_type(config)
-    is_qwen4_exp = model_type == "qwen4_exp"
+    is_qwen4_exp = is_qwen4_exp_model_type(model_type)
     is_glm5_next = model_type == "glm5_next"
     if is_qwen4_exp:
         _qwen4_exp_apply_compat_patch()
@@ -12792,6 +12610,9 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         del block
         progress(layer_idx + 1, total_layers)
 
+    if is_qwen4_exp and stats["skipped_layers"] == 0:
+        _refine_streamed_qwen4_exp_final(source, config, working, writer, stats)
+
 
 def _refine_oqe_output(
     source: Path,
@@ -12821,16 +12642,6 @@ def _refine_oqe_output(
             "has no streamed calibration walk, skipped"
         )
         return {"status": "skipped", "reason": "calibrated through a proxy"}
-    writer = _OQRefineWriter(output, weight_map, quantization)
-    stats = {
-        "tensors": 0,
-        "kept": 0,
-        "quantized": 0,
-        "skipped_layers": 0,
-        "before": 0.0,
-        "after": 0.0,
-    }
-    started = _time.monotonic()
 
     def progress(done: int, total: int) -> None:
         frac = done / max(total, 1)
@@ -12841,6 +12652,24 @@ def _refine_oqe_output(
             f"oQe code refinement, layer {done}/{total}",
         )
 
+    if model_type == "ernie5_5_moe":
+        return ernie5_5_oq.refine_experts(
+            source,
+            output,
+            weight_map,
+            quantization,
+            progress=progress,
+        )
+    writer = _OQRefineWriter(output, weight_map, quantization)
+    stats = {
+        "tensors": 0,
+        "kept": 0,
+        "quantized": 0,
+        "skipped_layers": 0,
+        "before": 0.0,
+        "after": 0.0,
+    }
+    started = _time.monotonic()
     walk = _refine_oqe_streamed if streamed else _refine_oqe_resident
     walk(
         str(source),
@@ -12879,7 +12708,11 @@ def _refine_oqe_output(
 
 
 def _plan_oqh_bits(
-    shapes: dict[str, tuple], config: dict, oq_level, group_size: int
+    shapes: dict[str, tuple],
+    config: dict,
+    oq_level,
+    group_size: int,
+    source_quant_info,
 ) -> dict[str, int]:
     """{path: bits} of the oQh targets within the bytes of their affine plan."""
     scheme = oqh_targets.scheme_for(config)
@@ -12890,6 +12723,9 @@ def _plan_oqh_bits(
         bits, gs, mode = _get_predicate_bits(
             f"{path}.weight", config, oq_level, group_size
         )
+        source = source_quant_info(f"{path}.weight")
+        if source is not None and bits is not None and bits >= source["bits"]:
+            continue
         if bits is not None and mode == "affine" and shape[-1] % gs == 0:
             planned[path] = {"bits": bits, "group_size": gs, "mode": mode}
     return oqh_targets.reinvest(
@@ -12949,15 +12785,18 @@ def _write_oqh_output(
             f"oQh quantization, layer {done}/{total}",
         )
 
-    walk = _refine_oqe_streamed if streamed else _refine_oqe_resident
-    walk(
-        str(source),
-        config,
-        writer,
-        stats,
-        trust_remote_code=trust_remote_code,
-        progress=progress,
-    )
+    if config.get("model_type") == "ernie5_5_moe":
+        ernie5_5_oq.write_oqh(source, writer, stats, progress)
+    else:
+        walk = _refine_oqe_streamed if streamed else _refine_oqe_resident
+        walk(
+            str(source),
+            config,
+            writer,
+            stats,
+            trust_remote_code=trust_remote_code,
+            progress=progress,
+        )
     writer.finish()
     mx.synchronize()
     mx.clear_cache()
@@ -13056,7 +12895,9 @@ def _load_calibration_model(model_path: str, config: dict, *, trust_remote_code=
             )
             from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             from omlx.utils.model_loading import lm_load_compat as lm_load
 
@@ -13092,6 +12933,16 @@ def _collect_imatrix(
         from .patches.deepseek_v41.calibration import collect_checkpoint_imatrix
 
         return collect_checkpoint_imatrix(
+            model_path,
+            calib_dataset=calib_dataset,
+            num_samples=num_samples,
+            seq_length=seq_length,
+            progress_callback=progress_callback,
+            progress_start=progress_start,
+            progress_end=progress_end,
+        )
+    if config.get("model_type") == "ernie5_5_moe":
+        return ernie5_5_oq.collect_checkpoint_imatrix(
             model_path,
             calib_dataset=calib_dataset,
             num_samples=num_samples,
@@ -13137,7 +12988,7 @@ def _oqe_cache_missing_mtp_entries(
         return False
     collection = cache.metadata.get("collection")
     if (
-        config.get("model_type") == "deepseek_v41"
+        config.get("model_type") in ("deepseek_v41", "ernie5_5_moe")
         and isinstance(collection, dict)
         and collection.get("uncalibrated_policy") == "preserve_source_precision"
     ):
@@ -13244,7 +13095,11 @@ def _load_or_collect_imatrix(
         # indirection below does not apply: it calibrates the real weights.
         from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-        tokenizer = load_tokenizer(Path(model_path))
+        if is_qwen4_exp_model_type(_stream_source_model_type(config)):
+            _qwen4_exp_apply_compat_patch()
+        tokenizer = load_tokenizer(
+            Path(model_path), {"trust_remote_code": trust_remote_code}
+        )
         entries, collection_metadata = _collect_imatrix_streaming(
             model_path,
             tokenizer,
@@ -13502,7 +13357,9 @@ def _measure_sensitivity(
             )
             from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             from omlx.utils.model_loading import lm_load_compat as lm_load
 
@@ -13561,9 +13418,9 @@ def _measure_sensitivity_streaming(
     source = Path(model_path)
     from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-    tokenizer = load_tokenizer(source)
-    if _stream_source_model_type(config) == "qwen4_exp":
+    if is_qwen4_exp_model_type(_stream_source_model_type(config)):
         _qwen4_exp_apply_compat_patch()
+    tokenizer = load_tokenizer(source, {"trust_remote_code": trust_remote_code})
     embed_weight = _streamed_embed_weight(source, config)
     state = _streamed_sensitivity_state(
         tokenizer,
@@ -13915,6 +13772,14 @@ def _measure_sensitivity_from_quantized_model(
     bits. The relative MSE ranking matches fp16 qdq-MSE with ~90% top-10
     overlap.
     """
+    if config.get("model_type") == "ernie5_5_moe":
+        return ernie5_5_oq.measure_sensitivity(
+            model_path,
+            bits=_base_bits_for_level(oq_level),
+            calib_dataset=calib_dataset,
+            num_samples=num_samples,
+            seq_length=seq_length,
+        )
     from omlx.utils.model_loading import (
         _checkpoint_has_mtp_weights,
         _has_mtp_heads,
@@ -13977,7 +13842,9 @@ def _measure_sensitivity_from_quantized_model(
                 # Match the imatrix and non-proxy sensitivity load paths.
                 strict=False,
             )
-            tokenizer = load_tokenizer(Path(model_path))
+            tokenizer = load_tokenizer(
+                Path(model_path), {"trust_remote_code": trust_remote_code}
+            )
         else:
             # Mirror the main quantize path's MTP patch sequence so an
             # MTP-bearing quantized proxy (e.g. a Qwen3.5 LLM oQ output with

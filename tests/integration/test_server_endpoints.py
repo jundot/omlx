@@ -7,6 +7,7 @@ to verify request/response formats without loading actual models.
 """
 
 import json
+import os
 import re
 import threading
 from dataclasses import dataclass, field
@@ -70,6 +71,7 @@ class MockEmbeddingEngineImpl(EmbeddingEngine):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
         self._model = None  # Set as None but present
+        self._transformers = False
         self.calls: List[Dict[str, Any]] = []
 
     @property
@@ -469,6 +471,7 @@ class TestHealthEndpoint:
         assert "status" in data
         assert "default_model" in data
         assert "engine_pool" in data
+        assert data["pid"] == os.getpid()
 
     def test_health_engine_pool_info(self, client):
         """Test that health response contains engine pool info."""
@@ -1193,6 +1196,34 @@ class TestCompletionEndpoint:
         assert response.status_code == 200
         assert mock_llm_engine.generate.call_args.kwargs["thinking_budget"] == 256
 
+    def test_completion_rejects_echo_and_logprobs(self, client):
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "echo": True,
+                "logprobs": 1,
+            },
+        )
+
+        assert response.status_code == 400
+        body = response.json()
+        message = body["error"]["message"]
+        assert "logprobs" in message
+        assert "echo" in message
+
+        stream_response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "stream": True,
+                "logprobs": 1,
+            },
+        )
+        assert stream_response.status_code == 400
+
 
 class TestChatCompletionEndpoint:
     """Tests for the /v1/chat/completions endpoint."""
@@ -1280,6 +1311,35 @@ class TestChatCompletionEndpoint:
         assert "model=test-model" in summaries[-1]
         assert "model=missing-model" not in summaries[-1]
         assert mock_engine_pool.release_calls == ["test-model"]
+        assert response.headers["x-omlx-serving-model"] == "test-model"
+        assert response.json()["serving_model_id"] == "test-model"
+
+    @pytest.mark.parametrize(
+        ("path", "body"),
+        [
+            (
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "Hi"}]},
+            ),
+            ("/v1/completions", {"prompt": "Hi"}),
+        ],
+    )
+    def test_alias_request_has_no_serving_model_header(
+        self, client, mock_engine_pool, monkeypatch, path, body
+    ):
+        monkeypatch.setattr(
+            mock_engine_pool,
+            "resolve_model_id",
+            lambda model_id, *args, **kwargs: (
+                "test-model" if model_id == "my-alias" else model_id
+            ),
+        )
+
+        response = client.post(path, json={"model": "my-alias", **body})
+
+        assert response.status_code == 200
+        assert "x-omlx-serving-model" not in response.headers
+        assert "serving_model_id" not in response.json()
 
     def test_chat_completion_basic(self, client):
         """Test basic chat completion request."""

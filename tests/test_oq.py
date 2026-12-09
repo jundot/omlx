@@ -13,21 +13,25 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from safetensors.numpy import save_file as np_save
 
 try:
     import mlx.core as mx
     import mlx.nn as nn
     import mlx_lm.utils as mlx_lm_utils
+    import mlx_vlm.utils as mlx_vlm_utils
     from mlx.utils import tree_flatten
 
+    from omlx.patches import mlx_vlm_qwen4_exp_compat
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
 
     HAS_MLX = True
 except ImportError:
     HAS_MLX = False
 
+import omlx.oq as oq
+from omlx.model_discovery import discover_models
 from omlx.oq import (
-    _ENGRAM_PRECISION_CHOICES,
     _LEVEL_BITS,
     _LEVEL_EXPERT_DOWN_BOOST,
     _MAX_MODEL_RAM_FRACTION,
@@ -49,8 +53,8 @@ from omlx.oq import (
     _checkpoint_storage_bytes,
     _collect_imatrix_from_model,
     _commit_layer_forward_aux,
-    _config_expects_moe_expert_counts,
     _configure_minimax_shared_expert_layout,
+    _config_expects_moe_expert_counts,
     _discover_sanitize_plan,
     _DiscoveredPlan,
     _extract_layer_index,
@@ -66,38 +70,36 @@ from omlx.oq import (
     _is_audio_tensor,
     _is_moe_router,
     _LazyTensorIndex,
-    _load_builtin_calibration,
     _mandatory_head_bits,
+    _load_builtin_calibration,
     _measure_sensitivity,
     _measure_sensitivity_from_model,
     _measure_sensitivity_from_quantized_model,
     _normalize_quant_path,
     _normalize_sensitivity_map_override,
     _oqe_calibration_batch_plan,
-    _OQGramCollector,
-    _OQRefineWriter,
     _perturb_bits_for,
     _prepare_layer_inputs,
     _progress_total_bytes,
     _quantize_chunked,
-    _refine_affine_codes,
     _sensitivity_lm_config_override,
     _should_quantize_tensor,
-    _shrunk_gram,
-    _source_has_nextn_tensors,
     _source_imatrix_signature,
+    _source_has_nextn_tensors,
     _source_weight_files,
     _TrackedTensor,
-    _uses_minimax_mxfp8_scale_inv_source,
     _validate_oq_dtype_for_model,
+    _uses_minimax_mxfp8_scale_inv_source,
+    _OQGramCollector,
+    _OQRefineWriter,
+    _refine_affine_codes,
+    _shrunk_gram,
     _weighted_lsq_refit,
     _weighted_lsq_refit_metal,
-    detect_engram_table_precision,
     estimate_bpw_and_size,
     estimate_memory,
     make_predicate,
     quantize_oq_streaming,
-    resolve_engram_precision,
     resolve_output_name,
     universal_quant_predicate,
     validate_quantizable,
@@ -292,6 +294,53 @@ class TestUniversalQuantPredicate:
             "_oq_boost_map": {path: boost},
         }
         assert universal_quant_predicate(f"{path}.weight", module, config) == boost
+
+    _QWEN4_HC = "language_model.model.layers.3.attn_hyper_connection"
+
+    @staticmethod
+    def _qwen4_config(**extra):
+        return {
+            "model_type": "qwen4_moe",
+            "text_config": {"model_type": "qwen4_moe_text", "num_experts": 256},
+            **extra,
+        }
+
+    @pytest.mark.parametrize("oq_level", [3.5, 8])
+    @pytest.mark.parametrize("bank", ["input_mix_weight_down", "block_inject_weight"])
+    def test_qwen4_hyper_connection_pinned_over_planned_boost(
+        self, module, oq_level, bank
+    ):
+        path = f"{self._QWEN4_HC}.{bank}"
+        config = self._qwen4_config(
+            _oq_use_budget_plan=True,
+            _oq_boost_map={path: {"bits": 5, "group_size": 128, "mode": "affine"}},
+        )
+        assert universal_quant_predicate(path, module, config, oq_level) == {
+            "bits": 8,
+            "group_size": 64,
+            "mode": "affine",
+        }
+
+    def test_qwen4_hyper_connection_spec_fits_fused_projection(self):
+        mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+        hc_projection = importlib.import_module(
+            "mlx_vlm.models.qwen4_exp.hc_projection"
+        )
+        config = self._qwen4_config()
+        banks = {"input_mix_weight_down": 320, "block_inject_weight": 4}
+        quantized = {}
+        for bank, rows in banks.items():
+            layer = nn.Linear(512, rows, bias=False)
+            layer.set_dtype(mx.bfloat16)
+            spec = universal_quant_predicate(
+                f"{self._QWEN4_HC}.{bank}", layer, config, 3.5
+            )
+            quantized[bank] = nn.QuantizedLinear.from_linear(
+                layer, spec["group_size"], spec["bits"], mode=spec["mode"]
+            )
+        assert hc_projection.compatible_projections(
+            quantized["input_mix_weight_down"], quantized["block_inject_weight"]
+        )
 
     def test_qwen35_linear_attn_in_proj_qkv_quantized(self, dense_config, module):
         # Regression guard: existing behavior should still return a quant dict/True, not skip.
@@ -1335,449 +1384,6 @@ class TestStreamingHelpers:
 
         assert (bits, gs, mode) == (4, 64, "affine")
 
-    @pytest.mark.parametrize(
-        "engram_mode, expected",
-        [
-            ("auto", (4, 32, "affine")),
-            ("affine8", (8, 32, "affine")),
-            ("preserve", (None, None, None)),
-            ("preserve_fp8", (None, None, None)),
-        ],
-    )
-    def test_engram_mode_overrides_offload_policy(self, engram_mode, expected):
-        path = "model.layers.1.ple.ple_embedding.ngram_embedding." "shards.0.weight"
-        config = {"model_type": "qwen4_exp"}
-        assert _get_predicate_bits(path, config, 2, 64, engram_mode) == expected
-
-
-class TestEngramPrecisionOption:
-    """Static tests for the Engram precision option (no model loading)."""
-
-    @staticmethod
-    def _write_tensors(path, tensors):
-        header = {}
-        payload = b""
-        for key, (dtype, shape, data) in tensors.items():
-            start = len(payload)
-            payload += data
-            header[key] = {
-                "dtype": dtype,
-                "shape": shape,
-                "data_offsets": [start, len(payload)],
-            }
-        encoded = json.dumps(header).encode()
-        encoded += b" " * (-len(encoded) % 8)
-        path.write_bytes(len(encoded).to_bytes(8, "little") + encoded + payload)
-
-    @classmethod
-    def _write_header(cls, tmp_path, model_type, table_key, dtype):
-        config = {"model_type": model_type}
-        (tmp_path / "config.json").write_text(json.dumps(config))
-        shape = (8, 96)
-        itemsize = 2 if dtype == "BF16" else 1
-        tensors = {table_key: (dtype, shape, bytes(8 * 96 * itemsize))}
-        if dtype == "F8_E4M3":
-            if model_type == "qwen4_exp":
-                scale_key = table_key.split(".shard_")[0] + ".weight_scale"
-                tensors[scale_key] = ("BF16", (1,), b"\x80?")
-            else:
-                scale_key = table_key.removesuffix(".weight") + ".scale"
-                tensors[scale_key] = ("F8_E8M0", (8, 3), bytes([127]) * 24)
-        elif dtype == "U8":
-            scale_key = table_key.removesuffix(".weight") + ".scale"
-            tensors[scale_key] = ("F8_E8M0", (8, 6), bytes([127]) * 48)
-        cls._write_tensors(tmp_path / "model.safetensors", tensors)
-        return config
-
-    @pytest.mark.parametrize(
-        "model_type, table_key, dtype, expected",
-        [
-            (
-                "hy_v4_flash",
-                "model.layers.0.engram_layer.multi_head_embedding.embedding.weight",
-                "BF16",
-                "bf16",
-            ),
-            (
-                "deepseek_v41",
-                "model.layers.0.engram.embed.0.weight",
-                "F8_E4M3",
-                "fp8",
-            ),
-            (
-                "qwen4_exp",
-                "model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight",
-                "F8_E4M3",
-                "fp8",
-            ),
-        ],
-    )
-    def test_detect_precision_from_header(
-        self, tmp_path, model_type, table_key, dtype, expected
-    ):
-        config = self._write_header(tmp_path, model_type, table_key, dtype)
-        detected = detect_engram_table_precision(tmp_path, config)
-        assert detected["source_precision"] == expected
-        assert table_key in detected["tensors"]
-
-    @pytest.mark.parametrize(
-        "dtype, requested, expected_mode",
-        [
-            ("BF16", "auto", "auto"),
-            ("BF16", "8", "affine8"),
-            ("BF16", "16", "preserve"),
-            ("F8_E4M3", "auto", "auto"),
-            ("F8_E4M3", "8", "preserve_fp8"),
-        ],
-    )
-    def test_resolve_precision(self, tmp_path, dtype, requested, expected_mode):
-        config = self._write_header(
-            tmp_path, "deepseek_v41", "model.layers.0.engram.embed.0.weight", dtype
-        )
-        plan = resolve_engram_precision(tmp_path, config, requested)
-        assert plan["mode"] == expected_mode
-        assert bool(plan["tensors"]) == (
-            requested == "16" or expected_mode == "preserve_fp8"
-        )
-
-    def test_resolve_rejects_16bit_on_fp8(self, tmp_path):
-        config = self._write_header(
-            tmp_path, "deepseek_v41", "model.layers.0.engram.embed.0.weight", "F8_E4M3"
-        )
-        with pytest.raises(ValueError, match="fp8 table layout"):
-            resolve_engram_precision(tmp_path, config, "16")
-
-    def test_resolve_rejects_8bit_on_mxfp4(self, tmp_path):
-        config = self._write_header(
-            tmp_path, "deepseek_v41", "model.layers.0.engram.embed.0.weight", "U8"
-        )
-        with pytest.raises(ValueError, match="not supported"):
-            resolve_engram_precision(tmp_path, config, "8")
-
-    def test_resolve_rejects_unknown_choice(self, tmp_path):
-        config = self._write_header(
-            tmp_path, "deepseek_v41", "model.layers.0.engram.embed.0.weight", "BF16"
-        )
-        with pytest.raises(ValueError, match="Invalid Engram precision"):
-            resolve_engram_precision(tmp_path, config, "4")
-
-    def test_legacy_preserve_flag_resolves_the_same_fp8_recipe(self, tmp_path):
-        config = self._write_header(
-            tmp_path, "deepseek_v41", "layers.0.engram.embed.weight", "F8_E4M3"
-        )
-        legacy = resolve_engram_precision(tmp_path, config, "auto", True)
-        explicit = resolve_engram_precision(tmp_path, config, "8")
-        assert legacy == explicit
-        assert explicit["mode"] == "preserve_fp8"
-
-    @pytest.mark.parametrize("variant", ["weight_dtype", "scale_dtype"])
-    def test_deepseek_rejects_fp8_variants_unsupported_by_loader(
-        self, tmp_path, variant
-    ):
-        key = "layers.1.engram.embed.weight"
-        scale = key.removesuffix(".weight") + ".scale"
-        weight_dtype = "F8_E4M3FNUZ" if variant == "weight_dtype" else "F8_E4M3"
-        scale_dtype = "F8_E8M0_OTHER" if variant == "scale_dtype" else "F8_E8M0"
-        self._write_tensors(
-            tmp_path / "model.safetensors",
-            {
-                key: (weight_dtype, (2, 64), bytes(128)),
-                scale: (scale_dtype, (2, 2), bytes(4)),
-            },
-        )
-        config = {"model_type": "deepseek_v41", "engram_layer_ids": [1]}
-        assert detect_engram_table_precision(tmp_path, config)["available"] == ["auto"]
-        for choice in ("auto", "8", "16"):
-            with pytest.raises(ValueError, match="Engram"):
-                resolve_engram_precision(tmp_path, config, choice)
-        with pytest.raises(ValueError, match="retain Engram"):
-            resolve_engram_precision(tmp_path, config, "auto", True)
-
-    @pytest.mark.parametrize(
-        ("model_type", "text", "key"),
-        [
-            (
-                "hy_v4_flash",
-                {"engram_layer_ids": [1, 3]},
-                "model.layers.0.engram_layer.multi_head_embedding.embedding.weight",
-            ),
-            (
-                "qwen4_exp",
-                {"ple_layer_ids": [1], "split_ngram_parts": 2},
-                "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight",
-            ),
-            (
-                "deepseek_v41",
-                {"engram_layer_ids": [1, 4]},
-                "layers.1.engram.embed.weight",
-            ),
-        ],
-    )
-    def test_does_not_advertise_partial_engram_tables(
-        self, tmp_path, model_type, text, key
-    ):
-        config = {"model_type": model_type, "text_config": text}
-        self._write_tensors(
-            tmp_path / "model.safetensors",
-            {
-                key: ("BF16", (2, 64), bytes(256)),
-            },
-        )
-        for choice in ("auto", "8", "16"):
-            with pytest.raises(ValueError, match="Missing 1 Engram table"):
-                resolve_engram_precision(tmp_path, config, choice)
-
-    def test_qwen_legacy_preserve_uses_source_bytes(self, tmp_path):
-        key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
-        tensors = {key: ("F16", (2, 64), bytes(256))}
-        self._write_tensors(tmp_path / "model.safetensors", tensors)
-        config = {"model_type": "qwen4_exp"}
-        legacy = resolve_engram_precision(tmp_path, config, "auto", True)
-        explicit = resolve_engram_precision(tmp_path, config, "16")
-        assert legacy == explicit
-        assert explicit["tensors"][key].dtype == "F16"
-
-    def test_source_choices_check_all_indexed_shards_and_scale_layout(self, tmp_path):
-        prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
-        first, second = (f"{prefix}.shard_{index}.weight" for index in range(2))
-        shared = f"{prefix}.weight_scale"
-        config = {"model_type": "qwen4_exp"}
-        self._write_tensors(
-            tmp_path / "a.safetensors",
-            {
-                first: ("F8_E4M3", (2, 32), bytes(64)),
-                shared: ("BF16", (1,), bytes((128, 63))),
-            },
-        )
-        self._write_tensors(
-            tmp_path / "b.safetensors", {second: ("BF16", (2, 32), bytes(128))}
-        )
-        (tmp_path / "model.safetensors.index.json").write_text(
-            json.dumps(
-                {
-                    "weight_map": {
-                        first: "a.safetensors",
-                        shared: "a.safetensors",
-                        second: "b.safetensors",
-                    }
-                }
-            )
-        )
-        table = detect_engram_table_precision(tmp_path, config)
-        assert table["source_precision"] == "mixed"
-        assert table["available"] == ["auto"]
-
-        # E4M3 alone is insufficient: its shared scale must be indexed.
-        (tmp_path / "model.safetensors.index.json").write_text(
-            json.dumps({"weight_map": {first: "a.safetensors"}})
-        )
-        table = detect_engram_table_precision(tmp_path, config)
-        assert table["source_precision"] == "fp8"
-        assert table["available"] == ["auto"]
-
-    def test_hy4_fp16_source_cannot_be_preserved_for_ssd(self, tmp_path):
-        key = "model.layers.0.engram_layer.multi_head_embedding.embedding.weight"
-        self._write_tensors(
-            tmp_path / "model.safetensors", {key: ("F16", (2, 96), bytes(384))}
-        )
-        assert detect_engram_table_precision(tmp_path, {"model_type": "hy_v4_flash"})[
-            "available"
-        ] == ["auto", "8"]
-        assert detect_engram_table_precision(tmp_path, {"model_type": "hy_v4_vl"})[
-            "available"
-        ] == ["auto"]
-
-    @pytest.mark.skipif(sys.platform != "darwin", reason="Requires MLX on macOS")
-    @pytest.mark.parametrize(
-        "family,choice,width",
-        [
-            ("qwen4_exp", "8", 32),
-            ("qwen4_exp", "16", 32),
-            ("hy_v4_flash", "16", 96),
-            ("hy_v4_flash", "8", 96),
-            ("hy_v4_flash", "auto", 96),
-            ("hy_v4_flash", "auto", 33),
-        ],
-    )
-    def test_streaming_engram_storage_with_mock_quantizer(
-        self, tmp_path, monkeypatch, family, choice, width
-    ):
-        import mlx.core as mx
-
-        from omlx import oq
-        from omlx.patches.deepseek_v41.residency import header_with_offset
-        from omlx.patches.hy_v4.engram_ssd import plan_engram_ssd
-
-        source = tmp_path / "source"
-        source.mkdir()
-        output = tmp_path / "output"
-        config = {"model_type": family, "num_hidden_layers": 2}
-        tensors = {}
-        renamed = {}
-        if family == "qwen4_exp":
-            config["text_config"] = {"ple_layer_ids": [2], "split_ngram_parts": 1}
-            prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
-            key = f"{prefix}.shard_0.weight"
-            scale = f"{prefix}.weight_scale"
-            tensors[key] = (
-                ("F8_E4M3", (2, width), bytes(range(2 * width)))
-                if choice == "8"
-                else ("F16", (2, width), bytes((0, 60)) * (2 * width))
-            )
-            tensors[scale] = ("BF16", (1,), bytes((0, 64)))
-            renamed = {
-                key: key.replace(
-                    "model.language_model.", "language_model.model."
-                ).replace("shard_0", "shards.0"),
-                scale: scale.replace("model.language_model.", "language_model.model."),
-            }
-        else:
-            config["text_config"] = {"engram_layer_ids": [1]}
-            key = "model.layers.0.engram_layer.multi_head_embedding.embedding.weight"
-            tensors[key] = ("BF16", (2, width), bytes((0, 63)) * (2 * width))
-        self._write_tensors(source / "model.safetensors", tensors)
-        (source / "config.json").write_text(json.dumps(config))
-        monkeypatch.setattr(oq, "_qwen4_exp_apply_compat_patch", lambda: None)
-        monkeypatch.setattr(
-            oq,
-            "_build_model_sanitizer",
-            lambda *a, **kw: (
-                lambda weights: {
-                    renamed.get(name, name): value for name, value in weights.items()
-                }
-            ),
-        )
-        monkeypatch.setattr(oq, "_build_non_quantizable_set", lambda config: set())
-        monkeypatch.setattr(
-            oq, "_calibration_memory_budget", lambda *a, **kw: {"requires_proxy": False}
-        )
-
-        def no_model(*args, **kwargs):
-            pytest.fail("Model loading or calibration is outside this test")
-
-        monkeypatch.setattr(oq, "_measure_sensitivity", no_model)
-        monkeypatch.setattr(mx, "quantize", no_model)
-
-        calls = []
-
-        def fake_quantize(values, group, bits, mode, **kwargs):
-            calls.append((values.dtype, group, bits, mode))
-            return (
-                mx.zeros((2, 96 * bits // 32), dtype=mx.uint32),
-                mx.zeros((2, 3), dtype=values.dtype),
-                mx.zeros((2, 3), dtype=values.dtype),
-            )
-
-        monkeypatch.setattr(oq, "_quantize_chunked", fake_quantize)
-
-        estimate = estimate_bpw_and_size(str(source), 4, engram_precision=choice)
-        quantize_oq_streaming(
-            str(source),
-            str(output),
-            4,
-            dtype="float16",
-            engram_precision=choice,
-            sensitivity_map_override={0: 1.0},
-        )
-        hy4_bits = (
-            {"8": 8, "auto": 4}.get(choice)
-            if family == "hy_v4_flash" and width % 32 == 0
-            else None
-        )
-        if hy4_bits is not None:
-            assert calls == [(mx.bfloat16, 32, hy4_bits, "affine")]
-            assert estimate["output_size_bytes"] == (216 if hy4_bits == 8 else 120)
-        if family == "hy_v4_flash":
-            assert plan_engram_ssd(output).tables[1].bits == hy4_bits
-        if hy4_bits is None:
-            assert not calls
-            index = json.loads((output / "model.safetensors.index.json").read_text())[
-                "weight_map"
-            ]
-            assert set(index) == {renamed.get(name, name) for name in tensors}
-            for name, (dtype, shape, payload) in tensors.items():
-                out_key = renamed.get(name, name)
-                shard = output / index[out_key]
-                stat = shard.stat()
-                header, offset = header_with_offset(
-                    str(shard), stat.st_size, stat.st_mtime_ns
-                )
-                entry = header[out_key]
-                start, end = entry["data_offsets"]
-                assert entry["dtype"] == dtype and tuple(entry["shape"]) == shape
-                assert shard.read_bytes()[offset + start : offset + end] == payload
-            assert estimate["output_size_bytes"] == sum(
-                len(tensor[2]) for tensor in tensors.values()
-            )
-        if family == "qwen4_exp":
-            from omlx.patches import mlx_vlm_qwen4_exp_compat
-
-            mlx_vlm_qwen4_exp_compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-            from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
-
-            reader = DiskBackedShardedEmbedding(output, prefix, 2, 32, 1)
-            try:
-                reader.weight_scale = mx.array(2.0, dtype=mx.bfloat16)
-                row = reader(mx.array([1]))
-                if choice == "8":
-                    raw = mx.array(list(tensors[key][2][32:]), dtype=mx.uint8)
-                    expected = mx.from_fp8(raw, dtype=mx.bfloat16) * reader.weight_scale
-                else:
-                    expected = (
-                        mx.ones((width,), dtype=mx.bfloat16) * reader.weight_scale
-                    )
-                assert mx.array_equal(row[0], expected).item()
-            finally:
-                reader.close()
-
-    def test_legacy_deepseek_option_overrides_explicit_precision(
-        self, tmp_path, monkeypatch
-    ):
-        pytest.importorskip("mlx.core")
-        from omlx.patches.deepseek_v41 import oq as v41
-
-        config = {"model_type": "deepseek_v41"}
-        (tmp_path / "config.json").write_text(json.dumps(config))
-        (tmp_path / "model.safetensors.index.json").write_text('{"weight_map": {}}')
-
-        class ReachedBudgetError(Exception):
-            pass
-
-        def capture(source, config, mapping, *, engram_bits, **kwargs):
-            assert engram_bits is None
-            raise ReachedBudgetError
-
-        monkeypatch.setattr(v41, "source_budget", capture)
-        with pytest.raises(ReachedBudgetError):
-            v41.quantize(tmp_path, tmp_path / "output", preserve_ngram_table=True)
-        with pytest.raises(ReachedBudgetError):
-            v41.quantize(
-                tmp_path,
-                tmp_path / "output",
-                preserve_ngram_table=True,
-                engram_mode="affine8",
-            )
-
-    @pytest.mark.parametrize(
-        "precision, expected",
-        [
-            ("auto", "model-oQ4"),
-            ("8", "model-oQ4-engram8"),
-            ("16", "model-oQ4-engram16"),
-        ],
-    )
-    def test_output_name_suffix(self, precision, expected):
-        assert resolve_output_name("model", 4, engram_precision=precision) == expected
-
-    def test_output_name_strips_existing_engram_suffix(self):
-        assert (
-            resolve_output_name("model-oQ4-engram8", 4, engram_precision="16")
-            == "model-oQ4-engram16"
-        )
-
-    def test_choices_are_auto_8_16(self):
-        assert _ENGRAM_PRECISION_CHOICES == ("auto", "8", "16")
-
     def test_qwen4_ngram_is_exempt_from_strict_imatrix_lookup(self):
         from omlx.oq import OQImatrixData, _lookup_imatrix_importance
 
@@ -1799,6 +1405,24 @@ class TestEngramPrecisionOption:
 
         assert importance is None
         assert report["missing"] == []
+
+    def test_qwen4_cache_without_final_mixer_and_head_is_recollected(self, tmp_path):
+        from omlx.oq import OQImatrixData, _oqe_cache_matches
+
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {"model_type": "qwen4_moe"},
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "qwen4_mtp_batch_positions_v1"},
+            path="unused.npz",
+        )
+
+        assert not _oqe_cache_matches(cache, signature)
 
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
         from omlx.oq import OQImatrixData, _lookup_imatrix_importance
@@ -4100,6 +3724,21 @@ class TestDiscoverSanitizePlan:
         other.join(5)
         assert mx.eval is real_eval and mx.stack is real_stack
 
+    def test_transpose_replays_only_a_whole_lineage(self, sf_file):
+        idx = _LazyTensorIndex([sf_file[0]])
+        key = "model.embed_tokens.weight"
+
+        def plain(weights):
+            return {"t": weights[key].T}
+
+        def split_then_transpose(weights):
+            parts = mx.split(weights[key], 4)
+            return {f"p{i}": p.T for i, p in enumerate(parts)}
+
+        assert _discover_sanitize_plan(plain, idx)["t"]["transform"] == "transpose_1_0"
+        with pytest.raises(ValueError, match="non-replayable"):
+            _discover_sanitize_plan(split_then_transpose, idx)
+
     def test_rename_sanitize(self, sf_file):
         path, tensors = sf_file
         idx = _LazyTensorIndex([path])
@@ -5924,6 +5563,23 @@ class TestEstimateBpwHeaderOnly:
             with_mtp["output_size_bytes"] - without["output_size_bytes"] == 64 * 64 * 2
         )
 
+    def test_preserve_ngram_table_prices_ple_shard_at_source_bytes(
+        self, tmp_path, monkeypatch
+    ):
+        config = {"model_type": "qwen4_moe", "num_hidden_layers": 2}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        shard_bytes = 128 * 32 * 2
+        tensors = {
+            "model.language_model.layers.1.ple.ple_embedding."
+            "ngram_embedding.shard_0.weight": (bytes(shard_bytes), [128, 32], "BF16"),
+        }
+        _write_safetensors(str(tmp_path / "model.safetensors"), tensors)
+        monkeypatch.setattr("omlx.oq._build_model_sanitizer", lambda *a, **kw: None)
+        kept = estimate_bpw_and_size(str(tmp_path), 4, preserve_ngram_table=True)
+        quantized = estimate_bpw_and_size(str(tmp_path), 4)
+        assert kept["output_size_bytes"] == shard_bytes
+        assert quantized["output_size_bytes"] < shard_bytes
+
     @pytest.mark.parametrize(
         "draft",
         [
@@ -6071,6 +5727,36 @@ class TestQuantizeOqStreamingPassthroughDtypes:
         for name in ("joint_head.safetensors", "joint_head_config.json"):
             assert (out / name).read_bytes() == (src / name).read_bytes()
 
+    def test_hy4_engram_table_keeps_bf16_scales_in_a_float16_build(
+        self, tmp_path, monkeypatch
+    ):
+        src = tmp_path / "src"
+        src.mkdir()
+        table = "model.layers.0.engram_layer.multi_head_embedding.embedding"
+        np_save(
+            {f"{table}.weight": np.ones((2, 96), dtype=np.float32)},
+            str(src / "model.safetensors"),
+        )
+        (src / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "hy_v4_flash",
+                    "num_hidden_layers": 2,
+                    "text_config": {"engram_layer_ids": [1]},
+                }
+            )
+        )
+        (src / "oq_sensitivity_map.json").write_text('{"0": 0.1}')
+        monkeypatch.setattr(oq, "_build_model_sanitizer", lambda *a, **kw: None)
+        monkeypatch.setattr(oq, "_build_non_quantizable_set", lambda config: set())
+
+        out = tmp_path / "out"
+        quantize_oq_streaming(str(src), str(out), oq_level=4, dtype="float16")
+
+        weights = mx.load(str(out / "model.safetensors"))
+        assert weights[f"{table}.scales"].dtype == mx.bfloat16
+        assert weights[f"{table}.biases"].dtype == mx.bfloat16
+
     def _d3_source(self, tmp_path):
         from safetensors.numpy import save_file as np_save
 
@@ -6142,6 +5828,58 @@ class TestQuantizeOqStreamingPassthroughDtypes:
             quantize_oq_streaming(
                 str(src), str(tmp_path / "out"), oq_level=4, text_only=True
             )
+
+    def test_unindexed_safetensors_file_is_not_read_as_a_shard(self, tmp_path):
+        src = tmp_path / "src"
+        src.mkdir()
+        hidden = 64
+        backbone = {
+            "model.layers.0.input_layernorm.weight": np.ones(hidden, dtype=np.float32),
+            "model.layers.0.self_attn.q_proj.weight": np.ones(
+                (hidden, hidden), dtype=np.float32
+            ),
+        }
+        shard = "model-00001-of-00001.safetensors"
+        np_save(backbone, str(src / shard))
+        (src / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {k: shard for k in backbone}})
+        )
+        np_save(
+            {
+                "model.layers.0.self_attn.q_proj.weight.B": np.ones(
+                    (hidden, 2), dtype=np.float32
+                ),
+                "model.layers.0.self_attn.q_proj.weight.s": np.ones(
+                    1, dtype=np.float32
+                ),
+            },
+            str(src / "edit.safetensors"),
+        )
+        (src / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["TestModelForCausalLM"],
+                    "model_type": "test_passthrough",
+                    "num_hidden_layers": 1,
+                    "hidden_size": hidden,
+                    "vocab_size": 256,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (src / "oq_sensitivity_map.json").write_text(
+            json.dumps({"0": 0.1}), encoding="utf-8"
+        )
+
+        out = tmp_path / "out"
+        quantize_oq_streaming(str(src), str(out), oq_level=4)
+
+        assert set(mx.load(str(out / "model.safetensors"))) == {
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_proj.scales",
+            "model.layers.0.self_attn.q_proj.biases",
+        }
 
     def test_float16_keeps_vision_audio_passthrough_tensors_float32(self, tmp_path):
         """Protected VLM/audio tensors must not be saved as FP16."""
@@ -7023,6 +6761,10 @@ class TestBuildModelSanitizerQwen4Compat:
             "apply_mlx_vlm_qwen4_exp_compat_patch",
             lambda: True,
         )
+        monkeypatch.setattr(
+            "mlx_vlm.utils.get_model_and_args",
+            MagicMock(side_effect=ValueError("Model type qwen4_exp not supported")),
+        )
         oq._build_model_sanitizer(
             {
                 "model_type": "qwen4_exp",
@@ -7361,7 +7103,172 @@ class TestMeasureSensitivityVlmMtp:
         assert mock_load.call_args.kwargs["trust_remote_code"] is True
 
 
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+class TestNemotronImatrix:
+    @pytest.fixture
+    def bolt(self, monkeypatch):
+        config = {
+            "model_type": "nemotron_h_omni",
+            "llm_config": {
+                "model_type": "nemotron_h_puzzle",
+                "vocab_size": 128,
+                "hidden_size": 128,
+                "intermediate_size": 128,
+                "max_position_embeddings": 256,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "attention_bias": False,
+                "mamba_num_heads": 4,
+                "mamba_head_dim": 32,
+                "mamba_proj_bias": False,
+                "ssm_state_size": 32,
+                "conv_kernel": 4,
+                "n_groups": 2,
+                "mlp_bias": False,
+                "layer_norm_epsilon": 1e-5,
+                "use_bias": False,
+                "use_conv_bias": True,
+                "moe_latent_size": 64,
+                "moe_shared_expert_intermediate_size": 64,
+                "n_shared_experts": 1,
+                "n_group": 1,
+                "topk_group": 1,
+                "norm_topk_prob": True,
+                "routed_scaling_factor": 1.0,
+                "block_configs": [
+                    {"block_type": "mamba"},
+                    {
+                        "block_type": "moe",
+                        "n_routed_experts": 2,
+                        "moe_intermediate_size": 64,
+                        "num_experts_per_tok": 2,
+                    },
+                    {"block_type": "attention"},
+                    {
+                        "block_type": "moe",
+                        "n_routed_experts": 3,
+                        "moe_intermediate_size": 128,
+                        "num_experts_per_tok": 3,
+                    },
+                    {"block_type": "mlp"},
+                ],
+            },
+            "vision_config": {
+                "hidden_size": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "intermediate_size": 32,
+                "image_size": 8,
+                "patch_size": 4,
+                "max_resolution": 8,
+            },
+            "vit_hidden_size": 16,
+            "projector_hidden_size": 32,
+        }
+        module, _ = mlx_vlm_utils.get_model_and_args(config)
+        mx.random.seed(7)
+        model = module.Model(module.ModelConfig.from_dict(config))
+        model.eval()
+        tokens = mx.arange(16, dtype=mx.int32).reshape(2, 8)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        return model, config, tokens
+
+    @pytest.mark.parametrize("wrapped", [False, True])
+    @pytest.mark.parametrize("quantized", [False, True])
+    def test_layer_walk_matches_native_captures(self, bolt, wrapped, quantized):
+        outer, config, tokens = bolt
+        model = outer if wrapped else outer.language_model
+        if quantized:
+            nn.quantize(outer.language_model, group_size=64, bits=4)
+
+        native = OQImatrixCollector()
+        native.install(model)
+        try:
+            mx.eval(outer.language_model(tokens).logits)
+        finally:
+            native.restore(model)
+
+        entries, metadata = oq._collect_imatrix_from_model(
+            model,
+            object(),
+            config,
+            calib_dataset=oq._OQE_CALIB_DATASET,
+            num_samples=2,
+            seq_length=8,
+        )
+        prefix = "language_model." if wrapped else ""
+        assert metadata["skipped_layer_forwards"] == 0
+        assert f"{prefix}lm_head" in entries
+        assert entries.keys() == native.entries.keys()
+        for key, entry in entries.items():
+            np.testing.assert_array_equal(entry.counts, native.entries[key].counts)
+            np.testing.assert_allclose(
+                entry.in_sum2, native.entries[key].in_sum2, rtol=1e-5, atol=1e-5
+            )
+
+    def test_strict_oq4e_conversion(self, bolt, tmp_path, monkeypatch):
+        model, config, _ = bolt
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "config.json").write_text(json.dumps(config))
+        weights = {}
+        for key, value in tree_flatten(model.parameters()):
+            value = value.astype(mx.bfloat16)
+            if ".switch_mlp." in key:
+                stem, projection = key.split(".switch_mlp.")
+                projection = {"fc1.weight": "up_proj", "fc2.weight": "down_proj"}[
+                    projection
+                ]
+                for expert in range(value.shape[0]):
+                    weights[f"{stem}.experts.{expert}.{projection}.weight"] = value[
+                        expert
+                    ]
+            else:
+                if key.endswith("conv1d.weight"):
+                    value = value.moveaxis(1, 2)
+                weights[key] = value
+        mx.save_safetensors(str(source / "model.safetensors"), weights)
+        monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+
+        cache_path = tmp_path / "imatrix.npz"
+        output = tmp_path / "oq4e"
+        oq.quantize_oq_streaming(
+            str(source),
+            str(output),
+            4,
+            enhanced=True,
+            imatrix_cache_path=str(cache_path),
+            imatrix_strict=True,
+            imatrix_num_samples=2,
+            imatrix_seq_length=8,
+        )
+        metadata = json.loads(oq._imatrix_metadata_path(cache_path).read_text())
+        assert metadata["layer_walk"] == "nemotron_h_ssm_mask_lm_head_v1"
+        report = json.loads((output / "oq_imatrix_report.json").read_text())
+        assert "language_model.lm_head" in report["applied"]
+        reloaded = mlx_vlm_utils.load_model(output, strict=True)
+        mx.eval(reloaded.language_model(mx.arange(8)[None]).logits)
+
+
 class TestCollectImatrixTextLoad:
+    def test_streamed_refine_forwards_trust_remote_code_to_the_tokenizer(
+        self, monkeypatch
+    ):
+        loads = []
+        monkeypatch.setattr(
+            oq,
+            "load_mlx_lm_tokenizer",
+            lambda path, config=None: loads.append(config) or object(),
+        )
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: None)
+
+        oq._refine_oqe_streamed(
+            "/fake/source", {}, None, None, trust_remote_code=True, progress=None
+        )
+
+        assert loads == [{"trust_remote_code": True}]
+
     def test_uses_compat_loader_with_trust_remote_code(self, monkeypatch):
         """oQe calibration forwards the custom-code opt-in to mlx-lm."""
         from omlx import oq as oq_mod
@@ -7509,7 +7416,9 @@ class TestMeasureSensitivityQuantizedVlm:
         assert vlm_load.call_args.kwargs["lazy"] is True
         assert vlm_load.call_args.kwargs["trust_remote_code"] is True
         assert vlm_load.call_args.kwargs["strict"] is False
-        tokenizer_load.assert_called_once_with(Path("/fake/minimax-proxy"))
+        tokenizer_load.assert_called_once_with(
+            Path("/fake/minimax-proxy"), {"trust_remote_code": True}
+        )
         lm_load.assert_not_called()
 
 
@@ -8219,10 +8128,26 @@ class TestTextOnlyMultimodalMetadata:
 
         assert (out / "audio_tokenizer" / "config.json").is_file()
 
-    def test_multimodal_keeps_processor_sidecars(self, tmp_path):
+    def test_keeps_tokenizer_compat_folder(self, tmp_path):
         from omlx.oq import _copy_model_sidecars
 
         src = self._make_source(tmp_path)
+        (src / "tokenizer-compat").mkdir()
+        (src / "tokenizer-compat" / "tokenizer.json").write_text("compat")
+        out = tmp_path / "out"
+        out.mkdir()
+
+        _copy_model_sidecars(src, out, text_only=True)
+
+        assert (out / "tokenizer-compat" / "tokenizer.json").read_text() == "compat"
+
+    def test_multimodal_keeps_processor_sidecars(self, tmp_path):
+        from omlx.oq import _copy_model_sidecars
+
+        src = self._make_source(
+            tmp_path,
+            **{"tiktoken.model": "", "video_preprocessor_config.json": "{}"},
+        )
         out = tmp_path / "out"
         out.mkdir()
 
@@ -8230,6 +8155,8 @@ class TestTextOnlyMultimodalMetadata:
 
         assert (out / "preprocessor_config.json").exists()
         assert (out / "processor_config.json").exists()
+        assert (out / "video_preprocessor_config.json").exists()
+        assert (out / "tiktoken.model").exists()
 
     @pytest.mark.skipif(
         not hasattr(os, "chflags"), reason="file flags are a BSD/macOS feature"
@@ -8374,6 +8301,16 @@ class TestRecorderRefusesUnreplayableOps:
         with pytest.raises(
             ValueError, match="non-replayable transform|single-source transform"
         ):
+            self._discover(sanitize, logical)
+
+    def test_decoded_tensor_is_not_laundered_by_split_at_its_middle(self):
+        logical = {"w": ((256, 128), "BF16")}
+
+        def sanitize(weights):
+            decoded = mx.from_fp8(weights["w"], dtype=mx.bfloat16)
+            return {"out": mx.split(decoded, [128])[1]}
+
+        with pytest.raises(ValueError, match="non-replayable transform"):
             self._discover(sanitize, logical)
 
     def test_scalar_multiply_still_records(self):
@@ -9684,9 +9621,10 @@ class TestStreamedCalibration:
         second = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert not first.reused and second.reused
 
+    @pytest.mark.parametrize("text_only", [False, True])
     @pytest.mark.parametrize("keep_mtp", [False, True])
     def test_output_preserves_ple_scale_and_reloads(
-        self, checkpoint, tmp_path, monkeypatch, keep_mtp
+        self, checkpoint, tmp_path, monkeypatch, keep_mtp, text_only
     ):
         from mlx.utils import tree_flatten
         from mlx_vlm.utils import load_model
@@ -9711,10 +9649,19 @@ class TestStreamedCalibration:
             imatrix_seq_length=6,
             sensitivity_map_override={0: 1, 1: 1},
             preserve_mtp=keep_mtp,
+            text_only=text_only,
         )
         configure_qwen4_exp_runtime(output, mode="resident", mtp_enabled=keep_mtp)
+        entry = discover_models(tmp_path)["output"]
+        assert (entry.model_type, entry.engine_type) == (
+            "llm" if text_only else "vlm",
+            "vlm",
+        )
         loaded = load_model(output, lazy=True, strict=True)
         parameters = dict(tree_flatten(loaded.parameters()))
+        assert any(key.startswith("vision_tower.") for key in parameters) == (
+            not text_only
+        )
         assert parameters[scale_key].item() == 0.25
         assert any(key.startswith("mtp.") for key in parameters) == keep_mtp
         assert mx.isfinite(loaded(tokens).logits).all().item()

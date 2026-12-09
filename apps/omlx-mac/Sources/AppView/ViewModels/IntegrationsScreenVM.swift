@@ -10,7 +10,8 @@ final class IntegrationsScreenVM {
         case hermesModel, copilotModel, dshModel, vibeModel
         case mcpConfig
         case splashPath, splashLimits, splashKvFormat, splashActivations
-        case splashAnePrefill, splashMaxConcurrentRequests
+        case splashAnePrefill, splashMaxConcurrentRequests, splashStrictThinking
+        case transformersEngineEnabled, latestTransformersEnabled
         case markitdownEnabled, markitdownExposeModel, markitdownMaxFileSize
         case markitdownMaxFiles, markitdownPdfProcessingEngine
     }
@@ -42,11 +43,18 @@ final class IntegrationsScreenVM {
     var splashKvFormat: String = "int8"
     var splashActivations: String = "bf16"
     var splashAnePrefill = true
+    var splashStrictThinking = false
     /// Whole GB as text; empty means automatic.
     var splashMaxMemoryGb: String = ""
     var splashSsdCacheGb: String = ""
-    private var splashLimitsLoaded = ("", "")
+    var splashSparseKvMemoryGb: String = ""
+    private var splashLimitsLoaded = ("", "", "")
     var splashMaxConcurrentRequests: String = ""
+
+    private(set) var transformers: GlobalSettingsDTO.TransformersStatus?
+    var transformersEngineEnabled = false
+    var latestTransformersEnabled = false
+    private(set) var latestTransformersOnPyPI: GlobalSettingsDTO.LatestTransformersOnPyPI?
 
     // MarkItDown
     var markitdownEnabled = true
@@ -240,7 +248,8 @@ final class IntegrationsScreenVM {
     }
 
     var hasPendingSplashLimits: Bool {
-        (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb)) != splashLimitsLoaded
+        (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb),
+         Self.trimmed(splashSparseKvMemoryGb)) != splashLimitsLoaded
     }
 
     func beginEditingSplashPath() {
@@ -304,10 +313,15 @@ final class IntegrationsScreenVM {
                 self.splashKvFormat       = it.splashKvFormat ?? "int8"
                 self.splashActivations    = it.splashActivations ?? "bf16"
                 self.splashAnePrefill     = it.splashAnePrefill ?? true
+                self.splashStrictThinking = it.splashStrictThinking ?? false
                 self.splashMaxMemoryGb    = Self.gigabytesText(it.splashMaxMemoryGb)
                 self.splashSsdCacheGb     = Self.gigabytesText(it.splashSsdCacheGb)
-                self.splashLimitsLoaded   = (self.splashMaxMemoryGb, self.splashSsdCacheGb)
+                self.splashSparseKvMemoryGb = Self.gigabytesText(it.splashSparseKvMemoryGb)
+                self.splashLimitsLoaded   = (self.splashMaxMemoryGb, self.splashSsdCacheGb,
+                                             self.splashSparseKvMemoryGb)
                 self.splashMaxConcurrentRequests = it.splashMaxConcurrentRequests.map(String.init) ?? ""
+                self.transformersEngineEnabled = it.transformersEngineEnabled ?? false
+                self.latestTransformersEnabled = it.latestTransformersEnabled ?? false
             }
             self.markitdownEnabled = settings.integrations?.markitdownEnabled ?? true
             self.markitdownExposeModel = settings.integrations?.markitdownExposeModel ?? false
@@ -330,6 +344,7 @@ final class IntegrationsScreenVM {
             )
             self.webSearchLoaded = webSearch
             self.splash = settings.externalEngines?.splash
+            self.transformers = settings.externalEngines?.transformers
             if let mcp = settings.mcp {
                 let path = mcp.configPath ?? ""
                 self.mcpConfigPath = path
@@ -380,11 +395,17 @@ final class IntegrationsScreenVM {
         case .splashKvFormat:       patch.splashKvFormat = splashKvFormat
         case .splashActivations:    patch.splashActivations = splashActivations
         case .splashAnePrefill:     patch.splashAnePrefill = splashAnePrefill
+        case .splashStrictThinking: patch.splashStrictThinking = splashStrictThinking
         case .splashMaxConcurrentRequests:
             patch.splashMaxConcurrentRequests = Int(splashMaxConcurrentRequests).map(PatchOptionalInt.value) ?? PatchOptionalInt.null
+        case .transformersEngineEnabled:
+            patch.transformersEngineEnabled = transformersEngineEnabled
+        case .latestTransformersEnabled:
+            patch.latestTransformersEnabled = latestTransformersEnabled
         case .splashLimits:
             guard let memory = Self.gigabytesPatch(splashMaxMemoryGb, minimum: 1),
-                  let ssd = Self.gigabytesPatch(splashSsdCacheGb, minimum: 0) else {
+                  let ssd = Self.gigabytesPatch(splashSsdCacheGb, minimum: 0),
+                  let sparseKv = Self.gigabytesPatch(splashSparseKvMemoryGb, minimum: 1) else {
                 self.lastError = String(localized: "integrations.splash.limits.invalid",
                                         defaultValue: "Enter whole gigabytes, or leave the field empty for automatic.",
                                         comment: "Error when a Splash memory or SSD cache size is not a whole number")
@@ -392,6 +413,7 @@ final class IntegrationsScreenVM {
             }
             patch.splashMaxMemoryGb = memory
             patch.splashSsdCacheGb = ssd
+            patch.splashSparseKvMemoryGb = sparseKv
         case .markitdownEnabled:
             guard !isSavingMarkitdownVisibility, markitdownEnabled != markitdownLoaded.enabled else { return }
             patch.markitdownEnabled = markitdownEnabled
@@ -443,7 +465,10 @@ final class IntegrationsScreenVM {
                 // Reload for the launcher status the server resolved.
                 await load(client: client)
             case .splashLimits:
-                self.splashLimitsLoaded = (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb))
+                self.splashLimitsLoaded = (Self.trimmed(splashMaxMemoryGb), Self.trimmed(splashSsdCacheGb),
+                                           Self.trimmed(splashSparseKvMemoryGb))
+            case .transformersEngineEnabled, .latestTransformersEnabled:
+                self.transformers = try await client.getTransformersRuntime()
             case .markitdownEnabled:
                 if let value = patch.markitdownEnabled { markitdownLoaded.enabled = value }
                 try await refreshModels(client: client)
@@ -470,9 +495,90 @@ final class IntegrationsScreenVM {
             case .markitdownEnabled: markitdownEnabled = markitdownLoaded.enabled
             case .markitdownExposeModel: markitdownExposeModel = markitdownLoaded.exposeModel
             case .markitdownPdfProcessingEngine: markitdownPdfProcessingEngine = markitdownLoaded.pdfProcessingEngine
+            case .transformersEngineEnabled: transformersEngineEnabled.toggle()
+            case .latestTransformersEnabled: latestTransformersEnabled.toggle()
             default: break
             }
             self.lastError = error.omlxDescription
+        }
+    }
+
+    var canEnableTransformersEngine: Bool {
+        transformersEngineEnabled || transformers?.runtime.state == "installed"
+            || transformers?.torchVersion != nil
+    }
+
+    var canEnableLatestTransformers: Bool {
+        latestTransformersEnabled || transformers?.latest.state == "installed"
+    }
+
+    func loadLatestTransformersOnPyPI(client: OMLXClient) async {
+        do {
+            latestTransformersOnPyPI = try await client.getLatestTransformersOnPyPI()
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    func downloadTorchRuntime(client: OMLXClient) async {
+        await followDownload(client: client) { try await client.downloadTransformersRuntime() }
+    }
+
+    func downloadLatestTransformers(client: OMLXClient) async {
+        await followDownload(client: client) { try await client.downloadLatestTransformers() }
+    }
+
+    private func followDownload(
+        client: OMLXClient,
+        start: () async throws -> GlobalSettingsDTO.TransformersStatus
+    ) async {
+        do {
+            transformers = try await start()
+            while transformers?.runtime.state == "installing"
+                || transformers?.latest.state == "installing" {
+                try await Task.sleep(for: .seconds(1))
+                transformers = try await client.getTransformersRuntime()
+            }
+            lastError = nil
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    func restartServer(services: AppServices, client: OMLXClient) async {
+        do {
+            try await services.restartServer()
+        } catch {
+            lastError = error.omlxDescription
+            return
+        }
+        for _ in 0..<60 {
+            try? await Task.sleep(for: .seconds(1))
+            if let status = try? await client.getTransformersRuntime() {
+                transformers = status
+                lastError = nil
+                return
+            }
+        }
+    }
+
+    func removeTorchRuntime(client: OMLXClient) async {
+        await remove(client: client) { try await client.removeTransformersRuntime() }
+    }
+
+    func removeLatestTransformers(client: OMLXClient) async {
+        await remove(client: client) { try await client.removeLatestTransformers() }
+    }
+
+    private func remove(
+        client: OMLXClient,
+        call: () async throws -> GlobalSettingsDTO.TransformersStatus
+    ) async {
+        do {
+            transformers = try await call()
+            await load(client: client)
+        } catch {
+            lastError = error.omlxDescription
         }
     }
 

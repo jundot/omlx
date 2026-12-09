@@ -80,6 +80,7 @@ enum SettingsSearch {
             ("server.row.base_path", "directory folder data settings logs"),
             ("server.row.models_directories", "folder storage model path"),
             ("server.row.hf_cache", "HF hub discovery"),
+            ("server.row.hf_token", "HF hub gated private download upload"),
         ])
         add(.server, ["server.section.advanced"], [
             ("server.advanced.max_audio_upload_size", "file limit MB speech"),
@@ -189,6 +190,7 @@ enum SettingsSearch {
             ("integrations.splash.max_memory", "RAM GB cap"),
             ("integrations.splash.ssd_cache", "disk storage size"),
             ("integrations.splash.ane_prefill", "ANE prompt processing"),
+            ("integrations.splash.strict_thinking", "strict thinking reasoning end of sequence"),
         ])
         add(.integrations, ["integrations.websearch.section_label"], [
             ("integrations.websearch.provider", "internet DDGS DuckDuckGo Brave SearXNG"),

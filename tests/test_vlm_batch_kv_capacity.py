@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare the patched generic cache with the installed, unmodified source."""
 
+import gc
 import importlib.util
+import io
 import random
 
 import mlx.core as mx
@@ -281,6 +283,41 @@ def test_finish_of_the_longest_row_drops_the_padding_in_place(backend):
     equal(a, b)
 
 
+def test_held_extract_does_not_make_the_padding_drop_copy_the_bank():
+    stock, patched = pristine(lm_cache), lm_cache
+
+    def rows(module):
+        out = []
+        for length in (8000, 8041):
+            c = module.KVCache()
+            x = mx.random.normal((1, 8, length, 128), key=mx.random.key(length))
+            c.update_and_fetch(x.astype(mx.bfloat16), (x / 4).astype(mx.bfloat16))
+            out.append(c)
+        return module.BatchKVCache.merge(out)
+
+    def arrays(row):
+        return [x for x in row.state if isinstance(x, mx.array)]
+
+    a, b = rows(stock), rows(patched)
+    expected, held = arrays(a.extract(1)), arrays(b.extract(1))
+    a.filter([0])
+    mx.eval(a.keys, a.values, b.keys, b.values, expected, held)
+    gc.collect()
+    before = mx.get_active_memory()
+    b.filter([0])
+    mx.eval(b.keys, b.values)
+    gc.collect()
+    assert mx.get_active_memory() - before < b.nbytes // 2
+    width = b._logical_width()
+    assert b._idx == a._idx and width == a.keys.shape[2]
+    assert mx.array_equal(a.left_padding, b.left_padding).item()
+    assert mx.array_equal(a.keys, b.keys[..., :width, :]).item()
+    assert mx.array_equal(a.values, b.values[..., :width, :]).item()
+    for x, y in zip(expected, held):
+        assert x.shape == y.shape and x.dtype == y.dtype
+        assert mx.array_equal(x, y).item()
+
+
 def test_ragged_rollback_keeps_the_spare_rows(backend):
     stock, patched = backend
     lengths = [300, 290, 299, 200]
@@ -293,6 +330,20 @@ def test_ragged_rollback_keeps_the_spare_rows(backend):
         c.finalize()
     assert b._keys.shape[0] == 4 and b.keys.shape[0] == 3
     equal(a, b)
+
+
+def test_ragged_rollback_leaves_left_padding_ready_for_host_reads(backend):
+    stock, patched = backend
+    a, b = make(stock, [300, 290, 299]), make(patched, [300, 290, 299])
+    for padding in ([1, 0, 2], mx.array([0, 6, 3], dtype=mx.int64), [2, 0, 1]):
+        for c in (a, b):
+            c.prepare(right_padding=padding)
+            c.finalize()
+        graph = io.StringIO()
+        mx.export_to_dot(graph, b.left_padding)
+        assert "->" not in graph.getvalue()
+        assert b.left_padding.dtype == a.left_padding.dtype
+        assert b.left_padding.tolist() == a.left_padding.tolist()
 
 
 def test_join_after_an_in_place_drop_leaves_no_stale_columns(backend):

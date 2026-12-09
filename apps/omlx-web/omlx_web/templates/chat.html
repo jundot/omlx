@@ -1239,14 +1239,14 @@
         <div class="p-4 border-b border-line flex-shrink-0">
             <div class="flex items-center justify-between">
                 <div class="flex items-center gap-2">
-                    <a href="/admin/dashboard">
+                    <a href="/admin/dashboard" title="{{ t('chat.go_to_admin') }}" aria-label="{{ t('chat.go_to_admin') }}">
                         <img x-show="activeTheme === 'light'" src="/admin/static/navbar-logo-light.svg" alt="oMLX"
                             class="w-[30px] h-[30px]">
                         <img x-show="activeTheme === 'dark'" src="/admin/static/navbar-logo-dark.svg" alt="oMLX"
                             class="w-[30px] h-[30px]" x-cloak>
                     </a>
                     <div class="flex flex-col gap-0">
-                        <a href="/admin/dashboard" class="font-semibold leading-tight">{{ t('chat.brand') }}</a>
+                        <a href="/admin/dashboard" class="font-semibold leading-tight" title="{{ t('chat.go_to_admin') }}">{{ t('chat.brand') }}</a>
                         <a :href="updateAvailable && releaseUrl ? releaseUrl : 'https://github.com/jundot/omlx'" target="_blank"
                            class="relative text-caption leading-none hover:opacity-80 transition-opacity"
                            style="color: var(--text-muted);"
@@ -4706,7 +4706,7 @@
         const modelId = stream.sourceModel || session?.model;
         if (!modelId) return;
         try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
+            const resp = await fetch('/admin/api/activity', { credentials: 'same-origin' });
             if (!resp.ok) return;
             const data = await resp.json();
             if (this.anyChatStreaming()) {
@@ -5421,7 +5421,7 @@
     // Poll stats during generation (per-stream request_id claims avoid bleed across chats/models)
     async fetchStats() {
         try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
+            const resp = await fetch('/admin/api/activity', { credentials: 'same-origin' });
             if (!resp.ok) return;
             const data = await resp.json();
 
