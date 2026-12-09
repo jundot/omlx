@@ -1458,6 +1458,48 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.fetch_cache.assert_not_called()
         scheduler._ensure_batch_generator.assert_not_called()
 
+    def test_schedule_waiting_promotes_past_freshness_deferred_head(
+        self, mock_model, mock_tokenizer
+    ):
+        """A freshness-deferred head must not block later admissible requests."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.fetch_cache.return_value = (None, [])
+
+        future = MagicMock()
+        future.done.return_value = False
+        scheduler._inflight_store_futures["req-prev"] = future
+        scheduler._inflight_store_info["req-prev"] = (
+            scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
+        )
+        scheduler._ensure_batch_generator = MagicMock()
+        batch_generator = MagicMock()
+        batch_generator.insert.return_value = [42]
+        scheduler.batch_generator = batch_generator
+
+        deferred = Request(
+            request_id="req-deferred",
+            prompt=list(range(9001)),
+            sampling_params=SamplingParams(max_tokens=16),
+        )
+        scheduler.add_request(deferred)
+        behind = Request(
+            request_id="req-behind",
+            prompt=[42],
+            sampling_params=SamplingParams(max_tokens=16),
+            prompt_token_ids=[42],
+            num_prompt_tokens=1,
+        )
+        scheduler.add_request(behind)
+
+        scheduled, rejected = scheduler._schedule_waiting()
+
+        assert scheduled == [behind]
+        assert rejected == []
+        assert list(scheduler.waiting) == [deferred]
+        assert deferred.request_id in scheduler._cache_freshness_waits
+        future.result.assert_not_called()
+
     def test_admission_does_not_defer_for_mismatched_extra_keys(
         self, mock_model, mock_tokenizer
     ):
