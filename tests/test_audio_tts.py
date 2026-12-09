@@ -19,8 +19,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+
+from omlx.engine.tts import TTSEngine
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -253,16 +256,8 @@ class TestTTSPresetVoiceRouting:
 
 
 class TestTTSCfgScale:
-    """cfg_scale reaches generate() only on models that declare it."""
-
     @staticmethod
     def _engine(captured: list, declares_cfg_scale: bool):
-        from types import SimpleNamespace
-
-        import numpy as np
-
-        from omlx.engine.tts import TTSEngine
-
         audio = [SimpleNamespace(audio=np.zeros(100, dtype=np.float32))]
 
         class GuidedTTS:
