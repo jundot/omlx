@@ -12429,6 +12429,13 @@ class Scheduler:
             request.num_prompt_tokens,
             request.num_output_tokens,
         )
+        if "prefetch" in now:
+            before = start.get("prefetch", {})
+            logger.info(
+                "MoE offload prefetch: request=%s %s",
+                request.request_id,
+                " ".join(f"{k}={v - before.get(k, 0)}" for k, v in now["prefetch"].items()),
+            )
         if "copy_bytes" in now:
             served = zip(now["copy_bytes"], start["copy_bytes"])
             logger.info(

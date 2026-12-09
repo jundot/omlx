@@ -58,6 +58,7 @@ from ..model_settings import is_qwen4_exp_model_type
 from ..scheduler import _sync_and_clear_cache
 from . import moe_offload_timeline as _timeline
 from . import moe_route_capture as _capture
+from . import moe_route_predictor as _predictor
 from .moe_offload_mirror import MirrorRouter, ShardCopies, require_identical_mirrors
 
 logger = logging.getLogger(__name__)
@@ -482,6 +483,12 @@ class ExpertCache:
         self.fetched_bytes = 0
         # Experts evicted since the last timeline route note.
         self.evicted: list[int] = []
+        # Prefetch (decode only): expert -> (slot, reads) still landing in the
+        # slot. Such a slot is reserved: no eviction picks it, no gather reads it.
+        self.inflight: dict[int, tuple[int, list]] = {}
+        # Prefetched experts published but not yet routed to.
+        self.prefetched_unused: set[int] = set()
+        self.prefetch_issued = self.prefetch_used = self.prefetch_evicted_unused = 0
         self._allocate(self.full_capacity)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
 
@@ -507,6 +514,7 @@ class ExpertCache:
         Kept experts move to the first slots in slot order, so growing a full
         cache keeps every expert in its slot. A failed eval leaves the old state.
         """
+        self._settle(wait_all=True)
         slots = np.flatnonzero(self.slot_expert >= 0)
         if len(slots) > capacity:
             counts = self.score[self.slot_expert[slots]]
@@ -639,9 +647,11 @@ class ExpertCache:
         return table[slot * row : (slot + 1) * row]
 
     def _reserve(self, protected=frozenset()) -> int:
-        """Claim a slot, evicting the lowest-count expert outside ``protected``."""
+        """Claim a slot, evicting the lowest-count expert outside ``protected`` and in-flight prefetches."""
         if self.free:
             return self.free.pop()
+        if self.inflight:
+            protected = protected | self.inflight.keys()
         scores = self.score[self.slot_expert]
         # By slot owner rather than slot_of: a slot still loading belongs to
         # its expert before the expert is published.
@@ -651,12 +661,18 @@ class ExpertCache:
         if _timeline.ON:
             self.evicted.append(old_e)
         del self.slot_of[old_e]
+        if old_e in self.prefetched_unused:
+            self.prefetched_unused.discard(old_e)
+            self.prefetch_evicted_unused += 1
         self.slot_expert[slot] = -1
         self.map[old_e] = -1
         return slot
 
     def _write(self, slot: int, payload: list) -> None:
         """Copy one expert's fetched bytes into ``slot``."""
+        # A slot assignment may copy the whole table when a graph still
+        # references it; in-flight prefetch reads would then land in the old one.
+        self._settle(wait_all=True)
         convert = self._staging.to_mx if self._staging else CheckpointExpertStore.to_mx
         start = _timeline.now() if _timeline.ON else 0
         for name, field, plan, raw in payload:
@@ -686,6 +702,47 @@ class ExpertCache:
         self.map[e] = slot
         self.fetched_bytes += self.expert_bytes
         self.warm = len(self.slot_of) == self.n_experts
+
+    def prefetch(self, ids) -> None:
+        """Start reading predicted experts straight into slots, without waiting.
+
+        Called from the previous layer's decode step, after its routing
+        readback: this layer's routes for the step depend on that step's
+        tokens, so every earlier gather over these slots has already run and
+        nothing reads a slot being written (the same argument as the direct
+        path of :meth:`_ensure_ids`). A wrong prediction costs a read and the
+        evicted expert; it is never waited on unless a later call needs its slot.
+        """
+        if self.warm:
+            return
+        pool = _io_pool()
+        if pool is None:
+            return
+        self._settle()
+        for e in dict.fromkeys(int(e) for e in ids):
+            if e in self.slot_of or e in self.inflight:
+                continue
+            slot = self._reserve()
+            self.slot_expert[slot] = e
+            self.inflight[e] = (slot, self._submit_into(pool, e, slot))
+            self.prefetch_issued += 1
+
+    def _settle(self, need=frozenset(), wait_all: bool = False) -> None:
+        """Publish in-flight prefetches that finished, waiting for those in ``need``."""
+        for e, (slot, group) in list(self.inflight.items()):
+            futures = [f for _, _, _, f in group]
+            if not (wait_all or e in need) and not all(f.done() for f in futures):
+                continue
+            del self.inflight[e]
+            try:
+                for f in futures:
+                    f.result()
+            except BaseException:
+                self.slot_expert[slot] = -1
+                self.free.append(slot)
+                raise
+            self._publish(e, slot)
+            self.prefetched_unused.add(e)
 
     def ensure(self, idx: mx.array) -> None:
         """Make every expert in ``idx`` resident; misses never evict the call's experts.
@@ -743,6 +800,12 @@ class ExpertCache:
         self._bind_staging()
         pending = dict(pending or {})
         needed = list(dict.fromkeys(int(e) for e in ids))
+        if self.inflight:
+            self._settle(need=frozenset(needed))
+        if self.prefetched_unused:
+            used = self.prefetched_unused.intersection(needed)
+            self.prefetch_used += len(used)
+            self.prefetched_unused -= used
         if len(needed) > self.capacity:
             _drain(pending)
             raise ValueError("Expert cache capacity is smaller than the call's routes")
@@ -915,6 +978,10 @@ class OffloadSwitchGLU(nn.Module):
         self.lookahead: tuple = ()
         # Route capture only: this layer's own router, for its logits.
         self.router = None
+        # Decode prefetch: scores the next wrapped layer's experts from this
+        # layer's input, and that layer's cache (see moe_route_predictor).
+        self.predict_next = None
+        self.next_cache: ExpertCache | None = None
 
     def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
         c = self.cache
@@ -963,6 +1030,11 @@ class OffloadSwitchGLU(nn.Module):
                 for gate, top_k in self.lookahead
             )
             mx.async_eval(*predicted)
+        guess = None
+        if self.predict_next is not None and not self.next_cache.warm:
+            scores = self.predict_next(x)
+            guess = mx.argpartition(scores, kth=-_predictor.Q, axis=-1)[..., -_predictor.Q:]
+            mx.async_eval(guess)
         flat = c._routes(indices)  # the sync
         hit = [e in c.slot_of for e in flat]  # residency before any install
         if _timeline.ON:
@@ -980,6 +1052,10 @@ class OffloadSwitchGLU(nn.Module):
             return y_hit
 
         slow = c._ensure_ids(flat, on_slow_read)
+        if guess is not None:
+            # After this layer's own reads are issued and waited on, so the
+            # guesses never queue ahead of a real miss on the IO pool.
+            self.next_cache.prefetch(guess.reshape(-1).tolist())
         if _timeline.ON:
             _timeline.sample_memory("ensured", c.layer)
             _timeline.note(
@@ -1460,6 +1536,12 @@ def apply_moe_expert_offload(
 
     if _timeline.ON:
         _link_lookahead_routers(routers)
+    if _predictor.ON:
+        for (wrapper, _, _), (following, _, _), score in zip(
+            routers, routers[1:], _predictor.scorers([gate for _, gate, _ in routers]), strict=False
+        ):
+            wrapper.predict_next = score
+            wrapper.next_cache = following.cache
     if _capture.ON:
         _capture.write_layers(wrapped_paths)
 
@@ -1718,6 +1800,13 @@ def moe_offload_stats(model=None, caches=None) -> dict:
         "hit_rate": (hits / total) if total else None,
         "fetched_bytes": sum(getattr(c, "fetched_bytes", 0) for c in caches),
     }
+    issued = sum(getattr(c, "prefetch_issued", 0) for c in caches)
+    if issued:
+        stats["prefetch"] = {
+            "issued": issued,
+            "used": sum(c.prefetch_used for c in caches),
+            "evicted_unused": sum(c.prefetch_evicted_unused for c in caches),
+        }
     copy_bytes = _copy_bytes(caches)
     if copy_bytes:  # only with mirrors
         stats["copy_bytes"] = copy_bytes

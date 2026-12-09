@@ -346,3 +346,69 @@ class TestRouteCapture:
         (tmp_path / "on").mkdir()
         captured = _wrapped(tmp_path / "on", routers=True).layers[0].experts.switch_glu(x, routes)
         assert mx.array_equal(plain, captured).item()
+
+
+@pytest.fixture
+def gate_predictor(monkeypatch):
+    from omlx.patches import moe_route_predictor as predictor
+
+    monkeypatch.setattr(predictor, "ON", True)
+    monkeypatch.setattr(predictor, "SOURCE", "gate")
+    monkeypatch.setattr(predictor, "Q", 3)
+    return predictor
+
+
+def _guess(block, x, q):
+    return set(mx.argpartition(block.gate(x), kth=-q, axis=-1)[..., -q:].reshape(-1).tolist())
+
+
+@needs_mlx
+class TestRoutePrefetch:
+    def test_decode_call_prefetches_the_next_layers_guess(self, tmp_path, gate_predictor):
+        model = _wrapped(tmp_path, n_layers=2, routers=True)
+        first, second = (layer.experts for layer in model.layers)
+        x = mx.random.normal((1, 1, D))
+        mx.eval(first.switch_glu(x, mx.array([[[0, 1]]], dtype=mx.int32)))
+        cache = second.switch_glu.cache
+        guess = _guess(second, x, 3)
+        cache._settle(wait_all=True)
+        assert set(cache.slot_of) == guess, f"{set(cache.slot_of)} vs {guess}"
+        assert cache.prefetch_issued == len(guess)
+        assert first.switch_glu.cache.prefetch_issued == 0  # nothing predicts layer 0
+
+    def test_a_routed_prefetch_counts_as_used_and_output_is_unchanged(
+        self, tmp_path, gate_predictor, monkeypatch
+    ):
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
+        model = _wrapped(tmp_path / "a", n_layers=2, routers=True)
+        x = mx.random.normal((1, 1, D))
+        first, second = (layer.experts for layer in model.layers)
+        guess = sorted(_guess(second, x, 3))
+        routes = mx.array([[guess[:K]]], dtype=mx.int32)
+        mx.eval(first.switch_glu(x, mx.array([[[0, 1]]], dtype=mx.int32)))
+        got = second.switch_glu(x, routes)
+        cache = second.switch_glu.cache
+        assert cache.prefetch_used == K
+        assert cache.misses == 0, "prefetched routes must not be read again"
+
+        monkeypatch.setattr(gate_predictor, "ON", False)
+        plain = _wrapped(tmp_path / "b", n_layers=2, routers=True)
+        want = plain.layers[1].experts.switch_glu(x, routes)
+        assert mx.array_equal(got, want).item()
+
+    def test_inflight_slots_are_never_evicted_and_writes_wait_for_them(
+        self, tmp_path, gate_predictor
+    ):
+        model = _wrapped(tmp_path, n_layers=2, routers=True)
+        first, second = (layer.experts for layer in model.layers)
+        cache = second.switch_glu.cache
+        x = mx.random.normal((1, 1, D))
+        mx.eval(first.switch_glu(x, mx.array([[[0, 1]]], dtype=mx.int32)))
+        guess = set(cache.inflight) | set(cache.slot_of)
+        others = [e for e in range(E) if e not in guess]
+        # Fill every other slot through the copying install path, then evict.
+        for i in range(0, cache.capacity + 2, K):
+            cache._install(others[i], protected=frozenset())
+            assert not cache.inflight, "a slot write must settle in-flight prefetches first"
+        assert cache.prefetch_evicted_unused + len(guess & set(cache.slot_of)) == len(guess)
