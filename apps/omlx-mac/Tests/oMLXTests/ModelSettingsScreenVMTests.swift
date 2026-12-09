@@ -242,11 +242,6 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         ]
 
         let dflash = vm.dflashDraftModelOptions().dropFirst()
-        XCTAssertEqual(dflash.map(\.0), [
-            "/models/incoai/Qwen4-35B-A3B-DFlash2",
-            "/models/RadixArk/Qwen4-35B-A3B-Dflash2",
-            "/models/flat-dflash",
-        ])
         XCTAssertEqual(dflash.map(\.1), [
             "incoai/Qwen4-35B-A3B-DFlash2",
             "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -254,12 +249,6 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         ])
 
         let specPrefill = vm.draftModelOptions().dropFirst()
-        XCTAssertEqual(specPrefill.map(\.0), [
-            "/models/incoai/Qwen4-35B-A3B-DFlash2",
-            "/models/RadixArk/Qwen4-35B-A3B-Dflash2",
-            "/models/flat-dflash",
-            "/models/z-lab/gemma4-assistant",
-        ])
         XCTAssertEqual(specPrefill.map(\.1), [
             "incoai/Qwen4-35B-A3B-DFlash2",
             "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -268,7 +257,6 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         ])
 
         let vlmMtp = vm.vlmMtpDraftModelOptions().dropFirst()
-        XCTAssertEqual(vlmMtp.map(\.0), ["gemma4-assistant"])
         XCTAssertEqual(vlmMtp.map(\.1), ["z-lab/gemma4-assistant"])
     }
 

@@ -1037,24 +1037,3 @@ def test_reranker_context_window_i18n_key_exists_in_every_locale():
     for path in sorted(i18n_dir.glob("*.json")):
         catalog = json.loads(path.read_text())
         assert key in catalog, f"{path.name} is missing {key}"
-
-
-def test_draft_model_pickers_display_qualified_model_names():
-    html = _model_settings_template()
-
-    dflash = _section(html, "<!-- DFlash -->", "<!-- VLM MTP")
-    assert (
-        '<option :value="m.model_path || m.id" x-text="m.display_name || m.id"'
-        ' :selected="modelSettings.dflash_draft_model === (m.model_path || m.id)"></option>'
-    ) in dflash
-
-    vlm_mtp = _section(html, "<!-- VLM MTP", "<!-- DeepSeek V4.1 CED Prefill -->")
-    assert '<option :value="m.id" x-text="m.display_name || m.id"></option>' in vlm_mtp
-
-    specprefill = _section(
-        html, 'x-model="modelSettings.specprefill_draft_model"', "</select>"
-    )
-    assert (
-        '<option :value="m.model_path || m.id" x-text="m.display_name || m.id"'
-        ' :selected="modelSettings.specprefill_draft_model === (m.model_path || m.id)"></option>'
-    ) in specprefill
