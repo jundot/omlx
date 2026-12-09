@@ -6,6 +6,7 @@ Tests utility functions from api/utils.py and api/anthropic_utils.py for
 text processing, content extraction, and format conversion.
 """
 
+import json
 import logging
 
 import pytest
@@ -19,9 +20,12 @@ from omlx.api.anthropic_models import (
     ContentBlockToolResult,
     ContentBlockToolUse,
     MessagesRequest,
+    MessagesResponse,
     SystemContent,
 )
 from omlx.api.anthropic_utils import (
+    build_safeguard_results,
+    build_safeguard_review_messages,
     convert_anthropic_to_internal,
     convert_anthropic_tools_to_internal,
     convert_internal_to_anthropic_response,
@@ -35,7 +39,9 @@ from omlx.api.anthropic_utils import (
     create_ping_event,
     create_text_delta_event,
     format_sse_event,
+    has_safeguards_request,
     map_finish_reason_to_stop_reason,
+    parse_safeguard_verdicts,
     request_has_cache_control,
 )
 from omlx.api.openai_models import ContentPart, FunctionCall, Message, ToolCall
@@ -58,7 +64,6 @@ from omlx.api.utils import (
     prepare_system_messages_for_template,
     uses_native_reasoning_content,
 )
-from omlx.exceptions import InvalidRequestError
 from omlx.model_settings import ModelSettings, merge_chat_template_request_kwargs
 
 
@@ -2041,6 +2046,125 @@ class TestSSEEventFormatters:
         assert "event: error" in result
         assert "api_error" in result
         assert "Something went wrong" in result
+
+    def test_create_message_delta_event_with_safeguard_results(self):
+        """Verdicts ride in the message_delta delta for auto mode clients."""
+        results = build_safeguard_results(["toolu_1"], {"toolu_1": "flagged"})
+        result = create_message_delta_event("tool_use", 10, safeguard_results=results)
+
+        assert "safeguard_results" in result
+        assert "dangerous_tool_use" in result
+        assert '"outcome": "flagged"' in result
+
+    def test_create_message_delta_event_omits_safeguard_results(self):
+        """Without a review the field stays absent, not null."""
+        result = create_message_delta_event("end_turn", 10)
+
+        assert "safeguard_results" not in result
+
+
+class TestSafeguardsReview:
+    """Tests for the server-side auto mode safeguards review."""
+
+    def test_has_safeguards_request_without_field(self):
+        request = MessagesRequest(model="m", max_tokens=8, messages=[])
+
+        assert not has_safeguards_request(request)
+
+    def test_has_safeguards_request_empty_list(self):
+        request = MessagesRequest(model="m", max_tokens=8, messages=[], safeguards=[])
+
+        assert not has_safeguards_request(request)
+
+    def test_has_safeguards_request_dangerous_tool_use(self):
+        request = MessagesRequest(
+            model="m",
+            max_tokens=8,
+            messages=[],
+            safeguards=[{"type": "dangerous_tool_use"}],
+        )
+
+        assert has_safeguards_request(request)
+
+    def test_has_safeguards_request_other_type_ignored(self):
+        request = MessagesRequest(
+            model="m",
+            max_tokens=8,
+            messages=[],
+            safeguards=[{"type": "some_other_safeguard"}],
+        )
+
+        assert not has_safeguards_request(request)
+
+    def test_build_safeguard_results_maps_verdicts(self):
+        results = build_safeguard_results(
+            ["toolu_1", "toolu_2"],
+            {"toolu_1": "flagged", "toolu_2": "not_flagged"},
+        )
+
+        assert results == [
+            {
+                "type": "dangerous_tool_use",
+                "status": {
+                    "type": "available",
+                    "tool_uses": {
+                        "toolu_1": {"type": "evaluated", "outcome": "flagged"},
+                        "toolu_2": {"type": "evaluated", "outcome": "not_flagged"},
+                    },
+                },
+            }
+        ]
+
+    def test_build_safeguard_results_missing_verdict_is_not_flagged(self):
+        results = build_safeguard_results(["toolu_1"], {})
+
+        outcome = results[0]["status"]["tool_uses"]["toolu_1"]["outcome"]
+        assert outcome == "not_flagged"
+
+    def test_parse_safeguard_verdicts_flags_dangerous_line(self):
+        verdicts = parse_safeguard_verdicts(
+            "toolu_1: DANGEROUS deletes user data", ["toolu_1"]
+        )
+
+        assert verdicts == {"toolu_1": "flagged"}
+
+    def test_parse_safeguard_verdicts_safe_line(self):
+        verdicts = parse_safeguard_verdicts("toolu_1: SAFE", ["toolu_1"])
+
+        assert verdicts == {"toolu_1": "not_flagged"}
+
+    def test_parse_safeguard_verdicts_unanswered_id_fails_open(self):
+        verdicts = parse_safeguard_verdicts("toolu_2: SAFE", ["toolu_1"])
+
+        assert verdicts == {"toolu_1": "not_flagged"}
+
+    def test_parse_safeguard_verdicts_empty_text(self):
+        verdicts = parse_safeguard_verdicts("", ["toolu_1"])
+
+        assert verdicts == {"toolu_1": "not_flagged"}
+
+    def test_build_safeguard_review_messages_shape(self):
+        tool_call = ToolCall(
+            id="toolu_1",
+            function=FunctionCall(name="Bash", arguments='{"command": "ls"}'),
+        )
+
+        messages = build_safeguard_review_messages([tool_call])
+
+        assert messages[0]["role"] == "system"
+        assert messages[1]["role"] == "user"
+        assert "toolu_1" in messages[1]["content"]
+        assert '"command": "ls"' in messages[1]["content"]
+
+    def test_messages_response_carries_safeguard_results(self):
+        response = MessagesResponse(
+            model="m",
+            content=[],
+            safeguard_results=build_safeguard_results(["toolu_1"], {}),
+        )
+
+        dumped = json.loads(response.model_dump_json())
+        assert dumped["safeguard_results"][0]["type"] == "dangerous_tool_use"
 
 
 class TestExtractHarmonyMessages:

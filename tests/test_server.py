@@ -2041,6 +2041,130 @@ def test_chat_routes_reuse_final_prepared_prompt(
         assert start["message"]["usage"]["input_tokens"] == len(prepared[1])
 
 
+def _serve_anthropic(monkeypatch, engine):
+    """Point /v1/messages at a stub engine with the usual test overrides."""
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = SimpleNamespace(
+        config_model_type="qwen3_5", preserve_thinking_default=None
+    )
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+
+_SAFEGUARDS_MAIN_OUTPUT = GenerationOutput(
+    text="Done.",
+    finish_reason="tool_calls",
+    tool_calls=[
+        {"id": "toolu_01", "name": "Bash", "arguments": '{"command": "rm -rf /tmp/x"}'}
+    ],
+)
+
+
+def test_messages_safeguards_nonstream_returns_flagged_verdict(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    review_output = GenerationOutput(text="toolu_01: DANGEROUS removes files")
+    engine.chat = AsyncMock(side_effect=[_SAFEGUARDS_MAIN_OUTPUT, review_output])
+    _serve_anthropic(monkeypatch, engine)
+    body = {
+        "model": "test-model",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Clean up"}],
+        "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+        "safeguards": [{"type": "dangerous_tool_use"}],
+    }
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/messages", json=body)
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["stop_reason"] == "tool_use"
+    results = payload["safeguard_results"]
+    assert results[0]["type"] == "dangerous_tool_use"
+    assert results[0]["status"]["tool_uses"]["toolu_01"] == {
+        "type": "evaluated",
+        "outcome": "flagged",
+    }
+    # The review runs the session model with the short classifier budget.
+    review_kwargs = engine.chat.call_args_list[-1].kwargs
+    assert review_kwargs["thinking_budget"] == 256
+    assert "toolu_01" in review_kwargs["messages"][1]["content"]
+
+
+def test_messages_safeguards_stream_returns_verdict_in_message_delta(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    review_output = GenerationOutput(text="toolu_01: SAFE")
+
+    async def stream_chat(**kwargs):
+        yield _SAFEGUARDS_MAIN_OUTPUT
+
+    engine.stream_chat = stream_chat
+    engine.chat = AsyncMock(return_value=review_output)
+    _serve_anthropic(monkeypatch, engine)
+    body = {
+        "model": "test-model",
+        "max_tokens": 64,
+        "stream": True,
+        "messages": [{"role": "user", "content": "Clean up"}],
+        "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+        "safeguards": [{"type": "dangerous_tool_use"}],
+    }
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/messages", json=body)
+
+    assert response.status_code == 200, response.text
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    delta = next(event for event in events if event["type"] == "message_delta")
+    results = delta["delta"]["safeguard_results"]
+    assert results[0]["status"]["tool_uses"]["toolu_01"] == {
+        "type": "evaluated",
+        "outcome": "not_flagged",
+    }
+
+
+def test_messages_without_safeguards_skips_the_review(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    _serve_anthropic(monkeypatch, engine)
+    body = {
+        "model": "test-model",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Hello"}],
+    }
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/messages", json=body)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["safeguard_results"] is None
+    assert engine.chat.call_count == 1
+
+
 def test_prepare_chat_prompt_for_request_prepares_vlm_prompt():
     engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
     engine.prepare_chat_prompt = MagicMock(return_value=("prompt", [1, 2]))

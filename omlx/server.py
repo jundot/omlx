@@ -78,6 +78,8 @@ from .api.anthropic_models import (
     TokenCountResponse,
 )
 from .api.anthropic_utils import (
+    build_safeguard_results,
+    build_safeguard_review_messages,
     convert_anthropic_to_internal,
     convert_anthropic_to_internal_harmony,
     convert_anthropic_tools_to_internal,
@@ -91,8 +93,10 @@ from .api.anthropic_utils import (
     create_message_stop_event,
     create_text_delta_event,
     create_thinking_delta_event,
+    has_safeguards_request,
     is_auto_mode_classifier_request,
     map_finish_reason_to_stop_reason,
+    parse_safeguard_verdicts,
     request_has_cache_control,
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
@@ -7992,12 +7996,22 @@ async def stream_anthropic_messages(
     actual_input_tokens = last_output.prompt_tokens if last_output else 0
     actual_output_tokens = last_output.completion_tokens if last_output else 0
     actual_cached_tokens = last_output.cached_tokens if last_output else 0
+
+    # Server-side auto mode review: verdicts travel in the message_delta
+    # delta, as Anthropic's streaming protocol requires.
+    safeguard_results = None
+    if has_safeguards_request(request):
+        tool_use_ids = [tc.id for tc in tool_calls] if tool_calls else []
+        verdicts = await _review_tool_calls_for_safeguards(engine, tool_calls or [])
+        safeguard_results = build_safeguard_results(tool_use_ids, verdicts)
+
     yield create_message_delta_event(
         stop_reason=stop_reason,
         output_tokens=actual_output_tokens,
         input_tokens=actual_input_tokens,
         cached_tokens=actual_cached_tokens,
         request_uses_cache_control=uses_cache_control,
+        safeguard_results=safeguard_results,
     )
 
     # Record metrics
@@ -8035,6 +8049,38 @@ async def stream_anthropic_messages(
 # Fits the first classifier stage in Claude Code's 60 s deadline at about
 # 10 tok/s. Reasoning models that skip thinking often break the verdict format.
 _AUTO_MODE_CLASSIFIER_THINKING_BUDGET = 256
+
+
+async def _review_tool_calls_for_safeguards(
+    engine: BaseEngine,
+    tool_calls: list,
+) -> dict[str, str]:
+    """Run the server-side safeguards review over a set of tool calls.
+
+    Claude Code auto mode sends a ``safeguards`` field and expects the
+    verdicts back in ``safeguard_results``. The review runs the session's
+    own model over the tool calls with a short thinking budget.
+
+    Returns a ``{tool_use_id: verdict}`` map. A review failure yields an
+    empty map, which :func:`build_safeguard_results` reads as not_flagged,
+    so a transient classifier error fails open instead of blocking every
+    action in the session.
+    """
+    if not tool_calls:
+        return {}
+    tool_use_ids = [tc.id for tc in tool_calls]
+    try:
+        review_messages = build_safeguard_review_messages(tool_calls)
+        output = await engine.chat(
+            messages=review_messages,
+            max_tokens=512,
+            temperature=0.0,
+            thinking_budget=_AUTO_MODE_CLASSIFIER_THINKING_BUDGET,
+        )
+        return parse_safeguard_verdicts(output.text or "", tool_use_ids)
+    except Exception as exc:
+        logger.warning(f"Safeguards review failed, defaulting to not_flagged: {exc}")
+        return {}
 
 
 @dataclass
@@ -8515,6 +8561,15 @@ async def create_anthropic_message(
                 cached_tokens=output.cached_tokens,
                 request_uses_cache_control=request_has_cache_control(request),
             )
+
+            if has_safeguards_request(request):
+                tool_use_ids = [tc.id for tc in tool_calls] if tool_calls else []
+                verdicts = await _review_tool_calls_for_safeguards(
+                    engine, tool_calls or []
+                )
+                response.safeguard_results = build_safeguard_results(
+                    tool_use_ids, verdicts
+                )
 
             return response.model_dump_json()
 
