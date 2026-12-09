@@ -444,7 +444,7 @@
   "models.oq.preserve_ngram": "Keep original Engram tables",
   "models.oq.preserve_ngram_help": "Copy the Engram tables in their original FP8 storage instead of quantizing them to 4 bits. The output takes more disk space, but memory use stays the same with SSD N-gram Offload. Output name gets a -ngram suffix.",
   "models.oq.preserve_ngram_qwen4": "元のPLEテーブルを保持する",
-  "models.oq.preserve_ngram_qwen4_help": "n-gram PLEテーブルを量子化せず、元の精度のままコピーします。テーブルはSSD上に保持され、必要に応じて読み込まれるため、出力のディスク使用量は増えますが、n-gramの検索結果は正確に保たれます。出力名には「-ngram」というサフィックスが付加されます。",
+  "models.oq.preserve_ngram_qwen4_help": "n-gram PLEテーブルを量子化せず、元の精度のままコピーします。出力のディスク使用量は増えますが、SSD N-gram オフロードを使えばメモリ使用量は変わりません。出力名には -ngram サフィックスが付きます。",
   "models.oq.preserve_mtp_unavailable": "Source model has no MTP heads.",
   "models.oq.bundled_dspark": "Bundled DSpark drafter",
   "models.oq.bundled_dspark_help": "Automatically preserved during quantization.",

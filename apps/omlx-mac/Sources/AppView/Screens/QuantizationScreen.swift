@@ -422,7 +422,7 @@ private struct AdvancedSection: View {
                                          defaultValue: "Keep the Engram tables in FP8 instead of 4-bit (larger on disk)",
                                          comment: "Toggle row sublabel: effect of keeping the original Engram tables")
                                 : String(localized: "quant.advanced.preserve_ngram_qwen4.sub",
-                                         defaultValue: "Keep the n-gram PLE table at full precision, read from SSD on demand (larger on disk)",
+                                         defaultValue: "Keep the n-gram PLE table at its original precision instead of quantizing it (larger on disk)",
                                          comment: "Toggle row sublabel: effect of keeping the Qwen4 PLE table")
                         ) {
                             RowSwitch(isOn: $preserveNgram)

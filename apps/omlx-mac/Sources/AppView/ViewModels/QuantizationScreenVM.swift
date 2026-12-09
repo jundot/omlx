@@ -95,7 +95,6 @@ final class QuantizationScreenVM {
         Self.ngramTableModelTypes.contains(selectedModelTypeNormalized)
     }
 
-    /// Toggle wording differs: V4.1 keeps FP8 Engram tables, Qwen4 its PLE table.
     var selectedEngramIsV41: Bool {
         models.first(where: { $0.path == selectedModelPath })?.modelType == "deepseek_v41"
     }

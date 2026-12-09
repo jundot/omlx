@@ -444,7 +444,7 @@
   "models.oq.preserve_ngram": "Keep original Engram tables",
   "models.oq.preserve_ngram_help": "Copy the Engram tables in their original FP8 storage instead of quantizing them to 4 bits. The output takes more disk space, but memory use stays the same with SSD N-gram Offload. Output name gets a -ngram suffix.",
   "models.oq.preserve_ngram_qwen4": "保留原始 PLE 表",
-  "models.oq.preserve_ngram_qwen4_help": "以原始精度複製 n-gram PLE 表，而非進行量化。該表將保留於 SSD 上並依需求讀取；雖然這會導致輸出檔案佔用更多磁碟空間，但能確保 n-gram 查詢結果完全精確。輸出檔案名稱將加上 `-ngram` 後綴。",
+  "models.oq.preserve_ngram_qwen4_help": "以原始精度複製 n-gram PLE 表，不進行量化。輸出會佔用更多磁碟空間，但開啟 SSD N-gram 卸載時記憶體用量不變。輸出名稱會加上 -ngram 後綴。",
   "models.oq.preserve_mtp_unavailable": "來源模型沒有 MTP 頭。",
   "models.oq.bundled_dspark": "Bundled DSpark drafter",
   "models.oq.bundled_dspark_help": "Automatically preserved during quantization.",
