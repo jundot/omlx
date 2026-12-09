@@ -172,6 +172,44 @@ def test_adapter_info_and_compatibility(tmp_path):
     assert "malformed" in adapter_info(tmp_path / "a").problem
 
 
+def test_compatibility_uses_declared_projection_widths(tmp_path):
+    # Hyper-connected models run attention on the widened stream: a q/k/v-only
+    # adapter never touches hidden_size but is still for this model.
+    config = {
+        "text_config": {
+            "num_hidden_layers": 40,
+            "hidden_size": 2048,
+            "hc_count": 4,
+            "head_dim": 256,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "moe_intermediate_size": 512,
+        }
+    }
+    factors = {
+        "layers.0.self_attn.q_proj": (
+            mx.random.normal((RANK, 8192)) * 0.1,
+            mx.random.normal((4096, RANK)) * 0.1,
+        ),
+        "layers.0.self_attn.k_proj": (
+            mx.random.normal((RANK, 8192)) * 0.1,
+            mx.random.normal((512, RANK)) * 0.1,
+        ),
+    }
+    info = adapter_info(_write(tmp_path / "a", "peft", factors))
+    assert info.problem is None
+    assert compatibility_problem(info, config) is None
+    # An adapter for a different model still shares no width with it.
+    foreign = {
+        "layers.0.self_attn.q_proj": (
+            mx.random.normal((RANK, 96)) * 0.1,
+            mx.random.normal((48, RANK)) * 0.1,
+        ),
+    }
+    info = adapter_info(_write(tmp_path / "b", "peft", foreign))
+    assert "width" in compatibility_problem(info, config)
+
+
 @pytest.mark.parametrize(
     "config, extra, problem",
     [
