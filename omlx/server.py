@@ -110,7 +110,7 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
-from .api.grammar import compile_qwen4_grammar
+from .api.grammar import compile_qwen4_grammar, with_tool_call_alternative
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -5276,8 +5276,8 @@ async def create_chat_completion(
                 tools=tools_for_template,
             )
         )
-        # Tool-enabled requests need a visible final-answer contract even when
-        # grammar compilation succeeds. Preserve the existing prompt otherwise.
+        # Fall back to prompt injection when grammar is not compiled. The degrade
+        # is also surfaced to the caller as a Warning response header (#1241).
         # Only response formats that actually request grammar-constrained JSON
         # (json_object / json_schema) can be "unenforced"; a plain text format
         # never asked for enforcement, so it must not warn (#1241 review).
@@ -5288,13 +5288,14 @@ async def create_chat_completion(
             and _response_format_requests_grammar(response_format)
         ):
             response_format_warning = _response_format_warning_header(response_format)
-        if native_response_format is None and (
-            tools_for_template or compiled_grammar is None
-        ):
+        if native_response_format is None:
             json_instruction = _json_instruction_for_request(
+                engine,
+                compiled_grammar,
                 structured_outputs=structured_outputs,
                 response_format=response_format,
                 tools=tools_for_template,
+                reasoning_parser=reasoning_parser,
             )
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
@@ -5867,9 +5868,19 @@ def _build_format_element(structured_outputs=None, response_format=None):
 
 
 def _json_instruction_for_request(
-    structured_outputs=None, response_format=None, *, tools=None
+    engine,
+    compiled_grammar,
+    structured_outputs=None,
+    response_format=None,
+    *,
+    tools=None,
+    reasoning_parser=None,
 ) -> str | None:
-    """Describe the effective JSON format without overriding non-JSON grammars."""
+    if compiled_grammar is None:
+        if not _response_format_requests_grammar(response_format):
+            return None
+    elif not _grammar_tool_markers(engine, tools, reasoning_parser):
+        return None
     if structured_outputs is not None:
         fmt = _build_format_element(structured_outputs=structured_outputs)
         if fmt is not None:
@@ -5985,6 +5996,19 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
     return reasoning_parser
 
 
+_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2"})
+
+
+def _grammar_tool_markers(engine, tools, reasoning_parser) -> tuple[str, str] | None:
+    if not tools or reasoning_parser in _SEPARATE_TOOL_MESSAGE_PARSERS:
+        return None
+    begin = getattr(engine.tokenizer, "tool_call_start", None)
+    end = getattr(engine.tokenizer, "tool_call_end", None)
+    if not isinstance(begin, str) or not begin or not isinstance(end, str):
+        return None
+    return begin, end
+
+
 def _compile_with_structural_tag(
     compiler, fmt: dict, reasoning_parser: str, chat_template_kwargs: dict | None
 ):
@@ -6045,7 +6069,6 @@ _JSON_SCHEMA_MAX_WHITESPACE_CNT = 32
 
 
 def _compile_bare_grammar(compiler, fmt: dict):
-    """Compile a grammar without a reasoning protocol wrapper."""
     if fmt["type"] == "or":
         return compiler.compile_structural_tag(
             {"type": "structural_tag", "format": fmt}
@@ -6153,8 +6176,6 @@ def _compile_grammar_for_request(
     the user's grammar is wrapped in an xgrammar builtin structural tag
     so that protocol tokens (thinking tags, channel markers) are handled
     automatically.  When not set, the grammar is compiled bare.
-    Resolved tools add a separate tool-response alternative, so the final
-    answer's format cannot mask the output parser's tool-call protocol.
 
     Returns a compiled grammar object or ``None``.  ``structured_outputs``
     raises :class:`HTTPException` when grammar is unavailable or fails to
@@ -6201,10 +6222,9 @@ def _compile_grammar_for_request(
         return None
 
     try:
-        if tools:
-            from .api.grammar import with_tool_call_alternative
-
-            fmt = with_tool_call_alternative(fmt, engine.tokenizer)
+        markers = _grammar_tool_markers(engine, tools, reasoning_parser)
+        if markers:
+            fmt = with_tool_call_alternative(fmt, *markers)
         if reasoning_parser:
             return _compile_with_structural_tag(
                 compiler,
@@ -8969,8 +8989,6 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
-        # Resolve tools before compiling text.format so the grammar can allow
-        # the same tool responses that the chat template exposes.
         tools_disabled = request.tool_choice == "none" or (
             getattr(engine, "is_diffusion_model", False)
             and not getattr(engine, "supports_tool_calling", False)
@@ -9025,15 +9043,14 @@ async def create_response(
                         reasoning_parser=reasoning_parser,
                         tools=tools_for_template,
                     )
-                if native_response_format is None and (
-                    tools_for_template or compiled_grammar is None
-                ):
                     if compiled_grammar is None:
-                        # Prompt guidance is not schema enforcement. Keep the
-                        # downgrade warning when compilation is unavailable.
                         response_format_warning = _response_format_warning_header(rf)
                     json_instruction = _json_instruction_for_request(
-                        response_format=rf, tools=tools_for_template
+                        engine,
+                        compiled_grammar,
+                        response_format=rf,
+                        tools=tools_for_template,
+                        reasoning_parser=reasoning_parser,
                     )
                     if json_instruction:
                         messages = _inject_json_instruction(messages, json_instruction)

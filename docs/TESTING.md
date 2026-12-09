@@ -288,7 +288,7 @@ Run `python -m pytest -q tests/integration/test_server_endpoints.py -k structure
 
 # Structured output with tools
 
-Run `python -m pytest -q tests/test_grammar_tool_calls.py tests/integration/test_responses_tool_merge.py` to check tool calls with final JSON, argument ordering and schema references, newline token masks, missing tool markers, and leading JSON instructions on both OpenAI endpoints.
+Run `python -m pytest -q tests/test_grammar.py tests/integration/test_responses_tool_merge.py -k "ToolCallAlternative or structured_output_prompt"` to check tool calls with final JSON, `json_object` answers, missing tool markers, and leading JSON instructions on both OpenAI endpoints.
 
 # Batched Qwen4 QSA decode and verify tests
 

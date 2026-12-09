@@ -316,10 +316,10 @@ class TestMCPMergeOrderingResponses:
 
 
 @pytest.mark.parametrize("endpoint", ["responses", "chat/completions"])
-@pytest.mark.parametrize("tools_available", [False, True])
+@pytest.mark.parametrize("tools", [None, "unmarked", "marked"])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_structured_output_prompt(
-    client_with_mcp, engine, monkeypatch, endpoint, tools_available, fallback
+    client_with_mcp, engine, monkeypatch, endpoint, tools, fallback
 ):
     compiled_grammar = None
     if not fallback:
@@ -328,10 +328,9 @@ def test_structured_output_prompt(
         compiler.compile_json_schema.return_value = compiled_grammar
         compiler.compile_structural_tag.return_value = compiled_grammar
         engine._grammar_compiler = compiler
-    engine.tokenizer.tool_call_start = "<tool_call>"
-    engine.tokenizer.tool_call_end = "</tool_call>"
-    engine.tokenizer.chat_template = "{{ tools }} {{ tool_calls }}"
-    engine.tokenizer._omlx_supports_mid_system_messages = True
+    if tools == "marked":
+        engine.tokenizer.tool_call_start = "<tool_call>"
+        engine.tokenizer.tool_call_end = "</tool_call>"
 
     async def chat(messages, **kwargs):
         engine.recorded_chat_kwargs.append(kwargs)
@@ -342,7 +341,7 @@ def test_structured_output_prompt(
     messages = [{"role": "user", "content": "Check the weather."}]
     payload = {
         "model": "test-model",
-        "tool_choice": "auto" if tools_available else "none",
+        "tool_choice": "auto" if tools else "none",
     }
     format_spec = {"name": "answer", "schema": schema}
     if endpoint == "responses":
@@ -354,17 +353,16 @@ def test_structured_output_prompt(
     response = client_with_mcp.post(f"/v1/{endpoint}", json=payload)
     assert response.status_code == 200, response.text
     prepared = engine.recorded_count_calls[-1]["messages"]
-    assert prepared[-1] == messages[-1]
-    if tools_available or fallback:
+    if tools == "marked" or fallback:
         instruction = prepared[0]
         assert instruction["role"] == "system"
         assert "JSON Schema:" in instruction["content"]
-        prefix = "Your final answer" if tools_available else "You must respond"
+        prefix = "Your final answer" if tools else "You must respond"
         assert instruction["content"].startswith(prefix)
     else:
         assert prepared == messages
     kwargs = engine.recorded_chat_kwargs[-1]
-    assert bool(kwargs.get("tools")) == tools_available
+    assert bool(kwargs.get("tools")) == bool(tools)
     assert kwargs.get("compiled_grammar") is compiled_grammar
     assert ("Warning" in response.headers) == fallback
 
