@@ -1359,7 +1359,7 @@
 
                     <!-- ==================== QUANTIZER TAB ==================== -->
                     <div x-show="modelsTab === 'quantizer'" x-cloak
-                         x-effect="oqSelectedModelPath; oqLevel; oqPreserveNgram; oqApplyModelPolicy(); oqRefreshEstimate()">
+                         x-effect="oqSelectedModelPath; oqLevel; oqPreserveNgram; oqApplyMtpDefault(); oqApplyModelPolicy(); oqRefreshEstimate()">
                         <!-- Header -->
                         <div class="mb-8">
                             <h2 class="text-xs font-bold uppercase tracking-widest text-neutral-400 mb-2">{{ t('models.oq.section_label') }}</h2>
@@ -1417,6 +1417,17 @@
                                             </template>
                                         </select>
                                     </div>
+                                    <div class="w-52 shrink-0">
+                                        <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.oq.precision') }}</label>
+                                        <select x-model="oqPrecision" x-effect="oqApplyPrecisionSupport()"
+                                                class="w-full px-4 py-2.5 bg-white border border-neutral-300 rounded-lg text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all">
+                                            <option value="oq" :selected="oqPrecision === 'oq'">oQ</option>
+                                            <option value="oqe" :selected="oqPrecision === 'oqe'">{{ t('models.oq.precision_oqe') }}</option>
+                                            <template x-if="oqSelectedModelSupportsOqh()">
+                                                <option value="oqh" :selected="oqPrecision === 'oqh'">{{ t('models.oq.precision_oqh') }}</option>
+                                            </template>
+                                        </select>
+                                    </div>
                                     <!-- Start Button -->
                                     <button @click="startOQQuantization()"
                                             :disabled="oqStarting || !oqSelectedModelPath"
@@ -1435,39 +1446,11 @@
                                     </div>
                                     <p x-show="oqEstimateError" x-text="oqEstimateError" role="status" class="text-xs text-amber-700"></p>
                                 </div>
-                                <!-- Enhanced quantization (oQe) -->
                                 <div class="mt-4 border-t border-neutral-100 pt-3 space-y-3">
-                                    <div class="flex items-center justify-between">
-                                        <div class="flex-1 min-w-0 pr-3">
-                                            <span class="text-sm text-neutral-600">{{ t('models.oq.enhanced_label') }}</span>
-                                            <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.enhanced_help') }}</p>
-                                        </div>
-                                        <button type="button"
-                                                role="switch"
-                                                :aria-checked="oqEnhanced"
-                                                @click="oqEnhanced = !oqEnhanced"
-                                                :class="oqEnhanced ? 'bg-black' : 'bg-neutral-200'"
-                                                class="relative flex-shrink-0 w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                            <span :class="oqEnhanced ? 'translate-x-5' : 'translate-x-0'"
-                                                  class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                        </button>
-                                    </div>
-                                    <div x-show="oqEnhanced" x-cloak x-transition class="pl-4 border-l border-neutral-200 space-y-3">
-                                        <div x-show="oqSelectedModelSupportsOqh()" class="flex items-center justify-between">
-                                            <div class="flex-1 min-w-0 pr-3">
-                                                <span class="text-sm text-neutral-600">{{ t('models.oq.hadamard_label') }}</span>
-                                                <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.hadamard_help') }}</p>
-                                            </div>
-                                            <button type="button"
-                                                    role="switch"
-                                                    :aria-checked="oqHadamard"
-                                                    @click="oqHadamard = !oqHadamard"
-                                                    :class="oqHadamard ? 'bg-black' : 'bg-neutral-200'"
-                                                    class="relative flex-shrink-0 w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
-                                                <span :class="oqHadamard ? 'translate-x-5' : 'translate-x-0'"
-                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
-                                            </button>
-                                        </div>
+                                    <p x-show="oqPrecision === 'oq'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oq_help') }}</p>
+                                    <p x-show="oqPrecision === 'oqe'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oqe_help') }}</p>
+                                    <p x-show="oqPrecision === 'oqh'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oqh_help') }}</p>
+                                    <div x-show="oqPrecision !== 'oq'" x-cloak x-transition class="pl-4 border-l border-neutral-200 space-y-3">
                                         <div class="flex items-center justify-between">
                                             <div class="flex-1 min-w-0 pr-3">
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.imatrix_reuse_cache') }}</span>
@@ -1719,111 +1702,79 @@
                                  x-transition
                                  class="px-6 py-5 border-t border-neutral-200 text-sm text-neutral-500 leading-relaxed space-y-6">
                                 <div>
-                                    <h4 class="text-lg font-bold text-neutral-800">{{ t('models.oq.about_universal_heading') }}</h4>
-                                    <blockquote class="mt-3 border-l-2 border-neutral-300 pl-4 text-neutral-600 italic font-semibold">
-                                        <p>{{ t('models.oq.about_quote_1') }}</p>
-                                        <p class="mt-1">{{ t('models.oq.about_quote_2') }}</p>
-                                        <p class="mt-1">{{ t('models.oq.about_quote_3') }}</p>
-                                    </blockquote>
-                                </div>
-
-                                <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_mixed_heading') }}</h5>
-                                    <p class="mt-2">{{ t('models.oq.about_mixed_body') }}</p>
-                                </div>
-
-                                <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_standard_heading') }}</h5>
-                                    <div class="mt-3 space-y-3">
-                                        <div class="flex gap-3">
-                                            <i data-lucide="activity" class="w-4 h-4 text-neutral-400 shrink-0 mt-0.5"></i>
-                                            <div>
-                                                <strong class="text-neutral-700">{{ t('models.oq.about_layer_sensitivity') }}</strong>
-                                                <span class="text-neutral-500">{{ t('models.oq.about_layer_sensitivity_body') }}</span>
-                                            </div>
-                                        </div>
-                                        <div class="flex gap-3">
-                                            <i data-lucide="sliders-horizontal" class="w-4 h-4 text-neutral-400 shrink-0 mt-0.5"></i>
-                                            <div>
-                                                <strong class="text-neutral-700">{{ t('models.oq.about_mixed_precision') }}</strong>
-                                                <span class="text-neutral-500">{{ t('models.oq.about_mixed_precision_body') }}</span>
-                                            </div>
-                                        </div>
-                                        <div class="flex gap-3">
-                                            <i data-lucide="route" class="w-4 h-4 text-neutral-400 shrink-0 mt-0.5"></i>
-                                            <div>
-                                                <strong class="text-neutral-700">{{ t('models.oq.about_architecture_rules') }}</strong>
-                                                <span class="text-neutral-500">{{ t('models.oq.about_architecture_rules_body') }}</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div>
-                                    <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_oqe_heading') }}</h5>
-                                    <p class="mt-2">{{ t('models.oq.about_oqe_body') }}</p>
+                                    <p>{{ t('models.oq.about_intro') }}</p>
                                     <div class="mt-3 overflow-x-auto">
                                         <table class="w-full text-xs">
                                             <thead>
                                                 <tr class="border-b border-neutral-200">
-                                                    <th class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_table_path') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_bit_allocation') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_affine') }}</th>
-                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_best_use') }}</th>
+                                                    <th class="text-left py-2 pr-4 font-semibold text-neutral-600">{{ t('models.oq.about_table_grade') }}</th>
+                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_format') }}</th>
+                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_runs_in') }}</th>
+                                                    <th class="text-left py-2 px-3 font-semibold text-neutral-600">{{ t('models.oq.about_table_use') }}</th>
                                                 </tr>
                                             </thead>
                                             <tbody class="text-neutral-500">
                                                 <tr class="border-b border-neutral-100">
                                                     <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_oq') }}</td>
-                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oq_bit') }}</td>
-                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oq_affine') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oq_format') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oq_runs_in') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oq_use') }}</td>
                                                 </tr>
-                                                <tr>
+                                                <tr class="border-b border-neutral-100">
                                                     <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_oqe') }}</td>
-                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_bit') }}</td>
-                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_affine') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_format') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_runs_in') }}</td>
                                                     <td class="py-2 px-3">{{ t('models.oq.about_table_oqe_use') }}</td>
+                                                </tr>
+                                                <tr>
+                                                    <td class="py-2 pr-4 font-medium text-neutral-600">{{ t('models.oq.about_table_oqh') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oqh_format') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oqh_runs_in') }}</td>
+                                                    <td class="py-2 px-3">{{ t('models.oq.about_table_oqh_use') }}</td>
                                                 </tr>
                                             </tbody>
                                         </table>
                                     </div>
                                 </div>
 
+                                <ul class="space-y-2">
+                                    <li class="flex gap-3">
+                                        <span class="mt-2 w-1.5 h-1.5 rounded-full bg-neutral-400 shrink-0"></span>
+                                        <span>{{ t('models.oq.about_point_standard') }}</span>
+                                    </li>
+                                    <li class="flex gap-3">
+                                        <span class="mt-2 w-1.5 h-1.5 rounded-full bg-neutral-400 shrink-0"></span>
+                                        <span>{{ t('models.oq.about_point_accuracy') }}</span>
+                                    </li>
+                                    <li class="flex gap-3">
+                                        <span class="mt-2 w-1.5 h-1.5 rounded-full bg-neutral-400 shrink-0"></span>
+                                        <span>{{ t('models.oq.about_point_oqh_only') }}</span>
+                                    </li>
+                                </ul>
+
                                 <div>
                                     <h5 class="text-base font-bold text-neutral-700">{{ t('models.oq.about_how_heading') }}</h5>
-                                    <div class="mt-3 space-y-3">
-                                        <div class="flex gap-3">
-                                            <span class="w-5 h-5 rounded-full bg-neutral-200 text-neutral-700 text-xs font-semibold inline-flex items-center justify-center shrink-0">1</span>
-                                            <div>
-                                                <strong class="text-neutral-700">{{ t('models.oq.about_step1_title') }}</strong>
-                                                <span class="text-neutral-500">{{ t('models.oq.about_step1_body') }}</span>
-                                            </div>
-                                        </div>
-                                        <div class="flex gap-3">
-                                            <span class="w-5 h-5 rounded-full bg-neutral-200 text-neutral-700 text-xs font-semibold inline-flex items-center justify-center shrink-0">2</span>
-                                            <div>
-                                                <strong class="text-neutral-700">{{ t('models.oq.about_step2_title') }}</strong>
-                                                <span class="text-neutral-500">{{ t('models.oq.about_step2_body') }}</span>
-                                            </div>
-                                        </div>
-                                        <div class="flex gap-3">
-                                            <span class="w-5 h-5 rounded-full bg-neutral-200 text-neutral-700 text-xs font-semibold inline-flex items-center justify-center shrink-0">3</span>
-                                            <div>
-                                                <strong class="text-neutral-700">{{ t('models.oq.about_step3_title') }}</strong>
-                                                <span class="text-neutral-500">{{ t('models.oq.about_step3_body') }}</span>
-                                            </div>
-                                        </div>
-                                        <div class="flex gap-3">
-                                            <span class="w-5 h-5 rounded-full bg-neutral-200 text-neutral-700 text-xs font-semibold inline-flex items-center justify-center shrink-0">4</span>
-                                            <div>
-                                                <strong class="text-neutral-700">{{ t('models.oq.about_step4_title') }}</strong>
-                                                <span class="text-neutral-500">{{ t('models.oq.about_step4_body') }}</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                    <p class="mt-3 text-xs text-neutral-400">{{ t('models.oq.about_strict_note') }}</p>
+                                    <ul class="mt-3 space-y-2">
+                                        <li class="flex gap-3">
+                                            <i data-lucide="activity" class="w-4 h-4 text-neutral-400 shrink-0 mt-0.5"></i>
+                                            <span>{{ t('models.oq.about_how_oq') }}</span>
+                                        </li>
+                                        <li class="flex gap-3">
+                                            <i data-lucide="sliders-horizontal" class="w-4 h-4 text-neutral-400 shrink-0 mt-0.5"></i>
+                                            <span>{{ t('models.oq.about_how_oqe') }}</span>
+                                        </li>
+                                        <li class="flex gap-3">
+                                            <i data-lucide="route" class="w-4 h-4 text-neutral-400 shrink-0 mt-0.5"></i>
+                                            <span>{{ t('models.oq.about_how_oqh') }}</span>
+                                        </li>
+                                    </ul>
                                 </div>
+
+                                <a href="https://github.com/jundot/omlx/blob/main/docs/oQ_Quantization.md" target="_blank" rel="noopener noreferrer"
+                                   class="text-xs text-neutral-700 underline hover:text-neutral-900 inline-flex items-center gap-1.5 transition-colors">
+                                    <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
+                                    {{ t('models.oq.about_guide_link') }}
+                                </a>
                             </div>
                         </div>
                     </div>

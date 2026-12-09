@@ -7490,10 +7490,11 @@ def quantize_oq_streaming(
             plain weights. DeepSeek V4.1 keeps its Engram tables in the
             official FP8 storage instead of 4-bit affine. No effect on other
             model types.
-        hadamard: Build oQh: the decoder linears become rotated uniform codes
-            with one scale per row (see omlx/oqh/format.py), quantized against
-            their input Gram. The bytes the affine plan gives them buy the
-            widths (see oqh.targets.reinvest), so the size stays the same.
+        hadamard: Build oQh: the decoder linears become trellis codes with one
+            scale per row (oQh format version 2, see omlx/oqh/format.py),
+            rounded against their input Gram. The bytes the affine plan gives
+            them buy the codes (see oqh.targets.trellis_plan), so the size
+            stays the same.
             Implies the oQe calibration. It needs the original weights, so a
             source that only a proxy can calibrate is refused.
     """
@@ -8153,18 +8154,30 @@ def quantize_oq_streaming(
     # oQh widths of the decoder linears, from the bytes the affine plan gives them.
     oqh_plan: dict[str, int] = {}
     if hadamard:
+        oqh_shapes = {
+            path: shape
+            for path, shape in named_shapes.items()
+            if _ernie5_5_fixed_spec(path, config)
+        }
+        oqh_shapes.update(_budgeted_shapes(named_shapes, config))
         oqh_plan = _plan_oqh_bits(
-            _budgeted_shapes(named_shapes, config),
+            oqh_shapes,
             config,
             oq_level,
             group_size,
             all_weights.source_quant_info,
         )
-        oqh_group = oqh_targets.scheme_for(config).group_size(oq_level)
-        logger.info(
-            f"oQ{oq_level:g}: oQh plan covers {len(oqh_plan)} tensors, "
-            + (f"group scales of {oqh_group}" if oqh_group else "row scales")
+        oqh_codes = oqh_targets.trellis_plan(
+            oqh_plan,
+            oqh_shapes,
+            config.get("_oq_sensitivity_map") or {},
+            oqh_targets.scheme_for(config).group_size(oq_level),
         )
+        for name, group in oqh_codes["groups"].items():
+            logger.info(
+                f"oQ{oq_level:g}: oQh {name} {group['units']} units, "
+                f"{group['bytes'] / 1e9:.3f} GB of {group['budget'] / 1e9:.3f} GB"
+            )
 
     cb("loading", 20.0, "Starting tensor quantization")
 
@@ -8371,7 +8384,7 @@ def quantize_oq_streaming(
         processed_bytes += tensor_bytes
         elapsed = _time.monotonic() - start_time
         frac = min(max(processed_bytes / max(total_bytes, 1), 0.0), 1.0)
-        pct = 20.0 + frac * 70.0
+        pct = 20.0 + frac * (50.0 if hadamard else 70.0)
         display_pct = min(100, max(0, int(frac * 100)))
         if (
             display_pct != last_quant_display_pct
@@ -8453,10 +8466,9 @@ def quantize_oq_streaming(
             config,
             weight_map,
             {**quantization_config, **per_layer_config},
-            oqh_plan,
-            target_dtype,
+            oqh_codes,
+            oqh_shapes,
             out_shard_idx,
-            group_size=oqh_group,
             streamed=stream_imatrix,
             trust_remote_code=trust_remote_code,
             progress_callback=cb,
@@ -8570,7 +8582,7 @@ def quantize_oq_streaming(
     output_config["quantization_config"] = quant_info
     if oqh_report is not None:
         output_config[oqh_format.CONFIG_KEY] = {
-            "version": oqh_format.FORMAT_VERSION,
+            "version": oqh_format.TRELLIS_VERSION,
             "tensors": oqh_report.pop("entries"),
         }
         if imatrix_report is not None:
@@ -11983,6 +11995,8 @@ def _collect_imatrix_streaming(
 
 
 _OQE_REFINE_SEQ_LENGTH = 512
+# mlx: one float32 matmul over thousands of rows drifts far enough to make the Gram of two large, correlated channels indefinite; sums of 512-row products stay at rounding error.
+_OQE_REFINE_GRAM_ROWS = 512
 _OQE_REFINE_EXPERT_BYTES = 4 << 30
 # Quantizing an expert range keeps about this many float32 copies of its weights
 # alive (input, rotation, error, error @ H, ...); down projections have few
@@ -12000,8 +12014,8 @@ class _OQGramCollector(OQImatrixCollector):
     Modules called on the same input array (q/k/v, gate/up) share one entry.
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, skip: frozenset = frozenset()):
+        super().__init__(skip)
         self.grams: dict[str, mx.array] = {}
         self.switch_rows: dict[str, list[tuple[mx.array, np.ndarray, np.ndarray]]] = {}
         self.aliases: dict[str, str] = {}
@@ -12027,9 +12041,10 @@ class _OQGramCollector(OQImatrixCollector):
             if int(x.shape[-1]) != in_dim or not self._first_reader(name, x):
                 return
             rows = x.reshape(-1, in_dim).astype(mx.float32)
-            gram = rows.T @ rows
-            if name in self.grams:
-                gram = gram + self.grams[name]
+            gram = self.grams.get(name, mx.zeros((in_dim, in_dim), mx.float32))
+            for start in range(0, rows.shape[0], _OQE_REFINE_GRAM_ROWS):
+                part = rows[start : start + _OQE_REFINE_GRAM_ROWS]
+                gram = gram + part.T @ part
             mx.eval(gram)
             self.grams[name] = gram
         except Exception as e:
@@ -12725,9 +12740,13 @@ def _plan_oqh_bits(
         )
         source = source_quant_info(f"{path}.weight")
         if source is not None and bits is not None and bits >= source["bits"]:
+            if not oqh_targets.expert_projection(path):
+                planned[path] = {k: source[k] for k in ("bits", "group_size", "mode")}
             continue
         if bits is not None and mode == "affine" and shape[-1] % gs == 0:
             planned[path] = {"bits": bits, "group_size": gs, "mode": mode}
+    whole = oqh_targets.whole_units(planned)
+    planned = {p: v for p, v in planned.items() if p in whole}
     return oqh_targets.reinvest(
         shapes,
         planned,
@@ -12742,11 +12761,10 @@ def _write_oqh_output(
     config: dict,
     weight_map: dict[str, str],
     quantization: dict,
-    target_bits: dict[str, int],
-    dtype,
+    plan: dict,
+    shapes: dict[str, tuple],
     shard_index: int,
     *,
-    group_size: int | None = None,
     streamed: bool,
     trust_remote_code: bool,
     progress_callback,
@@ -12758,13 +12776,27 @@ def _write_oqh_output(
     per-tensor config entries. Sources that need a calibration proxy are refused
     before the main pass.
     """
+    started = _time.monotonic()
+
+    def encoded(done: int, total: int) -> None:
+        frac = done / max(total, 1)
+        elapsed = _time.monotonic() - started
+        left = elapsed * (1.0 - frac) / frac if frac > 0 else 0.0
+        mins, secs = divmod(int(left), 60)
+        _emit_progress(
+            progress_callback,
+            f"oqh|{100.0 * frac:.0f}|{mins}:{secs:02d}",
+            70.0 + 22.0 * frac,
+            f"oQh trellis encode {100.0 * frac:.0f}%, about {mins}:{secs:02d} left",
+        )
+
     writer = OqhWriter(
         _OQRefineWriter(output, weight_map, quantization),
-        target_bits,
-        dtype,
-        shard_index,
+        plan,
+        shapes,
         oqh_targets.scheme_for(config),
-        group_size,
+        shard_index,
+        encoded,
     )
     stats = {
         "tensors": 0,
@@ -12774,19 +12806,12 @@ def _write_oqh_output(
         "before": 0.0,
         "after": 0.0,
     }
-    started = _time.monotonic()
 
-    def progress(done: int, total: int) -> None:
-        frac = done / max(total, 1)
-        _emit_progress(
-            progress_callback,
-            "oqh",
-            70.0 + 22.0 * frac,
-            f"oQh quantization, layer {done}/{total}",
-        )
+    def walked(done: int, total: int) -> None:
+        return None
 
     if config.get("model_type") == "ernie5_5_moe":
-        ernie5_5_oq.write_oqh(source, writer, stats, progress)
+        ernie5_5_oq.write_oqh(source, writer, stats, walked)
     else:
         walk = _refine_oqe_streamed if streamed else _refine_oqe_resident
         walk(
@@ -12795,18 +12820,16 @@ def _write_oqh_output(
             writer,
             stats,
             trust_remote_code=trust_remote_code,
-            progress=progress,
+            progress=walked,
         )
     writer.finish()
     mx.synchronize()
     mx.clear_cache()
-    before, after = stats.get("oqh_before", 0.0), stats.get("oqh_after", 0.0)
-    gain = 1.0 - after / before if before > 0 else 0.0
     seconds = _time.monotonic() - started
     logger.info(
-        "oQh: %d tensors, Hessian error -%.1f%% against plain rounding in %.0fs",
+        "oQh: %d tensors, %d trellis tiles in %.0fs",
         stats.get("oqh_tensors", 0),
-        100.0 * gain,
+        writer.engine.tiles_done,
         seconds,
     )
     if stats["quantized"]:
@@ -12819,7 +12842,7 @@ def _write_oqh_output(
         "tensors": stats.get("oqh_tensors", 0),
         "refined_affine": stats["tensors"],
         "skipped_layers": stats["skipped_layers"],
-        "hessian_error_reduction": round(gain, 4),
+        "trellis_tiles": writer.engine.tiles_done,
         "seconds": round(seconds, 1),
         "entries": writer.entries,
         "shards": writer.shard_index,

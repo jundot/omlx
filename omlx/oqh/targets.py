@@ -40,26 +40,95 @@ _QWEN_ROLES = {
 _ROUTED_ROLES = {
     k: v for k, v in _QWEN_ROLES.items() if k.startswith("mlp.switch_mlp.")
 }
-# DeepSeek V4.1 names its routed experts w1 (gate), w3 (up) and w2 (down).
-_V41_ROUTED_ROLES = {
+_QWEN4_ROLES = {
+    **_QWEN_ROLES,
+    "self_attn.indexer.index_qk_proj": "in",
+    "ple.key_proj": "own",
+    "ple.value_proj": "own",
+}
+_GLM5_NEXT_ROLES = {
+    "self_attn.q_proj": "in",
+    "self_attn.k_proj": "in",
+    "self_attn.v_proj": "in",
+    "self_attn.forget_gate.f_a_proj": "in",
+    "self_attn.g_a_proj": "in",
+    "self_attn.forget_gate.f_b_proj": "own",
+    "self_attn.g_b_proj": "own",
+    "self_attn.o_proj": "own",
+    "self_attn.q_a_proj": "in",
+    "self_attn.kv_a_proj_with_mqa": "in",
+    "self_attn.q_b_proj": "own",
+    "self_attn.indexer.wq_b": "own",
+    "self_attn.indexer.wk": "in",
+    "mlp.gate_proj": "post",
+    "mlp.up_proj": "post",
+    "mlp.down_proj": "own",
+    "mlp.shared_experts.gate_proj": "post",
+    "mlp.shared_experts.up_proj": "post",
+    "mlp.shared_experts.down_proj": "own",
+    **_ROUTED_ROLES,
+}
+_V41_ROLES = {
+    "attn.wq_a": "in",
+    "attn.wkv": "in",
+    "attn.wq_b": "own",
+    "attn.wo_b": "own",
+    "attn.indexer.wq_b": "own",
+    "attn.indexer.wk": "own",
+    "ffn.shared_experts.w1": "post",
+    "ffn.shared_experts.w3": "post",
+    "ffn.shared_experts.w2": "own",
     "ffn.experts.w1": "post",
     "ffn.experts.w3": "post",
     "ffn.experts.w2": "own",
 }
-_ERNIE5_5_ROUTED_ROLES = {
+_HY_V4_ROLES = {
+    "self_attn.q_a_proj": "in",
+    "self_attn.linear_gate": "in",
+    "self_attn.q_b_proj": "own",
+    "self_attn.o_proj": "own",
+    "self_attn.indexer.wq_b": "own",
+    "self_attn.indexer.wk": "in",
+    "self_attn.compressed_indexer.query_projection": "own",
+    "self_attn.compressed_indexer.token_key_projection": "in",
+    "mlp.gate_proj": "post",
+    "mlp.up_proj": "post",
+    "mlp.down_proj": "own",
+    "mlp.shared_experts.gate_proj": "post",
+    "mlp.shared_experts.up_proj": "post",
+    "mlp.shared_experts.down_proj": "own",
+    "mlp.routed_expert_down_proj": "post",
+    "mlp.routed_expert_up_proj": "own",
+    **_ROUTED_ROLES,
+}
+_ERNIE5_5_ROLES = {
+    "attn.wq_a": "in",
+    "attn.wkv": "in",
+    "attn.q_a_proj": "in",
+    "attn.indexer.wk": "in",
+    "attn.wq_b": "own",
+    "attn.q_b_proj": "own",
+    "attn.o_gate": "own",
+    "attn.wo_b": "own",
+    "attn.indexer.wq_b": "own",
+    "ffn.gate_proj": "post",
+    "ffn.up_proj": "post",
+    "ffn.down_proj": "own",
+    "ffn.fc1_latent_proj": "post",
+    "ffn.fc2_latent_proj": "own",
+    "ffn.shared_experts.gate_proj": "post",
+    "ffn.shared_experts.up_proj": "post",
+    "ffn.shared_experts.down_proj": "own",
     "ffn.switch_mlp.gate_proj": "post",
     "ffn.switch_mlp.up_proj": "post",
     "ffn.switch_mlp.down_proj": "own",
 }
 
-# Narrowest rotation block the producer kernels take.
-_MIN_BLOCK = 128
-
 
 def _split(path: str):
     path = path.removesuffix(".weight")
     m = _LAYER.match(path)
-    if m is None or "mtp" in m.group("prefix"):
+    if m is None or any(h in m.group("prefix") for h in ("mtp", "dfly", "dspark")):
         return None
     return m
 
@@ -97,40 +166,21 @@ class Scheme:
         return f"{layer}.{self.roles[rest]}", fmt.block_for(in_dim)
 
     def is_target(self, path: str, shape: tuple | None = None) -> bool:
-        """A decoder linear the oQh kernels can serve.
-
-        The GEMV covers 8 output rows per threadgroup and the producers rotate
-        blocks of at least 128 inputs.
-        """
+        """A decoder linear the trellis kernels can serve."""
         if self.role(path) is None:
             return False
-        if shape is None:
-            return True
-        return (
-            len(shape) >= 2
-            and shape[-2] % 8 == 0
-            and shape[-1] % _MIN_BLOCK == 0
-            and self.rotation(path, shape[-1])[1] >= _MIN_BLOCK
-        )
+        return shape is None or trellis_fits(shape)
 
 
 # Qwen3.5, Qwen3.6 and Qwen3.8 checkpoints all use qwen3_5 / qwen3_5_moe. Their
 # blocks also fit two ranks; at the 256 cap that costs nothing, although the
 # planner does not split Qwen oQh models.
 QWEN = Scheme(_QWEN_ROLES, tensor_parallel=True, group_scales=True)
-# Qwen3.8-Flash-Next keeps its trunk affine: its hyper-connection, attention and
-# GDN kernels read affine weights. It does not run tensor parallel.
-QWEN4_EXP = Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True)
-# GLM-5.3 keeps its trunk affine for the same reason, and runs tensor parallel.
-# Its fused decode kernels read both row and group scales.
-GLM5_NEXT = Scheme(_ROUTED_ROLES, tensor_parallel=True, group_scales=True)
-# DeepSeek V4.1 likewise: its trunk, Engram tables and shared expert keep
-# their oQ formats. oQ4 keeps the source FP4 experts, so oQh is for lower levels.
-DEEPSEEK_V41 = Scheme(_V41_ROUTED_ROLES, tensor_parallel=True, max_level=4)
-# Hy4 and Hy4-flash: routed experts only, the trunk keeps its oQ format.
-# Hy4-flash's experts read a latent projection, which no norm can rotate.
-HY_V4 = Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True)
-ERNIE5_5 = Scheme(_ERNIE5_5_ROUTED_ROLES, tensor_parallel=False, max_level=4)
+QWEN4_EXP = Scheme(_QWEN4_ROLES, tensor_parallel=False, group_scales=True)
+GLM5_NEXT = Scheme(_GLM5_NEXT_ROLES, tensor_parallel=True, group_scales=True)
+DEEPSEEK_V41 = Scheme(_V41_ROLES, tensor_parallel=True, max_level=4)
+HY_V4 = Scheme(_HY_V4_ROLES, tensor_parallel=False, group_scales=True)
+ERNIE5_5 = Scheme(_ERNIE5_5_ROLES, tensor_parallel=False, max_level=4)
 _SCHEMES = {
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
@@ -154,7 +204,10 @@ def scheme_for(config: dict) -> Scheme | None:
 
 
 def supports(config: dict) -> bool:
-    return scheme_for(config) is not None
+    """Whether oQ builds oQh for this model: its loader reads format version 2."""
+    return (
+        scheme_for(config) is not None and config.get("model_type") in fmt.TRELLIS_TYPES
+    )
 
 
 # Tie order among targets of the same width: down projections first measured best
@@ -180,7 +233,8 @@ def _affine_bytes(shape: tuple, spec: dict) -> int:
         n *= d
     rows = n // shape[-1]
     groups = shape[-1] // int(spec["group_size"])
-    return (n * int(spec["bits"]) + 7) // 8 + rows * groups * 4
+    scale = 4 if spec.get("mode", "affine") == "affine" else 1
+    return (n * int(spec["bits"]) + 7) // 8 + rows * groups * scale
 
 
 def _partner(path: str, bits: dict) -> str | None:
@@ -259,3 +313,225 @@ def price(shape: tuple, bits: int, group_size: int | None = None) -> int:
     rows = n // shape[-1]
     scales = 2 * rows if group_size is None else 4 * rows * (shape[-1] // group_size)
     return (n * bits + 7) // 8 + scales + 2 * shape[-1]
+
+
+TRELLIS_LADDER = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
+_TRELLIS_RATE = {"t2": 2, "t2p5": 2.5, "t3": 3, "t3p5": 3.5, "t4": 4, "t5": 5, "t6": 6}
+_ROUTED_UNIT = re.compile(
+    r"^(?P<pre>.+\.(?:switch_mlp|experts))\.(?P<proj>(?:gate|up|down)_proj|w[123])$"
+)
+_PROJ = {"gate_proj": "gate", "up_proj": "up", "down_proj": "down", "w1": "gate"}
+_PROJ.update({"w3": "up", "w2": "down", "gate": "gate", "up": "up", "down": "down"})
+_SHARED_UNIT = re.compile(r"^(?P<pre>.+\.shared_expert)\.(?P<proj>gate|up|down)_proj$")
+_SHARED_EXPERTS = re.compile(
+    r"^(?P<pre>.+\.shared_experts)\.(?:(?:gate|up|down)_proj|w[123])$"
+)
+_DENSE_PAIR = re.compile(r"^(?P<pre>.+\.(?:mlp|ffn))\.(?P<proj>gate|up)_proj$")
+
+
+def _numel(shape) -> int:
+    n = 1
+    for d in shape:
+        n *= d
+    return n
+
+
+def trellis_fits(shape) -> bool:
+    """Whether the dense trellis kernels take a ``[..., N, K]`` matrix."""
+    k = shape[-1]
+    return shape[-2] % 128 == 0 and k % 128 == 0 and (k % 512 == 0 or k < 2560)
+
+
+def expert_projection(path: str) -> tuple[str, str] | None:
+    """(experts module path, gate | up | down) of a routed expert target, else None."""
+    m = _ROUTED_UNIT.match(path)
+    return None if m is None else (m["pre"], _PROJ[m["proj"]])
+
+
+def whole_units(paths) -> set[str]:
+    """The paths left once expert units with a projection missing are dropped.
+
+    Format version 2 stores an expert stack's gate and up as one tensor next to
+    its down projection, so a routed or shared expert is a target whole or not
+    at all. A ``shared_expert`` runs in one launch with its block's routed
+    experts, so it is a target only with them.
+    """
+    found: dict[str, set] = {}
+    for path in paths:
+        m = _ROUTED_UNIT.match(path) or _SHARED_UNIT.match(path)
+        if m:
+            found.setdefault(m["pre"], set()).add(_PROJ[m["proj"]])
+    whole = {pre for pre, kinds in found.items() if kinds == {"gate", "up", "down"}}
+    whole -= {
+        pre
+        for pre in whole
+        if pre.endswith(".shared_expert")
+        and pre.removesuffix(".shared_expert") + ".switch_mlp" not in whole
+    }
+    return {
+        p
+        for p in paths
+        if (m := _ROUTED_UNIT.match(p) or _SHARED_UNIT.match(p)) is None
+        or m["pre"] in whole
+    }
+
+
+def trellis_bytes(shape, code: str, shared_isign: bool) -> int:
+    """Serialized bytes of a trellis matrix or expert stack: words, scales, signs."""
+    *lead, n, k = shape
+    e = _numel(lead)
+    words = e * n * k * int(2 * _TRELLIS_RATE[code]) // 16
+    return words + e * (4 * n + n // 8) + (k // 8 if shared_isign else e * k // 8)
+
+
+def trellis_outputs(members: dict) -> list[tuple[str, tuple, bool]]:
+    """(path, shape, shared input signs) of the trellis tensors one unit writes.
+
+    Routed and shared experts store gate and up as one ``gate_up_proj``.
+    """
+    paths = sorted(members)
+    m = _ROUTED_UNIT.match(paths[0]) or _SHARED_UNIT.match(paths[0])
+    if m is None:
+        return [(p, tuple(members[p]), True) for p in paths]
+    by = {
+        _PROJ[(_ROUTED_UNIT.match(p) or _SHARED_UNIT.match(p))["proj"]]: p
+        for p in paths
+    }
+    gate = tuple(members[by["gate"]])
+    base = m["pre"]
+    routed = _ROUTED_UNIT.match(paths[0]) is not None
+    return [
+        (f"{base}.gate_up_proj", (*gate[:-2], 2 * gate[-2], gate[-1]), True),
+        (f"{base}.down_proj", tuple(members[by["down"]]), not routed),
+    ]
+
+
+def _unit_of(path: str) -> str:
+    for rx, suffix in (
+        (_ROUTED_UNIT, ""),
+        (_SHARED_UNIT, ""),
+        (_SHARED_EXPERTS, ""),
+        (_DENSE_PAIR, ".gate_up"),
+    ):
+        m = rx.match(path)
+        if m:
+            return m["pre"] + suffix
+    return path
+
+
+def _trellis_group(path: str) -> str:
+    if _ROUTED_UNIT.match(path):
+        return "routed"
+    if ".shared_expert" in path:
+        return "shared"
+    if re.search(r"\.(?:mlp|ffn)\.", path):
+        return "mlp"
+    return "attn"
+
+
+def trellis_plan(
+    bits: dict,
+    shapes: dict,
+    sensitivity: dict,
+    group_size: int | None = None,
+) -> dict:
+    """oQh trellis codes for the planned widths, at the bytes those widths price to.
+
+    Returns ``{"tensors": {path: spec}, "groups": {group: accounting}}``. A spec
+    is ``{"kind": "trellis", "code"}``. Units share one code: a layer's routed
+    experts, its shared expert's gate, up and down (they fold into the routed
+    launches), a dense MLP's gate and up, every other target alone. A unit
+    starts at the widest code at or below its mean width, so an 8-bit target
+    starts at the top code. Each group
+    (routed, shared, attention, MLP) is budgeted at ``price`` of its widths; over
+    budget, the widest, then least sensitive unit steps down one code, and the
+    slack buys steps in ``reinvest`` order. What a group cannot spend or absorb
+    moves to the group with the most trellis weights, fitted last.
+    """
+    if not bits:
+        return {"tensors": {}, "groups": {}}
+    units: dict[str, dict] = {}
+    tensors: dict[str, dict] = {}
+    groups: dict[str, dict] = {}
+    for path, width in bits.items():
+        shape = tuple(shapes[path])
+        group = groups.setdefault(_trellis_group(path), {"budget": 0, "units": set()})
+        group["budget"] += price(shape, width, group_size)
+        units.setdefault(_unit_of(path), {})[path] = shape
+        group["units"].add(_unit_of(path))
+
+    def cost(key: str, code: str) -> int:
+        return sum(
+            trellis_bytes(s, code, sh) for _, s, sh in trellis_outputs(units[key])
+        )
+
+    def order(key: str, code: str) -> tuple:
+        m = _LAYER.search(key)
+        layer = int(m.group("idx")) if m else -1
+        rank = min(_reinvest_rank(p) for p in units[key])
+        score = float(sensitivity.get(str(layer), 0.0))
+        return (_TRELLIS_RATE[code], rank, -score, layer, key)
+
+    code_of = {}
+    for key, members in units.items():
+        mean = sum(_numel(s) * bits[p] for p, s in members.items()) / sum(
+            _numel(s) for s in members.values()
+        )
+        code_of[key] = max(
+            (c for c in TRELLIS_LADDER if _TRELLIS_RATE[c] <= mean + 1e-9),
+            key=lambda c: _TRELLIS_RATE[c],
+            default=TRELLIS_LADDER[0],
+        )
+
+    def fit(group: dict) -> int:
+        keys = sorted(group["units"])
+        slack = group["budget"] + group["transfer"]
+        slack -= sum(cost(k, code_of[k]) for k in keys)
+        while slack < 0:
+            lower = [k for k in keys if code_of[k] != TRELLIS_LADDER[0]]
+            if not lower:
+                break
+            k = max(lower, key=lambda k: order(k, code_of[k]))
+            down = TRELLIS_LADDER[TRELLIS_LADDER.index(code_of[k]) - 1]
+            slack += cost(k, code_of[k]) - cost(k, down)
+            code_of[k] = down
+        heap = [order(k, code_of[k]) for k in keys]
+        heapq.heapify(heap)
+        while heap:
+            entry = heapq.heappop(heap)
+            k = entry[-1]
+            if entry[0] != _TRELLIS_RATE[code_of[k]]:
+                continue
+            i = TRELLIS_LADDER.index(code_of[k])
+            if i + 1 == len(TRELLIS_LADDER):
+                continue
+            delta = cost(k, TRELLIS_LADDER[i + 1]) - cost(k, code_of[k])
+            if delta > slack:
+                continue
+            slack -= delta
+            code_of[k] = TRELLIS_LADDER[i + 1]
+            heapq.heappush(heap, order(k, code_of[k]))
+        return slack
+
+    weights = {
+        name: sum(_numel(s) for k in g["units"] for s in units[k].values())
+        for name, g in groups.items()
+    }
+    sink = max(weights, key=weights.get)
+    for g in groups.values():
+        g["transfer"] = 0
+    for name, g in groups.items():
+        if name != sink:
+            groups[sink]["transfer"] += fit(g)
+    if fit(groups[sink]) < 0:
+        raise ValueError(
+            "oQh trellis codes exceed the planned bytes at the lowest code"
+        )
+    for key, members in units.items():
+        for path in members:
+            tensors[path] = {"kind": "trellis", "code": code_of[key]}
+    report = {}
+    for name, g in groups.items():
+        spent = sum(cost(k, code_of[k]) for k in g["units"])
+        report[name] = {"budget": g["budget"], "bytes": spent, "units": len(g["units"])}
+    return {"tensors": tensors, "groups": report}

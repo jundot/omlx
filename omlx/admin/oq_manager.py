@@ -822,6 +822,9 @@ class OQManager:
             "oqh": "Writing oQh tensors...",
             "saving": "Saving quantized model...",
         }
+        if phase.startswith("oqh|"):
+            _, pct, eta = phase.split("|")
+            return f"Writing oQh tensors: {pct}% ({eta} remaining)"
         # Handle progress: "quantizing_eta|792|879|0:02"
         if phase.startswith("quantizing_eta|"):
             parts = phase.split("|")

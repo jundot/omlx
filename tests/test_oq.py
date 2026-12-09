@@ -3256,6 +3256,26 @@ class TestQuantizeChunked:
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )
+    def test_gram_collector_keeps_large_correlated_channels_positive(self):
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal((8192, 256)).astype(np.float32)
+        large = np.abs(rng.standard_normal(8192)).astype(np.float32) * 700 + 700
+        x[:, 0] = large
+        x[:, 1] = -0.97 * large + rng.standard_normal(8192).astype(np.float32)
+        module = nn.Module()
+        module.weight = mx.zeros((8, 256))
+        collector = _OQGramCollector()
+        collector.collect_dense("proj", module, mx.array(x).astype(mx.bfloat16))
+
+        rows = np.array(mx.array(x).astype(mx.bfloat16).astype(mx.float32))
+        rows = rows.astype(np.float64)
+        exact = np.linalg.eigvalsh(rows.T @ rows)[0]
+        got = np.linalg.eigvalsh(np.array(collector.grams["proj"]).astype(np.float64))
+        assert got[0] == pytest.approx(exact, rel=1e-3)
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
     def test_gram_collector_builds_per_expert_grams_in_chunks(self, monkeypatch):
         monkeypatch.setattr("omlx.oq._OQE_REFINE_EXPERT_BYTES", 3 * 20 * 16 * 4)
         module = nn.Module()

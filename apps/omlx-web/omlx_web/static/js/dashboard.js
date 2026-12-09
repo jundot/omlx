@@ -653,10 +653,10 @@
             oqDtype: 'bfloat16',
             oqSensitivityModelPath: '',
             oqPreserveMtp: false,
+            _oqMtpDefaultSource: '',
             oqPreserveNgram: false,
             oqMtpAssistantPath: '',
-            oqEnhanced: false,
-            oqHadamard: false,
+            oqPrecision: 'oqe',
             oqeReuseImatrixCache: true,
             oqeImatrixCachePath: '',
             oqeStrictImatrix: false,
@@ -8635,9 +8635,9 @@
                         ...this.oqOutputOptions(),
                         sensitivity_model_path: this.oqSensitivityModelPath,
                     };
-                    if (this.oqEnhanced) {
+                    if (this.oqPrecision !== 'oq') {
                         payload.enhanced = true;
-                        payload.hadamard = this.oqHadamardActive();
+                        payload.hadamard = this.oqPrecision === 'oqh';
                         payload.imatrix_reuse_cache = this.oqeReuseImatrixCache;
                         payload.imatrix_cache_path = this.oqeImatrixCachePath.trim();
                         payload.imatrix_strict = this.oqeStrictImatrix;
@@ -8806,7 +8806,7 @@
             },
 
             oqLevelLabel(level) {
-                return `oQ${level}${this.oqHadamardActive() ? 'h' : (this.oqEnhanced ? 'e' : '')}`;
+                return `oQ${level}${{oq: '', oqe: 'e', oqh: 'h'}[this.oqPrecision]}`;
             },
 
             oqSelectedModelSupportsOqh() {
@@ -8815,8 +8815,8 @@
                 return model.oqh_max_level == null || this.oqLevel < model.oqh_max_level;
             },
 
-            oqHadamardActive() {
-                return this.oqEnhanced && this.oqHadamard && this.oqSelectedModelSupportsOqh();
+            oqApplyPrecisionSupport() {
+                if (this.oqPrecision === 'oqh' && !this.oqSelectedModelSupportsOqh()) this.oqPrecision = 'oqe';
             },
 
             oqSelectedModelIsVLM() {
@@ -8827,6 +8827,12 @@
             oqSelectedModelHasMtp() {
                 const model = this.oqModels.find(m => m.path === this.oqSelectedModelPath);
                 return model?.has_mtp_heads || false;
+            },
+
+            oqApplyMtpDefault() {
+                if (this._oqMtpDefaultSource === this.oqSelectedModelPath) return;
+                this._oqMtpDefaultSource = this.oqSelectedModelPath;
+                this.oqPreserveMtp = this.oqSelectedModelHasMtp();
             },
 
             oqSelectedModelHasBundledDspark() {

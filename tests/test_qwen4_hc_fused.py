@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.trellis import codes
+from omlx.oqh.trellis import TrellisLinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
@@ -71,6 +73,20 @@ def _module(
             ).astype(dtype)
     mx.eval(module.parameters())
     return module
+
+
+def _trellis_linear(rng, n, k, isign=None, gain=1.0):
+    def bits(*shape):
+        return rng.integers(0, 2**32, shape, dtype=np.uint64).astype(np.uint32)
+
+    rot = min(k & -k, 4096)
+    tensors = {
+        "tq_words": bits(n, k * codes.SPEC["t6"]["W"] // 256),
+        "tq_rscale": (rng.uniform(0.8, 1.2, n) * gain / (60 * k**0.5)).astype(np.float32),
+        "tq_isign": bits(k // rot, rot // 32) if isign is None else isign,
+        "tq_osign": bits(n // 128, 4),
+    }
+    return TrellisLinear("p", {f"p.{a}": mx.array(v) for a, v in tensors.items()})
 
 
 def _reference_fp32(module, x):

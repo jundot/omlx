@@ -10,6 +10,7 @@ fused kernels (decode_layer.py, decode_moe.py), each of which documents its roun
 against the DeepSeek-V4.1-Flash-1017 reference.
 """
 
+import contextlib
 from functools import lru_cache
 
 import mlx.core as mx
@@ -27,6 +28,9 @@ from .kernels import (
     packed_index_scores_rows,
     packed_index_topk,
 )
+from ...oqh.modules import exact_rows
+from ...oqh.trellis import TrellisExperts, TrellisLinear
+from .activation import rope_activation
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
 
 
@@ -190,6 +194,67 @@ def woa(att, oq, c, tiles=False):
         output_shapes=[(rows,)], output_dtypes=[mx.float32])[0]
 
 
+def _trellis_ok(blk, c):
+    return (
+        all(isinstance(getattr(blk.attn, n), TrellisLinear) for n in ("wq_a", "wkv", "wq_b", "wo_b"))
+        and c.score_func == "sqrtsoftplus"
+        and blk.ffn.trellis_block() is not None
+    )
+
+
+def _trellis_q(att, qr, cos, sin, c):
+    r_n = qr.shape[0]
+    q = att.wq_b(qr).reshape(1, r_n, c.n_heads, c.head_dim)
+    return rope_activation(q, cos.reshape(r_n, -1), sin.reshape(r_n, -1)).reshape(r_n, -1)
+
+
+def _trellis_out(att, oq, c):
+    wq, ws = _woa_mxfp8(att)
+    rows = c.o_groups * c.o_lora_rank
+    step = DM.MMA_MIN_BATCH - 1
+    ys = [
+        DL.kernel("woa_bf16_nb")(
+            inputs=[part, wq, ws],
+            template=[("R", c.o_lora_rank), ("K", c.n_heads * c.head_dim // c.o_groups), ("G", c.o_groups), ("NB", part.shape[0])],
+            grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(part.shape[0], rows)], output_dtypes=[mx.bfloat16])[0]
+        for part in (oq[i : i + step] for i in range(0, oq.shape[0], step))
+    ]
+    return att.wo_b(ys[0] if len(ys) == 1 else mx.concatenate(ys))
+
+
+def _rows_exact(exact):
+    return exact_rows() if exact else contextlib.nullcontext()
+
+
+def _qa_kv_nb(att, x, xq, mma, exact):
+    if not isinstance(att.wq_a, TrellisLinear):
+        return gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma)
+    with _rows_exact(exact):
+        return att.wq_a(x), att.wkv(x)
+
+
+def _q_nb(att, qr, qrq, cos, sin, c, mma, exact):
+    if not isinstance(att.wq_b, TrellisLinear):
+        return wqb_rope_nb(att, qrq, cos, sin, c, mma)
+    with _rows_exact(exact):
+        return _trellis_q(att, qr, cos, sin, c)
+
+
+def _out_nb(att, oq, c, tiles, mma, exact):
+    if not isinstance(att.wo_b, TrellisLinear):
+        return gemv_fp8_nb(woa_nb(att, oq, c, tiles), att.wo_b, mma=mma)[0]
+    with _rows_exact(exact):
+        return _trellis_out(att, oq, c)
+
+
+def _ffn_nb(blk, x, c, tiles):
+    if isinstance(blk.ffn.experts, TrellisExperts):
+        idx, w = DM.route(blk.ffn, x, c)
+        return blk.ffn.trellis_block()(x, idx, w)
+    return DM.fused_decode_moe_nb(blk.ffn, x, c, mma=tiles)[0]
+
+
 def hc_post(f, h, post, comb, c):
     hc, dim = c.hc_mult, c.dim
     return DL.kernel("hc_post")(
@@ -340,6 +405,9 @@ def _rows(p, v):
     projection runs as qmm, which rounds the dequantized weights to the activation dtype)."""
     if v.shape[1] == 1:
         return p(v)
+    if isinstance(p, TrellisLinear):
+        with exact_rows():
+            return p(v)
     return mx.concatenate([p(v[:, j : j + 1]) for j in range(v.shape[1])], 1)
 
 
@@ -627,11 +695,20 @@ def attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c):
 def decode_attention(att, x, xq, cache, shared, start, c, tiles=False):
     """Attention.__call__ for one token. x: [dim] bf16 (attn_norm output), xq: act_quant(x)."""
     ratio = c.compress_ratios[att._layer]
-    qa, kv_in = gemv_fp8(xq, att.wq_a, att.wkv, tiles)
+    trellis = isinstance(att.wq_a, TrellisLinear)
+    if trellis:
+        qa, kv_in = att.wq_a(x), att.wkv(x)
+    else:
+        qa, kv_in = gemv_fp8(xq, att.wq_a, att.wkv, tiles)
     cos, sin = _cos_sin(c, bool(ratio), start)
     qr, qrq, packed = attn_mid(att, qa, kv_in, cos, sin, c)
-    q = wqb_rope(att, qrq, cos, sin, c, tiles)
+    if trellis:
+        q = _trellis_q(att, qr[None], cos, sin, c).reshape(-1)
+    else:
+        q = wqb_rope(att, qrq, cos, sin, c, tiles)
     oq = attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c)
+    if trellis:
+        return _trellis_out(att, oq[None], c).reshape(-1)
     yq = woa(att, oq, c, tiles)
     return gemv_fp8(yq, att.wo_b, tiles=tiles)[0]
 
@@ -911,10 +988,11 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     # Below MMA_MIN_BATCH, MXFP8 projections take matrix tiles only where requests verify
     # together (their shared verify runs on tiles); the rows kernels are faster there.
     mx_tiles = DM.use_mma(b_n) or (together and getattr(blk, "_omlx_verify_exact", False))
-    qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mx_tiles)
+    exact = getattr(blk, "_omlx_verify_exact", False)
+    qa, kv_in = _qa_kv_nb(att, x, xq, mx_tiles, exact)
     cos, sin = _cos_sin_nb(c, bool(ratio), starts)
     qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
-    q = wqb_rope_nb(att, qrq, cos, sin, c, mx_tiles)
+    q = _q_nb(att, qr, qrq, cos, sin, c, mx_tiles, exact)
     oq = batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, c)
     if oq is None:   # a request still filling its window: per-request attention
         xs, qrs, qs, ps = mx.split(x, b_n), mx.split(qr, b_n), mx.split(q, b_n), mx.split(packed, b_n)
@@ -922,11 +1000,10 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
         oq = mx.concatenate([attention_core(att, xs[r].reshape(-1), qrs[r].reshape(-1), qs[r].reshape(-1), ps[r].reshape(-1),
                                             caches[r], shareds[r], starts[r], cs[r].reshape(-1), ss[r].reshape(-1), c)[None]
                              for r in range(b_n)])
-    yq = woa_nb(att, oq, c, tiles)
-    a = blk.sum_ranks(gemv_fp8_nb(yq, att.wo_b, mma=mx_tiles)[0])
+    a = blk.sum_ranks(_out_nb(att, oq, c, tiles, mx_tiles, exact))
     coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
-    f = blk.sum_ranks(DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=tiles)[0])
+    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, 1, hc, dim), fp.reshape(b_n, 1, hc)
 
@@ -1030,11 +1107,11 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     # One request keeps one-token decode's MXFP8 row kernels; several requests run on matrix
     # tiles, as their batched decode does.
     mx_tiles = tiles and b_n > 1
-    qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mx_tiles)
+    qa, kv_in = _qa_kv_nb(att, x, xq, mx_tiles, True)
     positions = [s + j for s in starts for j in range(r_n)]
     cos, sin = _cos_sin_nb(c, bool(ratio), positions)
     qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
-    q = wqb_rope_nb(att, qrq, cos, sin, c, mx_tiles)
+    q = _q_nb(att, qr, qrq, cos, sin, c, mx_tiles, True)
     if b_n == 1:
         oq = _verify_attention(att, x, qr, q, packed, cos, sin, caches[0], shareds[0], starts[0], c)
     else:
@@ -1078,11 +1155,10 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
                     )
                     for p, sl in zip(prepared, rows)
                 ], 0)
-    yq = woa_nb(att, oq, c, tiles)
-    a = blk.sum_ranks(gemv_fp8_nb(yq, att.wo_b, mma=mx_tiles)[0])
+    a = blk.sum_ranks(_out_nb(att, oq, c, tiles, mx_tiles, True))
     coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
-    f = blk.sum_ranks(DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=tiles)[0])
+    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 
@@ -1101,8 +1177,13 @@ def supported(blk, c):
             and c.dim % 1024 == 0
             and c.head_dim % 256 == 0   # split_attention's layout (V4.1: 512)
             and c.n_heads % 8 == 0
-            and all(_fused_projection(getattr(att, n)) for n in ("wq_a", "wkv", "wq_b", "wo_b"))
-            and DM.supported(blk.ffn, _empty((1, 1, c.dim), mx.bfloat16), c)
+            and (
+                (
+                    all(_fused_projection(getattr(att, n)) for n in ("wq_a", "wkv", "wq_b", "wo_b"))
+                    and DM.supported(blk.ffn, _empty((1, 1, c.dim), mx.bfloat16), c)
+                )
+                or _trellis_ok(blk, c)
+            )
             and _woa_mxfp8(att) is not None
         )
         object.__setattr__(blk, "_fused_decode_ok", ok)
@@ -1119,8 +1200,8 @@ def decode_block(blk, h, pre, cache, shared, start, c):
     a = blk.sum_ranks(decode_attention(blk.attn, x, xq, cache, shared, start, c, tiles))
     coef_f, x2, _, h2 = mix(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:hc], coef_f[hc:2 * hc], coef_f[2 * hc:]
-    if tiles:
-        f = DM.fused_decode_moe_nb(blk.ffn, x2.reshape(1, -1), c, mma=True)[0].reshape(-1)
+    if tiles or isinstance(blk.ffn.experts, TrellisExperts):
+        f = _ffn_nb(blk, x2.reshape(1, -1), c, True).reshape(-1)
     else:
         f = DM.fused_decode_moe(blk.ffn, x2.reshape(1, 1, -1), c)[0].reshape(-1)
     f = blk.sum_ranks(f)

@@ -164,13 +164,14 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
         return queries.at(-1);
     }
 
-    await refreshed();
+    assert.equal((await refreshed()).preserve_mtp, 'true');
     const mtpClick = html.match(/@click="([^"\n]*oqPreserveMtp = !oqPreserveMtp)"/)[1];
     vm.runInNewContext(`with (app) { ${mtpClick} }`, {app});
-    assert.equal((await refreshed()).preserve_mtp, 'true');
-    app.oqPreserveMtp = false;
+    assert.equal((await refreshed()).preserve_mtp, 'false');
     app.oqDtype = 'float16';
-    assert.equal((await refreshed()).dtype, 'float16');
+    const query = await refreshed();
+    assert.equal(query.dtype, 'float16');
+    assert.equal(query.preserve_mtp, 'false');
     app.oqTextOnly = true;
     assert.equal((await refreshed()).text_only, 'true');
     app.oqMtpAssistantPath = 'incompatible';
@@ -180,5 +181,40 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     app.oqMtpAssistantPath = 'donor';
     assert.equal((await refreshed()).mtp_assistant_model_path, 'donor');
     assert.equal(app.oqEstimateError, '');
-    console.log('PASS: every oQ output option refreshes the size estimate');
+    app.oqModels = [...app.oqModels, {path: 'plain', model_type: 'llama'}];
+    app.oqSelectedModelPath = 'plain';
+    await refreshed();
+    assert.equal(app.oqPreserveMtp, false);
+    app.oqSelectedModelPath = 'source';
+    assert.equal((await refreshed()).preserve_mtp, 'true');
+    console.log('PASS: every oQ output option refreshes the size estimate, and Preserve MTP follows the source');
+})().catch(error => {console.error(error); process.exitCode = 1});
+
+(async () => {
+    const oqContext = {localStorage: {getItem: () => null}, window: {t: k => k}, console};
+    vm.createContext(oqContext);
+    vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js'), 'utf8'), oqContext);
+    const app = oqContext.dashboard();
+    app.oqModels = [{path: 'qwen', oqh_supported: true}, {path: 'llama'}];
+    const payloads = [];
+    oqContext.fetch = async (_url, init) => {
+        payloads.push(JSON.parse(init.body));
+        return {ok: false, json: async () => ({detail: 'stop'})};
+    };
+    app.oqSelectedModelPath = 'qwen';
+    for (const precision of ['oq', 'oqe', 'oqh']) {
+        app.oqPrecision = precision;
+        await app.startOQQuantization();
+    }
+    assert.deepEqual(payloads.map(p => [p.enhanced, p.hadamard]),
+                     [[undefined, undefined], [true, false], [true, true]]);
+    const html = fs.readFileSync(path.join(root,
+        'omlx_web/templates/dashboard/_models.html'), 'utf8');
+    const effect = html.match(/x-model="oqPrecision" x-effect="([^"\n]+)"/)[1];
+    vm.runInNewContext(`with (app) { ${effect} }`, {app});
+    assert.equal(app.oqPrecision, 'oqh');
+    app.oqSelectedModelPath = 'llama';
+    vm.runInNewContext(`with (app) { ${effect} }`, {app});
+    assert.equal(app.oqPrecision, 'oqe');
+    console.log('PASS: the oQ precision sets enhanced and hadamard, and oQh falls back to oQe');
 })().catch(error => {console.error(error); process.exitCode = 1});
