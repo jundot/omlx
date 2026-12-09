@@ -1230,13 +1230,35 @@ def qwen4_batch_decode_step_fused(
     )
 
 
-def _qwen4_verify_step_kernel(states: bool):
-    kernel = _QWEN4_VERIFY_STEP_KERNELS.get(states)
+_QWEN4_VERIFY_PARTS_READS = (
+    ("proj[(src - 3) * P + channel]", "qkv[(src - 3) * uint(C) + channel]"),
+    ("proj[t * P + channel]", "qkv[t * uint(C) + channel]"),
+    ("proj[t * P + b_off + head]", "ba[t * 2 * uint(HV) + head]"),
+    ("proj[t * P + a_off + head]", "ba[t * 2 * uint(HV) + uint(HV) + head]"),
+    ("t * P + z_off + hv * uint(DV)", "(t * uint(HV) + hv) * uint(DV)"),
+    ("proj[z_base + i]", "zin[z_base + i]"),
+)
+
+
+def _qwen4_verify_step_source(states: bool, parts: bool) -> str:
+    source = _QWEN4_VERIFY_STEP_SOURCE.replace(
+        "__STATES__", _QWEN4_VERIFY_STATES_WRITE if states else ""
+    )
+    if parts:
+        for old, new in _QWEN4_VERIFY_PARTS_READS:
+            source = source.replace(old, new)
+    return source
+
+
+def _qwen4_verify_step_kernel(states: bool, parts: bool):
+    kernel = _QWEN4_VERIFY_STEP_KERNELS.get((states, parts))
     if kernel is None:
-        kernel = _QWEN4_VERIFY_STEP_KERNELS[states] = mx.fast.metal_kernel(
-            name="omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
-            input_names=[
-                "proj",
+        kernel = _QWEN4_VERIFY_STEP_KERNELS[(states, parts)] = mx.fast.metal_kernel(
+            name="omlx_qwen4_gdn_verify_step"
+            + ("_parts" if parts else "")
+            + ("_states" if states else ""),
+            input_names=(["qkv", "zin", "ba"] if parts else ["proj"])
+            + [
                 "conv_state",
                 "conv_w",
                 "q_scale",
@@ -1250,19 +1272,19 @@ def _qwen4_verify_step_kernel(states: bool):
             + (["states"] if states else [])
             + ["out"],
             header=_QWEN4_DECODE_HEADER,
-            source=_QWEN4_VERIFY_STEP_SOURCE.replace(
-                "__STATES__", _QWEN4_VERIFY_STATES_WRITE if states else ""
-            ),
+            source=_qwen4_verify_step_source(states, parts),
         )
     return kernel
 
 
 @functools.cache
-def _qwen4_verify_step_launch(steps, dtype, state_dtype, c_dim, hk, hv, dk, dv, history=True):
+def _qwen4_verify_step_launch(
+    steps, dtype, state_dtype, c_dim, hk, hv, dk, dv, history=True, parts=False
+):
     """Launch parameters of ``qwen4_verify_step_fused`` for one block shape."""
     history = history and steps > 1
     rows = dv // 8
-    return _qwen4_verify_step_kernel(history), {
+    return _qwen4_verify_step_kernel(history, parts), {
         "template": [
             ("T", dtype),
             ("HK", hk),
@@ -1287,22 +1309,25 @@ def qwen4_verify_step_fused(
     proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps, hk, hv, dk, dv,
     history=True,
 ):
-    """``S = proj.shape[1]`` decode steps from (conv_state, state) in one launch
-    (B = 1, dk = dv = 128, a 4-tap convolution: conv_state [1, 3, C]).
+    """``S`` decode steps from (conv_state, state) in one launch (B = 1,
+    dk = dv = 128, a 4-tap convolution: conv_state [1, 3, C]).
 
-    Row t of ``proj`` is the stacked in-projection [qkv | z | b | a] of step t.
+    Row t of ``proj`` [1, S, ...] is the stacked in-projection [qkv | z | b | a]
+    of step t, or ``proj`` is the tuple of its parts (qkv, z, [b | a]).
     Returns (next conv state, rollback window [1, 3 + S, C] = [conv_state; qkv
     rows], the states after steps 0..S-2 [1, S-1, hv, dv, dk] or None at S = 1
     or without ``history``, the state after step S-1, gated output [1, S,
     hv*dv]); step t's values are bit-identical to the (t+1)-th of S chained
     ``qwen4_decode_step_fused`` calls.
     """
-    steps = proj.shape[1]
+    parts = proj if isinstance(proj, tuple) else (proj,)
+    rows = parts[0]
     kernel, launch = _qwen4_verify_step_launch(
-        steps, proj.dtype, state.dtype, conv_state.shape[-1], hk, hv, dk, dv, history
+        rows.shape[1], rows.dtype, state.dtype, conv_state.shape[-1], hk, hv, dk, dv,
+        history, len(parts) > 1,
     )
     outputs = kernel(
-        inputs=[proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
+        inputs=[*parts, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
         **launch,
     )
     if len(outputs) == 5:
@@ -1704,6 +1729,22 @@ def _stacked_projections(projections, x):
     return mx.concatenate([linear(x) for linear in projections], axis=-1)
 
 
+def _gate_rows(gates, dtype):
+    fused = _one_row_fused_projections(gates, dtype)
+    launch = None
+    if fused is not None:
+        weights, scales, biases, _, group_size, bits, mode = fused
+        tile = _qwen4_verify_in_tile_8bit if bits == 8 else _qwen4_verify_in_tile
+        launch = rows_qmv(
+            weights, scales, biases, bits, group_size, mode, dtype, tile, unrolled=True
+        )
+    return launch or functools.partial(_stacked_projections, gates)
+
+
+def _trellis_in_parts(qkv, z, gates, x):
+    return qkv(x), z(x), gates(x)
+
+
 def _build_qwen4_verify_plan(module):
     if not _qwen4_decode_static_check(module):
         return None
@@ -1723,7 +1764,9 @@ def _build_qwen4_verify_plan(module):
     out = module.out_proj
     fused = _one_row_fused_projections(projections, dtype)
     if isinstance(module.in_proj_qkv, TrellisLinear):
-        in_rows = functools.partial(_stacked_projections, projections)
+        in_rows = functools.partial(
+            _trellis_in_parts, *projections[:2], _gate_rows(projections[2:], dtype)
+        )
         out_rows = out
     elif fused is None:
         dense_fused = _one_row_fused_dense_projections(projections, dtype)
@@ -1816,7 +1859,7 @@ def _qwen4_verify(plan, inputs, cache):
         dv,
     ) = plan
     proj = in_rows(inputs)
-    steps = proj.shape[1]
+    steps = inputs.shape[1]
     conv_start, start = cache[0], cache[1]
     deferred = (
         _QWEN4_VERIFY_DEFERRED_STATES
@@ -1851,8 +1894,13 @@ def _qwen4_state_after(
     the fused step on those rows, whose last state is the block's state
     after row ``keep - 1`` bit for bit (row t's arithmetic does not depend
     on the block length)."""
+    rows = (
+        tuple(part[:, :keep] for part in proj)
+        if isinstance(proj, tuple)
+        else proj[:, :keep]
+    )
     return qwen4_verify_step_fused(
-        proj[:, :keep], conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w,
+        rows, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w,
         eps, hk, hv, dk, dv, False,
     )[3]
 
@@ -1888,7 +1936,10 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
     verify = _qwen4_verify_plan(module) if rows <= _QWEN4_BATCH_ROW_EXACT_ROWS else None
     if verify is not None:
         c_dim = 2 * hk * dk + hv * dv
-        proj = verify[0](inputs.reshape(1, rows, -1)).reshape(rows, 1, -1)
+        proj = verify[0](inputs.reshape(1, rows, -1))
+        if isinstance(proj, tuple):
+            proj = mx.concatenate(proj, axis=-1)
+        proj = proj.reshape(rows, 1, -1)
         split = [c_dim, c_dim + hv * dv, c_dim + hv * dv + hv]
         mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     elif fused is not None:

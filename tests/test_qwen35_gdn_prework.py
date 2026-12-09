@@ -1426,8 +1426,9 @@ def qwen4_verify(monkeypatch):
     step = prework_mod.qwen4_verify_step_fused
 
     def counted(*args, **kwargs):
-        launches.append(args[0].shape[1])
-        return step(*args, **kwargs)
+        result = step(*args, **kwargs)
+        launches.append(result[4].shape[1])
+        return result
 
     monkeypatch.setattr(prework_mod, "qwen4_verify_step_fused", counted)
     yield launches
@@ -1614,6 +1615,7 @@ def test_qwen4_fused_verify_rows_equal_serial_decode_steps(
         (mx.float16, ((8, 64),) * 4, 2),
         (mx.float16, ((6, 64),) * 4, 3),
         (mx.bfloat16, None, 3),
+        (mx.bfloat16, "trellis", 2),
     ],
 )
 @pytest.mark.parametrize("hidden, value_heads", [(2560, HV), (2048, 32)])
