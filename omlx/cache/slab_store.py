@@ -41,7 +41,7 @@ try:
 
     HAS_MLX = True
 except ImportError:
-    mx = None  # type: ignore[assignment]
+    mx = None
     HAS_MLX = False
 
 logger = logging.getLogger(__name__)

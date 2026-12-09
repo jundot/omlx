@@ -1880,7 +1880,7 @@ class PagedSSDCacheManager(CacheManager):
         gdn_ssd_split_enabled: bool = False,
         gdn_sidecar_state_dtype: str = "fp32",
         auto_size: bool = False,
-        storage_backend: str | None = None,
+        storage_backend: str = "safetensors",
     ):
         """
         Initialize the SSD cache manager.
@@ -1934,16 +1934,13 @@ class PagedSSDCacheManager(CacheManager):
                 payload layout and enable the durable-sidecar profile. The
                 file/index API itself remains available only in SSD-backed
                 mode; split blocks use format version 5.
+            storage_backend: SSD block storage layout ("safetensors" or "slab").
+                Defaults to "safetensors".
         """
         self._cache_dir = cache_dir
         self._auto_size = auto_size
         self._max_size = max_size_bytes
-        raw_backend = (
-            storage_backend
-            if storage_backend is not None
-            else os.environ.get("OMLX_SSD_CACHE_BACKEND", "safetensors")
-        )
-        self._storage_backend = str(raw_backend or "safetensors").strip().lower()
+        self._storage_backend = storage_backend.strip().lower()
         if self._storage_backend not in {"safetensors", "slab"}:
             raise ValueError(
                 f"storage_backend must be 'safetensors' or 'slab', got {self._storage_backend!r}"
