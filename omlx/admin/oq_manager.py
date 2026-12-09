@@ -28,6 +28,7 @@ except ImportError:
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
 from ..model_settings import is_qwen4_exp_model_type
+from ..oqh import format as oqh_format
 
 logger = logging.getLogger(__name__)
 
@@ -455,7 +456,9 @@ class OQManager:
             output_name += "-mtp"
         output_path = self._output_dir / output_name
 
-        if output_path.exists():
+        if output_path.exists() and not (
+            hadamard and oqh_format.is_unfinished_build(output_path)
+        ):
             raise ValueError(
                 f"Output directory already exists: {output_path}. "
                 "Delete it first via the Manager tab."

@@ -119,6 +119,14 @@ def checkpoint_version(model_path) -> int | None:
     return int(block.get("version", 0)) if isinstance(block, dict) else 0
 
 
+def is_unfinished_build(output) -> bool:
+    """Whether output holds an oQ build that stopped before writing its config."""
+    output = Path(output)
+    return not (output / "config.json").exists() and any(
+        output.glob("model-*-of-PLACEHOLDER.safetensors")
+    )
+
+
 def is_oqh_checkpoint(model_path) -> bool:
     try:
         config = json.loads((Path(model_path) / "config.json").read_text())

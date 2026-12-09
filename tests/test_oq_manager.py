@@ -695,6 +695,27 @@ async def test_start_rejects_output_dir_of_active_task(fp_model_dir, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_start_continues_an_unfinished_oqh_output(fp_model_dir, monkeypatch):
+    manager = OQManager(model_dirs=[str(fp_model_dir)])
+
+    async def _noop_run(task_id):
+        return None
+
+    monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+    source = str(fp_model_dir / "Llama-3B")
+    out = fp_model_dir / "Llama-3B-oQ4h"
+    out.mkdir()
+    (out / "model-00001-of-PLACEHOLDER.safetensors").write_bytes(b"")
+
+    task = await manager.start_quantization(source, 4, hadamard=True)
+    await manager._active_tasks[task.task_id]
+    assert task.output_path == str(out)
+    (out / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="already exists"):
+        await manager.start_quantization(source, 4, hadamard=True)
+
+
+@pytest.mark.asyncio
 async def test_start_route_passes_trust_remote_code_and_search_helpers(
     fp_model_dir, tmp_path, monkeypatch
 ):

@@ -7514,8 +7514,11 @@ def quantize_oq_streaming(
 
     source = Path(model_path)
     output = Path(output_path)
-    if output.exists():
+    resume = hadamard and oqh_format.is_unfinished_build(output)
+    if output.exists() and not resume:
         raise ValueError(f"Output directory already exists: {output_path}")
+    for leftover in output.glob(".refine-*"):
+        leftover.unlink()
 
     _progress_last_log = {"time": 0.0, "pct": -100.0, "detail": ""}
 
@@ -7556,6 +7559,8 @@ def quantize_oq_streaming(
         raise ValueError(
             f"oQh does not support model_type {config.get('model_type')!r}"
         )
+    if resume and normalized_model_type in ("deepseek_v41", "ernie5_5_moe"):
+        raise ValueError(f"Output directory already exists: {output_path}")
     oqh_cap = hadamard and oqh_targets.scheme_for(config).max_level
     if oqh_cap and oq_level >= oqh_cap:
         raise ValueError(
@@ -8479,6 +8484,7 @@ def quantize_oq_streaming(
                 trust_remote_code=trust_remote_code,
                 progress_callback=cb,
                 search=search,
+                resume=resume,
             )
         out_shard_idx = oqh_report.pop("shards")
 
@@ -12776,6 +12782,7 @@ def _write_oqh_output(
     trust_remote_code: bool,
     progress_callback,
     search,
+    resume,
 ) -> dict:
     """The oQh tensors of a build, from the original weights and their input Grams.
 
@@ -12809,6 +12816,7 @@ def _write_oqh_output(
         shard_index,
         encoded,
         search,
+        resume,
     )
     stats = {
         "tensors": 0,

@@ -11,6 +11,7 @@ get the usual oQe code refinement.
 from __future__ import annotations
 
 import functools
+import json
 import math
 
 import mlx.core as mx
@@ -21,6 +22,20 @@ from . import quantize, targets
 
 _MIN_TILES = 16384
 _RANGE_FLOAT32_BYTES = 8 << 30
+_PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
+
+
+def _complete_header(path) -> dict | None:
+    with open(path, "rb") as f:
+        size = int.from_bytes(f.read(8), "little")
+        try:
+            header = json.loads(f.read(size))
+        except ValueError:
+            return None
+    ends = [v["data_offsets"][1] for k, v in header.items() if k != "__metadata__"]
+    if 8 + size + max(ends, default=0) != path.stat().st_size:
+        return None
+    return header
 
 
 def _float_weight(module) -> mx.array:
@@ -53,6 +68,7 @@ class OqhWriter:
         shard_index,
         progress,
         search=None,
+        resume=False,
     ):
         self.refine = refine
         self.scheme = scheme
@@ -68,6 +84,56 @@ class OqhWriter:
         self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}
+        if resume:
+            self._reuse_finished()
+
+    def _units(self) -> dict[str, list[str]]:
+        units: dict[str, list[str]] = {}
+        for key in self.specs:
+            routed = targets.expert_projection(key)
+            base, proj = key.rsplit(".", 1)
+            if routed is not None:
+                fused = "down_proj" if routed[1] == "down" else "gate_up_proj"
+                path = f"{routed[0]}.{fused}"
+            elif base.endswith(".shared_expert") and proj != "down_proj":
+                path = f"{base}.gate_up_proj"
+            else:
+                path = key
+            units.setdefault(path, []).append(key)
+        return units
+
+    def _reuse_finished(self) -> None:
+        units = self._units()
+        first = self.shard_index
+        for shard in sorted(self.output.glob("model-*-of-PLACEHOLDER.safetensors")):
+            index = int(shard.name.split("-")[1])
+            if index <= first:
+                continue
+            header = _complete_header(shard) or {}
+            finished = [
+                (path, members)
+                for path, members in units.items()
+                if all(f"{path}.{part}" in header for part in _PARTS)
+            ]
+            if not finished:
+                shard.unlink()
+                continue
+            self.shard_index = max(self.shard_index, index)
+            for path, members in finished:
+                code = self.specs[members[0]]["code"]
+                words = header[f"{path}.tq_words"]["shape"]
+                signs = header[f"{path}.tq_isign"]["shape"]
+                sets = words[0] if len(signs) == 3 else 1
+                if words[-1] != targets._TRELLIS_RATE[code] * math.prod(signs) // sets:
+                    raise RuntimeError(
+                        f"oQh resume: {path} in {shard.name} is not {code}; "
+                        f"the plan changed, remove {self.output} and build again"
+                    )
+                for part in _PARTS:
+                    self.weight_map[f"{path}.{part}"] = shard.name
+                self.entries[path] = {"code": code}
+                self.done.update(members)
+        self.total_tiles -= sum(math.prod(self.shapes[k]) // 256 for k in self.done)
 
     def _emit(self, path, code, experts, shared_isign, total, first, tensors):
         parts = self._parts.setdefault(path, {})
@@ -193,6 +259,10 @@ class OqhWriter:
                 (name, module)
             )
         for owner, items in owners.items():
+            items = [(n, m) for n, m in items if n not in self.done]
+            if not items:
+                collector.switch_rows.pop(owner, None)
+                continue
             if owner in collector.grams:
                 self._dense(collector.grams[owner], items)
             elif owner in collector.switch_rows:

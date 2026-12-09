@@ -1906,6 +1906,77 @@ def test_oqh_build_serves_each_family(
     assert text._verify_stack.graphs
 
 
+class _Interrupted(Exception):
+    pass
+
+
+def _shard_tensors(out):
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    loaded = {f: mx.load(str(out / f)) for f in set(index["weight_map"].values())}
+    return {k: loaded[f][k] for k, f in index["weight_map"].items()}
+
+
+def test_oqh_build_resumes_from_its_finished_shards(tmp_path, monkeypatch):
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", mlx_lm_mtp.is_mtp_active())
+    source, tokens = _FAMILIES["qwen4_exp"]["build"](tmp_path)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "_MAX_SHARD_BYTES", 1)
+    monkeypatch.setattr(writer, "_MIN_TILES", 1)
+
+    def build(out):
+        oq.quantize_oq_streaming(
+            str(source),
+            str(out),
+            3,
+            hadamard=True,
+            stream_calibration=False,
+            imatrix_num_samples=int(tokens.shape[0]),
+            imatrix_seq_length=int(tokens.shape[1]),
+            sensitivity_map_override={0: 1, 1: 1},
+        )
+
+    build(tmp_path / "full")
+    flush = writer.OqhWriter._flush_oqh
+
+    def flush_once(self):
+        flush(self)
+        raise _Interrupted
+
+    out = tmp_path / "resumed"
+    monkeypatch.setattr(writer.OqhWriter, "_flush_oqh", flush_once)
+    with pytest.raises(_Interrupted):
+        build(out)
+    kept = {
+        k.rsplit(".", 1)[0]
+        for f in out.glob("model-*-of-PLACEHOLDER.safetensors")
+        for k in mx.load(str(f))
+        if k.endswith(".tq_words")
+    }
+    assert kept
+    monkeypatch.setattr(writer.OqhWriter, "_flush_oqh", flush)
+    start = writer.OqhWriter._start
+    encoded = []
+
+    def record(self, path, *args, **kw):
+        encoded.append(path)
+        return start(self, path, *args, **kw)
+
+    monkeypatch.setattr(writer.OqhWriter, "_start", record)
+    build(out)
+    assert encoded and not kept & set(encoded)
+    full, resumed = _shard_tensors(tmp_path / "full"), _shard_tensors(out)
+    assert full.keys() == resumed.keys()
+    assert all(mx.array_equal(full[k], resumed[k]).item() for k in full)
+    configs = [
+        json.loads((d / "config.json").read_text()) for d in (tmp_path / "full", out)
+    ]
+    assert configs[0][fmt.CONFIG_KEY] == configs[1][fmt.CONFIG_KEY]
+    with pytest.raises(ValueError, match="already exists"):
+        build(out)
+
+
 def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     source, _ = write_checkpoint(
         tmp_path,
