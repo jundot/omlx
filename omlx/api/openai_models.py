@@ -419,16 +419,10 @@ class ChatCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def normalize_top_level_enable_thinking(self) -> "ChatCompletionRequest":
-        """Preserve the alias and reject contradictory request controls."""
+        """Top-level enable_thinking overrides chat_template_kwargs."""
         if self.enable_thinking is None:
             return self
         template_kwargs = dict(self.chat_template_kwargs or {})
-        if "enable_thinking" in template_kwargs and (
-            template_kwargs["enable_thinking"] is not self.enable_thinking
-        ):
-            raise ValueError(
-                "enable_thinking conflicts with chat_template_kwargs.enable_thinking"
-            )
         template_kwargs["enable_thinking"] = self.enable_thinking
         self.chat_template_kwargs = template_kwargs
         return self
