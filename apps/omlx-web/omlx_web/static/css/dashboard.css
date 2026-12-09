@@ -132,7 +132,11 @@
     [data-theme="dark"] button.bg-black span.bg-white {
         background-color: rgb(var(--palette-white));
     }
-    /* Toggle OFF state */
+    /* Toggle OFF state: the track follows the border role, so a custom theme
+       keeps it visible now that bg-neutral-200 tracks bg-tertiary. */
+    button[role="switch"][aria-checked="false"] {
+        background-color: var(--border-normal);
+    }
     [data-theme="dark"] button[role="switch"].bg-neutral-200:not(:focus) {
         box-shadow: inset 0 0 0 1px rgb(var(--palette-zinc-500));
     }

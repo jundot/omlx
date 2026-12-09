@@ -3125,6 +3125,7 @@ class TestUISettings:
             "language": "ko",
             "dashboard_layout": layout,
             "custom_theme": None,
+            "theme_pack": None,
         }
 
     def test_from_dict_legacy_without_layout(self):
@@ -3192,6 +3193,64 @@ class TestCustomThemeRoute:
 
         with pytest.raises(ValidationError):
             CustomThemeRequest.model_validate({"light": colors})
+
+
+class TestThemePackRoute:
+    """/api/global-settings validates and persists ui_theme_pack."""
+
+    def _post(self, gs, monkeypatch, body):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        request = admin_routes.GlobalSettingsRequest.model_validate(body)
+        return asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+
+    def test_post_persists_and_null_restores(self, tmp_path, monkeypatch):
+        from omlx.admin import routes as admin_routes
+
+        (tmp_path / "themes" / "midnight").mkdir(parents=True)
+        (tmp_path / "themes" / "midnight" / "theme.css").write_text("body{}")
+        gs = GlobalSettings(base_path=tmp_path)
+        result = self._post(gs, monkeypatch, {"ui_theme_pack": "midnight"})
+        assert "ui_theme_pack" in result["runtime_applied"]
+        assert GlobalSettings.load(base_path=tmp_path).ui.theme_pack == "midnight"
+        assert admin_routes.configured_theme_pack_dir() == tmp_path / "themes" / "midnight"
+
+        self._post(gs, monkeypatch, {"ui_theme_pack": None})
+        assert gs.ui.theme_pack is None
+        assert admin_routes.configured_theme_pack_dir() is None
+
+    @pytest.mark.parametrize("name", ["../escape", "has space", "-leading", "x" * 65])
+    def test_rejects_unsafe_names(self, tmp_path, monkeypatch, name):
+        from fastapi import HTTPException
+
+        gs = GlobalSettings(base_path=tmp_path)
+        with pytest.raises(HTTPException) as excinfo:
+            self._post(gs, monkeypatch, {"ui_theme_pack": name})
+        assert excinfo.value.status_code == 400
+
+    def test_rejects_missing_pack(self, tmp_path, monkeypatch):
+        from fastapi import HTTPException
+
+        gs = GlobalSettings(base_path=tmp_path)
+        with pytest.raises(HTTPException) as excinfo:
+            self._post(gs, monkeypatch, {"ui_theme_pack": "nope"})
+        assert excinfo.value.status_code == 400
+
+    def test_get_exposes_pack(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.ui.theme_pack = "midnight"
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        result = asyncio.run(admin_routes.get_global_settings(is_admin=True))
+        assert result["ui"]["theme_pack"] == "midnight"
 
 
 class TestDashboardLayoutRoute:

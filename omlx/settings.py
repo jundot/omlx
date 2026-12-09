@@ -907,6 +907,8 @@ class UISettings:
     # Web UI color token overrides, {"light": {token: hex}, "dark": {...}}.
     # None means the stock colors.
     custom_theme: dict[str, dict[str, str]] | None = None
+    # Theme pack name under {base_path}/themes/. None means stock styling.
+    theme_pack: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -914,6 +916,7 @@ class UISettings:
             "language": self.language,
             "dashboard_layout": self.dashboard_layout,
             "custom_theme": self.custom_theme,
+            "theme_pack": self.theme_pack,
         }
 
     @classmethod
@@ -921,10 +924,12 @@ class UISettings:
         """Create from dictionary."""
         layout = data.get("dashboard_layout")
         theme = data.get("custom_theme")
+        pack = data.get("theme_pack")
         return cls(
             language=data.get("language", "en"),
             dashboard_layout=layout if isinstance(layout, dict) else None,
             custom_theme=theme if isinstance(theme, dict) else None,
+            theme_pack=pack if isinstance(pack, str) else None,
         )
 
 

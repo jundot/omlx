@@ -1,5 +1,6 @@
 <!DOCTYPE html>
-<html lang="{{ current_lang }}">
+{% set theme_pack_folder = theme_pack() %}
+<html lang="{{ current_lang }}"{% if theme_pack_folder %} data-theme-pack="{{ theme_pack_folder.name }}"{% endif %}>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -30,6 +31,11 @@
     <link rel="stylesheet" href="{{ static('css/tailwind.css') }}">
     <!-- Status roles, on every page after the utilities they replace -->
     <link rel="stylesheet" href="{{ static('css/status.css') }}">
+
+    <!-- Theme pack: decked styling layered over the color tokens -->
+    {% if theme_pack_folder %}
+    <link rel="stylesheet" href="/admin/theme/theme.css?v={{ theme_pack_version() }}">
+    {% endif %}
 
     <!-- Alpine.js -->
     <script defer src="/admin/static/js/alpine.min.js"></script>

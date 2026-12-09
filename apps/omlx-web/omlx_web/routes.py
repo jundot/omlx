@@ -7,6 +7,7 @@ module does not import omlx.
 """
 
 import json
+import mimetypes
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,9 @@ class WebUIHost:
     main_api_key: Callable[[], str | None]
     # Saved color token overrides, painted with the first frame of every page.
     custom_theme: Callable[[], dict | None] = lambda: None
+    # Folder of the selected theme pack; its theme.css and assets are served
+    # from /admin/theme/ and linked from every page.
+    theme_pack_dir: Callable[[], Path | None] = lambda: None
 
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -55,6 +59,8 @@ except Exception:
     pass
 templates.env.globals["t"] = lambda key: _en_locale.get(key, key)
 templates.env.globals["custom_theme"] = lambda: None
+templates.env.globals["theme_pack"] = lambda: None
+templates.env.globals["theme_pack_version"] = lambda: ""
 templates.env.globals["locale_json"] = json.dumps(_en_locale, ensure_ascii=False)
 templates.env.globals["current_lang"] = "en"
 
@@ -102,6 +108,36 @@ def set_host(host: WebUIHost) -> None:
     _host = host
     templates.env.globals["version"] = host.version
     templates.env.globals["custom_theme"] = lambda: _host.custom_theme()
+    templates.env.globals["theme_pack"] = lambda: _host.theme_pack_dir()
+    templates.env.globals["theme_pack_version"] = lambda: _theme_pack_version(_host.theme_pack_dir())
+
+
+def _theme_pack_version(folder: Path | None) -> str:
+    """Cache-busting token for the pack stylesheet."""
+    try:
+        return str(int((folder / "theme.css").stat().st_mtime)) if folder else ""
+    except OSError:
+        return ""
+
+
+@router.get("/theme/{asset_path:path}")
+async def theme_pack_asset(asset_path: str):
+    """Serve a file from the selected theme pack (CSS, SVG, images, fonts)."""
+    folder = _host.theme_pack_dir() if _host else None
+    if folder is None:
+        raise HTTPException(status_code=404, detail="No theme pack selected")
+    root = folder.resolve()
+    target = (root / asset_path).resolve()
+    if target != root and root not in target.parents:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    media_type, _ = mimetypes.guess_type(target.name)
+    return FileResponse(
+        target,
+        media_type=media_type or "application/octet-stream",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 async def require_admin(request: Request) -> bool:
