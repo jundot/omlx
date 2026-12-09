@@ -46,6 +46,7 @@ from .engine.splash import (
     resolve_splash_target,
     splash_draft_to_download,
     splash_memory_estimate,
+    splash_memory_floor,
     splash_repo_id,
 )
 from .engine.splash import (
@@ -2508,12 +2509,11 @@ class EnginePool:
         if requested_context:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
-        if requested_context and budget < splash_memory_estimate(
+        if requested_context and budget < splash_memory_floor(
             entry.model_path,
-            target.draft_path,
+            target,
             requested_context,
             integrations.splash_kv_format,
-            target.binary.version,
         ):
             # The budget cannot hold the explicit limit (the room under the
             # memory limit shrank, or splash_max_memory_gb is small), and

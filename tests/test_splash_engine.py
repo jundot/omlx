@@ -2003,6 +2003,72 @@ class TestEnginePool:
         )
         assert engine._options.cache_disk_bytes == 0
 
+    def test_streamed_moe_keeps_its_limit_when_the_weights_outgrow_the_budget(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash", version="1.4.0")
+        text = dict(splash_mod.SPLASH_FAMILIES["Qwen3.6-35B-A3B"])
+        model = _write_model(tmp_path / "models" / "moe", text)
+        # A sparse shard: 8 GiB of routed experts beside 1 GiB of the rest.
+        tensors = {
+            "language_model.model.layers.0.mlp.switch_mlp.up_proj.weight": 8 * GIB,
+            "language_model.model.embed_tokens.weight": GIB,
+        }
+        header, offset = {}, 0
+        for name, size in tensors.items():
+            header[name] = {
+                "dtype": "U8",
+                "shape": [size],
+                "data_offsets": [offset, offset + size],
+            }
+            offset += size
+        raw = json.dumps(header).encode()
+        with (model / "model.safetensors").open("wb") as f:
+            f.write(len(raw).to_bytes(8, "little") + raw)
+            f.truncate(8 + len(raw) + offset)
+        draft = _write_draft(tmp_path / "models" / "draft", text)
+        pool = EnginePool()
+        entry = EngineEntry(
+            model_id="moe",
+            model_path=str(model),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=9 * GIB,
+            model_context_length=262144,
+        )
+        pool._entries["moe"] = entry
+        pool._entries["draft"] = EngineEntry(
+            model_id="draft",
+            model_path=str(draft),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=GIB,
+            is_helper=True,
+        )
+        settings = ModelSettings(external_engine="splash", max_context_window=32768)
+        target, _ = resolve_splash_target(model, None, [str(draft)])
+        full = splash_memory_estimate(model, draft, 32768, "int8")
+        floor = splash_mod.splash_memory_floor(model, target, 32768, "int8")
+        # The experts stream but each layer's top-8 of 256 stays resident.
+        assert full - floor == 8 * GIB - 8 * GIB * 8 // 256
+
+        # A budget under the full estimate still holds the floor: the limit
+        # goes to Splash instead of Splash planning its whole native window.
+        pool._get_final_ceiling = lambda: floor + GIB
+        engine = pool._external_engine_for(entry, settings, "vlm")
+        assert engine._options.max_memory_bytes < full
+        assert engine._options.max_context == 32768
+
+        # Below the floor Splash fits the context itself.
+        pool._get_final_ceiling = lambda: floor - GIB
+        engine = pool._external_engine_for(entry, settings, "vlm")
+        assert engine._options.max_context is None
+
+        # Before 1.4.0 nothing streams: the full estimate decides.
+        launchers("splash", version="1.3.2")
+        target, _ = resolve_splash_target(model, None, [str(draft)])
+        assert splash_mod.splash_memory_floor(model, target, 32768, "int8") == full
+
     def test_budget_stays_under_the_admission_target(
         self, tmp_path, launchers, global_settings
     ):
