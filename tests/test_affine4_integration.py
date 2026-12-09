@@ -495,8 +495,24 @@ def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
 
     if populated:
         handler = CacheTypeRegistry.get_handler_for_object(caches[1])
-        restored = handler.deserialize_state(handler.serialize_state(caches[1]))
-        assert type(restored) is QSAKVCache and restored.offset == 7
+        meta = handler.serialize_meta_state(caches[1])
+        serialized = handler.serialize_state(caches[1])
+        assert len(serialized) == 8 and serialized[0].dtype == mx.uint32
+        restored = handler.deserialize_state(serialized, meta_state=meta)
+        assert type(restored) is QSAQuantizedKVCache
+        assert (restored.group_size, restored.bits, restored.offset) == (
+            64,
+            int(bits),
+            7,
+        )
+        for p_orig, p_restored in zip(caches[1].keys, restored.keys):
+            assert mx.array_equal(p_orig[..., :7, :], p_restored[..., :7, :]).item()
+        for p_orig, p_restored in zip(caches[1].values, restored.values):
+            assert mx.array_equal(p_orig[..., :7, :], p_restored[..., :7, :]).item()
+        assert mx.array_equal(caches[1].index_keys, restored.index_keys).item()
+        assert mx.array_equal(
+            caches[1].index_position_ids, restored.index_position_ids
+        ).item()
 
         other = QSAQuantizedKVCache(group_size=64, bits=int(bits))
         _fill(other, 4)
@@ -507,8 +523,252 @@ def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
         extracted = merged.extract(1)
         assert type(extracted) is QSAQuantizedKVCache
         assert extracted.offset == 4 and extracted.index_keys.shape == (1, 4, 16)
-        b_ser = CacheTypeRegistry.get_handler_for_object(merged).serialize_state(merged)
-        assert b_ser[0].shape == (2, 2, 7, 64)
+        b_handler = CacheTypeRegistry.get_handler_for_object(merged)
+        b_meta = b_handler.serialize_meta_state(merged)
+        b_ser = b_handler.serialize_state(merged)
+        assert len(b_ser) == 10 and b_ser[0].dtype == mx.uint32
+        assert b_ser[0].shape == (2, 2, 7, (64 * int(bits)) // 32)
+        b_restored = b_handler.deserialize_state(b_ser, meta_state=b_meta)
+        assert type(b_restored) is BatchQSAQuantizedKVCache
+        assert b_restored.offset.tolist() == [7, 4]
+        assert b_restored.left_padding.tolist() == [0, 3]
+        for p_orig, p_restored in zip(merged.keys, b_restored.keys):
+            assert mx.array_equal(p_orig, p_restored).item()
         assert _canonicalize_layer_cache_types(["BatchQSAQuantizedKVCache"]) == [
             "QSAQuantizedKVCache"
         ]
+
+
+@pytest.mark.parametrize(("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0)])
+def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
+    tmp_path, scheduler, scheme, bits
+):
+    from omlx.cache.hybrid_cache import ModelCacheConfig
+    from omlx.cache.paged_cache import PagedCacheManager
+    from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+    from omlx.cache.type_registry import CacheTypeRegistry
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import QSAKVCache, QSAQuantizedKVCache
+
+    block_size = 16
+    total_tokens = 32
+    expected_types = [
+        "ArraysCache",
+        "QSAQuantizedKVCache",
+        "ArraysCache",
+        "QSAKVCache",
+    ]
+
+    def _new_prefix(cache_dir, expected_bits=bits, layer_types=expected_types):
+        ssd = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=32 * 1024**2,
+            hot_cache_max_bytes=0,  # Force real safetensors disk load on fetch.
+            expected_model_name="qwen4-qsa-ssd-test",
+            expected_num_layers=4,
+            expected_block_size=block_size,
+        )
+        ssd.set_expected_layer_signature(
+            list(layer_types), turboquant_kv_bits=expected_bits
+        )
+        paged = PagedCacheManager(
+            block_size=block_size,
+            max_blocks=16,
+            initial_blocks=16,
+            model_name="qwen4-qsa-ssd-test",
+        )
+        paged.set_paged_ssd_cache_manager(ssd)
+        dummy_model = SimpleNamespace(layers=[object()] * 4)
+        return BlockAwarePrefixCache(dummy_model, paged, ssd), ssd
+
+    mx.random.seed(901 + int(bits))
+    scheduler._turboquant_kv_scheme = scheme
+    scheduler._turboquant_kv_bits = bits
+
+    caches = [
+        ArraysCache(size=2),
+        QSAQuantizedKVCache(group_size=64, bits=int(bits)),
+        ArraysCache(size=2),
+        QSAKVCache(),
+    ]
+    for arr_cache in (caches[0], caches[2]):
+        arr_cache[0] = mx.random.normal((1, 2, 4)).astype(mx.bfloat16)
+        arr_cache[1] = mx.random.normal((1, 2, 4, 4)).astype(mx.bfloat16)
+
+    # Mix text [0:16] and 3D MRoPE [16:32] positions across two blocks.
+    pos_text = mx.arange(0, 16, dtype=mx.int32)[None]
+    pos_mrope = mx.stack(
+        [
+            mx.full((1, 16), 16, dtype=mx.int32),
+            mx.arange(16, 32, dtype=mx.int32)[None],
+            mx.arange(100, 116, dtype=mx.int32)[None],
+        ],
+        axis=0,
+    )
+    for qsa_cache in (caches[1], caches[3]):
+        for seg_pos in (pos_text, pos_mrope):
+            k_seg = mx.random.normal((1, 2, 16, 64)).astype(mx.bfloat16)
+            v_seg = mx.random.normal((1, 2, 16, 64)).astype(mx.bfloat16)
+            qsa_cache.update_and_fetch(k_seg, v_seg)
+            qsa_cache.update_indexer(
+                mx.random.normal((1, 16, 16)).astype(mx.bfloat16), seg_pos
+            )
+    mx.eval([c.state for c in caches])
+
+    # Extract per-layer state dicts the same way Scheduler._extract_cache_states does,
+    # deliberately setting model_cache_config to base QSAKVCache to verify class_name wins.
+    extracted = []
+    for _layer_idx, cache_obj in enumerate(caches):
+        handler = CacheTypeRegistry.get_handler_for_object(cache_obj)
+        cls_name = type(cache_obj).__name__
+        base_type = (
+            "QSAKVCache"
+            if cls_name == "QSAQuantizedKVCache"
+            else cls_name
+        )
+        extracted.append(
+            {
+                "state": handler.serialize_state(cache_obj),
+                "meta_state": handler.serialize_meta_state(cache_obj),
+                "class_name": cls_name,
+                "cache_type": base_type,
+            }
+        )
+    model_cache_config = ModelCacheConfig.from_type_list(
+        ["ArraysCache", "QSAKVCache", "ArraysCache", "QSAKVCache"],
+        model_name="qwen4-qsa-ssd-test",
+    )
+
+    tokens = list(range(100, 100 + total_tokens))
+    cache_dir = tmp_path / f"ssd_{int(bits)}"
+    prefix_write, ssd_write = _new_prefix(cache_dir)
+    try:
+        table = prefix_write.store_cache(
+            "req-write",
+            tokens,
+            extracted,
+            model_cache_config=model_cache_config,
+        )
+        assert table is not None and table.num_tokens == total_tokens
+        assert ssd_write.wait_for_pending_writes(timeout=10.0)
+    finally:
+        ssd_write.close()
+
+    import shutil
+
+    from omlx.cache.paged_cache import BlockTable
+
+    # Reopen from cold disk (no hot cache, new PagedCacheManager & BlockAwarePrefixCache).
+    prefix_read, ssd_read = _new_prefix(cache_dir)
+    try:
+        table, remaining = prefix_read.fetch_cache("req-read", tokens + [999])
+        assert table is not None and table.num_tokens == total_tokens
+        assert remaining == [999]
+        restored = prefix_read.reconstruct_cache(table)
+        assert restored is not None
+        assert type(restored[1]) is QSAQuantizedKVCache
+        assert (restored[1].group_size, restored[1].bits, restored[1].offset) == (
+            64,
+            int(bits),
+            total_tokens,
+        )
+        assert type(restored[3]) is QSAKVCache
+
+        for orig_part, rest_part in zip(caches[1].keys, restored[1].keys):
+            assert mx.array_equal(orig_part[..., :total_tokens, :], rest_part).item()
+        for orig_part, rest_part in zip(caches[1].values, restored[1].values):
+            assert mx.array_equal(orig_part[..., :total_tokens, :], rest_part).item()
+        assert mx.array_equal(caches[1].index_keys, restored[1].index_keys).item()
+        # Mixed text + 3D MRoPE promotes index_position_ids to [3, 1, total_tokens].
+        orig_pos = caches[1].index_position_ids
+        rest_pos = restored[1].index_position_ids
+        assert rest_pos.shape == (3, 1, total_tokens)
+        assert mx.array_equal(orig_pos, rest_pos).item()
+
+        # Re-running _apply_turboquant_kv_convert must be a strict no-op (0% shift).
+        before_k_w = mx.array(restored[1].keys[0])
+        scheduler._apply_turboquant_kv_convert(restored)
+        assert type(restored[1]) is QSAQuantizedKVCache
+        assert mx.array_equal(before_k_w, restored[1].keys[0]).item()
+    finally:
+        ssd_read.close()
+
+    # Wrong bit depth or BF16 expected signature must reject/sweep cleanly.
+    wrong_dir = tmp_path / f"ssd_wrong_{int(bits)}"
+    shutil.copytree(cache_dir, wrong_dir)
+    other_bits = 8.0 if bits == 4.0 else 4.0
+    prefix_wrong_bits, ssd_wrong_bits = _new_prefix(
+        wrong_dir, expected_bits=other_bits
+    )
+    try:
+        wrong_table, _ = prefix_wrong_bits.fetch_cache(
+            "req-wrong-bits", tokens + [999]
+        )
+        assert (
+            wrong_table is None
+            or prefix_wrong_bits.reconstruct_cache(wrong_table) is None
+        )
+    finally:
+        ssd_wrong_bits.close()
+
+    bf16_dir = tmp_path / f"ssd_bf16_{int(bits)}"
+    shutil.copytree(cache_dir, bf16_dir)
+    prefix_bf16, ssd_bf16 = _new_prefix(
+        bf16_dir,
+        expected_bits=None,
+        layer_types=["ArraysCache", "QSAKVCache", "ArraysCache", "QSAKVCache"],
+    )
+    try:
+        bf16_table, _ = prefix_bf16.fetch_cache("req-bf16", tokens + [999])
+        assert (
+            bf16_table is None or prefix_bf16.reconstruct_cache(bf16_table) is None
+        )
+    finally:
+        ssd_bf16.close()
+
+    # Legacy 4-element dense payload tagged with QSAQuantizedKVCache must miss cleanly.
+    prefix_legacy, ssd_legacy = _new_prefix(tmp_path / f"legacy_{int(bits)}")
+    try:
+        block = prefix_legacy.paged_cache.allocate_block()
+        block.block_hash = b"legacy-4elem-hash"
+        block.token_count = 16
+
+        table = BlockTable(
+            request_id="req-legacy", block_ids=[block.block_id], num_tokens=16
+        )
+        legacy_layer = (
+            "__nstate__",
+            "QSAKVCache",
+            [
+                mx.zeros((1, 2, 16, 64), dtype=mx.bfloat16),
+                mx.zeros((1, 2, 16, 64), dtype=mx.bfloat16),
+                mx.zeros((1, 16, 16), dtype=mx.bfloat16),
+                mx.zeros((1, 1, 16), dtype=mx.int32),
+            ],
+        )
+        ssd_legacy.load_block_with_metadata = lambda h: (
+            [
+                (mx.zeros((1, 2, 4)), mx.zeros((1, 2, 4, 4))),
+                legacy_layer,
+                (mx.zeros((1, 2, 4)), mx.zeros((1, 2, 4, 4))),
+                (
+                    mx.zeros((1, 2, 16, 64)),
+                    mx.zeros((1, 2, 16, 64)),
+                    mx.zeros((1, 16, 16)),
+                    mx.zeros((1, 1, 16), dtype=mx.int32),
+                ),
+            ],
+            {
+                "model_name": "qwen4-qsa-ssd-test",
+                "num_layers": 4,
+                "block_size": 16,
+                "layer_cache_types": expected_types,
+                "layer_meta_states": [(), ("16", "64", str(int(bits))), (), ()],
+            },
+        )
+        assert prefix_legacy.reconstruct_cache(table) is None
+    finally:
+        ssd_legacy.close()

@@ -4620,11 +4620,16 @@ class Scheduler:
                 for cache in qsa_caches
             ):
                 return False
+            all_quantized = all(
+                type(cache).__name__ == "QSAQuantizedKVCache" for cache in qsa_caches
+            )
+        else:
+            all_quantized = False
         monitor = getattr(self, "memory_monitor", None)
         checker = getattr(monitor, "qwen4_gathered_prefill_route", None)
         if not (callable(checker) and checker(query_tokens, cache_tokens) is True):
             return False
-        if position_ids is None or qwen4_text_mrope_broadcast is None:
+        if all_quantized or position_ids is None or qwen4_text_mrope_broadcast is None:
             return True
         return qwen4_text_mrope_broadcast(position_ids, query_tokens) is True
 

@@ -236,6 +236,7 @@ _PACKED_CACHE_TYPES = (
     "BatchTurboQuantKVCache",
     *_AFFINE_CACHE_TYPES,
 )
+_QSA_QUANTIZED_CACHE_TYPES = ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache")
 
 
 def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ...]:
@@ -528,16 +529,24 @@ def _block_turboquant_bits(
     if not layer_cache_types or not layer_meta_states:
         return None
     for i, cache_type in enumerate(layer_cache_types):
-        if cache_type not in _PACKED_CACHE_TYPES:
-            continue
-        if i >= len(layer_meta_states):
-            continue
-        meta_state = layer_meta_states[i]
-        if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
-            try:
-                return float(meta_state[1])
-            except (TypeError, ValueError):
-                return None
+        if cache_type in _PACKED_CACHE_TYPES:
+            if i >= len(layer_meta_states):
+                continue
+            meta_state = layer_meta_states[i]
+            if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
+                try:
+                    return float(meta_state[1])
+                except (TypeError, ValueError):
+                    return None
+        elif cache_type in _QSA_QUANTIZED_CACHE_TYPES:
+            if i >= len(layer_meta_states):
+                continue
+            meta_state = layer_meta_states[i]
+            if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
+                try:
+                    return float(meta_state[2])
+                except (TypeError, ValueError):
+                    return None
     return None
 
 
@@ -3099,8 +3108,14 @@ class PagedSSDCacheManager(CacheManager):
             expected_types is not None
             and expected_types != actual_types
             and (
-                any(name in _AFFINE_CACHE_TYPES for name in expected_types)
-                or any(name in _AFFINE_CACHE_TYPES for name in (actual_types or []))
+                any(
+                    name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+                    for name in expected_types
+                )
+                or any(
+                    name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+                    for name in (actual_types or [])
+                )
             )
         ):
             return f"layer cache types: expected {expected_types}, got {actual_types}"

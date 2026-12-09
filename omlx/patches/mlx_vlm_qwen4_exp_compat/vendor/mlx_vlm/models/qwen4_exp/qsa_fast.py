@@ -2116,12 +2116,14 @@ def contiguous_causal_gathered_qsa(
             *(mx.contiguous(x) for x in keys),
             group_size=kv_group_size,
             bits=kv_bits,
-        ).astype(queries.dtype)
+            dtype=queries.dtype,
+        )
         values = mx.dequantize(
             *(mx.contiguous(x) for x in values),
             group_size=kv_group_size,
             bits=kv_bits,
-        ).astype(queries.dtype)
+            dtype=queries.dtype,
+        )
         quantized_kv = False
 
     outputs: list[mx.array] = []
