@@ -1372,16 +1372,15 @@ def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
 
 
 def test_qwen4_rank_two_steps_match_broadcast_mrope_after_media(monkeypatch):
-    from mlx_vlm.models.qwen4_exp.language import QSAKVCache, Qwen4ExpAttention
-
     monkeypatch.setattr(qwen4_language, "_row_exact_verify_armed", lambda: True)
     mx.random.seed(831)
     config = _tiny_config()
-    attention = Qwen4ExpAttention(config.text_config)
+    attention = qwen4_language.Qwen4ExpAttention(config.text_config)
     hidden = mx.random.normal((1, 21, config.text_config.hidden_size))
     prefix = mx.arange(18, dtype=mx.int32)[None]
     media_positions = mx.stack([prefix, prefix // 2, prefix % 2])
-    fast_cache, reference_cache = QSAKVCache(), QSAKVCache()
+    fast_cache = qwen4_language.QSAKVCache()
+    reference_cache = qwen4_language.QSAKVCache()
     for cache in (fast_cache, reference_cache):
         attention(
             hidden[:, :18], mask="causal", cache=cache, position_ids=media_positions

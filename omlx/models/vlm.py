@@ -452,8 +452,6 @@ class VLMModelAdapter(nn.Module):
         self._batch_rope_deltas = deltas
         uids = list(uids) if uids is not None else []
         self._qwen4_text_prefill_positions = False
-        # The registered delta already accounts for media in the prefix.
-        # Decode and verify query positions are still consecutive text positions.
         self._qwen4_step_text_positions = len(uids) == 1 and (
             uids[0] in self._uid_text_positions or uids[0] in self._uid_rope_deltas
         )
