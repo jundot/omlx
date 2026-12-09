@@ -1,20 +1,64 @@
-"""oQh format: kernels, quantizer, planner pricing, load hook and producer fusion."""
-
 import gc
+import hashlib
 import json
+import shutil
 
+import numpy as np
 import pytest
 
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
+from mlx.utils import tree_flatten  # noqa: E402
+from mlx_lm.models import qwen3_5, qwen3_5_moe  # noqa: E402
+from mlx_lm.models.cache import make_prompt_cache  # noqa: E402
 from mlx_lm.utils import load_model  # noqa: E402
+from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
 
+from omlx import oq  # noqa: E402
 from omlx.custom_kernels.oqh import fast  # noqa: E402
+from omlx.custom_kernels.trellis import codes, encode, gemm, gemv  # noqa: E402
 from omlx.lora_adapters import LoRALinear, apply_adapter  # noqa: E402
 from omlx.oqh import format as fmt  # noqa: E402
-from omlx.oqh import quantize, targets  # noqa: E402
-from omlx.oqh.loading import install_load_hook  # noqa: E402
+from omlx.oqh import quantize, targets, writer  # noqa: E402
+from omlx.oqh.loading import install_load_hook, require_native  # noqa: E402
+from omlx.oqh.modules import exact_rows  # noqa: E402
+from omlx.oqh.trellis import (  # noqa: E402
+    Qwen3_5BatchInvariantForward,
+    TrellisExperts,
+    TrellisLinear,
+    TrellisMoE,
+    fold_shared,
+    install,
+)
+from omlx.patches import mlx_lm_mtp  # noqa: E402
+from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
+from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
+from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
+from omlx.patches.hy_v4 import verify_dispatch  # noqa: E402
+from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
+from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
+    configure_qwen4_exp_runtime,
+)
+from omlx.patches.mlx_vlm_glm5_next_compat import (  # noqa: E402
+    decode_kernels as glm_kernels,
+)
+from omlx.patches.qwen35_moe_router import (  # noqa: E402
+    router_gemv,
+    softmax_topk_row,
+)
+from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime  # noqa: E402
+from omlx.patches.qwen35_verify_qmm import (  # noqa: E402
+    apply_verify_qmm_patch,
+    set_verify_qmm_armed,
+)
+from omlx.prefill_helper.adapters import adapter_for  # noqa: E402
+from tests.test_deepseek_v41 import write_checkpoint  # noqa: E402
+from tests.test_mlx_vlm_glm5_next_compat import (  # noqa: E402
+    _arrays_cache,
+    _kda_layer,
+    _tiny_config,
+)
 
 pytestmark = pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
 
@@ -28,17 +72,124 @@ def _signs(key, n):
     return mx.array(fmt.make_signs(key, n)).astype(mx.float32)
 
 
+def _rotate(x, signs, block):
+    shape = x.shape
+    y = x.astype(mx.float32) * signs
+    y = y.reshape(*shape[:-1], shape[-1] // block, block)
+    return mx.hadamard_transform(y).reshape(shape)
+
+
+def _row_affine(rscale, n_in, bits):
+    scales = mx.repeat(rscale.astype(mx.float32)[..., None], n_in // 32, axis=-1)
+    return scales, -((1 << bits) - 1) / 2 * scales
+
+
+def _quantize(w, bits, signs, block, group_size=None):
+    wr = _rotate(w, signs, block)
+    if group_size:
+        packed, scales, biases = mx.quantize(wr, group_size=group_size, bits=bits)
+        return {
+            "weight": packed,
+            "oqh_scales": scales.astype(mx.bfloat16),
+            "oqh_biases": biases.astype(mx.bfloat16),
+        }
+    n_in = wr.shape[-1]
+    center = ((1 << bits) - 1) / 2
+    rscale = mx.abs(wr).max(-1) / center
+    for _ in range(3):
+        q = mx.clip(mx.round(wr / rscale[..., None] + center), 0, 2 * center) - center
+        rscale = (q * wr).sum(-1) / (q * q).sum(-1)
+    rscale = rscale.astype(mx.bfloat16)
+    scales, biases = _row_affine(rscale, n_in, bits)
+    groups = (-1, n_in // 32, 1)
+    packed = oq._pack_affine_codes(
+        wr, scales.reshape(groups), biases.reshape(groups), 32, bits
+    )
+    return {"weight": packed, "rscale": rscale}
+
+
+def _dequantize(parts, bits, signs, block):
+    packed = parts["weight"]
+    n_in = packed.shape[-1] * 32 // bits
+    if "rscale" in parts:
+        scales, biases = _row_affine(parts["rscale"], n_in, bits)
+    else:
+        scales, biases = parts["oqh_scales"], parts["oqh_biases"]
+    group_size = n_in // scales.shape[-1]
+    wr = mx.dequantize(packed, scales, biases, group_size=group_size, bits=bits)
+    shape = wr.shape
+    w = wr.astype(mx.float32).reshape(*shape[:-1], n_in // block, block)
+    return mx.hadamard_transform(w).reshape(shape) * signs
+
+
+_MLP_ROLES = {"gate_proj": "post", "up_proj": "post", "down_proj": "own"}
+_ROUTED_ROLES = {f"mlp.switch_mlp.{k}": v for k, v in _MLP_ROLES.items()}
+_QWEN_ROLES = {
+    **dict.fromkeys(
+        [f"linear_attn.in_proj_{p}" for p in ("qkv", "z", "a", "b")]
+        + [f"self_attn.{p}_proj" for p in "qkv"],
+        "in",
+    ),
+    "linear_attn.out_proj": "own",
+    "self_attn.o_proj": "own",
+    **{
+        f"mlp.{owner}{k}": v
+        for owner in ("", "shared_expert.", "switch_mlp.")
+        for k, v in _MLP_ROLES.items()
+    },
+}
+
+
+def _oqh_tensors(weights, roles, group_size=None, row_parallel=False):
+    entries, plain = {}, {}
+    for key in list(weights):
+        base = key.removesuffix(".weight")
+        layer, _, path = base.partition("layers.")[2].partition(".")
+        if path not in roles:
+            continue
+        cols = weights[key].shape[-1]
+        role = roles[path]
+        block = fmt.block_for(cols, row_parallel and role == "own")
+        sg = _signs(f"layers.{layer}.{path if role == 'own' else role}", cols)
+        parts = _quantize(weights.pop(key), 4, sg, block, group_size)
+        weights.update({f"{base}.{k}": v for k, v in parts.items()})
+        weights[f"{base}.oqh_signs"] = sg.reshape(-1, block).astype(mx.bfloat16)
+        plain[key] = _dequantize(parts, 4, sg, block).astype(mx.bfloat16)
+        entries[base] = fmt.config_entry(4, block, group_size)
+    return entries, plain
+
+
+def _oqh_checkpoint(tmp_path, source, roles, group_size=None, row_parallel=False):
+    config = json.loads((source / "config.json").read_text())
+    weights = mx.load(str(source / "model.safetensors"))
+    twin = dict(weights)
+    entries, plain = _oqh_tensors(weights, roles, group_size, row_parallel)
+    twin.update(plain)
+    block = {"version": fmt.FORMAT_VERSION, "tensors": entries}
+    paths = []
+    for name, tensors, extra in (
+        ("oqh", weights, {fmt.CONFIG_KEY: block}),
+        ("twin", twin, {}),
+    ):
+        path = tmp_path / name
+        path.mkdir()
+        mx.save_safetensors(str(path / "model.safetensors"), tensors)
+        (path / "config.json").write_text(json.dumps({**config, **extra}))
+        paths.append(path)
+    return paths
+
+
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 def test_matmuls_match_the_dequantized_weight(bits):
     rows, cols, experts = 64, 512, 3
     mx.random.seed(bits)
     sg = _signs("w", cols)
-    gram = mx.eye(cols)[None]
     w = mx.random.normal((rows, cols)) * 0.05
-    packed, rscale, _, _ = quantize.quantize(w, gram, bits, sg, 512)
-    ref_w = quantize.dequantize(packed, rscale, bits, sg, 512)
+    parts = _quantize(w, bits, sg, 512)
+    packed, rscale = parts["weight"], parts["rscale"]
+    ref_w = _dequantize(parts, bits, sg, 512)
     x = mx.random.normal((5, cols)).astype(mx.bfloat16)
-    xr = quantize.rotate(x, sg, 512).astype(mx.bfloat16)
+    xr = _rotate(x, sg, 512).astype(mx.bfloat16)
     ref = x.astype(mx.float32) @ ref_w.T
     assert _rel(fast.qmv(xr, packed, rscale, bits), ref) < 0.02
     assert (
@@ -47,16 +198,13 @@ def test_matmuls_match_the_dequantized_weight(bits):
     )
 
     we = mx.random.normal((experts, rows, cols)) * 0.05
-    pe, re, _, _ = quantize.quantize(
-        we, mx.broadcast_to(gram, (experts, cols, cols)), bits, sg, 512
-    )
+    expert_parts = _quantize(we, bits, sg, 512)
+    pe, re = expert_parts["weight"], expert_parts["rscale"]
     idx = mx.array([2, 0])
     got = fast.gather_qmv(xr[:1], pe, re, idx, bits)
     for i, e in enumerate((2, 0)):
-        ref_e = (
-            x[:1].astype(mx.float32)
-            @ quantize.dequantize(pe[e], re[e], bits, sg, 512).T
-        )
+        one = {"weight": pe[e], "rscale": re[e]}
+        ref_e = x[:1].astype(mx.float32) @ _dequantize(one, bits, sg, 512).T
         assert _rel(got[i : i + 1], ref_e) < 0.02
 
     # Tensor-parallel slices hand over strided row scales.
@@ -68,7 +216,7 @@ def test_matmuls_match_the_dequantized_weight(bits):
 
     # Batched rows share each weight block and keep the one-row result, also in a
     # partly filled last row group and for gate | up pairs.
-    xs = quantize.rotate(mx.random.normal((11, cols)), sg, 512).astype(mx.bfloat16)
+    xs = _rotate(mx.random.normal((11, cols)), sg, 512).astype(mx.bfloat16)
     for n in (3, 11):
         got = fast.qmv(xs[:n], packed, rscale, bits)
         pair = fast.qmv(xs[:n], packed, rscale, bits, packed, rscale)
@@ -114,20 +262,11 @@ def _switch(experts, rows, cols, key, seed, group_size=None):
     block = min(cols, fmt.MAX_BLOCK)
     sg = _signs(key, cols)
     w = mx.random.normal((experts, rows, cols)) * 0.05
-    gram = mx.broadcast_to(mx.eye(cols), (experts, cols, cols))
-    # bf16 scales, as checkpoints store them.
     if group_size:
-        packed, scales, biases, _, _ = quantize.quantize_affine(
-            w, gram, 4, sg, block, group_size
-        )
         m = OqhAffineSwitchLinear(cols, rows, experts, 4, group_size, block)
-        m.weight = packed
-        m.oqh_scales = scales.astype(mx.bfloat16)
-        m.oqh_biases = biases.astype(mx.bfloat16)
     else:
-        packed, rscale, _, _ = quantize.quantize(w, gram, 4, sg, block)
         m = OqhSwitchLinear(cols, rows, experts, 4, block)
-        m.weight, m.rscale = packed, rscale.astype(mx.bfloat16)
+    m.update(_quantize(w, 4, sg, block, group_size))
     m.oqh_signs = sg.reshape(-1, block).astype(mx.bfloat16)
     return m
 
@@ -238,18 +377,10 @@ def test_planner_limits_oqh_tensor_parallel():
     assert not planner._supports_tensor_parallel(
         {"model_type": "qwen3_5", fmt.CONFIG_KEY: oqh}
     )
-
-
-def test_quantize_beats_row_rounding_under_the_gram():
-    rows, cols = 64, 512
-    mx.random.seed(0)
-    x = mx.random.normal((1024, cols)) * (1 + 3 * (mx.arange(cols) % 7 == 0))
-    from omlx import oq
-
-    gram = oq._shrunk_gram(x.T @ x)
-    w = mx.random.normal((rows, cols)) * 0.05
-    _, _, before, after = quantize.quantize(w, gram, 3, _signs("w", cols), 512)
-    assert after < 0.95 * before
+    trellis = {"version": fmt.TRELLIS_VERSION, "tensors": {}}
+    assert not planner._supports_tensor_parallel(
+        {"model_type": "glm5_next", fmt.CONFIG_KEY: trellis}
+    )
 
 
 @pytest.mark.parametrize("block", [128, 256])
@@ -264,19 +395,19 @@ def test_producers_match_the_reference(block):
     base = mx.fast.rms_norm(x, w, 1e-6)
     rot, plain = fast.rmsnorm_had(x, w, sg, 1e-6)
     assert mx.array_equal(plain, base)
-    assert _rel(rot, quantize.rotate(base, sg, 256)) < 0.01
-    assert _rel(fast.rotate(x, sg, block), quantize.rotate(x, sg, block)) < 0.01
+    assert _rel(rot, _rotate(base, sg, 256)) < 0.01
+    assert _rel(fast.rotate(x, sg, block), _rotate(x, sg, block)) < 0.01
 
     a, b = x.astype(mx.float32), r.astype(mx.float32)
     got = fast.act_split_had(mx.concatenate([x, r], -1), sg, block)
-    assert _rel(got, quantize.rotate(nn.silu(a) * b, sg, block)) < 0.01
+    assert _rel(got, _rotate(nn.silu(a) * b, sg, block)) < 0.01
     # Prefill passes gate and up as two inputs: the same values.
     assert mx.array_equal(fast.act_pair_had(x, r, sg, block), got)
     # GLM-5.3's clamped SwiGLU: gate capped at the limit, up clipped to it.
     big = mx.concatenate([x, r], -1) * 8
     clamped = nn.silu(mx.minimum(8 * a, 10.0)) * mx.clip(8 * b, -10.0, 10.0)
     got = fast.act_split_had(big, sg, block, limit=10.0)
-    assert _rel(got, quantize.rotate(clamped, sg, block)) < 0.01
+    assert _rel(got, _rotate(clamped, sg, block)) < 0.01
     assert mx.array_equal(fast.act_pair_had(8 * x, 8 * r, sg, block, 10.0), got)
     heads = x.reshape(3, dim // 128, 128)
     z = r.reshape(3, dim // 128, 128)
@@ -285,10 +416,7 @@ def test_producers_match_the_reference(block):
         mx.float32
     )
     got, _ = fast.gnorm_had(heads, z, wg, sg, 1e-6, block)
-    assert (
-        _rel(got.reshape(3, dim), quantize.rotate(ref.reshape(3, dim), sg, block))
-        < 0.01
-    )
+    assert _rel(got.reshape(3, dim), _rotate(ref.reshape(3, dim), sg, block)) < 0.01
 
 
 def test_memo_lives_as_long_as_the_plain_array():
@@ -330,10 +458,12 @@ def test_oqh_refuses_unsupported_models_and_levels(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
     with pytest.raises(ValueError, match="oQh does not support"):
         oq.quantize_oq_streaming(str(tmp_path), str(tmp_path / "out"), 3, hadamard=True)
-    # DeepSeek V4.1 oQ4 keeps the source FP4 experts, so oQh needs a lower level.
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
     with pytest.raises(ValueError, match="below oQ4"):
         oq.quantize_oq_streaming(str(tmp_path), str(tmp_path / "out"), 4, hadamard=True)
+    v2 = {"model_type": "llama", fmt.CONFIG_KEY: {"version": fmt.TRELLIS_VERSION}}
+    with pytest.raises(ValueError, match="'llama'"):
+        require_native(v2)
 
 
 def test_reinvest_keeps_the_affine_size_and_widths():
@@ -422,35 +552,8 @@ def _tiny_qwen(tmp_path, moe: bool, group_size=None):
     model.set_dtype(mx.bfloat16)
     weights = dict(tree_flatten(model.parameters()))
     twin = dict(weights)
-    entries = {}
-    for key in list(weights):
-        base = key.removesuffix(".weight")
-        if not key.endswith(".weight") or not targets.QWEN.is_target(
-            base, weights[key].shape
-        ):
-            continue
-        w = weights.pop(key).astype(mx.float32)
-        signs_key, block = targets.QWEN.rotation(base, int(w.shape[-1]))
-        sg = _signs(signs_key, int(w.shape[-1]))
-        gram = mx.broadcast_to(
-            mx.eye(w.shape[-1]), (w.shape[0] if w.ndim == 3 else 1, *w.shape[-1:] * 2)
-        )
-        if group_size:
-            packed, scales, biases, _, _ = quantize.quantize_affine(
-                w, gram, 4, sg, block, group_size
-            )
-            scales, biases = scales.astype(mx.bfloat16), biases.astype(mx.bfloat16)
-            weights[f"{base}.oqh_scales"] = scales
-            weights[f"{base}.oqh_biases"] = biases
-            deq = quantize.dequantize_affine(packed, scales, biases, 4, sg, block)
-        else:
-            packed, rscale, _, _ = quantize.quantize(w, gram, 4, sg, block)
-            weights[f"{base}.rscale"] = rscale
-            deq = quantize.dequantize(packed, rscale, 4, sg, block)
-        weights[key] = packed
-        weights[f"{base}.oqh_signs"] = sg.reshape(-1, block).astype(mx.bfloat16)
-        twin[key] = deq.astype(mx.bfloat16)
-        entries[base] = fmt.config_entry(4, block, group_size)
+    entries, plain = _oqh_tensors(weights, _QWEN_ROLES, group_size, row_parallel=True)
+    twin.update(plain)
     path = tmp_path / ("moe" if moe else "dense")
     path.mkdir()
     mx.save_safetensors(str(path / "model.safetensors"), weights)
@@ -551,13 +654,369 @@ def test_lora_adapter_runs_on_fused_oqh_layers(tmp_path):
     assert _rel(model(ids).astype(mx.float32), want) < 0.03
 
 
-def _tiny_qwen4_exp(tmp_path, monkeypatch):
+def _sign_bits(rng, n):
+    return rng.integers(0, 2**32, n // 32, dtype=np.uint64).astype(np.uint32)
+
+
+def _trellis_codes(words, code):
+    s, m, u = codes.SPEC[code], np.uint64(0xFFFFFFFF), np.uint64
+    w = words.reshape(-1, s["W"]).astype(np.uint64)
+    ring = w if s["kind"] == "syav" else w[:, : 2 * s["KS"]]
+    out = np.zeros((len(w), 64), np.uint32)
+    for q in range(64):
+        b = ((q + 1) * s["KS"] - 32) % (32 * ring.shape[1])
+        hi, lo = ring[:, b >> 5], ring[:, ((b >> 5) + 1) % ring.shape[1]]
+        x = ((hi << u(b & 31)) | (lo >> u(32 - (b & 31)))) & m
+        if s["kind"] == "syav":
+            r = (x * u(codes.SYAV_K[q & 3])) & m
+            out[:, q] = ((r & u(0x87878787)) * u(0x11) + r) & m
+            continue
+        x &= u((1 << s["L"]) - 1)
+        a, nib = (x * u(codes.STEP_K0[q & 3])) & m, u(0x0F0F0F0F)
+        c = (a & nib) + ((a >> u(4)) & nib)
+        if s["NN"] == 3:
+            c += ((x * u(codes.STEP_K1[q & 3])) & m) & nib
+        f = _fine(w[:, 2 * s["KS"] :], s["F"], q)
+        out[:, q] = (c * u(s["SC"]) + f * u(s["DELTA"])) & m
+    return out.view(np.uint8).reshape(-1, 16, 16)
+
+
+def _fine(fw, bits, q):
+    u = np.uint64
+    if bits == 2:
+        return (fw[:, q >> 2] >> u(2 * (q & 3))) & u(0x03030303)
+    if bits == 4:
+        return (fw[:, q >> 1] >> u(4 * (q & 1))) & u(0x0F0F0F0F)
+    b0, b1, b2 = (fw[:, 3 * (q >> 3) + i] for i in range(3))
+    m3, m7 = u(0x03030303), u(0x07070707)
+    lanes = [
+        b0 & m7,
+        (b0 >> u(3)) & m7,
+        b1 & m7,
+        (b1 >> u(3)) & m7,
+        b2 & m7,
+        (b2 >> u(3)) & m7,
+        ((b0 >> u(6)) & m3) | ((b1 >> u(4)) & u(0x04040404)),
+        ((b1 >> u(7)) & u(0x01010101)) | ((b2 >> u(5)) & u(0x06060606)),
+    ]
+    return lanes[q & 7]
+
+
+def _hadamard(b):
+    h = np.ones((1, 1))
+    while len(h) < b:
+        h = np.block([[h, h], [h, -h]])
+    return h / np.sqrt(b)
+
+
+def _signs_of(bits, n):
+    return 1.0 - 2.0 * np.unpackbits(bits.view(np.uint8), bitorder="little")[:n]
+
+
+def _trellis_matrix(rng, code, n, k, isign=None):
+    words = rng.integers(
+        0, 2**32, (n // 16) * (k // 16) * codes.SPEC[code]["W"], dtype=np.uint64
+    ).astype(np.uint32)
+    q = _trellis_codes(words, code).reshape(n // 16, k // 16, 16, 16)
+    q = q.transpose(0, 2, 1, 3).reshape(n, k) - codes.CENTRE[code]
+    rscale = (rng.uniform(0.5, 1.5, n) * 0.03 / q.std()).astype(np.float16)
+    isign = _sign_bits(rng, k) if isign is None else isign
+    osign = _sign_bits(rng, n)
+    rot = min(k & -k, 4096)
+    w = q * rscale.astype(np.float64)[:, None]
+    w = (w.reshape(-1, rot) @ _hadamard(rot)).reshape(n, k) * _signs_of(isign, k)
+    w = (_hadamard(128) @ w.reshape(n // 128, 128, k)).reshape(n, k)
+    tensors = {
+        "tq_words": codes.repack(words, code, n, k).reshape(n, -1),
+        "tq_rscale": rscale.astype(np.float32),
+        "tq_isign": isign.reshape(k // rot, rot // 32),
+        "tq_osign": osign.reshape(n // 128, 4),
+    }
+    return tensors, w * _signs_of(osign, n)[:, None]
+
+
+_TQ = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
+
+
+def _word_order(code):
+    s = codes.SPEC[code]
+    if s["kind"] == "step":
+        nf, nc, wc = 2 * s["F"], s["KS"] // 2, 2 * s["KS"]
+        groups = [
+            [wc + nf * g + i for i in range(nf)] + [nc * g + i for i in range(nc)]
+            for g in range(4)
+        ]
+    else:
+        groups = [[s["W"] // 4 * g + i for i in range(s["W"] // 4)] for g in range(4)]
+    return [x for g in groups for x in g[:4]] + [x for g in groups for x in g[4:]]
+
+
+def _trellis_dense(words, rscale, isign, osign):
+    n, k = words.shape[0], isign.size * 32
+    code = next(
+        c for c, sp in codes.SPEC.items() if sp["W"] * k == words.shape[1] * 256
+    )
+    nw, full = codes.SPEC[code]["W"], k // 512 * 32
+    rows = words.reshape(n // 16, -1)
+    parts = [
+        rows[:, : full * nw].reshape(n // 16, k // 512, nw // 4, 32, 4),
+        rows[:, full * nw :].reshape(n // 16, 1, nw // 4, k // 16 - full, 4),
+    ]
+    tiles = np.concatenate(
+        [p.transpose(0, 1, 3, 2, 4).reshape(n // 16, -1, nw) for p in parts], 1
+    )
+    fitq = np.empty_like(tiles)
+    fitq[..., _word_order(code)] = tiles
+    q = _trellis_codes(fitq, code).reshape(n // 16, k // 16, 16, 16)
+    q = q.transpose(0, 2, 1, 3).reshape(n, k) - codes.CENTRE[code]
+    w = q * rscale.astype(np.float64)[:, None]
+    rot = isign.shape[-1] * 32
+    w = (w.reshape(-1, rot) @ _hadamard(rot)).reshape(n, k) * _signs_of(isign, k)
+    w = (_hadamard(128) @ w.reshape(n // 128, 128, k)).reshape(n, k)
+    return w * _signs_of(osign, n)[:, None]
+
+
+def _decoded_twin(out, path):
+    weights = {}
+    for f in out.glob("*.safetensors"):
+        weights.update(mx.load(str(f)))
+    suffix = ".gate_up_proj.tq_words"
+    for base in {k[: -len(suffix)] for k in weights if k.endswith(suffix)}:
+        for proj in ("gate_up_proj", "down_proj"):
+            t = [np.array(weights.pop(f"{base}.{proj}.{n}")) for n in _TQ]
+            if t[0].ndim == 2:
+                w = _trellis_dense(*t)
+            else:
+                isign = [t[2] if t[2].ndim == 2 else t[2][e] for e in range(len(t[0]))]
+                w = np.stack(
+                    [
+                        _trellis_dense(t[0][e], t[1][e], isign[e], t[3][e])
+                        for e in range(len(t[0]))
+                    ]
+                )
+            w = mx.array(w.astype(np.float32)).astype(mx.bfloat16)
+            if proj == "down_proj":
+                weights[f"{base}.down_proj.weight"] = w
+            else:
+                half = w.shape[-2] // 2
+                weights[f"{base}.gate_proj.weight"] = w[..., :half, :]
+                weights[f"{base}.up_proj.weight"] = w[..., half:, :]
+    for name in {k[: -len(".tq_words")] for k in weights if k.endswith(".tq_words")}:
+        w = _trellis_dense(*[np.array(weights.pop(f"{name}.{n}")) for n in _TQ])
+        weights[f"{name}.weight"] = mx.array(w.astype(np.float32)).astype(mx.bfloat16)
+    shutil.copytree(
+        out, path, ignore=shutil.ignore_patterns("*.safetensors", "*.index.json")
+    )
+    mx.save_safetensors(str(path / "model.safetensors"), weights)
+    config = json.loads((out / "config.json").read_text())
+    del config[fmt.CONFIG_KEY]
+    (path / "config.json").write_text(json.dumps(config))
+    return path
+
+
+def _trellis_experts(rng, code, n, k, isign=None):
+    mats = [_trellis_matrix(rng, code, n, k, isign) for _ in range(8)]
+    tensors = {name: np.stack([m[0][name] for m in mats]) for name in mats[0][0]}
+    if isign is not None:
+        tensors["tq_isign"] = mats[0][0]["tq_isign"]
+    return tensors, np.stack([m[1] for m in mats])
+
+
+def _tiny_trellis_qwen(tmp_path, shared_code):
+    moe = shared_code is not None
+    config = {
+        "model_type": "qwen3_5_moe" if moe else "qwen3_5",
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "linear_num_value_heads": 8,
+        "linear_num_key_heads": 1,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "vocab_size": 64,
+        "full_attention_interval": 2,
+        "max_position_embeddings": 512,
+        "tie_word_embeddings": False,
+    }
+    if moe:
+        config.update(
+            num_experts=8,
+            num_experts_per_tok=2,
+            shared_expert_intermediate_size=512,
+            moe_intermediate_size=512,
+        )
+    module = qwen3_5_moe if moe else qwen3_5
+    mx.random.seed(3)
+    model = module.Model(module.ModelArgs.from_dict(config))
+    model.set_dtype(mx.bfloat16)
+    weights = dict(tree_flatten(model.parameters()))
+    twin = dict(weights)
+    rng = np.random.default_rng(0)
+    code = "t3" if moe else "t3p5"
+
+    def store(path, tensors, dense):
+        weights.update({f"{path}.{n}": mx.array(v) for n, v in tensors.items()})
+        for name, w in dense.items():
+            weights.pop(f"{name}.weight")
+            twin[f"{name}.weight"] = mx.array(w.astype(np.float32)).astype(mx.bfloat16)
+
+    for key, w in list(weights.items()):
+        path = key.removesuffix(".weight")
+        if ".layers." not in key or w.ndim != 2 or w.shape[0] % 128:
+            continue
+        if not (moe and ".mlp." in key):
+            tensors, dense = _trellis_matrix(rng, code, *w.shape)
+            store(path, tensors, {path: dense})
+    tied_router = mx.zeros((8, 512), dtype=mx.bfloat16)
+    for layer in range(2) if moe else ():
+        mlp = f"language_model.model.layers.{layer}.mlp"
+        weights[f"{mlp}.gate.weight"] = twin[f"{mlp}.gate.weight"] = tied_router
+        isign = _sign_bits(rng, 512)
+        experts = {
+            "switch_mlp.gate_up_proj": _trellis_experts(rng, code, 1024, 512, isign),
+            "switch_mlp.down_proj": _trellis_experts(rng, code, 512, 512),
+            "shared_expert.gate_up_proj": _trellis_matrix(
+                rng, shared_code, 1024, 512, isign
+            ),
+            "shared_expert.down_proj": _trellis_matrix(rng, shared_code, 512, 512),
+        }
+        for name, (tensors, dense) in experts.items():
+            group, proj = name.split(".")
+            split = {"gate_proj": dense[..., :512, :], "up_proj": dense[..., 512:, :]}
+            if proj == "down_proj":
+                split = {"down_proj": dense}
+            store(
+                f"{mlp}.{name}",
+                tensors,
+                {f"{mlp}.{group}.{p}": w for p, w in split.items()},
+            )
+    path = tmp_path / ("moe" if moe else "dense")
+    path.mkdir()
+    mx.save_safetensors(str(path / "model.safetensors"), weights)
+    config[fmt.CONFIG_KEY] = {"version": fmt.TRELLIS_VERSION}
+    (path / "config.json").write_text(json.dumps(config))
+    ref = module.Model(module.ModelArgs.from_dict(config))
+    ref.load_weights(list(twin.items()))
+    return path, config, ref
+
+
+@pytest.mark.parametrize(
+    "shared_code", [None, "t3", "t4"], ids=["dense", "moe", "moe-shared-t4"]
+)
+def test_trellis_checkpoint_matches_its_decoded_weights(
+    tmp_path, monkeypatch, shared_code
+):
+    call = Qwen3_5BatchInvariantForward.__call__
+    if getattr(call, "_omlx_oqh", False):
+        monkeypatch.setattr(Qwen3_5BatchInvariantForward, "__call__", call.__wrapped__)
+    path, config, ref = _tiny_trellis_qwen(tmp_path, shared_code)
+    require_native(config)
+    install_load_hook()
+    model, _ = load_model(path)
+    assert getattr(Qwen3_5BatchInvariantForward.__call__, "_omlx_oqh", False)
+
+    ids = mx.array([[(7 * i + 3) % 64 for i in range(24)]])
+    want = ref(ids).astype(mx.float32)
+    assert _rel(model(ids).astype(mx.float32), want) < 0.06
+    cache = make_prompt_cache(model)
+    model(ids[:, :22], cache=cache)
+    step = mx.concatenate(
+        [model(ids[:, i : i + 1], cache=cache) for i in (22, 23)], axis=1
+    )
+    assert _rel(step.astype(mx.float32), want[:, 22:]) < 0.06
+    if shared_code:
+        layer, twin = model.language_model.model.layers[0], ref.language_model.model
+        assert type(layer).__name__.startswith("Oqh")
+        router = mx.random.normal((8, 512)).astype(mx.bfloat16)
+        layer.mlp.gate.weight = twin.layers[0].mlp.gate.weight = router
+        for rows in (3, 24, 300):
+            h = mx.random.normal((1, rows, 512)).astype(mx.bfloat16)
+            assert _rel(layer.mlp(h), twin.layers[0].mlp(h)) < 0.03
+
+
+@pytest.mark.parametrize("k", [4096, 640, 2304])
+@pytest.mark.parametrize("code", ["t2", "t2p5", "t3p5", "t4"])
+def test_trellis_linear_matches_its_decoded_weights(code, k):
+    tensors, dense = _trellis_matrix(np.random.default_rng(1), code, 256, k)
+    linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    weight = mx.array(dense.astype(np.float32))
+    assert _rel(linear.kernels()[1].weight(), weight) < 0.01
+    for rows in (1, 3, 40, gemm.EXPAND_ROWS):
+        x = mx.random.normal((rows, k)).astype(mx.bfloat16)
+        assert _rel(linear(x), x.astype(mx.float32) @ weight.T) < 0.02
+    x = mx.random.normal((12, k)).astype(mx.bfloat16)
+    rows = mx.concatenate([linear(r[None]) for r in x])
+    with exact_rows():
+        assert mx.array_equal(linear(x), rows)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        assert mx.array_equal(linear(x), rows)
+    finally:
+        set_verify_qmm_armed(False)
+
+
+def test_trellis_launches_keep_no_state_between_calls():
+    tensors, _ = _trellis_matrix(np.random.default_rng(5), "t4", 256, 2048)
+    linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    xs = [mx.random.normal((1, rows, 2048)).astype(mx.bfloat16) for rows in (3, 40)]
+    alone = [linear(x) for x in xs]
+    mx.eval(alone)
+    compiled = mx.compile(linear)
+    for x, want in zip(xs, alone):
+        assert mx.array_equal(compiled(x), want)
+    for x, want in zip(xs, alone):
+        assert mx.array_equal(linear(x), want)
+    assert mx.array_equal(linear(xs[0][:, :2]), alone[0][:, :2])
+    batch = [mx.random.normal((1, 3, 2048)).astype(mx.bfloat16) for _ in range(8)]
+    alone = [linear(x) for x in batch]
+    mx.eval(alone)
+    together = [linear(x) for x in batch]
+    mx.eval(together)
+    assert all(mx.array_equal(a, b) for a, b in zip(together, alone))
+
+
+def test_stacked_siblings_decode_like_each_matrix():
+    rng = np.random.default_rng(3)
+    isign = _sign_bits(rng, 2048)
+    tensors = [
+        _trellis_matrix(rng, "t4", n, 2048, isign)[0] for n in (256, 128, 128, 128)
+    ]
+    siblings = nn.Module()
+    for name, t in zip("qkvi", tensors):
+        setattr(
+            siblings,
+            name,
+            TrellisLinear(name, {f"{name}.{k}": mx.array(v) for k, v in t.items()}),
+        )
+    xs = [mx.random.normal((1, rows, 2048)).astype(mx.bfloat16) for rows in (1, 3)]
+    want = [[getattr(siblings, name)(x) for name in "qkvi"] for x in xs]
+    install(siblings)
+    assert len({id(getattr(siblings, name)._group[0]) for name in "qkvi"}) == 1
+    for x, expected in zip(xs, want):
+        for name, y in zip("qkvi", expected):
+            assert mx.array_equal(getattr(siblings, name)(x), y)
+
+
+def test_dense_rows_gives_every_row_the_one_row_result():
+    weight = (mx.random.normal((32, 2048)) * 0.02).astype(mx.bfloat16)
+    x = mx.random.normal((1, 3, 2048)).astype(mx.bfloat16)
+    dense = gemv.DenseRows(weight)
+    rows = dense(x)
+    assert mx.array_equal(
+        rows, mx.concatenate([dense(x[:, i : i + 1]) for i in range(3)], axis=1)
+    )
+    assert _rel(rows, x @ weight.T) < 0.01
+
+
+def _tiny_qwen4_exp(tmp_path, **text):
     """A tiny Qwen4-Exp source whose experts the oQh kernels can serve."""
     from dataclasses import asdict
 
     from mlx.utils import tree_flatten
 
-    from omlx import oq
     from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
     # _tiny_config installs the vendored Qwen4-Exp model first.
@@ -569,8 +1028,11 @@ def _tiny_qwen4_exp(tmp_path, monkeypatch):
     # 384 = 3 x 128: the down projection rotates 128-wide blocks, as in
     # Qwen3.8-Flash-Next (640 = 5 x 128).
     cfg.text_config.moe_intermediate_size = 384
+    cfg.text_config.shared_expert_intermediate_size = 384
     cfg.text_config.linear_key_head_dim = 32
     cfg.text_config.linear_value_head_dim = 32
+    for key, value in text.items():
+        setattr(cfg.text_config, key, value)
     source = tmp_path / "source"
     source.mkdir()
     configure_ple_runtime(source, mode="resident")
@@ -589,71 +1051,125 @@ def _tiny_qwen4_exp(tmp_path, monkeypatch):
         json.dumps({"weight_map": {k: "model.safetensors" for k in weights}})
     )
     tokens = mx.array([[1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 7]], dtype=mx.int32)
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
     return source, tokens
 
 
-@pytest.mark.parametrize("level", [3.5, 4])
-def test_qwen4_exp_experts_round_trip(tmp_path, monkeypatch, level):
+@pytest.mark.parametrize("streamed", [True, False])
+def test_qwen4_exp_final_mixer_and_head_imatrix(tmp_path, monkeypatch, streamed):
+    from omlx import oq
+
+    source, tokens = _tiny_qwen4_exp(tmp_path)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    out = tmp_path / f"oq-{streamed}"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        4,
+        enhanced=True,
+        stream_calibration=streamed,
+        imatrix_num_samples=2,
+        imatrix_seq_length=6,
+        sensitivity_map_override={0: 1, 1: 1},
+    )
+    report = json.loads((out / "oq_imatrix_report.json").read_text())
+    assert report["missing"] == []
+    assert report["refine"]["status"] == "done"
+    assert report["refine"]["tensors"] >= 31
+
+
+def _tiny_qwen4_final_mixer():
+    from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
+
+    # _tiny_config installs the vendored Qwen4-Exp model first.
+    cfg = _tiny_config()
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
+
+    return Qwen4ExpGatedResidual(cfg.text_config, use_combine=False)
+
+
+def test_qwen4_exp_imatrix_keeps_mixer_when_head_capture_is_skipped():
+    from omlx import oq
+
+    mixer = _tiny_qwen4_final_mixer()
+    root = nn.Module()
+    root.language_model = nn.Module()
+    root.language_model.model = nn.Module()
+    root.language_model.model.hyper_connection_mixer = mixer
+    root.language_model.lm_head = nn.Linear(32, 64, bias=False)
+    collector = oq.OQImatrixCollector(skip=frozenset({"language_model.lm_head"}))
+    collector.install(root)
+    down = "language_model.model.hyper_connection_mixer.input_mix_weight_down"
+    try:
+        assert (
+            oq._collect_qwen4_exp_lm_head_imatrix(
+                root, mx.random.normal((1, 3, 64)), collector
+            )
+            is False
+        )
+        assert down in collector.entries
+    finally:
+        collector.restore(root)
+
+
+def test_qwen4_exp_refine_without_head_spec_still_processes_mixer():
+    from omlx import oq
+
+    mixer = _tiny_qwen4_final_mixer()
+    root = nn.Module()
+    root.language_model = nn.Module()
+    root.language_model.model = nn.Module()
+    core = root.language_model.model
+    core.hyper_connection_mixer = mixer
+    core.layers = []
+    root.language_model.lm_head = nn.Linear(32, 64, bias=False)
+    down = "language_model.model.hyper_connection_mixer.input_mix_weight_down"
+    weight = mixer.input_mix_weight_down.weight
+    packed, scales, biases = mx.quantize(weight, group_size=64, bits=4)
+    reads, writes = [], []
+
+    class Writer:
+        def spec(self, name):
+            return (4, 64) if name == down else None
+
+        def read(self, name):
+            reads.append(name)
+            return packed, scales, biases
+
+        def write(self, name, value):
+            writes.append(name)
+
+    stats = {
+        "tensors": 0,
+        "kept": 0,
+        "before": 0.0,
+        "after": 0.0,
+        "quantized": 0,
+    }
+    oq._refine_head(
+        root,
+        core.layers,
+        [mx.random.normal((1, 3, 64))],
+        Writer(),
+        stats,
+    )
+    assert reads == [down]
+    assert stats["tensors"] + stats["kept"] == 1
+    assert writes == ([down] if stats["tensors"] else [])
+
+
+@pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
+def test_qwen4_exp_experts_load(tmp_path, group_size):
     from mlx.utils import tree_flatten
     from mlx_vlm.models.qwen3_5.speculative_verifier import (
         Qwen3_5BatchInvariantForward,
     )
     from mlx_vlm.utils import load_model
 
-    from omlx import oq
-    from omlx.oqh.loading import install_load_hook
     from omlx.patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
 
-    source, tokens = _tiny_qwen4_exp(tmp_path, monkeypatch)
-    out = tmp_path / "oqh"
-    oq.quantize_oq_streaming(
-        str(source),
-        str(out),
-        level,
-        hadamard=True,
-        stream_calibration=True,
-        imatrix_num_samples=2,
-        imatrix_seq_length=6,
-        sensitivity_map_override={0: 1, 1: 1},
-    )
-    config = json.loads((out / "config.json").read_text())
-    entries = config[fmt.CONFIG_KEY]["tensors"]
-    # Only the routed experts: the trunk keeps its affine fast paths.
-    assert {p.rsplit(".", 2)[-2] + "." + p.rsplit(".", 1)[-1] for p in entries} == {
-        "switch_mlp.gate_proj",
-        "switch_mlp.up_proj",
-        "switch_mlp.down_proj",
-    }
-    assert {e["block"] for p, e in entries.items() if p.endswith("down_proj")} == {128}
-    # oQ4 keeps group scales on the rotated experts.
-    want_group = fmt.AFFINE_GROUP_SIZE if level >= 4 else None
-    assert {e.get("group_size") for e in entries.values()} == {want_group}
-
-    # Twin: the same checkpoint with the experts stored as dequantized BF16.
-    twin = tmp_path / "twin"
-    twin.mkdir()
-    weights = {}
-    for f in out.glob("*.safetensors"):
-        weights.update(mx.load(str(f)))
-    for path, e in entries.items():
-        signs = weights.pop(f"{path}.oqh_signs").reshape(-1).astype(mx.float32)
-        packed = weights[f"{path}.weight"]
-        if "group_size" in e:
-            scales = weights.pop(f"{path}.oqh_scales")
-            biases = weights.pop(f"{path}.oqh_biases")
-            w = quantize.dequantize_affine(
-                packed, scales, biases, e["bits"], signs, e["block"]
-            )
-        else:
-            rscale = weights.pop(f"{path}.rscale")
-            w = quantize.dequantize(packed, rscale, e["bits"], signs, e["block"])
-        weights[f"{path}.weight"] = w.astype(mx.bfloat16)
-    mx.save_safetensors(str(twin / "model.safetensors"), weights)
-    del config[fmt.CONFIG_KEY]
-    (twin / "config.json").write_text(json.dumps(config))
-
+    source, tokens = _tiny_qwen4_exp(tmp_path)
+    out, twin = _oqh_checkpoint(tmp_path, source, _ROUTED_ROLES, group_size)
     install_load_hook()
     models = {}
     for name, path in (("oqh", out), ("twin", twin)):
@@ -677,11 +1193,10 @@ def test_qwen4_exp_experts_round_trip(tmp_path, monkeypatch, level):
         assert mx.array_equal(verify[:, i : i + 1], one)
 
 
-def _tiny_glm5_next(tmp_path, monkeypatch):
+def _tiny_glm5_next(tmp_path, **overrides):
     """A tiny GLM-5.3 source with one sparse layer the oQh kernels can serve."""
     from mlx.utils import tree_flatten
 
-    from omlx import oq
     from omlx.patches import mlx_vlm_glm5_next_compat
     from tests.test_mlx_vlm_glm5_next_compat import _tiny_config
 
@@ -697,6 +1212,8 @@ def _tiny_glm5_next(tmp_path, monkeypatch):
     text.first_k_dense_replace = 1
     text.mlp_layer_types = ["dense", "sparse"]
     text.index_topk = 2048
+    for key, value in overrides.items():
+        setattr(text, key, value)
     source = tmp_path / "source"
     source.mkdir()
     mx.random.seed(11)
@@ -720,71 +1237,16 @@ def _tiny_glm5_next(tmp_path, monkeypatch):
     (source / "config.json").write_text(json.dumps(payload))
     mx.save_safetensors(str(source / "model.safetensors"), weights)
     tokens = mx.array([[1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 7]], dtype=mx.int32)
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
     return source, tokens
 
 
-@pytest.mark.parametrize("level", [3.5, 4], ids=["row", "group"])
-def test_glm5_next_experts_round_trip(tmp_path, monkeypatch, level):
+@pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
+def test_glm5_next_experts_load(tmp_path, group_size):
     from mlx.utils import tree_flatten
     from mlx_vlm.utils import load_model
 
-    from omlx import oq
-    from omlx.oqh.loading import install_load_hook
-
-    source, tokens = _tiny_glm5_next(tmp_path, monkeypatch)
-    out = tmp_path / "oqh"
-    oq.quantize_oq_streaming(
-        str(source),
-        str(out),
-        level,
-        hadamard=True,
-        imatrix_num_samples=2,
-        imatrix_seq_length=6,
-        sensitivity_map_override={0: 1, 1: 1},
-    )
-    config = json.loads((out / "config.json").read_text())
-    entries = config[fmt.CONFIG_KEY]["tensors"]
-    assert {p.split(".mlp.")[-1] for p in entries} == {
-        "switch_mlp.gate_proj",
-        "switch_mlp.up_proj",
-        "switch_mlp.down_proj",
-    }
-    # TP2 splits the down projection's 256 inputs: 128-wide blocks.
-    assert {e["block"] for p, e in entries.items() if p.endswith("down_proj")} == {128}
-    want_group = fmt.AFFINE_GROUP_SIZE if level >= fmt.AFFINE_LEVEL else None
-    assert {e.get("group_size") for e in entries.values()} == {want_group}
-
-    twin = tmp_path / "twin"
-    twin.mkdir()
-    weights = {}
-    for f in out.glob("*.safetensors"):
-        weights.update(mx.load(str(f)))
-    for path, e in entries.items():
-        signs = weights.pop(f"{path}.oqh_signs").reshape(-1).astype(mx.float32)
-        if "group_size" in e:
-            w = quantize.dequantize_affine(
-                weights[f"{path}.weight"],
-                weights.pop(f"{path}.oqh_scales"),
-                weights.pop(f"{path}.oqh_biases"),
-                e["bits"],
-                signs,
-                e["block"],
-            )
-        else:
-            w = quantize.dequantize(
-                weights[f"{path}.weight"],
-                weights.pop(f"{path}.rscale"),
-                e["bits"],
-                signs,
-                e["block"],
-            )
-        weights[f"{path}.weight"] = w.astype(mx.bfloat16)
-    mx.save_safetensors(str(twin / "model.safetensors"), weights)
-    del config[fmt.CONFIG_KEY]
-    (twin / "config.json").write_text(json.dumps(config))
-
+    source, tokens = _tiny_glm5_next(tmp_path)
+    out, twin = _oqh_checkpoint(tmp_path, source, _ROUTED_ROLES, group_size, True)
     install_load_hook()
     oqh_model = load_model(out, lazy=False, strict=True)
     twin_model = load_model(twin, lazy=False, strict=True)
@@ -850,7 +1312,215 @@ def test_glm5_next_fused_decode_kernels_read_oqh_experts(group_size):
     assert _rel(verify, reference(rows)) < 0.03
 
 
-def _tiny_hy_v4(tmp_path, monkeypatch, kind):
+def _trellis_linear(rng, n, k, isign=None):
+    tensors = _trellis_matrix(rng, "t4", n, k, isign)[0]
+    return TrellisLinear("p", {f"p.{name}": mx.array(v) for name, v in tensors.items()})
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_glm5_next_kda_decode_step_runs_on_trellis_projections(
+    glm5_fused_decode, monkeypatch, verify
+):
+    language = glm5_fused_decode
+    rng = np.random.default_rng(40)
+    layer = _kda_layer(seed=40)
+    isign = _sign_bits(rng, 1024)
+    for name, n in (
+        ("q_proj", 1024),
+        ("k_proj", 1024),
+        ("v_proj", 1024),
+        ("g_a_proj", 128),
+    ):
+        setattr(layer, name, _trellis_linear(rng, n, 1024, isign))
+    fg = layer.forget_gate
+    fg.f_a_proj = _trellis_linear(rng, 128, 1024, isign)
+    fg.f_b_proj = _trellis_linear(rng, 1024, 128)
+    layer.g_b_proj = _trellis_linear(rng, 1024, 128)
+    install(layer)
+    if verify:
+        assert glm5_next_vlm_runtime.apply() and apply_verify_qmm_patch()
+    fused_cache, reference_cache = _arrays_cache(), _arrays_cache()
+    prompt = (mx.random.normal((1, 12, 1024)) * 0.8).astype(mx.bfloat16)
+    monkeypatch.setattr(language, "_DECODE_FUSION", False)
+    for cache in (fused_cache, reference_cache):
+        mx.eval(layer(prompt, cache=cache))
+    sink = {"gdn_sink": []} if verify else {}
+    for width in (1, 1, 4, 1, 8):
+        x = mx.random.normal((1, width, 1024)).astype(mx.bfloat16)
+        set_verify_qmm_armed(verify)
+        try:
+            monkeypatch.setattr(language, "_DECODE_FUSION", False)
+            reference = layer(x, cache=reference_cache, **sink)
+            monkeypatch.setattr(language, "_DECODE_FUSION", True)
+            before = glm_kernels.STATS["kda"]
+            fused = layer(x, cache=fused_cache, **sink)
+        finally:
+            set_verify_qmm_armed(False)
+        assert glm_kernels.STATS["kda"] == before + 1
+        for a, b in ((fused, reference), (fused_cache[1], reference_cache[1])):
+            assert mx.array_equal(a, b).item(), width
+
+
+def test_glm5_next_trellis_moe_folds_the_shared_expert(glm5_fused_decode):
+    language = glm5_fused_decode
+    text = _tiny_config().text_config
+    text.hidden_size, text.moe_intermediate_size = 512, 256
+    text.n_routed_experts, text.n_shared_experts = 8, 1
+    text.num_experts_per_tok, text.swiglu_limit = 2, 10.0
+    moe = language.Glm5NextMoE(text)
+    rng = np.random.default_rng(9)
+    post = _sign_bits(rng, 512)
+    weights = {}
+    for proj, n, k, isign in (
+        ("gate_up_proj", 512, 512, post),
+        ("down_proj", 512, 256, None),
+    ):
+        tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
+        weights.update({f"e.{proj}.{name}": mx.array(v) for name, v in tensors.items()})
+    moe.switch_mlp = TrellisExperts(moe.switch_mlp, "e", weights)
+    shared = moe.shared_experts
+    shared.gate_proj = _trellis_linear(rng, 256, 512, post)
+    shared.up_proj = _trellis_linear(rng, 256, 512, post)
+    shared.down_proj = _trellis_linear(rng, 512, 256)
+    install(moe)
+    x = (mx.random.normal((1, 3, 512)) * 2).astype(mx.bfloat16)
+    indices = mx.array([[[0, 3], [1, 2], [3, 1]]], dtype=mx.uint32)
+    scores = mx.array([[[0.7, 0.3], [0.5, 0.5], [0.2, 0.8]]], dtype=mx.float32)
+    want = moe.switch_mlp(x, indices, scores=scores, weighted_sum=True) + shared(x)
+    rows = moe._trellis_experts(x, indices, scores)
+    assert _rel(rows, want) < 0.01
+    for i in range(3):
+        one = moe._trellis_experts(
+            x[:, i : i + 1], indices[:, i : i + 1], scores[:, i : i + 1]
+        )
+        assert mx.array_equal(rows[:, i : i + 1], one).item()
+
+
+def test_trellis_moe_adds_a_float16_residual_without_bf16_rounding():
+    rng = np.random.default_rng(11)
+    weights = {}
+    for proj, n, k, isign in (
+        ("gate_up_proj", 512, 512, _sign_bits(rng, 512)),
+        ("down_proj", 512, 256, None),
+    ):
+        tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
+        weights.update({f"e.{proj}.{name}": mx.array(v) for name, v in tensors.items()})
+    block = TrellisExperts(nn.Module(), "e", weights).kernels(2)
+    for rows in (3, 80, 300):
+        x = (mx.random.normal((rows, 512)) * 0.1).astype(mx.float16)
+        inds = mx.argsort(mx.random.uniform(shape=(rows, 8)), axis=-1)[:, :2]
+        scores = mx.full((rows, 2), 0.5, dtype=mx.float16)
+        steps = mx.arange(rows * 512).reshape(rows, 512) % 64
+        residual = (1 + steps * 2.0**-10).astype(mx.float16)
+        want = residual.astype(mx.float32) + block(x, inds, scores).astype(mx.float32)
+        got = block(x, inds, scores, residual)
+        assert got.dtype == mx.float16
+        assert mx.max(mx.abs(got.astype(mx.float32) - want)).item() <= 2.0**-10
+
+
+def test_trellis_moe_verify_rows_route_like_decode_rows():
+    rng = np.random.default_rng(17)
+    experts, hidden, inter, w = 128, 512, 128, codes.SPEC["t3"]["W"]
+
+    def stack(lead, n, k, isign=None):
+        count, rot = int(np.prod(lead)), min(k & -k, 4096)
+        words = rng.integers(0, 2**32, (*lead, n, k * w // 256), dtype=np.uint64)
+        return {
+            "tq_words": words.astype(np.uint32),
+            "tq_rscale": rng.uniform(0.5, 1.5, (*lead, n)).astype(np.float32) * 1e-3,
+            "tq_osign": _sign_bits(rng, count * n).reshape(*lead, n // 128, 4),
+            "tq_isign": (
+                _sign_bits(rng, count * k).reshape(*lead, k // rot, rot // 32)
+                if isign is None
+                else isign
+            ),
+        }
+
+    isign = _sign_bits(rng, hidden).reshape(1, hidden // 32)
+    weights = {}
+    for name, tensors in (
+        ("switch_mlp.gate_up_proj", stack((experts,), 2 * inter, hidden, isign)),
+        ("switch_mlp.down_proj", stack((experts,), hidden, inter)),
+        ("shared_expert.gate_up_proj", stack((), 2 * inter, hidden, isign)),
+        ("shared_expert.down_proj", stack((), hidden, inter)),
+    ):
+        weights.update({f"m.{name}.{k}": mx.array(v) for k, v in tensors.items()})
+    block = nn.Module()
+    block.gate = nn.Linear(hidden, experts, bias=False)
+    block.shared_expert_gate = nn.Linear(hidden, 1, bias=False)
+    for linear in (block.gate, block.shared_expert_gate):
+        linear.weight = mx.array(rng.normal(0, 0.05, linear.weight.shape), mx.bfloat16)
+    block.top_k, block.norm_topk_prob = 8, True
+    moe = TrellisMoE(block, "m", weights)
+    x = mx.array(rng.normal(0, 1, (1, 12, hidden)), mx.bfloat16)
+    router = router_gemv(block.gate.weight)
+    rows = [
+        moe.kernels()(r, *softmax_topk_row(router(r), 8))
+        for r in mx.split(x, 12, axis=1)
+    ]
+    assert mx.array_equal(moe(x), mx.concatenate(rows, axis=1)).item()
+
+
+def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
+    rng = np.random.default_rng(19)
+    weights = {}
+    for proj, n, k, isign in (
+        ("gate_up_proj", 512, 512, _sign_bits(rng, 512)),
+        ("down_proj", 512, 256, None),
+    ):
+        tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
+        weights.update({f"e.{proj}.{name}": mx.array(v) for name, v in tensors.items()})
+    block = TrellisExperts(nn.Module(), "e", weights).kernels(2)
+    x = (mx.random.normal((3, 512)) * 0.1).astype(mx.bfloat16)
+    inds = mx.argsort(mx.random.uniform(shape=(3, 8)), axis=-1)[:, :2]
+    scores = mx.full((3, 2), 0.5, dtype=mx.bfloat16)
+    (parts,) = block._gate_up(x, inds)
+    first = block._summed(x, parts, inds, scores, None, mx.bfloat16)
+    mx.eval(first)
+    second = block._summed(x, parts, inds, scores, None, mx.bfloat16)
+    assert mx.array_equal(first, second).item()
+
+
+def test_trellis_modules_take_empty_inputs():
+    rng = np.random.default_rng(13)
+    weights = {}
+    for proj, n, k, isign in (
+        ("gate_up_proj", 512, 512, _sign_bits(rng, 512)),
+        ("down_proj", 512, 256, None),
+    ):
+        tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
+        weights.update({f"e.{proj}.{name}": mx.array(v) for name, v in tensors.items()})
+    experts = TrellisExperts(nn.Module(), "e", weights)
+    x = mx.zeros((1, 0, 512), dtype=mx.bfloat16)
+    inds = mx.zeros((1, 0, 2), dtype=mx.uint32)
+    scores = mx.zeros((1, 0, 2), dtype=mx.bfloat16)
+    assert _trellis_linear(rng, 256, 512)(x).shape == (1, 0, 256)
+    assert experts(x, inds).shape == (1, 0, 2, 512)
+    assert experts(x, inds, scores=scores, weighted_sum=True).shape == (1, 0, 512)
+
+
+def test_trellis_fold_refuses_a_shared_expert_on_another_code():
+    rng = np.random.default_rng(10)
+    post = _sign_bits(rng, 512)
+    weights = {}
+    for proj, n, k, isign in (
+        ("gate_up_proj", 512, 512, post),
+        ("down_proj", 512, 256, None),
+    ):
+        tensors = _trellis_experts(rng, "t4", n, k, isign)[0]
+        weights.update({f"e.{proj}.{name}": mx.array(v) for name, v in tensors.items()})
+    experts = TrellisExperts(nn.Module(), "e", weights)
+    down = _trellis_matrix(rng, "t3", 512, 256)[0]
+    shared = (
+        _trellis_linear(rng, 256, 512, post),
+        _trellis_linear(rng, 256, 512, post),
+        TrellisLinear("d", {f"d.{name}": mx.array(v) for name, v in down.items()}),
+    )
+    with pytest.raises(ValueError, match="codes t4/t4/t3"):
+        fold_shared(experts, shared, 2)
+
+
+def _tiny_hy_v4(tmp_path, kind):
     """A tiny Hy4 or Hy4-flash source whose routed experts oQh can serve.
 
     All experts are routed per token so tiny rounding differences cannot flip
@@ -858,15 +1528,10 @@ def _tiny_hy_v4(tmp_path, monkeypatch, kind):
     """
     from mlx.utils import tree_flatten
 
-    from omlx import oq
-    from omlx.patches import mlx_lm_mtp
     from omlx.patches.hy_v4 import apply_patch
     from tests import test_hy_v4
 
     apply_patch()
-    # oQ's calibration loader leaves the process-wide MTP flag as the
-    # pre-load patches set it; keep that out of later tests.
-    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", mlx_lm_mtp.is_mtp_active())
     cfg = test_hy_v4._hy4_config() if kind == "hy4" else test_hy_v4._flash_config()
     text = cfg["text_config"]
     text.update(
@@ -891,60 +1556,18 @@ def _tiny_hy_v4(tmp_path, monkeypatch, kind):
     (source / "config.json").write_text(json.dumps(cfg))
     mx.save_safetensors(str(source / "model.safetensors"), weights)
     tokens = mx.array([[10 + (7 * i) % 250 for i in range(32)]], dtype=mx.int32)
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
     return source, tokens
 
 
 @pytest.mark.parametrize("kind", ["hy4", "flash"])
-def test_hy_v4_experts_round_trip(tmp_path, monkeypatch, kind):
+def test_hy_v4_experts_load(tmp_path, kind):
     from mlx.utils import tree_flatten
     from mlx_vlm.utils import load_model
 
-    from omlx import oq
     from omlx.oqh import runtime
 
-    source, tokens = _tiny_hy_v4(tmp_path, monkeypatch, kind)
-    out = tmp_path / "oqh"
-    oq.quantize_oq_streaming(
-        str(source),
-        str(out),
-        4,
-        hadamard=True,
-        imatrix_num_samples=1,
-        imatrix_seq_length=32,
-        sensitivity_map_override={i: 1 for i in range(6)},
-        preserve_mtp=True,
-    )
-    config = json.loads((out / "config.json").read_text())
-    entries = config[fmt.CONFIG_KEY]["tensors"]
-    assert {p.split(".mlp.")[-1] for p in entries} == {
-        "switch_mlp.gate_proj",
-        "switch_mlp.up_proj",
-        "switch_mlp.down_proj",
-    }
-    assert config["dfly_num_hidden_layers"] == 2
-
-    twin = tmp_path / "twin"
-    twin.mkdir()
-    weights = {}
-    for f in out.glob("*.safetensors"):
-        weights.update(mx.load(str(f)))
-    for path, e in entries.items():
-        signs = weights.pop(f"{path}.oqh_signs").reshape(-1).astype(mx.float32)
-        w = quantize.dequantize_affine(
-            weights[f"{path}.weight"],
-            weights.pop(f"{path}.oqh_scales"),
-            weights.pop(f"{path}.oqh_biases"),
-            e["bits"],
-            signs,
-            e["block"],
-        )
-        weights[f"{path}.weight"] = w.astype(mx.bfloat16)
-    mx.save_safetensors(str(twin / "model.safetensors"), weights)
-    del config[fmt.CONFIG_KEY]
-    (twin / "config.json").write_text(json.dumps(config))
-
+    source, tokens = _tiny_hy_v4(tmp_path, kind)
+    out, twin = _oqh_checkpoint(tmp_path, source, _ROUTED_ROLES, 128)
     install_load_hook()
     oqh_model = load_model(out, lazy=False, strict=True)
     twin_model = load_model(twin, lazy=False, strict=True)
@@ -957,124 +1580,6 @@ def test_hy_v4_experts_round_trip(tmp_path, monkeypatch, kind):
     assert fused == (kind == "hy4")
     want = twin_model(tokens).logits.astype(mx.float32)
     assert _rel(oqh_model(tokens).logits, want) < 0.03
-
-
-def test_deepseek_v41_oqh_experts_export_and_load(tmp_path, monkeypatch):
-    from omlx import oq
-    from omlx.oqh.modules import OqhSwitchLinear
-    from omlx.patches.deepseek_v41.loading import load
-    from omlx.patches.deepseek_v41.oq import quantize as quantize_v41
-    from tests.test_deepseek_v41 import write_checkpoint
-
-    source, _ = write_checkpoint(tmp_path, vision=False, dim=256, moe_inter_dim=256)
-    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    out = tmp_path / "oqh"
-    quantize_v41(
-        source,
-        out,
-        oq_level=3,
-        enhanced=True,
-        hadamard=True,
-        target_bpw=32,
-        hard_cap_bpw=32,
-        imatrix_num_samples=2,
-        imatrix_seq_length=8,
-        sensitivity_map_override={i: 1.0 for i in range(5)},
-    )
-    config = json.loads((out / "config.json").read_text())
-    entries = config[fmt.CONFIG_KEY]["tensors"]
-    # Only the routed experts; the trunk and shared expert keep their oQ format.
-    assert {n.rsplit(".", 1)[-1] for n in entries} == {"w1", "w2", "w3"}
-    assert all(".ffn.experts." in n for n in entries)
-    assert not set(entries) & set(config["omlx_deepseek_v41"]["quantized_modules"])
-
-    # Twin: the same export with the experts stored as dequantized BF16.
-    twin = tmp_path / "twin"
-    twin.mkdir()
-    weights = {}
-    for f in out.glob("*.safetensors"):
-        weights.update(mx.load(str(f)))
-    for path, e in entries.items():
-        signs = weights.pop(f"{path}.oqh_signs").reshape(-1).astype(mx.float32)
-        w = quantize.dequantize(
-            weights[f"{path}.weight"],
-            weights.pop(f"{path}.rscale"),
-            e["bits"],
-            signs,
-            e["block"],
-        )
-        weights[f"{path}.weight"] = w.astype(mx.bfloat16)
-    mx.save_safetensors(str(twin / "model.safetensors"), weights)
-    for f in out.iterdir():
-        if f.suffix != ".safetensors" and f.name not in (
-            "config.json",
-            "model.safetensors.index.json",
-        ):
-            (twin / f.name).write_bytes(f.read_bytes())
-    del config[fmt.CONFIG_KEY]
-    (twin / "config.json").write_text(json.dumps(config))
-    (twin / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {k: "model.safetensors" for k in weights}})
-    )
-
-    model, _ = load(out)
-    reference, _ = load(twin)
-    try:
-        experts = model.language_model.layers[0].ffn.experts
-        assert isinstance(experts.w1, OqhSwitchLinear)
-        # Same routes on both sides: routing flips in a tiny random model
-        # would hide the expert arithmetic.
-        x = mx.random.normal((1, 4, 1, 1, 256))
-        idx = mx.array([[[0, 1], [2, 3], [1, 2], [3, 0]]])
-        weights = mx.full((1, 4, 2), 0.5)
-        want = reference.language_model.layers[0].ffn.experts(x, idx, weights)
-        assert _rel(experts(x, idx, weights), want) < 0.02
-        assert mx.isfinite(model(mx.array([[3, 4, 5, 6, 7]]))).all().item()
-    finally:
-        model.close()
-        reference.close()
-
-
-def test_deepseek_v41_oqh_stages_match_one_forward(tmp_path, monkeypatch):
-    """Rows carried across stages give the experts of one forward over all layers."""
-    from omlx import oq
-    from omlx.patches.deepseek_v41.oqh import write_experts
-    from tests.test_deepseek_v41 import write_checkpoint
-
-    source, _ = write_checkpoint(tmp_path, vision=False, dim=256, moe_inter_dim=256)
-    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    widths = {
-        f"language_model.layers.{i}.ffn.experts.{part}": 3
-        for i in range(5)
-        for part in ("w1", "w3", "w2")
-    }
-
-    class Writer:
-        def __init__(self):
-            self.values = {}
-
-        def add(self, values):
-            self.values.update(values)
-
-    outputs = []
-    # One layer per stage carries every row's stream four times; five per stage
-    # is a single forward.
-    for per_pass in (1, 5):
-        writer = Writer()
-        write_experts(
-            source,
-            writer,
-            widths,
-            num_samples=2,
-            seq_length=8,
-            layers_per_pass=per_pass,
-        )
-        outputs.append(writer.values)
-    assert outputs[0].keys() == outputs[1].keys()
-    for key, value in outputs[0].items():
-        assert mx.array_equal(value, outputs[1][key]), key
 
 
 def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
@@ -1103,3 +1608,443 @@ def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
     )
     with pytest.raises(ValueError):
         tensor_slice(f"{down}.oqh_signs", signs, 0, 2, TensorSplit((1, 1), (15, 1)))
+
+
+def test_trellis_plan_keeps_each_group_within_its_planned_bytes():
+    layer = "model.layers.0"
+    shapes = {
+        f"{layer}.self_attn.q_proj": (1024, 512),
+        f"{layer}.mlp.gate_proj": (1024, 512),
+        f"{layer}.mlp.up_proj": (1024, 512),
+        f"{layer}.mlp.down_proj": (512, 1024),
+        f"{layer}.mlp.switch_mlp.gate_proj": (8, 512, 512),
+        f"{layer}.mlp.switch_mlp.up_proj": (8, 512, 512),
+        f"{layer}.mlp.switch_mlp.down_proj": (8, 512, 512),
+    }
+    bits = dict.fromkeys(shapes, 3)
+    bits[f"{layer}.self_attn.q_proj"] = 8
+    bits[f"{layer}.mlp.down_proj"] = 5
+    plan = targets.trellis_plan(bits, shapes, {})
+    codes_of = {p: s["code"] for p, s in plan["tensors"].items()}
+    assert codes_of[f"{layer}.self_attn.q_proj"] == "t6"
+    assert codes_of[f"{layer}.mlp.gate_proj"] == codes_of[f"{layer}.mlp.up_proj"]
+    assert (
+        len(
+            {
+                codes_of[f"{layer}.mlp.switch_mlp.{p}_proj"]
+                for p in ("gate", "up", "down")
+            }
+        )
+        == 1
+    )
+    groups = plan["groups"]
+    assert sum(g["bytes"] for g in groups.values()) <= sum(
+        g["budget"] for g in groups.values()
+    )
+    assert groups["mlp"]["bytes"] <= groups["mlp"]["budget"]
+    partial = {f"{layer}.mlp.switch_mlp.{p}_proj" for p in ("gate", "up")}
+    assert targets.whole_units(partial | {f"{layer}.mlp.down_proj"}) == {
+        f"{layer}.mlp.down_proj"
+    }
+    shared = {f"{layer}.mlp.shared_expert.{p}_proj" for p in ("gate", "up", "down")}
+    assert targets.whole_units(shared | partial) == set()
+    assert targets.trellis_plan({}, {}, {}) == {"tensors": {}, "groups": {}}
+    for names in (("gate_proj", "up_proj", "down_proj"), ("w1", "w3", "w2")):
+        paths = [f"{layer}.mlp.shared_experts.{n}" for n in names]
+        plan = targets.trellis_plan(
+            dict(zip(paths, (3, 3, 4))),
+            dict(zip(paths, ((512, 1024), (512, 1024), (1024, 512)))),
+            {},
+        )
+        assert len({plan["tensors"][p]["code"] for p in paths}) == 1
+
+
+_SEARCH_DIGESTS = {
+    "t2": "8a8b2077de80bea0",
+    "t2p5": "441880dbbc92c817",
+    "t3": "a697bf9d5f24042d",
+    "t3p5": "43481f118b1caafa",
+    "t4": "5a6c683f117d63da",
+    "t5": "814aa67b9dae2c67",
+    "t6": "9181c979c029222f",
+}
+
+
+@pytest.mark.parametrize("code", sorted(_SEARCH_DIGESTS))
+def test_trellis_search_keeps_its_states(code):
+    rng = np.random.default_rng(0)
+    tiles = mx.array(rng.standard_normal((64, 64, 4)).astype(np.float32))
+    states, fine, status = encode.search(tiles, code)
+    assert not np.array(status).any()
+    found = np.array(states).tobytes() + np.array(fine).tobytes()
+    assert hashlib.sha256(found).hexdigest()[:16] == _SEARCH_DIGESTS[code]
+
+
+@pytest.mark.parametrize("code", ["t2", "t3p5", "t6"])
+def test_trellis_rounding_serves_the_weight_and_keeps_zero_rows(code):
+    rng = np.random.default_rng(1)
+    n, k = 256, 1024
+    w = rng.standard_normal((n, k)).astype(np.float32) * 0.02
+    w[:128] = 0.0
+    x = rng.standard_normal((2048, k)).astype(np.float32)
+    ineg = quantize.negative_signs("in", k)
+    out = {}
+    engine = quantize.Engine()
+    factors = quantize.factor(mx.array(x.T @ x)[None], ineg)
+    oneg = quantize.negative_signs("out", n)[None]
+    engine.jobs.append(
+        quantize.Job(code, mx.array(w)[None], ineg, oneg, factors, out.update)
+    )
+    while engine.jobs:
+        engine.step()
+    tensors = {
+        f"p.{k}": mx.array(v if k == "tq_isign" else v[0]) for k, v in out.items()
+    }
+    rows = mx.array(x[:8]).astype(mx.bfloat16)
+    y = TrellisLinear("p", tensors)(rows).astype(mx.float32)
+    want = rows.astype(mx.float32) @ mx.array(w).T
+    assert mx.all(y[:, :128] == 0).item()
+    assert _rel(y[:, 128:], want[:, 128:]) < 0.5
+
+
+@pytest.mark.parametrize("code", ["t2", "t3p5", "t6"])
+def test_trellis_rounding_gives_dead_inputs_near_zero_weights(code):
+    rng = np.random.default_rng(2)
+    n, k = 256, 640
+    w = rng.standard_normal((n, k)).astype(np.float32) * 0.02
+    x = rng.standard_normal((2048, k)).astype(np.float32)
+    x[:, :128] = 0.0
+    ineg = quantize.negative_signs("in", k)
+    out = {}
+    engine = quantize.Engine()
+    factors = quantize.factor(mx.array(x.T @ x)[None], ineg)
+    oneg = quantize.negative_signs("out", n)[None]
+    engine.jobs.append(
+        quantize.Job(code, mx.array(w)[None], ineg, oneg, factors, out.update)
+    )
+    while engine.jobs:
+        engine.step()
+    tensors = {
+        f"p.{k}": mx.array(v if k == "tq_isign" else v[0]) for k, v in out.items()
+    }
+    weight = TrellisLinear("p", tensors)(mx.eye(k, dtype=mx.bfloat16))
+    dead, live = (
+        mx.sqrt(mx.mean(part.astype(mx.float32) ** 2)).item()
+        for part in (weight[:128], weight[128:])
+    )
+    assert dead < 0.25 * live
+
+
+@pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
+    config = {
+        "model_type": "qwen3_5_moe" if moe else "qwen3_5",
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "linear_num_value_heads": 8,
+        "linear_num_key_heads": 1,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "vocab_size": 64,
+        "full_attention_interval": 2,
+        "max_position_embeddings": 512,
+        "tie_word_embeddings": False,
+    }
+    if moe:
+        config.update(
+            num_experts=8,
+            num_experts_per_tok=2,
+            shared_expert_intermediate_size=512,
+            moe_intermediate_size=512,
+        )
+    module = qwen3_5_moe if moe else qwen3_5
+    mx.random.seed(3)
+    source = module.Model(module.ModelArgs.from_dict(config))
+    source.set_dtype(mx.bfloat16)
+    src, out = tmp_path / "src", tmp_path / "oq3h"
+    src.mkdir()
+    mx.save_safetensors(
+        str(src / "model.safetensors"), dict(tree_flatten(source.parameters()))
+    )
+    (src / "config.json").write_text(json.dumps(config))
+    tokens = mx.array([[(7 * i + 3 + 5 * r) % 64 for i in range(48)] for r in range(4)])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    oq.quantize_oq_streaming(
+        str(src),
+        str(out),
+        3,
+        hadamard=True,
+        imatrix_num_samples=4,
+        imatrix_seq_length=48,
+        sensitivity_map_override={0: 1.0, 1: 2.0},
+    )
+    built = json.loads((out / "config.json").read_text())
+    assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    install_load_hook()
+    model, _ = load_model(out)
+    kinds = {type(m).__name__ for _, m in model.named_modules()}
+    assert ({"TrellisLinear", "TrellisMoE"} if moe else {"TrellisLinear"}) <= kinds
+    want = source(tokens[:1, :24]).astype(mx.float32)
+    got = model(tokens[:1, :24]).astype(mx.float32)
+    lp = want - mx.logsumexp(want, -1, keepdims=True)
+    lq = got - mx.logsumexp(got, -1, keepdims=True)
+    assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
+
+
+_FAMILIES = {
+    "qwen4_exp": dict(
+        build=lambda p: _tiny_qwen4_exp(
+            p, head_dim=128, hc_lowrank=128, indexer_head_dim=128, ple_embed_dim=256
+        ),
+        layers=2,
+        module="TrellisMoE",
+    ),
+    "glm5_next": dict(
+        build=lambda p: _tiny_glm5_next(
+            p,
+            intermediate_size=256,
+            linear_head_dim=128,
+            q_lora_rank=128,
+            kv_lora_rank=128,
+            qk_nope_head_dim=64,
+            v_head_dim=64,
+            index_head_dim=128,
+        ),
+        layers=2,
+        module="TrellisExperts",
+    ),
+    "hy4": dict(build=lambda p: _tiny_hy_v4(p, "hy4"), layers=6, streamed=False),
+    "flash": dict(build=lambda p: _tiny_hy_v4(p, "flash"), layers=6, streamed=False),
+}
+
+
+@pytest.mark.parametrize("family", sorted(_FAMILIES))
+def test_oqh_build_serves_each_family(
+    tmp_path, monkeypatch, family
+):
+    spec = _FAMILIES[family]
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", mlx_lm_mtp.is_mtp_active())
+    source, tokens = spec["build"](tmp_path)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    out = tmp_path / "oq3h"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        3,
+        hadamard=True,
+        stream_calibration=spec.get("streamed", True),
+        imatrix_num_samples=int(tokens.shape[0]),
+        imatrix_seq_length=int(tokens.shape[1]),
+        sensitivity_map_override=dict.fromkeys(range(spec["layers"]), 1),
+    )
+    built = json.loads((out / "config.json").read_text())
+    assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    if family == "qwen4_exp":
+        hc = [k for k in built["quantization"] if "hyper_connection.input_mix" in k]
+        assert len(hc) == 8
+    install_load_hook()
+    models = {}
+    for name, path in (("v2", out), ("twin", _decoded_twin(out, tmp_path / "twin"))):
+        if family == "qwen4_exp":
+            configure_qwen4_exp_runtime(path, mode="resident", mtp_enabled=False)
+        models[name] = load_vlm_model(path, lazy=False, strict=True)
+    module = spec.get("module", "TrellisExperts")
+    assert {module, "TrellisLinear"} <= {
+        type(m).__name__ for _, m in models["v2"].named_modules()
+    }
+    for ids in (tokens, tokens[:1, :1], tokens[:, :1]):
+        want = models["twin"](ids).logits
+        assert _rel(models["v2"](ids).logits, want) < 0.05
+    exact = [
+        m
+        for _, m in models["v2"].named_modules()
+        if hasattr(m, "_exact_experts") and type(m.switch_mlp).__name__ == module
+    ]
+    assert bool(exact) == (family in ("hy4", "flash"))
+    for moe in exact:
+        gate_up = moe.switch_mlp["gate_up_proj"]
+        routed = mx.random.normal((3, gate_up["tq_isign"].size * 32))
+        order = mx.argsort(mx.random.uniform(shape=(3, gate_up["tq_words"].shape[0])))
+        inds = order[:, : moe.gate._top_k]
+        weights = mx.softmax(mx.random.normal(inds.shape), -1)
+        want = moe.switch_mlp(routed, inds, scores=weights, weighted_sum=True)
+        assert _rel(moe._exact_experts(routed, inds, weights), want) < 1e-3
+    if not exact:
+        return
+    monkeypatch.setattr(verify_dispatch, "eligible", lambda rows: 2 <= rows <= 6)
+    layer = next(
+        m
+        for _, m in models["v2"].named_modules()
+        if hasattr(m, "_verify_moe_graph") and m.mlp is exact[0]
+    )
+    x = mx.random.normal((1, 3, layer.mlp.gate.weight.shape[1])).astype(mx.bfloat16)
+    want = layer.mlp(x)
+    assert _rel(layer._mlp_forward(x), want) < 1e-3
+    assert layer._verify_moe_graph is not None
+    assert mx.array_equal(layer.mlp(x), want)
+    caches = {name: model.make_cache() for name, model in models.items()}
+    steps = ((tokens[:, :-6], False), (tokens[:, -6:-3], False), (tokens[:, -3:], True))
+    for ids, undo in steps:
+        cache_rollback.set_undo_armed(undo)
+        try:
+            got, want = (
+                models[name].language_model(ids, cache=caches[name]).logits
+                for name in ("v2", "twin")
+            )
+        finally:
+            cache_rollback.set_undo_armed(False)
+        assert _rel(got, want) < 0.05
+    assert layer._verify_tail_graph is not None
+    text = models["v2"].language_model.model
+    assert text._verify_stack.graphs
+
+
+class _Interrupted(Exception):
+    pass
+
+
+def _shard_tensors(out):
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    loaded = {f: mx.load(str(out / f)) for f in set(index["weight_map"].values())}
+    return {k: loaded[f][k] for k, f in index["weight_map"].items()}
+
+
+def test_oqh_build_resumes_from_its_finished_shards(tmp_path, monkeypatch):
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", mlx_lm_mtp.is_mtp_active())
+    source, tokens = _FAMILIES["qwen4_exp"]["build"](tmp_path)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    monkeypatch.setattr(oq, "_MAX_SHARD_BYTES", 1)
+    monkeypatch.setattr(writer, "_MIN_TILES", 1)
+
+    def build(out):
+        oq.quantize_oq_streaming(
+            str(source),
+            str(out),
+            3,
+            hadamard=True,
+            stream_calibration=False,
+            imatrix_num_samples=int(tokens.shape[0]),
+            imatrix_seq_length=int(tokens.shape[1]),
+            sensitivity_map_override={0: 1, 1: 1},
+        )
+
+    build(tmp_path / "full")
+    flush = writer.OqhWriter._flush_oqh
+
+    def flush_once(self):
+        flush(self)
+        raise _Interrupted
+
+    out = tmp_path / "resumed"
+    monkeypatch.setattr(writer.OqhWriter, "_flush_oqh", flush_once)
+    with pytest.raises(_Interrupted):
+        build(out)
+    kept = {
+        k.rsplit(".", 1)[0]
+        for f in out.glob("model-*-of-PLACEHOLDER.safetensors")
+        for k in mx.load(str(f))
+        if k.endswith(".tq_words")
+    }
+    assert kept
+    monkeypatch.setattr(writer.OqhWriter, "_flush_oqh", flush)
+    start = writer.OqhWriter._start
+    encoded = []
+
+    def record(self, path, *args, **kw):
+        encoded.append(path)
+        return start(self, path, *args, **kw)
+
+    monkeypatch.setattr(writer.OqhWriter, "_start", record)
+    build(out)
+    assert encoded and not kept & set(encoded)
+    full, resumed = _shard_tensors(tmp_path / "full"), _shard_tensors(out)
+    assert full.keys() == resumed.keys()
+    assert all(mx.array_equal(full[k], resumed[k]).item() for k in full)
+    configs = [
+        json.loads((d / "config.json").read_text()) for d in (tmp_path / "full", out)
+    ]
+    assert configs[0][fmt.CONFIG_KEY] == configs[1][fmt.CONFIG_KEY]
+    with pytest.raises(ValueError, match="already exists"):
+        build(out)
+
+
+def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
+    source, _ = write_checkpoint(
+        tmp_path,
+        vision=False,
+        dim=256,
+        moe_inter_dim=256,
+        q_lora_rank=128,
+        head_dim=128,
+        o_lora_rank=64,
+        swiglu_limit=7.0,
+    )
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr(oq, "_MAX_SHARD_BYTES", 1)
+    monkeypatch.setattr(writer, "_MIN_TILES", 100)
+    adds, add = [], ShardWriter.add
+    monkeypatch.setattr(
+        ShardWriter, "add", lambda self, v: add(self, v) or adds.append(set(v))
+    )
+    out = tmp_path / "oq3h"
+    quantize_v41(
+        source,
+        out,
+        oq_level=3,
+        enhanced=True,
+        hadamard=True,
+        target_bpw=32,
+        hard_cap_bpw=32,
+        imatrix_num_samples=2,
+        imatrix_seq_length=8,
+        sensitivity_map_override={i: 1.0 for i in range(5)},
+    )
+    config = json.loads((out / "config.json").read_text())
+    entries = config[fmt.CONFIG_KEY]["tensors"]
+    assert config[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    assert {"gate_up_proj", "down_proj", "wq_a", "w2"} <= {
+        n.rsplit(".", 1)[-1] for n in entries
+    }
+    assert not any(".compressor." in n for n in entries)
+    for keys in adds:
+        split = [k.rsplit(".", 2) for k in keys if ".tq_" in k]
+        gate_up = {e for e, proj, _ in split if proj == "gate_up_proj"}
+        assert gate_up == {e for e, proj, _ in split if proj == "down_proj"}
+    install_load_hook()
+    built, _ = load_v41(out)
+    reference, _ = load_v41(source)
+    try:
+        experts = built.language_model.layers[0].ffn.experts
+        assert type(experts).__name__ == "TrellisExperts"
+        assert experts._activation == ("silu", 7.0)
+        assert all(
+            layer.ffn.trellis_block() is not None
+            for layer in built.language_model.layers
+        )
+        for row in tokens:
+            want, got = (
+                m.language_model(row[None], cache=m.language_model.make_cache())[0]
+                for m in (reference, built)
+            )
+            want, got = want.astype(mx.float32), got.astype(mx.float32)
+            lp = want - mx.logsumexp(want, -1, keepdims=True)
+            lq = got - mx.logsumexp(got, -1, keepdims=True)
+            assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
+        staged = adapter_for("deepseek_v41").load_first(str(out), 3)
+        assert mx.array_equal(
+            staged.layers[2].ffn.experts["gate_up_proj"]["tq_words"],
+            built.language_model.layers[2].ffn.experts["gate_up_proj"]["tq_words"],
+        )
+    finally:
+        built.close()
+        reference.close()

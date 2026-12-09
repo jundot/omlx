@@ -895,7 +895,7 @@ struct ProfileDetailCard: View {
             }
             if let on = s["dflash_enabled"].flatMap({ boolOf($0) }) {
                 flagChip(label: dflashLabel(s, on: on), on: on)
-                if on, let q = s["dflash_draft_quant_enabled"].flatMap({ boolOf($0) }), q {
+                if on, s["dflash_draft_quant_enabled"].flatMap({ boolOf($0) }) != false {
                     flagChip(label: dflashQuantLabel(s), on: true)
                 }
             }

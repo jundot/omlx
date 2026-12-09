@@ -24,6 +24,10 @@ the format version and each source path with its bits, block and, for group
 scales, group size. The ``quantization`` entries stay those of the affine
 tensors, so the stock loaders build every other module as usual.
 
+Format version 2 stores trellis-coded linears instead (see ``omlx.oqh.trellis``):
+``<path>.tq_words``, ``.tq_rscale``, ``.tq_isign`` and ``.tq_osign``, which
+describe their code type, rotation blocks and unit themselves.
+
 This module needs no MLX: the cluster planner reads it.
 """
 
@@ -51,6 +55,22 @@ AFFINE_GROUP_SIZE = 128
 # Families whose tensor-parallel strategy splits oQh tensors in place. The
 # others replace linears with MLX's sharded layer types, which oQh has none of.
 TENSOR_PARALLEL_TYPES = frozenset({"glm5_next", "deepseek_v41"})
+TRELLIS_VERSION = 2
+TRELLIS_TYPES = frozenset(
+    {
+        "qwen3_5",
+        "qwen3_5_moe",
+        "qwen3_5_text",
+        "qwen3_5_moe_text",
+        "qwen4_exp",
+        "qwen4_moe",
+        "glm5_next",
+        "deepseek_v41",
+        "hy_v4_vl",
+        "hy_v4_flash",
+        "ernie5_5_moe",
+    }
+)
 
 
 def block_for(in_dim: int, row_parallel: bool = False) -> int:
@@ -97,6 +117,14 @@ def checkpoint_version(model_path) -> int | None:
         return None
     block = config[CONFIG_KEY]
     return int(block.get("version", 0)) if isinstance(block, dict) else 0
+
+
+def is_unfinished_build(output) -> bool:
+    """Whether output holds an oQ build that stopped before writing its config."""
+    output = Path(output)
+    return not (output / "config.json").exists() and any(
+        output.glob("model-*-of-PLACEHOLDER.safetensors")
+    )
 
 
 def is_oqh_checkpoint(model_path) -> bool:

@@ -39,6 +39,7 @@ try:
     from mlx_lm.utils import _get_classes
 
     from omlx.oqh import format as oqh_format
+    from omlx.oqh import remote_search
     from omlx.oqh import targets as oqh_targets
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
@@ -4166,8 +4167,8 @@ def estimate_bpw_and_size(
         preserve_mtp: When True, mtp.* tensors are kept (counted toward
             output size) instead of being skipped. Mirrors the matching
             argument in ``quantize_oq_streaming``.
-        preserve_ngram_table: Price DeepSeek V4.1 Engram tables at their
-            source bytes, as ``quantize_oq_streaming`` stores them.
+        preserve_ngram_table: Price DeepSeek V4.1 Engram tables or Qwen4
+            PLE n-gram shards at their source bytes, as ``quantize_oq_streaming`` stores them.
         oq_level: Target oQ level (base bits).
         group_size: Quantization group size.
         text_only: Omit vision and audio tensors from the output.
@@ -4394,7 +4395,10 @@ def estimate_bpw_and_size(
 
         total_params += n_elements
         bits, gs, mode = (None, None, None)
-        if _should_quantize_tensor(name, shape):
+        if _should_quantize_tensor(name, shape) and not (
+            preserve_ngram_table
+            and _is_qwen4_exp_ngram_embedding_tensor(name, config)
+        ):
             bits, gs, mode = _get_predicate_bits(name, config, oq_level, group_size)
 
         src_info = _source_quant_info(name) if bits is not None else None
@@ -4960,7 +4964,6 @@ def _build_model_sanitizer(
     For VLM models, uses mlx-vlm's model class (preserves vision weights).
     For LLM models, uses mlx-lm's model class.
     Text-only conversion normally uses mlx-lm for MTP sanitization.
-    GLM-5.3 requires mlx-vlm even when vision weights are excluded.
 
     Returns:
         A function that takes a dict of weights and returns sanitized weights,
@@ -4994,7 +4997,11 @@ def _build_model_sanitizer(
         or model_type in VLM_NATIVE_TEXT_MODEL_TYPES
     ) and not (
         mlx_lm_text_only
-        or (text_only and model_type not in ("glm5_next", *_HY_V4_MODEL_TYPES))
+        or (
+            text_only
+            and model_type
+            not in ("glm5_next", *_HY_V4_MODEL_TYPES, *QWEN4_EXP_MODEL_TYPES)
+        )
     )
 
     # Serving normally registers oMLX's vendored Qwen4 implementation before
@@ -6461,7 +6468,7 @@ def _source_imatrix_signature(
         # captured activations cannot be reused.
         signature["layer_walk"] = "conv_mask_v1"
     elif _is_qwen4_exp_config(config):
-        signature["layer_walk"] = "qwen4_mtp_batch_positions_v1"
+        signature["layer_walk"] = "qwen4_mtp_final_mixer_lm_head_v2"
     elif str(config.get("model_type", "")).lower() == "deepseek_v41":
         signature["layer_walk"] = "deepseek_v41_full_forward_v1"
     elif str(config.get("model_type", "")).lower() == "glm5_next":
@@ -7409,6 +7416,7 @@ def quantize_oq_streaming(
     stream_calibration: bool | None = None,
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
+    search_helpers: tuple[str, ...] = (),
 ) -> None:
     """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
 
@@ -7484,12 +7492,15 @@ def quantize_oq_streaming(
             plain weights. DeepSeek V4.1 keeps its Engram tables in the
             official FP8 storage instead of 4-bit affine. No effect on other
             model types.
-        hadamard: Build oQh: the decoder linears become rotated uniform codes
-            with one scale per row (see omlx/oqh/format.py), quantized against
-            their input Gram. The bytes the affine plan gives them buy the
-            widths (see oqh.targets.reinvest), so the size stays the same.
+        hadamard: Build oQh: the decoder linears become trellis codes with one
+            scale per row (oQh format version 2, see omlx/oqh/format.py),
+            rounded against their input Gram. The bytes the affine plan gives
+            them buy the codes (see oqh.targets.trellis_plan), so the size
+            stays the same.
             Implies the oQe calibration. It needs the original weights, so a
             source that only a proxy can calibrate is refused.
+        search_helpers: Node ids of paired CUDA helpers that share the oQh
+            trellis search with this Mac. Empty searches on this Mac only.
     """
     if oq_level not in OQ_LEVELS:
         raise ValueError(
@@ -7503,8 +7514,11 @@ def quantize_oq_streaming(
 
     source = Path(model_path)
     output = Path(output_path)
-    if output.exists():
+    resume = hadamard and oqh_format.is_unfinished_build(output)
+    if output.exists() and not resume:
         raise ValueError(f"Output directory already exists: {output_path}")
+    for leftover in output.glob(".refine-*"):
+        leftover.unlink()
 
     _progress_last_log = {"time": 0.0, "pct": -100.0, "detail": ""}
 
@@ -7545,6 +7559,8 @@ def quantize_oq_streaming(
         raise ValueError(
             f"oQh does not support model_type {config.get('model_type')!r}"
         )
+    if resume and normalized_model_type in ("deepseek_v41", "ernie5_5_moe"):
+        raise ValueError(f"Output directory already exists: {output_path}")
     oqh_cap = hadamard and oqh_targets.scheme_for(config).max_level
     if oqh_cap and oq_level >= oqh_cap:
         raise ValueError(
@@ -7575,6 +7591,7 @@ def quantize_oq_streaming(
             progress_callback=progress_callback,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
+            search_helpers=search_helpers,
         )
     if (
         normalized_model_type in MLX_LM_TEXT_ONLY_MODEL_TYPES
@@ -8147,18 +8164,30 @@ def quantize_oq_streaming(
     # oQh widths of the decoder linears, from the bytes the affine plan gives them.
     oqh_plan: dict[str, int] = {}
     if hadamard:
+        oqh_shapes = {
+            path: shape
+            for path, shape in named_shapes.items()
+            if _ernie5_5_fixed_spec(path, config)
+        }
+        oqh_shapes.update(_budgeted_shapes(named_shapes, config))
         oqh_plan = _plan_oqh_bits(
-            _budgeted_shapes(named_shapes, config),
+            oqh_shapes,
             config,
             oq_level,
             group_size,
             all_weights.source_quant_info,
         )
-        oqh_group = oqh_targets.scheme_for(config).group_size(oq_level)
-        logger.info(
-            f"oQ{oq_level:g}: oQh plan covers {len(oqh_plan)} tensors, "
-            + (f"group scales of {oqh_group}" if oqh_group else "row scales")
+        oqh_codes = oqh_targets.trellis_plan(
+            oqh_plan,
+            oqh_shapes,
+            config.get("_oq_sensitivity_map") or {},
+            oqh_targets.scheme_for(config).group_size(oq_level),
         )
+        for name, group in oqh_codes["groups"].items():
+            logger.info(
+                f"oQ{oq_level:g}: oQh {name} {group['units']} units, "
+                f"{group['bytes'] / 1e9:.3f} GB of {group['budget'] / 1e9:.3f} GB"
+            )
 
     cb("loading", 20.0, "Starting tensor quantization")
 
@@ -8291,11 +8320,16 @@ def quantize_oq_streaming(
                     # Cast to target dtype before quantize: scales/biases inherit
                     # the input dtype, which drives inference speed on Apple
                     # Silicon (M1/M2 prefer float16, M3/M4 handle both).
+                    storage_dtype = (
+                        mx.bfloat16
+                        if _is_hy_v4_engram_table(tensor_name, config)
+                        else target_dtype
+                    )
                     if (
                         mx.issubdtype(w_mx.dtype, mx.floating)
-                        and w_mx.dtype != target_dtype
+                        and w_mx.dtype != storage_dtype
                     ):
-                        w_mx = w_mx.astype(target_dtype)
+                        w_mx = w_mx.astype(storage_dtype)
                     importance = None
                     if imatrix_data is not None and qmode == "affine":
                         importance = _lookup_imatrix_importance(
@@ -8360,7 +8394,7 @@ def quantize_oq_streaming(
         processed_bytes += tensor_bytes
         elapsed = _time.monotonic() - start_time
         frac = min(max(processed_bytes / max(total_bytes, 1), 0.0), 1.0)
-        pct = 20.0 + frac * 70.0
+        pct = 20.0 + frac * (50.0 if hadamard else 70.0)
         display_pct = min(100, max(0, int(frac * 100)))
         if (
             display_pct != last_quant_display_pct
@@ -8436,20 +8470,22 @@ def quantize_oq_streaming(
             (output / "model.safetensors").rename(output / single)
             for k in weight_map:
                 weight_map[k] = single
-        oqh_report = _write_oqh_output(
-            source,
-            output,
-            config,
-            weight_map,
-            {**quantization_config, **per_layer_config},
-            oqh_plan,
-            target_dtype,
-            out_shard_idx,
-            group_size=oqh_group,
-            streamed=stream_imatrix,
-            trust_remote_code=trust_remote_code,
-            progress_callback=cb,
-        )
+        with remote_search.helper_search(search_helpers) as search:
+            oqh_report = _write_oqh_output(
+                source,
+                output,
+                config,
+                weight_map,
+                {**quantization_config, **per_layer_config},
+                oqh_codes,
+                oqh_shapes,
+                out_shard_idx,
+                streamed=stream_imatrix,
+                trust_remote_code=trust_remote_code,
+                progress_callback=cb,
+                search=search,
+                resume=resume,
+            )
         out_shard_idx = oqh_report.pop("shards")
 
     total_shards = out_shard_idx
@@ -8559,7 +8595,7 @@ def quantize_oq_streaming(
     output_config["quantization_config"] = quant_info
     if oqh_report is not None:
         output_config[oqh_format.CONFIG_KEY] = {
-            "version": oqh_format.FORMAT_VERSION,
+            "version": oqh_format.TRELLIS_VERSION,
             "tensors": oqh_report.pop("entries"),
         }
         if imatrix_report is not None:
@@ -10181,6 +10217,18 @@ def _collect_language_model_lm_head_imatrix(model, hidden, collector) -> bool:
     )
 
 
+def _collect_qwen4_exp_lm_head_imatrix(model, hidden, collector) -> bool:
+    core = model.language_model.model
+    mixer = core.hyper_connection_mixer
+    name = "language_model.lm_head"
+    head = collector._original_modules.get(name)
+    mixed = mixer._forward(hidden)
+    if head is None:
+        return False
+    collector.collect_dense(name, head, mixed)
+    return name in collector.entries
+
+
 def _collect_inkling2_lm_head_imatrix(model, hidden, state, collector) -> bool:
     """Capture the head input: the last layer's mixture of all blocks, normed."""
     if not inkling2_layout.is_inkling2_model(model):
@@ -10493,6 +10541,8 @@ def _collect_imatrix_from_model(
                     mx.clear_cache()
 
                 _collect_language_model_lm_head_imatrix(model, inputs, collector)
+                if _is_qwen4_exp_config(config):
+                    _collect_qwen4_exp_lm_head_imatrix(model, inputs, collector)
                 _collect_k2_horizon_lm_head_imatrix(model, inputs, collector)
                 _collect_inkling2_lm_head_imatrix(
                     model, inputs, position_ids, collector
@@ -11281,6 +11331,92 @@ def _streamed_hy_v4_hc_head(plan, config: dict):
     return head
 
 
+_QWEN4_EXP_FINAL_MIXER_PREFIX = (
+    "language_model.model.hyper_connection_mixer."
+)
+
+
+def _streamed_qwen4_exp_final_modules(
+    source, config, *, materialize_head: bool = True
+):
+    from mlx_vlm.models.qwen4_exp.config import TextConfig
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual
+
+    plan = _streamed_source_plan(source, config)
+    head_key = "language_model.lm_head.weight"
+    keys = [key for key in plan if key.startswith(_QWEN4_EXP_FINAL_MIXER_PREFIX)]
+    if not keys or head_key not in plan:
+        return None
+    mixer = Qwen4ExpGatedResidual(
+        TextConfig.from_dict(config.get("text_config") or config), use_combine=False
+    )
+    mixer.load_weights(
+        [
+            (key[len(_QWEN4_EXP_FINAL_MIXER_PREFIX) :], plan.pop(key))
+            for key in keys
+        ],
+        strict=True,
+    )
+    if materialize_head:
+        head_weight = plan.pop(head_key)
+        head = nn.Linear(head_weight.shape[-1], head_weight.shape[0], bias=False)
+        head.weight = head_weight
+    else:
+        head = nn.Linear(mixer.hidden_size, 1, bias=False)
+    mixer.eval()
+    head.eval()
+    mx.eval(mixer.parameters())
+    if materialize_head:
+        mx.eval(head.parameters())
+    return mixer, head
+
+
+def _collect_streamed_qwen4_exp_final(source, config, collector, working) -> int:
+    built = _streamed_qwen4_exp_final_modules(
+        source, config, materialize_head=False
+    )
+    if built is None:
+        return 0
+    mixer, head = built
+    before = len(collector.entries)
+    collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
+    try:
+        for hidden in working:
+            mixed = mixer._forward(hidden)
+            collector.collect_dense("language_model.lm_head", head, mixed)
+    finally:
+        collector.restore(mixer)
+    del mixer, head, built
+    mx.clear_cache()
+    return 1 if len(collector.entries) > before else 0
+
+
+def _refine_streamed_qwen4_exp_final(source, config, working, writer, stats) -> None:
+    built = _streamed_qwen4_exp_final_modules(source, config)
+    if built is None:
+        return
+    _refine_qwen4_exp_final(*built, working, writer, stats)
+    del built
+    mx.clear_cache()
+
+
+def _refine_qwen4_exp_final(mixer, head, hidden_states, writer, stats) -> None:
+    collector = _OQGramCollector()
+    collector.install(mixer, name_prefix=_QWEN4_EXP_FINAL_MIXER_PREFIX)
+    modules = dict(collector._prefixed_modules)
+    try:
+        for hidden in hidden_states:
+            collector.begin_forward()
+            mixed = mixer._forward(hidden)
+            if head is not None:
+                collector.collect_dense("language_model.lm_head", head, mixed)
+        if head is not None:
+            modules["language_model.lm_head"] = head
+        _refine_captured(collector, modules, writer, stats)
+    finally:
+        collector.restore(mixer)
+
+
 def _collect_streamed_untied_lm_head(source, config, collector, working) -> int:
     """Streamed counterpart of _collect_untied_lm_head_imatrix."""
     plan = _streamed_source_plan(source, config)
@@ -11752,10 +11888,20 @@ def _collect_imatrix_streaming(
                 },
             )
 
-        if is_glm5_next or is_hy_v4 or _stream_source_model_type(config) == "flint":
-            head_entries = _collect_streamed_untied_lm_head(
-                source, config, collector, working
-            )
+        if (
+            is_qwen4_exp
+            or is_glm5_next
+            or is_hy_v4
+            or _stream_source_model_type(config) == "flint"
+        ):
+            if is_qwen4_exp:
+                head_entries = _collect_streamed_qwen4_exp_final(
+                    source, config, collector, working
+                )
+            else:
+                head_entries = _collect_streamed_untied_lm_head(
+                    source, config, collector, working
+                )
             if round_index == 0:
                 installed += head_entries
 
@@ -11862,6 +12008,8 @@ def _collect_imatrix_streaming(
 
 
 _OQE_REFINE_SEQ_LENGTH = 512
+# mlx: one float32 matmul over thousands of rows drifts far enough to make the Gram of two large, correlated channels indefinite; sums of 512-row products stay at rounding error.
+_OQE_REFINE_GRAM_ROWS = 512
 _OQE_REFINE_EXPERT_BYTES = 4 << 30
 # Quantizing an expert range keeps about this many float32 copies of its weights
 # alive (input, rotation, error, error @ H, ...); down projections have few
@@ -11879,8 +12027,8 @@ class _OQGramCollector(OQImatrixCollector):
     Modules called on the same input array (q/k/v, gate/up) share one entry.
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, skip: frozenset = frozenset()):
+        super().__init__(skip)
         self.grams: dict[str, mx.array] = {}
         self.switch_rows: dict[str, list[tuple[mx.array, np.ndarray, np.ndarray]]] = {}
         self.aliases: dict[str, str] = {}
@@ -11906,9 +12054,10 @@ class _OQGramCollector(OQImatrixCollector):
             if int(x.shape[-1]) != in_dim or not self._first_reader(name, x):
                 return
             rows = x.reshape(-1, in_dim).astype(mx.float32)
-            gram = rows.T @ rows
-            if name in self.grams:
-                gram = gram + self.grams[name]
+            gram = self.grams.get(name, mx.zeros((in_dim, in_dim), mx.float32))
+            for start in range(0, rows.shape[0], _OQE_REFINE_GRAM_ROWS):
+                part = rows[start : start + _OQE_REFINE_GRAM_ROWS]
+                gram = gram + part.T @ part
             mx.eval(gram)
             self.grams[name] = gram
         except Exception as e:
@@ -12251,8 +12400,9 @@ def _refine_expert_grams(output, weight_map, quantization, names, grams, progres
 
 
 def _refine_head(model, layers, hidden_states, writer, stats) -> None:
-    """Refine an untied lm_head applied right after the text model's final norm."""
-    norm = getattr(_find_layer_model(model, layers), "norm", None)
+    """Refine an untied head and any Qwen4 mixer applied before it."""
+    core = _find_layer_model(model, layers)
+    mixer = getattr(core, "hyper_connection_mixer", None)
     heads = [
         (path, module)
         for path, module in model.named_modules()
@@ -12260,11 +12410,18 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
         and "mtp" not in path
         and writer.spec(path) is not None
     ]
-    if norm is None or len(heads) != 1:
+    if len(heads) > 1 or (mixer is None and len(heads) != 1):
         return
-    name, module = heads[0]
-    weight = getattr(module, "weight", None)
-    if weight is None or weight.ndim != 2:
+    name, module = heads[0] if heads else (None, None)
+    if module is not None:
+        weight = getattr(module, "weight", None)
+        if weight is None or weight.ndim != 2:
+            return
+    if mixer is not None:
+        _refine_qwen4_exp_final(mixer, module, hidden_states, writer, stats)
+        return
+    norm = getattr(core, "norm", None)
+    if norm is None:
         return
     collector = _OQGramCollector()
     for hidden in hidden_states:
@@ -12361,7 +12518,10 @@ def _refine_oqe_resident(
         progress(layer_idx + 1, len(layers))
 
     # Dict states and hyper-connection streams build the head input differently.
-    plain = not any(isinstance(s[2], dict) or s[0].ndim != 3 for s in slots)
+    qwen4_exp = _is_qwen4_exp_config(config)
+    plain = all(s[0].ndim == 3 for s in slots) and (
+        qwen4_exp or not any(isinstance(s[2], dict) for s in slots)
+    )
     if plain and stats["skipped_layers"] == 0:
         _refine_head(model, layers, [s[0] for s in slots], writer, stats)
     del model, tokenizer
@@ -12478,6 +12638,9 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         del block
         progress(layer_idx + 1, total_layers)
 
+    if is_qwen4_exp and stats["skipped_layers"] == 0:
+        _refine_streamed_qwen4_exp_final(source, config, working, writer, stats)
+
 
 def _refine_oqe_output(
     source: Path,
@@ -12590,9 +12753,13 @@ def _plan_oqh_bits(
         )
         source = source_quant_info(f"{path}.weight")
         if source is not None and bits is not None and bits >= source["bits"]:
+            if not oqh_targets.expert_projection(path):
+                planned[path] = {k: source[k] for k in ("bits", "group_size", "mode")}
             continue
         if bits is not None and mode == "affine" and shape[-1] % gs == 0:
             planned[path] = {"bits": bits, "group_size": gs, "mode": mode}
+    whole = oqh_targets.whole_units(planned)
+    planned = {p: v for p, v in planned.items() if p in whole}
     return oqh_targets.reinvest(
         shapes,
         planned,
@@ -12607,14 +12774,15 @@ def _write_oqh_output(
     config: dict,
     weight_map: dict[str, str],
     quantization: dict,
-    target_bits: dict[str, int],
-    dtype,
+    plan: dict,
+    shapes: dict[str, tuple],
     shard_index: int,
     *,
-    group_size: int | None = None,
     streamed: bool,
     trust_remote_code: bool,
     progress_callback,
+    search,
+    resume,
 ) -> dict:
     """The oQh tensors of a build, from the original weights and their input Grams.
 
@@ -12623,13 +12791,32 @@ def _write_oqh_output(
     per-tensor config entries. Sources that need a calibration proxy are refused
     before the main pass.
     """
+    started = _time.monotonic()
+
+    def encoded(done: int, total: int) -> None:
+        frac = done / max(total, 1)
+        elapsed = _time.monotonic() - started
+        left = elapsed * (1.0 - frac) / frac if frac > 0 else 0.0
+        mins, secs = divmod(int(left), 60)
+        _emit_progress(
+            progress_callback,
+            f"oqh|{100.0 * frac:.0f}|{mins}:{secs:02d}",
+            70.0 + 22.0 * frac,
+            remote_search.progress_detail(
+                f"oQh trellis encode {100.0 * frac:.0f}%, about {mins}:{secs:02d} left",
+                search,
+            ),
+        )
+
     writer = OqhWriter(
         _OQRefineWriter(output, weight_map, quantization),
-        target_bits,
-        dtype,
-        shard_index,
+        plan,
+        shapes,
         oqh_targets.scheme_for(config),
-        group_size,
+        shard_index,
+        encoded,
+        search,
+        resume,
     )
     stats = {
         "tensors": 0,
@@ -12639,19 +12826,12 @@ def _write_oqh_output(
         "before": 0.0,
         "after": 0.0,
     }
-    started = _time.monotonic()
 
-    def progress(done: int, total: int) -> None:
-        frac = done / max(total, 1)
-        _emit_progress(
-            progress_callback,
-            "oqh",
-            70.0 + 22.0 * frac,
-            f"oQh quantization, layer {done}/{total}",
-        )
+    def walked(done: int, total: int) -> None:
+        return None
 
     if config.get("model_type") == "ernie5_5_moe":
-        ernie5_5_oq.write_oqh(source, writer, stats, progress)
+        ernie5_5_oq.write_oqh(source, writer, stats, walked)
     else:
         walk = _refine_oqe_streamed if streamed else _refine_oqe_resident
         walk(
@@ -12660,18 +12840,16 @@ def _write_oqh_output(
             writer,
             stats,
             trust_remote_code=trust_remote_code,
-            progress=progress,
+            progress=walked,
         )
     writer.finish()
     mx.synchronize()
     mx.clear_cache()
-    before, after = stats.get("oqh_before", 0.0), stats.get("oqh_after", 0.0)
-    gain = 1.0 - after / before if before > 0 else 0.0
     seconds = _time.monotonic() - started
     logger.info(
-        "oQh: %d tensors, Hessian error -%.1f%% against plain rounding in %.0fs",
+        "oQh: %d tensors, %d trellis tiles in %.0fs",
         stats.get("oqh_tensors", 0),
-        100.0 * gain,
+        writer.engine.tiles_done,
         seconds,
     )
     if stats["quantized"]:
@@ -12684,7 +12862,7 @@ def _write_oqh_output(
         "tensors": stats.get("oqh_tensors", 0),
         "refined_affine": stats["tensors"],
         "skipped_layers": stats["skipped_layers"],
-        "hessian_error_reduction": round(gain, 4),
+        "trellis_tiles": writer.engine.tiles_done,
         "seconds": round(seconds, 1),
         "entries": writer.entries,
         "shards": writer.shard_index,

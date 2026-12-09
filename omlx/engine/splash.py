@@ -50,6 +50,7 @@ from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
+from ..prefill_progress import get_prefill_tracker
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..otel import emit_phase_spans, genai_engine_span, otel_enabled
 from ..utils.hardware import get_chip_name, parse_chip_info
@@ -162,6 +163,8 @@ PLE_ROW_CACHE_BYTES = 237 * 1024 * 1024
 _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
+SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
+STRICT_THINKING_VERSION = (1, 7, 8)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -355,6 +358,14 @@ class SplashBinary:
     @property
     def accepts_max_concurrent_requests(self) -> bool:
         return self.version_tuple >= MAX_CONCURRENT_REQUESTS_VERSION
+
+    @property
+    def accepts_sparse_kv_memory(self) -> bool:
+        return self.version_tuple >= SPARSE_KV_MEMORY_VERSION
+
+    @property
+    def accepts_strict_thinking(self) -> bool:
+        return self.version_tuple >= STRICT_THINKING_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -1333,6 +1344,8 @@ class SplashOptions:
     cache_disk_bytes: int = 0
     cache_dir: Path | None = None
     max_concurrent_requests: int | None = None
+    sparse_kv_memory_bytes: int = 0
+    strict_thinking: bool = False
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1358,6 +1371,7 @@ class SplashEngine(BaseEngine):
     ) -> None:
         self._path = Path(model_name)
         self._target = target
+        self._model_id = model_id
         self._repo_id = splash_repo_id(model_id)
         self._hub_dir = hub_dir
         self._options = options
@@ -1497,6 +1511,8 @@ class SplashEngine(BaseEngine):
             command += ["--max-memory", str(options.max_memory_bytes)]
         if not options.ane_prefill:
             command.append("--disable-ane")
+        if options.strict_thinking and self._target.binary.accepts_strict_thinking:
+            command.append("--strict-thinking")
         if (
             options.max_concurrent_requests
             and self._target.binary.accepts_max_concurrent_requests
@@ -1505,6 +1521,11 @@ class SplashEngine(BaseEngine):
                 "--max-concurrent-requests",
                 str(options.max_concurrent_requests),
             ]
+        if (
+            options.sparse_kv_memory_bytes > 0
+            and self._target.binary.accepts_sparse_kv_memory
+        ):
+            command += ["--sparse-kv-memory", str(options.sparse_kv_memory_bytes)]
         if options.cache_disk_bytes > 0 and options.cache_dir is not None:
             command += [
                 "--max-cache-disk",
@@ -1534,6 +1555,7 @@ class SplashEngine(BaseEngine):
             base_url=self._base_url,
             headers={"Authorization": f"Bearer {self._api_key}"},
             timeout=REQUEST_TIMEOUT_SECONDS,
+            trust_env=False,
         )
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
@@ -1706,6 +1728,7 @@ class SplashEngine(BaseEngine):
         }
         state = _StreamState()
         request_id = request_id or uuid.uuid4().hex
+        tracker = get_prefill_tracker()
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
         if otel_enabled():
             live.otel_context = get_current()
@@ -1726,6 +1749,18 @@ class SplashEngine(BaseEngine):
                     state.usage = chunk.get("usage") or state.usage
                     if isinstance(chunk.get("prompt_progress"), dict):
                         live.add_progress(chunk["prompt_progress"])
+                        tracker.update(
+                            request_id,
+                            live.processed_tokens - live.cached_tokens,
+                            live.prompt_tokens - live.cached_tokens,
+                            self._model_id,
+                            extra={
+                                "prompt_tokens": live.prompt_tokens,
+                                "cached_tokens": live.cached_tokens,
+                                "prefill_started_at": time.monotonic()
+                                - live.prefill_ms / 1000,
+                            },
+                        )
                     for choice in chunk.get("choices") or []:
                         piece, produced = state.add_choice(choice)
                         if not produced:
@@ -1737,6 +1772,8 @@ class SplashEngine(BaseEngine):
                             text=state.text,
                             new_text=piece,
                             finished=False,
+                            prompt_tokens=live.prompt_tokens,
+                            cached_tokens=live.cached_tokens,
                             first_token_at=state.first_token_at,
                             generated_at=now,
                         )
@@ -1761,6 +1798,7 @@ class SplashEngine(BaseEngine):
                 output_tokens=live.generated_tokens,
             )
             self._live.pop(request_id, None)
+            tracker.remove(request_id)
             self._active -= 1
             # Pick up the request's cache counters without waiting for the
             # next poll; one refresh in flight is enough.

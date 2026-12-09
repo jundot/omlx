@@ -325,7 +325,11 @@ class DistributedBatchedEngine(BatchedEngine):
         if self._runtime_failed_reason is None and getattr(self, "_supervisor", None) is not None:
             status = self._supervisor.status()
             reason = status.failure_reason
-            if reason is None and status.returncode is not None:
+            if (
+                reason is None
+                and status.returncode is not None
+                and status.phase != "stopping"
+            ):
                 reason = f"distributed job exited with code {status.returncode}"
             if reason:
                 self._mark_runtime_failed(reason)
@@ -358,6 +362,7 @@ class DistributedBatchedEngine(BatchedEngine):
                 max_connections=32,
                 max_keepalive_connections=8,
             ),
+            trust_env=False,
         )
 
     @property

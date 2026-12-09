@@ -29,6 +29,7 @@ from omlx.memory_monitor import (
     qwen4_text_mrope_broadcast as _broadcast_text_mrope_position_ids,
 )
 
+from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
@@ -530,6 +531,25 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         super().trim(n)
         self._trim_indexer(self.offset)
         return n
+
+    def _omlx_clone_prefix(self, length):
+        keys, values, index_keys, positions = self.state
+        clone = type(self)()
+        clone.state = (
+            keys[..., :length, :] + 0,
+            values[..., :length, :] + 0,
+            index_keys[:, :length] + 0 if index_keys is not None else None,
+            positions[..., :length] + 0 if positions is not None else None,
+        )
+        if self._pooled_index_keys is not None:
+            pooled = min(
+                self._pooled_index_offset, length // self._pooled_index_ratio
+            )
+            clone._pooled_index_keys = self._pooled_index_keys[:, :pooled] + 0
+            clone._pooled_index_offset = pooled
+            clone._pooled_index_tag = self._pooled_index_tag
+            clone._pooled_index_ratio = self._pooled_index_ratio
+        return clone
 
     def extract(self, idx):
         cache = QSAKVCache()
@@ -3042,6 +3062,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return False
         if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
             return False
+        if all(isinstance(proj, TrellisLinear) for proj in projs):
+            return True
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
             return (
                 row_exact_qmv._group_plan(
@@ -3075,7 +3097,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         rows = x.shape[1]
         indexer = self.indexer
         projs = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
-        if isinstance(self.q_proj, nn.QuantizedLinear):
+        if isinstance(self.q_proj, TrellisLinear):
+            q_out, k_out, v_out, index_out = (proj(x) for proj in projs)
+        elif isinstance(self.q_proj, nn.QuantizedLinear):
             q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
                 projs,
                 x,

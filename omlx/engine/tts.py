@@ -286,6 +286,7 @@ class TTSEngine(BaseNonStreamingEngine):
         repetition_penalty: Optional[float] = None,
         max_tokens: Optional[int] = None,
         language: Optional[str] = None,
+        cfg_scale: float | None = None,
         **kwargs,
     ) -> bytes:
         """
@@ -304,6 +305,7 @@ class TTSEngine(BaseNonStreamingEngine):
             repetition_penalty: Repetition penalty for generation
             max_tokens: Maximum number of tokens to generate
             language: Optional language hint for multilingual TTS models
+            cfg_scale: Classifier-free guidance scale, if generate() takes it
             **kwargs: Additional model-specific parameters
 
         Returns:
@@ -370,6 +372,8 @@ class TTSEngine(BaseNonStreamingEngine):
                 gen_kwargs["repetition_penalty"] = repetition_penalty
             if max_tokens is not None:
                 gen_kwargs["max_tokens"] = max_tokens
+            if cfg_scale is not None and "cfg_scale" in gen_params:
+                gen_kwargs["cfg_scale"] = cfg_scale
             gen_kwargs.update(kwargs)
             return gen_kwargs
 
@@ -432,6 +436,7 @@ class TTSEngine(BaseNonStreamingEngine):
         max_tokens: Optional[int] = None,
         streaming_interval: float = 0.4,
         language: Optional[str] = None,
+        cfg_scale: float | None = None,
         **kwargs,
     ) -> AsyncIterator[tuple[int, int, int, bytes]]:
         """Stream synthesized PCM chunks from models that natively support it."""
@@ -496,6 +501,8 @@ class TTSEngine(BaseNonStreamingEngine):
                 gen_kwargs["repetition_penalty"] = repetition_penalty
             if max_tokens is not None:
                 gen_kwargs["max_tokens"] = max_tokens
+            if cfg_scale is not None and "cfg_scale" in gen_params:
+                gen_kwargs["cfg_scale"] = cfg_scale
             gen_kwargs.update(kwargs)
             return gen_kwargs
 

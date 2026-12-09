@@ -34,6 +34,7 @@ from test_scheduler_chunked_prefill import (
 )
 
 from omlx.cluster.transport import HostInterfaces, InterfaceAddress
+from omlx.oqh import remote_search
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
 from omlx.patches.mlx_lm_mtp import prompt_priming
@@ -1110,15 +1111,30 @@ def test_manager_retries_a_helper_that_does_not_answer(tmp_path, monkeypatch):
     manager.close()
 
 
-def test_manager_retries_a_helper_that_lost_its_gpu(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "busy, reason",
+    [
+        (
+            {"budgets": [], "gpu_error": "NVML failed"},
+            "lost its GPU, restart its helper: NVML",
+        ),
+        (
+            {"budgets": [1 << 30], "lending": {"host": "Air", "model": "oQh search"}},
+            "busy with an oQh search for Air",
+        ),
+    ],
+)
+def test_manager_retries_a_helper_without_its_gpus_for_now(
+    tmp_path, monkeypatch, busy, reason
+):
     monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (0.05,))
     fake = _FakeLauncher(None)
-    info = {"version": launcher_version(), "budgets": [], "gpu_error": "NVML failed"}
+    info = {"version": launcher_version(), **busy}
     monkeypatch.setattr(fake, "remote_info", lambda target, host=None: info)
     manager = _manager(fake, [], tmp_path / "speeds.json")
     manager.configure("node-1", 2)
-    _wait_state(manager, "offline", reason="lost its GPU, restart its helper: NVML")
-    info["budgets"] = [60 << 30]
+    _wait_state(manager, "offline", reason=reason)
+    info.update(budgets=[60 << 30], lending=None)
     assert _wait_state(manager, "ready")["held"] == 2
     manager.close()
 
@@ -1341,7 +1357,9 @@ def test_a_mac_helping_another_model_counts_that_memory_as_free(monkeypatch):
     assert row["lending"] == {"host": "Studio", "model": "Other"}
     # Helping this same model is not a takeover.
     row = helper_routes._candidate(device, "/models/Other", _PlanAdapter())
-    assert row["lending"] is None
+    assert row["lending"] is None and not row["searching"]
+    info["lending"] = {"host": "Air", "model": "oQh search"}
+    assert helper_routes._candidate(device, "/models/Mine", _PlanAdapter())["searching"]
 
 
 def test_a_new_helper_stops_the_one_running_on_its_mac(tmp_path, monkeypatch):
@@ -1488,6 +1506,7 @@ def _fake_daemon(root, events):
                 "disk_free": 1 << 40,
                 "link_mbps": 1000,
                 "session": {"host": "Studio", "model": "Other", "gpu_bytes": [4 << 30]},
+                "trellis_search": {"v": 1, "codes": ["t2", "t4"], "gpus": 2},
             }
         if op == "probe":
             folder = root / meta["name"]
@@ -1520,6 +1539,23 @@ def _fake_daemon(root, events):
         events.append((op, meta))
         if op == "start":
             return {"op": "ready", "port": 4242, "hello": {"layers": meta["layers"]}}
+        if op == "trellis_search_open":
+            return {"op": "ok", "gpus": 2}
+        if op == "trellis_search":
+            tiles = arrays["tiles"][0]
+            if meta["code"] == "t2":
+                tiles = tiles[1:]
+            states = np.ascontiguousarray(tiles.view(np.uint32)[:, :, 0])
+            status = np.zeros(len(tiles), np.int32)
+            return {
+                "id": meta["id"],
+                "seconds": 0.0,
+                "arrays": {
+                    "states": (states, "uint32"),
+                    "fine": (states ^ 1, "uint32"),
+                    "status": (status, "int32"),
+                },
+            }
         return {"op": "ok", "free": 7}
 
     def one(sock):
@@ -1528,7 +1564,8 @@ def _fake_daemon(root, events):
             wire.authenticate(sock, agent._control_key(_KEY), server=True)
             wire.send(sock, {"op": "hello", "v": 1, "node_id": "helper"})
             while True:
-                wire.send(sock, reply_to(*wire.recv(sock)))
+                reply = reply_to(*wire.recv(sock))
+                wire.send(sock, reply, reply.pop("arrays", None))
         except (OSError, wire.ProtocolError):
             events.append(("closed", {}))
         finally:
@@ -1573,7 +1610,11 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     # oQh weights need a helper whose family reads that format version.
     assert agent.incompatible(info, DSV41, "nvidia1", oqh=1) is None
     assert "oQh" in agent.incompatible(info, DSV41, "nvidia1", oqh=2)
-    assert "oQh" in agent.incompatible({**info, "oqh": {}}, DSV41, "nvidia1", oqh=1)
+    assert "oQh" in agent.incompatible(
+        {**info, "oqh_versions": {}}, DSV41, "nvidia1", oqh=1
+    )
+    both = {**info, "oqh_versions": {"deepseek_v41": [1, 2]}}
+    assert agent.incompatible(both, DSV41, "nvidia1", oqh=2) is None
 
     # A copy stopped halfway resumes from the bytes the helper kept.
     model = tmp_path / "Model"
@@ -1613,6 +1654,216 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     with pytest.raises(launcher.LaunchError, match="Pair it again"):
         agent.remote_info(stranger)
     listener.close()
+
+
+def test_agent_searches_trellis_tiles_on_a_helper_daemon(tmp_path, monkeypatch):
+    events = []
+    listener = _fake_daemon(tmp_path, events)
+    me = SimpleNamespace(node_id="studio")
+    monkeypatch.setattr(agent, "get_node_identity", lambda: me)
+    monkeypatch.setattr(agent, "_SEARCH_TILES", 4)
+    port = listener.getsockname()[1]
+    target = agent.AgentTarget("helper", "nvidia1", "127.0.0.1", "ethernet", port, _KEY)
+    search = agent.open_trellis_search(target)
+    tiles = np.random.default_rng(0).standard_normal((10, 64, 4)).astype(np.float32)
+    states, fine = search.search(tiles, "t4")
+    assert np.array_equal(states, tiles.view(np.uint32)[:, :, 0])
+    assert np.array_equal(fine, states ^ 1) and search.gpus == 2
+    assert [m["id"] for op, m in events if op == "trellis_search"] == [0, 1, 2]
+    with pytest.raises(launcher.LaunchError, match="malformed"):
+        search.search(tiles, "t2")
+    search.close()
+    listener.close()
+
+
+def test_a_bad_search_reply_ends_the_open_as_a_launch_error(monkeypatch):
+    target = agent.AgentTarget("helper", "nvidia1", "127.0.0.1", "ethernet", 1, _KEY)
+    offer = {"op": "ok", "trellis_search": {"v": 1, "codes": ["t4"], "gpus": 1}}
+    for replies in (
+        [b"\x03\x00\x00\x00{x}"],
+        [offer, {"op": "ok"}],
+        [{"op": "ok", "trellis_search": {"v": 2, "codes": ["t4"], "gpus": 1}}],
+    ):
+        mine, theirs = socket.socketpair()
+        monkeypatch.setattr(agent, "_connect", lambda target, sock=mine: sock)
+        for reply in replies:
+            if isinstance(reply, bytes):
+                theirs.sendall(reply)
+            else:
+                wire.send(theirs, reply)
+        with pytest.raises(launcher.LaunchError, match="nvidia1 cannot search"):
+            agent.open_trellis_search(target)
+        assert mine.fileno() == -1
+        theirs.close()
+
+
+def test_oq_search_helpers_lists_paired_helper_daemons(monkeypatch):
+    nodes = ("mac", "off", "old", "nogpu", "busy", "searching", "gpu")
+    paired = [{"node_id": n, "friendly_name": n} for n in nodes]
+    registry = SimpleNamespace(paired=lambda: paired)
+    pairing = SimpleNamespace(control_key=lambda node: None if node == "mac" else _KEY)
+    monkeypatch.setattr(remote_search, "get_device_registry", lambda: registry)
+    monkeypatch.setattr(remote_search, "get_pairing_manager", lambda: pairing)
+    search = {"v": 1, "codes": ["t4"], "gpus": 2}
+    infos = {
+        "old": {"trellis_search": None, "lending": None},
+        "nogpu": {"trellis_search": None, "gpu_error": "NVML failed", "lending": None},
+        "busy": {
+            "trellis_search": search,
+            "lending": {"host": "Studio", "model": "M"},
+        },
+        "searching": {
+            "trellis_search": search,
+            "lending": {"host": "Air", "model": "oQh search"},
+        },
+        "gpu": {"trellis_search": search, "lending": None},
+    }
+
+    def resolve(node):
+        if node == "off":
+            raise launcher.UnreachableError("off does not answer.")
+        return node
+
+    monkeypatch.setattr(agent, "resolve_target", resolve)
+    monkeypatch.setattr(agent, "remote_info", infos.__getitem__)
+    rows = remote_search.helpers()
+    assert [(r["node_id"], r["gpus"], r["reason"]) for r in rows[:-1]] == [
+        ("off", 0, "off does not answer."),
+        (
+            "old",
+            0,
+            "Its oQh search does not match this oMLX; update the older of the two.",
+        ),
+        ("nogpu", 0, "Its GPUs are not visible: NVML failed"),
+        ("busy", 2, "Busy lending prefill to Studio."),
+        ("searching", 2, "Busy with an oQh search for Air."),
+    ]
+    assert rows[-1] == {
+        "node_id": "gpu",
+        "name": "gpu",
+        "gpus": 2,
+        "available": True,
+        "reason": None,
+    }
+
+
+class _FakeSearch:
+    def __init__(self, node_id, fails=(), codes=("t2", "t4")):
+        self.node_id = self.name = node_id
+        self.gpus, self.fails, self.calls, self.closed = 1, fails, [], False
+        self.codes = codes
+
+    def search(self, tiles, code):
+        assert tiles.any(axis=(1, 2)).all()
+        self.calls.append(len(tiles))
+        if code in self.fails:
+            raise launcher.LaunchError("worker timed out")
+        return _searched(tiles)
+
+    def close(self):
+        self.closed = True
+
+
+def _searched(tiles):
+    states = np.ascontiguousarray(tiles.view(np.uint32)[:, :, 0])
+    return states, states ^ 1
+
+
+def _split_search(monkeypatch, open_helper, *helpers):
+    monkeypatch.setattr(
+        remote_search.quantize,
+        "search_tiles",
+        lambda x, code: tuple(mx.array(a) for a in _searched(np.array(x))),
+    )
+    split = remote_search.SplitSearch(open_helper, 2, delays=(0.0, 0.0, 0.0))
+    split.helpers += helpers
+    tiles = np.random.default_rng(3).standard_normal((40, 64, 4)).astype(np.float32)
+    tiles[::5] = 0.0
+
+    def run(n=40, code="t4"):
+        with mx.stream(mx.cpu):
+            got = split(mx.array(tiles[:n]), code)
+        for array, want in zip(got, _searched(tiles[:n])):
+            assert np.array_equal(np.array(array), want)
+
+    return split, run
+
+
+def test_oqh_split_search_shares_tiles_by_measured_rate(monkeypatch):
+    with remote_search.helper_search(()) as search:
+        assert search is None
+    assert remote_search.quantize.Engine(search).search is (
+        remote_search.quantize.search_tiles
+    )
+    a, b, old = _FakeSearch("a"), _FakeSearch("b"), _FakeSearch("old", codes=("t2",))
+    split, run = _split_search(monkeypatch, None, a, b, old)
+    run(20)
+    split.rates.update({("local", "t4"): 1.0, (a, "t4"): 2.0, (b, "t4"): 1.0})
+    run()
+    assert (a.calls, b.calls, split.rates[a, "t4"]) == ([16], [8], 2.0)
+    assert (old.calls, split.warnings) == (
+        [],
+        ["oQh search skips old for t4 tiles; update it"],
+    )
+    split.close()
+
+
+def test_oqh_split_search_reopens_a_failed_helper_in_the_background(monkeypatch):
+    entered, released = threading.Event(), threading.Event()
+    reopened = _FakeSearch("b")
+
+    def reopen(node_id):
+        entered.set()
+        if not released.wait(10):
+            raise launcher.LaunchError("the search step waited for the reopen")
+        return reopened
+
+    failing = _FakeSearch("b", fails=("t4",))
+    split, run = _split_search(monkeypatch, reopen, failing)
+    split.rates["local", "t4"] = 1.0
+    run()
+    assert entered.wait(10) and failing.closed and split.helpers == []
+    released.set()
+    _wait_until(lambda: split.helpers == [reopened], "the helper did not rejoin")
+    split.rates["local", "t4"] = 1.0
+    run()
+    assert reopened.calls == [32] and not split.warnings
+    split.close()
+
+
+def test_oqh_split_search_drops_a_helper_after_three_failed_reopens(monkeypatch):
+    tries = []
+
+    def reopen(node_id):
+        tries.append(node_id)
+        raise launcher.LaunchError(f"{node_id} does not answer.")
+
+    split, run = _split_search(monkeypatch, reopen, _FakeSearch("b", fails=("t4",)))
+    split.rates["local", "t4"] = 1.0
+    run()
+    _wait_until(lambda: split.warnings, "the helper was not dropped")
+    assert (tries, split.helpers, len(split.warnings)) == (["b"] * 3, [], 1)
+    split.close()
+
+
+def test_oqh_split_search_drops_a_helper_that_keeps_failing_one_code(monkeypatch):
+    opened, step_ended = [], threading.Event()
+
+    def reopen(node_id):
+        step_ended.wait(10)
+        opened.append(_FakeSearch(node_id, fails=("t4",)))
+        return opened[-1]
+
+    split, run = _split_search(monkeypatch, reopen, _FakeSearch("b", fails=("t4",)))
+    while not split.warnings and len(opened) < 10:
+        for code in ("t2", "t4"):
+            split.rates["local", code] = 1.0
+            run(code=code)
+        step_ended.set()
+        _wait_until(lambda: split.helpers or split.warnings, "b did not rejoin")
+        step_ended.clear()
+    assert (len(opened), split.helpers, len(split.warnings)) == (3, [], 1)
+    split.close()
 
 
 def test_a_helper_daemon_moves_to_a_faster_wired_link(monkeypatch):

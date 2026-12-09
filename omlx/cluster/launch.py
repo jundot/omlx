@@ -2760,6 +2760,14 @@ class DistributedJobSupervisor:
         )
 
     def _terminate(self, *, local_only: bool = False) -> None:
+        self._phase = "stopping"
+        try:
+            self._terminate_verified(local_only=local_only)
+        except Exception:
+            self._phase = "failed"
+            raise
+
+    def _terminate_verified(self, *, local_only: bool = False) -> None:
         """Tear the job down and *prove* the teardown worked.
 
         ``stop()`` used to report success after a best-effort SIGKILL: the
@@ -3140,7 +3148,9 @@ class DistributedJobSupervisor:
         returncode = process.poll() if process is not None else None
         phase = self._phase
         failure_reason = self._failure_reason()
-        if phase != "stopped" and (failure_reason or returncode is not None):
+        if phase != "stopped" and (
+            failure_reason or (returncode is not None and phase != "stopping")
+        ):
             phase = "failed"
             if failure_reason is None:
                 failure_reason = self._runtime_failure_reason()

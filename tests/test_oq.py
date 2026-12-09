@@ -30,6 +30,7 @@ except ImportError:
     HAS_MLX = False
 
 import omlx.oq as oq
+from omlx.model_discovery import discover_models
 from omlx.oq import (
     _LEVEL_BITS,
     _LEVEL_EXPERT_DOWN_BOOST,
@@ -1404,6 +1405,24 @@ class TestStreamingHelpers:
 
         assert importance is None
         assert report["missing"] == []
+
+    def test_qwen4_cache_without_final_mixer_and_head_is_recollected(self, tmp_path):
+        from omlx.oq import OQImatrixData, _oqe_cache_matches
+
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {"model_type": "qwen4_moe"},
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "qwen4_mtp_batch_positions_v1"},
+            path="unused.npz",
+        )
+
+        assert not _oqe_cache_matches(cache, signature)
 
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
         from omlx.oq import OQImatrixData, _lookup_imatrix_importance
@@ -3233,6 +3252,26 @@ class TestQuantizeChunked:
         new_packed, before, after = out
         assert after < before
         assert hessian_error(new_packed) < hessian_error(packed)
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
+    def test_gram_collector_keeps_large_correlated_channels_positive(self):
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal((8192, 256)).astype(np.float32)
+        large = np.abs(rng.standard_normal(8192)).astype(np.float32) * 700 + 700
+        x[:, 0] = large
+        x[:, 1] = -0.97 * large + rng.standard_normal(8192).astype(np.float32)
+        module = nn.Module()
+        module.weight = mx.zeros((8, 256))
+        collector = _OQGramCollector()
+        collector.collect_dense("proj", module, mx.array(x).astype(mx.bfloat16))
+
+        rows = np.array(mx.array(x).astype(mx.bfloat16).astype(mx.float32))
+        rows = rows.astype(np.float64)
+        exact = np.linalg.eigvalsh(rows.T @ rows)[0]
+        got = np.linalg.eigvalsh(np.array(collector.grams["proj"]).astype(np.float64))
+        assert got[0] == pytest.approx(exact, rel=1e-3)
 
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
@@ -5544,6 +5583,23 @@ class TestEstimateBpwHeaderOnly:
             with_mtp["output_size_bytes"] - without["output_size_bytes"] == 64 * 64 * 2
         )
 
+    def test_preserve_ngram_table_prices_ple_shard_at_source_bytes(
+        self, tmp_path, monkeypatch
+    ):
+        config = {"model_type": "qwen4_moe", "num_hidden_layers": 2}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        shard_bytes = 128 * 32 * 2
+        tensors = {
+            "model.language_model.layers.1.ple.ple_embedding."
+            "ngram_embedding.shard_0.weight": (bytes(shard_bytes), [128, 32], "BF16"),
+        }
+        _write_safetensors(str(tmp_path / "model.safetensors"), tensors)
+        monkeypatch.setattr("omlx.oq._build_model_sanitizer", lambda *a, **kw: None)
+        kept = estimate_bpw_and_size(str(tmp_path), 4, preserve_ngram_table=True)
+        quantized = estimate_bpw_and_size(str(tmp_path), 4)
+        assert kept["output_size_bytes"] == shard_bytes
+        assert quantized["output_size_bytes"] < shard_bytes
+
     @pytest.mark.parametrize(
         "draft",
         [
@@ -5690,6 +5746,36 @@ class TestQuantizeOqStreamingPassthroughDtypes:
         assert set(index["weight_map"].values()) == {"model.safetensors"}
         for name in ("joint_head.safetensors", "joint_head_config.json"):
             assert (out / name).read_bytes() == (src / name).read_bytes()
+
+    def test_hy4_engram_table_keeps_bf16_scales_in_a_float16_build(
+        self, tmp_path, monkeypatch
+    ):
+        src = tmp_path / "src"
+        src.mkdir()
+        table = "model.layers.0.engram_layer.multi_head_embedding.embedding"
+        np_save(
+            {f"{table}.weight": np.ones((2, 96), dtype=np.float32)},
+            str(src / "model.safetensors"),
+        )
+        (src / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "hy_v4_flash",
+                    "num_hidden_layers": 2,
+                    "text_config": {"engram_layer_ids": [1]},
+                }
+            )
+        )
+        (src / "oq_sensitivity_map.json").write_text('{"0": 0.1}')
+        monkeypatch.setattr(oq, "_build_model_sanitizer", lambda *a, **kw: None)
+        monkeypatch.setattr(oq, "_build_non_quantizable_set", lambda config: set())
+
+        out = tmp_path / "out"
+        quantize_oq_streaming(str(src), str(out), oq_level=4, dtype="float16")
+
+        weights = mx.load(str(out / "model.safetensors"))
+        assert weights[f"{table}.scales"].dtype == mx.bfloat16
+        assert weights[f"{table}.biases"].dtype == mx.bfloat16
 
     def _d3_source(self, tmp_path):
         from safetensors.numpy import save_file as np_save
@@ -6694,6 +6780,10 @@ class TestBuildModelSanitizerQwen4Compat:
             "omlx.patches.mlx_vlm_qwen4_exp_compat."
             "apply_mlx_vlm_qwen4_exp_compat_patch",
             lambda: True,
+        )
+        monkeypatch.setattr(
+            "mlx_vlm.utils.get_model_and_args",
+            MagicMock(side_effect=ValueError("Model type qwen4_exp not supported")),
         )
         oq._build_model_sanitizer(
             {
@@ -9551,9 +9641,10 @@ class TestStreamedCalibration:
         second = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert not first.reused and second.reused
 
+    @pytest.mark.parametrize("text_only", [False, True])
     @pytest.mark.parametrize("keep_mtp", [False, True])
     def test_output_preserves_ple_scale_and_reloads(
-        self, checkpoint, tmp_path, monkeypatch, keep_mtp
+        self, checkpoint, tmp_path, monkeypatch, keep_mtp, text_only
     ):
         from mlx.utils import tree_flatten
         from mlx_vlm.utils import load_model
@@ -9578,10 +9669,19 @@ class TestStreamedCalibration:
             imatrix_seq_length=6,
             sensitivity_map_override={0: 1, 1: 1},
             preserve_mtp=keep_mtp,
+            text_only=text_only,
         )
         configure_qwen4_exp_runtime(output, mode="resident", mtp_enabled=keep_mtp)
+        entry = discover_models(tmp_path)["output"]
+        assert (entry.model_type, entry.engine_type) == (
+            "llm" if text_only else "vlm",
+            "vlm",
+        )
         loaded = load_model(output, lazy=True, strict=True)
         parameters = dict(tree_flatten(loaded.parameters()))
+        assert any(key.startswith("vision_tower.") for key in parameters) == (
+            not text_only
+        )
         assert parameters[scale_key].item() == 0.25
         assert any(key.startswith("mtp.") for key in parameters) == keep_mtp
         assert mx.isfinite(loaded(tokens).logits).all().item()

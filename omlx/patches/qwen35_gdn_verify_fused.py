@@ -774,15 +774,14 @@ def record_deferred_states(cache, index, start, final, length, resolve):
 
 def _commit_deferred(cache, index, record, lengths):
     _, start, final, length, resolve = record
-    if len(set(lengths)) != 1:
-        raise ValueError("Deferred recurrent states commit one shared length.")
-    keep = lengths[0]
-    if keep == 0:
+    if all(value == 0 for value in lengths):
         cache[index] = start
-    elif keep == length:
+    elif all(value == length for value in lengths):
         cache[index] = final
+    elif len(set(lengths)) == 1:
+        cache[index] = resolve(lengths[0])
     else:
-        cache[index] = resolve(keep)
+        cache[index] = resolve(lengths)
 
 
 def apply_arrays_cache_replay_patch() -> bool:

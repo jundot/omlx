@@ -695,7 +695,28 @@ async def test_start_rejects_output_dir_of_active_task(fp_model_dir, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_start_route_uses_model_trust_remote_code(
+async def test_start_continues_an_unfinished_oqh_output(fp_model_dir, monkeypatch):
+    manager = OQManager(model_dirs=[str(fp_model_dir)])
+
+    async def _noop_run(task_id):
+        return None
+
+    monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+    source = str(fp_model_dir / "Llama-3B")
+    out = fp_model_dir / "Llama-3B-oQ4h"
+    out.mkdir()
+    (out / "model-00001-of-PLACEHOLDER.safetensors").write_bytes(b"")
+
+    task = await manager.start_quantization(source, 4, hadamard=True)
+    await manager._active_tasks[task.task_id]
+    assert task.output_path == str(out)
+    (out / "config.json").write_text("{}")
+    with pytest.raises(ValueError, match="already exists"):
+        await manager.start_quantization(source, 4, hadamard=True)
+
+
+@pytest.mark.asyncio
+async def test_start_route_passes_trust_remote_code_and_search_helpers(
     fp_model_dir, tmp_path, monkeypatch
 ):
     source = fp_model_dir / "Llama-3B"
@@ -717,11 +738,15 @@ async def test_start_route_uses_model_trust_remote_code(
     monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: settings_manager)
 
     result = await admin_routes.start_oq_quantization(
-        admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+        admin_routes.OQStartRequest(
+            model_path=str(source), oq_level=4, search_helpers=["gpu-1"]
+        )
     )
     await manager._active_tasks[result["task"]["task_id"]]
 
-    assert [call["trust_remote_code"] for call in calls] == [True]
+    assert [(c["trust_remote_code"], c["search_helpers"]) for c in calls] == [
+        (True, ("gpu-1",))
+    ]
 
 
 class TestOQManagerHfCacheDiscovery:
@@ -968,13 +993,37 @@ async def test_v41_preserve_ngram_table_names_output_and_reaches_export(
 
 
 @pytest.mark.asyncio
-async def test_preserve_ngram_table_is_rejected_outside_v41(tmp_path):
+async def test_qwen4_preserve_ngram_table_reaches_export(tmp_path, monkeypatch):
+    source = tmp_path / "Qwen4-35B-A3B"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    (source / "model.safetensors").write_bytes(bytes(64))
+    calls = []
+
+    def _fake_quantize(model_path, output_path, *args, **kwargs):
+        calls.append(kwargs)
+        Path(output_path).mkdir(parents=True)
+
+    monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+    manager = OQManager(model_dirs=[str(tmp_path)])
+    task = await manager.start_quantization(
+        str(source), 4, preserve_ngram_table=True
+    )
+    await manager._active_tasks[task.task_id]
+
+    assert task.status is QuantStatus.COMPLETED
+    assert task.output_name == "Qwen4-35B-A3B-oQ4-ngram"
+    assert [call["preserve_ngram_table"] for call in calls] == [True]
+
+
+@pytest.mark.asyncio
+async def test_preserve_ngram_table_is_rejected_outside_supported_families(tmp_path):
     source = tmp_path / "Llama"
     source.mkdir()
     (source / "config.json").write_text(json.dumps({"model_type": "llama"}))
     (source / "model.safetensors").write_bytes(bytes(64))
     manager = OQManager(model_dirs=[str(tmp_path)])
-    with pytest.raises(ValueError, match="only available for DeepSeek V4.1"):
+    with pytest.raises(ValueError, match="only available for DeepSeek V4.1 and Qwen4"):
         await manager.start_quantization(str(source), 4, preserve_ngram_table=True)
     assert not manager._active_tasks
 

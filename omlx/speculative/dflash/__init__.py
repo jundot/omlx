@@ -36,6 +36,7 @@ from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear
 from .drafter import DFlashDrafter
 from .variants import apply_partial_rope, load_mask_embedding
+from .vocabulary import DraftVocabulary
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +356,14 @@ def load_dflash_drafter(
         if softcap_mode == "after_correction"
         else None
     )
+    vocabulary = None
+    if (
+        tokenizer is not None
+        and valid_vocab_size is None
+        and hasattr(model, "candidate_selector")
+        and getattr(model.config, "final_logit_softcapping", None) is None
+    ):
+        vocabulary = DraftVocabulary.build(getattr(model, "lm_head", None), tokenizer)
     drafter = DFlashDrafter(
         model,
         block_size=block,
@@ -365,6 +374,7 @@ def load_dflash_drafter(
         mask_embedding=mask_embedding,
         post_softcap=post_softcap,
         valid_vocab_size=valid_vocab_size,
+        vocabulary=vocabulary,
     )
     if getattr(language_model, "model_type", None) == "qwen4_moe_text":
         drafter.context_copy = True
@@ -400,6 +410,9 @@ def detach_drafter(language_model: Any) -> DFlashDrafter | None:
     drafter.clear()
     language_model._omlx_drafter = None
     language_model._omlx_mtp_decode_enabled = False
+    drafter.model.embed_tokens = drafter.model.lm_head = None
+    drafter.model.argmax_from_hidden = None
+    drafter.vocabulary = None
     return drafter
 
 
