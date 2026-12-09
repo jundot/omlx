@@ -412,3 +412,17 @@ class TestRoutePrefetch:
             cache._install(others[i], protected=frozenset())
             assert not cache.inflight, "a slot write must settle in-flight prefetches first"
         assert cache.prefetch_evicted_unused + len(guess & set(cache.slot_of)) == len(guess)
+
+    def test_random_calls_keep_slot_tables_consistent(self, tmp_path, gate_predictor):
+        model = _wrapped(tmp_path, n_layers=3, routers=True)
+        blocks = [layer.experts for layer in model.layers]
+        rng = np.random.default_rng(0)
+        for step in range(300):
+            tokens = int(rng.choice([1, 1, 1, 3, 40]))
+            x = mx.random.normal((1, tokens, D))
+            for b in blocks:
+                routes = np.stack([rng.choice(E, K, replace=False) for _ in range(tokens)])
+                mx.eval(b.switch_glu(x, mx.array(routes[None], dtype=mx.int32)))
+                for c in (bb.switch_glu.cache for bb in blocks):
+                    owned = {int(e): s for s, e in enumerate(c.slot_expert) if e >= 0 and int(e) not in c.inflight}
+                    assert owned == c.slot_of, f"step {step} layer {c.layer}: {owned} vs {c.slot_of}"

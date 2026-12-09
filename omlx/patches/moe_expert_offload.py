@@ -650,12 +650,16 @@ class ExpertCache:
         """Claim a slot, evicting the lowest-count expert outside ``protected`` and in-flight prefetches."""
         if self.free:
             return self.free.pop()
-        if self.inflight:
-            protected = protected | self.inflight.keys()
         scores = self.score[self.slot_expert]
         # By slot owner rather than slot_of: a slot still loading belongs to
         # its expert before the expert is published.
-        scores[np.isin(self.slot_expert, list(protected))] = np.inf
+        scores[np.isin(self.slot_expert, [*protected, *self.inflight])] = np.inf
+        if self.inflight and np.isinf(scores).all():
+            # Prefetches hold every unprotected slot (a cache shrunk to its
+            # floor): land them so they become ordinary residents.
+            self._settle(wait_all=True)
+            scores = self.score[self.slot_expert]
+            scores[np.isin(self.slot_expert, list(protected))] = np.inf
         slot = int(np.argmin(scores))
         old_e = int(self.slot_expert[slot])
         if _timeline.ON:
@@ -722,6 +726,10 @@ class ExpertCache:
         for e in dict.fromkeys(int(e) for e in ids):
             if e in self.slot_of or e in self.inflight:
                 continue
+            # Half the slots stay evictable, so the next call's real misses
+            # never have to wait for guesses to land.
+            if len(self.inflight) >= self.capacity // 2:
+                break
             slot = self._reserve()
             self.slot_expert[slot] = e
             self.inflight[e] = (slot, self._submit_into(pool, e, slot))
