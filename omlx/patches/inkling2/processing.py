@@ -14,6 +14,7 @@ import json
 import math
 from pathlib import Path
 
+import mlx.core as mx
 import numpy as np
 from PIL import Image
 from transformers import PreTrainedTokenizerFast
@@ -83,6 +84,146 @@ class Inkling2ImageProcessor:
 
     def __call__(self, images, **kwargs):
         return self.preprocess(images)
+
+
+class Inkling2LiteralImageTokenGuard:
+    """Keep image-token text from preserved history out of media expansion.
+
+    The chat template emits real image markers separately from message text.
+    Replacing literal occurrences in request data with an unused special token
+    lets the processor count only template markers. The temporary token is
+    expanded to ordinary text tokens immediately after encoding.
+    """
+
+    def __init__(
+        self,
+        tokenizer,
+        image_token: str,
+        reserved_text: str = "",
+        reserved_values=None,
+    ):
+        self._tokenizer = tokenizer
+        self.image_token = image_token
+        self.marker = None
+        self.marker_id = None
+        self.text_ids = None
+        if not image_token:
+            return
+
+        if reserved_values is not None:
+            reserved_text = f"{reserved_text}\n{reserved_values!r}"
+        reserved_text = (
+            f"{reserved_text}\n"
+            f"{getattr(tokenizer, 'chat_template', '') or ''}"
+        )
+        candidates = []
+        added = getattr(tokenizer, "added_tokens_decoder", {}) or {}
+        for token_id, token in added.items():
+            content = getattr(token, "content", None) or str(token)
+            if content.startswith("<|unused") and content != image_token:
+                candidates.append((int(token_id), content))
+        for token_id, content in sorted(candidates, reverse=True):
+            if content in reserved_text:
+                continue
+            if len(tokenizer.encode(content, add_special_tokens=False)) == 1:
+                self.marker = content
+                self.marker_id = token_id
+                break
+        if self.marker is None:
+            raise ValueError("No unused token available to protect Inkling text")
+        self.text_ids = tokenizer.encode(
+            image_token, add_special_tokens=False, split_special_tokens=True
+        )
+
+    @property
+    def active(self) -> bool:
+        return self.marker is not None and bool(self.text_ids)
+
+    @classmethod
+    def contains_image_token(cls, value, image_token: str) -> bool:
+        if isinstance(value, str):
+            return image_token in value
+        if isinstance(value, dict):
+            return any(
+                cls.contains_image_token(key, image_token)
+                or cls.contains_image_token(item, image_token)
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return any(cls.contains_image_token(item, image_token) for item in value)
+        return False
+
+    def contains(self, value) -> bool:
+        return self.contains_image_token(value, self.image_token)
+
+    def protect(self, value):
+        if isinstance(value, str):
+            return value.replace(self.image_token, self.marker)
+        if isinstance(value, dict):
+            return {
+                self.protect(key): self.protect(item) for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [self.protect(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self.protect(item) for item in value)
+        return value
+
+    def restore_prompt(self, prompt):
+        if isinstance(prompt, str):
+            return prompt.replace(self.marker, self.image_token)
+        return prompt
+
+    def restore_ids(self, input_ids, attention_mask=None):
+        if not self.active or self.marker_id is None:
+            return input_ids, attention_mask
+        import numpy as np
+
+        ids = np.asarray(input_ids)
+        was_1d = ids.ndim == 1
+        if was_1d:
+            ids = ids[None, :]
+        mask = (
+            np.asarray(attention_mask)
+            if attention_mask is not None
+            else np.ones(ids.shape, dtype=np.int32)
+        )
+        row_ids, row_masks = [], []
+        changed = False
+        for row, row_mask in zip(ids, mask):
+            out, out_mask = [], []
+            for token_id, token_mask in zip(row.tolist(), row_mask.tolist()):
+                if token_id == self.marker_id:
+                    out.extend(self.text_ids)
+                    out_mask.extend([token_mask] * len(self.text_ids))
+                    changed = True
+                else:
+                    out.append(token_id)
+                    out_mask.append(token_mask)
+            row_ids.append(out)
+            row_masks.append(out_mask)
+        if not changed:
+            return input_ids, attention_mask
+        width = max(len(row) for row in row_ids)
+        pad_id = int(getattr(self._tokenizer, "pad_token_id", 0) or 0)
+        padding_side = getattr(self._tokenizer, "padding_side", "left")
+        for index, (row, row_mask) in enumerate(zip(row_ids, row_masks)):
+            padding = width - len(row)
+            if not padding:
+                continue
+            left_padded = row_masks[index][0] == 0 or padding_side == "left"
+            if left_padded:
+                row[:0] = [pad_id] * padding
+                row_mask[:0] = [0] * padding
+            else:
+                row.extend([pad_id] * padding)
+                row_mask.extend([0] * padding)
+        output_ids = np.asarray(row_ids, dtype=np.int32)
+        output_mask = np.asarray(row_masks, dtype=np.int32)
+        if was_1d:
+            output_ids = output_ids[0]
+            output_mask = output_mask[0]
+        return mx.array(output_ids), mx.array(output_mask)
 
 
 class Inkling2Processor:

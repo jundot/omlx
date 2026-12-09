@@ -9,7 +9,9 @@ batched right-padded prefill parity that the vendored conv_mask wiring
 
 from __future__ import annotations
 
+import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -810,6 +812,95 @@ def test_sliding_window_slice_parity(applied):
 
     diff = mx.max(mx.abs(reference - sliced)).item()
     assert diff < 2e-5, f"sliding-window slice diverged: {diff}"
+
+
+class _LiteralGuardTokenizer:
+    pad_token_id = 0
+    padding_side = "left"
+    added_tokens_decoder = {
+        200054: SimpleNamespace(content="<|unused_200054|>"),
+        200056: SimpleNamespace(content="<|unused_200056|>"),
+        200057: SimpleNamespace(content="<|unused_200057|>"),
+    }
+
+    def encode(self, text, add_special_tokens=False, split_special_tokens=False):
+        if text == "<|unused_200054|>" and not split_special_tokens:
+            return [200054]
+        if text == "<|unused_200056|>":
+            return [200056]
+        if text == "<|unused_200057|>":
+            return [200057]
+        return [91, 29]
+
+
+def test_literal_image_guard_protects_nested_request_text_and_restores_ids():
+    from omlx.patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+
+    tokenizer = _LiteralGuardTokenizer()
+    guard = Inkling2LiteralImageTokenGuard(
+        tokenizer, "<|unused_200054|>", reserved_text="template"
+    )
+    messages = [
+        {
+            "role": "assistant",
+            "reasoning_content": "thinking <|unused_200054|>",
+            "tool_calls": [
+                {"function": {"arguments": '{"text":"<|unused_200054|>"}'}}
+            ],
+        },
+        {"role": "tool", "content": "<|unused_200054|>"},
+        {"role": "user", "content": [{"type": "image"}]},
+    ]
+    original = copy.deepcopy(messages)
+
+    assert guard.contains(messages)
+    protected = guard.protect(messages)
+    assert protected is not messages
+    assert "<|unused_200054|>" not in repr(protected)
+    assert protected[-1]["content"] == [{"type": "image"}]
+    assert messages == original
+
+    input_ids = mx.array([[guard.marker_id, 7]])
+    attention_mask = mx.array([[1, 1]])
+    restored_ids, restored_mask = guard.restore_ids(input_ids, attention_mask)
+    assert restored_ids.shape == restored_mask.shape
+    assert restored_ids[0, : len(guard.text_ids)].tolist() == guard.text_ids
+    assert restored_ids[0, -1].item() == 7
+    assert restored_mask.tolist() == [[1] * restored_ids.shape[1]]
+    assert guard.marker_id not in restored_ids.tolist()
+
+
+def test_literal_image_guard_preserves_left_padding_when_expanding():
+    from omlx.patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+
+    tokenizer = _LiteralGuardTokenizer()
+    guard = Inkling2LiteralImageTokenGuard(tokenizer, "<|unused_200054|>")
+    ids = mx.array([[0, 0, 5], [guard.marker_id, 6, 7]])
+    mask = mx.array([[0, 0, 1], [1, 1, 1]])
+
+    restored_ids, restored_mask = guard.restore_ids(ids, mask)
+
+    assert restored_ids.shape == restored_mask.shape
+    assert restored_ids.shape[0] == 2
+    assert restored_mask[0, 0].item() == 0
+    assert restored_mask[0, -1].item() == 1
+    assert restored_mask[1].tolist() == [1] * restored_ids.shape[1]
+    assert guard.marker_id not in restored_ids.tolist()
+
+
+def test_literal_guard_avoids_tokens_already_present_in_request():
+    from omlx.patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+
+    tokenizer = _LiteralGuardTokenizer()
+    guard = Inkling2LiteralImageTokenGuard(
+        tokenizer,
+        "<|unused_200054|>",
+        reserved_values={"content": "keep <|unused_200056|> unchanged"},
+    )
+
+    assert guard.marker == "<|unused_200057|>"
+    protected = guard.protect("literal <|unused_200054|>")
+    assert protected == "literal <|unused_200057|>"
 
 
 def test_attention_bias_transient_registration():

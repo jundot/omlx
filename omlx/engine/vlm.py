@@ -4240,6 +4240,10 @@ class VLMBatchedEngine(BaseEngine):
         num_videos = len(videos) if videos else 0
 
         model_type = self.model_type or _read_config_model_type(self._model_name) or ""
+        literal_image_guard = self._inkling_literal_image_guard(messages, tools)
+        if literal_image_guard is not None:
+            messages = literal_image_guard.protect(messages)
+            tools = literal_image_guard.protect(tools)
         text_only_name = _TEXT_ONLY_MODEL_NAMES.get(model_type)
         if text_only_name and (num_images or num_audios or num_videos):
             raise InvalidRequestError(
@@ -4428,7 +4432,7 @@ class VLMBatchedEngine(BaseEngine):
         # Images with cached features and grids skip the image processor.
         fast_cached_features = None
         inputs = None
-        if num_audios == 0 and num_videos == 0:
+        if num_audios == 0 and num_videos == 0 and literal_image_guard is None:
             fast = self._try_build_cached_vision_inputs(prompt, images)
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
@@ -4531,6 +4535,13 @@ class VLMBatchedEngine(BaseEngine):
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
         attention_mask = inputs.get("attention_mask")
+        if literal_image_guard is not None:
+            input_ids, attention_mask = literal_image_guard.restore_ids(
+                input_ids, attention_mask
+            )
+            inputs["input_ids"] = input_ids
+            if attention_mask is not None:
+                inputs["attention_mask"] = attention_mask
 
         token_ids = input_ids[0].tolist() if input_ids.ndim > 1 else input_ids.tolist()
         image_cache_key_start = 0
@@ -4604,6 +4615,11 @@ class VLMBatchedEngine(BaseEngine):
                             ),
                         )
                         prefix_ids = prefix_inputs["input_ids"]
+                        if literal_image_guard is not None:
+                            prefix_ids, _ = literal_image_guard.restore_ids(
+                                prefix_ids,
+                                prefix_inputs.get("attention_mask"),
+                            )
                         prefix_tokens = (
                             prefix_ids[0].tolist()
                             if prefix_ids.ndim > 1
@@ -5529,6 +5545,10 @@ class VLMBatchedEngine(BaseEngine):
         if prepared is not None:
             num_tokens = len(prepared[1])
         else:
+            guard = self._inkling_literal_image_guard(text_messages, template_tools)
+            if guard is not None:
+                text_messages = guard.protect(text_messages)
+                template_tools = guard.protect(template_tools)
             prompt = self._apply_chat_template(
                 text_messages,
                 template_tools,
@@ -5542,7 +5562,11 @@ class VLMBatchedEngine(BaseEngine):
             # the real chat path surface the same error through the existing
             # handler chain.
             try:
-                num_tokens = len(self._tokenizer.encode(prompt))
+                encoded = self._tokenizer.encode(prompt)
+                if guard is not None:
+                    encoded, _ = guard.restore_ids(mx.array([encoded]))
+                    encoded = encoded[0].tolist()
+                num_tokens = len(encoded)
             except Exception as e:
                 logger.warning(
                     "VLMBatchedEngine.preflight_chat: tokenizer.encode raised "
@@ -5809,6 +5833,23 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
         return media_messages, text_messages, images, audio, videos
+
+    def _inkling_literal_image_guard(self, messages, tools):
+        model_type = self.model_type or _read_config_model_type(self._model_name) or ""
+        if model_type not in INKLING2_MODEL_TYPES:
+            return None
+        from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+
+        image_token = getattr(self._processor, "image_token", None)
+        if not isinstance(image_token, str) or not image_token:
+            return None
+        if not Inkling2LiteralImageTokenGuard.contains_image_token(
+            (messages, tools), image_token
+        ):
+            return None
+        return Inkling2LiteralImageTokenGuard(
+            self._tokenizer, image_token, reserved_values=(messages, tools)
+        )
 
     def _process_chat_messages(
         self,
@@ -6344,15 +6385,26 @@ class VLMBatchedEngine(BaseEngine):
         _, text_messages, _, _, _ = self._extract_request_media(messages)
 
         template_tools = convert_tools_for_template(tools) if tools else None
+        guard = self._inkling_literal_image_guard(text_messages, template_tools)
+        if guard is not None:
+            text_messages = guard.protect(text_messages)
+            template_tools = guard.protect(template_tools)
         prompt = self._apply_chat_template(
             text_messages,
             template_tools,
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
         )
-        return prompt, encode_prompt(
-            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
-        )
+        if guard is not None:
+            encoded = self._tokenizer.encode(prompt)
+            restored, _ = guard.restore_ids(mx.array([encoded]))
+            token_ids = restored[0].tolist()
+            prompt = guard.restore_prompt(prompt)
+        else:
+            token_ids = encode_prompt(
+                self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+            )
+        return prompt, token_ids
 
     async def tokenize_chat(
         self,
