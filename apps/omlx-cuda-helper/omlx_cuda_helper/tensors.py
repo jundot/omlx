@@ -9,7 +9,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from . import checkpoint, oqh
+from . import checkpoint, oqh, trellis
 from .wire import HostArray
 
 # Cache rows grow every chunk, so a freed buffer never fits again; cap what MLX keeps.
@@ -134,6 +134,8 @@ class Linear:
 
     ``dense=True`` unpacks a quantized weight at load: the dense product is
     about twice as fast on CUDA and costs the unpacked bytes of GPU memory.
+    A trellis-coded weight (oQh version 2) unpacks to bf16 the same way,
+    unless the stage keeps its weights packed: it then stays coded.
     """
 
     def __init__(
@@ -145,11 +147,19 @@ class Linear:
         dense: bool = True,
         dtype: mx.Dtype | None = None,
     ):
-        weight = weights[f"{prefix}.weight"]
         self.quant = None
         # oQh: the input rotation (signs, block) and the row scale of wide codes.
         self.rotation = None
         self.post = None
+        self.trellis = None
+        if trellis.is_trellis(weights, prefix):
+            matrix = trellis.Matrix(weights, prefix)
+            if dense and not packed_weights:
+                self.weight = matrix.dense()
+            else:
+                self.trellis, self.weight = matrix, None
+            return
+        weight = weights[f"{prefix}.weight"]
         if oqh.is_oqh(weights, prefix):
             if not dense:
                 raise ValueError(f"oQh {prefix} is read only as a dense weight")
@@ -172,9 +182,13 @@ class Linear:
     @property
     def dtype(self) -> mx.Dtype:
         """The dtype the layer computes in: the scales' for a packed weight."""
+        if self.trellis is not None:
+            return mx.bfloat16
         return self.weight.dtype if self.quant is None else self.quant[0].dtype
 
     def parameters(self) -> list[mx.array]:
+        if self.trellis is not None:
+            return self.trellis.parameters()
         extra = [a for a in self.quant[:2] if a is not None] if self.quant else []
         if self.rotation is not None:
             extra.append(self.rotation[0])
@@ -182,12 +196,18 @@ class Linear:
             extra.append(self.post)
         return [self.weight, *extra]
 
-    def rotated(self, x: mx.array) -> mx.array | None:
+    def rotated(self, x: mx.array) -> mx.array | tuple | None:
         """x in this layer's oQh basis, None for a layer without one."""
+        if self.trellis is not None:
+            return self.trellis.rotated(x)
         return None if self.rotation is None else oqh.rotate(x, *self.rotation)
 
-    def __call__(self, x: mx.array, rotated: mx.array | None = None) -> mx.array:
+    def __call__(
+        self, x: mx.array, rotated: mx.array | tuple | None = None
+    ) -> mx.array:
         """x @ W.T; an oQh layer takes ``rotated`` (its basis) or rotates x."""
+        if self.trellis is not None:
+            return self.trellis(x, rotated)
         if self.rotation is not None:
             x = self.rotated(x) if rotated is None else rotated
             y = x @ self.weight.T
