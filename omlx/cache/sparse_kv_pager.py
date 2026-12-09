@@ -11,7 +11,7 @@ Enables 10x-100x context capacity and concurrency on sparse-attention models
      43K IOPS ceiling at 4 KiB while exploiting sparse-attention spatial
      locality).
   3. Maintaining a global exact-LRU UMA slot pool with per-step active
-     pinning, prefill-tail warm-up (MFlashKV §6.3), and zero-error async
+     pinning, prefill-tail warm-up (MFlashKV Section 6.3), and zero-error async
      lookahead prefetch for shared-indexer architectures (CSA2 / DSA).
 """
 
@@ -36,7 +36,7 @@ try:
 
     HAS_MLX = True
 except ImportError:
-    mx = None  # type: ignore[assignment]
+    mx = None
     HAS_MLX = False
 
 logger = logging.getLogger(__name__)
@@ -410,7 +410,7 @@ class SparseKVSlabPager:
         if num_sb == 0:
             return 0
 
-        # Identify which super-blocks stay warm in UMA (MFlashKV §6.3 prefill tail warm-up).
+        # Identify which super-blocks stay warm in UMA (MFlashKV Section 6.3 prefill tail warm-up).
         hot_sbs: set[int] = set()
         for sb in range(min(sink_superblocks, num_sb)):
             hot_sbs.add(sb)
