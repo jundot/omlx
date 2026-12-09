@@ -110,7 +110,7 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
-from .api.grammar import compile_qwen4_grammar
+from .api.grammar import compile_qwen4_grammar, with_tool_call_alternative
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -5258,6 +5258,7 @@ async def create_chat_completion(
         native_response_format = _native_response_format(
             engine, response_format, structured_outputs
         )
+        tools_for_template = _resolve_template_tools(request, engine, resolved_model)
         if native_response_format is None and (
             structured_outputs is not None or response_format
         ):
@@ -5272,6 +5273,7 @@ async def create_chat_completion(
                 response_format=response_format,
                 chat_template_kwargs=merged_ct_kwargs or None,
                 reasoning_parser=reasoning_parser,
+                tools=tools_for_template,
             )
         )
         # Fall back to prompt injection when grammar is not compiled. The degrade
@@ -5286,11 +5288,18 @@ async def create_chat_completion(
             and _response_format_requests_grammar(response_format)
         ):
             response_format_warning = _response_format_warning_header(response_format)
-            json_instruction = build_json_system_prompt(response_format)
+        if native_response_format is None:
+            json_instruction = _json_instruction_for_request(
+                engine,
+                compiled_grammar,
+                structured_outputs=structured_outputs,
+                response_format=response_format,
+                tools=tools_for_template,
+                reasoning_parser=reasoning_parser,
+            )
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
 
-        tools_for_template = _resolve_template_tools(request, engine, resolved_model)
         # Resolve template defaults before preparing the prompt for reuse.
         _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
         await _ensure_tokenizer_for_system_probe(engine, messages)
@@ -5858,6 +5867,32 @@ def _build_format_element(structured_outputs=None, response_format=None):
     return None
 
 
+def _json_instruction_for_request(
+    engine,
+    compiled_grammar,
+    structured_outputs=None,
+    response_format=None,
+    *,
+    tools=None,
+    reasoning_parser=None,
+) -> str | None:
+    if compiled_grammar is None:
+        if not _response_format_requests_grammar(response_format):
+            return None
+    elif not _grammar_tool_markers(engine, tools, reasoning_parser):
+        return None
+    if structured_outputs is not None:
+        fmt = _build_format_element(structured_outputs=structured_outputs)
+        if fmt is not None:
+            if fmt["type"] != "json_schema":
+                return None
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {"schema": fmt["json_schema"]},
+            }
+    return build_json_system_prompt(response_format, tools_available=bool(tools))
+
+
 def _patch_output_format(tag_dict: dict, user_grammar: dict) -> bool:
     """Replace the output ``any_text`` slot in a builtin structural tag.
 
@@ -5961,6 +5996,19 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
     return reasoning_parser
 
 
+_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2"})
+
+
+def _grammar_tool_markers(engine, tools, reasoning_parser) -> tuple[str, str] | None:
+    if not tools or reasoning_parser in _SEPARATE_TOOL_MESSAGE_PARSERS:
+        return None
+    begin = getattr(engine.tokenizer, "tool_call_start", None)
+    end = getattr(engine.tokenizer, "tool_call_end", None)
+    if not isinstance(begin, str) or not begin or not isinstance(end, str):
+        return None
+    return begin, end
+
+
 def _compile_with_structural_tag(
     compiler, fmt: dict, reasoning_parser: str, chat_template_kwargs: dict | None
 ):
@@ -6021,7 +6069,10 @@ _JSON_SCHEMA_MAX_WHITESPACE_CNT = 32
 
 
 def _compile_bare_grammar(compiler, fmt: dict):
-    """Compile a grammar without any structural tag wrapping."""
+    if fmt["type"] == "or":
+        return compiler.compile_structural_tag(
+            {"type": "structural_tag", "format": fmt}
+        )
     if fmt["type"] == "json_schema":
         import json as _json
 
@@ -6117,6 +6168,7 @@ def _compile_grammar_for_request(
     response_format=None,
     chat_template_kwargs=None,
     reasoning_parser=None,
+    tools=None,
 ):
     """Compile a grammar from structured_outputs or response_format.
 
@@ -6170,6 +6222,9 @@ def _compile_grammar_for_request(
         return None
 
     try:
+        markers = _grammar_tool_markers(engine, tools, reasoning_parser)
+        if markers:
+            fmt = with_tool_call_alternative(fmt, *markers)
         if reasoning_parser:
             return _compile_with_structural_tag(
                 compiler,
@@ -8934,6 +8989,17 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
+        tools_disabled = request.tool_choice == "none" or (
+            getattr(engine, "is_diffusion_model", False)
+            and not getattr(engine, "supports_tool_calling", False)
+        )
+        effective_tools = None if tools_disabled else openai_tools
+        if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
+            effective_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
+        tools_for_template = (
+            convert_tools_for_template(effective_tools) if effective_tools else None
+        )
+
         # Handle text.format (structured output)
         response_format = None
         compiled_grammar = None
@@ -8952,6 +9018,8 @@ async def create_response(
                         "strict": fmt.strict or False,
                     },
                 }
+                if tools_for_template and fmt.description is not None:
+                    response_format["json_schema"]["description"] = fmt.description
             if response_format:
                 from .api.openai_models import ResponseFormat
 
@@ -8973,40 +9041,22 @@ async def create_response(
                         response_format=rf,
                         chat_template_kwargs=merged_ct_kwargs or None,
                         reasoning_parser=reasoning_parser,
+                        tools=tools_for_template,
                     )
-                if native_response_format is None and compiled_grammar is None:
-                    # Non-strict formats still degrade to prompt injection, so
-                    # surface it to the caller with the same Warning response
-                    # header /v1/chat/completions uses; the log line alone only
-                    # ever reaches the operator (#1241).
-                    response_format_warning = _response_format_warning_header(rf)
-                    json_instruction = build_json_system_prompt(rf)
+                    if compiled_grammar is None:
+                        response_format_warning = _response_format_warning_header(rf)
+                    json_instruction = _json_instruction_for_request(
+                        engine,
+                        compiled_grammar,
+                        response_format=rf,
+                        tools=tools_for_template,
+                        reasoning_parser=reasoning_parser,
+                    )
                     if json_instruction:
                         messages = _inject_json_instruction(messages, json_instruction)
             else:
                 compiled_grammar = None
 
-        # Merge MCP tools, matching create_chat_completion's tools_disabled
-        # semantics: tool_choice="none" suppresses tool exposure to the chat
-        # template, and the MCP merge itself must run even when the client
-        # sent no tools of its own, since MCP servers can offer tools the
-        # client never listed.
-        tools_disabled = request.tool_choice == "none" or (
-            getattr(engine, "is_diffusion_model", False)
-            and not getattr(engine, "supports_tool_calling", False)
-        )
-        effective_tools = None if tools_disabled else openai_tools
-        if (
-            _server_state.mcp_manager
-            and not tools_disabled
-            and mcp_tools_exposed()
-        ):
-            effective_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
-
-        # Convert tools for chat template
-        tools_for_template = (
-            convert_tools_for_template(effective_tools) if effective_tools else None
-        )
         # Resolve template defaults before preparing the prompt for reuse.
         native_reasoning = bool(_entry and _entry.preserve_thinking_default is True)
         if (

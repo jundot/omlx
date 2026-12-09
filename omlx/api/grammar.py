@@ -25,6 +25,7 @@ The processor supports two usage modes:
 """
 
 import logging
+import re
 from typing import List, Optional
 
 import mlx.core as mx
@@ -35,6 +36,36 @@ logger = logging.getLogger(__name__)
 # xgrammar keeps each compiled grammar for the compiler lifetime. Bound its LRU
 # so distinct schemas cannot grow the process footprint without limit.
 GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
+
+
+def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dict:
+    """Allow a tool response independently of the final answer's format.
+
+    Keep tool payload validation with the existing output parser.
+    """
+    payload_pattern = r"[\s\S]*" if end else r"[\s\S]+"
+    tool_format = {
+        "type": "regex",
+        "pattern": re.escape(begin) + payload_pattern + re.escape(end),
+    }
+
+    whitespace = {"type": "regex", "pattern": r"[ \t\r\n]{0,32}"}
+    tool_calls = {"type": "sequence", "elements": [whitespace, tool_format, whitespace]}
+    if output_format["type"] == "json_schema":
+        output_format = {
+            "type": "sequence",
+            "elements": [
+                whitespace,
+                {
+                    "type": "json_schema",
+                    "json_schema": output_format["json_schema"]
+                    or {"type": ["object", "array"]},
+                    "max_whitespace_cnt": 32,
+                },
+                whitespace,
+            ],
+        }
+    return {"type": "or", "elements": [output_format, tool_calls]}
 
 
 def create_grammar_compiler(
