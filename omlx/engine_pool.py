@@ -2119,7 +2119,6 @@ class EnginePool:
                     # return the caller's original value.
                     pass
 
-        all_settings = None
         if settings_manager is not None:
             # Exposed profiles resolve to the physical model they overlay
             # (handles provider prefixes internally).
@@ -2129,10 +2128,9 @@ class EnginePool:
                 )
                 if profile_source is not None:
                     return profile_source
-            all_settings = settings_manager.get_all_settings()
-            for mid, ms in all_settings.items():
-                if ms.model_alias and ms.model_alias == model_id_or_alias:
-                    return mid
+            alias_target = settings_manager.get_model_id_for_alias(model_id_or_alias)
+            if alias_target is not None:
+                return alias_target
 
         # Claude Desktop tier aliases are derived at runtime and resolve only
         # after exact directory matches and custom aliases.
@@ -2149,10 +2147,10 @@ class EnginePool:
             ci_match = self._case_insensitive_entry_match(stripped)
             if ci_match is not None:
                 return ci_match
-            if all_settings is not None:
-                for mid, ms in all_settings.items():
-                    if ms.model_alias and ms.model_alias == stripped:
-                        return mid
+            if settings_manager is not None:
+                alias_target = settings_manager.get_model_id_for_alias(stripped)
+                if alias_target is not None:
+                    return alias_target
             if claude_tier_aliases:
                 tier_target = claude_tier_aliases.get(stripped)
                 if tier_target is not None:
