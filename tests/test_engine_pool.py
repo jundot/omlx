@@ -1851,7 +1851,24 @@ class TestEnginePoolAsync:
             )
 
         assert load.call_args.args[0] == pool.get_entry("model-b").model_path
+        assert load.call_args.kwargs["quant_enabled"] is True
         engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+
+    def test_dflash_drafter_estimate_shrinks_only_a_draft_that_load_quantizes(
+        self, tmp_path
+    ):
+        pool = _make_pool()
+        (tmp_path / "model.safetensors").write_bytes(bytes(1_000_000))
+
+        def estimate(config, **fields):
+            (tmp_path / "config.json").write_text(json.dumps(config))
+            return pool._dflash_drafter_estimated_bytes(
+                str(tmp_path), ModelSettings(**fields)
+            )
+
+        full = estimate({}, dflash_draft_quant_enabled=False)
+        assert estimate({}) == full - 660_000
+        assert estimate({"quantization": {"bits": 4, "group_size": 64}}) == full
 
     @pytest.mark.asyncio
     async def test_runtime_settings_reload_rejected_while_leased(

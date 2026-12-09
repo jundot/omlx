@@ -27,6 +27,7 @@ from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
@@ -491,6 +492,10 @@ def _filter_uploaded_settings(
             filtered.pop("a8_prefill_min_tokens", None)
         if model_type == "deepseek_v41":
             filtered["deepseek_v41_ced_prefill_enabled"] = ced_prefill_on(
+                model_settings
+            )
+        if filtered.get("dflash_enabled"):
+            filtered["dflash_draft_quant_enabled"] = dflash_draft_quant_on(
                 model_settings
             )
 

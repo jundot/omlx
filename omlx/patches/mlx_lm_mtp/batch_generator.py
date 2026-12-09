@@ -912,6 +912,7 @@ class _MtpState:
     context_copy: Optional[Any] = None
     copy_drafts: bool = False
     copy_untimed: bool = False
+    draft_untimed: bool = False
 
     # Accept-rate / throughput counters. Surfaced via logger.info on finish.
     stats: _MtpStats = field(default_factory=_MtpStats)
@@ -5212,7 +5213,8 @@ def _run_verify_cycle_chain(
         if materialize_boundary_emit:
             _materialize_mtp_boundary_emit(gen_batch, state)
             state.boundary_emit_pending = False
-        untimed, state.copy_untimed = state.copy_untimed, False
+        untimed = state.copy_untimed or state.draft_untimed
+        state.copy_untimed = state.draft_untimed = False
         if state.controller is not None and not copy_cycle:
             was_warmup = bool(state.controller._warmup)
             keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))

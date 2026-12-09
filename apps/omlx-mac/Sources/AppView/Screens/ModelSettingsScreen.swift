@@ -2306,63 +2306,13 @@ private struct AccelerationSection: View {
                         options: vm.dflashDraftModelOptions()
                     )
                 }
-                Row(label: String(localized: "settings.experimental.dflash.draft_quant.label",
-                                  defaultValue: "Draft Quantization",
-                                  comment: "Row label for the DFlash draft quantization toggle"),
-                    sublabel: String(localized: "settings.experimental.dflash.draft_quant.sub",
-                                     defaultValue: "Enable quantization for the draft model (weight bits & group size).",
-                                     comment: "Sublabel for the DFlash draft quantization toggle")) {
+                Row(label: String(localized: "settings.experimental.dflash.quantized_draft.label",
+                                  defaultValue: "Use a Quantized Draft Model for Faster Decoding",
+                                  comment: "Row label for the DFlash quantized draft model switch"),
+                    sublabel: String(localized: "settings.experimental.dflash.quantized_draft.sub",
+                                     defaultValue: "Loads the draft model as 4-bit. The draft also uses less memory.",
+                                     comment: "Sublabel for the DFlash quantized draft model switch")) {
                     RowSwitch(isOn: vm.bindProfile($vm.dflashDraftQuantEnabled))
-                }
-                if vm.dflashDraftQuantEnabled {
-                    Row(label: String(localized: "settings.experimental.dflash.draft_quant_weight.label",
-                                      defaultValue: "Weight Bits",
-                                      comment: "Row label for the DFlash draft quantization weight bits picker")) {
-                        Popup(
-                            selection: vm.bindProfile($vm.dflashDraftQuantWeightBits),
-                            width: .controlCompact,
-                            options: ModelSettingsScreenVM.dflashDraftQuantWeightBitsOptions
-                        )
-                    }
-                    Row(label: String(localized: "settings.experimental.dflash.draft_quant_group.label",
-                                      defaultValue: "Group Size",
-                                      comment: "Row label for the DFlash draft quantization group size picker")) {
-                        Popup(
-                            selection: vm.bindProfile($vm.dflashDraftQuantGroupSize),
-                            width: .controlCompact,
-                            options: ModelSettingsScreenVM.dflashDraftQuantGroupSizeOptions
-                        )
-                    }
-                }
-                Row(label: String(localized: "settings.experimental.dflash.verify_mode.label",
-                                  defaultValue: "Verify Mode",
-                                  comment: "Row label for the DFlash verifier algorithm picker"),
-                    sublabel: String(localized: "settings.experimental.dflash.verify_mode.sub",
-                                     defaultValue: "Verifier algorithm. \"adaptive\" picks how many drafts to verify each cycle from measured cost and acceptance; \"dflash\" and \"off\" verify the whole block.",
-                                     comment: "Sublabel for the DFlash verify mode picker")) {
-                    Popup(
-                        selection: vm.bindProfile($vm.dflashVerifyMode),
-                        width: .controlMedium,
-                        options: ModelSettingsScreenVM.dflashVerifyModeOptions
-                    )
-                }
-                Row(label: String(localized: "settings.experimental.dflash.window_size.label",
-                                  defaultValue: "Draft Window Size",
-                                  comment: "Row label for the DFlash draft sliding-attention window size field"),
-                    sublabel: String(localized: "settings.experimental.dflash.window_size.sub",
-                                     defaultValue: "Draft model sliding-attention window. Empty = dflash default (2048).",
-                                     comment: "Sublabel for the DFlash draft window size field")) {
-                    TextInput(text: vm.bindProfile($vm.dflashDraftWindowSize),
-                              placeholder: "2048", mono: true, width: .controlCompact)
-                }
-                Row(label: String(localized: "settings.experimental.dflash.block_size.label",
-                                  defaultValue: "Runtime Block Size",
-                                  comment: "Row label for the DFlash runtime block size field"),
-                    sublabel: String(localized: "settings.experimental.dflash.block_size.sub",
-                                     defaultValue: "Maximum draft and verify tokens per cycle. Empty = checkpoint default.",
-                                     comment: "Sublabel for the DFlash runtime block size field")) {
-                    TextInput(text: vm.bindProfile($vm.dflashBlockSize),
-                              placeholder: "checkpoint", mono: true, width: .controlCompact)
                 }
             }
 
