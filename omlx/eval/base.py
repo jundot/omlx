@@ -120,28 +120,59 @@ class BaseBenchmark(ABC):
     def _extract_mc_answer(response: str, valid_letters: list[str]) -> str:
         """Extract multiple choice answer from response.
 
-        Strategy:
-        1. Look for explicit "answer is X" / "answer: X" patterns (last match)
-        2. Fall back to last valid letter in response
-        3. Case-insensitive
-
         A letter written straight against Chinese, Japanese or Korean text
         ("答案是B", "정답은 B입니다") is used only when nothing else matched.
         """
-        response_upper = response.strip().upper()
-        pattern_letters = "".join(valid_letters)
+        stripped = response.strip()
+        if not stripped:
+            return ""
+        valid_upper = [letter.upper() for letter in valid_letters]
+        pattern_letters = "".join(re.escape(letter) for letter in valid_upper)
 
-        # 1. Look for "answer is X", "answer: X", "answer X" patterns — use LAST match
-        # response_upper is upper-cased, so the lower-case cue needs IGNORECASE.
+        boxed_matches = re.findall(
+            r"\\boxed\{\s*(?:\\text\{\s*)?[\(\[]*\s*(["
+            + pattern_letters
+            + r"])\s*[\)\]]*\s*\}?\s*\}",
+            stripped,
+            re.IGNORECASE,
+        )
+        if boxed_matches:
+            return boxed_matches[-1].upper()
+
         answer_patterns = re.findall(
-            r"(?:answer\s*(?:is|:)\s*)([" + pattern_letters + r"])\b",
-            response_upper,
+            r"(?:answer\s*[*_`]*\s*(?:is|:)\s*[*_`(\[]*\s*)(["
+            + pattern_letters
+            + r"])(?![A-Za-z0-9])",
+            stripped,
             re.IGNORECASE,
         )
         if answer_patterns:
-            return answer_patterns[-1]
+            return answer_patterns[-1].upper()
 
-        # 2. Fall back to last valid letter with word boundary
+        first_line = stripped.splitlines()[0].strip()
+        leading_standalone = re.match(
+            r"^[*_`(\[]*\s*([" + pattern_letters + r"])\s*[*_`\)\].:]*$",
+            first_line,
+            re.IGNORECASE,
+        )
+        if leading_standalone:
+            return leading_standalone.group(1).upper()
+
+        leading_labeled = re.match(
+            r"^[*_`]*\(?([" + pattern_letters + r"])[*_`]*[.)][*_`]*\s+",
+            first_line,
+        )
+        if leading_labeled and not re.search(
+            r"\n\s*[*_`]*\(?[" + pattern_letters + r"][*_`]*[.)][*_`]*\s+",
+            stripped,
+        ):
+            return leading_labeled.group(1).upper()
+
+        upper_matches = re.findall(r"\b([" + pattern_letters + r"])\b", stripped)
+        if upper_matches:
+            return upper_matches[-1]
+
+        response_upper = stripped.upper()
         all_matches = re.findall(
             r"\b([" + pattern_letters + r"])\b",
             response_upper,
@@ -149,13 +180,11 @@ class BaseBenchmark(ABC):
         if all_matches:
             return all_matches[-1]
 
-        # 3. Check first character
-        if response.strip() and response.strip()[0].upper() in valid_letters:
-            return response.strip()[0].upper()
+        if stripped[0].upper() in valid_upper:
+            return stripped[0].upper()
 
-        # 4. \b treats Han, kana and Hangul as word characters, so step 2 never
-        # sees the letter in "答案是B", "正解はBです" or "정답은 B입니다".
-        # re.ASCII limits word characters to ASCII letters, digits and _.
+        # \b treats Han, kana and Hangul as word characters, so re.ASCII
+        # is needed for letters touching CJK text.
         ascii_matches = re.findall(
             r"\b([" + pattern_letters + r"])\b",
             response_upper,
