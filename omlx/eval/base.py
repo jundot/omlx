@@ -134,7 +134,6 @@ class BaseBenchmark(ABC):
             + pattern_letters
             + r"])\s*[\)\]]*\s*\}?\s*\}",
             stripped,
-            re.IGNORECASE,
         )
         if boxed_matches:
             return boxed_matches[-1].upper()
@@ -183,8 +182,6 @@ class BaseBenchmark(ABC):
         if stripped[0].upper() in valid_upper:
             return stripped[0].upper()
 
-        # \b treats Han, kana and Hangul as word characters, so re.ASCII
-        # is needed for letters touching CJK text.
         ascii_matches = re.findall(
             r"\b([" + pattern_letters + r"])\b",
             response_upper,

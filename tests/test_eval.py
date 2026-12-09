@@ -77,6 +77,7 @@ class TestMMLU:
             ("Answer: (D). Note that A is incorrect.", "D"),
             (r"Thus we obtain $\boxed{C}$, not A.", "C"),
             (r"Final: \boxed{\text{D}} (A is wrong)", "D"),
+            (r"So x = \boxed{a}. The answer is B.", "B"),
             ("B\n\nBecause a triangle has a sum of 180 degrees.", "B"),
             ("**C**\n\nNote that a is wrong and d is also wrong.", "C"),
             ("B. A function that maps a set to itself.", "B"),
