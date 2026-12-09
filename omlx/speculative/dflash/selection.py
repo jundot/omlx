@@ -10,13 +10,39 @@ import mlx.core as mx
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.mlx_lm_mtp import batched_head
 from ...utils.sampling import top_k_indices
-from .kernels import select_kernel
+from .kernels import select_conf_kernel, select_kernel
 
 
 def greedy_proposals(logits: mx.array) -> mx.array:
     # DFlash v1 samples proposals from this callable; the DFlash2 selector
     # only looks for ``sample_proposal`` on it and otherwise takes argmax.
     return mx.argmax(logits, axis=-1)
+
+
+def greedy_proposals_with_conf(
+    logits: mx.array,
+    *,
+    valid_vocab_size: int | None = None,
+    conf_source: str = "top16",
+) -> tuple[mx.array, mx.array]:
+    """Greedy token selection with GPU per-position confidence for selector-free drafters."""
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    tokens = mx.argmax(search_logits, axis=-1)
+    if conf_source == "full_lse":
+        top_v = mx.take_along_axis(search_logits, tokens[..., None], axis=-1).squeeze(
+            -1
+        ).astype(mx.float32)
+        lse = mx.logsumexp(search_logits, axis=-1).astype(mx.float32)
+        confs = mx.exp(top_v - lse)
+    else:
+        cand = top_k_indices(search_logits, min(16, int(search_logits.shape[-1])))
+        vals = mx.take_along_axis(search_logits, cand, axis=-1).astype(mx.float32)
+        m = mx.max(vals, axis=-1, keepdims=True)
+        z = mx.sum(mx.exp(vals - m), axis=-1)
+        confs = 1.0 / mx.maximum(z, 1e-12)
+    return tokens, confs
 
 
 def sample_positions(logits: mx.array, samplers: list) -> list[tuple]:
@@ -187,6 +213,95 @@ def select_fused(
                 if sampler is None
                 else bg.SparseDraftQ(candidates[index], logq[index], vocab)
             ),
+        )
+        for index, sampler in enumerate(samplers)
+    ]
+
+
+def select_fused_with_conf(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    *,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+    conf_source: str = "top16",
+) -> list[tuple]:
+    """Single-launch ``select_fused`` that also emits per-position confidence scores."""
+    batch, length, vocab = logits.shape
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
+    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    projected = selector.hidden_projection(hidden)
+    cap = float(post_softcap or 0.0)
+    params = mx.array(
+        [
+            (
+                [0.0, 0.0, 0.0, 0.0, cap]
+                if sampler is None
+                else [
+                    float(getattr(sampler, "temp", 1.0) or 1.0),
+                    float(getattr(sampler, "top_p", 0.0) or 0.0),
+                    float(int(getattr(sampler, "top_k", 0) or 0)),
+                    float(getattr(sampler, "min_p", 0.0) or 0.0),
+                    cap,
+                ]
+            )
+            for sampler in samplers
+        ],
+        dtype=mx.float32,
+    )
+    use_lse = conf_source == "full_lse" and any(s is None for s in samplers)
+    if use_lse:
+        if post_softcap:
+            s32 = post_softcap * mx.tanh(
+                search_logits.astype(mx.float32) / post_softcap
+            )
+            lse_all = mx.logsumexp(s32, axis=-1).astype(mx.float32)
+        else:
+            lse_all = mx.logsumexp(search_logits, axis=-1).astype(mx.float32)
+    else:
+        lse_all = mx.zeros((1,), dtype=mx.float32)
+    pcb = selector.predecessor_codebook.weight
+    tokens, logq, confs = select_conf_kernel()(
+        inputs=[
+            candidates,
+            unary,
+            projected,
+            anchors.reshape(-1).astype(mx.int32),
+            pcb,
+            selector.successor_codebook.weight,
+            params,
+            mx.random.uniform(shape=(batch, length)),
+            lse_all,
+        ],
+        template=[
+            ("P", length),
+            ("R", pcb.shape[-1]),
+            ("USE_LSE", 1 if use_lse else 0),
+        ],
+        grid=(32 * selector.top_k * batch, 1, 1),
+        threadgroup=(32 * selector.top_k, 1, 1),
+        output_shapes=[
+            (batch, length),
+            (batch, length, selector.top_k),
+            (batch, length),
+        ],
+        output_dtypes=[mx.int32, mx.float32, mx.float32],
+    )
+    return [
+        (
+            tokens[index : index + 1],
+            (
+                []
+                if sampler is None
+                else bg.SparseDraftQ(candidates[index], logq[index], vocab)
+            ),
+            confs[index : index + 1],
         )
         for index, sampler in enumerate(samplers)
     ]
