@@ -531,6 +531,25 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         self._trim_indexer(self.offset)
         return n
 
+    def _omlx_clone_prefix(self, length):
+        keys, values, index_keys, positions = self.state
+        clone = type(self)()
+        clone.state = (
+            keys[..., :length, :] + 0,
+            values[..., :length, :] + 0,
+            index_keys[:, :length] + 0 if index_keys is not None else None,
+            positions[..., :length] + 0 if positions is not None else None,
+        )
+        if self._pooled_index_keys is not None:
+            pooled = min(
+                self._pooled_index_offset, length // self._pooled_index_ratio
+            )
+            clone._pooled_index_keys = self._pooled_index_keys[:, :pooled] + 0
+            clone._pooled_index_offset = pooled
+            clone._pooled_index_tag = self._pooled_index_tag
+            clone._pooled_index_ratio = self._pooled_index_ratio
+        return clone
+
     def extract(self, idx):
         cache = QSAKVCache()
         if self.keys is not None:

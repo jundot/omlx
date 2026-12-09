@@ -11,6 +11,7 @@ import mlx.core as mx
 import pytest
 
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+from omlx.patches.mlx_lm_mtp import prompt_priming
 
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -58,6 +59,38 @@ def test_qsa_kv_and_raw_index_buffers_grow_geometrically_with_logical_views():
     assert cache.state[2].shape[1] == 8194
     assert language.QSAQuantizedKVCache.step == 8192
     assert language.QSAQuantizedKVCache.geometric_growth is True
+
+
+def test_mtp_prefix_snapshot_detaches_only_the_retained_qsa_rows():
+    cache = language.QSAKVCache()
+    raw = mx.arange(8194 * 8, dtype=mx.float32).reshape(1, 8194, 8)
+    _append(cache, raw, 0, 8192)
+    _append(cache, raw, 8192, 8194)
+
+    def norm(x):
+        return x
+
+    pooled = cache.pooled_indexer_keys(4, norm, _identity_rope, cache_tag=norm)
+    length = 8191
+    (snapshot,) = prompt_priming._cache_at_offset([cache], length)
+    compact_pooled = snapshot.pooled_indexer_keys(
+        4, norm, _identity_rope, cache_tag=norm
+    )
+    mx.eval(snapshot.state, compact_pooled)
+
+    logical_bytes = sum(x.nbytes for x in snapshot.state) + compact_pooled.nbytes
+    assert snapshot.nbytes == logical_bytes
+    assert mx.array_equal(compact_pooled, pooled[:, : length // 4]).item()
+    assert snapshot.offset == length
+    assert cache.offset == 8194
+    assert mx.array_equal(snapshot.state[0], cache.state[0][..., :length, :]).item()
+    assert mx.array_equal(snapshot.state[1], cache.state[1][..., :length, :]).item()
+    assert mx.array_equal(snapshot.state[2], cache.state[2][:, :length]).item()
+    assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
+
+    cache.trim(4)
+    _append(cache, raw + 7, 8190, 8194)
+    assert snapshot.state[2][0, -1, 0].item() == raw[0, 8190, 0].item()
 
 
 @pytest.mark.parametrize("chunks", [(2048, 2048, 2048), (2050, 2048, 2047)])
