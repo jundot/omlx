@@ -1269,7 +1269,7 @@ final class ModelSettingsScreenVM {
     func draftModelOptions() -> [(String, String)] {
         var out = [Self.draftModelPlaceholder]
         for m in allModels where m.id != modelID {
-            out.append((m.modelPath ?? m.id, m.id))
+            out.append((m.modelPath ?? m.id, m.displayTitle))
         }
         return out
     }
@@ -1287,7 +1287,7 @@ final class ModelSettingsScreenVM {
         }
         let drafters = base.filter(Self.isDflashDraftModel)
         return [Self.draftModelPlaceholder]
-            + (drafters.isEmpty ? base : drafters).map { ($0.modelPath ?? $0.id, $0.id) }
+            + (drafters.isEmpty ? base : drafters).map { ($0.modelPath ?? $0.id, $0.displayTitle) }
     }
 
     static func isDflashDraftModel(_ model: ModelDTO) -> Bool {
@@ -1321,7 +1321,7 @@ final class ModelSettingsScreenVM {
         ]
         for m in allModels
         where Self.isVlmMtpDraftModelCandidate(m, currentModelID: modelID) {
-            out.append((m.id, m.id))
+            out.append((m.id, m.displayTitle))
         }
         return out
     }

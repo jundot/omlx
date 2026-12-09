@@ -206,6 +206,72 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(vm.dflashDraftModelOptions().map(\.0), ["", "Qwen4-35B-A3B"])
     }
 
+    func testDraftModelOptionsUseQualifiedDisplayTitles() {
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "Qwen4-35B-A3B-oQ8e-mtp"
+        vm.allModels = [
+            makeModel(
+                id: "Qwen4-35B-A3B-oQ8e-mtp",
+                displayName: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+                modelPath: "/models/mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "Qwen4-35B-A3B-DFlash2",
+                displayName: "incoai/Qwen4-35B-A3B-DFlash2",
+                modelPath: "/models/incoai/Qwen4-35B-A3B-DFlash2",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "Qwen4-35B-A3B-Dflash2",
+                displayName: "RadixArk/Qwen4-35B-A3B-Dflash2",
+                modelPath: "/models/RadixArk/Qwen4-35B-A3B-Dflash2",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "flat-dflash",
+                modelPath: "/models/flat-dflash",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "gemma4-assistant",
+                displayName: "z-lab/gemma4-assistant",
+                modelPath: "/models/z-lab/gemma4-assistant",
+                configModelType: "gemma4_assistant"
+            ),
+        ]
+
+        let dflash = vm.dflashDraftModelOptions().dropFirst()
+        XCTAssertEqual(dflash.map(\.0), [
+            "/models/incoai/Qwen4-35B-A3B-DFlash2",
+            "/models/RadixArk/Qwen4-35B-A3B-Dflash2",
+            "/models/flat-dflash",
+        ])
+        XCTAssertEqual(dflash.map(\.1), [
+            "incoai/Qwen4-35B-A3B-DFlash2",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "flat-dflash",
+        ])
+
+        let specPrefill = vm.draftModelOptions().dropFirst()
+        XCTAssertEqual(specPrefill.map(\.0), [
+            "/models/incoai/Qwen4-35B-A3B-DFlash2",
+            "/models/RadixArk/Qwen4-35B-A3B-Dflash2",
+            "/models/flat-dflash",
+            "/models/z-lab/gemma4-assistant",
+        ])
+        XCTAssertEqual(specPrefill.map(\.1), [
+            "incoai/Qwen4-35B-A3B-DFlash2",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "flat-dflash",
+            "z-lab/gemma4-assistant",
+        ])
+
+        let vlmMtp = vm.vlmMtpDraftModelOptions().dropFirst()
+        XCTAssertEqual(vlmMtp.map(\.0), ["gemma4-assistant"])
+        XCTAssertEqual(vlmMtp.map(\.1), ["z-lab/gemma4-assistant"])
+    }
+
     func testQwenAneControlsUseMeasuredDefaults() {
         let vm = ModelSettingsScreenVM()
 
@@ -967,6 +1033,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     private func makeModel(
         id: String,
+        displayName: String? = nil,
+        modelPath: String? = nil,
         configModelType: String?,
         modelType: String? = nil,
         mtpCompatible: Bool? = nil,
@@ -974,8 +1042,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
     ) -> ModelDTO {
         var model = ModelDTO(
             id: id,
-            displayName: nil,
-            modelPath: nil,
+            displayName: displayName,
+            modelPath: modelPath,
             loaded: false,
             isLoading: false,
             estimatedSize: 0,
