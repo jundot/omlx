@@ -161,6 +161,7 @@ _PLE_TENSOR = "per_layer_token_embd.weight"
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
+NVFP4_KV_VERSION = (1, 8, 0)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -362,6 +363,10 @@ class SplashBinary:
     @property
     def accepts_strict_thinking(self) -> bool:
         return self.version_tuple >= STRICT_THINKING_VERSION
+
+    @property
+    def accepts_nvfp4_kv(self) -> bool:
+        return self.version_tuple >= NVFP4_KV_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -689,6 +694,19 @@ class SplashTarget:
             return self.native_context
         return SPLASH_YARN_CONTEXT
 
+    def kv_format_for(self, requested: str) -> str:
+        """``requested`` when Splash starts this model with it, else ``int8``.
+
+        Splash stops on every family but Qwen4-35B-A3B under ``nvfp4``, the
+        4-bit KV that model was trained with, and on every launcher before
+        1.8.0.
+        """
+        if requested == "nvfp4" and (
+            self.family != _QWEN4_FAMILY or not self.binary.accepts_nvfp4_kv
+        ):
+            return "int8"
+        return requested
+
 
 def _tokenizer_dir(model_path: Path, family: str | None) -> Path:
     if family == _QWEN4_FAMILY and not (model_path / "tokenizer.json").is_file():
@@ -862,8 +880,13 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     elif not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
     values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
+    if kv_format == "bf16":
+        return values * 2
     # int8 pages carry one 1-byte scale per 64 values.
-    return values * 2 if kv_format == "bf16" else values + values // 64
+    if kv_format == "int8":
+        return values + values // 64
+    # NVFP4 pages carry one E4M3 scale byte per 16 E2M1 values.
+    return values // 2 + values // 16
 
 
 def splash_memory_estimate(
