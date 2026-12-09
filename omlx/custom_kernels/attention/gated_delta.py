@@ -29,9 +29,25 @@ qK^T) go through threadgroup-staged 32-wide d-tiles.
 Numerics: all accumulation in fp32; state kept fp32 (production accuracy).
 """
 
+import contextlib
+from contextvars import ContextVar
 from typing import Optional, Tuple
 
 import mlx.core as mx
+
+_NAX_A8_MIN_T: ContextVar[Optional[int]] = ContextVar(
+    "omlx_gdn_nax_a8_min_t", default=None
+)
+
+
+@contextlib.contextmanager
+def gdn_nax_a8_scope(min_tokens: int):
+    """Opt into M5 NAX chunked WY GDN prefill for an A8-enabled model call."""
+    token = _NAX_A8_MIN_T.set(int(min_tokens))
+    try:
+        yield
+    finally:
+        _NAX_A8_MIN_T.reset(token)
 
 CHUNK = 64
 DV_BLK = 32
@@ -910,7 +926,12 @@ def gated_delta_pipelined(
     """
     if not gated_delta_pipelined_supported(q, k, v):
         return gated_delta_blocked_seq(q, k, v, g, beta, state)
-    if gated_delta_nax_chunked_supported(q, k, v):
+    a8_min_t = _NAX_A8_MIN_T.get()
+    if (
+        a8_min_t is not None
+        and q.shape[1] >= a8_min_t
+        and gated_delta_nax_chunked_supported(q, k, v)
+    ):
         out = gated_delta_nax_chunked(q, k, v, g, beta, state)
         if out is not None:
             return out
