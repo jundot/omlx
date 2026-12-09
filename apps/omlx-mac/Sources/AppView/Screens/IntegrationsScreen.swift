@@ -226,9 +226,21 @@ private struct ExternalEnginesSection: View {
                 sublabel: String(localized: "integrations.splash.ane_prefill.sub",
                                  defaultValue: "Let Splash run part of long prompts on the Neural Engine when that is faster.",
                                  comment: "Sublabel for Splash Neural Engine prefill"),
-                isLast: running.isEmpty) {
+                isLast: false) {
                 RowSwitch(isOn: vm.bind($vm.splashAnePrefill, save: {
                     Task { await vm.save(.splashAnePrefill, client: client) }
+                }))
+            }
+
+            Row(label: String(localized: "integrations.splash.strict_thinking",
+                              defaultValue: "Finish Thinking",
+                              comment: "Row label for Splash strict thinking"),
+                sublabel: String(localized: "integrations.splash.strict_thinking.sub",
+                                 defaultValue: "Stop a reply from ending while the model is still thinking. Needs Splash 1.7.8 or later and applies the next time the model loads.",
+                                 comment: "Sublabel for Splash strict thinking"),
+                isLast: running.isEmpty) {
+                RowSwitch(isOn: vm.bind($vm.splashStrictThinking, save: {
+                    Task { await vm.save(.splashStrictThinking, client: client) }
                 }))
             }
 

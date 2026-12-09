@@ -940,6 +940,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_sparse_kv_memory_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
+    splash_strict_thinking: bool | None = None
     transformers_engine_enabled: bool | None = None
     latest_transformers_enabled: bool | None = None
 
@@ -5340,6 +5341,7 @@ def _global_settings_response(global_settings):
             "splash_sparse_kv_memory_gb": global_settings.integrations.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
+            "splash_strict_thinking": global_settings.integrations.splash_strict_thinking,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
             "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
         },
@@ -6334,6 +6336,11 @@ async def update_global_settings(
                 f"{SPLASH_MAX_CONCURRENT_REQUESTS}",
             )
         global_settings.integrations.splash_max_concurrent_requests = concurrent
+        integrations_changed = True
+    if "splash_strict_thinking" in request.model_fields_set:
+        global_settings.integrations.splash_strict_thinking = bool(
+            request.splash_strict_thinking
+        )
         integrations_changed = True
     if "transformers_engine_enabled" in request.model_fields_set:
         enabled = bool(request.transformers_engine_enabled)
