@@ -36,13 +36,14 @@ from __future__ import annotations
 import functools
 import logging
 import sys
+import types
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
-from . import qwen35_gdn_verify_fused, row_exact_gemv
+from . import qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -1771,6 +1772,15 @@ def _qwen4_verify_out_tile_8bit(rows):
     return _QWEN4_VERIFY_OUT_TILES_8BIT.get(rows) or _qwen4_verify_out_geometry(rows)
 
 
+@functools.cache
+def _ultra_without_nax() -> bool:
+    # mlx: use_qmv_mma returns false on an Ultra without NAX
+    return (
+        not qwen35_verify_qmm.is_nax_available()
+        and str(mx.device_info().get("architecture", ""))[-1:] == "d"
+    )
+
+
 def _build_qwen4_verify_plan(module):
     if not _qwen4_decode_static_check(module):
         return None
@@ -1832,6 +1842,14 @@ def _build_qwen4_verify_plan(module):
         if in_rows is None or out_rows is None:
             return None
 
+        stacked = types.SimpleNamespace(
+            weight=weights,
+            scales=scales,
+            biases=biases,
+            bits=bits,
+            group_size=group_size,
+        )
+
         def in_batch(
             x,
             w=weights,
@@ -1841,6 +1859,22 @@ def _build_qwen4_verify_plan(module):
             b=bits,
             m=mode,
         ):
+            if (
+                m == "affine"
+                and qwen35_verify_qmm._is_armed()
+                and _ultra_without_nax()
+            ):
+                batch, steps, width = x.shape
+                rows = batch * steps
+                route = qwen35_verify_qmm._verify_route(
+                    rows, width, sc.shape[0], b, gs, x.dtype
+                )
+                if route is not None:
+                    y = qwen35_verify_qmm.run_route(
+                        stacked, x.reshape(rows, width), route
+                    )
+                    if y is not None:
+                        return y.reshape(batch, steps, -1)
             return mx.quantized_matmul(
                 x, w, scales=sc, biases=bi, transpose=True, group_size=gs, bits=b, mode=m
             )

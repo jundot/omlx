@@ -21,6 +21,7 @@ from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
 from omlx.patches import qwen35_gdn_prework as prework_mod
+from omlx.patches import qwen35_verify_qmm
 from omlx.utils.hardware import get_apple_gpu_generation
 
 
@@ -1904,3 +1905,34 @@ def test_qwen4_batch_verify_non_row_exact_engages_and_bounds(qwen4_verify, signa
     _, _, over_tx = _verify_block(module, over_in, over_c, over_s, row_exact=True)
     over_tx.abort()
     assert qwen4_verify == []
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_batch_verify_routes_in_projection_on_ultra_without_nax(
+    monkeypatch, qwen4_verify
+):
+    module = _real_qwen4_decode_module(((8, 64),) * 4, 79, mx.bfloat16, 2048, 32)
+    stacked = (8, module.conv_dim + module.value_dim + 2 * module.num_v_heads)
+    mx.random.seed(83)
+    inputs = (mx.random.normal((2, 4, 2048)) * 0.3).astype(mx.bfloat16)
+    conv_state = (mx.random.normal((2, 3, module.conv_dim)) * 0.3).astype(mx.bfloat16)
+    recurrent_state = mx.random.normal((2, 32, DV, DK)) * 0.05
+    routed = []
+    run_route = qwen35_verify_qmm.run_route
+
+    def counted(layer, x2, route, **kwargs):
+        routed.append((x2.shape[0], layer.scales.shape[0]))
+        return run_route(layer, x2, route, **kwargs)
+
+    monkeypatch.setattr(qwen35_verify_qmm, "run_route", counted)
+    outputs = []
+    for ultra in (False, True):
+        monkeypatch.setattr(prework_mod, "_ultra_without_nax", lambda v=ultra: v)
+        routed.clear()
+        out, _, tx = _verify_block(
+            module, inputs, conv_state, recurrent_state, row_exact=False
+        )
+        tx.abort()
+        outputs.append(out.astype(mx.float32))
+        assert (stacked in routed) is ultra
+    assert float(mx.abs(outputs[1] - outputs[0]).max().item()) < 0.05
