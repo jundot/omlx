@@ -9,7 +9,7 @@ import numpy as np
 from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
 from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
 
-from ..oqh.format import MAX_BLOCK, SUPPORTED_BITS, is_oqh_config, oqh_paths
+from ..oqh.format import FORMAT_VERSION, MAX_BLOCK, SUPPORTED_BITS, is_oqh_config, oqh_paths
 from ..oqh.modules import QMV_MAX_ROWS
 from . import moe_expert_offload as offload
 from .moe_slot_cache import SlotCache
@@ -17,6 +17,9 @@ from .moe_slot_cache import SlotCache
 
 def supports_layout(config):
     text = config.get("text_config", config)
+    if config.get("model_type") == "flint":
+        block = config.get("omlx_oqh")
+        return isinstance(block, dict) and block.get("version") == FORMAT_VERSION
     return config.get("model_type") == "qwen4_exp" and (
         is_oqh_config(config)
         or (
@@ -72,7 +75,10 @@ def expert_views(config, store):
     specs = oqh_paths(config)
     views = {}
     floats = {"BF16", "F16", "F32"}
+    dense = text.get("mlp_only_layers", []) if config["model_type"] == "flint" else []
     for layer in range(layers):
+        if layer in dense:
+            continue
         parent = f"language_model.model.layers.{layer}.mlp"
         path = parent + ".switch_mlp"
         prefix = offload._qwen35_checkpoint_prefix(store, path)
@@ -140,6 +146,8 @@ def expert_views(config, store):
                         {"BF16", "F16"},
                     )
         views[path] = view
+    if not views:
+        raise ValueError("The checkpoint has no routed expert layers.")
     return views
 
 

@@ -1796,6 +1796,79 @@ def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
     assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
 
 
+@pytest.mark.parametrize("level", [3, 8])
+def test_flint_routed_experts_round_trip_and_offload(tmp_path, monkeypatch, level):
+    from dataclasses import replace
+
+    from omlx.patches.flint_decode import apply_flint_decode_patch
+    from omlx.patches.moe_expert_offload import (
+        apply_moe_expert_offload,
+        estimate_offload_admission_bytes,
+        moe_offload_stats,
+    )
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
+    from tests.test_oq import _flint_checkpoint, _flint_config
+
+    source = tmp_path / "source"
+    args = replace(
+        _flint_config(),
+        hidden_size=256,
+        moe_intermediate_size=128,
+        num_experts=16,
+        mlp_only_layers=[0, 1],
+    )
+    _flint_checkpoint(source, args=args)
+    tokens = mx.arange(64).reshape(2, 32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    out = tmp_path / "out"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        level,
+        hadamard=True,
+        stream_calibration=True,
+        imatrix_num_samples=2,
+        imatrix_seq_length=32,
+        sensitivity_map_override={0: 1, 1: 1, 2: 1},
+    )
+    config = json.loads((out / "config.json").read_text())
+    assert config[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    entries = config[fmt.CONFIG_KEY]["tensors"]
+    assert set(entries) == {
+        f"language_model.model.layers.2.mlp.switch_mlp.{proj}"
+        for proj in ("gate_up_proj", "down_proj")
+    }
+    if level == 8:
+        assert {spec["code"] for spec in entries.values()} == {"t6"}
+    require_native(config)
+    assert moe_offload_compatibility(out) == (True, "")
+    install_load_hook()
+    apply_flint_decode_patch()
+    resident = load_vlm_model(out, strict=True)
+    streamed = load_vlm_model(out, strict=True, lazy=True)
+    assert apply_moe_expert_offload(streamed, out, 0.5) == 1
+    full_size = sum(f.stat().st_size for f in out.glob("*.safetensors"))
+    switch = resident.layers[2].mlp.switch_mlp
+    paged_bytes = sum(
+        v.nbytes
+        for k, v in tree_flatten(switch.parameters())
+        if k != "gate_up_proj.tq_isign"
+    )
+    assert estimate_offload_admission_bytes(out, full_size, 0.5) == (
+        full_size - paged_bytes // 2
+    )
+    resident_cache = resident.make_cache()
+    streamed_cache = streamed.make_cache()
+    twin = load_vlm_model(_decoded_twin(out, tmp_path / "twin"), strict=True)
+    assert _rel(resident(tokens).logits, twin(tokens).logits) < 0.05
+    prefill = mx.concatenate((tokens, tokens), axis=1)
+    for ids in (prefill, tokens[:, :1], tokens[:, 1:2]):
+        actual = streamed(ids, cache=streamed_cache).logits
+        expected = resident(ids, cache=resident_cache).logits
+        assert _rel(actual, expected) < 0.01
+    assert moe_offload_stats(streamed)["misses"] > 8
+
+
 _FAMILIES = {
     "qwen4_exp": dict(
         build=lambda p: _tiny_qwen4_exp(

@@ -9055,7 +9055,7 @@ def _flint_config(window=513):
     )
 
 
-def _flint_checkpoint(path, window=513):
+def _flint_checkpoint(path, window=513, *, args=None):
     """Save a BF16 Flint checkpoint in the original one-tensor-per-expert layout."""
     from dataclasses import asdict
 
@@ -9067,7 +9067,8 @@ def _flint_checkpoint(path, window=513):
     from transformers import PreTrainedTokenizerFast
 
     mx.random.seed(17)
-    args = _flint_config(window)
+    if args is None:
+        args = _flint_config(window)
     model = Model(args)
     model.set_dtype(mx.bfloat16)
     weights = {}
@@ -9179,6 +9180,7 @@ class TestFlintCalibration:
         from mlx_vlm.utils import load_model
 
         import omlx.oq as oq
+        from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
         source = tmp_path / "source"
         _flint_checkpoint(source)
@@ -9197,6 +9199,7 @@ class TestFlintCalibration:
             imatrix_seq_length=16,
         )
 
+        assert moe_offload_compatibility(output) == (True, "")
         loaded = load_model(output, lazy=False, strict=True, trust_remote_code=False)
         assert mx.isfinite(loaded(tokens[:1]).logits).all().item()
         report = json.loads((output / "oq_imatrix_report.json").read_text())

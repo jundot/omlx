@@ -1140,6 +1140,20 @@ def apply_moe_expert_offload(
             _sync_and_clear_cache()
         return len(views)
 
+    if kind == "flint" and "omlx_oqh" in config:
+        from .flint_expert_offload import OffloadedFlintExperts, trellis_layout
+
+        layout = trellis_layout(config, store)
+        modules = dict(model.named_modules())
+        capacity = max(minimum, round(config["num_experts"] * resident_fraction))
+        for path in layout:
+            parent, name = path.rsplit(".", 1)
+            view = _GLUStoreView(store, path)
+            wrapper = OffloadedFlintExperts(modules[path], capacity, view)
+            setattr(modules[parent], name, wrapper)
+            _sync_and_clear_cache()
+        return len(layout)
+
     # GLM DSA blocks have their own adapter (fused gate/up, native weighted
     # sum); it shares this store format and the same wrap-before-materialize
     # contract, so the engine sees one count. DeepSeek V4 / glm5_next blocks
@@ -1285,12 +1299,20 @@ def estimate_offload_admission_bytes(
                     for f in fields
                 )
                 return full_size - (count - capacity) * expert_bytes
+
+            if kind == "flint" and "omlx_oqh" in config:
+                from .flint_expert_offload import trellis_layout
+
+                layout = trellis_layout(config, CheckpointExpertStore(model_dir))
+                count = config["num_experts"]
+                capacity = min(count, max(minimum, round(count * resident_fraction)))
+                return full_size - (count - capacity) * sum(layout.values())
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
                 return full_size
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "inkling2_loop"):
+            if kind in ("qwen3_5_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:

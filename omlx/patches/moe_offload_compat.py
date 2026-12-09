@@ -18,6 +18,7 @@ _SUPPORTED_TYPES = frozenset(
         "qwen4_exp",
         "qwen4_moe",
         "qwen3_5_moe",
+        "flint",
         "gemma4",
         "olmoe",
         "glm_moe_dsa",
@@ -28,7 +29,7 @@ _SUPPORTED_TYPES = frozenset(
     }
 )
 
-_OQH_TYPES = frozenset({"deepseek_v41", "qwen4_exp"})
+_OQH_TYPES = frozenset({"deepseek_v41", "qwen4_exp", "flint"})
 
 
 def moe_offload_compatibility(model_path):
@@ -107,6 +108,18 @@ def _inspect(path, signature):
         sparse_layers = {i for i, t in enumerate(types) if t == "sparse"}
         if not sparse_layers:
             return False, "The model does not have the supported MoE geometry."
+    if kind == "flint":
+        sparse_layers = set(range(layers)).difference(text.get("mlp_only_layers", []))
+        if not sparse_layers:
+            return False, "The checkpoint has no routed expert layers."
+        if is_oqh_config(raw) and not flash_next.supports_layout(raw):
+            from .flint_expert_offload import trellis_layout
+
+            try:
+                trellis_layout(raw, CheckpointExpertStore(path))
+            except ValueError as error:
+                return False, str(error)
+            return True, ""
     quant = raw.get("quantization", text.get("quantization"))
     if flash_next.supports_layout(raw):
         try:
@@ -133,7 +146,7 @@ def _inspect(path, signature):
         elif kind == "deepseek_v4":
             parent = f"model.layers.{layer}.ffn"
             prefix = parent + ".switch_mlp"
-        elif kind == "glm5_next":
+        elif kind in ("flint", "glm5_next"):
             parent = f"language_model.model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind == "inkling2_loop":
