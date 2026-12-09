@@ -26,6 +26,7 @@ tests/integration/.
 """
 
 from typing import Any, Dict, List, Optional
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -320,13 +321,13 @@ class TestMCPMergeOrderingResponses:
 def test_structured_output_prompt(
     client_with_mcp, engine, monkeypatch, endpoint, tools_available, fallback
 ):
-    import xgrammar as xgr
-
+    compiled_grammar = None
     if not fallback:
-        vocab = [bytes([i]) for i in range(256)] + [b"</s>"]
-        engine._grammar_compiler = xgr.GrammarCompiler(
-            xgr.TokenizerInfo(vocab, stop_token_ids=[256]), max_threads=1
-        )
+        compiled_grammar = object()
+        compiler = Mock(spec_set=["compile_json_schema", "compile_structural_tag"])
+        compiler.compile_json_schema.return_value = compiled_grammar
+        compiler.compile_structural_tag.return_value = compiled_grammar
+        engine._grammar_compiler = compiler
     engine.tokenizer.tool_call_start = "<tool_call>"
     engine.tokenizer.tool_call_end = "</tool_call>"
     engine.tokenizer.chat_template = "{{ tools }} {{ tool_calls }}"
@@ -364,7 +365,7 @@ def test_structured_output_prompt(
         assert prepared == messages
     kwargs = engine.recorded_chat_kwargs[-1]
     assert bool(kwargs.get("tools")) == tools_available
-    assert (kwargs.get("compiled_grammar") is None) == fallback
+    assert kwargs.get("compiled_grammar") is compiled_grammar
     assert ("Warning" in response.headers) == fallback
 
 
