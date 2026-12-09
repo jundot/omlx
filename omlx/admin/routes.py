@@ -831,6 +831,7 @@ class GlobalSettingsRequest(BaseModel):
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     model_fallback: bool | None = None
     hide_helper_models: bool | None = None
+    single_model_mode: bool | None = None
 
     # Memory enforcement
     memory_prefill_memory_guard: bool | None = None
@@ -5223,6 +5224,7 @@ def _global_settings_response(global_settings):
             ],
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
+            "single_model_mode": global_settings.model.single_model_mode,
         },
         "memory": {
             "prefill_memory_guard": global_settings.memory.prefill_memory_guard,
@@ -5633,6 +5635,10 @@ async def update_global_settings(
     if request.hide_helper_models is not None:
         global_settings.model.hide_helper_models = request.hide_helper_models
         runtime_applied.append("hide_helper_models")
+    if request.single_model_mode is not None:
+        global_settings.model.single_model_mode = request.single_model_mode
+        _get_engine_pool().single_model_mode = request.single_model_mode
+        runtime_applied.append("single_model_mode")
 
     # Apply memory guard tier + custom ceiling change (Live)
     if (

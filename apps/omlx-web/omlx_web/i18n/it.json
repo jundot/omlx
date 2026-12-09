@@ -738,6 +738,8 @@
   "settings.resource.prefill_priority.max_context": "Contesto massimo",
   "settings.resource.prefill_priority.speed": "Massima velocità",
   "settings.resource.chunked_prefill_description": "Alterna i segmenti di prefill ai passi di decodifica. Riduce il tempo al primo token per le richieste simultanee elaborando un segmento di prefill per passo, senza bloccare la decodifica.",
+  "settings.resource.single_model_mode": "Keep One Model Loaded",
+  "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.resource.restart_badge": "Riavvio necessario",
   "settings.cache.section_label": "Cache",
   "settings.cache.enabled": "Cache attiva",

@@ -479,6 +479,8 @@ class EnginePool:
         self._settings_manager: object | None = None  # Set by server
         self._cluster_registry: ClusterRegistry | None = None  # Set by server
         self._suppress_ttl: bool = False  # Suppress TTL during benchmarks
+        self.single_model_mode = False
+        self._latest_model_id = ""
         # Requests whose prefill already got a pooled-buffer reclaim pass.
         # Prefill continuously refills MLX's buffer cache, so the reclaim
         # rung can "succeed" marginally on every pass of a long prompt while
@@ -3082,6 +3084,10 @@ class EnginePool:
                 base_size=admission_size,
             )
             admission_kind = "local shard" if deployment is not None else "model"
+            if self.single_model_mode and await self._unload_idle_models_except(
+                model_id
+            ):
+                unloaded_for_admission = True
 
             ceiling = self._current_ceiling()
             best_effort = False
@@ -3244,6 +3250,7 @@ class EnginePool:
                 force_lm=force_lm,
                 runtime_settings=runtime_load_settings,
             )
+            self._latest_model_id = model_id
 
             loaded = self._entries[model_id]
             if ngram_admission_override and expected_signature is not None:
@@ -3364,7 +3371,7 @@ class EnginePool:
         finally:
             await self.release_engine(model_id)
 
-    def _find_lru_victim(self) -> str | None:
+    def _find_lru_victim(self, exclude_model_id: str = "") -> str | None:
         """
         Find the least recently used non-pinned loaded model.
 
@@ -3376,7 +3383,7 @@ class EnginePool:
         """
         candidates = []
         for mid, e in self._entries.items():
-            if e.engine is None or e.is_pinned:
+            if mid == exclude_model_id or e.engine is None or e.is_pinned:
                 continue
             if e.in_use > 0:
                 continue
@@ -3388,6 +3395,14 @@ class EnginePool:
             return None
         candidates.sort()  # Sort by last_access (oldest first)
         return candidates[0][1]
+
+    async def _unload_idle_models_except(self, model_id: str) -> list[str]:
+        unloaded = []
+        while (victim := self._find_lru_victim(exclude_model_id=model_id)) is not None:
+            logger.info(f"Single model mode: unloading '{victim}' for '{model_id}'")
+            await self._unload_engine(victim)
+            unloaded.append(victim)
+        return unloaded
 
     @staticmethod
     def _resolve_scheduler_from_engine(engine: object) -> object | None:
@@ -5169,5 +5184,13 @@ class EnginePool:
                 )
                 await self._unload_engine(model_id)
                 expired.append(model_id)
+
+            latest = self._entries.get(self._latest_model_id)
+            if (
+                self.single_model_mode
+                and latest is not None
+                and latest.engine is not None
+            ):
+                expired += await self._unload_idle_models_except(latest.model_id)
 
         return expired

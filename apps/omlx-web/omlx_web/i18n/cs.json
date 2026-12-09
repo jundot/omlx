@@ -738,6 +738,8 @@
   "settings.resource.prefill_priority.max_context": "Max. kontext",
   "settings.resource.prefill_priority.speed": "Plná rychlost",
   "settings.resource.chunked_prefill_description": "Střídá kroky prefillu s kroky decode. Snižuje čas do prvního tokenu u souběžných požadavků - místo blokování decode se v jednom kroku zpracuje jeden chunk prefillu.",
+  "settings.resource.single_model_mode": "Keep One Model Loaded",
+  "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.resource.restart_badge": "Vyžadován restart",
   "settings.cache.section_label": "Cache",
   "settings.cache.enabled": "Cache povolena",
