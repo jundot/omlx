@@ -14418,10 +14418,9 @@ class Scheduler:
                 break
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
-            if self._should_defer_for_cache_freshness(request):
-                break
             if (
-                self._should_defer_for_live_prefix(request)
+                self._should_defer_for_cache_freshness(request)
+                or self._should_defer_for_live_prefix(request)
                 or self._should_defer_for_ssd_prefetch(request)
             ) and not self._promote_past_deferred_head(pinned):
                 break
