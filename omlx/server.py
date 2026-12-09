@@ -4902,13 +4902,6 @@ async def create_completion(
                 total_cached_tokens += output.cached_tokens
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = total_completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Completion: model={resolved_model}, "
-                f"{total_completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s), prompt: {total_prompt_tokens}"
-            )
-
             ttft = (
                 (first_token_at - start_time)
                 if first_token_at is not None
@@ -4916,6 +4909,14 @@ async def create_completion(
             )
             prefill_duration = ttft if ttft is not None else 0.0
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                total_completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Completion: model={resolved_model}, "
+                f"{total_completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s), prompt: {total_prompt_tokens}"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
@@ -5493,8 +5494,21 @@ async def create_chat_completion(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
             is_diffusion = getattr(engine, "is_diffusion_model", False)
+            first_token_at = getattr(output, "first_token_at", None)
+            ttft = (
+                (first_token_at - start_time)
+                if first_token_at is not None
+                else None
+            )
+            metric_prefill = ttft if ttft is not None else 0.0
+            gen_duration = (
+                elapsed - metric_prefill if metric_prefill > 0 else elapsed
+            )
+            speed_duration = elapsed if is_diffusion else gen_duration
+            tokens_per_sec = (
+                output.completion_tokens / speed_duration if speed_duration > 0 else 0
+            )
             speed_text = _format_generation_speed_for_log(
                 output,
                 tokens_per_sec,
@@ -5506,16 +5520,6 @@ async def create_chat_completion(
                 f"({speed_text}), prompt: {output.prompt_tokens}, "
                 f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
                 f"request_max_tokens={request.max_tokens}"
-            )
-            first_token_at = getattr(output, "first_token_at", None)
-            ttft = (
-                (first_token_at - start_time)
-                if first_token_at is not None
-                else None
-            )
-            metric_prefill = ttft if ttft is not None else 0.0
-            gen_duration = (
-                elapsed - metric_prefill if metric_prefill > 0 else elapsed
             )
             metric_prefill_duration, metric_gen_duration = _resolve_metric_durations(
                 output,
@@ -7961,7 +7965,7 @@ async def stream_anthropic_messages(
             request_duration=total_duration,
         )
         tokens_per_sec = (
-            last_output.completion_tokens / total_duration if total_duration > 0 else 0
+            last_output.completion_tokens / gen_duration if gen_duration > 0 else 0
         )
         logger.info(
             f"Anthropic message: model={serving_model}, "
@@ -8361,13 +8365,6 @@ async def create_anthropic_message(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Anthropic message: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
             first_token_at = getattr(output, "first_token_at", None)
             prefill_duration = (
                 (first_token_at - start_time)
@@ -8375,6 +8372,14 @@ async def create_anthropic_message(
                 else 0.0
             )
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                output.completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Anthropic message: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s)"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
@@ -9193,13 +9198,6 @@ async def create_response(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Responses API: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
             first_token_at = getattr(output, "first_token_at", None)
             prefill_duration = (
                 (first_token_at - start_time)
@@ -9207,6 +9205,14 @@ async def create_response(
                 else 0.0
             )
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                output.completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Responses API: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s)"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
@@ -10127,7 +10133,7 @@ async def stream_responses_api(
             request_duration=total_duration,
         )
         tokens_per_sec = (
-            last_output.completion_tokens / total_duration if total_duration > 0 else 0
+            last_output.completion_tokens / gen_duration if gen_duration > 0 else 0
         )
         logger.info(
             f"Responses API: model={serving_model}, "
