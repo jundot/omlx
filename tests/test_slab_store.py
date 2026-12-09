@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import mmap
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +17,32 @@ import numpy as np
 
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.slab_store import SLAB_ALIGN
+
+
+def _resident_ubc_pages(path: Path) -> int:
+    """Return the number of OS Unified Buffer Cache pages resident for ``path`` on macOS."""
+    size = path.stat().st_size
+    if size == 0:
+        return 0
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.mincore.restype = ctypes.c_int
+    page_size = os.sysconf("SC_PAGESIZE")
+    fd = os.open(path, os.O_RDWR)
+    try:
+        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE)
+        try:
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            n_pages = (size + page_size - 1) // page_size
+            vec = ctypes.create_string_buffer(n_pages)
+            rc = libc.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(size), vec)
+            if rc != 0:
+                raise OSError(ctypes.get_errno(), "mincore failed")
+            return sum(1 for b in vec.raw if b & 1)
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
 
 
 def _finite_bf16(rng: np.random.Generator, shape: tuple[int, ...]) -> mx.array:
@@ -82,6 +112,8 @@ class TestAlignedSlabStoreAndPagedManager(unittest.TestCase):
             )
             for bh in hashes:
                 self.assertTrue(mgr2.has_block(bh))
+            # Slab mode bypasses buffered OS-page-cache warming (warm_files) to keep UBC clean.
+            self.assertEqual(mgr2.prefetch_candidates(hashes), [])
 
             restored_batch = mgr2.load_blocks_batch(hashes)
             self.assertEqual(len(restored_batch), len(hashes))
@@ -149,6 +181,10 @@ class TestAlignedSlabStoreAndPagedManager(unittest.TestCase):
                         )
             finally:
                 prefetcher.close()
+
+            if sys.platform == "darwin":
+                slab_path = cache_dir / "kv_slab.bin"
+                self.assertEqual(_resident_ubc_pages(slab_path), 0)
 
             # Delete middle blocks & verify free-extent coalescing & reuse.
             self.assertTrue(mgr2.delete_block(hashes[1]))

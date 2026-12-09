@@ -21,9 +21,12 @@ warming with:
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
+import errno
 import fcntl
 import json
 import logging
+import mmap
 import os
 import re
 import sqlite3
@@ -53,9 +56,24 @@ MAX_COALESCED_READ_BYTES = 2 * 1024 * 1024  # 2 MiB
 # Default I/O worker count for parallel F_NOCACHE pread.
 DEFAULT_READ_WORKERS = 8
 
-# macOS fcntl constants.
-_F_NOCACHE = 48
-_F_FULLFSYNC = 51
+# macOS fcntl constants (fcntl.F_RDAHEAD is None on Python 3.11+ on macOS).
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", None) or 48
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", None) or 45
+_F_FULLFSYNC = getattr(fcntl, "F_FULLFSYNC", None) or 51
+
+_LIBC: ctypes.CDLL | None = None
+if sys.platform == "darwin":
+    try:
+        _LIBC = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        _LIBC.pread.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int64,
+        ]
+        _LIBC.pread.restype = ctypes.c_ssize_t
+    except OSError:
+        _LIBC = None
 
 _LAYER_KEY_RE = re.compile(r"^layer_(\d+)_")
 
@@ -100,10 +118,11 @@ def align_up(n: int, align: int = SLAB_ALIGN) -> int:
 
 def _set_nocache(fd: int) -> None:
     if sys.platform == "darwin":
-        try:
-            fcntl.fcntl(fd, _F_NOCACHE, 1)
-        except OSError:
-            pass
+        for cmd, val in ((_F_NOCACHE, 1), (_F_RDAHEAD, 0)):
+            try:
+                fcntl.fcntl(fd, cmd, val)
+            except OSError:
+                pass
 
 
 def _durable_sync(fd: int) -> None:
@@ -116,12 +135,43 @@ def _durable_sync(fd: int) -> None:
     os.fsync(fd)
 
 
-def _pread_exact(fd: int, length: int, offset: int) -> bytes | bytearray:
-    """Read exactly ``length`` bytes from ``fd`` at ``offset`` (GIL-released).
+class _AlignedReadBuffer:
+    """Page-aligned anonymous mmap buffer for zero-bounce-buffer F_NOCACHE pread."""
 
-    Fast-paths single-syscall complete reads without allocating or copying into
-    an intermediate ``bytearray``.
-    """
+    __slots__ = ("_mm", "_fallback", "_start", "_length")
+
+    def __init__(
+        self,
+        *,
+        mm: mmap.mmap | None = None,
+        fallback: bytes | bytearray | None = None,
+        start: int = 0,
+        length: int = 0,
+    ) -> None:
+        self._mm = mm
+        self._fallback = fallback
+        self._start = start
+        self._length = length
+
+    def __len__(self) -> int:
+        return self._length
+
+    def view(self) -> memoryview:
+        if self._mm is not None:
+            return memoryview(self._mm)[self._start : self._start + self._length]
+        assert self._fallback is not None
+        return memoryview(self._fallback)[self._start : self._start + self._length]
+
+    def close(self) -> None:
+        mm = self._mm
+        self._mm = None
+        if mm is not None:
+            mm.close()
+        self._fallback = None
+
+
+def _pread_exact(fd: int, length: int, offset: int) -> bytes | bytearray:
+    """Read exactly ``length`` bytes from ``fd`` at ``offset`` (GIL-released)."""
     first = os.pread(fd, length, offset)
     got = len(first)
     if got == length:
@@ -139,6 +189,47 @@ def _pread_exact(fd: int, length: int, offset: int) -> bytes | bytearray:
         view[got : got + n] = chunk
         got += n
     return buf
+
+
+def _pread_aligned(fd: int, length: int, offset: int) -> _AlignedReadBuffer:
+    """Read ``length`` bytes at ``offset`` into a 16 KiB-aligned mmap buffer on macOS.
+
+    XNU's F_NOCACHE direct NVMe path requires buffer address, file offset, and size
+    to all be 16 KiB-aligned on Apple Silicon; unaligned Python bytes objects fall
+    back to buffered UBC reads.
+    """
+    if _LIBC is not None and length > 0:
+        aligned_off = (offset // SLAB_ALIGN) * SLAB_ALIGN
+        lead = offset - aligned_off
+        aligned_len = align_up(lead + length, SLAB_ALIGN)
+        mm = mmap.mmap(-1, aligned_len)
+        try:
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            got = 0
+            while got < aligned_len:
+                n = _LIBC.pread(
+                    fd,
+                    ctypes.c_void_p(addr + got),
+                    ctypes.c_size_t(aligned_len - got),
+                    ctypes.c_int64(aligned_off + got),
+                )
+                if n < 0:
+                    err = ctypes.get_errno()
+                    if err == errno.EINTR:
+                        continue
+                    raise OSError(err, os.strerror(err))
+                if n == 0:
+                    if got >= lead + length:
+                        break
+                    raise OSError(
+                        f"Short pread on slab: expected {length}B at {offset}, got {max(0, got - lead)}B"
+                    )
+                got += n
+            return _AlignedReadBuffer(mm=mm, start=lead, length=length)
+        except Exception:
+            mm.close()
+            raise
+    return _AlignedReadBuffer(fallback=_pread_exact(fd, length, offset), start=0, length=length)
 
 
 _ZERO_PAD = bytes(SLAB_ALIGN)
@@ -718,7 +809,10 @@ class AlignedSlabStore:
         arrays: dict[str, Any] = {}
         for spec in rec.tensors:
             sub = buf_view[spec.rel_offset : spec.rel_offset + spec.nbytes]
-            arrays[spec.name] = array_from_buffer(sub, spec.dtype_str, spec.shape)
+            try:
+                arrays[spec.name] = array_from_buffer(sub, spec.dtype_str, spec.shape)
+            finally:
+                sub.release()
         return arrays
 
     def read_block(
@@ -727,9 +821,14 @@ class AlignedSlabStore:
         rec = self.get_record(block_hash)
         if rec is None:
             return None
-        buf = _pread_exact(self._fd, rec.slab_length, rec.slab_offset)
+        buf = _pread_aligned(self._fd, rec.slab_length, rec.slab_offset)
         self.bytes_read += rec.slab_length
-        arrays = self._decode_record_arrays(rec, memoryview(buf))
+        view = buf.view()
+        try:
+            arrays = self._decode_record_arrays(rec, view)
+        finally:
+            view.release()
+            buf.close()
         return arrays, dict(rec.file_metadata)
 
     def read_blocks_batch(
@@ -787,7 +886,7 @@ class AlignedSlabStore:
 
         def _fetch_group(g: tuple[int, int, list[tuple[int, SlabBlockRecord, int]]]):
             off, length, members = g
-            return _pread_exact(fd, length, off), members
+            return _pread_aligned(fd, length, off), members
 
         if len(groups) == 1:
             buf, members = _fetch_group(groups[0])
@@ -799,11 +898,18 @@ class AlignedSlabStore:
         total_bytes = 0
         for buf, members in fetched:
             total_bytes += len(buf)
-            view = memoryview(buf)
-            for orig_idx, rec, rel_off in members:
-                block_view = view[rel_off : rel_off + rec.slab_length]
-                arrays = self._decode_record_arrays(rec, block_view)
-                results[orig_idx] = (arrays, dict(rec.file_metadata))
+            view = buf.view()
+            try:
+                for orig_idx, rec, rel_off in members:
+                    block_view = view[rel_off : rel_off + rec.slab_length]
+                    try:
+                        arrays = self._decode_record_arrays(rec, block_view)
+                    finally:
+                        block_view.release()
+                    results[orig_idx] = (arrays, dict(rec.file_metadata))
+            finally:
+                view.release()
+                buf.close()
 
         self.bytes_read += total_bytes
         self.coalesced_reads += len(groups)
@@ -813,11 +919,11 @@ class AlignedSlabStore:
         self,
         block_hashes: list[bytes],
         layer_idx: int,
-    ) -> list[tuple[SlabBlockRecord, bytearray, int] | None]:
+    ) -> list[tuple[SlabBlockRecord, _AlignedReadBuffer, int] | None]:
         """Read ONLY ``layer_idx``'s byte slice across ``block_hashes`` in parallel.
 
-        Pure POSIX ``pread`` (safe on background threads). Returns
-        ``(record, raw_buf, layer_base_rel_offset)`` per block.
+        Pure POSIX/libc ``pread`` into 16 KiB-aligned mmap buffers (safe on background
+        threads). Returns ``(record, aligned_buf, layer_base_rel_offset)`` per block.
         """
         with self._lock:
             if self._closed:
@@ -833,16 +939,17 @@ class AlignedSlabStore:
             if ext is None:
                 continue
             rel_off, length = ext
-            # Align read window to 4 KiB / 16 KiB boundaries if desired; exact slice works too.
             jobs.append((idx, rec, rec.slab_offset + rel_off, length, rel_off))
 
-        out: list[tuple[SlabBlockRecord, bytearray, int] | None] = [None] * len(block_hashes)
+        out: list[tuple[SlabBlockRecord, _AlignedReadBuffer, int] | None] = [None] * len(
+            block_hashes
+        )
         if not jobs:
             return out
 
         def _do(job):
             idx, rec, abs_off, length, rel_off = job
-            return idx, rec, _pread_exact(fd, length, abs_off), rel_off
+            return idx, rec, _pread_aligned(fd, length, abs_off), rel_off
 
         if len(jobs) == 1:
             idx, rec, buf, rel_off = _do(jobs[0])
@@ -858,7 +965,7 @@ class AlignedSlabStore:
 
     def decode_layer_raw(
         self,
-        raw_items: list[tuple[SlabBlockRecord, bytearray, int] | None],
+        raw_items: list[tuple[SlabBlockRecord, _AlignedReadBuffer, int] | None],
         layer_idx: int,
     ) -> list[dict[str, Any] | None]:
         """Convert raw layer buffers from ``read_layer_across_blocks_raw`` into MLX arrays."""
@@ -868,18 +975,26 @@ class AlignedSlabStore:
                 out.append(None)
                 continue
             rec, buf, base_rel = item
-            view = memoryview(buf)
-            arrays: dict[str, Any] = {}
-            for spec in rec.tensors:
-                if spec.layer_idx != layer_idx:
-                    continue
-                local_off = spec.rel_offset - base_rel
-                arrays[spec.name] = array_from_buffer(
-                    view[local_off : local_off + spec.nbytes],
-                    spec.dtype_str,
-                    spec.shape,
-                )
-            out.append(arrays)
+            view = buf.view()
+            try:
+                arrays: dict[str, Any] = {}
+                for spec in rec.tensors:
+                    if spec.layer_idx != layer_idx:
+                        continue
+                    local_off = spec.rel_offset - base_rel
+                    sub = view[local_off : local_off + spec.nbytes]
+                    try:
+                        arrays[spec.name] = array_from_buffer(
+                            sub,
+                            spec.dtype_str,
+                            spec.shape,
+                        )
+                    finally:
+                        sub.release()
+                out.append(arrays)
+            finally:
+                view.release()
+                buf.close()
         return out
 
     def close(self) -> None:
@@ -944,5 +1059,11 @@ class LayerMajorPrefetcher:
         return self._store.decode_layer_raw(raw_items, layer_idx)
 
     def close(self) -> None:
+        inflight = list(self._inflight.values())
         self._inflight.clear()
-        self._pool.shutdown(wait=False)
+        self._pool.shutdown(wait=True)
+        for fut in inflight:
+            if fut.done() and not fut.cancelled() and fut.exception() is None:
+                for item in fut.result():
+                    if item is not None:
+                        item[1].close()

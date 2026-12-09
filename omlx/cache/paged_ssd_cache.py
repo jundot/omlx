@@ -4985,7 +4985,7 @@ class PagedSSDCacheManager(CacheManager):
         walk stops at the first block the index does not know, as the restore
         does. LRU order is not changed.
         """
-        if self._hot_cache_only:
+        if self._hot_cache_only or self._storage_backend == "slab":
             return []
         files: list[tuple[Path, int]] = []
         for block_hash in block_hashes:
