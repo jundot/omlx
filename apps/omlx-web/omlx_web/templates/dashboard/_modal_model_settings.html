@@ -1327,8 +1327,7 @@
                             <!-- Empty state -->
                             <p x-show="modelSettings.ctKwargEntries.length === 0" class="text-xs text-neutral-400 text-center py-1">{{ t('modal.model_settings.no_kwargs') }}</p>
                         </div>
-
-\n                    </div>
+                    </div>
 
                     <div class="{{ ms_rows }} mb-3" x-show="!({{ ms_llm }}) && modelSettings.external_engines.length" x-cloak>
                         <div class="px-4 py-3.5 flex items-start justify-between gap-3">
