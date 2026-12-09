@@ -1755,6 +1755,7 @@ class SplashEngine(BaseEngine):
                         if not produced:
                             continue
                         live.add_tokens(self._count_tokens(piece), time.monotonic())
+                        tracker.remove(request_id)
                         now = time.perf_counter()
                         state.first_token_at = state.first_token_at or now
                         yield GenerationOutput(
