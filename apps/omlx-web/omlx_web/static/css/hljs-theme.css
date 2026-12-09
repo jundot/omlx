@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: Apache-2.0
+   highlight.js colours for the chat page, drawn from the theme tokens.
+   One stylesheet for both modes: every rule resolves against the token that
+   the active theme sets, so custom themes and theme packs recolour code too. */
+
+pre code.hljs { display: block; overflow-x: auto; padding: 1em; }
+code.hljs { padding: 3px 5px; }
+
+.hljs {
+    color: var(--text-primary);
+    background: var(--code-bg);
+}
+
+/* Comments and quoted prose read as secondary text. */
+.hljs-comment,
+.hljs-quote,
+.hljs-code,
+.hljs-formula { color: var(--text-muted); }
+
+/* Language keywords and types carry the danger role's contrast. */
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type,
+.hljs-variable.language_ { color: var(--text-danger); }
+
+/* Strings and regexes carry the success role. */
+.hljs-string,
+.hljs-regexp,
+.hljs-meta .hljs-string { color: var(--success-text); }
+
+/* Numerals, attributes and selectors use the link role. */
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-number,
+.hljs-operator,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id,
+.hljs-variable { color: var(--link-color); }
+
+/* Function and class names. */
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.class_.inherited__,
+.hljs-title.function_ { color: var(--link-color); }
+
+/* Built-ins and symbols warm up. */
+.hljs-built_in,
+.hljs-symbol,
+.hljs-bullet { color: var(--warning); }
+
+/* Tags, names and sections read as the success role. */
+.hljs-name,
+.hljs-selector-pseudo,
+.hljs-selector-tag,
+.hljs-section { color: var(--success); }
+
+.hljs-meta { color: var(--text-secondary); }
+.hljs-subst { color: var(--text-primary); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+
+/* Diff blocks keep a tinted background from the status roles. */
+.hljs-addition {
+    color: var(--success-text);
+    background-color: var(--success-soft);
+}
+
+.hljs-deletion {
+    color: var(--danger-text);
+    background-color: var(--danger-soft);
+}

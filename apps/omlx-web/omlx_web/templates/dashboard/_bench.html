@@ -548,7 +548,7 @@
                         aria-labelledby="bench-confirm-title" aria-describedby="bench-confirm-body"
                         @keydown.tab="trapDialogFocus($event)"
                         @cancel.prevent="benchConfirm = null">
-                    <div class="fixed inset-0 bg-black/50" @click="benchConfirm = null"></div>
+                    <div class="fixed inset-0 modal-scrim" @click="benchConfirm = null"></div>
                     <div class="flex min-h-full items-center justify-center p-4">
                         <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 text-center" @click.stop>
                             <div class="mx-auto mb-4 w-12 h-12 rounded-full bg-amber-50 text-amber-700 flex items-center justify-center">

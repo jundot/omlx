@@ -2312,7 +2312,7 @@
                     class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
                     aria-modal="true" aria-labelledby="theme-restore-title" aria-describedby="theme-restore-message"
                     @keydown.tab="trapDialogFocus($event)" @cancel.prevent="cancelCustomThemeRestore()">
-                <div class="fixed inset-0 bg-black/50" @click="cancelCustomThemeRestore()"></div>
+                <div class="fixed inset-0 modal-scrim" @click="cancelCustomThemeRestore()"></div>
                 <div class="flex min-h-full items-center justify-center p-4">
                     <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop>
                         <h4 id="theme-restore-title" class="text-lg font-bold text-neutral-900 mb-3">{{ t('settings.theme.restore_defaults') }}</h4>
@@ -2331,7 +2331,7 @@
                     class="dashboard-dialog fixed inset-0 z-[60] overflow-y-auto"
                     aria-modal="true" aria-labelledby="global-reset-title" aria-describedby="global-reset-message"
                     @keydown.tab="trapDialogFocus($event)" @cancel.prevent="cancelGlobalSettingsReset()">
-                <div class="fixed inset-0 bg-black/50" @click="cancelGlobalSettingsReset()"></div>
+                <div class="fixed inset-0 modal-scrim" @click="cancelGlobalSettingsReset()"></div>
                 <div class="flex min-h-full items-center justify-center p-4">
                     <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop>
                         <h4 id="global-reset-title" class="text-lg font-bold text-neutral-900 mb-3">{{ t('settings.global.reset_title') }}</h4>

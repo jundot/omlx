@@ -19,7 +19,8 @@ Where to use what:
 | Stylesheets | Semantic tokens, or palette entries for one-off marks |
 | Styles built in JS | `rgb(var(--palette-x) / alpha)` |
 
-Do not write hex or `rgb()` literals outside `theme.css`. The one exception is the Enhanced Readability block in `base.html`: its `[style*="color: #..."]` selectors match inline style text, so they keep the literal hex.
+Do not write hex or `rgb()` literals outside `theme.css`. Dialog scrims use the `--overlay` token through the `.modal-scrim` utility, and chat code blocks use `static/css/hljs-theme.css`, whose rules reference tokens instead of shipping a light and a dark highlight theme.
+ The one exception is the Enhanced Readability block in `base.html`: its `[style*="color: #..."]` selectors match inline style text, so they keep the literal hex.
 
 Families outside Tailwind's palette:
 

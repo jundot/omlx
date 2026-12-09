@@ -274,6 +274,8 @@
     --btn-primary-text: rgb(var(--palette-white));
     --text-danger: rgb(var(--palette-red-500));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.1);
+    /* Dialog scrim; dark needs a heavier veil over a dark page. */
+    --overlay: rgb(var(--palette-black) / 0.5);
     --timeline-accent: rgb(var(--palette-blue-500));
     --focus-ring-color: rgb(var(--palette-neutral-900));
     --switch-on: rgb(var(--palette-black));
@@ -316,6 +318,7 @@
     --btn-primary-text: rgb(var(--palette-zinc-900));
     --text-danger: rgb(var(--palette-red-400));
     --bg-danger-hover: rgb(var(--palette-red-500) / 0.2);
+    --overlay: rgb(var(--palette-black) / 0.6);
     --timeline-accent: rgb(var(--palette-blue-400));
     --focus-ring-color: rgb(var(--palette-night-50));
     --switch-on: rgb(var(--palette-zinc-400));
