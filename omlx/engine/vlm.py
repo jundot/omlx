@@ -71,6 +71,7 @@ from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
+from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
@@ -4432,7 +4433,7 @@ class VLMBatchedEngine(BaseEngine):
         # Images with cached features and grids skip the image processor.
         fast_cached_features = None
         inputs = None
-        if num_audios == 0 and num_videos == 0 and literal_image_guard is None:
+        if num_audios == 0 and num_videos == 0:
             fast = self._try_build_cached_vision_inputs(prompt, images)
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
@@ -4535,15 +4536,14 @@ class VLMBatchedEngine(BaseEngine):
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
         attention_mask = inputs.get("attention_mask")
-        if literal_image_guard is not None:
-            input_ids, attention_mask = literal_image_guard.restore_ids(
-                input_ids, attention_mask
-            )
-            inputs["input_ids"] = input_ids
-            if attention_mask is not None:
-                inputs["attention_mask"] = attention_mask
 
         token_ids = input_ids[0].tolist() if input_ids.ndim > 1 else input_ids.tolist()
+        if literal_image_guard is not None:
+            token_ids = literal_image_guard.restore_ids(token_ids)
+            input_ids = mx.array([token_ids])
+            attention_mask = mx.ones_like(input_ids)
+            inputs["input_ids"] = input_ids
+            inputs["attention_mask"] = attention_mask
         image_cache_key_start = 0
         image_cache_key_ranges: list[Tuple[int, str]] = []
         if image_message_ranges:
@@ -4615,16 +4615,15 @@ class VLMBatchedEngine(BaseEngine):
                             ),
                         )
                         prefix_ids = prefix_inputs["input_ids"]
-                        if literal_image_guard is not None:
-                            prefix_ids, _ = literal_image_guard.restore_ids(
-                                prefix_ids,
-                                prefix_inputs.get("attention_mask"),
-                            )
                         prefix_tokens = (
                             prefix_ids[0].tolist()
                             if prefix_ids.ndim > 1
                             else prefix_ids.tolist()
                         )
+                        if literal_image_guard is not None:
+                            prefix_tokens = literal_image_guard.restore_ids(
+                                prefix_tokens
+                            )
                         # Rendering a shorter conversation can retain reasoning
                         # that the full template removes. Only a matching token
                         # prefix is a valid position in the final model input.
@@ -5564,8 +5563,7 @@ class VLMBatchedEngine(BaseEngine):
             try:
                 encoded = self._tokenizer.encode(prompt)
                 if guard is not None:
-                    encoded, _ = guard.restore_ids(mx.array([encoded]))
-                    encoded = encoded[0].tolist()
+                    encoded = guard.restore_ids(encoded)
                 num_tokens = len(encoded)
             except Exception as e:
                 logger.warning(
@@ -5838,17 +5836,14 @@ class VLMBatchedEngine(BaseEngine):
         model_type = self.model_type or _read_config_model_type(self._model_name) or ""
         if model_type not in INKLING2_MODEL_TYPES:
             return None
-        from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
-
-        image_token = getattr(self._processor, "image_token", None)
-        if not isinstance(image_token, str) or not image_token:
-            return None
-        if not Inkling2LiteralImageTokenGuard.contains_image_token(
-            (messages, tools), image_token
-        ):
+        image_token = self._processor.image_token
+        request_text = repr((messages, tools))
+        if image_token not in request_text:
             return None
         return Inkling2LiteralImageTokenGuard(
-            self._tokenizer, image_token, reserved_values=(messages, tools)
+            self._tokenizer,
+            image_token,
+            f"{request_text}\n{self._tokenizer.chat_template or ''}",
         )
 
     def _process_chat_messages(
@@ -6395,15 +6390,12 @@ class VLMBatchedEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
         )
+        token_ids = encode_prompt(
+            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+        )
         if guard is not None:
-            encoded = self._tokenizer.encode(prompt)
-            restored, _ = guard.restore_ids(mx.array([encoded]))
-            token_ids = restored[0].tolist()
+            token_ids = guard.restore_ids(token_ids)
             prompt = guard.restore_prompt(prompt)
-        else:
-            token_ids = encode_prompt(
-                self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
-            )
         return prompt, token_ids
 
     async def tokenize_chat(

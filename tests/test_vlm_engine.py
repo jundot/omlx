@@ -1404,32 +1404,29 @@ class TestProcessChatMessages:
         prompt, token_ids = engine.prepare_chat_prompt(messages)
 
         assert token_ids == engine._tokenizer.encode(prompt)
+        assert engine.count_chat_tokens(messages) == len(token_ids)
 
-    def test_inkling_prepare_chat_prompt_protects_literal_image_token(self):
+    def test_inkling_prepare_chat_prompt_encodes_literal_image_token_as_text(self):
         image_token = "<|unused_200054|>"
         marker = "<|unused_200056|>"
 
         class _Tokenizer:
-            pad_token_id = 0
-            padding_side = "left"
             chat_template = ""
             added_tokens_decoder = {
                 200054: SimpleNamespace(content=image_token),
                 200056: SimpleNamespace(content=marker),
             }
+            vocab = {"before": 1, "after": 2, image_token: 200054, marker: 200056}
 
             def encode(
-                self, text, add_special_tokens=False, split_special_tokens=False
+                self, text, add_special_tokens=True, split_special_tokens=False
             ):
-                if text == image_token:
-                    return [91, 29] if split_special_tokens else [200054]
-                if text == marker:
-                    return [200056]
-                return [2]
+                if split_special_tokens:
+                    return [91, 29]
+                return [self.vocab[word] for word in text.split()]
 
-        engine = _make_loaded_engine(model_type="inkling2")
+        engine = _make_loaded_engine(model_type="inkling2", tokenizer=_Tokenizer())
         engine._processor = SimpleNamespace(image_token=image_token)
-        engine._tokenizer = _Tokenizer()
         engine._apply_chat_template = MagicMock(
             side_effect=lambda messages, *args, **kwargs: messages[0]["content"]
         )
@@ -1438,13 +1435,8 @@ class TestProcessChatMessages:
             [{"role": "tool", "content": f"before {image_token} after"}]
         )
 
-        protected_messages = engine._apply_chat_template.call_args.args[0]
-        assert image_token not in repr(protected_messages)
-        assert marker in repr(protected_messages)
-        assert image_token in prompt
-        assert 200054 not in token_ids
-        assert 200056 not in token_ids
-        assert token_ids == [2]
+        assert prompt == f"before {image_token} after"
+        assert token_ids == [1, 91, 29, 2]
 
     @patch("omlx.engine.vlm.extract_images_from_messages")
     def test_text_only_passes_tools_to_prepare_vision(self, mock_extract):
