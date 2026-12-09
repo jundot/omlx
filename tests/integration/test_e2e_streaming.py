@@ -14,7 +14,10 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 import pytest
 
+from omlx.api.responses_models import ResponsesRequest
 from omlx.engine.base import BaseEngine
+from omlx.server import stream_responses_api
+from omlx.server_metrics import ServerMetrics
 
 
 @dataclass
@@ -3992,11 +3995,6 @@ class TestStreamingHelperFunctions:
 
     @pytest.mark.asyncio
     async def test_responses_tool_only_stream_records_timing(self, monkeypatch):
-        """Tool-only responses should split prefill and generation at the first token."""
-        from omlx.api.responses_models import ResponsesRequest
-        from omlx.server import stream_responses_api
-        from omlx.server_metrics import ServerMetrics
-
         metrics = ServerMetrics()
         monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
         ticks = iter([100.0, 102.0])
