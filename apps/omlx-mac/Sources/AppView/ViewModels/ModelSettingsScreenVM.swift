@@ -162,31 +162,6 @@ final class ModelSettingsScreenVM {
         ]
     }
 
-    static var dflashDraftQuantWeightBitsOptions: [(String, String)] {
-        [
-            ("2", String(localized: "settings.dflash.quant.weight.2",
-                         defaultValue: "2-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-            ("4", String(localized: "settings.dflash.quant.weight.4",
-                         defaultValue: "4-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-            ("8", String(localized: "settings.dflash.quant.weight.8",
-                         defaultValue: "8-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-        ]
-    }
-
-    static var dflashDraftQuantGroupSizeOptions: [(String, String)] {
-        [
-            ("", String(localized: "settings.dflash.quant.group.default",
-                        defaultValue: "default",
-                        comment: "DFlash draft quantization group size — use server default")),
-            ("32", "32"),
-            ("64", "64"),
-            ("128", "128"),
-        ]
-    }
-
     static var mtpDepthOptions: [(String, String)] {
         let adaptive = String(localized: "settings.acceleration.mtp.depth.adaptive",
                               defaultValue: "Model default",
@@ -196,23 +171,6 @@ final class ModelSettingsScreenVM {
                                 defaultValue: "\(depth) tokens",
                                 comment: "Lightning MTP depth option; placeholder is the maximum draft token count"))
         }
-    }
-
-    static var dflashVerifyModeOptions: [(String, String)] {
-        [
-            ("", String(localized: "settings.dflash.verify_mode.default",
-                        defaultValue: "default (adaptive)",
-                        comment: "DFlash verify mode option meaning the server default is used")),
-            ("adaptive", String(localized: "settings.dflash.verify_mode.adaptive",
-                                defaultValue: "adaptive",
-                                comment: "DFlash verify mode: shrinks block size when acceptance drops")),
-            ("dflash", String(localized: "settings.dflash.verify_mode.dflash",
-                              defaultValue: "dflash",
-                              comment: "DFlash verify mode: standard dflash verifier")),
-            ("off", String(localized: "settings.dflash.verify_mode.off",
-                           defaultValue: "off",
-                           comment: "DFlash verify mode: always verify the whole block")),
-        ]
     }
 
     /// `config_model_type` values that surface IndexCache in the HTML
@@ -397,7 +355,7 @@ final class ModelSettingsScreenVM {
     // Experimental: DFlash
     var dflashEnabled: Bool = false
     var dflashDraftModel: String = ""
-    var dflashDraftQuantEnabled: Bool = false
+    var dflashDraftQuantEnabled: Bool = true
     var dflashDraftQuantWeightBits: String = "4"
     var dflashDraftQuantGroupSize: String = ""
     var dflashVerifyMode: String = ""
@@ -839,7 +797,7 @@ final class ModelSettingsScreenVM {
                 self.specprefillThreshold = s?.specprefillThreshold.map(String.init) ?? "8192"
                 self.dflashEnabled = s?.dflashEnabled ?? false
                 self.dflashDraftModel = s?.dflashDraftModel ?? ""
-                self.dflashDraftQuantEnabled = s?.dflashDraftQuantEnabled ?? false
+                self.dflashDraftQuantEnabled = s?.dflashDraftQuantEnabled ?? true
                 self.dflashDraftQuantWeightBits = s?.dflashDraftQuantWeightBits.map(String.init) ?? "4"
                 self.dflashDraftQuantGroupSize = s?.dflashDraftQuantGroupSize.map(String.init) ?? ""
                 self.dflashVerifyMode = s?.dflashVerifyMode ?? ""

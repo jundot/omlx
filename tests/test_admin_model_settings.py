@@ -1086,6 +1086,26 @@ def test_runtime_signature_gates_mtp_depth_on_lightning_mtp():
     ) == pool._engine_runtime_signature("m", depth_8_off)
 
 
+def test_runtime_signature_treats_an_unset_draft_quant_as_4_bit():
+    pool = EnginePool()
+
+    def signature(**fields):
+        settings = ModelSettings(
+            dflash_enabled=True, dflash_draft_model="/draft", **fields
+        )
+        return dict(pool._engine_runtime_signature("m", settings))
+
+    unset = signature()
+    assert unset == signature(
+        dflash_draft_quant_enabled=True,
+        dflash_draft_quant_weight_bits=4,
+        dflash_draft_quant_group_size=64,
+    )
+    off = signature(dflash_draft_quant_enabled=False)
+    assert unset != off
+    assert "dflash_draft_quant_weight_bits" not in off
+
+
 def test_runtime_signature_reloads_qwen35_family_for_a_yarn_window():
     pool = EnginePool()
     pool._entries["q"] = EngineEntry(

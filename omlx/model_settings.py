@@ -32,7 +32,7 @@ from .model_profiles import (
 logger = logging.getLogger(__name__)
 
 # Current settings file format version
-SETTINGS_VERSION = 3
+SETTINGS_VERSION = 4
 
 # The Lightning MTP runtime clamps deeper requests to this global ceiling.
 # Keep API validation and runtime normalization on the same contract.
@@ -305,8 +305,13 @@ def ced_prefill_on(settings: Any) -> bool:
     return _setting(settings, "deepseek_v41_ced_prefill_enabled") is not False
 
 
-PROFILES_VERSION = 2
-TEMPLATES_VERSION = 2
+def dflash_draft_quant_on(settings: "ModelSettings | dict | None") -> bool:
+    """DFlash draft quantization unless it was saved off."""
+    return _setting(settings, "dflash_draft_quant_enabled") is not False
+
+
+PROFILES_VERSION = 3
+TEMPLATES_VERSION = 3
 
 
 def _drop_ui_default_mtp_depth(settings: dict) -> bool:
@@ -316,6 +321,24 @@ def _drop_ui_default_mtp_depth(settings: dict) -> bool:
         return False
     del settings["mtp_adaptive_max_depth"]
     return True
+
+
+_RETIRED_DFLASH_UI_FIELDS = (
+    "dflash_draft_quant_weight_bits",
+    "dflash_draft_quant_group_size",
+    "dflash_draft_window_size",
+    "dflash_block_size",
+    "dflash_verify_mode",
+)
+
+
+def _drop_dflash_ui_values(settings: dict) -> bool:
+    changed = settings.get("dflash_draft_quant_enabled") is False
+    if changed:
+        del settings["dflash_draft_quant_enabled"]
+    for field in _RETIRED_DFLASH_UI_FIELDS:
+        changed |= settings.pop(field, None) is not None
+    return changed
 
 
 _LEGACY_TURBOQUANT_PROFILE_FIELDS = frozenset(
@@ -445,7 +468,8 @@ class ModelSettings:
         dflash_draft_model: Path/repo for DFlash draft checkpoint (None = the
             draft bundled in the target's ``dflash/`` directory, as MiMo V2
             ships it).
-        dflash_draft_quant_enabled: Enable draft model quantization.
+        dflash_draft_quant_enabled: Quantize a bf16 draft model at load
+            (None = True, 4-bit with group size 64).
         dflash_draft_quant_weight_bits: Quantization weight bits (2, 4, 8).
         dflash_draft_quant_group_size: Quantization group size (32, 64, 128).
         dflash_draft_window_size: Context tokens the drafter attends to
@@ -958,11 +982,14 @@ class ModelSettingsManager:
             models_data = data.get("models", {})
             self._settings = {}
             ui_default_depth = isinstance(version, int) and version < 3
+            dflash_ui_values = isinstance(version, int) and version < 4
 
             for model_id, model_data in models_data.items():
                 model_data = rename_legacy_fields(model_data)
                 if ui_default_depth:
                     _drop_ui_default_mtp_depth(model_data)
+                if dflash_ui_values:
+                    _drop_dflash_ui_values(model_data)
                 # Settings saved before the vlm_mtp exclusivity rule may
                 # combine vlm_mtp_enabled with processor-backed settings;
                 # __post_init__ would raise and the except below would drop
@@ -1247,6 +1274,7 @@ class ModelSettingsManager:
                 )
             self._profiles = data.get("profiles", {}) or {}
             ui_default_depth = isinstance(version, int) and version < 2
+            dflash_ui_values = isinstance(version, int) and version < 3
             # Migration: strip ttl_seconds from existing profile settings and
             # add api_name for exposed-model IDs without changing internal keys.
             changed = False
@@ -1266,6 +1294,8 @@ class ModelSettingsManager:
                         model_changed = True
                     if settings and ui_default_depth:
                         changed |= _drop_ui_default_mtp_depth(settings)
+                    if settings and dflash_ui_values:
+                        changed |= _drop_dflash_ui_values(settings)
                     if settings and settings.keys() & RENAMED_FIELDS.keys():
                         profile["settings"] = settings = rename_legacy_fields(settings)
                         changed = True
@@ -1914,6 +1944,7 @@ class ModelSettingsManager:
                 )
             self._templates = data.get("templates", {}) or {}
             ui_default_depth = isinstance(version, int) and version < 2
+            dflash_ui_values = isinstance(version, int) and version < 3
             # Migration: strip ttl_seconds from existing template settings
             for name, template in self._templates.items():
                 settings = template.get("settings")
@@ -1921,6 +1952,8 @@ class ModelSettingsManager:
                     del settings["ttl_seconds"]
                 if settings and ui_default_depth:
                     _drop_ui_default_mtp_depth(settings)
+                if settings and dflash_ui_values:
+                    _drop_dflash_ui_values(settings)
         except Exception as e:
             logger.error(f"Failed to load templates file: {e}")
             self._templates = {}

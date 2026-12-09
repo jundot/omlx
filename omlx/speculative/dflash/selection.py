@@ -134,14 +134,22 @@ def select_fused(
     *,
     post_softcap: float | None = None,
     valid_vocab_size: int | None = None,
+    rows=None,
 ) -> list[tuple]:
-    """``select_sampled`` in one launch with sparse q over the candidates."""
+    """``select_sampled`` in one launch with sparse q over the candidates.
+
+    With ``rows`` (a ``vocabulary.Selection``), ``logits`` holds those head
+    rows alone and the candidates are mapped back to token ids.
+    """
     batch, length, vocab = logits.shape
     search_logits = (
         logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
     )
     candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    if rows is not None:
+        candidates = mx.take(rows.ids, candidates)
+        vocab = rows.vocab
     projected = selector.hidden_projection(hidden)
     cap = float(post_softcap or 0.0)
     params = mx.array(
