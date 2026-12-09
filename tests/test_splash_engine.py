@@ -1785,6 +1785,18 @@ class TestLifecycle:
         assert not _group_alive(group)
         assert engine.get_stats()["running"] is False
 
+    async def test_start_reaches_splash_past_a_proxy(
+        self, tmp_path, lifecycle, monkeypatch
+    ):
+        monkeypatch.setattr(splash_mod, "STARTUP_TIMEOUT_SECONDS", 5)
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{splash_mod._free_port()}")
+        script = tmp_path / "server.py"
+        script.write_text(FAKE_SERVER)
+        engine = lifecycle(f'exec "{sys.executable}" "{script}" "$@"\n')
+
+        await engine.start()
+        await engine.stop()
+
     async def test_exit_during_start_reports_the_log(self, tmp_path, lifecycle):
         engine = lifecycle(
             'echo "Installing collected packages: numpy"\n'

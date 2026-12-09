@@ -362,6 +362,7 @@ class DistributedBatchedEngine(BatchedEngine):
                 max_connections=32,
                 max_keepalive_connections=8,
             ),
+            trust_env=False,
         )
 
     @property

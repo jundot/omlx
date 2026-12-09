@@ -1550,6 +1550,7 @@ class SplashEngine(BaseEngine):
             base_url=self._base_url,
             headers={"Authorization": f"Bearer {self._api_key}"},
             timeout=REQUEST_TIMEOUT_SECONDS,
+            trust_env=False,
         )
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
