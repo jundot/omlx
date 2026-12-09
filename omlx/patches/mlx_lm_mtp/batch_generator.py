@@ -1422,9 +1422,10 @@ def _batch_policy_for_next(gen_batch: Any):
 
     policy = getattr(gen_batch, "_omlx_mtp_batch_policy", None)
     if policy is None or policy.uids != tuple(gen_batch.uids):
+        old_policy = policy
         memory = _batch_park_memory(gen_batch.model)
-        if policy is not None:
-            memory.retired(policy)
+        if old_policy is not None:
+            memory.retired(old_policy)
         chain, depth, _ = _resolve_mtp_chain_depth(gen_batch.model)
         width = _shared_verify_width(gen_batch.model)
         if chain and width:
@@ -1435,6 +1436,8 @@ def _batch_policy_for_next(gen_batch: Any):
             depth if chain else 1,
             fixed=_mtp_depth_fixed(gen_batch.model),
         )
+        if old_policy is not None:
+            policy.inherit_acceptance(old_policy)
         memory.seed(policy)
         gen_batch._omlx_mtp_batch_policy = policy
     return policy
