@@ -229,6 +229,9 @@ final class ModelSettingsScreenVM {
     static let vlmMtpDrafterConfigModelTypes: Set<String> = [
         "gemma4_assistant", "gemma4_unified_assistant", "qwen3_5_mtp",
     ]
+    static let dflashDrafterConfigModelTypes: Set<String> = [
+        "muse_glimmer_assistant",
+    ]
     static let diffusionUnsupportedCtKwargKeys: Set<String> = [
         "enable_thinking", "reasoning_effort", "preserve_thinking",
     ]
@@ -1303,18 +1306,44 @@ final class ModelSettingsScreenVM {
         refreshProfileDirty()
     }
 
-    /// Options for SpecPrefill / DFlash draft-model dropdowns. Filters
-    /// out the current model so it can't pick itself as its own draft.
+    /// Options for the SpecPrefill draft-model dropdown. Filters out the
+    /// current model so it can't pick itself as its own draft.
     func draftModelOptions() -> [(String, String)] {
-        var out: [(String, String)] = [
-            ("", String(localized: "settings.draft_model.placeholder",
-                        defaultValue: "Select draft model…",
-                        comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker")),
-        ]
+        var out = [Self.draftModelPlaceholder]
         for m in allModels where m.id != modelID {
             out.append((m.modelPath ?? m.id, m.id))
         }
         return out
+    }
+
+    private static var draftModelPlaceholder: (String, String) {
+        ("", String(localized: "settings.draft_model.placeholder",
+                    defaultValue: "Select draft model…",
+                    comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker"))
+    }
+
+    func dflashDraftModelOptions() -> [(String, String)] {
+        let base = allModels.filter { m in
+            m.id != modelID && m.virtual != true
+                && (m.modelType == nil || m.modelType == "llm" || m.modelType == "vlm")
+        }
+        let drafters = base.filter(Self.isDflashDraftModel)
+        return [Self.draftModelPlaceholder]
+            + (drafters.isEmpty ? base : drafters).map { ($0.modelPath ?? $0.id, $0.id) }
+    }
+
+    static func isDflashDraftModel(_ model: ModelDTO) -> Bool {
+        if let type = model.configModelType?.lowercased(),
+           dflashDrafterConfigModelTypes.contains(type) {
+            return true
+        }
+        let searchText = [model.id, model.modelPath, model.sourceRepoId, model.configModelType]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        return searchText.range(
+            of: #"(^|[-_/\s])dflash[0-9]*($|[-_/\s])"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
     }
 
     /// Draft-model options for VLM MTP. mlx-vlm's MTP loop takes an
