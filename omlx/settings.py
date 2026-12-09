@@ -1062,7 +1062,7 @@ class IntegrationSettings:
     splash_sparse_kv_memory_gb: float | None = None  # None = Splash's floor
     splash_ane_prefill: bool = True
     splash_max_concurrent_requests: int | None = None  # None = Splash's default
-    splash_strict_thinking: bool = False  # Splash 1.7.8+
+    splash_strict_thinking: bool = False
     transformers_engine_enabled: bool = False
     latest_transformers_enabled: bool = False
 
