@@ -4,12 +4,42 @@
 from __future__ import annotations
 
 import importlib
+import ctypes
+import mmap
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+
+
+def _resident_ubc_pages(path: Path) -> int:
+    """Return the number of OS Unified Buffer Cache pages resident for ``path`` on macOS."""
+    size = path.stat().st_size
+    if size == 0:
+        return 0
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    libc.mincore.restype = ctypes.c_int
+    page_size = os.sysconf("SC_PAGESIZE")
+    fd = os.open(path, os.O_RDWR)
+    try:
+        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE)
+        try:
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            n_pages = (size + page_size - 1) // page_size
+            vec = ctypes.create_string_buffer(n_pages)
+            rc = libc.mincore(ctypes.c_void_p(addr), ctypes.c_size_t(size), vec)
+            if rc != 0:
+                raise OSError(ctypes.get_errno(), "mincore failed")
+            return sum(1 for b in vec.raw if b & 1)
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
 
 from omlx.cache.sparse_kv_pager import (
     SparseKVSlabPager,
@@ -116,6 +146,8 @@ class TestSparseKVSlabPager(unittest.TestCase):
                 )
                 self.assertEqual(max_diff, 0.0)
                 self.assertGreater(pager.stats.ssd_misses, 0)
+                if sys.platform == "darwin":
+                    self.assertEqual(_resident_ubc_pages(pager.slab_path), 0)
             finally:
                 pager.close()
 

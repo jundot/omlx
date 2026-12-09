@@ -18,8 +18,11 @@ Enables 10x-100x context capacity and concurrency on sparse-attention models
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
+import errno
 import fcntl
 import logging
+import mmap
 import os
 import sys
 import threading
@@ -43,7 +46,30 @@ logger = logging.getLogger(__name__)
 
 # Apple Silicon native VM page & APFS allocation alignment.
 SLAB_ALIGN = 16384  # 16 KiB
-_F_NOCACHE = 48
+# fcntl.F_RDAHEAD is None on Python 3.11+ on macOS.
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", None) or 48
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", None) or 45
+
+_LIBC: ctypes.CDLL | None = None
+if sys.platform == "darwin":
+    try:
+        _LIBC = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        _LIBC.pread.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int64,
+        ]
+        _LIBC.pread.restype = ctypes.c_ssize_t
+        _LIBC.pwrite.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int64,
+        ]
+        _LIBC.pwrite.restype = ctypes.c_ssize_t
+    except OSError:
+        _LIBC = None
 
 _MX_TO_ST_DTYPE = (
     {
@@ -73,10 +99,44 @@ def align_up(n: int, align: int = SLAB_ALIGN) -> int:
 
 def _set_nocache(fd: int) -> None:
     if sys.platform == "darwin":
-        try:
-            fcntl.fcntl(fd, _F_NOCACHE, 1)
-        except OSError:
-            pass
+        for cmd, val in ((_F_NOCACHE, 1), (_F_RDAHEAD, 0)):
+            try:
+                fcntl.fcntl(fd, cmd, val)
+            except OSError:
+                pass
+
+
+class _AlignedReadBuffer:
+    """Page-aligned anonymous mmap buffer for zero-bounce-buffer F_NOCACHE pread."""
+
+    __slots__ = ("_mm", "_fallback", "_length")
+
+    def __init__(
+        self,
+        *,
+        mm: mmap.mmap | None = None,
+        fallback: bytes | bytearray | None = None,
+        length: int = 0,
+    ) -> None:
+        self._mm = mm
+        self._fallback = fallback
+        self._length = length
+
+    def __len__(self) -> int:
+        return self._length
+
+    def view(self) -> memoryview:
+        if self._mm is not None:
+            return memoryview(self._mm)[: self._length]
+        assert self._fallback is not None
+        return memoryview(self._fallback)[: self._length]
+
+    def close(self) -> None:
+        mm = self._mm
+        self._mm = None
+        if mm is not None:
+            mm.close()
+        self._fallback = None
 
 
 def _pread_exact(fd: int, length: int, offset: int) -> bytes | bytearray:
@@ -99,6 +159,40 @@ def _pread_exact(fd: int, length: int, offset: int) -> bytes | bytearray:
     return buf
 
 
+def _pread_aligned(fd: int, length: int, offset: int) -> _AlignedReadBuffer:
+    """Read ``length`` bytes at 16 KiB-aligned ``offset`` using a page-aligned mmap buffer."""
+    if _LIBC is not None and length > 0:
+        aligned_len = align_up(length, SLAB_ALIGN)
+        mm = mmap.mmap(-1, aligned_len)
+        try:
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            got = 0
+            while got < aligned_len:
+                n = _LIBC.pread(
+                    fd,
+                    ctypes.c_void_p(addr + got),
+                    ctypes.c_size_t(aligned_len - got),
+                    ctypes.c_int64(offset + got),
+                )
+                if n < 0:
+                    err = ctypes.get_errno()
+                    if err == errno.EINTR:
+                        continue
+                    raise OSError(err, os.strerror(err))
+                if n == 0:
+                    if got >= length:
+                        break
+                    raise OSError(
+                        f"Short pread on sparse slab: expected {length}B at {offset}, got {got}B"
+                    )
+                got += n
+            return _AlignedReadBuffer(mm=mm, length=length)
+        except Exception:
+            mm.close()
+            raise
+    return _AlignedReadBuffer(fallback=_pread_exact(fd, length, offset), length=length)
+
+
 def _pwrite_all(fd: int, data: bytes | bytearray | memoryview, offset: int) -> None:
     view = memoryview(data)
     total = len(view)
@@ -108,6 +202,34 @@ def _pwrite_all(fd: int, data: bytes | bytearray | memoryview, offset: int) -> N
         if n <= 0:
             raise OSError(f"Short pwrite on sparse slab at offset {offset + written}")
         written += n
+
+
+def _pwrite_aligned_mmap(fd: int, mm: mmap.mmap, total: int, offset: int) -> None:
+    """Write ``total`` bytes (16 KiB-aligned) from a page-aligned mmap buffer via libc.pwrite."""
+    if _LIBC is not None and total > 0:
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+        written = 0
+        while written < total:
+            n = _LIBC.pwrite(
+                fd,
+                ctypes.c_void_p(addr + written),
+                ctypes.c_size_t(total - written),
+                ctypes.c_int64(offset + written),
+            )
+            if n < 0:
+                err = ctypes.get_errno()
+                if err == errno.EINTR:
+                    continue
+                raise OSError(err, os.strerror(err))
+            if n == 0:
+                raise OSError(f"Short pwrite on sparse slab at offset {offset + written}")
+            written += n
+        return
+    view = memoryview(mm)[:total]
+    try:
+        _pwrite_all(fd, view, offset)
+    finally:
+        view.release()
 
 
 def extract_tensor_view(arr: Any) -> tuple[memoryview, str, list[int]]:
@@ -379,13 +501,16 @@ class SparseKVSlabPager:
         self._uma_bytes += nbytes
         return entry
 
-    def _decode_superblock_bytes(self, raw: bytearray) -> tuple[Any, Any]:
-        view = memoryview(raw)
-        k_arr = array_from_buffer(view[: self._half_bytes], self._dtype_str, self._sb_shape)
-        v_arr = array_from_buffer(
-            view[self._half_bytes : self._half_bytes * 2], self._dtype_str, self._sb_shape
-        )
-        return k_arr, v_arr
+    def _decode_superblock_view(self, view: memoryview) -> tuple[Any, Any]:
+        k_sub = view[: self._half_bytes]
+        v_sub = view[self._half_bytes : self._half_bytes * 2]
+        try:
+            k_arr = array_from_buffer(k_sub, self._dtype_str, self._sb_shape)
+            v_arr = array_from_buffer(v_sub, self._dtype_str, self._sb_shape)
+            return k_arr, v_arr
+        finally:
+            k_sub.release()
+            v_sub.release()
 
     def offload_prefill_layer(
         self,
@@ -460,22 +585,37 @@ class SparseKVSlabPager:
                 for i in range(start + 1, end)
             )
             if contiguous:
-                buf = bytearray((end - start) * aligned_sz)
-                mv = memoryview(buf)
-                for i in range(start, end):
-                    base = (i - start) * aligned_sz
-                    mv[base : base + half_sz] = k_view[i * half_sz : (i + 1) * half_sz]
-                    mv[base + half_sz : base + payload_sz] = v_view[i * half_sz : (i + 1) * half_sz]
-                _pwrite_all(self._fd, buf, offsets[start])
-                self.stats.bytes_written_to_ssd += len(buf)
+                total_sz = (end - start) * aligned_sz
+                mm = mmap.mmap(-1, total_sz)
+                try:
+                    mv = memoryview(mm)
+                    try:
+                        for i in range(start, end):
+                            base = (i - start) * aligned_sz
+                            mv[base : base + half_sz] = k_view[i * half_sz : (i + 1) * half_sz]
+                            mv[base + half_sz : base + payload_sz] = v_view[
+                                i * half_sz : (i + 1) * half_sz
+                            ]
+                    finally:
+                        mv.release()
+                    _pwrite_aligned_mmap(self._fd, mm, total_sz, offsets[start])
+                finally:
+                    mm.close()
+                self.stats.bytes_written_to_ssd += total_sz
             else:
-                for i in range(start, end):
-                    buf = bytearray(aligned_sz)
-                    mv = memoryview(buf)
-                    mv[:half_sz] = k_view[i * half_sz : (i + 1) * half_sz]
-                    mv[half_sz:payload_sz] = v_view[i * half_sz : (i + 1) * half_sz]
-                    _pwrite_all(self._fd, buf, offsets[i])
-                    self.stats.bytes_written_to_ssd += aligned_sz
+                mm = mmap.mmap(-1, aligned_sz)
+                try:
+                    for i in range(start, end):
+                        mv = memoryview(mm)
+                        try:
+                            mv[:half_sz] = k_view[i * half_sz : (i + 1) * half_sz]
+                            mv[half_sz:payload_sz] = v_view[i * half_sz : (i + 1) * half_sz]
+                        finally:
+                            mv.release()
+                        _pwrite_aligned_mmap(self._fd, mm, aligned_sz, offsets[i])
+                        self.stats.bytes_written_to_ssd += aligned_sz
+                finally:
+                    mm.close()
 
         # Populate ONLY the hot super-blocks into UMA LRU pool.
         pinned = {(session_id, layer_idx, sb) for sb in hot_sbs}
@@ -516,7 +656,7 @@ class SparseKVSlabPager:
                     off = self._disk_offsets.get(key)
                     if off is None:
                         continue
-                    self._prefetches[key] = self._io_pool.submit(_pread_exact, fd, payload_sz, off)
+                    self._prefetches[key] = self._io_pool.submit(_pread_aligned, fd, payload_sz, off)
                     submitted += 1
         return submitted
 
@@ -569,10 +709,11 @@ class SparseKVSlabPager:
         aligned_sz = self.geometry.superblock_aligned_bytes
         fd = self._fd
 
-        miss_raws: dict[int, bytearray] = {}
+        newly_loaded: list[tuple[int, tuple[int, int, int], Any, Any]] = []
         if misses:
             # Sort by disk offset to coalesce contiguous super-blocks into single preads.
             misses_sorted = sorted(misses, key=lambda item: item[2])
+            miss_keys = {sb: key for sb, key, _off in misses}
             runs: list[tuple[int, int, list[tuple[int, int]]]] = []
             r_start = -1
             r_end = -1
@@ -592,9 +733,8 @@ class SparseKVSlabPager:
 
             def _fetch_run(run):
                 off, length, items = run
-                # For single-item run, read only payload_sz (<= aligned_sz).
                 read_len = payload_sz if len(items) == 1 else length
-                return _pread_exact(fd, read_len, off), items
+                return _pread_aligned(fd, read_len, off), items
 
             if len(runs) == 1:
                 buf, items = _fetch_run(runs[0])
@@ -606,20 +746,30 @@ class SparseKVSlabPager:
             bytes_read = 0
             for buf, items in fetched_runs:
                 bytes_read += len(buf)
-                mv = memoryview(buf)
-                for sb, rel in items:
-                    miss_raws[sb] = bytearray(mv[rel : rel + payload_sz])
+                mv = buf.view()
+                try:
+                    for sb, rel in items:
+                        sub = mv[rel : rel + payload_sz]
+                        try:
+                            k_arr, v_arr = self._decode_superblock_view(sub)
+                        finally:
+                            sub.release()
+                        newly_loaded.append((sb, miss_keys[sb], k_arr, v_arr))
+                finally:
+                    mv.release()
+                    buf.close()
             self.stats.bytes_read_from_ssd += bytes_read
 
-        # Collect completed prefetches and misses into UMA LRU pool.
-        newly_loaded: list[tuple[int, tuple[int, int, int], Any, Any]] = []
+        # Collect completed prefetches into UMA LRU pool.
         for sb, key, fut in prefetched_futs:
-            raw = fut.result()
-            self.stats.bytes_read_from_ssd += len(raw)
-            k_arr, v_arr = self._decode_superblock_bytes(raw)
-            newly_loaded.append((sb, key, k_arr, v_arr))
-        for sb, key, _off in misses:
-            k_arr, v_arr = self._decode_superblock_bytes(miss_raws[sb])
+            buf = fut.result()
+            self.stats.bytes_read_from_ssd += len(buf)
+            mv = buf.view()
+            try:
+                k_arr, v_arr = self._decode_superblock_view(mv)
+            finally:
+                mv.release()
+                buf.close()
             newly_loaded.append((sb, key, k_arr, v_arr))
 
         if newly_loaded:
@@ -667,6 +817,7 @@ class SparseKVSlabPager:
             return len(self._disk_offsets) * self.geometry.superblock_payload_bytes
 
     def release_session(self, session_id: int) -> None:
+        dropped_futs: list[concurrent.futures.Future] = []
         with self._lock:
             to_remove = [k for k in self._uma_lru if k[0] == session_id]
             for k in to_remove:
@@ -676,15 +827,27 @@ class SparseKVSlabPager:
             for k in disk_keys:
                 self._free_offsets.append(self._disk_offsets.pop(k))
             for k in [k for k in self._prefetches if k[0] == session_id]:
-                self._prefetches.pop(k, None)
+                fut = self._prefetches.pop(k, None)
+                if fut is not None:
+                    dropped_futs.append(fut)
+        for fut in dropped_futs:
+            if not fut.cancel():
+                try:
+                    fut.result().close()
+                except Exception:
+                    pass
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
+            pending = list(self._prefetches.values())
             self._prefetches.clear()
             self._io_pool.shutdown(wait=True)
+            for fut in pending:
+                if fut.done() and not fut.cancelled() and fut.exception() is None:
+                    fut.result().close()
             try:
                 os.close(self._fd)
             except OSError:
