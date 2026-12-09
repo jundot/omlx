@@ -32,6 +32,8 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
         raw.update(text, n_routed_experts=16)
     elif kind == "bailing_hybrid":
         raw.update(text, first_k_dense_replace=1)
+    elif kind == "flint":
+        raw.update(text, mlp_only_layers=[0])
     elif kind == "glm5_next":
         # VLM text tower with the per-layer sparse selection
         raw["text_config"] = dict(
@@ -45,7 +47,10 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
     (path / "config.json").write_text(json.dumps(raw))
     tensors = {}
     for layer in range(2):
-        if kind in ("glm_moe_dsa", "glm5_next", "bailing_hybrid") and layer == 0:
+        if (
+            kind in ("glm_moe_dsa", "glm5_next", "bailing_hybrid", "flint")
+            and layer == 0
+        ):
             continue  # dense layer: no experts to cover
         if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid"):
             prefix = f"model.layers.{layer}.mlp.switch_mlp"
@@ -83,6 +88,7 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
         ("glm_moe_dsa", False),
         ("deepseek_v4", False),
         ("glm5_next", False),
+        ("flint", False),
         ("bailing_hybrid", False),
     ],
 )
@@ -155,10 +161,11 @@ def test_incompatible_checkpoint_is_hidden_and_api_rejected(tmp_path, change):
     assert error.value.status_code == 400
 
 
-def test_oqh_experts_are_refused_for_other_families(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_oqh_experts_are_refused_for_other_families(tmp_path, version):
     _checkpoint(tmp_path, "qwen4_moe")
     raw = json.loads((tmp_path / "config.json").read_text())
-    raw["omlx_oqh"] = {"version": 1, "tensors": {}}
+    raw["omlx_oqh"] = {"version": version, "tensors": {}}
     (tmp_path / "config.json").write_text(json.dumps(raw))
     assert moe_offload_compatibility(tmp_path) == (
         False,
@@ -401,6 +408,63 @@ def test_glm_loader_paths_match_offload_admission(tmp_path, layout):
     assert (
         estimate_offload_admission_bytes(tmp_path, full, 0.5)
         == full - expert_bytes // 2
+    )
+
+
+def test_flint_loader_paths_match_offload_admission(tmp_path):
+    from dataclasses import asdict
+
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.flint.flint import Model
+    from mlx_vlm.utils import load_model
+
+    from omlx.patches.moe_expert_offload import (
+        apply_moe_expert_offload,
+        estimate_offload_admission_bytes,
+    )
+    from tests.test_oq import _flint_config
+
+    args = _flint_config()
+    args.num_experts = 16
+    args.mlp_only_layers = [0, 2]
+    mx.random.seed(17)
+    model = Model(args)
+    model.set_dtype(mx.bfloat16)
+    nn.quantize(model, group_size=32, bits=4)
+    weights = dict(tree_flatten(model.parameters()))
+    expert_bytes = sum(v.nbytes for k, v in weights.items() if ".switch_mlp." in k)
+    config = {**asdict(args), "quantization": {"group_size": 32, "bits": 4}}
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config))
+    checkpoint = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(checkpoint), weights)
+
+    loaded = load_model(tmp_path, lazy=True, strict=True, trust_remote_code=False)
+    inputs = mx.arange(64)[None]
+    expected = loaded(inputs).logits
+    mx.eval(expected)
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    assert apply_moe_expert_offload(loaded, tmp_path, 0.5) == 1
+    actual = loaded(inputs).logits
+    mx.eval(actual)
+    assert mx.allclose(expected, actual, rtol=1e-3, atol=1e-3).item()
+    full = checkpoint.stat().st_size
+    assert (
+        estimate_offload_admission_bytes(tmp_path, full, 0.5)
+        == full - expert_bytes // 2
+    )
+
+    weights.pop("language_model.model.layers.1.mlp.switch_mlp.up_proj.scales")
+    mx.save_safetensors(str(checkpoint), weights)
+    assert moe_offload_compatibility(tmp_path)[0] is False
+    full = checkpoint.stat().st_size
+    assert estimate_offload_admission_bytes(tmp_path, full, 0.5) == full
+    config["mlp_only_layers"] = [0, 1, 2]
+    config_path.write_text(json.dumps(config))
+    assert moe_offload_compatibility(tmp_path) == (
+        False,
+        "The checkpoint has no routed expert layers.",
     )
 
 

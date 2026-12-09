@@ -9,7 +9,13 @@ import numpy as np
 from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
 from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
 
-from ..oqh.format import FORMAT_VERSION, MAX_BLOCK, SUPPORTED_BITS, is_oqh_config, oqh_paths
+from ..oqh.format import (
+    FORMAT_VERSION,
+    MAX_BLOCK,
+    SUPPORTED_BITS,
+    is_oqh_config,
+    oqh_paths,
+)
 from ..oqh.modules import QMV_MAX_ROWS
 from . import moe_expert_offload as offload
 from .moe_slot_cache import SlotCache

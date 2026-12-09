@@ -113,13 +113,7 @@ def _inspect(path, signature):
         if not sparse_layers:
             return False, "The checkpoint has no routed expert layers."
         if is_oqh_config(raw) and not flash_next.supports_layout(raw):
-            from .flint_expert_offload import trellis_layout
-
-            try:
-                trellis_layout(raw, CheckpointExpertStore(path))
-            except ValueError as error:
-                return False, str(error)
-            return True, ""
+            return False, "Flint expert offload requires oQh format version 1."
     quant = raw.get("quantization", text.get("quantization"))
     if flash_next.supports_layout(raw):
         try:

@@ -88,14 +88,14 @@ oQh stores weights as trellis codes. oMLX's own engine, built for Apple GPUs, ha
 
 The code types follow the FITQ specification.
 
-- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash and RecursiveSI Flint.
-- **Flint:** oQh encodes the routed experts. The dense layers, router and shared experts use the ordinary oQ plan. Expert offload streams the routed v2 tensors at the configured resident fraction.
+- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash and Flint.
 - **Other models:** oQh stops with an error that names the model type.
 - **What changes:** every decoder linear the kernels can take, attention and experts alike.
 - **What stays:** embeddings, the output head, routers, norms, MTP heads and a few odd-shaped tensors.
 - **FP4 sources:** DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only.
-- **Not supported:** mlx-lm, mlx-vlm, Splash, A8 prefill, ANE prefill, cluster tensor parallel and MoE expert offload for other v2 families.
-- **Older builds:** oQh version 1 models still load. MoE expert offload supports their routed experts on DeepSeek V4.1, Qwen3.8 Flash-Next and Flint.
+- **Version 2 limitations:** mlx-lm, mlx-vlm, Splash, A8 prefill, ANE prefill, cluster tensor parallel and MoE expert offload are not supported.
+- **Flint:** oQh builds use the rotated version 1 format for routed experts. Its other tensors use the standard oQ plan with oQe refinement. Other supported families use version 2. Flint supports expert offload with oQ, oQe and version 1 oQh checkpoints.
+- **Older builds:** oQh version 1 models still load. MoE expert offload supports their routed experts on DeepSeek V4.1 and Qwen3.8 Flash-Next.
 
 | Model | Level | Size | oQh v1 KL | oQh KL |
 |---|---|---|---|---|

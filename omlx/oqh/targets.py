@@ -144,6 +144,7 @@ class Scheme:
     # Whether levels from fmt.AFFINE_LEVEL keep group scales; the fused MoE
     # kernels of the other families read row scales only.
     group_scales: bool = False
+    format_version: int = fmt.TRELLIS_VERSION
 
     def group_size(self, oq_level) -> int | None:
         """Group size of the rotated weights at this level, None for row scales."""
@@ -166,9 +167,11 @@ class Scheme:
         return f"{layer}.{self.roles[rest]}", fmt.block_for(in_dim)
 
     def is_target(self, path: str, shape: tuple | None = None) -> bool:
-        """A decoder linear the trellis kernels can serve."""
+        """A decoder linear supported by the family's oQh format."""
         if self.role(path) is None:
             return False
+        if self.format_version == fmt.FORMAT_VERSION and shape is not None:
+            return shape[-2] % 8 == 0 and fmt.block_for(shape[-1]) >= 128
         return shape is None or trellis_fits(shape)
 
 
@@ -182,9 +185,14 @@ DEEPSEEK_V41 = Scheme(_V41_ROLES, tensor_parallel=True, max_level=4)
 HY_V4 = Scheme(_HY_V4_ROLES, tensor_parallel=False, group_scales=True)
 ERNIE5_5 = Scheme(_ERNIE5_5_ROLES, tensor_parallel=False, max_level=4)
 _SCHEMES = {
+    "flint": Scheme(
+        _ROUTED_ROLES,
+        tensor_parallel=False,
+        group_scales=True,
+        format_version=fmt.FORMAT_VERSION,
+    ),
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
-    "flint": Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True),
     "hy_v4_vl": HY_V4,
     "hy_v4_flash": HY_V4,
     "qwen3_5": QWEN,
@@ -205,9 +213,11 @@ def scheme_for(config: dict) -> Scheme | None:
 
 
 def supports(config: dict) -> bool:
-    """Whether oQ builds oQh for this model: its loader reads format version 2."""
-    return (
-        scheme_for(config) is not None and config.get("model_type") in fmt.TRELLIS_TYPES
+    """Whether oQ builds oQh in the model family's checkpoint format."""
+    scheme = scheme_for(config)
+    return scheme is not None and (
+        scheme.format_version == fmt.FORMAT_VERSION
+        or config.get("model_type") in fmt.TRELLIS_TYPES
     )
 
 

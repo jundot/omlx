@@ -2,9 +2,17 @@ import gc
 import hashlib
 import json
 import shutil
+from dataclasses import replace
 
 import numpy as np
 import pytest
+
+from tests.test_oq import _flint_checkpoint, _flint_config
+
+try:
+    from omlx.patches import flint_decode, moe_expert_offload, moe_offload_compat
+except ImportError as error:
+    pytest.skip(str(error), allow_module_level=True)
 
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
@@ -777,9 +785,22 @@ def _trellis_dense(words, rscale, isign, osign):
 
 
 def _decoded_twin(out, path):
+    config = json.loads((out / "config.json").read_text())
     weights = {}
     for f in out.glob("*.safetensors"):
         weights.update(mx.load(str(f)))
+    if config[fmt.CONFIG_KEY]["version"] == fmt.FORMAT_VERSION:
+        for name, spec in config[fmt.CONFIG_KEY]["tensors"].items():
+            fields = (
+                ("oqh_scales", "oqh_biases") if "group_size" in spec else ("rscale",)
+            )
+            parts = {
+                field: weights.pop(f"{name}.{field}") for field in ("weight", *fields)
+            }
+            signs = weights.pop(f"{name}.oqh_signs").reshape(-1)
+            weights[f"{name}.weight"] = _dequantize(
+                parts, spec["bits"], signs, spec["block"]
+            ).astype(mx.bfloat16)
     suffix = ".gate_up_proj.tq_words"
     for base in {k[: -len(suffix)] for k in weights if k.endswith(suffix)}:
         for proj in ("gate_up_proj", "down_proj"):
@@ -808,7 +829,6 @@ def _decoded_twin(out, path):
         out, path, ignore=shutil.ignore_patterns("*.safetensors", "*.index.json")
     )
     mx.save_safetensors(str(path / "model.safetensors"), weights)
-    config = json.loads((out / "config.json").read_text())
     del config[fmt.CONFIG_KEY]
     (path / "config.json").write_text(json.dumps(config))
     return path
@@ -1796,19 +1816,8 @@ def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
     assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
 
 
-@pytest.mark.parametrize("level", [3, 8])
+@pytest.mark.parametrize("level", [3, 6])
 def test_flint_routed_experts_round_trip_and_offload(tmp_path, monkeypatch, level):
-    from dataclasses import replace
-
-    from omlx.patches.flint_decode import apply_flint_decode_patch
-    from omlx.patches.moe_expert_offload import (
-        apply_moe_expert_offload,
-        estimate_offload_admission_bytes,
-        moe_offload_stats,
-    )
-    from omlx.patches.moe_offload_compat import moe_offload_compatibility
-    from tests.test_oq import _flint_checkpoint, _flint_config
-
     source = tmp_path / "source"
     args = replace(
         _flint_config(),
@@ -1817,7 +1826,7 @@ def test_flint_routed_experts_round_trip_and_offload(tmp_path, monkeypatch, leve
         num_experts=16,
         mlp_only_layers=[0, 1],
     )
-    _flint_checkpoint(source, args=args)
+    original, _ = _flint_checkpoint(source, args=args)
     tokens = mx.arange(64).reshape(2, 32)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
     out = tmp_path / "out"
@@ -1832,41 +1841,58 @@ def test_flint_routed_experts_round_trip_and_offload(tmp_path, monkeypatch, leve
         sensitivity_map_override={0: 1, 1: 1, 2: 1},
     )
     config = json.loads((out / "config.json").read_text())
-    assert config[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
+    assert config[fmt.CONFIG_KEY]["version"] == fmt.FORMAT_VERSION
     entries = config[fmt.CONFIG_KEY]["tensors"]
     assert set(entries) == {
         f"language_model.model.layers.2.mlp.switch_mlp.{proj}"
-        for proj in ("gate_up_proj", "down_proj")
+        for proj in ("gate_proj", "up_proj", "down_proj")
     }
-    if level == 8:
-        assert {spec["code"] for spec in entries.values()} == {"t6"}
+    if level == 6:
+        assert {spec["bits"] for spec in entries.values()} == {6}
+        assert {spec["group_size"] for spec in entries.values()} == {128}
+    else:
+        assert all("group_size" not in spec for spec in entries.values())
     require_native(config)
-    assert moe_offload_compatibility(out) == (True, "")
+    assert moe_offload_compat.moe_offload_compatibility(out) == (True, "")
     install_load_hook()
-    apply_flint_decode_patch()
+    flint_decode.apply_flint_decode_patch()
     resident = load_vlm_model(out, strict=True)
     streamed = load_vlm_model(out, strict=True, lazy=True)
-    assert apply_moe_expert_offload(streamed, out, 0.5) == 1
+    assert moe_expert_offload.apply_moe_expert_offload(streamed, out, 0.5) == 1
     full_size = sum(f.stat().st_size for f in out.glob("*.safetensors"))
-    switch = resident.layers[2].mlp.switch_mlp
     paged_bytes = sum(
         v.nbytes
-        for k, v in tree_flatten(switch.parameters())
-        if k != "gate_up_proj.tq_isign"
+        for k, v in tree_flatten(resident.layers[2].mlp.switch_mlp.parameters())
+        if not k.endswith(".oqh_signs")
     )
-    assert estimate_offload_admission_bytes(out, full_size, 0.5) == (
+    assert moe_expert_offload.estimate_offload_admission_bytes(out, full_size, 0.5) == (
         full_size - paged_bytes // 2
     )
     resident_cache = resident.make_cache()
     streamed_cache = streamed.make_cache()
     twin = load_vlm_model(_decoded_twin(out, tmp_path / "twin"), strict=True)
     assert _rel(resident(tokens).logits, twin(tokens).logits) < 0.05
+    want = original(tokens).logits.astype(mx.float32)
+    got = resident(tokens).logits.astype(mx.float32)
+    lp = want - mx.logsumexp(want, -1, keepdims=True)
+    lq = got - mx.logsumexp(got, -1, keepdims=True)
+    assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
     prefill = mx.concatenate((tokens, tokens), axis=1)
     for ids in (prefill, tokens[:, :1], tokens[:, 1:2]):
         actual = streamed(ids, cache=streamed_cache).logits
         expected = resident(ids, cache=resident_cache).logits
         assert _rel(actual, expected) < 0.01
-    assert moe_offload_stats(streamed)["misses"] > 8
+    assert moe_expert_offload.moe_offload_stats(streamed)["misses"] > 8
+    config[fmt.CONFIG_KEY]["version"] = fmt.TRELLIS_VERSION
+    (out / "config.json").write_text(json.dumps(config))
+    with pytest.raises(
+        ValueError, match="version 2 does not support model type 'flint'"
+    ):
+        require_native(config)
+    assert moe_offload_compat.moe_offload_compatibility(out) == (
+        False,
+        "Flint expert offload requires oQh format version 1.",
+    )
 
 
 _FAMILIES = {

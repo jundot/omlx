@@ -22,12 +22,12 @@ class SlotCache:
     def __init__(self, glu, capacity: int, view, projs, fields=None):
         self.glu = glu
         self.view = view
-        if fields is None:
-            fields = {p: _fields(glu[p]) for p in projs}
-        self.n_experts = glu[projs[0]][next(iter(fields[projs[0]]))].shape[0]
+        self.n_experts = glu[projs[0]]["weight"].shape[0]
         self.capacity = min(capacity, self.n_experts)
         self.resident: dict[str, list] = {}
         self.global_scales: dict[str, mx.array] = {}
+        if fields is None:
+            fields = {p: _fields(glu[p]) for p in projs}
         for proj in projs:
             lin = glu[proj]
             arrays = []

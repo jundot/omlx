@@ -9174,8 +9174,9 @@ class TestFlintCalibration:
         assert measured == pytest.approx(sensitivity, abs=1e-6)
 
     @pytest.mark.parametrize("stream_calibration", [False, True])
-    def test_oqe_output_strictly_reloads(
-        self, tmp_path, monkeypatch, stream_calibration
+    @pytest.mark.parametrize("enhanced", [False, True])
+    def test_oq_output_strictly_reloads(
+        self, tmp_path, monkeypatch, stream_calibration, enhanced
     ):
         from mlx_vlm.utils import load_model
 
@@ -9191,7 +9192,7 @@ class TestFlintCalibration:
             str(source),
             str(output),
             4,
-            enhanced=True,
+            enhanced=enhanced,
             stream_calibration=stream_calibration,
             auto_proxy_sensitivity=False,
             imatrix_strict=True,
@@ -9202,8 +9203,14 @@ class TestFlintCalibration:
         assert moe_offload_compatibility(output) == (True, "")
         loaded = load_model(output, lazy=False, strict=True, trust_remote_code=False)
         assert mx.isfinite(loaded(tokens[:1]).logits).all().item()
-        report = json.loads((output / "oq_imatrix_report.json").read_text())
-        assert report["applied"] and not report["missing"] and not report["mismatched"]
+        report_path = output / "oq_imatrix_report.json"
+        if enhanced:
+            report = json.loads(report_path.read_text())
+            assert (
+                report["applied"] and not report["missing"] and not report["mismatched"]
+            )
+        else:
+            assert not report_path.exists()
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")

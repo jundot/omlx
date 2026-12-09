@@ -41,6 +41,7 @@ try:
     from omlx.oqh import format as oqh_format
     from omlx.oqh import remote_search
     from omlx.oqh import targets as oqh_targets
+    from omlx.oqh.flint import FlintWriter
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
     from omlx.patches.ernie5_5 import oq as ernie5_5_oq
@@ -7559,7 +7560,7 @@ def quantize_oq_streaming(
         raise ValueError(
             f"oQh does not support model_type {config.get('model_type')!r}"
         )
-    if resume and normalized_model_type in ("deepseek_v41", "ernie5_5_moe"):
+    if resume and normalized_model_type in ("deepseek_v41", "ernie5_5_moe", "flint"):
         raise ValueError(f"Output directory already exists: {output_path}")
     oqh_cap = hadamard and oqh_targets.scheme_for(config).max_level
     if oqh_cap and oq_level >= oqh_cap:
@@ -8177,17 +8178,22 @@ def quantize_oq_streaming(
             group_size,
             all_weights.source_quant_info,
         )
-        oqh_codes = oqh_targets.trellis_plan(
-            oqh_plan,
-            oqh_shapes,
-            config.get("_oq_sensitivity_map") or {},
-            oqh_targets.scheme_for(config).group_size(oq_level),
-        )
-        for name, group in oqh_codes["groups"].items():
-            logger.info(
-                f"oQ{oq_level:g}: oQh {name} {group['units']} units, "
-                f"{group['bytes'] / 1e9:.3f} GB of {group['budget'] / 1e9:.3f} GB"
+        oqh_scheme = oqh_targets.scheme_for(config)
+        if oqh_scheme.format_version == oqh_format.FORMAT_VERSION:
+            oqh_codes = oqh_plan
+            logger.info("oQh v1: %d routed expert projections", len(oqh_plan))
+        else:
+            oqh_codes = oqh_targets.trellis_plan(
+                oqh_plan,
+                oqh_shapes,
+                config.get("_oq_sensitivity_map") or {},
+                oqh_scheme.group_size(oq_level),
             )
+            for name, group in oqh_codes["groups"].items():
+                logger.info(
+                    f"oQ{oq_level:g}: oQh {name} {group['units']} units, "
+                    f"{group['bytes'] / 1e9:.3f} GB of {group['budget'] / 1e9:.3f} GB"
+                )
 
     cb("loading", 20.0, "Starting tensor quantization")
 
@@ -8470,7 +8476,9 @@ def quantize_oq_streaming(
             (output / "model.safetensors").rename(output / single)
             for k in weight_map:
                 weight_map[k] = single
-        with remote_search.helper_search(search_helpers) as search:
+        with remote_search.helper_search(
+            search_helpers and oqh_scheme.format_version == oqh_format.TRELLIS_VERSION
+        ) as search:
             oqh_report = _write_oqh_output(
                 source,
                 output,
@@ -8480,6 +8488,8 @@ def quantize_oq_streaming(
                 oqh_codes,
                 oqh_shapes,
                 out_shard_idx,
+                dtype=target_dtype,
+                group_size=oqh_scheme.group_size(oq_level),
                 streamed=stream_imatrix,
                 trust_remote_code=trust_remote_code,
                 progress_callback=cb,
@@ -8595,7 +8605,7 @@ def quantize_oq_streaming(
     output_config["quantization_config"] = quant_info
     if oqh_report is not None:
         output_config[oqh_format.CONFIG_KEY] = {
-            "version": oqh_format.TRELLIS_VERSION,
+            "version": oqh_report.pop("version"),
             "tensors": oqh_report.pop("entries"),
         }
         if imatrix_report is not None:
@@ -12778,6 +12788,8 @@ def _write_oqh_output(
     shapes: dict[str, tuple],
     shard_index: int,
     *,
+    dtype,
+    group_size,
     streamed: bool,
     trust_remote_code: bool,
     progress_callback,
@@ -12792,6 +12804,9 @@ def _write_oqh_output(
     before the main pass.
     """
     started = _time.monotonic()
+    scheme = oqh_targets.scheme_for(config)
+    legacy = scheme.format_version == oqh_format.FORMAT_VERSION
+    stage = "v1 quantization" if legacy else "trellis encode"
 
     def encoded(done: int, total: int) -> None:
         frac = done / max(total, 1)
@@ -12803,21 +12818,20 @@ def _write_oqh_output(
             f"oqh|{100.0 * frac:.0f}|{mins}:{secs:02d}",
             70.0 + 22.0 * frac,
             remote_search.progress_detail(
-                f"oQh trellis encode {100.0 * frac:.0f}%, about {mins}:{secs:02d} left",
+                f"oQh {stage} {100.0 * frac:.0f}%, about {mins}:{secs:02d} left",
                 search,
             ),
         )
 
-    writer = OqhWriter(
-        _OQRefineWriter(output, weight_map, quantization),
-        plan,
-        shapes,
-        oqh_targets.scheme_for(config),
-        shard_index,
-        encoded,
-        search,
-        resume,
-    )
+    refine = _OQRefineWriter(output, weight_map, quantization)
+    if legacy:
+        writer = FlintWriter(
+            refine, plan, shapes, scheme, shard_index, encoded, dtype, group_size
+        )
+    else:
+        writer = OqhWriter(
+            refine, plan, shapes, scheme, shard_index, encoded, search, resume
+        )
     stats = {
         "tensors": 0,
         "kept": 0,
@@ -12846,27 +12860,36 @@ def _write_oqh_output(
     mx.synchronize()
     mx.clear_cache()
     seconds = _time.monotonic() - started
-    logger.info(
-        "oQh: %d tensors, %d trellis tiles in %.0fs",
-        stats.get("oqh_tensors", 0),
-        writer.engine.tiles_done,
-        seconds,
-    )
+    if legacy:
+        logger.info("oQh v1: %d tensors in %.0fs", stats.get("oqh_tensors", 0), seconds)
+    else:
+        logger.info(
+            "oQh: %d tensors, %d trellis tiles in %.0fs",
+            stats.get("oqh_tensors", 0),
+            writer.engine.tiles_done,
+            seconds,
+        )
     if stats["quantized"]:
         logger.warning(
             "oQe refine: %d modules with quantized source weights kept their rounding",
             stats["quantized"],
         )
-    return {
+    report = {
         "status": "done",
+        "version": scheme.format_version,
         "tensors": stats.get("oqh_tensors", 0),
         "refined_affine": stats["tensors"],
         "skipped_layers": stats["skipped_layers"],
-        "trellis_tiles": writer.engine.tiles_done,
         "seconds": round(seconds, 1),
         "entries": writer.entries,
         "shards": writer.shard_index,
     }
+    if legacy:
+        before, after = stats.get("oqh_before", 0.0), stats.get("oqh_after", 0.0)
+        report["hessian_error_reduction"] = 1.0 - after / before if before > 0 else 0.0
+    else:
+        report["trellis_tiles"] = writer.engine.tiles_done
+    return report
 
 
 def _load_calibration_model(model_path: str, config: dict, *, trust_remote_code=False):

@@ -58,7 +58,6 @@ TENSOR_PARALLEL_TYPES = frozenset({"glm5_next", "deepseek_v41"})
 TRELLIS_VERSION = 2
 TRELLIS_TYPES = frozenset(
     {
-        "flint",
         "qwen3_5",
         "qwen3_5_moe",
         "qwen3_5_text",
