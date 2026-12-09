@@ -8781,8 +8781,14 @@
                 return model?.model_type || '';
             },
 
+            oqSelectedModelHasNgramTable() {
+                const type = (this.oqSelectedModelType() || '')
+                    .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
+                return type === 'deepseek_v41' || type === 'qwen4_exp' || type === 'qwen4_moe';
+            },
+
             oqPreservesNgram() {
-                return this.oqSelectedModelType() === 'deepseek_v41' && this.oqPreserveNgram;
+                return this.oqSelectedModelHasNgramTable() && this.oqPreserveNgram;
             },
 
             oqAvailableLevels() {

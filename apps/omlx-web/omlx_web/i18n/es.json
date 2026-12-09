@@ -443,6 +443,8 @@
   "models.oq.preserve_mtp_help": "Keep mtp.* tensors and config fields in the output model so the Lightning MTP toggle works after quantization. Output name gets a -mtp suffix.",
   "models.oq.preserve_ngram": "Keep original Engram tables",
   "models.oq.preserve_ngram_help": "Copy the Engram tables in their original FP8 storage instead of quantizing them to 4 bits. The output takes more disk space, but memory use stays the same with SSD N-gram Offload. Output name gets a -ngram suffix.",
+  "models.oq.preserve_ngram_qwen4": "Mantener la tabla PLE original",
+  "models.oq.preserve_ngram_qwen4_help": "Copia la tabla PLE de n-gramas con su precisión original en lugar de cuantizarla. La salida ocupa más espacio en disco, pero el uso de memoria no cambia con «Descarga de N-gram a SSD». El nombre de salida recibe el sufijo -ngram.",
   "models.oq.preserve_mtp_unavailable": "Source model has no MTP heads.",
   "models.oq.bundled_dspark": "Bundled DSpark drafter",
   "models.oq.bundled_dspark_help": "Automatically preserved during quantization.",

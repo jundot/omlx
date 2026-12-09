@@ -443,6 +443,8 @@
   "models.oq.preserve_mtp_help": "在輸出模型中保留 mtp.* 張量和設定欄位，使 Lightning MTP 切換在量化後仍可運作。輸出名稱會加上 -mtp 後綴。",
   "models.oq.preserve_ngram": "Keep original Engram tables",
   "models.oq.preserve_ngram_help": "Copy the Engram tables in their original FP8 storage instead of quantizing them to 4 bits. The output takes more disk space, but memory use stays the same with SSD N-gram Offload. Output name gets a -ngram suffix.",
+  "models.oq.preserve_ngram_qwen4": "保留原始 PLE 表",
+  "models.oq.preserve_ngram_qwen4_help": "以原始精度複製 n-gram PLE 表，不進行量化。輸出會佔用更多磁碟空間，但開啟 SSD N-gram 卸載時記憶體用量不變。輸出名稱會加上 -ngram 後綴。",
   "models.oq.preserve_mtp_unavailable": "來源模型沒有 MTP 頭。",
   "models.oq.bundled_dspark": "Bundled DSpark drafter",
   "models.oq.bundled_dspark_help": "Automatically preserved during quantization.",

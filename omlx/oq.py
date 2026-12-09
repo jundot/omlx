@@ -4166,8 +4166,8 @@ def estimate_bpw_and_size(
         preserve_mtp: When True, mtp.* tensors are kept (counted toward
             output size) instead of being skipped. Mirrors the matching
             argument in ``quantize_oq_streaming``.
-        preserve_ngram_table: Price DeepSeek V4.1 Engram tables at their
-            source bytes, as ``quantize_oq_streaming`` stores them.
+        preserve_ngram_table: Price DeepSeek V4.1 Engram tables or Qwen4
+            PLE n-gram shards at their source bytes, as ``quantize_oq_streaming`` stores them.
         oq_level: Target oQ level (base bits).
         group_size: Quantization group size.
         text_only: Omit vision and audio tensors from the output.
@@ -4394,7 +4394,10 @@ def estimate_bpw_and_size(
 
         total_params += n_elements
         bits, gs, mode = (None, None, None)
-        if _should_quantize_tensor(name, shape):
+        if _should_quantize_tensor(name, shape) and not (
+            preserve_ngram_table
+            and _is_qwen4_exp_ngram_embedding_tensor(name, config)
+        ):
             bits, gs, mode = _get_predicate_bits(name, config, oq_level, group_size)
 
         src_info = _source_quant_info(name) if bits is not None else None

@@ -91,6 +91,7 @@ struct QuantizationScreen: View {
                 selectedIsVLM: vm.selectedIsVLM,
                 selectedHasMTP: vm.selectedHasMTP,
                 selectedHasEngram: vm.selectedHasEngram,
+                selectedEngramIsV41: vm.selectedEngramIsV41,
                 textOnly: $vm.textOnly,
                 preserveMtp: $vm.preserveMtp,
                 preserveNgram: $vm.preserveNgram,
@@ -343,6 +344,7 @@ private struct AdvancedSection: View {
     let selectedIsVLM: Bool
     let selectedHasMTP: Bool
     let selectedHasEngram: Bool
+    let selectedEngramIsV41: Bool
     @Binding var textOnly: Bool
     @Binding var preserveMtp: Bool
     @Binding var preserveNgram: Bool
@@ -408,12 +410,20 @@ private struct AdvancedSection: View {
 
                     if selectedHasEngram {
                         Row(
-                            label: String(localized: "quant.advanced.preserve_ngram.label",
-                                          defaultValue: "Keep original Engram tables",
-                                          comment: "Toggle row label: keep DeepSeek V4.1 Engram tables in FP8"),
-                            sublabel: String(localized: "quant.advanced.preserve_ngram.sub",
-                                             defaultValue: "Keep the Engram tables in FP8 instead of 4-bit (larger on disk)",
-                                             comment: "Toggle row sublabel: effect of keeping the original Engram tables")
+                            label: selectedEngramIsV41
+                                ? String(localized: "quant.advanced.preserve_ngram.label",
+                                         defaultValue: "Keep original Engram tables",
+                                         comment: "Toggle row label: keep DeepSeek V4.1 Engram tables in FP8")
+                                : String(localized: "quant.advanced.preserve_ngram_qwen4.label",
+                                         defaultValue: "Keep original PLE table",
+                                         comment: "Toggle row label: keep the Qwen4 n-gram PLE table at full precision"),
+                            sublabel: selectedEngramIsV41
+                                ? String(localized: "quant.advanced.preserve_ngram.sub",
+                                         defaultValue: "Keep the Engram tables in FP8 instead of 4-bit (larger on disk)",
+                                         comment: "Toggle row sublabel: effect of keeping the original Engram tables")
+                                : String(localized: "quant.advanced.preserve_ngram_qwen4.sub",
+                                         defaultValue: "Keep the n-gram PLE table at its original precision instead of quantizing it (larger on disk)",
+                                         comment: "Toggle row sublabel: effect of keeping the Qwen4 PLE table")
                         ) {
                             RowSwitch(isOn: $preserveNgram)
                         }

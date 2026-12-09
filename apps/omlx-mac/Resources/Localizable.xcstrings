@@ -27633,6 +27633,78 @@
         }
       }
     },
+    "quant.advanced.preserve_ngram_qwen4.label" : {
+      "comment" : "Toggle row label: keep the Qwen4 n-gram PLE table at full precision",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Originale PLE-Tabelle beibehalten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep original PLE table"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantieni la tabella PLE originale"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранить исходную таблицу PLE"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留原始 PLE 表"
+          }
+        }
+      }
+    },
+    "quant.advanced.preserve_ngram_qwen4.sub" : {
+      "comment" : "Toggle row sublabel: effect of keeping the Qwen4 PLE table",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PLE-Tabelle in Originalgenauigkeit statt quantisiert behalten (mehr Speicherplatz auf dem Datenträger)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep the n-gram PLE table at its original precision instead of quantizing it (larger on disk)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantiene la tabella PLE nella precisione originale invece di quantizzarla (più spazio su disco)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Оставить таблицу PLE в исходной точности без квантизации (больше места на диске)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PLE 表保持原始精度，不进行量化（占用更多磁盘空间）"
+          }
+        }
+      }
+    },
     "quant.advanced.text_only.label" : {
       "comment" : "Toggle row label: drop vision encoder weights when quantizing a VLM",
       "extractionState" : "manual",
