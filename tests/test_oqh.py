@@ -47,7 +47,11 @@ from omlx.patches.qwen35_moe_router import (  # noqa: E402
     router_gemv,
     softmax_topk_row,
 )
-from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed  # noqa: E402
+from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime  # noqa: E402
+from omlx.patches.qwen35_verify_qmm import (  # noqa: E402
+    apply_verify_qmm_patch,
+    set_verify_qmm_armed,
+)
 from omlx.prefill_helper.adapters import adapter_for  # noqa: E402
 from tests.test_deepseek_v41 import write_checkpoint  # noqa: E402
 from tests.test_mlx_vlm_glm5_next_compat import (  # noqa: E402
@@ -1209,8 +1213,9 @@ def _trellis_linear(rng, n, k, isign=None):
     return TrellisLinear("p", {f"p.{name}": mx.array(v) for name, v in tensors.items()})
 
 
+@pytest.mark.parametrize("verify", [False, True])
 def test_glm5_next_kda_decode_step_runs_on_trellis_projections(
-    glm5_fused_decode, monkeypatch
+    glm5_fused_decode, monkeypatch, verify
 ):
     language = glm5_fused_decode
     rng = np.random.default_rng(40)
@@ -1228,18 +1233,25 @@ def test_glm5_next_kda_decode_step_runs_on_trellis_projections(
     fg.f_b_proj = _trellis_linear(rng, 1024, 128)
     layer.g_b_proj = _trellis_linear(rng, 1024, 128)
     install(layer)
+    if verify:
+        assert glm5_next_vlm_runtime.apply() and apply_verify_qmm_patch()
     fused_cache, reference_cache = _arrays_cache(), _arrays_cache()
     prompt = (mx.random.normal((1, 12, 1024)) * 0.8).astype(mx.bfloat16)
     monkeypatch.setattr(language, "_DECODE_FUSION", False)
     for cache in (fused_cache, reference_cache):
         mx.eval(layer(prompt, cache=cache))
+    sink = {"gdn_sink": []} if verify else {}
     for width in (1, 1, 4, 1, 8):
         x = mx.random.normal((1, width, 1024)).astype(mx.bfloat16)
-        monkeypatch.setattr(language, "_DECODE_FUSION", False)
-        reference = layer(x, cache=reference_cache)
-        monkeypatch.setattr(language, "_DECODE_FUSION", True)
-        before = glm_kernels.STATS["kda"]
-        fused = layer(x, cache=fused_cache)
+        set_verify_qmm_armed(verify)
+        try:
+            monkeypatch.setattr(language, "_DECODE_FUSION", False)
+            reference = layer(x, cache=reference_cache, **sink)
+            monkeypatch.setattr(language, "_DECODE_FUSION", True)
+            before = glm_kernels.STATS["kda"]
+            fused = layer(x, cache=fused_cache, **sink)
+        finally:
+            set_verify_qmm_armed(False)
         assert glm_kernels.STATS["kda"] == before + 1
         for a, b in ((fused, reference), (fused_cache[1], reference_cache[1])):
             assert mx.array_equal(a, b).item(), width
