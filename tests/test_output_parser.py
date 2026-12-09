@@ -1249,6 +1249,33 @@ class TestOutputParserFactory:
 
         assert tokenizer.tool_parser is parser
 
+    def test_harmony_cut_tool_header_still_reports_tool_call(self):
+        """A tool header cut to "to=functions.grep>" ends as tool_calls (#5224)."""
+        encoding = load_harmony_gpt_oss_encoding()
+        tokenizer = HarmonyTokenizer(encoding)
+        factory = detect_output_parser(
+            "gpt-oss-20b",
+            tokenizer,
+            {"model_type": "gpt_oss"},
+        )
+        session = factory.create_session(tokenizer)
+
+        tokens = encoding.encode(
+            "<|channel|>analysis<|message|>Need to search.<|end|>"
+            "<|start|>assistant<|channel|>commentary to=functions.grep>"
+            '{"pattern":"refresh"}<|call|>',
+            allowed_special="all",
+        )
+        for token in tokens:
+            session.process_token(token)
+        final = session.finalize()
+
+        assert final.tool_calls == [
+            {"name": "grep", "arguments": '{"pattern":"refresh"}'}
+        ]
+        assert final.finish_reason == "tool_calls"
+        assert final.output_text_prefix == "<think>\nNeed to search.\n</think>\n"
+
 
 class InklingTokenizer:
     def __init__(self, token_map: dict[int, str]):
