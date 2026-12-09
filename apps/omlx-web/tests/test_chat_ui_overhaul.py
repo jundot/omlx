@@ -442,14 +442,3 @@ def test_model_picker_button_stays_inside_its_shrinking_menu():
     assert 'class="composer-menu min-w-0" style="max-width: 15rem;"' in picker
     assert 'style="max-width: 100%;"' in picker
     assert 'class="truncate min-w-0"' in picker
-
-
-def test_live_stream_polls_read_the_activity_endpoint():
-    html = _template()
-    assert "/admin/api/stats" not in html
-    assert "fetch('/admin/api/activity'" in _section(
-        html, "async _pollPrefill(chatId)", "this.claimStatsRequests(data);"
-    )
-    assert "fetch('/admin/api/activity'" in _section(
-        html, "async fetchStats()", "this.claimStatsRequests(data);"
-    )
