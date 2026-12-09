@@ -546,6 +546,8 @@
   "settings.integrations.splash.max_concurrent_hint": "各 Splash モデルが同時に処理するリクエスト数。Auto では Splash の既定値 4 を使用し、それを超えるリクエストは Splash のキューで待機します。Splash 1.7.1 以降が必要で、次回モデルを読み込んだときに適用されます。",
   "settings.integrations.splash.ane_prefill": "Neural Engine prefill",
   "settings.integrations.splash.ane_prefill_hint": "Let Splash run part of long prompts on the Neural Engine when that is faster.",
+  "settings.integrations.splash.strict_thinking": "Finish thinking",
+  "settings.integrations.splash.strict_thinking_hint": "Stop a reply from ending while the model is still thinking. Some reasoning models stop mid-thought, which leaves a coding agent a reply of reasoning alone. Needs Splash 1.7.8 or later and applies the next time the model loads.",
   "settings.integrations.splash.running": "Running",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.description": "Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced.",

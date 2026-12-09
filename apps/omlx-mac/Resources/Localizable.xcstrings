@@ -16085,6 +16085,66 @@
         }
       }
     },
+    "integrations.splash.strict_thinking" : {
+      "comment" : "Row label for Splash strict thinking",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Denken abschließen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finish Thinking"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completa il ragionamento"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完成思考"
+          }
+        }
+      }
+    },
+    "integrations.splash.strict_thinking.sub" : {
+      "comment" : "Sublabel for Splash strict thinking",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verhindert, dass eine Antwort endet, während das Modell noch denkt. Benötigt Splash 1.7.8 oder neuer und gilt ab dem nächsten Laden des Modells."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop a reply from ending while the model is still thinking. Needs Splash 1.7.8 or later and applies the next time the model loads."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impedisce che una risposta termini mentre il modello sta ancora ragionando. Richiede Splash 1.7.8 o successivo e si applica al prossimo caricamento del modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "防止模型仍在思考时回复就结束。需要 Splash 1.7.8 或更高版本，并在下次加载模型时生效。"
+          }
+        }
+      }
+    },
     "integrations.splash.use_auto" : {
       "comment" : "Button that clears the Splash path so the server detects the launcher",
       "extractionState" : "manual",

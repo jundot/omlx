@@ -4706,7 +4706,7 @@
         const modelId = stream.sourceModel || session?.model;
         if (!modelId) return;
         try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
+            const resp = await fetch('/admin/api/activity', { credentials: 'same-origin' });
             if (!resp.ok) return;
             const data = await resp.json();
             if (this.anyChatStreaming()) {
@@ -5421,7 +5421,7 @@
     // Poll stats during generation (per-stream request_id claims avoid bleed across chats/models)
     async fetchStats() {
         try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
+            const resp = await fetch('/admin/api/activity', { credentials: 'same-origin' });
             if (!resp.ok) return;
             const data = await resp.json();
 

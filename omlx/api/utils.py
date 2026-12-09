@@ -44,6 +44,8 @@ _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 def find_lone_surrogate(value: Any, path: str = "") -> str | None:
     """Return the path of the first string with an unpaired UTF-16 surrogate."""
     if isinstance(value, str):
+        if value.isascii():
+            return None
         return (path or "body") if _LONE_SURROGATE_RE.search(value) else None
     if isinstance(value, dict):
         for key, item in value.items():

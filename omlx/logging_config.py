@@ -43,6 +43,8 @@ class AdminStatsAccessFilter(logging.Filter):
         msg = record.getMessage()
         if "/admin/api/stats" in msg or "/admin/api/usage" in msg:
             return False
+        if "/admin/api/activity" in msg:
+            return False
         if "/admin/api/login" in msg:
             return False
         if "/admin/api/hf/tasks" in msg:

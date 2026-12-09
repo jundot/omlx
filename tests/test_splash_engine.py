@@ -1315,6 +1315,15 @@ class TestRequestTranslation:
         flag = "--sparse-kv-memory"
         assert (command[command.index(flag) + 1] if flag in command else None) == sent
 
+    @pytest.mark.parametrize(
+        ("version", "strict", "sent"),
+        [("1.7.8", True, True), ("1.7.7", True, False), ("1.7.8", False, False)],
+    )
+    def test_serve_command_strict_thinking(self, tmp_path, version, strict, sent):
+        engine = _engine(tmp_path, version=version, strict_thinking=strict)
+
+        assert ("--strict-thinking" in engine._serve_command(9000)) == sent
+
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
 
@@ -2262,6 +2271,7 @@ class TestAdminAPI:
             splash_activations="auto",
             splash_max_concurrent_requests=6,
             splash_sparse_kv_memory_gb=4,
+            splash_strict_thinking=True,
         )
 
         assert "integrations" in result["runtime_applied"]
@@ -2274,6 +2284,7 @@ class TestAdminAPI:
         assert restored.splash_activations == "auto"
         assert restored.splash_max_concurrent_requests == 6
         assert restored.splash_sparse_kv_memory_gb == 4
+        assert restored.splash_strict_thinking is True
         for fields in (
             {"splash_kv_format": "fp8"},
             {"splash_activations": "fp8"},

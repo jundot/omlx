@@ -190,6 +190,7 @@ enum SettingsSearch {
             ("integrations.splash.max_memory", "RAM GB cap"),
             ("integrations.splash.ssd_cache", "disk storage size"),
             ("integrations.splash.ane_prefill", "ANE prompt processing"),
+            ("integrations.splash.strict_thinking", "strict thinking reasoning end of sequence"),
         ])
         add(.integrations, ["integrations.websearch.section_label"], [
             ("integrations.websearch.provider", "internet DDGS DuckDuckGo Brave SearXNG"),
