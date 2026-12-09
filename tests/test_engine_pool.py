@@ -3877,6 +3877,59 @@ class TestEnginePoolStatusIsLoading:
             assert model["is_loading"] is False
 
 
+class TestSingleModelMode:
+    @pytest.fixture
+    def pool(self, small_mock_model_dir):
+        pool = _make_pool()
+        pool.discover_models(str(small_mock_model_dir))
+        pool.single_model_mode = True
+        return pool
+
+    @staticmethod
+    def _engine_factory():
+        engines = {}
+
+        def create_engine(*args, **kwargs):
+            name = str(kwargs.get("model_name", args[0] if args else ""))
+            engine = MagicMock()
+            engine.start = AsyncMock()
+            engine.stop = AsyncMock()
+            engine.has_active_requests.return_value = False
+            engines["model-a" if "model-a" in name else "model-b"] = engine
+            return engine
+
+        return engines, create_engine
+
+    @pytest.mark.asyncio
+    async def test_unloads_idle_model_before_loading_another(self, pool):
+        engines, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            await pool.get_engine("model-a")
+            await pool.get_engine("model-b")
+
+        engines["model-a"].stop.assert_awaited_once()
+        assert pool.get_loaded_model_ids() == ["model-b"]
+
+    @pytest.mark.asyncio
+    async def test_busy_model_unloads_after_it_finishes(self, pool):
+        engines, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            await pool.get_engine("model-a")
+            engines["model-a"].has_active_requests.return_value = True
+            await pool.get_engine("model-b")
+
+        engines["model-a"].stop.assert_not_awaited()
+        assert pool.get_loaded_model_ids() == ["model-a", "model-b"]
+
+        settings_manager = MagicMock()
+        settings_manager.get_settings.return_value.ttl_seconds = None
+        engines["model-a"].has_active_requests.return_value = False
+        expired = await pool.check_ttl_expirations(settings_manager)
+
+        assert expired == ["model-a"]
+        assert pool.get_loaded_model_ids() == ["model-b"]
+
+
 class TestEnginePoolTTL:
     """Tests for TTL expiration checking."""
 

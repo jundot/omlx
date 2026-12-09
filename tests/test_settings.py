@@ -424,6 +424,7 @@ class TestModelSettings:
             "model_dir": "/models",
             "model_fallback": False,
             "hide_helper_models": False,
+            "single_model_mode": False,
         }
 
     def test_from_dict(self):
@@ -462,6 +463,22 @@ class TestModelSettings:
         data = {"model_dirs": ["/models"]}
         settings = ModelSettings.from_dict(data)
         assert settings.model_fallback is False
+
+    def test_admin_update_applies_single_model_mode(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        pool = MagicMock()
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        request = admin_routes.GlobalSettingsRequest(single_model_mode=True)
+
+        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+
+        assert pool.single_model_mode is True
+        assert GlobalSettings.load(base_path=tmp_path).model.single_model_mode is True
 
     def test_from_dict_backward_compat(self):
         """Test from_dict migrates old model_dir to model_dirs."""

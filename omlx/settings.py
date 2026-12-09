@@ -289,6 +289,7 @@ class ModelSettings:
     hide_helper_models: bool = (
         False  # Hide dFlash/Assistant/Draft helper models from /v1/models
     )
+    single_model_mode: bool = False
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
@@ -325,6 +326,7 @@ class ModelSettings:
             "model_dir": self.model_dirs[0] if self.model_dirs else self.model_dir,
             "model_fallback": self.model_fallback,
             "hide_helper_models": self.hide_helper_models,
+            "single_model_mode": self.single_model_mode,
         }
 
     @classmethod
@@ -339,6 +341,7 @@ class ModelSettings:
             model_dir=data.get("model_dir"),
             model_fallback=data.get("model_fallback", False),
             hide_helper_models=data.get("hide_helper_models", False),
+            single_model_mode=data.get("single_model_mode", False),
         )
 
 

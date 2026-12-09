@@ -738,6 +738,8 @@
   "settings.resource.prefill_priority.max_context": "Maximaler Kontext",
   "settings.resource.prefill_priority.speed": "Volle Geschwindigkeit",
   "settings.resource.chunked_prefill_description": "Verschachtelt Prefill-Chunks mit Decode-Schritten. Reduziert die Zeit bis zum ersten Token für gleichzeitige Anfragen, indem pro Schritt ein Prefill-Chunk verarbeitet wird, anstatt den Decode zu blockieren.",
+  "settings.resource.single_model_mode": "Keep One Model Loaded",
+  "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.resource.restart_badge": "Neustart erforderlich",
   "settings.cache.section_label": "Cache",
   "settings.cache.enabled": "Cache aktiviert",

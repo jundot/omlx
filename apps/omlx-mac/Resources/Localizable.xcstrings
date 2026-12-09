@@ -22665,6 +22665,30 @@
         }
       }
     },
+    "performance.memory.single_model_mode" : {
+      "comment" : "Row label for single model mode toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep One Model Loaded"
+          }
+        }
+      }
+    },
+    "performance.memory.single_model_mode.sub" : {
+      "comment" : "Sublabel for single model mode toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded."
+          }
+        }
+      }
+    },
     "performance.scheduler.concurrent_priority" : {
       "comment" : "Row label for the concurrent request priority popup",
       "extractionState" : "manual",

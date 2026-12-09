@@ -738,6 +738,8 @@
   "settings.resource.prefill_priority.max_context": "Максимальный контекст",
   "settings.resource.prefill_priority.speed": "Полная скорость",
   "settings.resource.chunked_prefill_description": "Перемежает фрагменты prefill с шагами декодирования. Сокращает время до первого токена для параллельных запросов, обрабатывая один prefill-фрагмент за шаг вместо блокировки декодирования.",
+  "settings.resource.single_model_mode": "Keep One Model Loaded",
+  "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.resource.restart_badge": "Требует перезапуска",
   "settings.cache.section_label": "Кэш",
   "settings.cache.enabled": "Кэш включен",

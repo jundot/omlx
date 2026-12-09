@@ -738,6 +738,8 @@
   "settings.resource.prefill_priority.max_context": "최대 컨텍스트",
   "settings.resource.prefill_priority.speed": "최대 속도",
   "settings.resource.chunked_prefill_description": "Interleave prefill chunks with decode steps. Reduces time-to-first-token for concurrent requests by processing one prefill chunk per step instead of blocking decode.",
+  "settings.resource.single_model_mode": "Keep One Model Loaded",
+  "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.resource.restart_badge": "재시작 필요",
   "settings.cache.section_label": "캐시",
   "settings.cache.enabled": "캐시 활성화",

@@ -16,6 +16,7 @@ final class PerformanceScreenVM {
     var memoryGuardCustomCeilingText: String = ""
     var idleTimeoutText: String = ""
     var modelFallback: Bool = false
+    var singleModelMode: Bool = false
 
     // Cache
     var cacheEnabled: Bool = true
@@ -37,6 +38,7 @@ final class PerformanceScreenVM {
     private(set) var loadedMemoryGuardCustomCeilingGb: Double = 0
     private(set) var loadedIdleTimeoutSeconds: Int? = nil
     private(set) var loadedModelFallback: Bool = false
+    private(set) var loadedSingleModelMode: Bool = false
     private(set) var loadedCacheEnabled: Bool = true
     private(set) var loadedHotCacheOnly: Bool = false
     private(set) var loadedHotCacheMaxSize: String = ""
@@ -69,6 +71,7 @@ final class PerformanceScreenVM {
             || parsedMemoryGuardCustomCeiling != loadedMemoryGuardCustomCeilingGb
             || parsedIdleTimeout != loadedIdleTimeoutSeconds
             || modelFallback != loadedModelFallback
+            || singleModelMode != loadedSingleModelMode
             || cacheEnabled != loadedCacheEnabled
             || hotCacheOnly != loadedHotCacheOnly
             || canonicalHotCacheMaxSize(hotCacheMaxSize) != loadedHotCacheMaxSize
@@ -91,6 +94,7 @@ final class PerformanceScreenVM {
             memoryGuardTier: memoryGuardTier,
             memoryGuardCustomCeilingText: memoryGuardCustomCeilingText,
             modelFallback: modelFallback,
+            singleModelMode: singleModelMode,
             idleTimeoutText: idleTimeoutText,
             cacheEnabled: cacheEnabled,
             hotCacheOnly: hotCacheOnly,
@@ -112,6 +116,7 @@ final class PerformanceScreenVM {
                 self.memoryGuardTier = previous.memoryGuardTier
                 self.memoryGuardCustomCeilingText = previous.memoryGuardCustomCeilingText
                 self.modelFallback = previous.modelFallback
+                self.singleModelMode = previous.singleModelMode
                 self.idleTimeoutText = previous.idleTimeoutText
                 self.cacheEnabled = previous.cacheEnabled
                 self.hotCacheOnly = previous.hotCacheOnly
@@ -138,6 +143,7 @@ final class PerformanceScreenVM {
             }
             if let model = s.model {
                 self.modelFallback = model.modelFallback ?? false
+                self.singleModelMode = model.singleModelMode ?? false
             }
             if let idle = s.idleTimeout {
                 self.idleTimeoutText = idle.idleTimeoutSeconds.map { String($0) } ?? ""
@@ -201,6 +207,8 @@ final class PerformanceScreenVM {
             if let model = s.model {
                 self.modelFallback = model.modelFallback ?? false
                 self.loadedModelFallback = model.modelFallback ?? false
+                self.singleModelMode = model.singleModelMode ?? false
+                self.loadedSingleModelMode = model.singleModelMode ?? false
             }
             if let idle = s.idleTimeout {
                 self.idleTimeoutText = idle.idleTimeoutSeconds.map { String($0) } ?? ""
@@ -322,6 +330,7 @@ final class PerformanceScreenVM {
             break
         }
         if modelFallback != loadedModelFallback { patch.modelFallback = modelFallback }
+        if singleModelMode != loadedSingleModelMode { patch.singleModelMode = singleModelMode }
         // Cache
         if cacheEnabled != loadedCacheEnabled { patch.cacheEnabled = cacheEnabled }
         if hotCacheOnly != loadedHotCacheOnly { patch.hotCacheOnly = hotCacheOnly }
@@ -355,6 +364,7 @@ final class PerformanceScreenVM {
                 self.loadedIdleTimeoutSeconds = s
             }
             self.loadedModelFallback = modelFallback
+            self.loadedSingleModelMode = singleModelMode
             self.loadedCacheEnabled = cacheEnabled
             self.loadedHotCacheOnly = hotCacheOnly
             self.loadedHotCacheMaxSize = hcm

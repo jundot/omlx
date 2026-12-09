@@ -738,6 +738,8 @@
   "settings.resource.prefill_priority.max_context": "最大上下文",
   "settings.resource.prefill_priority.speed": "全速",
   "settings.resource.chunked_prefill_description": "將預填充區塊與解碼步驟交錯處理。透過每步處理一個預填充區塊而非阻塞解碼，減少並發請求的首個 token 生成時間。",
+  "settings.resource.single_model_mode": "Keep One Model Loaded",
+  "settings.resource.single_model_mode_description": "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded.",
   "settings.resource.restart_badge": "需要重新啟動",
   "settings.cache.section_label": "快取",
   "settings.cache.enabled": "啟用快取",
