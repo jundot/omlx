@@ -31,6 +31,8 @@ Families outside Tailwind's palette:
 
 `ui.custom_theme` stores per-theme token overrides (`{"light": {"bg-primary": "#..."}, "dark": {...}}`), and `static/js/custom_theme.js` paints them before first paint. That file owns the token list and the contrast rules (`CONTRAST_RULES`, 4.5:1 for text and 3:1 for controls and accents): the Theme Settings editor disables Apply, names the failing pairs and outlines the fields to change. The server only checks that each value is `#rrggbb`.
 
+The editor's light and dark columns follow the theme in use (chrome only); each swatch and hex field still shows that mode's own value, so a dark session no longer has a white column in the middle of the page.
+
 ### How the dark draft is generated
 
 **Generate dark from light** fills the dark column from the light one in OKLCH (`darkFromLight` in `custom_theme.js`). It only edits the draft, so Apply still runs the contrast check. The constants are calibrated so the stock light palette lands close to the stock dark one.
