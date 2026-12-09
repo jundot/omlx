@@ -19,6 +19,7 @@ final class QuantizationScreenVM {
     var imatrixReuseCache: Bool = true
     var imatrixCachePath: String = ""
     var imatrixStrict: Bool = false
+    var searchHelperIds: [String] = []
     var advancedOpen: Bool = false
 
     // Server state
@@ -27,6 +28,7 @@ final class QuantizationScreenVM {
     private(set) var modelsLoaded: Bool = false
     private(set) var tasks: [OQTaskDTO] = []
     private(set) var estimate: OQEstimateResponse?
+    private(set) var searchHelpers: [OQSearchHelper] = []
 
     var uploadTasks: [HFUploadTaskDTO] = []
     var uploadTarget: OQTaskDTO?
@@ -177,6 +179,14 @@ final class QuantizationScreenVM {
         }
     }
 
+    func loadSearchHelpers(client: OMLXClient) async {
+        guard let resp = try? await client.listOQSearchHelpers() else { return }
+        searchHelpers = resp.helpers
+        searchHelperIds.removeAll { id in
+            !resp.helpers.contains { $0.nodeId == id && $0.available }
+        }
+    }
+
     private func loadTasks() async {
         guard let client else { return }
         do {
@@ -308,7 +318,8 @@ final class QuantizationScreenVM {
             hadamard: precision == .oqh,
             imatrixCachePath: imatrixCachePath.trimmingCharacters(in: .whitespacesAndNewlines),
             imatrixReuseCache: imatrixReuseCache,
-            imatrixStrict: imatrixStrict
+            imatrixStrict: imatrixStrict,
+            searchHelpers: precision == .oqh ? searchHelperIds : nil
         )
         let displayName = models.first(where: { $0.path == selectedModelPath })?.name
             ?? selectedModelPath

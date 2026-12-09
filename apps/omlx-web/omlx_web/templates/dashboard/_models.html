@@ -1451,6 +1451,27 @@
                                     <p x-show="oqPrecision === 'oqe'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oqe_help') }}</p>
                                     <p x-show="oqPrecision === 'oqh'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oqh_help') }}</p>
                                     <div x-show="oqPrecision !== 'oq'" x-cloak x-transition class="pl-4 border-l border-neutral-200 space-y-3">
+                                        <div x-show="oqPrecision === 'oqh' && oqSearchHelpers.length > 0" x-cloak
+                                             x-effect="oqSearchHelpersShown() && oqLoadSearchHelpers()">
+                                            <span class="text-sm text-neutral-600">{{ t('models.oq.search_helpers') }}</span>
+                                            <p class="text-xs text-neutral-400 mt-0.5 leading-relaxed">{{ t('models.oq.search_helpers_help') }}</p>
+                                            <div class="mt-2 space-y-1.5">
+                                                <template x-for="helper in oqSearchHelpers" :key="helper.node_id">
+                                                    <label class="flex items-start gap-2" :class="helper.available ? 'cursor-pointer' : 'cursor-not-allowed'">
+                                                        <input type="checkbox"
+                                                               :value="helper.node_id"
+                                                               x-model="oqSearchHelperIds"
+                                                               :disabled="!helper.available"
+                                                               class="mt-0.5 w-4 h-4 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-900 disabled:opacity-50">
+                                                        <span>
+                                                            <span class="block text-sm" :class="helper.available ? 'text-neutral-700' : 'text-neutral-400'"
+                                                                  x-text="helper.name + (helper.gpus ? ' · ' + window.t('models.oq.search_helpers_gpus').replace('{count}', helper.gpus) : '')"></span>
+                                                            <span x-show="!helper.available" class="block text-xs text-neutral-400" x-text="helper.reason"></span>
+                                                        </span>
+                                                    </label>
+                                                </template>
+                                            </div>
+                                        </div>
                                         <div class="flex items-center justify-between">
                                             <div class="flex-1 min-w-0 pr-3">
                                                 <span class="text-sm text-neutral-600">{{ t('models.oq.imatrix_reuse_cache') }}</span>

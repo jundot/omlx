@@ -6,6 +6,8 @@ A Prefill Accelerator helper for oMLX on Linux with NVIDIA GPUs.
 
 The Mac that runs oMLX keeps the whole model, the KV cache and the API. This helper holds the first layers of a model on its GPUs, runs them for each long prompt and sends the result to the Mac, which runs the remaining layers. The helper has no UI and no settings of its own: oMLX finds it, pairs with it, copies the model files it needs, and starts and stops it.
 
+It can also take part of the trellis search of an oQh conversion (**Search on CUDA helpers** on the oQ page), with the same results as the Mac's own search, but not while it runs a prefill session.
+
 See `docs/experimental/prefill-accelerator.md` for the feature as a whole.
 
 ## Run with Docker

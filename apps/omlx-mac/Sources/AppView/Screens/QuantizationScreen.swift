@@ -60,6 +60,8 @@ struct QuantizationScreen: View {
                 oqLevel: $vm.oqLevel,
                 precision: $vm.precision,
                 supportsOqh: vm.selectedSupportsOqh,
+                searchHelpers: vm.searchHelpers,
+                searchHelperIds: $vm.searchHelperIds,
                 variantSuffix: vm.variantSuffix,
                 isStarting: vm.isStarting,
                 modelsLoaded: vm.modelsLoaded,
@@ -122,6 +124,12 @@ struct QuantizationScreen: View {
             AboutSection()
         }
         .task { await vm.start(client: services.client) }
+        .task(id: vm.precision) {
+            while vm.precision == .oqh, !Task.isCancelled {
+                if !vm.isStarting { await vm.loadSearchHelpers(client: services.client) }
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
         .onDisappear { vm.stop() }
         .onChange(of: vm.selectedModelPath) { _, _ in
             // Sensitivity choice is per-source-model; reset when source changes
@@ -163,10 +171,14 @@ private struct SourceModelSection: View {
     @Binding var oqLevel: Double
     @Binding var precision: OQPrecision
     let supportsOqh: Bool
+    let searchHelpers: [OQSearchHelper]
+    @Binding var searchHelperIds: [String]
     let variantSuffix: String
     let isStarting: Bool
     let modelsLoaded: Bool
     let onStart: () -> Void
+
+    @Environment(\.omlxTheme) private var theme
 
     var body: some View {
         SectionHeader(
@@ -239,6 +251,33 @@ private struct SourceModelSection: View {
                 )
             }
 
+            if precision == .oqh && !searchHelpers.isEmpty {
+                Row(label: String(localized: "quant.source.row.search_helpers.label",
+                                  defaultValue: "Search on CUDA helpers",
+                                  comment: "Row label for the checkboxes that pick paired CUDA helpers for the oQh trellis search"),
+                    sublabel: String(localized: "quant.source.row.search_helpers.sub",
+                                     defaultValue: "Shares the oQh trellis search with paired NVIDIA helpers. The result is the same; it only finishes sooner.",
+                                     comment: "Row sublabel explaining what searching on CUDA helpers does")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(searchHelpers) { helper in
+                            Toggle(isOn: searchHelperBinding(helper.nodeId)) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(searchHelperLabel(helper))
+                                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                    if !helper.available, let reason = helper.reason {
+                                        Text(reason)
+                                            .font(.omlxText(11.5))
+                                            .foregroundStyle(theme.textSecondary)
+                                    }
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            .disabled(!helper.available)
+                        }
+                    }
+                }
+            }
+
             Row(isLast: true) {
                 HStack {
                     Spacer()
@@ -265,6 +304,24 @@ private struct SourceModelSection: View {
                 }
             }
         }
+    }
+
+    private func searchHelperLabel(_ helper: OQSearchHelper) -> String {
+        guard helper.gpus > 0 else { return helper.name }
+        let gpus = String(localized: "quant.source.row.search_helpers.gpus",
+                          defaultValue: "GPUs: \(helper.gpus)",
+                          comment: "GPU count next to a CUDA helper name. Placeholder is the number of GPUs")
+        return "\(helper.name) · \(gpus)"
+    }
+
+    private func searchHelperBinding(_ nodeId: String) -> Binding<Bool> {
+        Binding(
+            get: { searchHelperIds.contains(nodeId) },
+            set: { on in
+                searchHelperIds.removeAll { $0 == nodeId }
+                if on { searchHelperIds.append(nodeId) }
+            }
+        )
     }
 
     private var modelOptions: [PopupOption<String>] {

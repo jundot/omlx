@@ -103,6 +103,7 @@ from ..model_settings import (
     oq_a8_model_supported,
     validate_kv_compression_settings,
 )
+from ..oqh import remote_search
 from ..oqh.format import is_oqh_checkpoint
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
@@ -1024,6 +1025,7 @@ class OQStartRequest(BaseModel):
     mtp_assistant_model_path: str = ""
     preserve_ngram_table: bool = False
     hadamard: bool = False
+    search_helpers: list[str] = []
 
 
 class HFUploadRequest(BaseModel):
@@ -10555,11 +10557,18 @@ async def start_oq_quantization(
             mtp_assistant_model_path=request.mtp_assistant_model_path,
             preserve_ngram_table=request.preserve_ngram_table,
             hadamard=request.hadamard,
+            search_helpers=tuple(request.search_helpers),
             trust_remote_code=trust_remote_code,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/api/oq/search-helpers")
+async def list_oq_search_helpers(is_admin: bool = Depends(require_admin)):
+    """Paired CUDA helpers and whether each can share the oQh trellis search now."""
+    return {"helpers": await asyncio.to_thread(remote_search.helpers)}
 
 
 @router.get("/api/oq/tasks")

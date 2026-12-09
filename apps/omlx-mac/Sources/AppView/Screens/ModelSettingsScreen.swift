@@ -1614,6 +1614,11 @@ private struct PrefillAcceleratorGroup: View {
         guard let device = vm.prefillHelperCandidates.first(where: { $0.nodeId == vm.prefillHelperNodeID }),
               let lending = device.lending else { return nil }
         let name = device.name
+        if device.searching == true {
+            return String(localized: "settings.acceleration.prefill_helper.waits_for_search",
+                          defaultValue: "\(name) is running an oQh search for \(lending.host ?? "another Mac"). It starts helping here when that ends.",
+                          comment: "Warning when the chosen helper runs an oQh search for another Mac and helps once it ends")
+        }
         return String(localized: "settings.acceleration.prefill_helper.takes_over",
                       defaultValue: "\(name) is helping \(lending.host ?? "another Mac") with \(lending.model ?? "another model"). Using it here stops that.",
                       comment: "Warning when the chosen helper Mac already helps another model")

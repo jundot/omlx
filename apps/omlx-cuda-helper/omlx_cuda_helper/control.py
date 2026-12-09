@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The control channel: a paired host asks, the helper answers.
 
-The connection that starts a prefill session owns it: when that connection
-ends, the GPU workers stop and their memory is free.
+The connection that starts a prefill session or opens an oQh search session
+owns it: when that connection ends, the GPU workers stop and their memory is
+free.
 """
 
 from __future__ import annotations
@@ -11,8 +12,11 @@ import logging
 import select
 import socket
 import threading
+import time
 from contextlib import suppress
 from typing import Any
+
+import numpy as np
 
 from . import CONTROL_VERSION, DATA_PROTOCOL, __version__, checkpoint, gpus, wire
 from .files import FileError, ModelStore
@@ -23,6 +27,8 @@ logger = logging.getLogger("omlx_cuda_helper.control")
 
 # One pushed chunk plus slack for its header.
 MAX_CHUNK = 32 << 20
+SEARCH_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
+_SEARCH_UNACKED_MS = 25_000
 
 
 def _closed(sock: socket.socket) -> bool:
@@ -115,8 +121,14 @@ class ControlServer:
             )
             while True:
                 meta, arrays = wire.recv(sock, max_bytes=MAX_CHUNK)
+                out: dict[str, wire.HostArray] = {}
                 try:
-                    reply = self._handle(meta, arrays, owner, store, node_id, key, sock)
+                    if meta.get("op") == "trellis_search":
+                        reply, out = self._search(meta, arrays, owner)
+                    else:
+                        reply = self._handle(
+                            meta, arrays, owner, store, node_id, key, sock
+                        )
                 # A full disk or a missing file is the helper's answer, not a
                 # lost connection: _handle reads and writes no frame.
                 except (
@@ -128,13 +140,32 @@ class ControlServer:
                     ValueError,
                 ) as error:
                     reply = {"op": "error", "error": str(error)}
-                wire.send(sock, reply)
+                    if "id" in meta:
+                        reply["id"] = meta["id"]
+                wire.send(sock, reply, out)
         except (OSError, wire.ProtocolError):
             pass
         finally:
             store.close()
             self.supervisor.stop(owner)
             sock.close()
+
+    def _search(
+        self, meta: dict[str, Any], arrays: dict[str, wire.HostArray], owner: object
+    ) -> tuple[dict[str, Any], dict[str, wire.HostArray]]:
+        code, tiles = str(meta["code"]), arrays["tiles"][0]
+        if (
+            code not in SEARCH_CODES
+            or tiles.dtype != np.float32
+            or tiles.shape[1:] != (64, 4)
+        ):
+            raise ValueError(
+                f"a search takes float32 tiles [n, 64, 4] of a code in {SEARCH_CODES}"
+            )
+        start = time.perf_counter()
+        found = self.supervisor.search(owner, code, tiles)
+        seconds = time.perf_counter() - start
+        return {"op": "ok", "id": meta["id"], "seconds": seconds}, found
 
     def _handle(
         self,
@@ -161,7 +192,7 @@ class ControlServer:
             error = "" if found else gpus.smi_error()
             if error:
                 logger.warning("no GPU is left: %s", error)
-            return {
+            reply = {
                 "op": "ok",
                 "version": __version__,
                 "data_protocol": DATA_PROTOCOL,
@@ -178,6 +209,13 @@ class ControlServer:
                 "links": gpus.links(),
                 "session": self.supervisor.status(),
             }
+            if found:
+                reply["trellis_search"] = {
+                    "v": 1,
+                    "codes": list(SEARCH_CODES),
+                    "gpus": len(found),
+                }
+            return reply
         if op == "probe":
             files = {str(k): int(v) for k, v in (meta.get("files") or {}).items()}
             return {
@@ -232,4 +270,13 @@ class ControlServer:
         if op == "stop":
             self.supervisor.stop(owner)
             return {"op": "ok"}
+        if op == "trellis_search_open":
+            name = str(self.state.hosts().get(node_id, {}).get("name") or "")
+            host = {"node_id": node_id, "name": name}
+            found = self.supervisor.open_search(owner, host)
+            if hasattr(socket, "TCP_USER_TIMEOUT"):
+                sock.setsockopt(
+                    socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, _SEARCH_UNACKED_MS
+                )
+            return {"op": "ok", "ok": True, "gpus": found}
         raise RuntimeError(f"unknown op: {op!r}")

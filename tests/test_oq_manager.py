@@ -695,7 +695,7 @@ async def test_start_rejects_output_dir_of_active_task(fp_model_dir, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_start_route_uses_model_trust_remote_code(
+async def test_start_route_passes_trust_remote_code_and_search_helpers(
     fp_model_dir, tmp_path, monkeypatch
 ):
     source = fp_model_dir / "Llama-3B"
@@ -717,11 +717,15 @@ async def test_start_route_uses_model_trust_remote_code(
     monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: settings_manager)
 
     result = await admin_routes.start_oq_quantization(
-        admin_routes.OQStartRequest(model_path=str(source), oq_level=4)
+        admin_routes.OQStartRequest(
+            model_path=str(source), oq_level=4, search_helpers=["gpu-1"]
+        )
     )
     await manager._active_tasks[result["task"]["task_id"]]
 
-    assert [call["trust_remote_code"] for call in calls] == [True]
+    assert [(c["trust_remote_code"], c["search_helpers"]) for c in calls] == [
+        (True, ("gpu-1",))
+    ]
 
 
 class TestOQManagerHfCacheDiscovery:

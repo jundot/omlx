@@ -28829,6 +28829,114 @@
         }
       }
     },
+    "quant.source.row.search_helpers.label" : {
+      "comment" : "Row label for the checkboxes that pick paired CUDA helpers for the oQh trellis search",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf CUDA-Helfern suchen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search on CUDA helpers"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricerca sugli helper CUDA"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Поиск на CUDA-помощниках"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 CUDA 辅助设备上搜索"
+          }
+        }
+      }
+    },
+    "quant.source.row.search_helpers.sub" : {
+      "comment" : "Row sublabel explaining what searching on CUDA helpers does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teilt die oQh-Trellis-Suche mit gekoppelten NVIDIA-Helfern. Das Ergebnis bleibt gleich, es ist nur früher fertig."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shares the oQh trellis search with paired NVIDIA helpers. The result is the same; it only finishes sooner."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Divide la ricerca trellis di oQh con gli helper NVIDIA abbinati. Il risultato è lo stesso; finisce solo prima."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Делит trellis-поиск oQh с сопряжёнными NVIDIA-помощниками. Результат тот же, просто готов быстрее."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "与已配对的 NVIDIA 辅助设备分担 oQh 的 trellis 搜索。结果相同，只是更快完成。"
+          }
+        }
+      }
+    },
+    "quant.source.row.search_helpers.gpus" : {
+      "comment" : "GPU count next to a CUDA helper name. Placeholder is the number of GPUs",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPUs: %lld"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPUs: %lld"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU: %lld"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU: %lld"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU：%lld"
+          }
+        }
+      }
+    },
     "quant.source.row.sensitivity.label" : {
       "comment" : "Row label for the optional sensitivity-model picker",
       "extractionState" : "manual",
@@ -37680,6 +37788,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "需要更新"
+          }
+        }
+      }
+    },
+    "settings.acceleration.prefill_helper.waits_for_search" : {
+      "comment" : "Warning when the chosen helper runs an oQh search for another Mac and helps once it ends",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ führt eine oQh-Suche für %@ aus. Sobald sie endet, hilft es hier."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ is running an oQh search for %@. It starts helping here when that ends."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ sta eseguendo una ricerca oQh per %@. Inizierà ad aiutare qui quando sarà finita."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ выполняет поиск oQh для %@. Когда он закончится, начнёт помогать здесь."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 正在为 %@ 执行 oQh 搜索。搜索结束后会开始在此协助。"
           }
         }
       }

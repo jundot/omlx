@@ -39,6 +39,7 @@ try:
     from mlx_lm.utils import _get_classes
 
     from omlx.oqh import format as oqh_format
+    from omlx.oqh import remote_search
     from omlx.oqh import targets as oqh_targets
     from omlx.oqh.writer import OqhWriter
     from omlx.patches import minimax_m3_dspark as minimax_dspark
@@ -7415,6 +7416,7 @@ def quantize_oq_streaming(
     stream_calibration: bool | None = None,
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
+    search_helpers: tuple[str, ...] = (),
 ) -> None:
     """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
 
@@ -7497,6 +7499,8 @@ def quantize_oq_streaming(
             stays the same.
             Implies the oQe calibration. It needs the original weights, so a
             source that only a proxy can calibrate is refused.
+        search_helpers: Node ids of paired CUDA helpers that share the oQh
+            trellis search with this Mac. Empty searches on this Mac only.
     """
     if oq_level not in OQ_LEVELS:
         raise ValueError(
@@ -7582,6 +7586,7 @@ def quantize_oq_streaming(
             progress_callback=progress_callback,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
+            search_helpers=search_helpers,
         )
     if (
         normalized_model_type in MLX_LM_TEXT_ONLY_MODEL_TYPES
@@ -8460,19 +8465,21 @@ def quantize_oq_streaming(
             (output / "model.safetensors").rename(output / single)
             for k in weight_map:
                 weight_map[k] = single
-        oqh_report = _write_oqh_output(
-            source,
-            output,
-            config,
-            weight_map,
-            {**quantization_config, **per_layer_config},
-            oqh_codes,
-            oqh_shapes,
-            out_shard_idx,
-            streamed=stream_imatrix,
-            trust_remote_code=trust_remote_code,
-            progress_callback=cb,
-        )
+        with remote_search.helper_search(search_helpers) as search:
+            oqh_report = _write_oqh_output(
+                source,
+                output,
+                config,
+                weight_map,
+                {**quantization_config, **per_layer_config},
+                oqh_codes,
+                oqh_shapes,
+                out_shard_idx,
+                streamed=stream_imatrix,
+                trust_remote_code=trust_remote_code,
+                progress_callback=cb,
+                search=search,
+            )
         out_shard_idx = oqh_report.pop("shards")
 
     total_shards = out_shard_idx
@@ -12768,6 +12775,7 @@ def _write_oqh_output(
     streamed: bool,
     trust_remote_code: bool,
     progress_callback,
+    search,
 ) -> dict:
     """The oQh tensors of a build, from the original weights and their input Grams.
 
@@ -12787,7 +12795,10 @@ def _write_oqh_output(
             progress_callback,
             f"oqh|{100.0 * frac:.0f}|{mins}:{secs:02d}",
             70.0 + 22.0 * frac,
-            f"oQh trellis encode {100.0 * frac:.0f}%, about {mins}:{secs:02d} left",
+            remote_search.progress_detail(
+                f"oQh trellis encode {100.0 * frac:.0f}%, about {mins}:{secs:02d} left",
+                search,
+            ),
         )
 
     writer = OqhWriter(
@@ -12797,6 +12808,7 @@ def _write_oqh_output(
         oqh_targets.scheme_for(config),
         shard_index,
         encoded,
+        search,
     )
     stats = {
         "tensors": 0,
