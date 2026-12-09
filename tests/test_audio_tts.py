@@ -1737,6 +1737,37 @@ class TestMing3Patches:
             assert got_last == want_last
             assert mx.array_equal(got, want).item()
 
+    def test_pipelined_loop_compiles_once_across_cfg(self, monkeypatch):
+        from omlx.patches.mlx_audio_ming3 import apply_ming3_patches
+
+        bm = pytest.importorskip("mlx_audio.tts.models.bailingmm.bailingmm")
+        assert apply_ming3_patches()
+        model = _tiny_ming3_model([-20.0, 20.0])
+
+        def run(sample, cfg):
+            mx.random.seed(0)
+            steps = sample(
+                model,
+                "p",
+                "t",
+                max_decode_steps=3,
+                temperature=0.5,
+                flow_steps=3,
+                cfg=cfg,
+            )
+            return mx.concatenate([latent for latent, _ in steps])
+
+        expected = [run(bm.Model.sample._omlx_original, cfg) for cfg in (2.0, 1.5)]
+        compile_ = mx.compile
+        compiled = []
+        monkeypatch.setattr(
+            mx, "compile", lambda *a, **kw: compiled.append(a) or compile_(*a, **kw)
+        )
+        actual = [run(bm.Model.sample, cfg) for cfg in (2.0, 1.5)]
+        assert len(compiled) == 2
+        for got, want in zip(actual, expected):
+            assert mx.array_equal(got, want).item()
+
     @pytest.mark.parametrize(
         "cfg, temperature", [(2.0, 0.5), (1.0, 0.5), (0.0, 0.0)]
     )
@@ -1767,6 +1798,37 @@ class TestMing3Patches:
         got = run(tiny_flow.FlowLoss.sample)
         assert got.dtype == want.dtype == mx.float32
         assert mx.array_equal(got, want).item()
+
+    def test_tiny_compiled_flow_compiles_once_across_cfg(self, monkeypatch):
+        from omlx.patches.mlx_audio_ming3 import apply_ming3_patches
+
+        tiny_flow = pytest.importorskip("mlx_audio.tts.models.lingv3_tts.flow")
+        assert apply_ming3_patches()
+        mx.random.seed(5)
+        dit = {"hidden_size": 64, "depth": 2, "num_heads": 4, "mlp_ratio": 4}
+        flow = tiny_flow.FlowLoss(latent_dim=4, hidden_size=32, config=dit)
+        flow.set_dtype(mx.bfloat16)
+        hidden = mx.random.normal((1, 1, 32)).astype(mx.bfloat16)
+        history = mx.random.normal((1, 1, 4))
+
+        def run(sample, cfg):
+            mx.random.seed(0)
+            return sample(flow, hidden, history, cfg=cfg, temperature=0.5, steps=3)
+
+        full, compile_ = mx.full, mx.compile
+        with monkeypatch.context() as m:
+            m.setattr(mx, "full", lambda shape, value, dtype=None: full(shape, value))
+            want = [
+                run(tiny_flow.FlowLoss.sample._omlx_original, c) for c in (2.0, 1.5)
+            ]
+        compiled = []
+        monkeypatch.setattr(
+            mx, "compile", lambda *a, **kw: compiled.append(a) or compile_(*a, **kw)
+        )
+        got = [run(tiny_flow.FlowLoss.sample, cfg) for cfg in (2.0, 1.5)]
+        assert len(compiled) == 1
+        for actual, expected in zip(got, want):
+            assert mx.array_equal(actual, expected).item()
 
     def test_tiny_fused_flow_tracks_eager_flow(self):
         from omlx.patches.mlx_audio_ming3 import _STATE_ATTR, apply_ming3_patches
@@ -1843,7 +1905,8 @@ class TestMing3Patches:
         want = y + dts[3] * (pred + (pred - null_pred) * 2.0)
         want = want + (0.25 * sqs[3]) * sde[3]
         shift = mx.array(0.25, dtype=mx.bfloat16)
-        got = fused.cfm_final(h, dit.final_layer, y, dts, sqs, sde, shift, 3, 2.0)
+        cfg = mx.array(2.0)
+        got = fused.cfm_final(h, dit.final_layer, y, dts, sqs, sde, shift, 3, cfg)
         assert rel(got, want) < 2e-2
 
     def test_builtin_voice_with_instructions_is_request_error(self):
