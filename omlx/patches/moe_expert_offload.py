@@ -57,6 +57,7 @@ from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..model_settings import is_qwen4_exp_model_type
 from ..scheduler import _sync_and_clear_cache
 from . import moe_offload_timeline as _timeline
+from . import moe_route_capture as _capture
 from .moe_offload_mirror import MirrorRouter, ShardCopies, require_identical_mirrors
 
 logger = logging.getLogger(__name__)
@@ -912,6 +913,8 @@ class OffloadSwitchGLU(nn.Module):
         # routers are applied to this layer's input to record what a
         # look-ahead predictor would have fetched.
         self.lookahead: tuple = ()
+        # Route capture only: this layer's own router, for its logits.
+        self.router = None
 
     def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
         c = self.cache
@@ -1116,6 +1119,9 @@ class OffloadSwitchGLU(nn.Module):
         return mx.take(out, inverse, axis=0).reshape(-1, k, d_model)
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+        if _capture.ON:
+            c = self.cache
+            _capture.record(c.layer, x, self.router(x), indices, list(c.slot_of))
         if not _timeline.ON:
             return self._dispatch(x, indices)
         start = _timeline.now()
@@ -1390,6 +1396,7 @@ def apply_moe_expert_offload(
         )
     total_bytes = resident_bytes = layers = 0
     routers = []  # (wrapper, its block's router, top_k), in layer order
+    wrapped_paths = []
     staging_sizes = {}
     staging_requested = (
         is_qwen4_exp_model_type(kind)
@@ -1438,7 +1445,9 @@ def apply_moe_expert_offload(
             ).items():
                 staging_sizes[size] = max(staging_sizes.get(size, 0), count)
         block = (getattr(parent, "gate", None), getattr(parent, "top_k", None))
+        new.router = block[0]
         routers.append((new, *block))
+        wrapped_paths.append(path)
         if isinstance(parent, nn.Module):
             setattr(parent, key, new)  # registers via Module.__setattr__
         else:
@@ -1451,6 +1460,8 @@ def apply_moe_expert_offload(
 
     if _timeline.ON:
         _link_lookahead_routers(routers)
+    if _capture.ON:
+        _capture.write_layers(wrapped_paths)
 
     if staging_sizes:
         sizes = [

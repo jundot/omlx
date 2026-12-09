@@ -4,6 +4,7 @@
 import json
 import time
 
+import numpy as np
 import pytest
 
 from omlx.patches import moe_offload_timeline as timeline
@@ -280,3 +281,68 @@ class TestDecodeNotes:
             glu = model.layers[0].experts.switch_glu
             outputs.append(glu(x, idx))
         assert mx.array_equal(*outputs).item()
+
+
+@needs_mlx
+class TestRouteCapture:
+    def test_each_call_appends_aligned_rows(self, tmp_path, monkeypatch):
+        """Every call writes its input bits, router logits, routes, residency
+        and (time, forward, tokens), so adjacent layers pair up by forward."""
+        from omlx.patches import moe_route_capture as capture
+
+        out = tmp_path / "capture"
+        out.mkdir()
+        monkeypatch.setattr(capture, "ON", True)
+        monkeypatch.setattr(capture, "DIR", out)
+        monkeypatch.setattr(capture, "_forward", -1)
+        monkeypatch.setattr(capture, "_x_dtype", None)
+        model = _wrapped(tmp_path, n_layers=2, routers=True)
+        assert json.loads((out / "layers.json").read_text())["paths"] == [
+            f"layers.{i}.experts.switch_glu" for i in range(2)
+        ]
+        blocks = [layer.experts for layer in model.layers]
+        calls = [
+            (mx.random.normal((1, 3, D)).astype(mx.bfloat16), [[[1, 2], [3, 4], [5, 6]]]),
+            (mx.random.normal((1, 1, D)).astype(mx.bfloat16), [[[1, 8]]]),
+        ]
+        for x, routes in calls:
+            for block in blocks:
+                mx.eval(block.switch_glu(x, mx.array(routes, dtype=mx.int32)))
+
+        assert (out / "x_dtype.txt").read_text().strip() == "mlx.core.bfloat16"
+        got_x = np.fromfile(out / "x_01.bin", dtype=np.uint16).reshape(-1, D)
+        want_x = np.concatenate(
+            [np.array(x.reshape(-1, D).view(mx.uint16)) for x, _ in calls]
+        )
+        assert np.array_equal(got_x, want_x)
+        got_logits = np.fromfile(out / "logits_01.f32", dtype=np.float32).reshape(-1, E)
+        want_logits = np.concatenate(
+            [np.array(blocks[1].gate(x).reshape(-1, E).astype(mx.float32)) for x, _ in calls]
+        )
+        assert np.array_equal(got_logits, want_logits)
+        routes = np.fromfile(out / "routes_01.i16", dtype=np.int16).reshape(-1, K)
+        assert routes.tolist() == [[1, 2], [3, 4], [5, 6], [1, 8]]
+        calls_1 = np.fromfile(out / "calls_01.i64", dtype=np.int64).reshape(-1, 3)
+        assert calls_1[:, 1:].tolist() == [[0, 3], [1, 1]]
+        resident = np.unpackbits(
+            np.fromfile(out / "resident_01.u8", dtype=np.uint8).reshape(-1, E // 8), axis=1
+        )
+        assert resident[0].sum() == 0
+        assert set(np.flatnonzero(resident[1])) == {1, 2, 3, 4, 5, 6}
+
+    def test_capture_leaves_the_output_unchanged(self, tmp_path, monkeypatch):
+        from omlx.patches import moe_route_capture as capture
+
+        x = mx.random.normal((1, 2, D))
+        routes = mx.array([[[1, 9], [4, 20]]], dtype=mx.int32)
+        (tmp_path / "plain").mkdir()
+        plain = _wrapped(tmp_path / "plain", routers=True).layers[0].experts.switch_glu(x, routes)
+        out = tmp_path / "capture"
+        out.mkdir()
+        monkeypatch.setattr(capture, "ON", True)
+        monkeypatch.setattr(capture, "DIR", out)
+        monkeypatch.setattr(capture, "_forward", -1)
+        monkeypatch.setattr(capture, "_x_dtype", None)
+        (tmp_path / "on").mkdir()
+        captured = _wrapped(tmp_path / "on", routers=True).layers[0].experts.switch_glu(x, routes)
+        assert mx.array_equal(plain, captured).item()
