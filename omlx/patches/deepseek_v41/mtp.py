@@ -6,6 +6,12 @@ import mlx.core as mx
 from . import decode_fused, growth
 from .head import project_logits
 
+# Logistic fits of P(accept | prior accepted) from draft log-prob (greedy / sampled).
+_DRAFT_KEEP_FIT = (0.5819, 1.1944, -0.6339)
+_DRAFT_KEEP_FIT_SAMPLED = (0.4166, 0.2465, -0.5113)
+_DRAFT_KEEP_MIN = 0.25
+_DRAFT_KEEP_MIN_SHARED = 0.45
+
 
 class AcceptanceDepthController:
     """Choose verification shapes from token acceptance, never wall-clock time.
@@ -109,6 +115,29 @@ class DSparkMixin:
             stage.attn.append_context_rows(parts, items)
         return proposal_hidden(self, mx.concatenate(anchor_ids, axis=0), by_stage, draft_length)
 
+    def dspark_draft_keep(self, logprobs, room=None, sampled=False):
+        """Leading draft count per block worth a verify row, given draft log-probs (and optional shared ``room``)."""
+        lp = mx.minimum(logprobs, -1e-6)
+        tail = mx.log1p(-mx.exp(lp))
+
+        def accepted(fit):
+            return mx.sigmoid(fit[0] + fit[1] * lp + fit[2] * tail)
+
+        flag = mx.array(sampled)
+        if flag.ndim:
+            flag = flag[..., None]
+        accept = mx.where(flag, accepted(_DRAFT_KEEP_FIT_SAMPLED), accepted(_DRAFT_KEEP_FIT))
+        survive = mx.cumprod(accept, axis=-1)
+        if room is None:
+            return (survive >= _DRAFT_KEEP_MIN).sum(axis=-1)
+        worth = survive >= _DRAFT_KEEP_MIN_SHARED
+        order = mx.argsort(-mx.where(worth, survive, 0.0).reshape(-1))
+        rank = mx.zeros(order.shape, mx.int32)
+        rank[order] = mx.arange(order.size, dtype=mx.int32)
+        kept = worth & (rank.reshape(survive.shape) < int(room))
+        # Invariant: cumprod enforces prefix-only keeps on equal survival ties.
+        return mx.cumprod(kept.astype(mx.int32), axis=-1).sum(axis=-1)
+
     def dspark_logits(self, hidden):
         """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
         return project_logits(self.mtp[-1].norm(hidden), self.head.weight)
@@ -128,6 +157,8 @@ class DSparkMixin:
         from ..mlx_lm_mtp.deepseek_v4_dspark import take_primed
 
         return take_primed(self, cache, main_token)
+
+    mtp_verify_rows_ragged = True
 
     def mtp_shared_verify_rows(self):
         """Rows one mtp_verify_rows forward holds, or 0 when requests cannot verify together
@@ -149,24 +180,33 @@ class DSparkMixin:
         requests' blocks together (mtp_verify_rows); tensor ranks do not."""
         return self._stage()[0][1]._tensor_group is None
 
-    def mtp_verify_rows_ok(self, row_caches, width):
-        """Whether mtp_verify_rows can verify these requests' blocks of `width` tokens."""
+    def mtp_verify_rows_ok(self, row_caches, widths):
+        """Whether mtp_verify_rows can verify these requests' blocks of widths[r] tokens."""
         if len(row_caches) < 2:
             return False
         merged = [type(row_caches[0][i]).merge([rc[i] for rc in row_caches]) for i in range(len(row_caches[0]))]
-        ids = mx.zeros((len(row_caches), width), mx.int32)
-        return self._batched_verify_ok(ids, merged, merged[0].make_mask(width), None, {})
+        widest = max(widths)
+        ids = mx.zeros((len(row_caches), widest), mx.int32)
+        return self._batched_verify_ok(
+            ids, merged, merged[0].make_mask(widest), None, {"verify_counts": list(widths)}
+        )
 
-    def mtp_verify_rows(self, inputs, row_caches):
-        """Verify B requests' MTP blocks (inputs: [B, R]) in one forward.
+    def mtp_verify_rows(self, blocks, row_caches):
+        """Verify B requests' MTP blocks in one forward.
 
-        row_caches holds each request's cache. Returns (logits [B, R, V], DSpark target
-        hidden [B, R, taps * dim], the requests' advanced caches): each request's cache
-        and rollback record are those of its own verify forward, so mtp_partial_rollback
-        then runs on each request alone.
+        blocks[r] holds request r's tokens (its confirmed token, then its drafts); the
+        blocks may differ in length. row_caches holds each request's cache. Returns, per
+        request, logits [1, R_r, V], the DSpark target hidden [1, R_r, taps * dim] and the
+        advanced cache: each request's cache and rollback record are those of its own
+        verify forward, so mtp_partial_rollback then runs on each request alone.
         """
+        counts = [int(block.shape[0]) for block in blocks]
+        widest = max(counts)
+        inputs = mx.stack([mx.pad(block, (0, widest - n)) for block, n in zip(blocks, counts)])
         merged = [type(row_caches[0][i]).merge([rc[i] for rc in row_caches]) for i in range(len(row_caches[0]))]
-        logits, hidden = self(inputs, cache=merged, return_hidden=True, n_confirmed=1)
+        logits, hidden = self(
+            inputs, cache=merged, return_hidden=True, n_confirmed=1, verify_counts=counts
+        )
         stashes = merged[0]._mtp_row_stashes
         merged[0]._mtp_row_stashes = None
         out = []
@@ -174,7 +214,17 @@ class DSparkMixin:
             rc = [item.extract(r) for item in merged]
             rc[0]._mtp_draft_stash = stash
             out.append(rc)
-        return logits, hidden, out
+
+        def per_request(rows):
+            if rows is None:
+                return [None] * len(counts)
+            parts, at = [], 0
+            for n in counts:
+                parts.append(rows[at : at + n].swapaxes(0, 1))
+                at += n
+            return parts
+
+        return per_request(logits), per_request(hidden), out
 
     def mtp_partial_rollback(self, cache, accepted, num_drafts):
         if not 0 <= accepted <= num_drafts:
@@ -276,8 +326,9 @@ class DSparkMixin:
         if verify and rows == 1:
             cache[0]._mtp_draft_stash = (input_ids, snapshots, before, verify_states)
         elif verify:
+            counts = kwargs.get("verify_counts") or [input_ids.shape[1]] * rows
             cache[0]._mtp_row_stashes = [
-                (input_ids[r : r + 1], snapshots[r], before[r], verify_states[r])
+                (input_ids[r : r + 1, : counts[r]], snapshots[r], before[r], verify_states[r])
                 for r in range(rows)
             ]
         if prime:
