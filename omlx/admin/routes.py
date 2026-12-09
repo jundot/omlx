@@ -7799,7 +7799,7 @@ def _build_active_models_data() -> dict:
         if callable(get_live_requests):
             try:
                 live = get_live_requests()
-                prefilling.extend(live["prefilling"])
+                prefilling = live["prefilling"]
                 generating.extend(live["generating"])
                 active_requests += len(live["prefilling"]) + len(live["generating"])
             except Exception:  # noqa: BLE001

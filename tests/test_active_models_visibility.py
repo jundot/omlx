@@ -491,7 +491,7 @@ class FakeCorelessPool:
         }
 
 
-def _build_with_pool(pool):
+def _build_with_pool(pool, tracker=None):
     with (
         patch.object(admin_routes, "_get_engine_pool", return_value=pool),
         patch("omlx.admin.routes._get_server_state", return_value=None),
@@ -499,7 +499,7 @@ def _build_with_pool(pool):
         patch.object(admin_routes, "_get_global_settings", return_value=None),
         patch(
             "omlx.prefill_progress.get_prefill_tracker",
-            return_value=EmptyPrefillTracker(),
+            return_value=tracker or EmptyPrefillTracker(),
         ),
         patch("time.monotonic", return_value=110.0),
     ):
@@ -581,7 +581,11 @@ def test_active_models_includes_engine_live_request_rows():
         def get_live_requests(self):
             return {"prefilling": [prefill_row], "generating": [generating_row]}
 
-    data = _build_with_pool(FakeLivePool(Engine()))
+    class Tracker:
+        def get_model_progress(self, model_id):
+            return [{**prefill_row, "processed": 30, "total": 80}]
+
+    data = _build_with_pool(FakeLivePool(Engine()), Tracker())
 
     model = data["models"][0]
     assert data["total_active_requests"] == 2

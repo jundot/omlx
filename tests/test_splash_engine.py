@@ -61,6 +61,7 @@ from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import InvalidRequestError, ModelLoadingError
 from omlx.model_discovery import discover_models
 from omlx.model_settings import ModelSettings
+from omlx.prefill_progress import get_prefill_tracker
 from omlx.settings import GlobalSettings
 from omlx.utils.proc_memory import list_process_group_pids
 
@@ -1587,6 +1588,7 @@ class TestStreaming:
 
         assert checked == {"prefill": True, "generating": True}
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
+        assert get_prefill_tracker().get("req-1") is None
 
         engine._client = httpx.AsyncClient(
             base_url="http://splash",
@@ -1596,6 +1598,49 @@ class TestStreaming:
             async for _ in engine.stream_chat([{"role": "user", "content": "hi"}]):
                 pass
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
+
+    @pytest.mark.parametrize(
+        "prefill_s, expected, min_last_ms",
+        [(0.0, [20, 100], 0), (0.05, [20, 60, 100], 3000)],
+    )
+    async def test_return_progress_streams_prompt_progress(
+        self, tmp_path, monkeypatch, prefill_s, expected, min_last_ms
+    ):
+        monkeypatch.setattr(srv, "_PROMPT_PROGRESS_POLL_S", 0.005)
+
+        class StreamingBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for processed, time_ms in ((60, 3000.0), (100, 3050.0)):
+                    progress = {
+                        "total": 100,
+                        "cache": 20,
+                        "processed": processed,
+                        "time_ms": time_ms,
+                    }
+                    yield f"data: {json.dumps({'choices': [], 'prompt_progress': progress})}\n\n".encode()
+                    await asyncio.sleep(prefill_s)
+                chunk = {"choices": [{"delta": {"content": "Hello"}}]}
+                yield f"data: {json.dumps(chunk)}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+
+        engine = _engine_with_transport(
+            tmp_path, lambda request: httpx.Response(200, stream=StreamingBody())
+        )
+        messages = [{"role": "user", "content": "hi"}]
+        request = ChatCompletionRequest(
+            model="model", messages=messages, stream=True, return_progress=True
+        )
+        frames = []
+        async for chunk in srv.stream_chat_completion(
+            engine, messages, request, response_id="cc-1"
+        ):
+            body = chunk.removeprefix("data: ").strip()
+            if body != "[DONE]" and "prompt_progress" in body:
+                frames.append(json.loads(body)["prompt_progress"])
+
+        assert [f["processed"] for f in frames] == expected
+        assert {(f["total"], f["cache"]) for f in frames} == {(100, 20)}
+        assert frames[-1]["time_ms"] >= min_last_ms
 
     async def test_text_completions_go_to_splash_completions(self, tmp_path):
         seen = {}

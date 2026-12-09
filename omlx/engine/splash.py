@@ -48,6 +48,7 @@ from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
+from ..prefill_progress import get_prefill_tracker
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
@@ -1365,6 +1366,7 @@ class SplashEngine(BaseEngine):
     ) -> None:
         self._path = Path(model_name)
         self._target = target
+        self._model_id = model_id
         self._repo_id = splash_repo_id(model_id)
         self._hub_dir = hub_dir
         self._options = options
@@ -1717,6 +1719,7 @@ class SplashEngine(BaseEngine):
         }
         state = _StreamState()
         request_id = request_id or uuid.uuid4().hex
+        tracker = get_prefill_tracker()
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
         self._live[request_id] = live
         self._active += 1
@@ -1734,6 +1737,18 @@ class SplashEngine(BaseEngine):
                     state.usage = chunk.get("usage") or state.usage
                     if isinstance(chunk.get("prompt_progress"), dict):
                         live.add_progress(chunk["prompt_progress"])
+                        tracker.update(
+                            request_id,
+                            live.processed_tokens - live.cached_tokens,
+                            live.prompt_tokens - live.cached_tokens,
+                            self._model_id,
+                            extra={
+                                "prompt_tokens": live.prompt_tokens,
+                                "cached_tokens": live.cached_tokens,
+                                "prefill_started_at": time.monotonic()
+                                - live.prefill_ms / 1000,
+                            },
+                        )
                     for choice in chunk.get("choices") or []:
                         piece, produced = state.add_choice(choice)
                         if not produced:
@@ -1745,12 +1760,15 @@ class SplashEngine(BaseEngine):
                             text=state.text,
                             new_text=piece,
                             finished=False,
+                            prompt_tokens=live.prompt_tokens,
+                            cached_tokens=live.cached_tokens,
                             first_token_at=state.first_token_at,
                             generated_at=now,
                         )
             yield self._final_output(state)
         finally:
             self._live.pop(request_id, None)
+            tracker.remove(request_id)
             self._active -= 1
             # Pick up the request's cache counters without waiting for the
             # next poll; one refresh in flight is enough.
