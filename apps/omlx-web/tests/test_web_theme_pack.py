@@ -10,6 +10,17 @@ from fastapi.testclient import TestClient
 from omlx_web import routes as web
 
 
+@pytest.fixture(autouse=True)
+def _restore_web_host():
+    """set_host is process-global; leave it exactly as the other tests found it."""
+    old_host = web._host
+    old_globals = dict(web.templates.env.globals)
+    yield
+    web._host = old_host
+    web.templates.env.globals.clear()
+    web.templates.env.globals.update(old_globals)
+
+
 def _host(folder: Path | None):
     async def require_admin(request):
         return True
