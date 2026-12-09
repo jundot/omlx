@@ -33,6 +33,15 @@ test('only known tokens with opaque colors reach the stylesheet', () => {
     assert.doesNotMatch(css, /dark/);
 });
 
+test('neutral hover and disabled steps follow the theme', () => {
+    const css = theme.css({
+        light: {'bg-tertiary': '#112233', 'text-tertiary': '#445566'},
+        dark: {},
+    });
+    assert.match(css, /--surface-scale-200: 17 34 51;/);
+    assert.match(css, /--text-scale-300: 68 85 102;/);
+});
+
 test('muted leaves text-neutral-400 on the tertiary channel', () => {
     assert.doesNotMatch(theme.css({light: {'text-muted': '#94a3b9'}, dark: {}}), /--text-scale-400/);
     assert.match(theme.css({light: {'text-tertiary': '#555555'}, dark: {}}), /--text-scale-400: 85 85 85;/);

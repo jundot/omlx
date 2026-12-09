@@ -33,6 +33,17 @@ Families outside Tailwind's palette:
 
 `ui.custom_theme` stores per-theme token overrides (`{"light": {"bg-primary": "#..."}, "dark": {...}}`), and `static/js/custom_theme.js` paints them before first paint. That file owns the token list and the contrast rules (`CONTRAST_RULES`, 4.5:1 for text and 3:1 for controls and accents): the Theme Settings editor disables Apply, names the failing pairs and outlines the fields to change. The server only checks that each value is `#rrggbb`.
 
+### For agents
+
+Tooling that has to theme oMLX should not reverse-engineer the editor:
+
+- state lives in `{base_path}/settings.json` under `ui.custom_theme` and `ui.theme_pack`; do not edit that file while the server runs, it saves from memory;
+- read and write with `GET`/`POST /admin/api/global-settings` and `Authorization: Bearer <api_key>`;
+- `ui_custom_theme` takes `{"light": {"<token>": "#rrggbb"}, "dark": {...}}`, omitted tokens keep stock colours;
+- `ui_theme_pack` takes a folder name under `{base_path}/themes/`, or `null`.
+
+The same contract is in a `<meta name="omlx-theme-api">` tag on every admin page and in an HTML comment at the top of the Theme Settings tab, so an agent that opens the page finds it without a round trip.
+
 ### Theme packs
 
 Tokens cover colour roles; they cannot express art direction (sky gradients, textures, glass, display type). A theme pack is the layer for that: `ui.theme_pack` names a folder under `{base_path}/themes/`, and every page links `<base_path>/themes/<name>/theme.css` before first paint.

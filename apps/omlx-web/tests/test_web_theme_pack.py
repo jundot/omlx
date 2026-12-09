@@ -78,6 +78,12 @@ def test_page_links_pack_stylesheet(pack):
     assert "/admin/theme/theme.css?v=" in response.text
 
 
+def test_page_carries_agent_contract(client):
+    response = client.get("/admin")
+    assert 'name="omlx-theme-api"' in response.text
+    assert "ui.theme_pack" in response.text
+
+
 def test_page_has_no_pack_link_without_pack():
     app = FastAPI()
     app.include_router(web.router)
