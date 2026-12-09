@@ -154,7 +154,7 @@ def group_fma(code: str, rows: int = 1) -> str:
     out = [
         f"__attribute__((always_inline)) inline void group_fma(uint pv, uint4 c, thread const uint* e, {sig}, thread float* a) {{"
     ]
-    words = _quartet_words(code)
+    words = _quartet_words(code) if rows > 1 else None
     if words is None:
         for ql in range(16):
             out.append("  " + _quad_fma(code, ql, rows, lambda t, f=ql >> 2: f"a[{t * 4 + f}]"))
