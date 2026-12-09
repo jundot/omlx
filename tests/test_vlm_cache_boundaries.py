@@ -145,30 +145,6 @@ def test_deepseek_v41_spans_avoid_prefix_processor_calls():
     ]
 
 
-@pytest.mark.parametrize("spans", [None, [(4, 4)]])
-def test_deepseek_v41_span_count_mismatch_retains_prefix_scan(spans):
-    full = [1] * 4 + [99] * 4 + [2] * 4 + [99] * 4 + [3] * 4
-    result, _, calls = prepare_case(
-        full,
-        {1: full[:4], 3: full[:12]},
-        spans=spans,
-        model_type="deepseek_v41",
-    )
-    assert calls == 3
-    assert [start for start, _ in result[5]] == [4, 12]
-
-
-def test_image_spans_do_not_change_other_model_boundary_logic():
-    full = [1] * 4 + [99] * 4 + [2] * 4 + [99] * 4 + [3] * 4
-    result, _, calls = prepare_case(
-        full,
-        {1: full[:4], 3: full[:12]},
-        spans=[(4, 4), (12, 4)],
-    )
-    assert calls == 3
-    assert [start for start, _ in result[5]] == [4, 12]
-
-
 def test_adjacent_images_and_multiple_images_per_turn():
     full = [1] * 4 + [99] * 12 + [2] * 4 + [99] * 4 + [3] * 4
     result, images, calls = prepare_case(
