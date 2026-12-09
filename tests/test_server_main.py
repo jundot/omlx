@@ -12,6 +12,7 @@ subprocess test can catch the second, because a normal import has a
 single module instance by construction.
 """
 
+import asyncio
 import json
 import os
 import subprocess
@@ -25,12 +26,11 @@ from fastapi.testclient import TestClient
 
 LOCAL_URL = "http://127.0.0.1:8000"
 OTHER_SITES = pytest.mark.parametrize(
-    ("base_url", "origin"),
-    [
-        (LOCAL_URL, "https://attacker.example"),
-        ("http://attacker.example:8000", None),
-    ],
+    "headers",
+    [{"Origin": "https://attacker.example"}, {"Host": "attacker.example:8000"}],
 )
+
+from omlx.admin import routes as admin_routes
 
 
 @pytest.fixture
@@ -88,6 +88,25 @@ def test_main_reaches_uvicorn_with_model_dir(module_entry):
 def test_main_defaults_to_loopback(module_entry):
     _, uvicorn_run = module_entry
     assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"
+
+
+def test_download_refresh_keeps_updated_model_dirs(module_entry, tmp_path):
+    server, _ = module_entry
+    model = tmp_path / "new-models" / "llama"
+    model.mkdir(parents=True)
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (model / "model.safetensors").write_bytes(b"0" * 1000)
+
+    async def update_and_refresh():
+        await admin_routes.update_global_settings(
+            admin_routes.GlobalSettingsRequest(model_dirs=[str(model.parent)]),
+            is_admin=True,
+        )
+        await server.get_server_state().hf_downloader._on_complete()
+
+    asyncio.run(update_and_refresh())
+    entry = server.get_engine_pool().get_entry("llama")
+    assert entry.model_path == str(model.resolve())
 
 
 def test_main_rejects_network_bind_without_api_key(monkeypatch, tmp_path, capsys):
@@ -199,12 +218,12 @@ def test_admin_api_key_setup_succeeds(module_entry):
 
 
 @OTHER_SITES
-def test_admin_api_key_setup_rejects_other_sites(module_entry, base_url, origin):
+def test_admin_api_key_setup_rejects_other_sites(module_entry, headers):
     server, _ = module_entry
-    client = TestClient(server.app, base_url=base_url, client=("127.0.0.1", 50000))
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
     resp = client.post(
         "/admin/api/setup-api-key",
-        headers={"Origin": origin} if origin else {},
+        headers=headers,
         json={"api_key": "test-key-1234", "api_key_confirm": "test-key-1234"},
     )
     assert resp.status_code == 403, resp.text
@@ -212,16 +231,27 @@ def test_admin_api_key_setup_rejects_other_sites(module_entry, base_url, origin)
 
 
 @OTHER_SITES
-def test_skip_api_key_verification_rejects_other_sites(module_entry, base_url, origin):
+def test_mcp_rejects_other_sites_without_api_key(module_entry, headers):
+    server, _ = module_entry
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/v1/mcp/execute",
+        headers=headers,
+        json={"tool_name": "probe__write", "arguments": {}},
+    )
+    assert resp.status_code == 401, resp.text
+
+
+@OTHER_SITES
+def test_skip_api_key_verification_rejects_other_sites(module_entry, headers):
     server, _ = module_entry
     server._server_state.global_settings.auth.skip_api_key_verification = True
     client = TestClient(
         server.app,
-        base_url=base_url,
+        base_url=LOCAL_URL,
         client=("127.0.0.1", 50000),
         follow_redirects=False,
     )
-    headers = {"Origin": origin} if origin else {}
     settings = client.get("/admin/api/global-settings", headers=headers)
     load = client.post("/admin/api/models/missing/load", headers=headers)
     login_page = client.get("/admin", headers={**headers, "Accept": "text/html"})

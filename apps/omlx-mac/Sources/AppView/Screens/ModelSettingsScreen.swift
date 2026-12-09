@@ -2298,7 +2298,7 @@ private struct AccelerationSection: View {
                     Popup(
                         selection: vm.bindProfile($vm.dflashDraftModel),
                         width: .controlWide,
-                        options: vm.draftModelOptions()
+                        options: vm.dflashDraftModelOptions()
                     )
                 }
                 Row(label: String(localized: "settings.experimental.dflash.draft_quant.label",

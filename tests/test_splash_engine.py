@@ -1299,6 +1299,31 @@ class TestRequestTranslation:
         flag = "--max-concurrent-requests"
         assert (command[command.index(flag) + 1] if flag in command else None) == sent
 
+    @pytest.mark.parametrize(
+        ("version", "size", "sent"),
+        [
+            ("1.4.0", 4 * GIB, str(4 * GIB)),
+            ("1.3.2", 4 * GIB, None),
+            ("1.4.0", 0, None),
+        ],
+    )
+    def test_serve_command_sparse_kv_memory(self, tmp_path, version, size, sent):
+        engine = _engine(tmp_path, version=version, sparse_kv_memory_bytes=size)
+
+        command = engine._serve_command(9000)
+
+        flag = "--sparse-kv-memory"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
+    @pytest.mark.parametrize(
+        ("version", "strict", "sent"),
+        [("1.7.8", True, True), ("1.7.7", True, False), ("1.7.8", False, False)],
+    )
+    def test_serve_command_strict_thinking(self, tmp_path, version, strict, sent):
+        engine = _engine(tmp_path, version=version, strict_thinking=strict)
+
+        assert ("--strict-thinking" in engine._serve_command(9000)) == sent
+
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
 
@@ -1962,11 +1987,13 @@ class TestEnginePool:
 
         global_settings.integrations.splash_max_memory_gb = 24
         global_settings.integrations.splash_ssd_cache_gb = 0
+        global_settings.integrations.splash_sparse_kv_memory_gb = 1.5
         global_settings.sampling.max_context_window_policy = 131072
         engine = pool._external_engine_for(
             entry, ModelSettings(external_engine="splash"), "vlm"
         )
         assert engine._options.max_memory_bytes == 24 * GIB
+        assert engine._options.sparse_kv_memory_bytes == int(1.5 * GIB)
         assert engine._options.cache_disk_bytes == 0
         # No explicit limit: Splash fits the context to its budget.
         assert engine._options.max_context is None
@@ -2243,6 +2270,8 @@ class TestAdminAPI:
             splash_ane_prefill=False,
             splash_activations="auto",
             splash_max_concurrent_requests=6,
+            splash_sparse_kv_memory_gb=4,
+            splash_strict_thinking=True,
         )
 
         assert "integrations" in result["runtime_applied"]
@@ -2254,12 +2283,15 @@ class TestAdminAPI:
         assert (restored.splash_ssd_cache_gb, restored.splash_ane_prefill) == (0, False)
         assert restored.splash_activations == "auto"
         assert restored.splash_max_concurrent_requests == 6
+        assert restored.splash_sparse_kv_memory_gb == 4
+        assert restored.splash_strict_thinking is True
         for fields in (
             {"splash_kv_format": "fp8"},
             {"splash_activations": "fp8"},
             {"splash_max_memory_gb": 0},
             {"splash_ssd_cache_gb": -1},
             {"splash_max_concurrent_requests": 9},
+            {"splash_sparse_kv_memory_gb": 0},
         ):
             with pytest.raises(HTTPException):
                 await _post_global(settings, **fields)

@@ -185,6 +185,27 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertFalse(values.contains("model-MTPLX-runtime"))
     }
 
+    func testDflashDraftModelOptionsListOnlyDrafters() {
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "Qwen4-35B-A3B-oQ6e-mtp"
+        vm.allModels = [
+            makeModel(id: "Qwen4-35B-A3B-oQ6e-mtp", configModelType: "qwen4_exp"),
+            makeModel(id: "RadixArk--Qwen4-35B-A3B-Dflash2", configModelType: "qwen4_exp"),
+            makeModel(id: "glimmer-assistant", configModelType: "muse_glimmer_assistant"),
+            makeModel(id: "Qwen4-35B-A3B", configModelType: "qwen4_exp"),
+            makeModel(id: "embed-dflash", configModelType: "bert", modelType: "embedding"),
+        ]
+        var renamed = makeModel(id: "my-drafter", configModelType: "qwen4_exp")
+        renamed.sourceRepoId = "z-lab/Qwen4-35B-A3B-DFlash"
+        vm.allModels.append(renamed)
+
+        XCTAssertEqual(vm.dflashDraftModelOptions().map(\.0),
+                       ["", "RadixArk--Qwen4-35B-A3B-Dflash2", "glimmer-assistant", "my-drafter"])
+
+        vm.allModels = [makeModel(id: "Qwen4-35B-A3B", configModelType: "qwen4_exp")]
+        XCTAssertEqual(vm.dflashDraftModelOptions().map(\.0), ["", "Qwen4-35B-A3B"])
+    }
+
     func testQwenAneControlsUseMeasuredDefaults() {
         let vm = ModelSettingsScreenVM()
 

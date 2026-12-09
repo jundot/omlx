@@ -400,6 +400,8 @@ def detach_drafter(language_model: Any) -> DFlashDrafter | None:
     drafter.clear()
     language_model._omlx_drafter = None
     language_model._omlx_mtp_decode_enabled = False
+    drafter.model.embed_tokens = drafter.model.lm_head = None
+    drafter.model.argmax_from_hidden = None
     return drafter
 
 

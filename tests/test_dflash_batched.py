@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -456,6 +458,25 @@ def test_causal_dflash2_grows_short_ring_and_rejoins_a_full_batch():
             assert single._cohort.pos[0, :132].tolist() == list(range(132))
         else:
             assert single._cohort.pos[0].tolist() == reference._cohort.pos[0].tolist()
+
+
+def test_detach_releases_target_while_drafter_is_still_held():
+    class Language(SimpleNamespace):
+        def speculative_argmax_from_hidden(self, hidden):
+            return mx.argmax(self.lm_head(hidden), axis=-1)
+
+    target = _tiny_target()
+    target.language_model = Language(**vars(target.language_model))
+    model = DFlash2DraftModel(_tiny_config()).bind(target)
+    drafter = dd.DFlashDrafter(model, block_size=BLOCK, source_path="tiny")
+    host = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_decode_enabled=True)
+    target_ref = weakref.ref(target.language_model)
+    del target
+
+    assert dd.detach_drafter(host) is drafter
+    gc.collect()
+
+    assert target_ref() is None
 
 
 def test_release_detaches_rows_and_new_cohort_reuses_ring():

@@ -15,7 +15,11 @@ import omlx.admin.auth as admin_auth
 import omlx.admin.routes as admin_routes
 
 
-_LOOPBACK_REQUEST = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+_LOOPBACK_REQUEST = SimpleNamespace(
+    client=SimpleNamespace(host="127.0.0.1"),
+    url=SimpleNamespace(hostname="127.0.0.1"),
+    headers={},
+)
 
 
 def _mock_global_settings(api_key=None):

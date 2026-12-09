@@ -183,7 +183,7 @@
                 base_path: '',
                 server: { host: '127.0.0.1', port: 8000, log_level: 'info', sse_keepalive_mode: 'chunk', burst_decode_mode: 'balanced', preserve_mid_system_cache: true, gpu_keep_warm_idle_window: 300, distributed_inference_enabled: false, distributed_inference_active: false, max_audio_upload_size: '100MB' },
                 tls: { enabled: false, port: 8443, cert_file: '', key_file: '' },
-                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false },
+                model: { model_dirs: [''], model_fallback: false, hide_helper_models: false, single_model_mode: false },
                 memory: { prefill_memory_guard: true, memory_guard_tier: 'balanced', memory_guard_custom_ceiling_gb: 0 },
                 scheduler: { max_concurrent_requests: 8, embedding_batch_size: 32, chunked_prefill: false, prefill_priority: 'context', concurrent_priority: 'balanced' },
                 cache: { enabled: true, ssd_cache_dir: '', ssd_cache_unavailable: false, ssd_cache_max_size: 'auto', hot_cache_max_size: '0', hot_cache_write_through: false, ane_compile_cache: false, initial_cache_blocks: 256, hot_cache_only: false, gdn_snapshot_storage: 'auto', gdn_ssd_split_enabled: true, gdn_ssd_pending_max_size: '512MB', gdn_sidecar_precision: 'fp32' },
@@ -223,8 +223,10 @@
                     splash_activations: 'bf16',
                     splash_max_memory_gb: null,
                     splash_ssd_cache_gb: null,
+                    splash_sparse_kv_memory_gb: null,
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
+                    splash_strict_thinking: false,
                     transformers_engine_enabled: false,
                     latest_transformers_enabled: false,
                 },
@@ -1512,6 +1514,7 @@
                             model_dirs: this.globalSettings.model.model_dirs.filter(d => d.trim()),
                             model_fallback: this.globalSettings.model.model_fallback,
                             hide_helper_models: this.globalSettings.model.hide_helper_models,
+                            single_model_mode: this.globalSettings.model.single_model_mode,
                             memory_prefill_memory_guard: this.globalSettings.memory.prefill_memory_guard,
                             memory_guard_tier: this.globalSettings.memory.memory_guard_tier,
                             memory_guard_custom_ceiling_gb: this.globalSettings.memory.memory_guard_custom_ceiling_gb,
@@ -4885,8 +4888,10 @@
                             splash_activations: this.globalSettings.integrations.splash_activations,
                             splash_max_memory_gb: this.globalSettings.integrations.splash_max_memory_gb,
                             splash_ssd_cache_gb: this.globalSettings.integrations.splash_ssd_cache_gb,
+                            splash_sparse_kv_memory_gb: this.globalSettings.integrations.splash_sparse_kv_memory_gb,
                             splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
                             splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
+                            splash_strict_thinking: this.globalSettings.integrations.splash_strict_thinking,
                         }),
                     });
                     if (!response.ok) {
@@ -8777,8 +8782,14 @@
                 return model?.model_type || '';
             },
 
+            oqSelectedModelHasNgramTable() {
+                const type = (this.oqSelectedModelType() || '')
+                    .toLowerCase().replace(/-/g, '_').replace(/_text$/, '');
+                return type === 'deepseek_v41' || type === 'qwen4_exp' || type === 'qwen4_moe';
+            },
+
             oqPreservesNgram() {
-                return this.oqSelectedModelType() === 'deepseek_v41' && this.oqPreserveNgram;
+                return this.oqSelectedModelHasNgramTable() && this.oqPreserveNgram;
             },
 
             oqAvailableLevels() {

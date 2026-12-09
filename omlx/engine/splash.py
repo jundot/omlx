@@ -159,6 +159,8 @@ PLE_ROW_CACHE_BYTES = 237 * 1024 * 1024
 _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
+SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
+STRICT_THINKING_VERSION = (1, 7, 8)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -352,6 +354,14 @@ class SplashBinary:
     @property
     def accepts_max_concurrent_requests(self) -> bool:
         return self.version_tuple >= MAX_CONCURRENT_REQUESTS_VERSION
+
+    @property
+    def accepts_sparse_kv_memory(self) -> bool:
+        return self.version_tuple >= SPARSE_KV_MEMORY_VERSION
+
+    @property
+    def accepts_strict_thinking(self) -> bool:
+        return self.version_tuple >= STRICT_THINKING_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -1328,6 +1338,8 @@ class SplashOptions:
     cache_disk_bytes: int = 0
     cache_dir: Path | None = None
     max_concurrent_requests: int | None = None
+    sparse_kv_memory_bytes: int = 0
+    strict_thinking: bool = False
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1492,6 +1504,8 @@ class SplashEngine(BaseEngine):
             command += ["--max-memory", str(options.max_memory_bytes)]
         if not options.ane_prefill:
             command.append("--disable-ane")
+        if options.strict_thinking and self._target.binary.accepts_strict_thinking:
+            command.append("--strict-thinking")
         if (
             options.max_concurrent_requests
             and self._target.binary.accepts_max_concurrent_requests
@@ -1500,6 +1514,11 @@ class SplashEngine(BaseEngine):
                 "--max-concurrent-requests",
                 str(options.max_concurrent_requests),
             ]
+        if (
+            options.sparse_kv_memory_bytes > 0
+            and self._target.binary.accepts_sparse_kv_memory
+        ):
+            command += ["--sparse-kv-memory", str(options.sparse_kv_memory_bytes)]
         if options.cache_disk_bytes > 0 and options.cache_dir is not None:
             command += [
                 "--max-cache-disk",

@@ -479,6 +479,8 @@ class EnginePool:
         self._settings_manager: object | None = None  # Set by server
         self._cluster_registry: ClusterRegistry | None = None  # Set by server
         self._suppress_ttl: bool = False  # Suppress TTL during benchmarks
+        self.single_model_mode = False
+        self._latest_model_id = ""
         # Requests whose prefill already got a pooled-buffer reclaim pass.
         # Prefill continuously refills MLX's buffer cache, so the reclaim
         # rung can "succeed" marginally on every pass of a long prompt while
@@ -1620,28 +1622,27 @@ class EnginePool:
                     executor.submit(_set_decode_cap, scheduler, value)
 
     def discover_models(
-        self, model_dirs: str | list[str], pinned_models: list[str] | None = None
+        self,
+        model_dirs: str | list[str] | None = None,
+        pinned_models: list[str] | None = None,
     ) -> None:
         """
         Discover models in the specified directory or directories.
 
         Args:
-            model_dirs: Path or list of paths to directories containing model subdirectories
+            model_dirs: Model directories to scan. Omit to rescan the current roots.
             pinned_models: List of model IDs to pin (never evict)
         """
-        from pathlib import Path
-
         from .model_discovery import discover_models_from_dirs
 
         if isinstance(model_dirs, str):
-            dirs = [Path(model_dirs)]
-        else:
-            dirs = [Path(d) for d in model_dirs]
-        self._model_dirs = dirs
+            self._model_dirs = [Path(model_dirs)]
+        elif model_dirs is not None:
+            self._model_dirs = [Path(d) for d in model_dirs]
 
         gguf_root = _gguf_model_root()
         adapters: dict[str, str] = {}
-        discovered = discover_models_from_dirs(dirs, gguf_root, adapters)
+        discovered = discover_models_from_dirs(self._model_dirs, gguf_root, adapters)
         self._lora_adapters = adapters
 
         pinned_set = set(pinned_models or [])
@@ -2120,7 +2121,6 @@ class EnginePool:
                     # return the caller's original value.
                     pass
 
-        all_settings = None
         if settings_manager is not None:
             # Exposed profiles resolve to the physical model they overlay
             # (handles provider prefixes internally).
@@ -2130,10 +2130,9 @@ class EnginePool:
                 )
                 if profile_source is not None:
                     return profile_source
-            all_settings = settings_manager.get_all_settings()
-            for mid, ms in all_settings.items():
-                if ms.model_alias and ms.model_alias == model_id_or_alias:
-                    return mid
+            alias_target = settings_manager.get_model_id_for_alias(model_id_or_alias)
+            if alias_target is not None:
+                return alias_target
 
         # Claude Desktop tier aliases are derived at runtime and resolve only
         # after exact directory matches and custom aliases.
@@ -2150,10 +2149,10 @@ class EnginePool:
             ci_match = self._case_insensitive_entry_match(stripped)
             if ci_match is not None:
                 return ci_match
-            if all_settings is not None:
-                for mid, ms in all_settings.items():
-                    if ms.model_alias and ms.model_alias == stripped:
-                        return mid
+            if settings_manager is not None:
+                alias_target = settings_manager.get_model_id_for_alias(stripped)
+                if alias_target is not None:
+                    return alias_target
             if claude_tier_aliases:
                 tier_target = claude_tier_aliases.get(stripped)
                 if tier_target is not None:
@@ -2552,6 +2551,10 @@ class EnginePool:
                 cache_disk_bytes=cache_disk_bytes,
                 cache_dir=cache_dir,
                 max_concurrent_requests=integrations.splash_max_concurrent_requests,
+                sparse_kv_memory_bytes=int(
+                    (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
+                ),
+                strict_thinking=integrations.splash_strict_thinking,
             ),
         )
 
@@ -3079,6 +3082,10 @@ class EnginePool:
                 base_size=admission_size,
             )
             admission_kind = "local shard" if deployment is not None else "model"
+            if self.single_model_mode and await self._unload_idle_models_except(
+                model_id
+            ):
+                unloaded_for_admission = True
 
             ceiling = self._current_ceiling()
             best_effort = False
@@ -3241,6 +3248,7 @@ class EnginePool:
                 force_lm=force_lm,
                 runtime_settings=runtime_load_settings,
             )
+            self._latest_model_id = model_id
 
             loaded = self._entries[model_id]
             if ngram_admission_override and expected_signature is not None:
@@ -3361,7 +3369,7 @@ class EnginePool:
         finally:
             await self.release_engine(model_id)
 
-    def _find_lru_victim(self) -> str | None:
+    def _find_lru_victim(self, exclude_model_id: str = "") -> str | None:
         """
         Find the least recently used non-pinned loaded model.
 
@@ -3373,7 +3381,7 @@ class EnginePool:
         """
         candidates = []
         for mid, e in self._entries.items():
-            if e.engine is None or e.is_pinned:
+            if mid == exclude_model_id or e.engine is None or e.is_pinned:
                 continue
             if e.in_use > 0:
                 continue
@@ -3385,6 +3393,14 @@ class EnginePool:
             return None
         candidates.sort()  # Sort by last_access (oldest first)
         return candidates[0][1]
+
+    async def _unload_idle_models_except(self, model_id: str) -> list[str]:
+        unloaded = []
+        while (victim := self._find_lru_victim(exclude_model_id=model_id)) is not None:
+            logger.info(f"Single model mode: unloading '{victim}' for '{model_id}'")
+            await self._unload_engine(victim)
+            unloaded.append(victim)
+        return unloaded
 
     @staticmethod
     def _resolve_scheduler_from_engine(engine: object) -> object | None:
@@ -5166,5 +5182,13 @@ class EnginePool:
                 )
                 await self._unload_engine(model_id)
                 expired.append(model_id)
+
+            latest = self._entries.get(self._latest_model_id)
+            if (
+                self.single_model_mode
+                and latest is not None
+                and latest.engine is not None
+            ):
+                expired += await self._unload_idle_models_except(latest.model_id)
 
         return expired

@@ -44,7 +44,7 @@ qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qwen4_model = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
 
 
-def _tiny_config():
+def _tiny_config(sparse_layer_type="full_attention"):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models import qwen4_exp
 
@@ -69,7 +69,7 @@ def _tiny_config():
         hc_count=2,
         hc_lowrank=8,
         head_dim=8,
-        layer_types=["linear_attention", "full_attention"],
+        layer_types=["linear_attention", sparse_layer_type],
         ple_layer_ids=[1],
         ple_embed_dim=32,
         ple_conv_kernel_size=3,
@@ -246,8 +246,9 @@ def test_media_markers_expand_in_token_space():
     assert spliced == [50, *image_block, 51, *video_blocks, 52]
 
 
-def test_qwen4_exp_config_normalizes_reference_layer_type():
-    config = _tiny_config()
+@pytest.mark.parametrize("sparse_layer_type", ["full_attention", "indexed_attention"])
+def test_qwen4_exp_config_normalizes_reference_layer_type(sparse_layer_type):
+    config = _tiny_config(sparse_layer_type)
     assert config.text_config.layer_types == [
         "linear_attention",
         "qwen_sparse_attention",

@@ -110,13 +110,15 @@ KL divergence from the original on general text (FLORES). Lower is better. Same 
 | Precision | oQ, oQe (default) or oQh. oQh runs only in oMLX |
 | Text Only | Drops the vision encoder |
 | Preserve MTP weights | Keeps MTP heads for Lightning MTP. On by default when the model has them. Adds `-mtp` |
-| Keep original Engram tables | DeepSeek V4.1 only. Keeps Engram tables in FP8. Adds `-ngram` |
+| Keep original Engram tables | DeepSeek V4.1 and Qwen4 (qwen4_exp/qwen4_moe). Keeps the Engram tables, or the Qwen4 n-gram PLE table, at original precision. Adds `-ngram` |
 | Combine other model's MTP head | Adds an MTP head from another checkpoint of the same model |
 | Non-quant weight dtype | bfloat16 (default) or float16. float16 adds `-fp16` |
 | Sensitivity Model | Measures on a quantized copy. Uses about 4x less memory |
 | Reuse imatrix cache, Imatrix cache path | Where the imatrix is saved and reused |
 | Calibration samples, Sequence length | How much text oQe uses |
 | Strict imatrix coverage | Stops if a tensor has no imatrix entry |
+
+Qwen3.8-Flash-Next text-only exports use the mlx-vlm engine to serve text requests. The exported model advertises text input only.
 
 ## Memory and disk
 

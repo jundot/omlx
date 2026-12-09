@@ -1223,6 +1223,14 @@ class ModelSettingsManager:
                 for model_id, settings in self._settings.items()
             }
 
+    def get_model_id_for_alias(self, alias: str) -> Optional[str]:
+        """Return the model ID whose ``model_alias`` is ``alias``, if any."""
+        with self._lock:
+            for model_id, settings in self._settings.items():
+                if settings.model_alias and settings.model_alias == alias:
+                    return model_id
+            return None
+
     # ==================== Profiles ====================
 
     def _load_profiles(self) -> None:

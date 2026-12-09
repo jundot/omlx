@@ -216,20 +216,21 @@ class _Ming3State:
             self._agg = mx.compile(agg_fn, inputs=agg.state)
         return self._agg(latent)
 
-    def cfm(self, cfg: float, steps: int, dtype):
-        """Compiled ``cfm(z, hist, noise, sde, shift)``.
+    def cfm(self, steps: int, dtype):
+        """Compiled ``cfm(z, hist, noise, sde, shift, cfg)``.
 
-        ``shift`` is sigma * sqrt(temperature) in the solver dtype. It is an
-        input so that per-request temperatures reuse one compiled graph.
+        ``shift`` is sigma * sqrt(temperature) in the solver dtype and ``cfg``
+        the float32 guidance scale. They are inputs so that per-request
+        temperatures and guidance scales reuse one compiled graph.
         """
-        key = (float(cfg), int(steps), dtype)
+        key = (int(steps), dtype)
         fn = self._cfm.get(key)
         if fn is None:
             fn = self._build_cfm(*key)
             self._cfm[key] = fn
         return fn
 
-    def _build_cfm(self, cfg, steps, dtype):
+    def _build_cfm(self, steps, dtype):
         dit = self.model.flowloss.cfm.model
         rope = self.dit_rope
 
@@ -246,9 +247,9 @@ class _Ming3State:
         mx.eval(t_emb, dts, sqs)
 
         if self.fused_cfm and dtype == mx.bfloat16 and steps > 0:
-            return self._build_fused_cfm(dit, t_emb, dts, sqs, cfg, steps)
+            return self._build_fused_cfm(dit, t_emb, dts, sqs, steps)
 
-        def cfm_fn(z, hist, noise, sde, shift):
+        def cfm_fn(z, hist, noise, sde, shift, cfg):
             c_embed = dit.c_embedder(
                 mx.concatenate([z, mx.zeros_like(z)], axis=0), train=False
             )
@@ -267,20 +268,20 @@ class _Ming3State:
                 )
                 out = dit.final_layer(h)[:, -1:, :]
                 pred, null_pred = mx.split(out, 2, axis=0)
-                f0 = (pred + (pred - null_pred) * cfg).astype(dtype)
+                f0 = (pred + (pred - null_pred) * cfg.astype(pred.dtype)).astype(dtype)
                 y = y + dts[i] * f0
                 y = y + shift * sqs[i] * sde[i]
             return y
 
         return mx.compile(cfm_fn, inputs=dit.state)
 
-    def _build_fused_cfm(self, dit, t_emb, dts, sqs, cfg, steps):
+    def _build_fused_cfm(self, dit, t_emb, dts, sqs, steps):
         rope = self.dit_rope
         dtt = mx.stack(dts)
         sq = mx.stack(sqs)
         mx.eval(dtt, sq)
 
-        def cfm_fn(z, hist, noise, sde, shift):
+        def cfm_fn(z, hist, noise, sde, shift, cfg):
             c_embed = dit.c_embedder(
                 mx.concatenate([z, mx.zeros_like(z)], axis=0), train=False
             )
@@ -315,20 +316,22 @@ class _TinyFlowState:
         self._fns: dict[tuple, Any] = {}
 
     def sampler(self, cfg: float, steps: int, dtype):
-        """Compiled ``fn(hidden, history, state, noises, shift)``.
+        """Compiled ``fn(hidden, history, state, noises, shift, cfg)``.
 
-        ``shift`` is sigma * sqrt(temperature) in float32 and ``noises`` are
-        the per-step SDE draws, drawn in the eager loop's order. Seeded calls
-        match the eager loop except on the fused bf16 path.
+        ``shift`` is sigma * sqrt(temperature) and ``cfg`` the guidance scale,
+        both float32, and ``noises`` are the per-step SDE draws, drawn in the
+        eager loop's order. Seeded calls match the eager loop except on the
+        fused bf16 path.
         """
-        key = (float(cfg), int(steps), dtype)
+        branch = "cond" if cfg == 1 else "null" if cfg < 1e-5 else "both"
+        key = (branch, int(steps), dtype)
         fn = self._fns.get(key)
         if fn is None:
             fn = self._build(*key)
             self._fns[key] = fn
         return fn
 
-    def _build(self, cfg, steps, dtype):
+    def _build(self, branch, steps, dtype):
         dit = self.dit
         rope = self.rope
         # The lingv3_tts FlowLoss.sample schedule, in float32.
@@ -341,16 +344,14 @@ class _TinyFlowState:
         dts = [times[i + 1] - times[i] for i in range(steps)]
         sqs = [mx.sqrt(mx.abs(dt)) for dt in dts]
         mx.eval(t_emb, dts, sqs)
-        # A cfg of 1 runs only the conditional branch, and a cfg near 0 only
-        # the null one.
-        two_branches = not (cfg == 1 or cfg < 1e-5)
+        two_branches = branch == "both"
         use_fused = self.fused and two_branches and dtype == mx.bfloat16
         if use_fused:
             # EMBED reads one timestep row per CFG half.
             t_emb = [mx.concatenate([te, te], axis=0) for te in t_emb]
             mx.eval(t_emb)
 
-        def fn(hidden, history, state, noises, shift):
+        def fn(hidden, history, state, noises, shift, cfg):
             cond = hidden.astype(dtype)
             past = history.astype(dtype)
             if two_branches:
@@ -362,7 +363,7 @@ class _TinyFlowState:
                 )
             else:
                 c_embed = dit.c_embedder(
-                    cond if cfg == 1 else mx.zeros_like(cond), train=False
+                    cond if branch == "cond" else mx.zeros_like(cond), train=False
                 )
                 x_history = dit.x_embedder(past)
             for i in range(steps):
@@ -381,7 +382,8 @@ class _TinyFlowState:
                 out = dit.final_layer(rows)[:, -1:, :]
                 if two_branches:
                     prediction, unconditional = mx.split(out, 2, axis=0)
-                    prediction = prediction + (prediction - unconditional) * cfg
+                    guidance = cfg.astype(prediction.dtype)
+                    prediction = prediction + (prediction - unconditional) * guidance
                 else:
                     prediction = out
                 state = state + dts[i] * prediction.astype(mx.float32)
@@ -422,7 +424,7 @@ def _tiny_flow_sample(
     dtype = self.cfm.model.x_embedder.weight.dtype
     fn = flow_state.sampler(cfg, steps, dtype)
     shift = mx.array(sigma * math.sqrt(temperature), dtype=mx.float32)
-    return fn(hidden, history, state, noises, shift)
+    return fn(hidden, history, state, noises, shift, mx.array(cfg, dtype=mx.float32))
 
 
 def _semantic_length(text: str) -> int:
@@ -659,15 +661,16 @@ def _pipelined_sample(
                 [latent_history[:, :start, :], prompt_latent], axis=1
             )
 
-    cfm = state.cfm(cfg, flow_steps, z.dtype)
+    cfm = state.cfm(flow_steps, z.dtype)
     # Solver.integrate computes sigma * temperature**0.5 as a Python float.
     shift = mx.array(sigma * (temperature**0.5), dtype=z.dtype)
+    guidance = mx.array(cfg, dtype=mx.float32)
     channels = self.flowloss.z_channels
     for step in range(max_decode_steps):
         # Same draws, shapes and order as FlowLoss.sample in Ming-3.0 mode.
         noise = mx.random.normal((z.shape[0], self.patch_size, channels), dtype=z.dtype)
         sde_noise = mx.random.normal((flow_steps, *noise.shape), dtype=z.dtype)
-        latent = cfm(z, latent_history, noise, sde_noise, shift)
+        latent = cfm(z, latent_history, noise, sde_noise, shift, guidance)
         last_step = step + 1 == max_decode_steps
         if not last_step:
             z_next = self._forward_llm_hidden(

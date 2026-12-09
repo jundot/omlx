@@ -104,6 +104,7 @@ enum SettingsSearch {
             ("performance.memory.guard_tier", "RAM safe balanced aggressive custom"),
             ("performance.memory.custom_ceiling", "RAM limit GB"),
             ("performance.memory.idle_timeout", "unload TTL eviction seconds"),
+            ("performance.memory.single_model_mode", "unload swap switch one model at a time"),
             ("performance.memory.model_fallback", "default model missing"),
         ])
         add(.performance, ["performance.section.cache"], [
@@ -190,6 +191,7 @@ enum SettingsSearch {
             ("integrations.splash.max_memory", "RAM GB cap"),
             ("integrations.splash.ssd_cache", "disk storage size"),
             ("integrations.splash.ane_prefill", "ANE prompt processing"),
+            ("integrations.splash.strict_thinking", "strict thinking reasoning end of sequence"),
         ])
         add(.integrations, ["integrations.websearch.section_label"], [
             ("integrations.websearch.provider", "internet DDGS DuckDuckGo Brave SearXNG"),

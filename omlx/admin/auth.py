@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse
@@ -260,20 +261,21 @@ class KeyLockout(HTTPException):
         )
 
 
+def _server_host(conn: HTTPConnection) -> str | None:
+    return (getattr(conn, "scope", {}).get("server") or (None,))[0]
+
+
 def _client_key(conn: HTTPConnection) -> str | None:
     """Return the failure-budget key for a client, or None for this machine."""
     host = getattr(getattr(conn, "client", None), "host", None)
     if not isinstance(host, str):
         return "unknown"
-    # A peer with the local socket address is this machine on a LAN-IP bind.
-    server = getattr(conn, "scope", {}).get("server") or (None,)
-    if is_loopback_bind_host(host) or host == server[0]:
-        return None
+    if is_loopback_bind_host(host) or host == _server_host(conn):
+        return None if is_local_origin(conn) else "cross-site"
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
         return host
-    # Count an IPv4 client the same on IPv4 and dual-stack sockets.
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
@@ -282,7 +284,8 @@ def check_api_key(conn: HTTPConnection, verify: Callable[[], bool]) -> bool:
 
     Every endpoint that accepts an API key calls this, so all of them share
     one budget per client. A locked-out client gets KeyLockout before the
-    key is compared. Clients on this machine are not limited.
+    key is compared. Clients on this machine are not limited, but pages from
+    other sites share one budget.
     """
     client = _client_key(conn)
     if client is None:
@@ -297,7 +300,6 @@ def check_api_key(conn: HTTPConnection, verify: Callable[[], bool]) -> bool:
             return True
         if state is None:
             if len(_key_failures) >= _MAX_TRACKED_CLIENTS:
-                # Drop active lockouts only when no other entry is left.
                 oldest = next(
                     (k for k, v in _key_failures.items() if v.locked_until <= now),
                     next(iter(_key_failures)),
@@ -384,12 +386,12 @@ def _bearer_token(request: Request) -> Optional[str]:
 
 
 def is_local_origin(conn: HTTPConnection) -> bool:
-    """Return whether a request names a loopback host and no other site sent it."""
+    """Return whether a request names this server and no other site sent it."""
     url = conn.url
-    if not is_loopback_bind_host(url.hostname):
+    if not is_loopback_bind_host(url.hostname) and url.hostname != _server_host(conn):
         return False
     origin = conn.headers.get("origin")
-    return origin is None or origin == f"{url.scheme}://{url.netloc}"
+    return origin is None or urlsplit(origin).netloc == url.netloc
 
 
 async def require_admin(request: Request) -> bool:
