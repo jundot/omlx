@@ -81,7 +81,14 @@ step mlx-lm runs ahead of that yield, rather than measuring pure prefill:
 
 Decode is untouched by the change (it takes the no-sync fast path).
 
-A miss evicts the resident expert with the lowest decayed routing count: each routed occurrence adds 1, and every count is multiplied by 0.7 every 4 calls. On replayed Qwen3.8-Flash-Next routing traces this misses 5-7% less often than LRU at 10-25% residency. Reading layer L+1's predicted experts ahead during layer L (its router applied to layer L's input) was measured as well and is not used: the prediction covered 59% of the misses at 10% residency, but the wrong predictions competed with the demand reads for the SSD and decode was 2-15% slower.
+A miss evicts from a logical two-tier partition of the existing contiguous slot tensor: a protected hot tier and a cold streaming window (`max(floor, min(2 * floor, capacity // 2), capacity // 4)` slots). Eviction prefers the cold window using a fast recency score (`+1` per decode route, `x 0.7` every 4 calls), while promotion into the hot tier combines fast recency with a slow Zipfian popularity score (`+1` per decode route, `x 0.85` every 64 calls, `score + 0.25 * score_slow`) with 5% hysteresis. Over-capacity prefill scores experts with normalized per-call routing histograms (`np.bincount`) instead of flat `+1` counts, orders non-resident experts coldest-first so hot experts finish resident at decode start, and streams non-resident cold experts through the cold window on warm caches so prefill scans do not evict the hot tier. Reading layer L+1's predicted experts ahead during layer L (its router applied to layer L's input) was measured as well and is not used: the prediction covered 59% of the misses at 10% residency, but the wrong predictions competed with the demand reads for the SSD and decode was 2-15% slower.
+
+Measured on `mlx-community/Qwen4-35B-A3B-oQ3e-mtp` (40 MoE layers, 256 experts, top-8, PLE on SSD) on an M5 32 GB MacBook Pro over a 4-turn coding session (4,016 prompt tokens across 4 turns, 128 greedy decode tokens per turn, `F_NOCACHE` cold NVMe reads, interleaved ABBA runs):
+
+| residency | decode tok/s (before -> after) | decode hit rate | decode misses | decode NVMe MB/tok | total prefill TTFT |
+|---|---:|---:|---:|---:|---:|
+| 50% (128/256) | 15.90 -> 17.55 (+10.4%) | 92.39% -> 95.43% | 12,375 -> 7,436 (-39.9%) | 33.53 -> 20.15 (-39.9%) | 15.00 s -> 14.39 s (-4.0%) |
+| 35% (90/256) | 14.54 -> 15.76 (+8.4%) | 87.53% -> 89.37% | 20,274 -> 17,278 (-14.8%) | 54.93 -> 46.81 (-14.8%) | 16.75 s -> 17.13 s (+2.3%) |
 
 A call's misses are read in parallel with `os.pread` on a shared thread pool. `ensure()` protects every expert the call routes to, so a miss never evicts one of them, then schedules the missing experts before the serial install loop. Slot writes, eviction state, and hit/miss counters stay on the calling thread. In an over-capacity prefill, the reads of the next expert-major chunk's first misses start before the current chunk is evaluated; their slot writes still wait for it.
 

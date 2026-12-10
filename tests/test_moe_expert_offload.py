@@ -697,6 +697,9 @@ def _assert_slot_state(cache, glu):
         used.get(s, -1) for s in range(cache.capacity)
     ]
     assert cache.map.tolist() == [cache.slot_of.get(e, -1) for e in range(E)]
+    assert cache.hot_cap + cache.win_cap == cache.capacity
+    assert cache._hot_count == int(cache.slot_hot.sum()) <= cache.hot_cap
+    assert not cache.slot_hot[cache.slot_expert < 0].any()
     for proj in ("gate_proj", "up_proj", "down_proj"):
         lin = getattr(glu, proj)
         for slots, field in zip(cache.resident[proj], ("weight", "scales", "biases")):
@@ -1688,3 +1691,257 @@ def test_staging_lease_outlives_lazy_graph(tmp_path):
         mx.synchronize()
         gc.collect()
         assert staging.pool.stats()["busy"] == 0
+
+
+class TestZipfianTwoTierCache:
+    """Two-tier hot/cold slot partitioning and frequency-weighted prefill."""
+
+    def test_prefill_weights_route_frequency_and_keeps_hot_experts(self, tmp_path):
+        glu = _make_glu(seed=51)
+        switch = _offloaded_switch(tmp_path, glu, 0.5)
+        cache = switch.cache
+        assert (cache.capacity, cache.hot_cap, cache.win_cap) == (16, 8, 8)
+        # Low-id experts 0..15 are hot (20 routes each); high-id 16..31 are
+        # cold (1 route each).
+        hot_routes = [e for e in range(16) for _ in range(20)]
+        cold_routes = list(range(16, 32))
+        flat = hot_routes + cold_routes
+        indices = mx.array(flat, dtype=mx.int32).reshape(1, len(flat) // K, K)
+        x = mx.random.normal((1, indices.shape[1], D))
+        ref_pf = glu(x, indices)
+        got_pf = switch(x, indices)
+        mx.eval(ref_pf, got_pf)
+        assert mx.allclose(got_pf, ref_pf, rtol=1e-4, atol=1e-5).item()
+        assert cache.score_slow[0] > cache.score_slow[16] * 5.0
+        assert set(cache.slot_of) == set(range(16))
+        _assert_slot_state(cache, glu)
+
+        # Decode on hot experts hits with zero misses and stays bit-exact.
+        misses_before = cache.misses
+        xd = mx.random.normal((1, 1, D))
+        for e in range(0, 16, K):
+            idx_d = mx.array([[[e, e + 1]]], dtype=mx.int32)
+            ref_d, got_d = glu(xd, idx_d), switch(xd, idx_d)
+            mx.eval(ref_d, got_d)
+            assert bool(mx.array_equal(ref_d, got_d))
+        assert cache.misses == misses_before
+
+    def test_warm_prefill_streams_cold_experts_without_evicting_hot_tier(
+        self, tmp_path
+    ):
+        glu = _make_glu(seed=52)
+        switch = _offloaded_switch(tmp_path, glu, 0.5)
+        cache = switch.cache
+        # Build a warm cache: 0..7 strongly hot, 8..15 moderately hot,
+        # 16..31 cold.
+        flat = (
+            [e for e in range(8) for _ in range(30)]
+            + [e for e in range(8, 16) for _ in range(10)]
+            + list(range(16, 32))
+        )
+        indices = mx.array(flat, dtype=mx.int32).reshape(1, len(flat) // K, K)
+        x = mx.random.normal((1, indices.shape[1], D))
+        first = switch(x, indices)
+        mx.eval(first)
+        assert set(range(8)) <= set(cache.slot_of)
+
+        # Second over-capacity prefill touches all 32 experts: cold experts stream
+        # through win_cap with zero extra reads and without evicting 0..7.
+        misses_before = cache.misses
+        ref = glu(x, indices)
+        second = switch(x, indices)
+        mx.eval(ref, second)
+        assert mx.allclose(second, ref, rtol=1e-4, atol=1e-5).item()
+        assert cache.misses - misses_before == E - cache.capacity
+        assert set(range(8)) <= set(cache.slot_of)
+        _assert_slot_state(cache, glu)
+
+        misses_decode = cache.misses
+        xd = mx.random.normal((1, 1, D))
+        for e in range(0, 8, K):
+            idx_d = mx.array([[[e, e + 1]]], dtype=mx.int32)
+            ref_d, got_d = glu(xd, idx_d), switch(xd, idx_d)
+            mx.eval(ref_d, got_d)
+            assert bool(mx.array_equal(ref_d, got_d))
+        assert cache.misses == misses_decode
+
+    def test_decode_scan_resistance_and_topic_shift_promotion(self, tmp_path):
+        glu = _make_glu(seed=53)
+        switch = _offloaded_switch(tmp_path, glu, 0.5)
+        cache = switch.cache
+        # Pin 0..7 in the hot tier and fill 8..15 in the cold window.
+        for _ in range(12):
+            cache.ensure(mx.arange(8, dtype=mx.int32))
+        cache.ensure(mx.arange(8, 16, dtype=mx.int32))
+        hot_pinned = {
+            int(cache.slot_expert[s]) for s in np.flatnonzero(cache.slot_hot)
+        }
+        assert hot_pinned == set(range(8))
+
+        # Stream 16 distinct cold one-hit wonders; none may evict 0..7.
+        for e in range(16, 32):
+            cache.ensure(mx.array([e], dtype=mx.int32))
+        assert set(range(8)) <= set(cache.slot_of)
+        _assert_slot_state(cache, glu)
+
+        # Topic shift: repeatedly route expert 28 until it promotes to the hot tier.
+        for _ in range(20):
+            cache.ensure(mx.array([28], dtype=mx.int32))
+        assert 28 in cache.slot_of
+        assert bool(cache.slot_hot[cache.slot_of[28]])
+        _assert_slot_state(cache, glu)
+
+    @pytest.mark.parametrize(
+        "n_experts,fraction,want_cap,want_hot",
+        [
+            (32, 1.0, 32, 0),
+            (32, 0.25, 8, 0),
+            (10, 0.5, 8, 0),
+            (10, 0.9, 9, 1),
+            (128, 0.5, 64, 48),
+        ],
+    )
+    def test_two_tier_edge_capacities_bit_exact(
+        self, tmp_path, n_experts, fraction, want_cap, want_hot
+    ):
+        glu = _make_glu(seed=54, e=n_experts)
+        switch = _offloaded_switch(tmp_path, glu, fraction)
+        cache = switch.cache
+        assert cache.capacity == want_cap
+        assert cache.hot_cap == want_hot
+        assert cache.win_cap == want_cap - want_hot
+
+        mx.random.seed(55)
+        for _ in range(8):
+            x = mx.random.normal((1, 1, D))
+            idx = _ri(1, 1, K, e=n_experts)
+            ref, got = glu(x, idx), switch(x, idx)
+            mx.eval(ref, got)
+            assert bool(mx.array_equal(ref, got))
+        assert cache._hot_count == int(cache.slot_hot.sum()) <= cache.hot_cap
+        assert not cache.slot_hot[cache.slot_expert < 0].any()
+        if fraction == 1.0:
+            cache.ensure(mx.arange(n_experts, dtype=mx.int32))
+            assert cache.warm
+            cache.release_slots(16)
+            assert (cache.capacity, cache.hot_cap, cache.win_cap) == (16, 8, 8)
+            assert cache._hot_count == int(cache.slot_hot.sum()) == 8
+
+    def test_slow_decay_and_bounded_prefill_allow_topic_shift(self, tmp_path):
+        glu = _make_glu(seed=55)
+        switch = _offloaded_switch(tmp_path, glu, 0.5)
+        cache = switch.cache
+        cache.ensure(mx.array([0], dtype=mx.int32))
+        for _ in range(64):
+            cache.ensure(mx.array([1], dtype=mx.int32))
+        assert cache.score_slow[0] == pytest.approx(0.85, rel=1e-5)
+
+        # Repeated prefill chunks stay bounded and do not freeze the hot tier.
+        cache.ensure(mx.arange(16, dtype=mx.int32))
+        hist_a = np.zeros(E, dtype=np.int64)
+        hist_a[:8] = 100
+        for _ in range(100):
+            cache._score_prefill(hist_a)
+        assert float(cache.score_slow[0]) <= 1.0 / (1.0 - 0.85) + 1e-4
+
+        hist_b = np.zeros(E, dtype=np.int64)
+        hist_b[16:24] = 100
+        for _ in range(15):
+            cache._score_prefill(hist_b)
+        cache.ensure(mx.arange(16, 24, dtype=mx.int32))
+        promoted = {
+            int(cache.slot_expert[s]) for s in np.flatnonzero(cache.slot_hot)
+        }
+        assert promoted == set(range(16, 24))
+        _assert_slot_state(cache, glu)
+
+    def test_zero_histogram_and_empty_forward_stay_finite(self, tmp_path):
+        glu = _make_glu(seed=56)
+        switch = _offloaded_switch(tmp_path, glu, 0.5)
+        cache = switch.cache
+        cache._score_prefill(np.zeros(E, dtype=np.int64))
+        assert np.isfinite(cache.score).all() and np.isfinite(cache.score_slow).all()
+        assert float(cache.score.max()) == 0.0
+        assert float(cache.score_slow.max()) == 0.0
+
+        out = switch(mx.zeros((1, 0, D)), mx.zeros((1, 0, K), dtype=mx.int32))
+        mx.eval(out)
+        assert out.shape == (1, 0, K, D)
+        assert np.isfinite(cache.score).all() and np.isfinite(cache.score_slow).all()
+        _assert_slot_state(cache, glu)
+
+    def test_protected_exceeding_win_cap_falls_back_to_hot_tier(self, tmp_path):
+        glu = _make_glu(seed=57)
+        switch = _offloaded_switch(tmp_path, glu, 0.5)
+        cache = switch.cache
+        for _ in range(12):
+            cache.ensure(mx.arange(8, dtype=mx.int32))
+        cache.ensure(mx.arange(8, 16, dtype=mx.int32))
+        assert {
+            int(cache.slot_expert[s]) for s in np.flatnonzero(cache.slot_hot)
+        } == set(range(8))
+
+        # Protect all 8 cold experts + hot 0..3 while fetching 2 misses (16, 17).
+        req = list(range(8, 16)) + [0, 1, 2, 3, 16, 17]
+        cache.ensure(mx.array(req, dtype=mx.int32))
+        assert set(req) <= set(cache.slot_of)
+        evicted = set(range(4, 8)) - set(cache.slot_of)
+        assert len(evicted) == 2
+        _assert_slot_state(cache, glu)
+
+    def test_warm_disjoint_prefill_preserves_hot_tier(self, tmp_path):
+        n_experts = 40
+        glu = _make_glu(seed=58, e=n_experts)
+        switch = _offloaded_switch(tmp_path, glu, 0.4)
+        cache = switch.cache
+        assert (cache.capacity, cache.hot_cap, cache.win_cap) == (16, 8, 8)
+        for _ in range(15):
+            cache.ensure(mx.arange(8, dtype=mx.int32))
+        cache.ensure(mx.arange(8, 16, dtype=mx.int32))
+
+        # Over-capacity prefill touching only non-resident experts (res_end == 0).
+        flat = [e for e in range(16, n_experts) for _ in range(4)]
+        indices = mx.array(flat, dtype=mx.int32).reshape(1, len(flat) // K, K)
+        x = mx.random.normal((1, indices.shape[1], D))
+        ref, got = glu(x, indices), switch(x, indices)
+        mx.eval(ref, got)
+        assert mx.allclose(got, ref, rtol=1e-4, atol=1e-5).item()
+        assert set(range(8)) <= set(cache.slot_of)
+        assert cache._hot_count == int(cache.slot_hot.sum()) == cache.hot_cap
+        assert not cache.slot_hot[cache.slot_expert < 0].any()
+
+    def test_partial_write_failure_after_evicting_hot_slot(
+        self, tmp_path, monkeypatch
+    ):
+        glu = _make_glu(seed=59)
+        switch = _offloaded_switch(tmp_path, glu, 0.5)
+        cache = switch.cache
+        for _ in range(12):
+            cache.ensure(mx.arange(8, dtype=mx.int32))
+        cache.ensure(mx.arange(8, 16, dtype=mx.int32))
+        # Give expert 7 the lowest score among hot experts so it is the victim.
+        cache.ensure(mx.arange(7, dtype=mx.int32))
+        expert = 16
+        plan = cache.disk.plan("gate_proj", "scales", expert)
+        convert = CheckpointExpertStore.to_mx
+
+        def fail_convert(current, raw):
+            if current == plan:
+                raise ValueError("injected hot-evict write failure")
+            return convert(current, raw)
+
+        # Protect all 8 cold experts + hot 0..6 so _reserve must evict hot 7.
+        req = list(range(8, 16)) + list(range(7)) + [expert]
+        with monkeypatch.context() as patch:
+            patch.setattr(CheckpointExpertStore, "to_mx", staticmethod(fail_convert))
+            with pytest.raises(ValueError, match="injected hot-evict write failure"):
+                cache.ensure(mx.array(req, dtype=mx.int32))
+        assert 7 not in cache.slot_of and expert not in cache.slot_of
+        assert len(cache.free) == 1
+        assert cache._hot_count == 7
+        assert not cache.slot_hot[cache.free[0]]
+        _assert_slot_state(cache, glu)
+
+        cache.ensure(mx.array([expert], dtype=mx.int32))
+        assert expert in cache.slot_of
+        _assert_slot_state(cache, glu)
