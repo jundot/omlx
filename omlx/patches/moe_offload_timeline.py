@@ -13,7 +13,9 @@ offload adapter and appends JSON lines to ``<path>`` when a request finishes:
 ``time.perf_counter_ns`` timebase. ``layer`` is the position of the wrapped
 layer in load order. ``count`` is the step's size: routes for ``layer`` and
 ``routing``, missing experts for ``ensure``, bytes for ``read``, tensors for
-``install``, pending reads for ``keepalive`` and routes for ``eval``.
+``install``, pending reads for ``keepalive``, routes for ``eval``, guesses still in flight
+``prefetch`` (submitting the next layer's guesses) and ``guess_wait``
+(waiting for the guesses a call routes to; ``guess_read`` is a guess's read).
 
 MLX arrays are lazy, so ``layer`` covers building the layer's graph and
 every wait inside it, not the GPU work that graph triggers later.
@@ -37,7 +39,10 @@ import os
 import threading
 import time
 
-SPANS = ("layer", "routing", "ensure", "read", "install", "keepalive", "eval")
+SPANS = (
+    "layer", "routing", "ensure", "read", "install", "keepalive", "eval",
+    "prefetch", "guess_read", "guess_wait", "predict", "dispatch", "guess_list",
+)
 
 PATH = os.environ.get("OMLX_MOE_OFFLOAD_TIMELINE") or None
 ON = PATH is not None

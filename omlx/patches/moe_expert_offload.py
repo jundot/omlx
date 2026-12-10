@@ -110,11 +110,11 @@ def _read_into(plan: _ReadPlan, dest: memoryview) -> int:
     )
 
 
-def _timed_read_into(layer: int):
+def _timed_read_into(layer: int, span: str):
     def timed(plan: _ReadPlan, dest: memoryview) -> int:
         start = _timeline.now()
         n = _read_into(plan, dest)
-        _timeline.record("read", layer, plan.nbytes, start)
+        _timeline.record(span, layer, plan.nbytes, start)
         return n
 
     return timed
@@ -620,14 +620,14 @@ class ExpertCache:
             for name, field, plan in self._plans(e)
         ]
 
-    def _submit_into(self, pool, e: int, slot: int) -> list:
+    def _submit_into(self, pool, e: int, slot: int, span: str = "read") -> list:
         """Start reading expert ``e`` straight into ``slot`` of the resident tables.
 
         The bytes land in the arrays' own memory, past MLX: any graph that
         still reads the slot sees them, so the caller must hold the only
         pending reference to it (see :meth:`_ensure_ids`).
         """
-        read = _timed_read_into(self.layer) if _timeline.ON else _read_into
+        read = _timed_read_into(self.layer, span) if _timeline.ON else _read_into
         return [
             (
                 name,
@@ -739,6 +739,7 @@ class ExpertCache:
         pool = _io_pool()
         if pool is None:
             return
+        start = _timeline.now() if _timeline.ON else 0
         self._settle()
         guessed = dict.fromkeys(int(row[r]) for r in range(q) for row in ranked)
         protected = {int(e) for row in ranked for e in row}
@@ -755,8 +756,10 @@ class ExpertCache:
             if slot < 0:
                 break
             self.slot_expert[slot] = e
-            self.inflight[e] = (slot, self._submit_into(pool, e, slot))
+            self.inflight[e] = (slot, self._submit_into(pool, e, slot, "guess_read"))
             self.prefetch_issued += 1
+        if _timeline.ON:
+            _timeline.record("prefetch", self.layer, len(self.inflight), start)
 
     def _cancel_wrong(self, needed) -> None:
         """Drop in-flight guesses the call does not route to, once its routes are known.
@@ -864,8 +867,11 @@ class ExpertCache:
         pending = dict(pending or {})
         needed = list(dict.fromkeys(int(e) for e in ids))
         if self.inflight or self.discarded:
+            waited = _timeline.now() if _timeline.ON else 0
             self._cancel_wrong(frozenset(needed))
             self._settle(need=frozenset(needed))
+            if _timeline.ON:
+                _timeline.record("guess_wait", self.layer, len(self.inflight), waited)
         if self.prefetched_unused:
             used = self.prefetched_unused.intersection(needed)
             self.prefetch_used += len(used)
@@ -1096,10 +1102,22 @@ class OffloadSwitchGLU(nn.Module):
             mx.async_eval(*predicted)
         guess = None
         if self.predict_next is not None and not self.next_cache.warm:
+            started = _timeline.now() if _timeline.ON else 0
             scores = self.predict_next(x)
             guess = mx.argsort(-scores, axis=-1)[..., : _predictor.K]
             mx.async_eval(guess)
+            if _timeline.ON:
+                _timeline.record("predict", c.layer, 0, started)
         flat = c._routes(indices)  # the sync
+        ranked = None
+        if guess is not None:
+            # Read back here, where the guesses are already computed: after
+            # this layer's output is dispatched the readback would wait for
+            # that output on the GPU, holding the next layer's dispatch.
+            started = _timeline.now() if _timeline.ON else 0
+            ranked = guess.reshape(-1, _predictor.K).tolist()
+            if _timeline.ON:
+                _timeline.record("guess_list", c.layer, 0, started)
         hit = [e in c.slot_of for e in flat]  # residency before any install
         if _timeline.ON:
             _timeline.sample_memory("routed", c.layer)
@@ -1142,15 +1160,16 @@ class OffloadSwitchGLU(nn.Module):
             out = mx.take(y, mx.array(back, dtype=mx.int32), axis=0)
             out = out.reshape(indices.shape + (y.shape[-1],))
         if slow or guess is not None:
+            started = _timeline.now() if _timeline.ON else 0
             mx.async_eval(out)
-        if guess is not None:
+            if _timeline.ON:
+                _timeline.record("dispatch", c.layer, 0, started)
+        if ranked is not None:
             # After this layer's own reads, so guesses never queue ahead of
             # its misses, and after its output is dispatched, so submitting
             # them overlaps the GPU instead of delaying it. The next layer
             # cancels the queued guesses it does not route to.
-            self.next_cache.prefetch(
-                guess.reshape(-1, _predictor.K).tolist(), _predictor.Q
-            )
+            self.next_cache.prefetch(ranked, _predictor.Q)
         return out
 
     def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
