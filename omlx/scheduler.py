@@ -4711,6 +4711,7 @@ class Scheduler:
         boundary_enabled = (
             block_size > 0
             and self.block_aware_cache is not None
+            and not getattr(request, "skip_cache_store", False)
             and _prompt_cache_needs_snapshots(prompt_cache)
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
@@ -7179,6 +7180,7 @@ class Scheduler:
         boundary_enabled = (
             block_size > 0
             and self.block_aware_cache is not None
+            and not getattr(request, "skip_cache_store", False)
             and _prompt_cache_needs_snapshots(prompt_cache)
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
@@ -8867,6 +8869,7 @@ class Scheduler:
             block_size <= 0
             or not lookup
             or lookup.get("request_id") != request.request_id
+            or getattr(request, "skip_cache_store", False)
             or not self._detect_boundary_snapshot_need()
         ):
             return
@@ -9517,6 +9520,11 @@ class Scheduler:
         """Record a prefill boundary or a verified terminal response snapshot."""
         if self._model_has_unreconstructible_cache():
             return
+        request = getattr(self, "requests", {}).get(request_id) or getattr(
+            self, "running", {}
+        ).get(request_id)
+        if request is not None and getattr(request, "skip_cache_store", False):
+            return
 
         block_size = self.config.paged_cache_block_size
         self._boundary_snapshot_diagnostics.record(
@@ -9978,6 +9986,9 @@ class Scheduler:
     def _maybe_capture_boundary_snapshot(self, request: Request, uid: int) -> None:
         """Capture cache snapshot exactly at block boundaries for safe reuse."""
         if self._model_has_unreconstructible_cache():
+            return
+
+        if getattr(request, "skip_cache_store", False):
             return
 
         if self.block_aware_cache is None:

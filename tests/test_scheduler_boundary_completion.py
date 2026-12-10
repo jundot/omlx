@@ -852,3 +852,63 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     finally:
         release.set()
         scheduler.shutdown()
+
+
+@pytest.mark.parametrize("chunked_prefill", [False, True])
+def test_skip_cache_store_writes_no_boundary_snapshots(
+    mock_tokenizer, tmp_path, chunked_prefill
+):
+    """Requests with skip_cache_store=True must not write prefill or decode
+    boundary snapshots to SSD while still generating the same output."""
+    mx.random.seed(7)
+    _, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "rotating")
+    scheduler.config.chunked_prefill = chunked_prefill
+    prompt = list(range(3, 10))
+    try:
+        request = Request(
+            request_id="no-store",
+            prompt=prompt,
+            sampling_params=SamplingParams(max_tokens=3, temperature=0),
+            skip_cache_store=True,
+        )
+        scheduler.add_request(request)
+        for _ in range(50):
+            scheduler.step()
+            if request.request_id not in scheduler.requests:
+                break
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+
+        assert request.num_output_tokens == 3
+        diag = scheduler._boundary_snapshot_diagnostics.snapshot()
+        assert diag["capture_attempts"] == 0
+        assert diag["captures"] == 0
+        assert diag["captures_ssd"] == 0
+        assert scheduler._boundary_snapshot_store.pending_peak_bytes == 0
+        snapshot_root = tmp_path / "cache" / "_boundary_snapshots"
+        assert not any(p.is_file() for p in snapshot_root.rglob("*"))
+        table, _ = prefix.fetch_cache("probe-no-store", prompt)
+        assert table is None
+
+        # Direct callback and decode-capture guards also honour skip_cache_store.
+        direct = Request(
+            request_id="direct-no-store",
+            prompt=prompt,
+            sampling_params=SamplingParams(max_tokens=3, temperature=0),
+            skip_cache_store=True,
+        )
+        direct.prompt_token_ids = list(prompt)
+        direct.num_prompt_tokens = len(prompt)
+        direct.output_token_ids = [11]
+        scheduler.requests[direct.request_id] = direct
+        scheduler.running[direct.request_id] = direct
+        scheduler._boundary_snapshot_required = True
+        rotating = type("RotatingKVCache", (), {})()
+        scheduler._on_prefill_boundary_snapshot(direct.request_id, [rotating], 4)
+        scheduler._maybe_capture_boundary_snapshot(direct, 0)
+        assert direct.request_id not in scheduler._boundary_cache_snapshots
+        assert scheduler._boundary_snapshot_diagnostics.snapshot()["captures"] == 0
+        assert scheduler._boundary_snapshot_store.pending_peak_bytes == 0
+    finally:
+        scheduler.shutdown()

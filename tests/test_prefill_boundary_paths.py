@@ -453,3 +453,48 @@ def test_prefill_stops_at_the_branch_point(
     assert context.snapshots == expected_snapshots
     assert tails == expected_tails
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
+
+
+@pytest.mark.parametrize("path", ["external", "resumable"])
+def test_skip_cache_store_disables_prefill_boundary_splitting(boundary_scheduler, path):
+    """skip_cache_store=True keeps full prefill chunks and emits no boundary or tail snapshots."""
+    context = boundary_scheduler
+    scheduler = context.scheduler
+    tails = []
+    tokens = list(range(11))
+    request = Request(
+        request_id="skip-store",
+        prompt=tokens,
+        sampling_params=SamplingParams(max_tokens=8),
+        skip_cache_store=True,
+    )
+    request.prompt_token_ids = tokens
+    request.num_prompt_tokens = len(tokens)
+    request.cached_tokens = 0
+    request.remaining_tokens = tokens
+    request.generation_prompt_start = 7
+    request.system_prefix_end = 5
+    request.junction_end = 6
+    cache = [KVCache()]
+
+    with patch.object(
+        scheduler,
+        "_emit_prefill_tail_snapshot",
+        side_effect=lambda req, c, total: tails.append(total),
+    ):
+        if path == "external":
+            scheduler._do_external_prefill(request, request.remaining_tokens, cache)
+        else:
+            state = scheduler._begin_prefill(request, request.remaining_tokens, cache)
+            state.sampler = MagicMock()
+            state.sm = MagicMock()
+            state.per_row_lps = []
+            while not scheduler._step_prefill_chunk(state):
+                pass
+            scheduler._emit_final_boundary_if_needed(state)
+
+    assert context.forwarded == tokens[:-1]
+    assert cache[0].offset == 10
+    assert context.snapshots == []
+    assert tails == []
+    assert [e[1] for e in context.events if e[0] == "forward"] == [6, 4]
