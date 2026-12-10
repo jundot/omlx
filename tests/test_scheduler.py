@@ -2406,7 +2406,8 @@ class TestSchedulerStatistics:
             scheduler.batch_generator.next_generated.return_value = iter([])
             scheduler.step()
         scheduler.moe_offload_restore.assert_called_once()
-        (reclaim,) = scheduler.moe_offload_restore.call_args.args
+        reclaim, budget = scheduler.moe_offload_restore.call_args.args
+        assert budget is None, "without a memory limit the slots grow back in full"
         with patch.object(scheduler_module, "_sync_and_clear_cache") as clear:
             reclaim()
         clear.assert_called_once_with(scheduler._stream)

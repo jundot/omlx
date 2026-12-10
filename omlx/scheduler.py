@@ -16569,7 +16569,15 @@ class Scheduler:
             ) and self.running:
                 if self._moe_offload_slots_released:
                     self._moe_offload_slots_released = False
-                    self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
+                    # Grow back only into the room the prefill's KV cache left.
+                    budget = None
+                    if self._memory_limit_bytes > 0:
+                        budget = self._memory_limit_bytes - Scheduler._current_usage_bytes(
+                            self
+                        )
+                    self.moe_offload_restore(
+                        lambda: Scheduler._clear_cache(self), budget
+                    )
                 _t_decode_start = time.perf_counter()
                 if self.batch_generator is not None:
                     responses = list(self.batch_generator.next_generated())

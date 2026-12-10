@@ -303,6 +303,22 @@ class TestApplyAndForward:
             assert cache.capacity == (full if restored else cache.floor)
             assert bool(mx.array_equal(got, ref_decode))
 
+    def test_restore_within_a_budget_grows_every_cache_by_the_same_slots(
+        self, tmp_path
+    ):
+        model, _ = self._wrapped_model(tmp_path, n_layers=2)
+        apply_moe_expert_offload(model, tmp_path, 0.5)
+        caches = moe_offload_caches(model)
+        release_moe_offload_slots(caches)
+        floors = [c.capacity for c in caches]
+        restore_moe_offload_slots(caches, budget=sum(c.expert_bytes for c in caches) * 2 + 1)
+        got = [c.capacity for c in caches]
+        assert got == [f + 2 for f in floors], f"{got} vs floors {floors} + 2"
+        restore_moe_offload_slots(caches, budget=-1)
+        assert [c.capacity for c in caches] == got, "a negative budget grows nothing"
+        restore_moe_offload_slots(caches)
+        assert [c.capacity for c in caches] == [c.full_capacity for c in caches]
+
     def test_prefill_padding_preserves_small_chunk_kernel(self, tmp_path):
         glu = _make_glu(seed=42, d=128, inter=128)
         _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))

@@ -567,14 +567,15 @@ class ExpertCache:
         self._resize(capacity)
         return freed
 
-    def restore_slots(self) -> int:
-        """Grow back to the full capacity, keeping the resident experts.
+    def restore_slots(self, capacity: int | None = None) -> int:
+        """Grow back to ``capacity`` (default the full capacity), keeping the resident experts.
 
         Returns the bytes the slots grew by."""
-        if self.capacity >= self.full_capacity:
+        target = self.full_capacity if capacity is None else min(capacity, self.full_capacity)
+        if self.capacity >= target:
             return 0
-        added = (self.full_capacity - self.capacity) * self.expert_bytes
-        self._resize(self.full_capacity)
+        added = (target - self.capacity) * self.expert_bytes
+        self._resize(target)
         return added
 
     def _plans(self, e: int) -> list:
@@ -1885,12 +1886,26 @@ def releasable_moe_offload_bytes(caches) -> int:
     )
 
 
-def restore_moe_offload_slots(caches, reclaim=None) -> None:
-    """Return every cache shrunk by :func:`release_moe_offload_slots` to full size.
+def restore_moe_offload_slots(caches, reclaim=None, budget=None) -> None:
+    """Grow every cache shrunk by :func:`release_moe_offload_slots` back toward full size.
 
-    ``reclaim`` runs after each cache that grew, as in the release."""
-    for c in caches:
-        if hasattr(c, "restore_slots") and c.restore_slots() and reclaim is not None:
+    ``budget`` caps the bytes the caches grow by in all, shared as the same
+    slot count per cache: after a long prefill its KV cache stays for the
+    decode, and a capacity sized for short contexts may no longer fit beside
+    it. ``reclaim`` runs after each cache that grew, as in the release."""
+    short = [
+        c
+        for c in caches
+        if hasattr(c, "restore_slots") and c.capacity < c.full_capacity
+    ]
+    if not short:
+        return
+    per_cache = None
+    if budget is not None:
+        per_cache = max(0, budget) // sum(c.expert_bytes for c in short)
+    for c in short:
+        target = None if per_cache is None else c.capacity + per_cache
+        if c.restore_slots(target) and reclaim is not None:
             reclaim()
 
 

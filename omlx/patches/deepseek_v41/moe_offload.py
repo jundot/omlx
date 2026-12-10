@@ -591,12 +591,13 @@ class _ExpertSlots:
         self._resize(target)
         return freed
 
-    def restore_slots(self):
-        """Grow back to the plan's capacity; misses refill the empty slots."""
-        if self.capacity >= self.full_capacity:
+    def restore_slots(self, capacity=None):
+        """Grow back to ``capacity`` (default the plan's); misses refill the empty slots."""
+        target = self.full_capacity if capacity is None else min(capacity, self.full_capacity)
+        if self.capacity >= target:
             return 0
-        added = (self.full_capacity - self.capacity) * self.expert_bytes
-        self._resize(self.full_capacity)
+        added = (target - self.capacity) * self.expert_bytes
+        self._resize(target)
         return added
 
     def _resize(self, capacity):
