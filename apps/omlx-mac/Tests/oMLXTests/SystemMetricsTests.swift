@@ -56,9 +56,8 @@ final class SystemMetricsTests: XCTestCase {
     // MARK: - GPU utilization
 
     @MainActor
-    func testStatusGPUUtilizationDisplaysHardwareReadingWithOneActiveRequest() {
+    func testStatusGPUUtilizationDisplaysHardwareReading() {
         let vm = StatusScreenVM()
-        vm.stats = makeStats(active: 1)
         vm.metrics.gpuUsage = 0.976
 
         XCTAssertEqual(vm.gpuUtilizationText, "98%")
@@ -93,33 +92,5 @@ final class SystemMetricsTests: XCTestCase {
         let out = SystemMetricsPoller.formatBytesAsGB(bytes)
         XCTAssertTrue(out == "12.5" || out == "12.6",
                       "Unexpected rounding output: \(out)")
-    }
-
-    // MARK: - Helpers
-
-    private func makeStats(active: Int) -> StatsDTO {
-        StatsDTO(
-            totalTokensServed: 0,
-            totalCachedTokens: 0,
-            cacheEfficiency: 0,
-            totalPromptTokens: 0,
-            totalCompletionTokens: 0,
-            totalRequests: 0,
-            avgPrefillTps: 0,
-            avgGenerationTps: 0,
-            uptimeSeconds: 0,
-            host: nil,
-            port: nil,
-            apiKeySet: nil,
-            cliPrefix: nil,
-            activeModels: StatsDTO.ActiveModelsDTO(
-                models: [],
-                modelMemoryUsed: nil,
-                modelMemoryMax: nil,
-                totalActiveRequests: active,
-                totalWaitingRequests: 0
-            ),
-            runtimeCache: nil
-        )
     }
 }
