@@ -110,6 +110,16 @@ class OqhWriter:
             if index <= first:
                 continue
             header = _complete_header(shard) or {}
+            dropped = sorted(
+                k.removesuffix(".tq_words")
+                for k in header
+                if k.endswith(".tq_words") and k.removesuffix(".tq_words") not in units
+            )
+            if dropped:
+                raise RuntimeError(
+                    f"oQh resume: {shard.name} holds {dropped[0]}, which the plan "
+                    f"no longer encodes; remove {self.output} and build again"
+                )
             finished = [
                 (path, members)
                 for path, members in units.items()

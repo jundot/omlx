@@ -534,3 +534,48 @@ def trellis_plan(
         spent = sum(cost(k, code_of[k]) for k in g["units"])
         report[name] = {"budget": g["budget"], "bytes": spent, "units": len(g["units"])}
     return {"tensors": tensors, "groups": report}
+
+
+def affine_blocks(
+    plan: dict, shapes: dict, sensitivity: dict, affine: dict
+) -> list[str]:
+    """Targets that leave a trellis plan for their ``affine`` spec, a block at a time.
+
+    The bytes the plan's groups leave unspent buy blocks (one layer's attention,
+    deltanet or MLP targets): the mixers first, then the MLP blocks of the most
+    sensitive layers. Only blocks whose targets all sit at the top code qualify,
+    and a block moves whole, so every fused launch keeps one format.
+    """
+    tensors = plan["tensors"]
+    left = sum(g["budget"] - g["bytes"] for g in plan["groups"].values())
+    top = TRELLIS_LADDER[-1]
+    blocks: dict[tuple, list[str]] = {}
+    for path in tensors:
+        m = _split(path)
+        mlp = _trellis_group(path) != "attn"
+        kind = m.group("rest").split(".")[0]
+        blocks.setdefault((mlp, int(m.group("idx")), kind), []).append(path)
+
+    def order(key: tuple) -> tuple:
+        mlp, layer, kind = key
+        return (mlp, -float(sensitivity.get(str(layer), 0.0)), layer, kind)
+
+    moved = []
+    for key in sorted(blocks, key=order):
+        members = blocks[key]
+        if any(tensors[p]["code"] != top for p in members):
+            continue
+        units: dict[str, dict] = {}
+        for p in members:
+            units.setdefault(_unit_of(p), {})[p] = shapes[p]
+        trellis = sum(
+            trellis_bytes(s, top, sh)
+            for u in units.values()
+            for _, s, sh in trellis_outputs(u)
+        )
+        cost = sum(_affine_bytes(shapes[p], affine[p]) for p in members) - trellis
+        if cost > left:
+            continue
+        left -= cost
+        moved += members
+    return moved

@@ -8195,6 +8195,30 @@ def quantize_oq_streaming(
             config.get("_oq_sensitivity_map") or {},
             oqh_targets.scheme_for(config).group_size(oq_level),
         )
+        top = {"bits": 8, "group_size": _OQ_DEFAULT_GROUP_SIZE, "mode": "affine"}
+        as_top = {
+            **config,
+            "_oq_boost_map": {
+                **config["_oq_boost_map"],
+                **dict.fromkeys(oqh_codes["tensors"], top),
+            },
+        }
+        affine = {}
+        for path in oqh_codes["tensors"]:
+            bits, gs, mode = _get_predicate_bits(
+                f"{path}.weight", as_top, oq_level, group_size
+            )
+            src_info = all_weights.source_quant_info(f"{path}.weight")
+            if src_info is not None and bits >= src_info["bits"]:
+                bits, gs, mode = (src_info[k] for k in ("bits", "group_size", "mode"))
+            affine[path] = {"bits": bits, "group_size": gs, "mode": mode}
+        moved = oqh_targets.affine_blocks(
+            oqh_codes, oqh_shapes, config["_oq_sensitivity_map"], affine
+        )
+        for path in moved:
+            del oqh_plan[path], oqh_codes["tensors"][path]
+            config["_oq_boost_map"][path] = top
+        logger.info(f"oQ{oq_level:g}: oQh {len(moved)} targets move to 8-bit")
         for name, group in oqh_codes["groups"].items():
             logger.info(
                 f"oQ{oq_level:g}: oQh {name} {group['units']} units, "
