@@ -328,6 +328,8 @@ def _activation(experts: nn.Module) -> tuple:
     module = getattr(experts, "activation", None)
     if module is None and getattr(experts, "_limit", None):
         return ("silu", float(experts._limit))
+    if module is None and hasattr(experts, "_gcap"):
+        return ("situ", experts._gcap.item(), experts._ucap.item())
     if module is None or type(module).__name__ == "SwiGLU":
         return ("silu",)
     if hasattr(module, "beta") and hasattr(module, "linear_beta"):
@@ -345,7 +347,8 @@ class TrellisExperts(nn.Module):
     ``(x, indices)`` gives each selected expert's output ``[..., k, hidden]`` like
     ``SwitchGLU``; with ``scores`` and ``weighted_sum`` the score-weighted sum
     ``[..., hidden]``. The activation is the replaced module's: SiLU, SiLU with
-    its clamp ``limit``, or SiTU with its ``beta`` and ``linear_beta``.
+    its clamp ``limit``, or SiTU with its ``beta`` and ``linear_beta`` (Inkling 2's
+    gate and up softcaps).
     """
 
     def __init__(self, experts: nn.Module, path: str, weights: dict):
@@ -386,6 +389,12 @@ class TrellisExperts(nn.Module):
         if scores is not None and weighted_sum:
             return block(x, indices, scores)
         return block.slots(x, indices)
+
+    def unreduced(self, x, indices, weights, sorted_rows=False):
+        """Each selected expert's output and its weight, as the Inkling 2 MoE
+        block reads them before their sum."""
+        z = self(x, indices)
+        return (z, weights, None) if sorted_rows else (z, weights)
 
 
 def fold_shared(
