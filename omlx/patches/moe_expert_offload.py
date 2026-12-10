@@ -10,13 +10,10 @@ an expert's weights are read, never *which* expert runs. Accuracy is
 therefore preserved by construction, at a latency cost (measured on a 26B/128-expert model: accuracy
 flat down to 12% residency, throughput falling roughly as memory^0.5).
 
-Applied once post-load, before lazy weights materialize: each stock
-``SwitchGLU`` whose projections are quantized and fully covered by the
-checkpoint is replaced with an ``OffloadSwitchGLU``. The original module —
-and with it the lazy references to the full expert tensors — is dropped, so
-the non-resident experts are never materialized at all. Instances that are
-unsupported (non-quantized, fused ``gate_up_proj``, per-expert ``bias``, or
-tensor names the checkpoint does not contain) are left untouched.
+The generic adapter replaces quantized SwitchGLU modules whose projections
+are covered by the checkpoint. It runs before lazy weights materialize so
+only resident slots are loaded. Flash-Next can also stream floating-point
+projections, including fused gate/up tensors, and packed oQh projections.
 
 Numerical contract, measured against the pinned mlx-lm: decode and unsorted
 prefill are bit-identical to the stock path at any residency; the sorted
@@ -55,6 +52,7 @@ from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..model_settings import is_qwen4_exp_model_type
 from ..scheduler import _sync_and_clear_cache
+from . import qwen4_exp_expert_offload as flash_next
 
 logger = logging.getLogger(__name__)
 
@@ -1119,15 +1117,28 @@ def apply_moe_expert_offload(
         return 0
     minimum = _minimum_experts(model_dir)
     config_path = Path(model_dir) / "config.json"
-    kind = (
-        json.loads(config_path.read_text()).get("model_type")
-        if config_path.exists()
-        else None
-    )
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    kind = config.get("model_type")
     store = CheckpointExpertStore(model_dir)
     if not store:
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
         return 0
+
+    if flash_next.supports_layout(config):
+        views = flash_next.expert_views(config, store)
+        modules = dict(model.named_modules())
+        for path, view in views.items():
+            parent, key = path.rsplit(".", 1)
+            glu = modules[path]
+            count = glu.gate_proj.weight.shape[0]
+            capacity = max(minimum, round(count * resident_fraction))
+            setattr(
+                modules[parent],
+                key,
+                flash_next.OffloadedQwenSwitch(glu, capacity, view),
+            )
+            _sync_and_clear_cache()
+        return len(views)
 
     # GLM DSA blocks have their own adapter (fused gate/up, native weighted
     # sum); it shares this store format and the same wrap-before-materialize
@@ -1164,7 +1175,9 @@ def apply_moe_expert_offload(
             logger.info("moe expert offload: keeping MTP head resident: %s", path)
             continue
         checkpoint_path = (
-            _qwen35_checkpoint_prefix(store, path) if kind == "qwen3_5_moe" else path
+            _qwen35_checkpoint_prefix(store, path)
+            if kind in ("qwen3_5_moe", "qwen4_exp")
+            else path
         )
         view, reason = _resolve_store_view(glu, store, checkpoint_path)
         if view is None:
@@ -1257,7 +1270,21 @@ def estimate_offload_admission_bytes(
         config_path = Path(model_dir) / "config.json"
         projs, nvfp4_ok = _PROJS, False
         if config_path.exists():
-            kind = json.loads(config_path.read_text()).get("model_type", "")
+            config = json.loads(config_path.read_text())
+            kind = config.get("model_type", "")
+            if flash_next.supports_layout(config):
+                views = flash_next.expert_views(
+                    config, CheckpointExpertStore(model_dir)
+                )
+                count = config.get("text_config", config)["num_experts"]
+                capacity = min(count, max(minimum, round(count * resident_fraction)))
+                expert_bytes = sum(
+                    view.plan(p, f, 0).nbytes
+                    for view in views.values()
+                    for p, fields in view.sources.items()
+                    for f in fields
+                )
+                return full_size - (count - capacity) * expert_bytes
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
                 return full_size

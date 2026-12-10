@@ -8,6 +8,8 @@ from functools import lru_cache
 from pathlib import Path
 
 from ..oqh.format import is_oqh_config
+from . import qwen4_exp_expert_offload as flash_next
+from .moe_expert_offload import CheckpointExpertStore, _qwen35_checkpoint_prefix
 
 _SUPPORTED_TYPES = frozenset(
     {
@@ -26,7 +28,7 @@ _SUPPORTED_TYPES = frozenset(
     }
 )
 
-_OQH_TYPES = frozenset({"deepseek_v41"})
+_OQH_TYPES = frozenset({"deepseek_v41", "qwen4_exp"})
 
 
 def moe_offload_compatibility(model_path):
@@ -70,8 +72,6 @@ def _inspect(path, signature):
             return False, f"Could not read the expert layout: {error}"
         return False, "The checkpoint has no offloadable routed experts."
 
-    from .moe_expert_offload import CheckpointExpertStore, _qwen35_checkpoint_prefix
-
     text = raw.get("text_config", raw)
     if kind == "bailing_hybrid":
         count = int(text.get("num_experts") or 0)
@@ -108,6 +108,12 @@ def _inspect(path, signature):
         if not sparse_layers:
             return False, "The model does not have the supported MoE geometry."
     quant = raw.get("quantization", text.get("quantization"))
+    if flash_next.supports_layout(raw):
+        try:
+            flash_next.expert_views(raw, CheckpointExpertStore(path))
+        except ValueError as error:
+            return False, str(error)
+        return True, ""
     if not isinstance(quant, dict):
         return False, "Expert offload requires an MLX quantized checkpoint."
     store = CheckpointExpertStore(path)
@@ -136,7 +142,7 @@ def _inspect(path, signature):
         else:
             parent = f"language_model.model.layers.{layer}.experts"
             prefix = parent + ".switch_glu"
-        if kind in ("qwen3_5_moe", "minicpmv4_7"):
+        if kind in ("qwen3_5_moe", "qwen4_exp", "minicpmv4_7"):
             prefix = _qwen35_checkpoint_prefix(store, prefix)
         projs = (
             (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
