@@ -86,7 +86,7 @@ struct StatusScreen: View {
                     SystemRamTrailing(metrics: vm.metrics)
                 }
                 Row(label: String(localized: "status.row.gpu_utilization",
-                                  defaultValue: "GPU Utilization (Hardware)",
+                                  defaultValue: "GPU Utilization",
                                   comment: "Row label for GPU utilization")) {
                     Text(vm.gpuUtilizationText)
                         .font(.omlxMono(DesignTokens.FontSize.callout))

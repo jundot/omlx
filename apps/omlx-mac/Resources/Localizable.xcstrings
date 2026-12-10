@@ -46490,49 +46490,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "GPU-Auslastung (Hardware)"
+            "value" : "GPU-Auslastung"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "GPU Utilization (Hardware)"
+            "value" : "GPU Utilization"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Utilizzo GPU (hardware)"
+            "value" : "Utilizzo GPU"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "GPU使用率（ハードウェア）"
+            "value" : "GPU使用率"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "GPU 사용률 (하드웨어)"
+            "value" : "GPU 사용률"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Загрузка GPU (аппаратная)"
+            "value" : "Загрузка GPU"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "GPU 硬件使用率"
+            "value" : "GPU 使用率"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "GPU 硬體使用率"
+            "value" : "GPU 使用率"
           }
         }
       }
