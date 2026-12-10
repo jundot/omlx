@@ -330,6 +330,14 @@ def _shutdown_io_pool() -> None:
         pool.shutdown(wait=True)
 
 
+# Two-timescale eviction scores: fast EMA (SCORE_DECAY / SCORE_DECAY_EVERY)
+# preserves local decode recency while slow EMA tracks long-term Zipfian
+# popularity across turns.
+_SLOW_SCORE_DECAY = 0.85
+_SLOW_SCORE_DECAY_EVERY = 64
+_SLOW_SCORE_WEIGHT = 0.25
+_PROMOTE_HYSTERESIS = 1.05
+
 # Poll interval while the overlap path waits on reads (see _GpuKeepalive).
 _KEEPALIVE_PERIOD_S = 50e-6
 _KEEPALIVE_LOCAL = threading.local()
@@ -389,8 +397,11 @@ def _drain(pending: dict) -> None:
 class ExpertCache:
     """Contiguous resident slots over one layer's experts.
 
-    A miss evicts the expert with the lowest decayed routing count (+1 per
-    route, x``SCORE_DECAY`` every ``SCORE_DECAY_EVERY`` calls).
+    Slots are logically partitioned into a protected hot tier and a cold
+    streaming window over the same contiguous buffers. Eviction prefers the
+    cold window using two-timescale routing scores (fast recency + slow
+    Zipfian frequency), so one-off misses and prefill scans do not flush
+    frequently routed experts.
 
     Holds no reference to the wrapped module's expert tensors — only the
     resident slots and the store view. That is the difference between saving
@@ -436,6 +447,7 @@ class ExpertCache:
             for name in self.projs
         }
         self.score = np.zeros(self.n_experts, dtype=np.float32)
+        self.score_slow = np.zeros(self.n_experts, dtype=np.float32)
         self._calls = 0
         self.hits = self.misses = 0
         self.fetched_bytes = 0
@@ -452,12 +464,85 @@ class ExpertCache:
             self.free = []
             self.map = mx.arange(self.capacity, dtype=mx.int32)
             self.warm = True
+            self._init_tiers(self.capacity)
         else:
             self._allocate(self.full_capacity)
         layout = self._plans(0)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in layout)
         self.fields = [(name, field) for name, field, _ in layout]
         self.slabs = [(p.fd, p.offset, p.nbytes) for _, _, p in layout]
+
+    def _init_tiers(self, capacity: int) -> None:
+        if capacity >= self.n_experts:
+            self.win_cap = capacity
+        else:
+            self.win_cap = min(
+                capacity,
+                max(self.floor, min(2 * self.floor, capacity // 2), capacity // 4),
+            )
+        self.hot_cap = capacity - self.win_cap
+        self.slot_hot = np.zeros(capacity, dtype=np.bool_)
+        self._hot_count = 0
+
+    def _hotness(self, experts: np.ndarray | None = None) -> np.ndarray:
+        if experts is None:
+            return self.score + _SLOW_SCORE_WEIGHT * self.score_slow
+        return self.score[experts] + _SLOW_SCORE_WEIGHT * self.score_slow[experts]
+
+    def _assign_hot_tier(self) -> None:
+        self.slot_hot[:] = False
+        self._hot_count = 0
+        if self.hot_cap <= 0:
+            return
+        slots = np.flatnonzero(self.slot_expert >= 0)
+        if not slots.size:
+            return
+        k_hot = min(int(slots.size), self.hot_cap)
+        top = slots[
+            np.argsort(-self._hotness(self.slot_expert[slots]), kind="stable")[:k_hot]
+        ]
+        self.slot_hot[top] = True
+        self._hot_count = k_hot
+
+    def _promote_cold_slots(self, *, fill_only: bool = False) -> None:
+        if self.hot_cap <= 0 or (fill_only and self._hot_count >= self.hot_cap):
+            return
+        cold_slots = np.flatnonzero((self.slot_expert >= 0) & (~self.slot_hot))
+        if not cold_slots.size:
+            return
+        cold_experts = self.slot_expert[cold_slots]
+        for idx in np.argsort(-self._hotness(cold_experts), kind="stable"):
+            if fill_only and self._hot_count >= self.hot_cap:
+                break
+            if not self._maybe_promote(int(cold_slots[idx]), int(cold_experts[idx])):
+                break
+
+    def _maybe_promote(self, slot: int, e: int) -> bool:
+        if self.hot_cap <= 0 or self.slot_hot[slot]:
+            return False
+        if self._hot_count < self.hot_cap:
+            self.slot_hot[slot] = True
+            self._hot_count += 1
+            return True
+        hot_slots = np.flatnonzero(self.slot_hot)
+        hot_scores = self._hotness(self.slot_expert[hot_slots])
+        min_idx = int(np.argmin(hot_scores))
+        e_score = float(self.score[e] + _SLOW_SCORE_WEIGHT * self.score_slow[e])
+        if e_score > float(hot_scores[min_idx]) * _PROMOTE_HYSTERESIS:
+            self.slot_hot[hot_slots[min_idx]] = False
+            self.slot_hot[slot] = True
+            return True
+        return False
+
+    def _score_prefill(self, hist: np.ndarray) -> None:
+        hmax = float(hist.max())
+        if hmax > 0.0:
+            norm = (hist / hmax).astype(np.float32)
+            self.score *= SCORE_DECAY
+            self.score += norm
+            self.score_slow *= _SLOW_SCORE_DECAY
+            self.score_slow += norm
+        self._promote_cold_slots()
 
     def _allocate(self, capacity: int) -> None:
         """Replace the slots with ``capacity`` empty ones, dropping every expert."""
@@ -474,6 +559,7 @@ class ExpertCache:
         self.free = list(range(capacity))
         self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
         self.warm = False
+        self._init_tiers(capacity)
 
     def _resize(self, capacity: int) -> None:
         """Change the slot count, keeping the hottest resident experts that fit.
@@ -483,7 +569,7 @@ class ExpertCache:
         """
         slots = np.flatnonzero(self.slot_expert >= 0)
         if len(slots) > capacity:
-            counts = self.score[self.slot_expert[slots]]
+            counts = self._hotness(self.slot_expert[slots])
             slots = np.sort(slots[np.argsort(-counts, kind="stable")[:capacity]])
         experts = self.slot_expert[slots]
         n = len(slots)
@@ -517,6 +603,8 @@ class ExpertCache:
         self.slot_expert[:n] = experts
         self.free = list(range(n, capacity))
         self.warm = n == self.n_experts
+        self._init_tiers(capacity)
+        self._assign_hot_tier()
 
     def release_slots(self, capacity: int | None = None) -> int:
         """Shrink to ``capacity`` slots (default ``floor``); return the bytes given up.
@@ -559,15 +647,23 @@ class ExpertCache:
         ]
 
     def _reserve(self, protected=frozenset()) -> int:
-        """Claim a slot, evicting the lowest-count expert outside ``protected``."""
+        """Claim a slot, evicting from the cold window before the hot tier."""
         if self.free:
             return self.free.pop()
-        scores = self.score[self.slot_expert]
+        blocked = np.zeros(self.capacity, dtype=np.bool_)
         for e in protected:
             slot = self.slot_of.get(e)
             if slot is not None:
-                scores[slot] = np.inf
+                blocked[slot] = True
+        cold_cand = (~self.slot_hot) & (~blocked)
+        if cold_cand.any():
+            scores = np.where(cold_cand, self.score[self.slot_expert], np.inf)
+        else:
+            scores = np.where(~blocked, self._hotness(self.slot_expert), np.inf)
         slot = int(np.argmin(scores))
+        if self.slot_hot[slot]:
+            self.slot_hot[slot] = False
+            self._hot_count -= 1
         old_e = int(self.slot_expert[slot])
         del self.slot_of[old_e]
         self.slot_expert[slot] = -1
@@ -581,7 +677,12 @@ class ExpertCache:
             self.resident[name][field][slot] = convert(plan, raw)
 
     def _install(
-        self, e: int, payload: list | None = None, protected=frozenset()
+        self,
+        e: int,
+        payload: list | None = None,
+        protected=frozenset(),
+        *,
+        promote: bool = True,
     ) -> int:
         if payload is None:
             read = self._staging.read if self._staging else CheckpointExpertStore.read
@@ -596,6 +697,8 @@ class ExpertCache:
         self.slot_of[e] = slot
         self.slot_expert[slot] = e
         self.map[e] = slot
+        if promote:
+            self._maybe_promote(slot, e)
         self.fetched_bytes += self.expert_bytes
         self.warm = len(self.slot_of) == self.n_experts
         return slot
@@ -629,7 +732,15 @@ class ExpertCache:
                 out[e] = self._submit(pool, e)
         return out
 
-    def _ensure_ids(self, ids, on_slow_read=None, pending=None) -> bool:
+    def _ensure_ids(
+        self,
+        ids,
+        on_slow_read=None,
+        pending=None,
+        *,
+        update_scores: bool = True,
+        promote: bool = True,
+    ) -> bool:
         """:meth:`ensure` for routes already read back from the device.
 
         With ``on_slow_read`` (the decode overlap path), the call checks once,
@@ -647,10 +758,20 @@ class ExpertCache:
         if len(needed) > self.capacity:
             _drain(pending)
             raise ValueError("Expert cache capacity is smaller than the call's routes")
-        np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
-        self._calls += 1
-        if self._calls % SCORE_DECAY_EVERY == 0:
-            self.score *= SCORE_DECAY
+        if update_scores:
+            ids_arr = np.asarray(ids, dtype=np.int64)
+            np.add.at(self.score, ids_arr, 1.0)
+            np.add.at(self.score_slow, ids_arr, 1.0)
+            self._calls += 1
+            if self._calls % SCORE_DECAY_EVERY == 0:
+                self.score *= SCORE_DECAY
+            if self._calls % _SLOW_SCORE_DECAY_EVERY == 0:
+                self.score_slow *= _SLOW_SCORE_DECAY
+            if self.hot_cap > 0:
+                for e in needed:
+                    slot = self.slot_of.get(e)
+                    if slot is not None and not self.slot_hot[slot]:
+                        self._maybe_promote(slot, e)
         misses = [e for e in needed if e not in self.slot_of]
         self.hits += len(needed) - len(misses)
         if not misses:
@@ -690,7 +811,7 @@ class ExpertCache:
                         keepalive = _gpu_keepalive()
                     on_slow_read = None
                 if group is None:
-                    self._install(e, protected=protected)
+                    self._install(e, protected=protected, promote=promote)
                     continue
                 if keepalive is not None:
                     keepalive.wait([f for _, _, _, f in group])
@@ -701,6 +822,7 @@ class ExpertCache:
                     e,
                     [(name, field, plan, f.result()) for name, field, plan, f in group],
                     protected,
+                    promote=promote,
                 )
                 del pending[e], group
         finally:
@@ -748,12 +870,15 @@ def _sorted_qmm(routes: int, experts: int) -> bool:
 
 
 def _expert_route_chunks(
-    run_starts: np.ndarray, n_routes: int, capacity: int
+    run_starts: np.ndarray,
+    n_routes: int,
+    capacity: int,
+    pad_capacity: int | None = None,
 ) -> list[tuple[int, int]]:
     """Chunks of at most ``capacity`` experts, power-of-two sized if that pads less."""
     cuts = run_starts[::capacity].tolist() + [n_routes]
     whole = list(zip(cuts[:-1], cuts[1:]))
-    floor = _pad_floor(capacity)
+    floor = _pad_floor(capacity if pad_capacity is None else pad_capacity)
     if any(end - start < floor for start, end in whole):
         return whole
     packed = []
@@ -772,7 +897,9 @@ def _expert_route_chunks(
         start += size
 
     def padded_rows(chunks):
-        return sum(1 << (end - start - 1).bit_length() for start, end in chunks)
+        return sum(
+            max(floor, 1 << (end - start - 1).bit_length()) for start, end in chunks
+        )
 
     return packed if padded_rows(packed) < padded_rows(whole) else whole
 
@@ -928,22 +1055,60 @@ class OffloadSwitchGLU(nn.Module):
         c = self.cache
         d_model = flat_x.shape[-1]
         ids_np = np.asarray(ids, dtype=np.int64)
+        hist = np.bincount(ids_np, minlength=c.n_experts)
+        c._score_prefill(hist)
         resident = np.zeros(c.n_experts, dtype=np.bool_)
         resident[c.slot_expert[c.slot_expert >= 0]] = True
-        # Resident experts first: a miss evicts only experts already used.
-        rank = ids_np + (~resident[ids_np]) * c.n_experts
-        order = np.argsort(rank, kind="stable")  # routes grouped by expert
+        hotness = c._hotness()
+        if c.hot_cap > 0:
+            expert_rank = np.empty(c.n_experts, dtype=np.int64)
+            expert_rank[np.argsort(hotness, kind="stable")] = np.arange(c.n_experts)
+            # Resident experts run first; non-resident run coldest-first so hot
+            # experts finish resident at decode start.
+            rank = expert_rank[ids_np] + (~resident[ids_np]) * c.n_experts
+        else:
+            rank = ids_np + (~resident[ids_np]) * c.n_experts
+        order = np.argsort(rank, kind="stable")
         sorted_ids = ids_np[order]
-        # every position where a new expert's run begins, chunked by capacity
         run_starts = np.flatnonzero(np.diff(sorted_ids)) + 1
         run_starts = np.concatenate(([0], run_starts))
-        chunks = _expert_route_chunks(run_starts, len(ids), c.capacity)
+        stream_cold = False
+        if c.hot_cap > 0 and len(c.slot_of) >= c.hot_cap:
+            hot_slots = np.flatnonzero(c.slot_hot)
+            non_res = np.flatnonzero((hist > 0) & (~resident))
+            if hot_slots.size and non_res.size:
+                stream_cold = float(
+                    np.median(hotness[c.slot_expert[hot_slots]])
+                ) > float(np.median(hotness[non_res]))
+        if stream_cold:
+            res_end = int(np.count_nonzero(resident[sorted_ids]))
+            chunks = []
+            if res_end > 0:
+                res_starts = run_starts[run_starts < res_end]
+                chunks.extend(_expert_route_chunks(res_starts, res_end, c.capacity))
+            if res_end < len(ids):
+                cold_starts = run_starts[run_starts >= res_end] - res_end
+                cold_chunks = _expert_route_chunks(
+                    cold_starts, len(ids) - res_end, c.win_cap, pad_capacity=c.capacity
+                )
+                chunks.extend((s + res_end, e + res_end) for s, e in cold_chunks)
+        else:
+            chunks = _expert_route_chunks(run_starts, len(ids), c.capacity)
+        rebuild_hot = not stream_cold and c.hot_cap > 0
+        if rebuild_hot:
+            c.slot_hot[:] = False
+            c._hot_count = 0
         outs = []
         ahead: dict = {}
         try:
             for n, (start, end) in enumerate(chunks):
                 chunk_ids = sorted_ids[start:end]
-                c._ensure_ids(np.unique(chunk_ids).tolist(), pending=ahead)
+                c._ensure_ids(
+                    np.unique(chunk_ids).tolist(),
+                    pending=ahead,
+                    update_scores=False,
+                    promote=not rebuild_hot,
+                )
                 ahead = {}
                 n_routes = end - start
                 padded_routes = n_routes
@@ -979,6 +1144,8 @@ class OffloadSwitchGLU(nn.Module):
                 outs.append(o)
         finally:
             _drain(ahead)
+            if rebuild_hot:
+                c._assign_hot_tier()
         out = mx.concatenate(outs, axis=0)
         inverse = np.empty(order.size, dtype=np.int32)
         inverse[order] = np.arange(order.size, dtype=np.int32)
@@ -1014,7 +1181,17 @@ class OffloadSwitchGLU(nn.Module):
         if load_routes is None:
             return None
         c = self.cache
-        decay = (c._calls + 1) % SCORE_DECAY_EVERY == 0
+        calls = c._calls + 1
+        decay = SCORE_DECAY if calls % SCORE_DECAY_EVERY == 0 else 1.0
+        extra = {}
+        if c.hot_cap > 0:
+            slow_scale = _SLOW_SCORE_WEIGHT * (
+                _SLOW_SCORE_DECAY if calls % _SLOW_SCORE_DECAY_EVERY == 0 else 1.0
+            )
+            extra = {
+                "hot": c.slot_hot.tobytes(),
+                "slow_bias": (slow_scale * c.score_slow).astype(np.float32).tobytes(),
+            }
         return load_routes(
             mx.contiguous(indices),
             [c.resident[name][field] for name, field in c.fields],
@@ -1022,7 +1199,8 @@ class OffloadSwitchGLU(nn.Module):
             c.slot_expert.tolist(),
             c.free,
             c.score.tobytes(),
-            SCORE_DECAY if decay else 1.0,
+            decay,
+            **extra,
         )
 
     def _schedule_reads(self, indices, reads):
@@ -1043,8 +1221,13 @@ class OffloadSwitchGLU(nn.Module):
             if outcome is not None:
                 scores, hits, misses, update, error = outcome
                 if update is not None:
+                    prev = c.slot_expert.copy()
                     c.free, c.slot_expert[:], c.slot_of, c.map = update
                     c.warm = len(c.slot_of) == c.n_experts
+                    if c.hot_cap > 0:
+                        changed = (c.slot_expert != prev) | (c.slot_expert < 0)
+                        c.slot_hot[changed] = False
+                        c._hot_count = int(c.slot_hot.sum())
                 c.score[:] = np.frombuffer(scores, dtype=np.float32)
         except BaseException:
             c._allocate(c.capacity)
@@ -1055,8 +1238,26 @@ class OffloadSwitchGLU(nn.Module):
         c.hits += hits
         c.misses += misses
         c.fetched_bytes += misses * c.expert_bytes
+        valid = np.empty(0, dtype=np.int64)
+        if not error:
+            slot_idx = np.asarray(slots, dtype=np.int64).reshape(-1)
+            slot_idx = slot_idx[(slot_idx >= 0) & (slot_idx < c.capacity)]
+            routed = c.slot_expert[slot_idx]
+            valid = routed[routed >= 0]
+            if valid.size:
+                np.add.at(c.score_slow, valid, 1.0)
+        if c._calls % _SLOW_SCORE_DECAY_EVERY == 0:
+            c.score_slow *= _SLOW_SCORE_DECAY
         if error:
             raise OSError(error, os.strerror(error))
+        if c.hot_cap > 0:
+            c._promote_cold_slots(fill_only=True)
+            if valid.size:
+                routed_ids = np.unique(valid)
+                for e in routed_ids[np.argsort(-c._hotness(routed_ids), kind="stable")]:
+                    slot = c.slot_of.get(int(e))
+                    if slot is not None and not c.slot_hot[slot]:
+                        c._maybe_promote(slot, int(e))
 
     def _gather_slots(self, x, slots):
         c = self.cache
