@@ -465,3 +465,50 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, flat):
     assert moe_offload_compatibility(tmp_path)[0] is False
     full = checkpoint.stat().st_size
     assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full
+
+
+def test_qwen4_moe_text_only_checkpoint_is_compatible(tmp_path):
+    tensors = _checkpoint(tmp_path, "qwen4_moe")
+    flat = {k.removeprefix("language_model."): v for k, v in tensors.items()}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), flat)
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+
+
+def test_qwen4_moe_text_only_checkpoint_is_offloaded(tmp_path):
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_lm.models.qwen3_5_moe import Model, ModelArgs
+
+    from omlx.patches.moe_expert_offload import apply_moe_expert_offload
+
+    # Same module tree as the vendored qwen4_moe language model.
+    config = dict(
+        model_type="qwen3_5_moe",
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=128,
+        num_experts=16,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        full_attention_interval=1,
+    )
+    model = Model(ModelArgs.from_dict(config))
+    nn.quantize(model, group_size=32, bits=4)
+    weights = dict(tree_flatten(model.parameters()))
+    flat = {k.removeprefix("language_model."): v for k, v in weights.items()}
+    config.update(model_type="qwen4_moe", quantization={"group_size": 32, "bits": 4})
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), flat)
+
+    inputs = mx.array([[1, 2, 3]])
+    expected = model(inputs)
+    mx.eval(expected)
+    assert apply_moe_expert_offload(model, tmp_path, 0.25) == 2
+    actual = model(inputs)
+    mx.eval(actual)
+    assert mx.array_equal(expected, actual).item()

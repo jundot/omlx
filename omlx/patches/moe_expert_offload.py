@@ -1164,7 +1164,9 @@ def apply_moe_expert_offload(
             logger.info("moe expert offload: keeping MTP head resident: %s", path)
             continue
         checkpoint_path = (
-            _qwen35_checkpoint_prefix(store, path) if kind == "qwen3_5_moe" else path
+            _qwen35_checkpoint_prefix(store, path)
+            if kind in ("qwen3_5_moe", "qwen4_moe")
+            else path
         )
         view, reason = _resolve_store_view(glu, store, checkpoint_path)
         if view is None:
