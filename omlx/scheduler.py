@@ -56,7 +56,7 @@ from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
-from .cache.paged_cache import PagedCacheManager
+from .cache.paged_cache import PagedCacheManager, resolve_block_extra_keys
 from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
     _RESTORE_POOL_FLUSH_BYTES,
@@ -711,6 +711,20 @@ class _InflightStoreInfo:
     extra_key_token_start: int | None = None
     extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None
     shared_prefix_len: int = 0  # Shared system-prefix tail the store also writes
+
+
+class _CacheKeys(NamedTuple):
+    extra_keys: tuple[Any, ...] | None
+    extra_key_token_start: int | None
+    extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None
+
+
+def _cache_keys(request: Request) -> _CacheKeys:
+    return _CacheKeys(
+        request.vlm_extra_keys_for_cache,
+        request.vlm_extra_key_token_start_for_cache,
+        request.vlm_extra_key_ranges_for_cache,
+    )
 
 
 @dataclass
@@ -2851,7 +2865,9 @@ class Scheduler:
         # token where the new prompt diverges from what was cached.
         # Always maintained (int32 arrays, maxlen=4) so large re-prefills
         # can log their divergence point at INFO (#2333).
-        self._cache_probe_seqs: deque[tuple[str, array | list[int]]] = deque(maxlen=4)
+        self._cache_probe_seqs: deque[tuple[str, array | list[int], _CacheKeys]] = (
+            deque(maxlen=4)
+        )
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -11196,6 +11212,23 @@ class Scheduler:
                 return i
         return n
 
+    @staticmethod
+    def _common_key_prefix_len(n: int, a: _CacheKeys, b: _CacheKeys) -> int:
+        starts: set[int] = set()
+        for extra_keys, key_start, key_ranges in (a, b):
+            if key_ranges:
+                starts.update(start for start, _ in key_ranges)
+            elif extra_keys is not None:
+                starts.add(key_start or 0)
+        for start in sorted(starts):
+            if start >= n:
+                break
+            if resolve_block_extra_keys(start + 1, *a) != resolve_block_extra_keys(
+                start + 1, *b
+            ):
+                return start
+        return n
+
     # A re-prefill this large is a seconds-long event worth one INFO line
     # when a recently stored sequence shared at least a full block with the
     # prompt (i.e. the cache was relevant but could not cover the request).
@@ -11245,9 +11278,12 @@ class Scheduler:
                 "unreused_common_prefix_tokens": 0,
             }
             return
+        keys = _cache_keys(request)
         best_id, best_seq, best_p = None, None, -1
-        for ref_id, seq in list(self._cache_probe_seqs):
-            p = self._common_prefix_len(prompt, seq)
+        for ref_id, seq, seq_keys in list(self._cache_probe_seqs):
+            p = self._common_key_prefix_len(
+                self._common_prefix_len(prompt, seq), keys, seq_keys
+            )
             if p > best_p:
                 best_id, best_seq, best_p = ref_id, seq, p
         if best_seq is None:
@@ -15346,6 +15382,7 @@ class Scheduler:
                                     (
                                         request.request_id,
                                         array("i", token_sequence_to_store),
+                                        _cache_keys(request),
                                     )
                                 )
                                 with self._phase_timer("store_cache_main_collect"):
