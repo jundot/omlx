@@ -8,13 +8,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from omlx.engine import lookatmyquant as lookatmyquant_module
 from omlx.engine.lookatmyquant import LookAtMyQuantEngine
 
 
-def _chunk(text, finish=None):
+def _chunk(text, finish=None, token_ids=(7,)):
     return types.SimpleNamespace(
         text=text,
-        token_ids=[7],
+        token_ids=list(token_ids),
         finish_reason=finish,
         prompt_tokens=5,
         generation_tokens=2,
@@ -29,7 +30,12 @@ def _chunk(text, finish=None):
 def fake_runtime():
     runtime = MagicMock()
     runtime.encode_messages.return_value = [1, 2, 3]
-    chunks = [_chunk("Hel"), _chunk("lo"), _chunk("!", finish="stop")]
+    # The runtime's terminal chunk always carries an empty token_ids.
+    chunks = [
+        _chunk("Hel"),
+        _chunk("lo"),
+        _chunk("!", finish="stop", token_ids=()),
+    ]
     runtime.stream_tokens.side_effect = lambda *a, **k: iter(chunks)
     return runtime
 
@@ -125,13 +131,98 @@ class TestGeneration:
             async for _ in engine.stream_chat([{"role": "user", "content": "hi"}]):
                 pass
 
-    async def test_stop_on_idle_engine_is_a_noop(self, engine, monkeypatch):
-        import omlx.engine_core
+    async def test_count_chat_tokens_uses_the_runtime_encoder(self, engine):
+        count = engine.count_chat_tokens(
+            [{"role": "user", "content": "hi"}],
+            chat_template_kwargs={"enable_thinking": True},
+        )
+        assert count == 3
+        engine._runtime.encode_messages.assert_called_with(
+            [{"role": "user", "content": "hi"}], thinking=True
+        )
 
+    async def test_load_runs_on_the_mlx_executor(self, monkeypatch, fake_runtime):
+        used = []
+        module = types.ModuleType("runtime_mlx")
+        module.Runtime = MagicMock()
+        module.Runtime.load.return_value = fake_runtime
+        monkeypatch.setitem(sys.modules, "runtime_mlx", module)
+
+        class RecordingExecutor:
+            def submit(self, fn, *args):
+                used.append(True)
+                future = __import__("concurrent.futures").futures.Future()
+                future.set_result(fn(*args))
+                return future
+
+        monkeypatch.setattr(
+            lookatmyquant_module, "get_mlx_executor", lambda: RecordingExecutor()
+        )
+        eng = LookAtMyQuantEngine("/fake/model")
+        await eng.start()
+        assert used == [True]
+
+    async def test_collect_accumulates_tokens_across_chunks(self, engine):
+        # The terminal chunk has no ids, so taking them from it yields [].
+        out = await engine.chat([{"role": "user", "content": "hi"}])
+        assert out.text == "Hello!"
+        assert out.tokens == [7, 7]
+
+    async def test_the_server_request_id_reaches_the_cancel_registry(self, engine):
+        # server.py passes the id as "_request_id"; a bare "request_id" key
+        # leaves the registry empty and makes abort_request unreachable.
+        seen = []
+
+        async def consume():
+            async for _ in engine.stream_chat(
+                [{"role": "user", "content": "hi"}], _request_id="req-live"
+            ):
+                seen.append(engine._cancels.get("req-live") is not None)
+
+        await consume()
+        assert seen, "stream produced no chunks"
+        assert any(seen), "the request id never reached _register_cancel"
+
+    async def test_abort_request_stops_a_live_stream(self, engine):
+        # A stream that never ends on its own: only the abort can stop it.
+        def endless(*_args, **_kwargs):
+            while True:
+                yield _chunk("x")
+
+        engine._runtime.stream_tokens.side_effect = endless
+
+        seen = []
+
+        async def consume():
+            async for chunk in engine.stream_chat(
+                [{"role": "user", "content": "hi"}], _request_id="req-live"
+            ):
+                seen.append(chunk.text)
+                if len(seen) == 3:
+                    assert await engine.abort_request("req-live") is True
+
+        # The pump fills the queue ahead of the consumer, so a few buffered
+        # chunks still arrive. What matters is that the stream ends at all:
+        # without the abort this generator never terminates.
+        await asyncio.wait_for(consume(), timeout=10)
+        assert len(seen) >= 3
+
+    async def test_abort_request_returns_false_for_an_unknown_id(self, engine):
+        assert await engine.abort_request("never-registered") is False
+
+    async def test_request_after_stop_raises_instead_of_attribute_error(self, engine):
+        await engine.stop()
+        with pytest.raises(RuntimeError, match="not loaded"):
+            engine.count_chat_tokens([{"role": "user", "content": "hi"}])
+
+    async def test_stats_carry_the_engine_type(self, engine):
+        assert engine.get_stats()["engine_type"] == "lookatmyquant"
+
+    async def test_stop_on_idle_engine_is_a_noop(self, engine, monkeypatch):
         calls = []
         engine._runtime = None
         monkeypatch.setattr(
-            omlx.engine_core, "get_mlx_executor", lambda: calls.append(True)
+            lookatmyquant_module, "get_mlx_executor", lambda: calls.append(True)
         )
         await engine.stop()
         assert calls == []

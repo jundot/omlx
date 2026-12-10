@@ -1767,19 +1767,21 @@ def _gemma4_text_only_prefers_llm_engine(config: dict) -> bool:
     return not _has_merged_mtp_head(config)
 
 
-_LOOKATMYQUANT_FORMATS = ("qwen4-packed", "inkling2-packed", "turbo4-packed")
-
-
 def _detect_lookatmyquant_format(model_path: Path) -> bool:
-    """True when manifest.json marks a LookAtMyQuant packed checkpoint."""
+    """True when the vendor runtime recognises this packed checkpoint.
+
+    The runtime owns the list of layouts it can open, so it is asked rather
+    than mirrored here: a format it learns to serve is picked up for free.
+    """
     try:
-        manifest = json.loads((model_path / "manifest.json").read_text())
-    except (OSError, ValueError):
+        from runtime_mlx import detect_format
+    except ImportError:
         return False
-    return (
-        isinstance(manifest, dict)
-        and str(manifest.get("format", "")).startswith(_LOOKATMYQUANT_FORMATS)
-    )
+    try:
+        detect_format(model_path)
+    except (FileNotFoundError, OSError, ValueError):
+        return False
+    return True
 
 
 def _register_model(
@@ -1858,7 +1860,11 @@ def _register_model(
             pass
 
         # Keep text-only capability metadata when selecting the VLM MTP engine.
-        if model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
+        # A packed checkpoint keeps its own engine: the MTP-head heuristics
+        # describe how to run safetensors, and cannot open packed weights.
+        if engine_type == "lookatmyquant":
+            pass
+        elif model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
             engine_type = "vlm"
             logger.info(
                 "%s is text-only Gemma 4 with a merged MTP head; serving it "

@@ -167,6 +167,12 @@ audio = [
     # python; uvicorn's ws="auto" picks it up when installed.
     "wsproto==1.2.0",
 ]
+lookatmyquant = [
+    # LookAtMyQuant runtime loader for packed models (qwen4-packed-1,
+    # inkling2-packed, turbo4-packed-1). Not published to PyPI; installed
+    # from the vendor repo, pinned to a commit for reproducibility.
+    "lookatmyquant @ git+https://github.com/ShinMegamiBoson/lookatmyquant.git@2d6dfc6528898fd09ed922d2edaad30aa6333cf4",
+]
 paroquant = [
     # ParoQuant runtime loader for paroquant-quantized models. Installed
     # with --no-deps semantics here because the official [mlx] extra pulls

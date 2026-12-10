@@ -3266,19 +3266,28 @@ async def update_model_settings(
             "audio_sts": "audio_sts",
             "decision": "decision",
         }
+        # A packed checkpoint is served by its own engine whatever the override
+        # says: the override picks a model type, not a loader, and packed
+        # weights cannot be opened by the batched or VLM engines.
+        from ..model_discovery import _detect_lookatmyquant_format, detect_model_type
+
+        packed = _detect_lookatmyquant_format(Path(entry.model_path))
         if override_value:
             entry.model_type = override_value
-            entry.engine_type = type_to_engine.get(override_value, "batched")
+            entry.engine_type = (
+                "lookatmyquant"
+                if packed
+                else type_to_engine.get(override_value, "batched")
+            )
         else:
             # Reset to auto-detected type
-            from ..model_discovery import _detect_lookatmyquant_format, detect_model_type
-
             detected_type = detect_model_type(Path(entry.model_path))
             entry.model_type = detected_type
-            if _detect_lookatmyquant_format(Path(entry.model_path)):
-                entry.engine_type = "lookatmyquant"
-            else:
-                entry.engine_type = type_to_engine.get(detected_type, "batched")
+            entry.engine_type = (
+                "lookatmyquant"
+                if packed
+                else type_to_engine.get(detected_type, "batched")
+            )
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
