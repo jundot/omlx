@@ -18,8 +18,8 @@ from pydantic import BaseModel, Field, field_validator
 class SystemOneQuestion(BaseModel):
     """One typed question about the state."""
 
-    type: Literal["noul", "choice", "score"]
-    """noul: yes/no probability. choice: one option key. score: ordered level."""
+    type: Literal["noul", "choice", "score", "text"]
+    """noul: yes/no probability. choice: option key. score: ordered level. text: d1 span."""
 
     instructions: Any = None
     """The question text, or any JSON value."""

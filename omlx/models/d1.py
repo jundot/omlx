@@ -18,7 +18,9 @@ import mlx.core as mx
 import numpy as np
 from mlx_vlm.models.d1_lfm3_vl.d1 import SystemOne, pack_set, set_masks
 from mlx_vlm.models.d1_lfm3_vl.media import media_list, spoken
+from mlx_vlm.models.d1_lfm3_vl.pointer import state_positions
 from mlx_vlm.models.d1_lfm3_vl.prompt import (
+    Read,
     prefix_text,
     question_header,
     state_text,
@@ -146,13 +148,27 @@ class D1Model:
         for start in range(0, len(items), engine.set_size):
             group = slice(start, start + engine.set_size)
             suffixes = [text for text, _ in layouts[group]]
+            text = prefix + suffixes[0]
+            reads = any(isinstance(item, Read) for item in items[group])
+            if reads:
+                encoded = tokenizer(
+                    text, add_special_tokens=False, return_offsets_mapping=True
+                )
+                first_ids = encoded["input_ids"]
+                positions = state_positions(
+                    tokenizer, plan.state, prefix, text, engine.state_style,
+                    encoded=encoded,
+                )
+            else:
+                first_ids = tokenizer.encode(text, add_special_tokens=False)
+                positions = None
             ids, state_length, question, ends = pack_set(
                 tokenizer,
                 prefix,
                 suffixes,
                 header,
                 [offsets for _, offsets in layouts[group]],
-                tokenizer.encode(prefix + suffixes[0], add_special_tokens=False),
+                first_ids,
             )
             if self.limit is not None and len(ids) > self.limit:
                 raise DecisionContextLengthError(
@@ -161,7 +177,7 @@ class D1Model:
             hidden = yield from self._hidden(
                 ids, state_length, question, media, chunk_size
             )
-            probabilities += engine._read(items[group], ends, hidden, None)
+            probabilities += engine._read(items[group], ends, hidden, positions)
             input_tokens += len(ids)
         # The expected level, as the other /v1/systemone models answer a score.
         answers = {
