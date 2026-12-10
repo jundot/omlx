@@ -2317,7 +2317,7 @@ class EnginePool:
                 entry.model_path,
                 target.draft_path,
                 context,
-                settings.splash_kv_format,
+                target.kv_format_for(settings.splash_kv_format),
                 target.binary.version,
             )
 
@@ -2512,11 +2512,12 @@ class EnginePool:
         if requested_context:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
+        kv_format = target.kv_format_for(integrations.splash_kv_format)
         if requested_context and budget < splash_memory_estimate(
             entry.model_path,
             target.draft_path,
             requested_context,
-            integrations.splash_kv_format,
+            kv_format,
             target.binary.version,
         ):
             # The budget cannot hold the explicit limit (the room under the
@@ -2549,7 +2550,7 @@ class EnginePool:
             options=SplashOptions(
                 max_context=requested_context,
                 max_memory_bytes=budget,
-                kv_format=integrations.splash_kv_format,
+                kv_format=kv_format,
                 activations=integrations.splash_activations,
                 ane_prefill=integrations.splash_ane_prefill,
                 cache_disk_bytes=cache_disk_bytes,

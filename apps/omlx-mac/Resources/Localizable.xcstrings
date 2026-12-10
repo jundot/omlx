@@ -15678,7 +15678,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "int8 holds about twice the context of bf16 in the same memory."
+            "value" : "int8 holds about twice the context of bf16 in the same memory. nvfp4 holds about 1.7 times int8's on Qwen4-35B-A3B alone, the KV that model was trained with; other Splash models stay on int8. Needs Splash 1.8.0 or later."
           }
         },
         "it" : {
