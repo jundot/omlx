@@ -73,6 +73,8 @@ from omlx.model_discovery import (
     decision_kind,
 )
 from omlx.model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+from omlx.patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
+from omlx.patches.bailing_moe_v3_vl import apply_ling_vl_patch, with_nextn_default
 
 logger = logging.getLogger(__name__)
 
@@ -431,8 +433,8 @@ def _is_vlm_load(config: dict) -> bool:
     ``mlx_vlm.speculative.drafters.<type>`` lookup and fails.
     """
     model_type = str(config.get("model_type", "")).lower().replace("-", "_")
-    if inkling2_layout.is_inkling2(config):
-        # mlx-lm's Inkling 2 module holds the vision tower too.
+    if inkling2_layout.is_inkling2(config) or model_type == LING_VL_MODEL_TYPE:
+        # mlx-lm's Inkling 2 and Ling 3.2 modules hold the vision tower too.
         return False
     return model_type in VLM_NATIVE_TEXT_MODEL_TYPES or (
         _has_vision_subconfig(config)
@@ -472,7 +474,8 @@ def _uses_quantized_source_sensitivity(config: dict) -> bool:
         return True
     return quant_method == "fp8" and (
         _is_deepseek_v4_config(config)
-        or config.get("model_type") in ("bailing_hybrid", "ernie5_5_moe")
+        or config.get("model_type")
+        in ("bailing_hybrid", LING_VL_MODEL_TYPE, "ernie5_5_moe")
         or (
             config.get("model_type") in {"mimo_v2", "mimo_v2_flash"}
             and quantization_config.get("store_dtype") == "mxfp4"
@@ -1029,7 +1032,8 @@ def universal_quant_predicate(
 
 def _is_vision_tensor(name: str) -> bool:
     """Check if a tensor belongs to the vision encoder/projector."""
-    if name.startswith("mlp1."):
+    # Ling 3.2 Flash projects image features with a root-level linear_proj.
+    if name.startswith(("mlp1.", "linear_proj.")):
         return True
     return any(
         p in name
@@ -4190,6 +4194,8 @@ def estimate_bpw_and_size(
     ernie5_5_oq.check_level(config, oq_level)
     if text_only and decision_kind(source, config) == "d3":
         raise ValueError("Decision 3.0 requires its vision encoder")
+    if text_only and config.get("model_type") == LING_VL_MODEL_TYPE:
+        raise ValueError("oQ has no text-only output for Ling 3.2 Flash")
 
     weight_files = _source_weight_files(source)
     if not weight_files:
@@ -4843,6 +4849,7 @@ def _normalize_mtp_in_config(config: dict) -> None:
     while the actual mtp.* tensors are stripped, producing the
     "Missing N parameters" load error we hit on Qwen3.5-27B.
     """
+    config.update(with_nextn_default(config))
     for key in (
         "mtp_num_hidden_layers",
         "num_nextn_predict_layers",
@@ -4997,6 +5004,7 @@ def _build_model_sanitizer(
         or model_type in VLM_NATIVE_TEXT_MODEL_TYPES
     ) and not (
         mlx_lm_text_only
+        or model_type == LING_VL_MODEL_TYPE
         or (
             text_only
             and model_type
@@ -5327,6 +5335,9 @@ def _build_model_sanitizer(
                 apply_bailing_hybrid_patch()
             except Exception as patch_err:
                 logger.warning(f"bailing_hybrid patch not applied: {patch_err}")
+
+        if config.get("model_type") == LING_VL_MODEL_TYPE:
+            apply_ling_vl_patch()
 
         # Apply mlx-lm MTP patch so the patched __init__/sanitize handle
         # mtp.* tensors correctly. Idempotent — apply() is a no-op once
@@ -7562,6 +7573,8 @@ def quantize_oq_streaming(
     if inkling2_layout.is_inkling2(config):
         # The model class is needed before any calibration load registers it.
         apply_inkling2_patch()
+    if normalized_model_type == LING_VL_MODEL_TYPE and text_only:
+        raise ValueError("oQ has no text-only output for Ling 3.2 Flash")
     mimo_multimodal = (
         normalized_model_type in {"mimo_v2", "mimo_v2_flash"}
         and _has_vision_subconfig(config)

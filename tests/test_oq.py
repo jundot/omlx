@@ -974,6 +974,16 @@ class TestNormalizeMtpInConfig:
         # Non-mtp fields untouched.
         assert cfg["text_config"]["num_hidden_layers"] == 64
 
+    def test_ling_vl_without_a_nextn_count_declares_no_mtp(self):
+        from omlx.oq import _normalize_mtp_in_config
+        from omlx.utils.model_loading import _has_mtp_heads
+
+        # The released Ling 3.2 Flash config ships a nextn layer it does not declare.
+        cfg = {"model_type": "bailing_moe_v3_vl", "text_config": {}}
+        _normalize_mtp_in_config(cfg)
+        assert cfg["text_config"] == {"num_nextn_predict_layers": 0}
+        assert not _has_mtp_heads(cfg)
+
     def test_removes_dspark_discriminator_fields(self):
         from omlx.oq import _normalize_mtp_in_config
 

@@ -232,7 +232,7 @@ Run `python -m pytest -q tests/test_bailing_hybrid_patch.py -k mtp` for the Ling
 
 ### Ling 3.2 Flash vision
 
-Run `python -m pytest -q tests/test_bailing_moe_v3_vl.py` for Ling 3.2 Flash (`bailing_moe_v3_vl`). A tiny random-weight model checks that a text prompt gives the Ling 3.x text model's logits with and without M-RoPE position ids, that image features replace the image tokens at the reference T/H/W positions and rope delta, and that the processor ends each image block with a newline. A released-layout checkpoint with an FP8 projection and no `num_nextn_predict_layers` must load strictly with its vision tower and nextn layer. Parity with the reference PyTorch model and image quality need the real checkpoint.
+Run `python -m pytest -q tests/test_bailing_moe_v3_vl.py` for Ling 3.2 Flash (`bailing_moe_v3_vl`). A tiny random-weight model checks that a text prompt gives the Ling 3.x text model's logits with and without M-RoPE position ids, that image features replace the image tokens at the reference T/H/W positions and rope delta, and that the processor ends each image block with a newline. A released-layout checkpoint with an FP8 projection and no `num_nextn_predict_layers` must load strictly with its vision tower and nextn layer, and oQ with Preserve MTP must keep `linear_proj` in full precision and keep the MTP head. Parity with the reference PyTorch model and image quality need the real checkpoint.
 
 ### Batched DFlash drafter
 

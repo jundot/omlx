@@ -14,6 +14,7 @@ from mlx_lm.utils import load_model
 from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
 
 from omlx.models.vlm import VLMModelAdapter
+from omlx.oq import quantize_oq_streaming
 from omlx.patches.bailing_moe_v3_vl import vlm
 from omlx.patches.bailing_moe_v3_vl.model import Model, ModelArgs, bailing_hybrid
 from omlx.patches.bailing_moe_v3_vl.vlm import Processor
@@ -439,6 +440,29 @@ def test_fp8_checkpoint_loads_vision_tower_and_nextn_layer(tmp_path, mtp_active)
         "mtp.0.eh_proj.weight",
     ):
         assert mx.array_equal(loaded[key], expected[key]), key
+
+
+def test_oq_keeps_vision_tower_and_mtp_head(tmp_path, mtp_active):
+    config = _config()
+    source = tmp_path / "ling32"
+    _write_fp8_checkpoint(source, Model(ModelArgs.from_dict(config)), config)
+    output = tmp_path / "oQ4"
+
+    quantize_oq_streaming(
+        str(source),
+        str(output),
+        4,
+        enhanced=False,
+        preserve_mtp=True,
+        sensitivity_map_override={i: i + 1.0 for i in range(4)},
+    )
+    maybe_apply_pre_load_patches(str(output))
+    set_mtp_active(True)
+    model, _ = load_model(output, strict=True)
+
+    assert type(model.linear_proj.layers[0]) is nn.Linear
+    assert isinstance(model.model.layers[1].attention.q_proj, nn.QuantizedLinear)
+    assert type(model.mtp[0].eh_proj) is nn.Linear
 
 
 def test_processor_ends_each_image_block_with_a_newline_and_escapes_markers(
