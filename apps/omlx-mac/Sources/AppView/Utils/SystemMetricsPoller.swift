@@ -46,7 +46,7 @@ final class SystemMetricsPoller {
     }
 
     private func tick() {
-        gpuUsage = SystemStatsSampler.GPUStatistics()?.usage
+        gpuUsage = SystemStatsSampler.sampleGPU()?.usage
         thermalState = ProcessInfo.processInfo.thermalState
         ramTotalBytes = ProcessInfo.processInfo.physicalMemory
         if let used = Self.readRamUsedBytes() {

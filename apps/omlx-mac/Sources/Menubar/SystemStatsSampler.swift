@@ -70,19 +70,6 @@ final class SystemStatsSampler {
         var total: UInt64
     }
 
-    struct GPUStatistics {
-        let usage: Double?
-        let memoryInUseBytes: UInt64?
-
-        init?() {
-            guard let statistics = SystemStatsSampler.readGPUStatistics() else {
-                return nil
-            }
-            usage = statistics.usage.map { min(1, max(0, $0.doubleValue / 100)) }
-            memoryInUseBytes = statistics.memory.map { UInt64(truncating: $0) }
-        }
-    }
-
     private var previousTicks: [CPUTicks]?
     private var eHistory: [Double] = []
     private var pHistory: [Double] = []
@@ -106,7 +93,7 @@ final class SystemStatsSampler {
             previousTicks = ticks
         }
 
-        if let gpu = GPUStatistics() {
+        if let gpu = Self.sampleGPU() {
             snapshot.gpuUsage = gpu.usage
             snapshot.gpuMemoryInUseBytes = gpu.memoryInUseBytes
             if let usage = gpu.usage {
@@ -226,6 +213,14 @@ final class SystemStatsSampler {
     }
 
     // MARK: - GPU
+
+    nonisolated static func sampleGPU() -> (usage: Double?, memoryInUseBytes: UInt64?)? {
+        guard let (usage, memory) = readGPUStatistics() else { return nil }
+        return (
+            usage: usage.map { min(1, max(0, $0.doubleValue / 100)) },
+            memoryInUseBytes: memory.map { UInt64(truncating: $0) }
+        )
+    }
 
     /// Reads the accelerator's PerformanceStatistics dictionary (public
     /// IOKit registry, no entitlements). Apple Silicon exposes one AGX
