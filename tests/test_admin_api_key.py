@@ -2,6 +2,7 @@
 """Tests for admin API key management (validation, setup, login, settings update)."""
 
 import asyncio
+import importlib.metadata
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -1028,6 +1029,22 @@ class TestStatsSecurity:
         mock_resolve.assert_not_called()
         call_args = mock_metrics.get_snapshot.call_args
         assert call_args.kwargs["model_id"] == ""
+
+    def test_engine_info_reads_package_metadata_once(self):
+        admin_routes._get_engine_info.cache_clear()
+        try:
+            with patch(
+                "importlib.metadata.distribution",
+                side_effect=importlib.metadata.PackageNotFoundError,
+            ) as distribution:
+                first = admin_routes._get_engine_info()
+                second = admin_routes._get_engine_info()
+        finally:
+            admin_routes._get_engine_info.cache_clear()
+
+        assert distribution.call_count == 5
+        assert second == first
+        assert first["mlx-lm"] == {"name": "mlx-lm", "version": None, "commit": None, "url": None}
 
 
 class TestRuntimeCacheObservability:
