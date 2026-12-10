@@ -7068,11 +7068,13 @@ def _weighted_affine_quantize(w, group_size: int, bits: int, importance):
     return packed, scales, biases
 
 
-# H + 3 * mean(diag(H)) * I keeps the code refinement from overfitting the
-# calibration data, and keeps h[j][j] off zero for channels that never fire.
+# H + 3 diag(H) keeps the code refinement from overfitting the calibration data.
 _OQE_REFINE_SAMPLES = 176
 _OQE_REFINE_EXTRA_SAMPLES = 16
 _OQE_REFINE_SHRINK = 3.0
+# Channels below this fraction of the mean Hessian diagonal carry no
+# calibration signal and are given the mean prior instead.
+_OQE_REFINE_IDLE_FLOOR = 1e-4
 _OQE_REFINE_SWEEPS = 4
 _OQE_REFINE_PASSES = 2
 _OQE_REFINE_CHUNK_ELEMS = 1 << 26
@@ -7188,10 +7190,14 @@ def _shrunk_gram(gram):
     in_dim = int(gram.shape[-1])
     gram = gram.reshape(-1, in_dim, in_dim).astype(mx.float32)
     idx = mx.arange(in_dim)
-    # Toward the mean diagonal: an idle input channel leaves h[j][j] near zero
-    # while off-diagonals stay large, so q - r/(s*h[j][j]) runs to the bounds.
-    mean_diag = mx.mean(gram[:, idx, idx], axis=-1, keepdims=True)
-    gram = gram.at[:, idx, idx].add(_OQE_REFINE_SHRINK * mean_diag)
+    # H + 3 diag(H) keeps the code refinement from overfitting the calibration
+    # data. A channel whose diagonal is below _OQE_REFINE_IDLE_FLOOR of the
+    # mean has no calibration signal; give it the mean diagonal so the
+    # refinement cannot run its codes to the bounds.
+    diag = gram[:, idx, idx]
+    mean_diag = mx.mean(diag, axis=-1, keepdims=True)
+    diag = mx.where(diag < _OQE_REFINE_IDLE_FLOOR * mean_diag, mean_diag, diag)
+    gram = gram.at[:, idx, idx].add(_OQE_REFINE_SHRINK * diag)
     mx.eval(gram)
     return gram
 
