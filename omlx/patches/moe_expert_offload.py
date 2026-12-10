@@ -488,7 +488,11 @@ class ExpertCache:
         self.inflight: dict[int, tuple[int, list]] = {}
         # Prefetched experts published but not yet routed to.
         self.prefetched_unused: set[int] = set()
+        # Wrong guesses cancelled while some of their reads were already
+        # running: the slot holds a mix of experts until those reads finish.
+        self.discarded: dict[int, list] = {}
         self.prefetch_issued = self.prefetch_used = self.prefetch_evicted_unused = 0
+        self.prefetch_cancelled = 0
         self._allocate(self.full_capacity)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
 
@@ -646,18 +650,27 @@ class ExpertCache:
             )
         return table[slot * row : (slot + 1) * row]
 
-    def _reserve(self, protected=frozenset()) -> int:
-        """Claim a slot, evicting the lowest-count expert outside ``protected`` and in-flight prefetches."""
+    def _reserve(self, protected=frozenset(), wait: bool = True) -> int:
+        """Claim a slot, evicting the lowest-count expert outside ``protected`` and in-flight prefetches.
+
+        When every slot is protected or loading, ``wait`` lands the in-flight
+        prefetches to free one; without it the call returns -1 instead.
+        """
         if self.free:
             return self.free.pop()
         scores = self.score[self.slot_expert]
         # By slot owner rather than slot_of: a slot still loading belongs to
         # its expert before the expert is published.
         scores[np.isin(self.slot_expert, [*protected, *self.inflight])] = np.inf
-        if self.inflight and np.isinf(scores).all():
+        scores[list(self.discarded)] = np.inf
+        if np.isinf(scores).all():
+            if not wait:
+                return -1
             # Prefetches hold every unprotected slot (a cache shrunk to its
             # floor): land them so they become ordinary residents.
             self._settle(wait_all=True)
+            if self.free:
+                return self.free.pop()
             scores = self.score[self.slot_expert]
             scores[np.isin(self.slot_expert, list(protected))] = np.inf
         slot = int(np.argmin(scores))
@@ -723,20 +736,57 @@ class ExpertCache:
         if pool is None:
             return
         self._settle()
-        for e in dict.fromkeys(int(e) for e in ids):
+        guessed = dict.fromkeys(int(e) for e in ids)
+        for e in guessed:
             if e in self.slot_of or e in self.inflight:
                 continue
             # Half the slots stay evictable, so the next call's real misses
             # never have to wait for guesses to land.
             if len(self.inflight) >= self.capacity // 2:
                 break
-            slot = self._reserve()
+            # A guess never evicts a resident expert that is itself guessed,
+            # and never waits for a slot.
+            slot = self._reserve(guessed.keys(), wait=False)
+            if slot < 0:
+                break
             self.slot_expert[slot] = e
             self.inflight[e] = (slot, self._submit_into(pool, e, slot))
             self.prefetch_issued += 1
 
+    def _cancel_wrong(self, needed) -> None:
+        """Drop in-flight guesses the call does not route to, once its routes are known.
+
+        Queued reads are cancelled, so the call's real misses do not wait
+        behind them on the IO pool; a guess whose reads all finished is kept.
+        """
+        for e, (slot, group) in list(self.inflight.items()):
+            if e in needed:
+                continue
+            futures = [f for _, _, _, f in group]
+            cancelled = [f.cancel() for f in futures]
+            if not any(cancelled):
+                continue
+            del self.inflight[e]
+            self.prefetch_cancelled += 1
+            if all(f.done() for f in futures):
+                self.slot_expert[slot] = -1
+                self.free.append(slot)
+            else:
+                self.discarded[slot] = futures
+        for slot, futures in list(self.discarded.items()):
+            if all(f.done() for f in futures):
+                del self.discarded[slot]
+                self.slot_expert[slot] = -1
+                self.free.append(slot)
+
     def _settle(self, need=frozenset(), wait_all: bool = False) -> None:
         """Publish in-flight prefetches that finished, waiting for those in ``need``."""
+        if wait_all and self.discarded:
+            wait([f for futures in self.discarded.values() for f in futures])
+            for slot in self.discarded:
+                self.slot_expert[slot] = -1
+                self.free.append(slot)
+            self.discarded.clear()
         for e, (slot, group) in list(self.inflight.items()):
             futures = [f for _, _, _, f in group]
             if not (wait_all or e in need) and not all(f.done() for f in futures):
@@ -808,7 +858,8 @@ class ExpertCache:
         self._bind_staging()
         pending = dict(pending or {})
         needed = list(dict.fromkeys(int(e) for e in ids))
-        if self.inflight:
+        if self.inflight or self.discarded:
+            self._cancel_wrong(frozenset(needed))
             self._settle(need=frozenset(needed))
         if self.prefetched_unused:
             used = self.prefetched_unused.intersection(needed)
@@ -1041,7 +1092,9 @@ class OffloadSwitchGLU(nn.Module):
         guess = None
         if self.predict_next is not None and not self.next_cache.warm:
             scores = self.predict_next(x)
-            guess = mx.argpartition(scores, kth=-_predictor.Q, axis=-1)[..., -_predictor.Q:]
+            guess = mx.argpartition(scores, kth=-_predictor.Q, axis=-1)[
+                ..., -_predictor.Q :
+            ]
             mx.async_eval(guess)
         flat = c._routes(indices)  # the sync
         hit = [e in c.slot_of for e in flat]  # residency before any install
@@ -1060,10 +1113,6 @@ class OffloadSwitchGLU(nn.Module):
             return y_hit
 
         slow = c._ensure_ids(flat, on_slow_read)
-        if guess is not None:
-            # After this layer's own reads are issued and waited on, so the
-            # guesses never queue ahead of a real miss on the IO pool.
-            self.next_cache.prefetch(guess.reshape(-1).tolist())
         if _timeline.ON:
             _timeline.sample_memory("ensured", c.layer)
             _timeline.note(
@@ -1089,8 +1138,14 @@ class OffloadSwitchGLU(nn.Module):
                 back[p] = row
             out = mx.take(y, mx.array(back, dtype=mx.int32), axis=0)
             out = out.reshape(indices.shape + (y.shape[-1],))
-        if slow:
+        if slow or guess is not None:
             mx.async_eval(out)
+        if guess is not None:
+            # After this layer's own reads, so guesses never queue ahead of
+            # its misses, and after its output is dispatched, so submitting
+            # them overlaps the GPU instead of delaying it. The next layer
+            # cancels the queued guesses it does not route to.
+            self.next_cache.prefetch(guess.reshape(-1).tolist())
         return out
 
     def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
@@ -1546,7 +1601,10 @@ def apply_moe_expert_offload(
         _link_lookahead_routers(routers)
     if _predictor.ON:
         for (wrapper, _, _), (following, _, _), score in zip(
-            routers, routers[1:], _predictor.scorers([gate for _, gate, _ in routers]), strict=False
+            routers,
+            routers[1:],
+            _predictor.scorers([gate for _, gate, _ in routers]),
+            strict=False,
         ):
             wrapper.predict_next = score
             wrapper.next_cache = following.cache
@@ -1814,6 +1872,7 @@ def moe_offload_stats(model=None, caches=None) -> dict:
             "issued": issued,
             "used": sum(c.prefetch_used for c in caches),
             "evicted_unused": sum(c.prefetch_evicted_unused for c in caches),
+            "cancelled": sum(c.prefetch_cancelled for c in caches),
         }
     copy_bytes = _copy_bytes(caches)
     if copy_bytes:  # only with mirrors

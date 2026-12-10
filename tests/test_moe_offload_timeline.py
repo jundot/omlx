@@ -302,7 +302,10 @@ class TestRouteCapture:
         ]
         blocks = [layer.experts for layer in model.layers]
         calls = [
-            (mx.random.normal((1, 3, D)).astype(mx.bfloat16), [[[1, 2], [3, 4], [5, 6]]]),
+            (
+                mx.random.normal((1, 3, D)).astype(mx.bfloat16),
+                [[[1, 2], [3, 4], [5, 6]]],
+            ),
             (mx.random.normal((1, 1, D)).astype(mx.bfloat16), [[[1, 8]]]),
         ]
         for x, routes in calls:
@@ -317,7 +320,10 @@ class TestRouteCapture:
         assert np.array_equal(got_x, want_x)
         got_logits = np.fromfile(out / "logits_01.f32", dtype=np.float32).reshape(-1, E)
         want_logits = np.concatenate(
-            [np.array(blocks[1].gate(x).reshape(-1, E).astype(mx.float32)) for x, _ in calls]
+            [
+                np.array(blocks[1].gate(x).reshape(-1, E).astype(mx.float32))
+                for x, _ in calls
+            ]
         )
         assert np.array_equal(got_logits, want_logits)
         routes = np.fromfile(out / "routes_01.i16", dtype=np.int16).reshape(-1, K)
@@ -325,7 +331,8 @@ class TestRouteCapture:
         calls_1 = np.fromfile(out / "calls_01.i64", dtype=np.int64).reshape(-1, 3)
         assert calls_1[:, 1:].tolist() == [[0, 3], [1, 1]]
         resident = np.unpackbits(
-            np.fromfile(out / "resident_01.u8", dtype=np.uint8).reshape(-1, E // 8), axis=1
+            np.fromfile(out / "resident_01.u8", dtype=np.uint8).reshape(-1, E // 8),
+            axis=1,
         )
         assert resident[0].sum() == 0
         assert set(np.flatnonzero(resident[1])) == {1, 2, 3, 4, 5, 6}
@@ -336,7 +343,11 @@ class TestRouteCapture:
         x = mx.random.normal((1, 2, D))
         routes = mx.array([[[1, 9], [4, 20]]], dtype=mx.int32)
         (tmp_path / "plain").mkdir()
-        plain = _wrapped(tmp_path / "plain", routers=True).layers[0].experts.switch_glu(x, routes)
+        plain = (
+            _wrapped(tmp_path / "plain", routers=True)
+            .layers[0]
+            .experts.switch_glu(x, routes)
+        )
         out = tmp_path / "capture"
         out.mkdir()
         monkeypatch.setattr(capture, "ON", True)
@@ -344,7 +355,11 @@ class TestRouteCapture:
         monkeypatch.setattr(capture, "_forward", -1)
         monkeypatch.setattr(capture, "_x_dtype", None)
         (tmp_path / "on").mkdir()
-        captured = _wrapped(tmp_path / "on", routers=True).layers[0].experts.switch_glu(x, routes)
+        captured = (
+            _wrapped(tmp_path / "on", routers=True)
+            .layers[0]
+            .experts.switch_glu(x, routes)
+        )
         assert mx.array_equal(plain, captured).item()
 
 
@@ -359,12 +374,16 @@ def gate_predictor(monkeypatch):
 
 
 def _guess(block, x, q):
-    return set(mx.argpartition(block.gate(x), kth=-q, axis=-1)[..., -q:].reshape(-1).tolist())
+    return set(
+        mx.argpartition(block.gate(x), kth=-q, axis=-1)[..., -q:].reshape(-1).tolist()
+    )
 
 
 @needs_mlx
 class TestRoutePrefetch:
-    def test_decode_call_prefetches_the_next_layers_guess(self, tmp_path, gate_predictor):
+    def test_decode_call_prefetches_the_next_layers_guess(
+        self, tmp_path, gate_predictor
+    ):
         model = _wrapped(tmp_path, n_layers=2, routers=True)
         first, second = (layer.experts for layer in model.layers)
         x = mx.random.normal((1, 1, D))
@@ -410,8 +429,12 @@ class TestRoutePrefetch:
         # Fill every other slot through the copying install path, then evict.
         for i in range(0, cache.capacity + 2, K):
             cache._install(others[i], protected=frozenset())
-            assert not cache.inflight, "a slot write must settle in-flight prefetches first"
-        assert cache.prefetch_evicted_unused + len(guess & set(cache.slot_of)) == len(guess)
+            assert not cache.inflight, (
+                "a slot write must settle in-flight prefetches first"
+            )
+        assert cache.prefetch_evicted_unused + len(guess & set(cache.slot_of)) == len(
+            guess
+        )
 
     def test_random_calls_keep_slot_tables_consistent(self, tmp_path, gate_predictor):
         model = _wrapped(tmp_path, n_layers=3, routers=True)
@@ -421,8 +444,34 @@ class TestRoutePrefetch:
             tokens = int(rng.choice([1, 1, 1, 3, 40]))
             x = mx.random.normal((1, tokens, D))
             for b in blocks:
-                routes = np.stack([rng.choice(E, K, replace=False) for _ in range(tokens)])
+                routes = np.stack(
+                    [rng.choice(E, K, replace=False) for _ in range(tokens)]
+                )
                 mx.eval(b.switch_glu(x, mx.array(routes[None], dtype=mx.int32)))
                 for c in (bb.switch_glu.cache for bb in blocks):
-                    owned = {int(e): s for s, e in enumerate(c.slot_expert) if e >= 0 and int(e) not in c.inflight}
-                    assert owned == c.slot_of, f"step {step} layer {c.layer}: {owned} vs {c.slot_of}"
+                    owned = {
+                        int(e): s
+                        for s, e in enumerate(c.slot_expert)
+                        if e >= 0 and int(e) not in c.inflight and s not in c.discarded
+                    }
+                    assert owned == c.slot_of, (
+                        f"step {step} layer {c.layer}: {owned} vs {c.slot_of}"
+                    )
+
+    def test_wrong_guesses_are_cancelled_when_the_routes_arrive(
+        self, tmp_path, gate_predictor
+    ):
+        model = _wrapped(tmp_path, n_layers=2, routers=True)
+        first, second = (layer.experts for layer in model.layers)
+        cache = second.switch_glu.cache
+        x = mx.random.normal((1, 1, D))
+        mx.eval(first.switch_glu(x, mx.array([[[0, 1]]], dtype=mx.int32)))
+        guess = set(cache.inflight) | set(cache.slot_of)
+        others = [e for e in range(E) if e not in guess][:K]
+        mx.eval(second.switch_glu(x, mx.array([[others]], dtype=mx.int32)))
+        cache._settle(wait_all=True)
+        kept = guess & set(cache.slot_of)
+        assert cache.prefetch_cancelled + len(kept) == len(guess), (
+            f"cancelled {cache.prefetch_cancelled} + kept {kept} vs guessed {guess}"
+        )
+        assert not cache.inflight and not cache.discarded

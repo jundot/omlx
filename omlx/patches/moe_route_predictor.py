@@ -41,7 +41,9 @@ def scorers(gates: list) -> list[Callable[[mx.array], mx.array] | None]:
             f"{SOURCE} holds {w.shape[0]} layer predictors for {len(gates)} wrapped layers; "
             "it was fitted on a different model"
         )
-    weights = [mx.array(w[layer]).astype(mx.bfloat16) for layer in range(len(gates) - 1)]
+    weights = [
+        mx.array(w[layer]).astype(mx.bfloat16) for layer in range(len(gates) - 1)
+    ]
     biases = [mx.array(b[layer]).astype(mx.bfloat16) for layer in range(len(gates) - 1)]
     mx.eval(*weights, *biases)
     out: list[Callable[[mx.array], mx.array] | None] = [
