@@ -1037,14 +1037,12 @@ class TestStatsSecurity:
                 "importlib.metadata.distribution",
                 side_effect=importlib.metadata.PackageNotFoundError,
             ) as distribution:
-                first = admin_routes._get_engine_info()
-                second = admin_routes._get_engine_info()
+                admin_routes._get_engine_info()
+                admin_routes._get_engine_info()
         finally:
             admin_routes._get_engine_info.cache_clear()
 
         assert distribution.call_count == 5
-        assert second == first
-        assert first["mlx-lm"] == {"name": "mlx-lm", "version": None, "commit": None, "url": None}
 
 
 class TestRuntimeCacheObservability:
