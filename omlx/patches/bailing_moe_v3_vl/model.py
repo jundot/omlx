@@ -54,16 +54,21 @@ class _HeadCache(KVCache):
     rope_deltas = None
 
 
+def text_model_args(args: ModelArgs):
+    """The Ling 3.x text model arguments of a Ling 3.2 Flash config."""
+    text_config = with_nextn_default(vars(args))["text_config"]
+    # The released config omits num_shared_experts; the reference config defaults it to 1.
+    text = {
+        "num_shared_experts": 1,
+        **text_config,
+        "quantization_config": args.quantization_config,
+    }
+    return bailing_hybrid.ModelArgs.from_dict(text)
+
+
 class Model(bailing_hybrid.Model):
     def __init__(self, args: ModelArgs):
-        text_config = with_nextn_default(vars(args))["text_config"]
-        # The released config omits num_shared_experts; the reference config defaults it to 1.
-        text = {
-            "num_shared_experts": 1,
-            **text_config,
-            "quantization_config": args.quantization_config,
-        }
-        super().__init__(bailing_hybrid.ModelArgs.from_dict(text))
+        super().__init__(text_model_args(args))
         if not self.args.rope_interleave:
             raise ValueError("Ling VL checkpoints need rope_interleave=true")
         if self.args.rope_scaling is not None:

@@ -7392,6 +7392,7 @@ def _resolve_stream_calibration(
     model_exceeds_ram: bool,
     model_type: str | None,
     block_fp8: bool = False,
+    mxfp4_routed: bool = False,
 ) -> bool:
     """Decide whether oQe calibration streams layers from the checkpoint.
 
@@ -7407,6 +7408,16 @@ def _resolve_stream_calibration(
     an AttributeError deep in the sourcer.
     """
     supported = _stream_calibration_supported(model_type)
+    if mxfp4_routed:
+        # Ling mixed releases keep routed experts in MXFP4 next to block-FP8
+        # weights; the streamed sourcer decodes block FP8 only.
+        if stream_calibration:
+            raise ValueError(
+                "stream_calibration=True is not supported for checkpoints with "
+                "MXFP4 routed experts: the streaming imatrix sourcer decodes "
+                "block-FP8 weights only."
+            )
+        return False
     if stream_calibration is not None:
         if stream_calibration and not supported:
             raise ValueError(
@@ -7840,6 +7851,7 @@ def quantize_oq_streaming(
             model_exceeds_ram=_model_requires_proxy,
             model_type=str(config.get("model_type", "")),
             block_fp8=_block_fp8_source(config),
+            mxfp4_routed=_ling_mxfp4_routed_source(config),
         )
         if stream_imatrix:
             logger.info(
@@ -10768,6 +10780,34 @@ def _collect_imatrix_from_model(
 _STREAM_TEXT_LAYER_PREFIX = "language_model.model.layers."
 _STREAM_EMBED_KEY = "language_model.model.embed_tokens.weight"
 
+# Ling 3.2 Flash loads through mlx-lm, whose tree has no language_model wrapper
+# and names the token table word_embeddings.
+_LING_STREAM_MODEL_TYPES = frozenset({LING_VL_MODEL_TYPE})
+
+
+def _is_ling_stream(config: dict) -> bool:
+    return _stream_source_model_type(config) in _LING_STREAM_MODEL_TYPES
+
+
+def _ling_mxfp4_routed_source(config: dict) -> bool:
+    quantization = config.get("quantization_config") or {}
+    return (
+        _is_ling_stream(config)
+        and isinstance(quantization, dict)
+        and quantization.get("routed_experts_quant_method") == "mxfp4"
+    )
+
+
+def _stream_text_layer_prefix(config: dict) -> str:
+    return "model.layers." if _is_ling_stream(config) else _STREAM_TEXT_LAYER_PREFIX
+
+
+def _stream_embed_key(config: dict) -> str:
+    if _is_ling_stream(config):
+        return "model.word_embeddings.weight"
+    return _STREAM_EMBED_KEY
+
+
 # Qwen3.5 / 3.6 and their text-only Hugging Face names.
 _QWEN3_5_STREAM_MODEL_TYPES = frozenset(
     {"qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"}
@@ -10782,6 +10822,7 @@ _STREAM_CALIBRATION_SUPPORTED_MODEL_TYPES = frozenset(
     | QWEN4_EXP_MODEL_TYPES
     | _QWEN3_5_STREAM_MODEL_TYPES
     | set(_HY_V4_MODEL_TYPES)
+    | _LING_STREAM_MODEL_TYPES
 )
 
 
@@ -10798,13 +10839,16 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
         config, has_mtp_heads=False, has_mtp_weights=False
     )
     is_qwen3_5 = _is_qwen3_5_stream(config)
+    is_ling = _is_ling_stream(config)
     maybe_apply_pre_load_patches(
         str(model_path),
-        for_vlm=_is_vlm_load(config) if is_qwen3_5 else True,
+        for_vlm=_is_vlm_load(config) if is_qwen3_5 or is_ling else True,
         model_settings=settings,
     )
     if is_qwen3_5:
         return _qwen3_5_stream_text_args(config)
+    if is_ling:
+        return _ling_stream_text_args(config)
     if _stream_source_model_type(config) == "flint":
         from mlx_vlm.models.flint.config import ModelConfig
         from mlx_vlm.models.flint.language import DecoderLayer
@@ -10837,6 +10881,14 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
     return TextConfig.from_dict(config["text_config"]), layer_cls
 
 
+def _ling_stream_text_args(config: dict):
+    """Ling 3.2 Flash text arguments and the decoder layer the served model builds."""
+    from omlx.patches.bailing_moe_v3_vl import model as ling_vl
+
+    args = ling_vl.text_model_args(ling_vl.ModelArgs.from_dict(config))
+    return args, ling_vl.bailing_hybrid.DecoderLayer
+
+
 def _streamed_source_plan(
     model_path, config: dict, *, preserve_mtp: bool = False
 ) -> "_DiscoveredPlan":
@@ -10861,7 +10913,12 @@ def _streamed_source_plan(
     return _DiscoveredPlan(plan, lazy_index)
 
 
-def _streamed_layer_items(dp: "_DiscoveredPlan", layer_idx: int, skip_key=None) -> list:
+def _streamed_layer_items(
+    dp: "_DiscoveredPlan",
+    layer_idx: int,
+    skip_key=None,
+    prefix: str = _STREAM_TEXT_LAYER_PREFIX,
+) -> list:
     """Pop every tensor of one text layer, keyed relative to the bare block.
 
     ``skip_key`` (relative-key predicate) filters BEFORE the pop: a skipped
@@ -10870,7 +10927,7 @@ def _streamed_layer_items(dp: "_DiscoveredPlan", layer_idx: int, skip_key=None) 
     self-sources — popping them first and discarding after would read the
     whole table every round and spike process memory by the table's size.
     """
-    prefix = f"{_STREAM_TEXT_LAYER_PREFIX}{layer_idx}."
+    prefix = f"{prefix}{layer_idx}."
     keys = sorted(k for k in dp if k.startswith(prefix))
     if not keys:
         raise KeyError(f"no checkpoint tensors for text layer {layer_idx}")
@@ -10950,7 +11007,9 @@ def _iter_streamed_layer_blocks(
         else None
     )
     for layer_idx in range(args.num_hidden_layers):
-        items = _streamed_layer_items(dp, layer_idx, skip_key=skip_key)
+        items = _streamed_layer_items(
+            dp, layer_idx, skip_key=skip_key, prefix=_stream_text_layer_prefix(config)
+        )
         if _is_muse_spark(config):
             items = muse_spark_layout.calibration_items(items, layer_idx, config)
         block = layer_cls(args, layer_idx)
@@ -10983,7 +11042,7 @@ def _iter_streamed_layer_blocks(
 def _streamed_embed_weight(source, config: dict):
     """Source the token embedding table (bf16 on disk)."""
     dp = _streamed_source_plan(source, config)
-    weight = dp.pop(_STREAM_EMBED_KEY)
+    weight = dp.pop(_stream_embed_key(config))
     mx.eval(weight)
     return weight
 
@@ -11599,6 +11658,51 @@ def _collect_streamed_qwen3_5_mtp(
     return installed
 
 
+def _collect_streamed_ling_mtp(
+    source, config, collector, calib_data, working, ranges
+) -> int:
+    """Streamed counterpart of Ling's mtp_forward in _collect_mtp_head_imatrix."""
+    from mlx_lm.models.cache import KVCache
+
+    prefix = "mtp.0."
+    args, layer_cls = _ling_stream_text_args(config)
+    head = sys.modules[layer_cls.__module__].MTPLayer(args)
+    head.eval()
+    plan = _streamed_source_plan(source, config, preserve_mtp=True)
+    head.load_weights(
+        [
+            (key[len(prefix) :], plan.pop(key))
+            for key in list(plan)
+            if key.startswith(prefix)
+        ],
+        strict=True,
+    )
+    embed_weight = plan.pop(_stream_embed_key(config))
+    norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+    norm.weight = plan.pop("model.norm.weight")
+    mx.eval(head.parameters(), embed_weight, norm.parameters())
+    # mtp_forward feeds the head output to lm_head; the capture reads only its width.
+    lm_head = (
+        None
+        if args.tie_word_embeddings
+        else nn.Linear(args.hidden_size, 1, bias=False)
+    )
+    installed = collector.install(head, name_prefix=prefix)
+    try:
+        for hidden, (lo, hi) in zip(working, ranges):
+            cache = KVCache()
+            h = norm(hidden[:, :-1])
+            mask = create_attention_mask(h, cache, return_array=True)
+            embeds = _streamed_embed(embed_weight, calib_data[lo:hi, 1:], config)
+            out = head(h, embeds, mask, cache)
+            mx.eval(out)
+            if lm_head is not None:
+                collector.collect_dense("lm_head", lm_head, out)
+    finally:
+        collector.restore(head)
+    return installed
+
+
 def _collect_imatrix_streaming(
     source,
     tokenizer,
@@ -11663,6 +11767,7 @@ def _collect_imatrix_streaming(
             is_qwen4_exp_model_type(_stream_source_model_type(config))
             or _stream_source_model_type(config) == "glm5_next"
             or _is_qwen3_5_stream(config)
+            or _is_ling_stream(config)
         )
         and _has_mtp_heads(config)
         and _checkpoint_has_mtp_weights(source)
@@ -11839,7 +11944,7 @@ def _collect_imatrix_streaming(
         for layer_idx, block, _is_moe in _iter_streamed_layer_blocks(
             source, config, trust_remote_code=trust_remote_code
         ):
-            prefix = f"{_STREAM_TEXT_LAYER_PREFIX}{layer_idx}."
+            prefix = f"{_stream_text_layer_prefix(config)}{layer_idx}."
             layer_installed = collector.install(block, name_prefix=prefix)
             if round_index == 0:
                 installed += layer_installed
@@ -11970,6 +12075,8 @@ def _collect_imatrix_streaming(
                 collect_head = _collect_streamed_glm5_next_mtp
             elif _is_qwen3_5_stream(config):
                 collect_head = _collect_streamed_qwen3_5_mtp
+            elif _is_ling_stream(config):
+                collect_head = _collect_streamed_ling_mtp
             else:
                 collect_head = _collect_streamed_qwen4_mtp
             head_installed = collect_head(
@@ -12740,7 +12847,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
 
         _refine_slots(
             block,
-            f"{_STREAM_TEXT_LAYER_PREFIX}{layer_idx}.",
+            f"{_stream_text_layer_prefix(config)}{layer_idx}.",
             layer_idx,
             run_slots,
             writer,
