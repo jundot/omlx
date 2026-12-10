@@ -46505,18 +46505,6 @@
             "value" : "Utilizzo GPU"
           }
         },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU使用率"
-          }
-        },
-        "ko" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "GPU 사용률"
-          }
-        },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
@@ -46527,6 +46515,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "GPU 使用率"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU使用率"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU 사용률"
           }
         },
         "zh-Hant" : {
