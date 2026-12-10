@@ -609,6 +609,7 @@ class TokenizeCompletionRequest(BaseModel):
     model: str | None = None
     prompt: str
     add_special_tokens: bool = True
+    split_special_tokens: bool = False
     return_token_strs: bool = False
 
 

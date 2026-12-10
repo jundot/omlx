@@ -74,6 +74,34 @@ def unwrap_tokenizer(tokenizer):
     return tokenizer
 
 
+def encode_text(
+    tokenizer: Any,
+    text: str,
+    *,
+    add_special_tokens: bool = True,
+    split_special_tokens: bool = False,
+) -> list[int]:
+    """Encode text to token IDs, optionally splitting special tokens as plain text."""
+    if not split_special_tokens:
+        return list(tokenizer.encode(text, add_special_tokens=add_special_tokens))
+    inner = unwrap_tokenizer(tokenizer)
+    # Tiktoken-based remote-code tokenizers (e.g. Qwen4Tokenizer) ignore HF's
+    # split_special_tokens in encode() and expose tokenize_segment() instead.
+    segment = getattr(inner, "tokenize_segment", None)
+    if callable(segment):
+        ids = list(segment(text, allow_special=False))
+        if add_special_tokens and hasattr(inner, "build_inputs_with_special_tokens"):
+            return list(inner.build_inputs_with_special_tokens(ids))
+        return ids
+    return list(
+        tokenizer.encode(
+            text,
+            add_special_tokens=add_special_tokens,
+            split_special_tokens=True,
+        )
+    )
+
+
 def _positive_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
