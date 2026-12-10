@@ -73,8 +73,11 @@ from ..scheduler import (
     Scheduler,
     SchedulerConfig,
     _BoundarySnapshotProvider,
+    _DisplacedPromptTailTracker,
     _output_tokens_cacheable,
     _ThinkTracker,
+    displaced_prompt_tail_digest,
+    displaced_prompt_tail_end,
     junction_end,
     opened_think_end,
     paged_cache_block_size,
@@ -558,6 +561,7 @@ class _TorchRunner:
         self._active: deque[_Sequence] = deque()
         self._aborts: set[str] = set()
         self._recent_stores: deque[list[int]] = deque(maxlen=4)
+        self._displaced_prompt_tails = _DisplacedPromptTailTracker()
 
     def has_work(self) -> bool:
         return bool(self._incoming or self._active or self._aborts)
@@ -1072,6 +1076,25 @@ class _TorchRunner:
                 ),
                 0,
             )
+            displaced_end = displaced_prompt_tail_end(
+                request,
+                len(tokens),
+                self.prefix_cache.block_size,
+                seq.snapshots,
+                min_tokens=Scheduler._JUNCTION_MIN_TOKENS,
+            )
+            if displaced_end > 0 and displaced_end != shared_end:
+                digest = displaced_prompt_tail_digest(
+                    request.prompt_token_ids[:displaced_end],
+                    extra_key_ranges=(
+                        seq.vision.cache_key_ranges if seq.vision else None
+                    ),
+                )
+                if shared_end <= 0 and self._displaced_prompt_tails.contains(digest):
+                    self._displaced_prompt_tails.consume(digest)
+                    shared_end = displaced_end
+                else:
+                    self._displaced_prompt_tails.record(digest)
             shared_tokens = request.prompt_token_ids[:shared_end]
         full = export_cache_states(seq.cache, self._layout, seq.position)
         seq.cache = None

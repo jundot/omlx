@@ -14,6 +14,7 @@ The scheduler follows vLLM's design with:
 import concurrent.futures
 import copy
 import gc
+import hashlib
 import importlib
 import inspect
 import logging
@@ -21,7 +22,7 @@ import threading
 import time
 from array import array
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable, Collection, Container
+from collections.abc import Callable, Collection, Container, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -2332,6 +2333,97 @@ def junction_end(request: Request, branch: int, block_size: int) -> int:
     return branch
 
 
+def displaced_prompt_tail_end(
+    request: Request,
+    stored_tokens: int,
+    block_size: int,
+    snapshots: Container[int],
+    min_tokens: int | None = None,
+) -> int:
+    """Return a prompt's off-grid tail position when the main store passed it.
+
+    When generation crosses a block boundary with ``generation_prompt_persists``
+    set, the completion store advances to the aligned boundary and drops the
+    prefill tail at ``generation_prompt_start`` (or the final prefill token for
+    raw prompts). Returns 0 unless keeping that tail would avoid at least
+    ``min_tokens`` of re-prefill over the aligned grid and cached prefix.
+    """
+    prompt_ids = getattr(request, "prompt_token_ids", None) or ()
+    if block_size <= 0 or not prompt_ids:
+        return 0
+    prompt_len = len(prompt_ids) - _request_count(request, "requeued_output_tokens")
+    if prompt_len <= 1:
+        return 0
+    gen_start = getattr(request, "generation_prompt_start", 0) or 0
+    prompt_end = gen_start if 0 < gen_start < prompt_len else prompt_len - 1
+    if (
+        prompt_end <= 0
+        or prompt_end >= stored_tokens
+        or prompt_end % block_size == 0
+        or prompt_end not in snapshots
+    ):
+        return 0
+    threshold = (
+        Scheduler._JUNCTION_MIN_TOKENS if min_tokens is None else min_tokens
+    )
+    cached = getattr(request, "cached_tokens", 0) or 0
+    covered = max(cached, (prompt_end // block_size) * block_size)
+    if prompt_end - covered < threshold:
+        return 0
+    return prompt_end
+
+
+def displaced_prompt_tail_digest(
+    tokens: Sequence[int],
+    *,
+    extra_keys: tuple[Any, ...] | None = None,
+    extra_key_token_start: int | None = None,
+    extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+) -> bytes:
+    """Return a fixed-size digest identifying a displaced off-grid prompt tail."""
+    hasher = hashlib.sha256()
+    hasher.update(array("q", tokens).tobytes())
+    if (
+        extra_keys is not None
+        or extra_key_token_start is not None
+        or extra_key_ranges
+    ):
+        hasher.update(
+            repr((extra_keys, extra_key_token_start, extra_key_ranges)).encode(
+                "utf-8"
+            )
+        )
+    return hasher.digest()
+
+
+class _DisplacedPromptTailTracker:
+    """Bounded LRU of displaced off-grid prompt-tail digests.
+
+    First displacement records only a 32-byte digest so one-off prompts and
+    linear multi-turn chats pay zero extra cache writes. A later displacement
+    of the same prompt tail proves repetition and promotes it to a shared tail.
+    """
+
+    def __init__(self, max_entries: int = 64) -> None:
+        self._max_entries = max_entries
+        self._seen: OrderedDict[bytes, None] = OrderedDict()
+
+    def clear(self) -> None:
+        self._seen.clear()
+
+    def record(self, digest: bytes) -> None:
+        self._seen[digest] = None
+        self._seen.move_to_end(digest)
+        while len(self._seen) > self._max_entries:
+            self._seen.popitem(last=False)
+
+    def contains(self, digest: bytes) -> bool:
+        return digest in self._seen
+
+    def consume(self, digest: bytes) -> None:
+        self._seen.pop(digest, None)
+
+
 def opened_think_end(
     prompt_token_ids: list[int],
     start_ids: list[int] | tuple[int, ...],
@@ -2851,6 +2943,10 @@ class Scheduler:
         # Always maintained (int32 arrays, maxlen=4) so large re-prefills
         # can log their divergence point at INFO (#2333).
         self._cache_probe_seqs: deque[tuple[str, array | list[int]]] = deque(maxlen=4)
+        # Displaced off-grid prompt tails (issue #5961): remembers digests of
+        # prompts whose prefill tail was displaced by a decode block boundary,
+        # promoting only repeated prompts to a shared tail.
+        self._displaced_prompt_tails = _DisplacedPromptTailTracker()
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -3340,15 +3436,43 @@ class Scheduler:
                 self.block_aware_cache.clear_request_entry(request_id)
 
     def _prepare_system_prefix_store(
-        self, request: "Request", full_cache: list[Any]
+        self,
+        request: "Request",
+        full_cache: list[Any],
+        stored_tokens: int | None = None,
     ) -> tuple[list[int], list[Any], Any, Any] | None:
-        """Build the shared-tail payload (system prefix or branch point)."""
+        """Build the shared-tail payload (system prefix, branch, or repeated tail)."""
         snapshots = self._boundary_cache_snapshots.get(request.request_id) or {}
         ends = (
             getattr(request, "system_prefix_end", 0) or 0,
             getattr(request, "junction_end", 0) or 0,
         )
         system_end = next((end for end in ends if end > 0 and end in snapshots), 0)
+        promoted_digest: bytes | None = None
+        if stored_tokens is not None:
+            displaced_end = displaced_prompt_tail_end(
+                request,
+                stored_tokens,
+                self.config.paged_cache_block_size,
+                snapshots,
+                min_tokens=self._JUNCTION_MIN_TOKENS,
+            )
+            if displaced_end > 0 and displaced_end != system_end:
+                digest = displaced_prompt_tail_digest(
+                    request.prompt_token_ids[:displaced_end],
+                    extra_keys=getattr(request, "vlm_extra_keys_for_cache", None),
+                    extra_key_token_start=getattr(
+                        request, "vlm_extra_key_token_start_for_cache", None
+                    ),
+                    extra_key_ranges=getattr(
+                        request, "vlm_extra_key_ranges_for_cache", None
+                    ),
+                )
+                if system_end <= 0 and self._displaced_prompt_tails.contains(digest):
+                    system_end = displaced_end
+                    promoted_digest = digest
+                else:
+                    self._displaced_prompt_tails.record(digest)
         if system_end <= 0:
             return None
         try:
@@ -3367,6 +3491,15 @@ class Scheduler:
         tokens, boundary_cache, model_cache_config, provider = override
         if getattr(provider, "tail_terminal_token_count", None) != system_end:
             return None
+        if promoted_digest is not None:
+            self._displaced_prompt_tails.consume(promoted_digest)
+            logger.info(
+                "prefix cache: preserving repeated displaced prompt tail at token %d "
+                "for %s (reused %d)",
+                system_end,
+                request.request_id,
+                getattr(request, "cached_tokens", 0) or 0,
+            )
         return (
             tokens,
             self._merge_boundary_with_full_cache(boundary_cache, full_cache),
@@ -10127,6 +10260,12 @@ class Scheduler:
 
         request = self.requests.get(request_id)
         marker = getattr(request, "generation_prompt_start", 0) or 0
+        shared_ends = {
+            getattr(request, "system_prefix_end", 0) or 0,
+            getattr(request, "junction_end", 0) or 0,
+        }
+        if system_tail:
+            shared_ends.add(total_tokens)
         terminal = select_boundary_terminal(
             snapshots,
             total_tokens,
@@ -10137,10 +10276,7 @@ class Scheduler:
                 and not getattr(request, "generation_prompt_persists", False)
                 else 0
             ),
-            shared_ends={
-                getattr(request, "system_prefix_end", 0) or 0,
-                getattr(request, "junction_end", 0) or 0,
-            },
+            shared_ends=shared_ends,
             system_tail=system_tail,
         )
         if terminal is None:
@@ -15317,7 +15453,9 @@ class Scheduler:
                                                 f"intermediate snapshots)"
                                             )
                                     system_store = self._prepare_system_prefix_store(
-                                        request, cache_to_store
+                                        request,
+                                        cache_to_store,
+                                        stored_tokens=len(token_sequence_to_store),
                                     )
                                 # Divergence probe (issues #1003, #2333):
                                 # record the exact token sequence submitted to
@@ -15706,6 +15844,7 @@ class Scheduler:
         self._cache_rate_tracker.clear()
         self._boundary_snapshot_diagnostics.clear()
         self._last_prefix_cache_lookup = None
+        self._displaced_prompt_tails.clear()
 
         # Clear UID mappings
         _unregister_uid_rows_for_model(self.model)
@@ -16832,6 +16971,7 @@ class Scheduler:
         self._cache_rate_tracker.clear()
         self._boundary_snapshot_diagnostics.clear()
         self._last_prefix_cache_lookup = None
+        self._displaced_prompt_tails.clear()
 
         # Clear detokenizers
         self._request_detokenizers.clear()
