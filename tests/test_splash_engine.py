@@ -1584,20 +1584,25 @@ class TestStreaming:
                 row = live["generating"][0]
                 assert row["generated_tokens"] > 0
                 assert (row["prompt_tokens"], row["max_tokens"]) == (100, 128)
+                assert get_prefill_tracker().get("req-1") is None
                 checked["generating"] = True
 
         assert checked == {"prefill": True, "generating": True}
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
-        assert get_prefill_tracker().get("req-1") is None
 
+        progress = {"total": 100, "cache": 0, "processed": 50, "time_ms": 1.0}
+        body = _sse({"choices": [], "prompt_progress": progress}, {"error": "boom"})
         engine._client = httpx.AsyncClient(
             base_url="http://splash",
-            transport=httpx.MockTransport(lambda r: httpx.Response(500, text="boom")),
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, content=body)),
         )
         with pytest.raises(RuntimeError):
-            async for _ in engine.stream_chat([{"role": "user", "content": "hi"}]):
+            async for _ in engine.stream_chat(
+                [{"role": "user", "content": "hi"}], _request_id="req-2"
+            ):
                 pass
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
+        assert get_prefill_tracker().get("req-2") is None
 
     @pytest.mark.parametrize(
         "prefill_s, expected, min_last_ms",

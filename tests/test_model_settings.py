@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from omlx.exceptions import InvalidRequestError
 from omlx.model_profiles import filter_profile_fields, rename_legacy_fields
 from omlx.model_settings import (
     PROFILES_VERSION,
@@ -16,6 +17,7 @@ from omlx.model_settings import (
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
+    merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -743,6 +745,12 @@ class TestModelSettingsManager:
         assert merge_chat_template_request_kwargs(settings) == {
             "enable_thinking": True
         }
+
+    def test_merge_chat_template_request_kwargs_rejects_chat_template(self):
+        with pytest.raises(InvalidRequestError):
+            merge_chat_template_request_kwargs(
+                ModelSettings(), {"chat_template": "{{ messages }}"}
+            )
 
     def test_merge_chat_template_request_kwargs_respects_forced_keys(self):
         """Forced keys block request-level chat-template overrides."""

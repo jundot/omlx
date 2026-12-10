@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .exceptions import InvalidRequestError
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
     RENAMED_FIELDS,
@@ -2141,6 +2142,12 @@ def merge_chat_template_request_kwargs(
             merged["preserve_thinking"] = settings.preserve_thinking
 
     if request_ct_kwargs:
+        if "chat_template" in request_ct_kwargs:
+            raise InvalidRequestError(
+                "chat_template_kwargs cannot set chat_template; the model's chat "
+                "template is always used.",
+                field="chat_template_kwargs",
+            )
         for key, value in request_ct_kwargs.items():
             if key not in forced_keys:
                 merged[key] = value
