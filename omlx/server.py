@@ -135,6 +135,7 @@ from .api.openai_models import (
     ChoiceLogprobs,
     ClaudeTierModelInfo,
     CompletionChoice,
+    CompletionLogprobs,
     CompletionRequest,
     CompletionResponse,
     CompletionTokensDetails,
@@ -4726,16 +4727,10 @@ async def create_completion(
 ):
     """Create a text completion."""
     _reject_lone_surrogates(request)
-    unsupported = [
-        name
-        for name, value in (("logprobs", request.logprobs), ("echo", request.echo))
-        if value
-    ]
-    if unsupported:
-        names = " and ".join(unsupported)
+    if request.echo:
         raise InvalidRequestError(
-            f"{names} not supported on /v1/completions; use /v1/chat/completions "
-            "for logprobs or drop the flag."
+            "echo not supported on /v1/completions; drop the flag.",
+            field="echo",
         )
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
@@ -4747,6 +4742,10 @@ async def create_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        if request.logprobs is not None and not engine.supports_logprobs:
+            raise InvalidRequestError(
+                "logprobs is not supported for this model.", field="logprobs"
+            )
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
 
@@ -4869,6 +4868,9 @@ async def create_completion(
             gen_kwargs.update(_ignore_eos_kwargs(request))
             if compiled_grammar is not None:
                 gen_kwargs["compiled_grammar"] = compiled_grammar
+            if request.logprobs is not None:
+                gen_kwargs["logprobs"] = True
+                gen_kwargs["top_logprobs"] = request.logprobs
             gen_kwargs.update(_cache_store_kwargs(http_request))
             gen_kwargs.update(
                 _specprefill_kwargs(engine, request.model, resolved_model)
@@ -4902,6 +4904,11 @@ async def create_completion(
                     CompletionChoice(
                         index=i,
                         text=output.text,
+                        logprobs=(
+                            _completion_logprobs(output.logprobs)[0]
+                            if request.logprobs is not None
+                            else None
+                        ),
                         finish_reason=output.finish_reason,
                     )
                 )
@@ -5750,6 +5757,30 @@ def _estimate_reasoning_tokens(
     return min(len(token_ids), completion_tokens)
 
 
+def _completion_logprobs(
+    entries, text_offset: int = 0
+) -> tuple[CompletionLogprobs, int]:
+    tokens: list[str] = []
+    token_logprobs: list[float | None] = []
+    top_logprobs: list[dict[str, float] | None] = []
+    offsets: list[int] = []
+    for entry in entries or ():
+        tokens.append(entry.text)
+        token_logprobs.append(entry.logprob)
+        top_logprobs.append({alt.text: alt.logprob for alt in entry.top})
+        offsets.append(text_offset)
+        text_offset += len(entry.text)
+    return (
+        CompletionLogprobs(
+            tokens=tokens,
+            token_logprobs=token_logprobs,
+            top_logprobs=top_logprobs,
+            text_offset=offsets,
+        ),
+        text_offset,
+    )
+
+
 def _choice_logprobs(entries) -> ChoiceLogprobs:
     return ChoiceLogprobs(
         content=[
@@ -6376,6 +6407,9 @@ async def stream_completion(
     gen_kwargs.update(_ignore_eos_kwargs(request))
     if compiled_grammar is not None:
         gen_kwargs["compiled_grammar"] = compiled_grammar
+    if request.logprobs is not None:
+        gen_kwargs["logprobs"] = True
+        gen_kwargs["top_logprobs"] = request.logprobs
     if skip_cache_store:
         gen_kwargs["skip_cache_store"] = True
     gen_kwargs.update(
@@ -6399,6 +6433,7 @@ async def stream_completion(
     )
     if progress_request_id is not None:
         outputs = _with_prompt_progress(outputs, progress_request_id)
+    logprobs_offset = 0
     try:
         async for output in outputs:
             if isinstance(output, _PromptProgress):
@@ -6421,20 +6456,22 @@ async def stream_completion(
                 chunk_text = _strip_synthetic_think_prefix(chunk_text, think_tag)
                 pending_think_prefix_strip = False
 
+            choice = {
+                "index": 0,
+                "text": chunk_text,
+                "finish_reason": (output.finish_reason if output.finished else None),
+            }
+            if request.logprobs is not None and output.logprobs:
+                chunk_logprobs, logprobs_offset = _completion_logprobs(
+                    output.logprobs, logprobs_offset
+                )
+                choice["logprobs"] = chunk_logprobs.model_dump()
             data = {
                 "id": response_id,
                 "object": "text_completion",
                 "created": int(time.time()),
                 "model": request.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "text": chunk_text,
-                        "finish_reason": (
-                            output.finish_reason if output.finished else None
-                        ),
-                    }
-                ],
+                "choices": [choice],
             }
             yield f"data: {json.dumps(data)}\n\n"
     except Exception as e:

@@ -562,7 +562,7 @@ class CompletionRequest(BaseModel):
     # Cap reasoning/thinking tokens (parity with /v1/chat/completions)
     thinking_budget: Optional[int] = Field(default=None, ge=0)
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
-    logprobs: Optional[int] = None
+    logprobs: int | None = Field(default=None, ge=0, le=20)
     echo: Optional[bool] = None
 
     @field_validator("stop", mode="before")
@@ -579,11 +579,21 @@ class CompletionRequest(BaseModel):
         return self
 
 
+class CompletionLogprobs(BaseModel):
+    """Log probabilities of generated tokens in a text completion choice."""
+
+    tokens: list[str] = Field(default_factory=list)
+    token_logprobs: list[float | None] = Field(default_factory=list)
+    top_logprobs: list[dict[str, float] | None] = Field(default_factory=list)
+    text_offset: list[int] = Field(default_factory=list)
+
+
 class CompletionChoice(BaseModel):
     """A single choice in text completion response."""
 
     index: int = 0
     text: str
+    logprobs: CompletionLogprobs | None = None
     finish_reason: Optional[str] = "stop"
 
 
