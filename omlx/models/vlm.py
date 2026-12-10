@@ -213,6 +213,16 @@ class VLMModelAdapter(nn.Module):
             block_size,
         )
 
+    def can_capture_tail(self, cache):
+        can_capture = getattr(self._language_model, "can_capture_tail", None)
+        return can_capture is not None and can_capture(cache)
+
+    def arm_tail_capture(self, cache, offsets):
+        self._language_model.arm_tail_capture(cache, offsets)
+
+    def take_tail_capture(self, cache):
+        return self._language_model.take_tail_capture(cache)
+
     # Runtime family patches use this marker to avoid installing an older,
     # model-specific copy of the same adapter plumbing.
     _omlx_mtp_adapter_patched = True
