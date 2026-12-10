@@ -295,6 +295,10 @@ Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stat
 
 The admin API for settings, models, downloads, quantization, and benchmarks takes the main API key as a Bearer token and also works in headless mode. See [Admin API](docs/admin-api.md).
 
+#### Text extraction with d1
+
+On `POST /v1/systemone`, a d1 model accepts `"type": "text"` alongside choice, yes/no, and score questions. For example, an instruction to extract the arrival city from `"The train arrives in Lyon."` can return `{"type":"text","text":"Lyon","span":[21,25],"found":0.99}`. For a string state, the offsets count Unicode code points and the end is exclusive. When d1 abstains, `text` and `span` are null.
+
 #### Transcription with speaker labels
 
 Select an installed speech model that supports timed speaker attribution, such as VibeVoice-ASR or Nemotron 3.5 Transcribe. Send a multipart request with the model ID from `GET /v1/models`:

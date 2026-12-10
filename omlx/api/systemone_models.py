@@ -19,7 +19,10 @@ class SystemOneQuestion(BaseModel):
     """One typed question about the state."""
 
     type: Literal["noul", "choice", "score", "text"]
-    """noul: yes/no probability. choice: option key. score: ordered level. text: d1 span."""
+    """noul: yes/no probability. choice: option key. score: ordered level.
+
+    text: extract a span with a d1 model.
+    """
 
     instructions: Any = None
     """The question text, or any JSON value."""

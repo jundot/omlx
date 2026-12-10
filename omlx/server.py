@@ -4460,7 +4460,8 @@ async def create_systemone(
 
     TypeSafe System One compatible endpoint. Every answer carries a
     probability for each option of a ``noul`` (yes/no), ``choice`` or
-    ``score`` question.
+    ``score`` question. With d1, a ``text`` question returns an extracted
+    span and a probability that the value was found.
 
     Example request:
     ```json

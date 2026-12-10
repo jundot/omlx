@@ -156,7 +156,11 @@ class D1Model:
                 )
                 first_ids = encoded["input_ids"]
                 positions = state_positions(
-                    tokenizer, plan.state, prefix, text, engine.state_style,
+                    tokenizer,
+                    plan.state,
+                    prefix,
+                    text,
+                    engine.state_style,
                     encoded=encoded,
                 )
             else:
