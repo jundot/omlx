@@ -2257,3 +2257,130 @@ def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
     assert srv._nonstream_recovery_text(
         extraction, content, output, tok, tools, start_in_thinking=True
     ) == (None, False)
+
+
+@pytest.mark.parametrize("field_name", ["grammar", "guided_grammar"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_completions_grammar_compiles_bare_and_reaches_engine(
+    monkeypatch, prepared_chat_engine, stream, field_name
+):
+    gbnf = 'root ::= "yes" | "no"'
+    compiled_sentinel = object()
+    compiler = MagicMock()
+    compiler.compile_grammar.return_value = compiled_sentinel
+
+    engine = prepared_chat_engine
+    engine.start = AsyncMock()
+    monkeypatch.setattr(type(engine), "grammar_compiler", property(lambda _self: compiler))
+    output = GenerationOutput(text="yes", new_text="yes", finished=True, finish_reason="stop")
+    engine.generate = AsyncMock(return_value=output)
+    streamed_kwargs = []
+
+    async def streamed(**kwargs):
+        streamed_kwargs.append(kwargs)
+        yield output
+
+    engine.stream_generate = streamed
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "model": "test-model",
+        "prompt": "Answer yes or no:",
+        "stream": stream,
+        "max_tokens": 8,
+        field_name: gbnf,
+    }
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/completions", json=body)
+
+    assert response.status_code == 200, response.text
+    compiler.compile_grammar.assert_called_once_with(gbnf)
+    generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
+    assert generated["compiled_grammar"] is compiled_sentinel
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_completions_grammar_without_xgrammar_returns_400(
+    monkeypatch, prepared_chat_engine, stream
+):
+    engine = prepared_chat_engine
+    engine.start = AsyncMock()
+    monkeypatch.setattr(type(engine), "grammar_compiler", property(lambda _self: None))
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "model": "test-model",
+        "prompt": "Answer yes or no:",
+        "stream": stream,
+        "max_tokens": 8,
+        "grammar": 'root ::= "yes" | "no"',
+    }
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/completions", json=body)
+
+    assert response.status_code == 400
+    assert "xgrammar" in response.text.lower()
+
+
+def test_completions_grammar_invalid_ebnf_returns_400(
+    monkeypatch, prepared_chat_engine
+):
+    compiler = MagicMock()
+    compiler.compile_grammar.side_effect = RuntimeError("invalid rule")
+    engine = prepared_chat_engine
+    engine.start = AsyncMock()
+    monkeypatch.setattr(type(engine), "grammar_compiler", property(lambda _self: compiler))
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "model": "test-model",
+        "prompt": "hi",
+        "grammar": "not valid gbnf",
+    }
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/completions", json=body)
+
+    assert response.status_code == 400
+    assert "Grammar compilation error" in response.text

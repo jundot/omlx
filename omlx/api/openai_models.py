@@ -542,6 +542,10 @@ class CompletionRequest(BaseModel):
     # The model's own stop tokens don't end generation: only max_tokens and the
     # request's stop strings do.
     ignore_eos: bool = False
+    grammar: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("grammar", "guided_grammar"),
+    )
     max_tokens: Optional[int] = Field(default=None, gt=0)
     stream: bool = False
     stream_options: Optional[StreamOptions] = None

@@ -4773,6 +4773,7 @@ async def create_completion(
             await engine.preflight_completion(prompt, request_id=upstream_request_id)
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
+        compiled_grammar = await _compile_completion_grammar(engine, request)
 
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -4793,6 +4794,7 @@ async def create_completion(
                                 response_id=response_id,
                                 inference_request_id=inference_request_id,
                                 skip_cache_store=bool(_cache_store_kwargs(http_request)),
+                                compiled_grammar=compiled_grammar,
                             ),
                             http_request=http_request,
                             keepalive_chunk=keepalive,
@@ -4861,6 +4863,8 @@ async def create_completion(
                 gen_kwargs["repetition_context_size"] = repetition_context_size
             gen_kwargs.update(_no_repeat_ngram_kwargs(request))
             gen_kwargs.update(_ignore_eos_kwargs(request))
+            if compiled_grammar is not None:
+                gen_kwargs["compiled_grammar"] = compiled_grammar
             gen_kwargs.update(_cache_store_kwargs(http_request))
             gen_kwargs.update(
                 _specprefill_kwargs(engine, request.model, resolved_model)
@@ -6299,6 +6303,18 @@ def _response_format_warning_header(response_format) -> str:
 # =============================================================================
 
 
+async def _compile_completion_grammar(
+    engine: BaseEngine, request: CompletionRequest
+):
+    if not request.grammar:
+        return None
+    _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
+    await engine.start()
+    return _compile_grammar_for_request(
+        engine, structured_outputs={"grammar": request.grammar}
+    )
+
+
 async def stream_completion(
     engine: BaseEngine,
     prompt: str,
@@ -6309,6 +6325,7 @@ async def stream_completion(
     response_id: str | None = None,
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
+    compiled_grammar=None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6365,6 +6382,8 @@ async def stream_completion(
         gen_kwargs["repetition_context_size"] = repetition_context_size
     gen_kwargs.update(_no_repeat_ngram_kwargs(request))
     gen_kwargs.update(_ignore_eos_kwargs(request))
+    if compiled_grammar is not None:
+        gen_kwargs["compiled_grammar"] = compiled_grammar
     if skip_cache_store:
         gen_kwargs["skip_cache_store"] = True
     gen_kwargs.update(
