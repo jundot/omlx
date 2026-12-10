@@ -46516,41 +46516,23 @@
             "state" : "translated",
             "value" : "GPU 使用率"
           }
-        }
-      }
-    },
-    "status.row.gpu_utilization.sub" : {
-      "comment" : "Sublabel for GPU utilization row",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
+        },
+        "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ungefähr · Last aktiver Anfragen"
+            "value" : "GPU使用率"
           }
         },
-        "en" : {
+        "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approximate · active request load"
+            "value" : "GPU 사용률"
           }
         },
-        "it" : {
+        "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approssimativo · carico delle richieste attive"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Приблизительно · нагрузка активных запросов"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "近似值 · 活跃请求负载"
+            "value" : "GPU 使用率"
           }
         }
       }
