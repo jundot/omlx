@@ -4773,7 +4773,11 @@ async def create_completion(
             await engine.preflight_completion(prompt, request_id=upstream_request_id)
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
-        compiled_grammar = await _compile_completion_grammar(engine, request)
+        _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
+        compiled_grammar = _compile_grammar_for_request(
+            engine,
+            structured_outputs=_normalize_structured_outputs(None, request.grammar),
+        )
 
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6301,18 +6305,6 @@ def _response_format_warning_header(response_format) -> str:
 # =============================================================================
 # Streaming Helpers
 # =============================================================================
-
-
-async def _compile_completion_grammar(
-    engine: BaseEngine, request: CompletionRequest
-):
-    if not request.grammar:
-        return None
-    _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
-    await engine.start()
-    return _compile_grammar_for_request(
-        engine, structured_outputs={"grammar": request.grammar}
-    )
 
 
 async def stream_completion(

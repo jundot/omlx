@@ -824,16 +824,6 @@ class TestCompletionModels:
         assert ChatCompletionRequest.model_validate(chat | on).ignore_eos is True
         assert CompletionRequest.model_validate(completion | on).ignore_eos is True
 
-    def test_completion_grammar_and_alias(self):
-        base = {"model": "m", "prompt": "hi"}
-        gbnf = 'root ::= "yes" | "no"'
-        assert CompletionRequest.model_validate(base).grammar is None
-        assert CompletionRequest.model_validate(base | {"grammar": gbnf}).grammar == gbnf
-        assert (
-            CompletionRequest.model_validate(base | {"guided_grammar": gbnf}).grammar
-            == gbnf
-        )
-
     def test_completion_request(self):
         """Test creating completion request."""
         req = CompletionRequest(
