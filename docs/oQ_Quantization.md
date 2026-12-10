@@ -88,13 +88,14 @@ oQh stores weights as trellis codes. oMLX's own engine, built for Apple GPUs, ha
 
 The code types follow the FITQ specification.
 
-- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash and ERNIE 5.5 Flash.
+- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash and Inkling 2 Mini.
 - **Other models:** oQh stops with an error that names the model type.
 - **What changes:** every decoder linear the kernels can take, attention and experts alike.
 - **What stays:** embeddings, the output head, routers, norms, MTP heads and a few odd-shaped tensors.
 - **Levels:** oQh goes up to oQ6h. At oQ8 every target would take affine 8-bit anyway, so oQ8 builds use oQe.
 - **Spare bytes:** when targets reach the top trellis code with bytes to spare, as at oQ6h, those bytes turn whole blocks into 8-bit, affine or the source's own 8-bit format. Attention blocks go first, then the MoE blocks of the most sensitive layers.
 - **FP4 sources:** DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only.
+- **Inkling 2 Mini:** only the routed experts change. From oQ4 up, the experts the release ships in NVFP4 stay as they are.
 - **Not supported:** mlx-lm, mlx-vlm, Splash, A8 prefill, ANE prefill, cluster tensor parallel and MoE expert offload.
 - **Older builds:** oQh version 1 models still load.
 

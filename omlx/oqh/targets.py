@@ -82,6 +82,7 @@ _V41_ROLES = {
     "ffn.experts.w3": "post",
     "ffn.experts.w2": "own",
 }
+_INKLING2_ROLES = {"mlp.experts.w13": "post", "mlp.experts.w2": "own"}
 _HY_V4_ROLES = {
     "self_attn.q_a_proj": "in",
     "self_attn.linear_gate": "in",
@@ -143,6 +144,7 @@ class Scheme:
     # Whether levels from fmt.AFFINE_LEVEL keep group scales; the fused MoE
     # kernels of the other families read row scales only.
     group_scales: bool = False
+    interleaved_gate_up: bool = False
 
     def group_size(self, oq_level) -> int | None:
         """Group size of the rotated weights at this level, None for row scales."""
@@ -180,11 +182,13 @@ GLM5_NEXT = Scheme(_GLM5_NEXT_ROLES, tensor_parallel=True, group_scales=True)
 DEEPSEEK_V41 = Scheme(_V41_ROLES, tensor_parallel=True, max_level=4)
 HY_V4 = Scheme(_HY_V4_ROLES, tensor_parallel=False, group_scales=True)
 ERNIE5_5 = Scheme(_ERNIE5_5_ROLES, tensor_parallel=False, max_level=4)
+INKLING2 = Scheme(_INKLING2_ROLES, tensor_parallel=False, interleaved_gate_up=True)
 _SCHEMES = {
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
     "hy_v4_vl": HY_V4,
     "hy_v4_flash": HY_V4,
+    "inkling2_loop": INKLING2,
     "qwen3_5": QWEN,
     "qwen3_5_moe": QWEN,
     "qwen4_exp": QWEN4_EXP,
@@ -317,10 +321,11 @@ def price(shape: tuple, bits: int, group_size: int | None = None) -> int:
 TRELLIS_LADDER = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
 _TRELLIS_RATE = {"t2": 2, "t2p5": 2.5, "t3": 3, "t3p5": 3.5, "t4": 4, "t5": 5, "t6": 6}
 _ROUTED_UNIT = re.compile(
-    r"^(?P<pre>.+\.(?:switch_mlp|experts))\.(?P<proj>(?:gate|up|down)_proj|w[123])$"
+    r"^(?P<pre>.+\.(?:switch_mlp|experts))\.(?P<proj>(?:gate|up|down)_proj|w13|w[123])$"
 )
 _PROJ = {"gate_proj": "gate", "up_proj": "up", "down_proj": "down", "w1": "gate"}
 _PROJ.update({"w3": "up", "w2": "down", "gate": "gate", "up": "up", "down": "down"})
+_PROJ.update({"w13": "gate_up"})
 _SHARED_UNIT = re.compile(r"^(?P<pre>.+\.shared_expert)\.(?P<proj>gate|up|down)_proj$")
 _SHARED_EXPERTS = re.compile(
     r"^(?P<pre>.+\.shared_experts)\.(?:(?:gate|up|down)_proj|w[123])$"
@@ -360,7 +365,11 @@ def whole_units(paths) -> set[str]:
         m = _ROUTED_UNIT.match(path) or _SHARED_UNIT.match(path)
         if m:
             found.setdefault(m["pre"], set()).add(_PROJ[m["proj"]])
-    whole = {pre for pre, kinds in found.items() if kinds == {"gate", "up", "down"}}
+    whole = {
+        pre
+        for pre, kinds in found.items()
+        if kinds in ({"gate", "up", "down"}, {"gate_up", "down"})
+    }
     whole -= {
         pre
         for pre in whole
@@ -396,11 +405,15 @@ def trellis_outputs(members: dict) -> list[tuple[str, tuple, bool]]:
         _PROJ[(_ROUTED_UNIT.match(p) or _SHARED_UNIT.match(p))["proj"]]: p
         for p in paths
     }
-    gate = tuple(members[by["gate"]])
+    if "gate_up" in by:
+        gate_up = tuple(members[by["gate_up"]])
+    else:
+        gate = tuple(members[by["gate"]])
+        gate_up = (*gate[:-2], 2 * gate[-2], gate[-1])
     base = m["pre"]
     routed = _ROUTED_UNIT.match(paths[0]) is not None
     return [
-        (f"{base}.gate_up_proj", (*gate[:-2], 2 * gate[-2], gate[-1]), True),
+        (f"{base}.gate_up_proj", gate_up, True),
         (f"{base}.down_proj", tuple(members[by["down"]]), not routed),
     ]
 

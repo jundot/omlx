@@ -22,6 +22,8 @@ try:
     import mlx_vlm.utils as mlx_vlm_utils
     from mlx.utils import tree_flatten
 
+    from omlx.oqh import loading as oqh_loading
+    from omlx.oqh.trellis import TrellisExperts
     from omlx.patches import mlx_vlm_qwen4_exp_compat
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
 
@@ -30,6 +32,7 @@ except ImportError:
     HAS_MLX = False
 
 import omlx.oq as oq
+from omlx.custom_kernels.oqh import fast
 from omlx.model_discovery import discover_models
 from omlx.oq import (
     _LEVEL_BITS,
@@ -10077,12 +10080,10 @@ _INK2_VISION = {
 }
 
 
-def _inkling2_source(path, *, seed=0, looped=False):
+def _inkling2_source(path, *, seed=0, looped=False, dims=_INK2_DIMS):
     path.mkdir(parents=True)
     rng = np.random.default_rng(seed)
-    h, e, inter, vocab = (
-        _INK2_DIMS[k] for k in ("hidden", "experts", "inter", "vocab")
-    )
+    h, e, inter, vocab = (dims[k] for k in ("hidden", "experts", "inter", "vocab"))
     heads, kv, hd, d_rel, window, k = (
         _INK2_ATTN[n] for n in ("heads", "kv", "head_dim", "d_rel", "window", "k")
     )
@@ -10223,12 +10224,34 @@ def inkling2_loop_source(tmp_path_factory):
     return source
 
 
+@pytest.fixture(scope="module")
+def inkling2_loop_trellis_source(tmp_path_factory):
+    source = tmp_path_factory.mktemp("inkling2_loop_trellis") / "source"
+    dims = {**_INK2_DIMS, "hidden": 128, "inter": 128}
+    _inkling2_source(source, looped=True, dims=dims)
+    return source
+
+
 def _inkling2_model(path):
     from mlx_lm.utils import load_model
     from omlx.patches.inkling2 import apply_inkling2_patch
 
     apply_inkling2_patch()
     return load_model(Path(path), lazy=True)[0]
+
+
+def _calibrate_inkling2_with(monkeypatch):
+    tokens = mx.array(np.random.default_rng(1).integers(1, 120, (3, 24)), mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr(
+        model_loading,
+        "lm_load_compat",
+        lambda path, **kw: (_inkling2_model(path), object()),
+    )
+    monkeypatch.setattr(
+        model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
+    )
+    return tokens
 
 
 def _quantize_inkling2(source, output, level, **kwargs):
@@ -10493,6 +10516,75 @@ class TestInkling2OQ:
                 assert mx.array_equal(tensors[key], source[key]).item(), key
         logits = _inkling2_model(output)(mx.arange(1, 21)[None])[..., :120]
         assert mx.isfinite(logits).all().item()
+
+    def test_looped_oqh_grams_cover_every_pass(self, inkling2_loop_source, monkeypatch):
+        tokens = _calibrate_inkling2_with(monkeypatch)
+        experts = _INK2_DIMS["experts"]
+        grams, done = {}, []
+
+        class Writer:
+            def process(self, collector, modules, stats):
+                for name in modules:
+                    if name.endswith(".mlp.experts.w13"):
+                        grams[name] = collector.switch_gram(name, 0, experts)
+
+            def layer_done(self, layer_idx):
+                done.append(layer_idx)
+
+        config = json.loads((inkling2_loop_source / "config.json").read_text())
+        passthrough = "model.layers.2.mlp.experts.w13"
+        config["_oq_imatrix_capture_skip"] = frozenset({passthrough})
+        oq._refine_oqe_resident(
+            str(inkling2_loop_source),
+            config,
+            Writer(),
+            {"skipped_layers": 0},
+            trust_remote_code=False,
+            progress=lambda *a: None,
+        )
+        assert done == list(range(_INK2_LAYERS))
+        assert passthrough not in grams and len(grams) == _INK2_LAYERS - 1
+        model = _inkling2_model(inkling2_loop_source)
+        forward = _OQGramCollector()
+        forward.install(model)
+        forward.begin_forward()
+        mx.eval(model(tokens))
+        for name, gram in grams.items():
+            expected = forward.switch_gram(name, 0, experts)
+            assert mx.allclose(gram, expected, rtol=1e-3, atol=1e-3).item(), name
+
+    @pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
+    def test_looped_oqh_output_runs_on_trellis_experts(
+        self, inkling2_loop_trellis_source, tmp_path, monkeypatch
+    ):
+        _calibrate_inkling2_with(monkeypatch)
+        output = tmp_path / "oqh3"
+        oq.quantize_oq_streaming(
+            str(inkling2_loop_trellis_source),
+            str(output),
+            3,
+            enhanced=True,
+            hadamard=True,
+            imatrix_cache_path=str(tmp_path / "imatrix.npz"),
+            imatrix_num_samples=3,
+            imatrix_seq_length=24,
+            sensitivity_map_override={i: 1.0 for i in range(_INK2_LAYERS)},
+        )
+        config = json.loads((output / "config.json").read_text())
+        assert set(config["omlx_oqh"]["tensors"]) == {
+            f"model.layers.{i}.mlp.experts.{proj}"
+            for i in range(_INK2_LAYERS)
+            for proj in ("gate_up_proj", "down_proj")
+        }
+        oqh_loading.install_load_hook()
+        source = _inkling2_model(inkling2_loop_trellis_source)
+        built = _inkling2_model(output)
+        x = mx.random.normal((40, 128), key=mx.random.key(0)).astype(mx.bfloat16)
+        for want, got in zip(source.model.layers, built.model.layers):
+            assert isinstance(got.mlp.experts, TrellisExperts)
+            ref = want.mlp(x)
+            err = mx.linalg.norm(got.mlp(x) - ref) / mx.linalg.norm(ref)
+            assert err.item() < 0.5
 
     def test_oqe_weights_requantized_experts_and_skips_passthrough(
         self, inkling2_source, tmp_path, monkeypatch

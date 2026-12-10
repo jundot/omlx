@@ -7692,6 +7692,10 @@ def quantize_oq_streaming(
         _checkpoint_storage_bytes(weight_files),
         config,
     )
+    if hadamard and inkling2_layout.is_inkling2(config):
+        _calibration_bytes += inkling2_layout.held_gram_bytes(
+            config, config.get("_oq_imatrix_capture_skip", frozenset())
+        )
     _system_ram = _get_system_memory()
     _calibration_budget = _calibration_memory_budget(
         _calibration_bytes,
@@ -10000,6 +10004,12 @@ class OQImatrixCollector:
             return int(w.shape[-1] * 32 // int(bits))
         return int(w.shape[-1])
 
+    @classmethod
+    def _switch_in_dim(cls, module) -> int:
+        if inkling2_layout.is_expert_carrier(module):
+            return cls._module_in_dim(module)
+        return int(getattr(module, "input_dims", module.weight.shape[-1]))
+
     def install(self, model, name_prefix: str = "") -> int:
         """Wrap capture modules; entry names get ``name_prefix`` prepended.
 
@@ -10168,11 +10178,7 @@ class OQImatrixCollector:
         try:
             weight_shape = getattr(module.weight, "shape", ())
             n_experts = int(getattr(module, "num_experts", weight_shape[0]))
-            if inkling2_layout.is_expert_carrier(module):
-                # Packed carriers store the input width in 32-bit words.
-                in_dim = self._module_in_dim(module)
-            else:
-                in_dim = int(getattr(module, "input_dims", weight_shape[-1]))
+            in_dim = self._switch_in_dim(module)
             if getattr(x, "shape", ()) and int(x.shape[-1]) != in_dim:
                 return
             mx.eval(x, indices)
@@ -12067,6 +12073,7 @@ class _OQGramCollector(OQImatrixCollector):
         super().__init__(skip)
         self.grams: dict[str, mx.array] = {}
         self.switch_rows: dict[str, list[tuple[mx.array, np.ndarray, np.ndarray]]] = {}
+        self.folded: dict[str, mx.array] = {}
         self.aliases: dict[str, str] = {}
         self._readers: dict[tuple[int, ...], tuple[tuple, str]] = {}
 
@@ -12104,7 +12111,7 @@ class _OQGramCollector(OQImatrixCollector):
 
     def collect_switch(self, name: str, module, x, indices) -> None:
         try:
-            in_dim = int(getattr(module, "input_dims", module.weight.shape[-1]))
+            in_dim = self._switch_in_dim(module)
             if int(x.shape[-1]) != in_dim or not self._first_reader(name, x, indices):
                 return
             mx.eval(x, indices)
@@ -12168,8 +12175,22 @@ class _OQGramCollector(OQImatrixCollector):
         segments = mx.array(np.stack([ends - counts, ends], axis=1).astype(np.uint32))
         picked = rows[mx.array(row_ids[order].astype(np.int32))].astype(mx.float32)
         gram = mx.segmented_mm(picked.T, picked, segments)
+        if name in self.folded:
+            gram = gram + self.folded[name][first:stop]
         mx.eval(gram)
         return gram
+
+    def fold_rows(self, name: str, n_experts: int) -> None:
+        in_dim = int(self._merged_rows(name)[0].shape[-1])
+        ranges = list(self.expert_ranges(name, n_experts, in_dim, 0))
+        folded = self.folded.get(name)
+        if folded is None:
+            folded = mx.zeros((n_experts, in_dim, in_dim), mx.float32)
+        for first, stop in ranges:
+            folded[first:stop] = self.switch_gram(name, first, stop)
+            mx.eval(folded)
+        self.folded[name] = folded
+        del self.switch_rows[name]
 
 
 class _OQRefineWriter:
@@ -12368,7 +12389,7 @@ def _float_experts(module, first: int, stop: int) -> mx.array:
     if "scales" not in module:
         return module.weight[first:stop].astype(mx.float32)
     biases = module.get("biases")
-    return mx.dequantize(
+    w = mx.dequantize(
         module.weight[first:stop],
         module.scales[first:stop],
         None if biases is None else biases[first:stop],
@@ -12376,6 +12397,11 @@ def _float_experts(module, first: int, stop: int) -> mx.array:
         bits=module.bits,
         mode=module.mode,
     ).astype(mx.float32)
+    if inkling2_layout.is_expert_carrier(module):
+        scale = module.post_scale(mx.arange(first, stop), mx.float32)
+        if scale is not None:
+            w = w * scale[:, None, None]
+    return w
 
 
 def _refine_expert_grams(output, weight_map, quantization, names, grams, progress):
@@ -12466,14 +12492,30 @@ def _refine_head(model, layers, hidden_states, writer, stats) -> None:
     _refine_captured(collector, {name: module}, writer, stats)
 
 
-def _refine_slots(block, prefix, layer_idx, run_slots, writer, stats) -> None:
-    collector = _OQGramCollector()
+def _refine_slots(
+    block,
+    prefix,
+    layer_idx,
+    run_slots,
+    writer,
+    stats,
+    held=None,
+    last=True,
+    skip=frozenset(),
+) -> None:
+    collector, complete = (held or {}).pop(id(block), (_OQGramCollector(skip), True))
     collector.install(block, name_prefix=prefix)
     modules = dict(collector._prefixed_modules)
     try:
-        complete = run_slots(collector)
+        complete = run_slots(collector) and complete
     finally:
         collector.restore(block)
+    if not last:
+        for name in list(collector.switch_rows):
+            collector.fold_rows(name, int(modules[name].weight.shape[0]))
+        collector.begin_forward()
+        held[id(block)] = (collector, complete)
+        return
     if complete:
         writer.process(collector, modules, stats)
     else:
@@ -12523,6 +12565,11 @@ def _refine_oqe_resident(
         mx.eval(hidden)
         slots.append([hidden, masks, state])
 
+    visits_left = {}
+    for block in layers:
+        visits_left[id(block)] = visits_left.get(id(block), 0) + 1
+    looped = len(visits_left) < len(layers)
+    held = {}
     for layer_idx, block in enumerate(layers):
 
         def run_slots(collector, layer_idx=layer_idx, block=block):
@@ -12548,8 +12595,18 @@ def _refine_oqe_resident(
                 slot[0] = out
             return complete
 
+        prefix = f"{paths[id(block)]}."
+        visits_left[id(block)] -= 1
         _refine_slots(
-            block, f"{paths[id(block)]}.", layer_idx, run_slots, writer, stats
+            block,
+            prefix,
+            _extract_layer_index(prefix) if looped else layer_idx,
+            run_slots,
+            writer,
+            stats,
+            held,
+            last=visits_left[id(block)] == 0,
+            skip=config.get("_oq_imatrix_capture_skip", frozenset()),
         )
         progress(layer_idx + 1, len(layers))
 
