@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for LookAtMyQuantEngine with a mocked runtime_mlx."""
+
+import asyncio
+import sys
+import types
+from unittest.mock import MagicMock
+
+import pytest
+
+from omlx.engine.lookatmyquant import LookAtMyQuantEngine
+
+
+def _chunk(text, finish=None):
+    return types.SimpleNamespace(
+        text=text,
+        token_ids=[7],
+        finish_reason=finish,
+        prompt_tokens=5,
+        generation_tokens=2,
+        prompt_tps=11.0,
+        generation_tps=22.0,
+        tokens_per_check=3.0,
+        stats={},
+    )
+
+
+@pytest.fixture
+def fake_runtime():
+    runtime = MagicMock()
+    runtime.encode_messages.return_value = [1, 2, 3]
+    chunks = [_chunk("Hel"), _chunk("lo"), _chunk("!", finish="stop")]
+    runtime.stream_tokens.side_effect = lambda *a, **k: iter(chunks)
+    return runtime
+
+
+@pytest.fixture
+def engine(fake_runtime, monkeypatch):
+    module = types.ModuleType("runtime_mlx")
+    module.Runtime = MagicMock()
+    module.Runtime.load.return_value = fake_runtime
+    monkeypatch.setitem(sys.modules, "runtime_mlx", module)
+
+    async def run():
+        eng = LookAtMyQuantEngine("/fake/model")
+        await eng.start()
+        return eng
+
+    return asyncio.run(run())
+
+
+class TestStart:
+    def test_start_loads_runtime_off_loop(self, monkeypatch, fake_runtime):
+        module = types.ModuleType("runtime_mlx")
+        module.Runtime = MagicMock()
+        module.Runtime.load.return_value = fake_runtime
+        monkeypatch.setitem(sys.modules, "runtime_mlx", module)
+
+        eng = LookAtMyQuantEngine("/fake/model")
+        assert eng.get_stats()["loaded"] is False
+
+        asyncio.run(eng.start())
+
+        module.Runtime.load.assert_called_once_with("/fake/model")
+        assert eng.get_stats()["loaded"] is True
+        assert eng.model_name == "/fake/model"
+        assert eng.model_type == "lookatmyquant"
+
+        asyncio.run(eng.stop())
+        assert eng.get_stats()["loaded"] is False
+
+    def test_start_without_lookatmyquant_raises_clear_error(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "runtime_mlx", None)
+
+        eng = LookAtMyQuantEngine("/fake/model")
+        with pytest.raises(ImportError, match="lookatmyquant"):
+            asyncio.run(eng.start())
+
+
+class TestGeneration:
+    async def test_chat_collects_stream_into_one_output(self, engine, fake_runtime):
+        messages = [{"role": "user", "content": "hi"}]
+        out = await engine.chat(messages, max_tokens=10, temperature=0.5)
+
+        assert out.text == "Hello!"
+        assert out.new_text == "Hello!"
+        assert out.finished is True
+        assert out.finish_reason == "stop"
+        assert out.prompt_tokens == 5
+        assert out.completion_tokens == 2
+        fake_runtime.encode_messages.assert_called_once_with(
+            messages, thinking=False
+        )
+        fake_runtime.stream_tokens.assert_called_once_with(
+            [1, 2, 3], max_tokens=10, temp=0.5, top_p=0.9
+        )
+
+    async def test_stream_chat_maps_each_chunk(self, engine):
+        outputs = [
+            o async for o in engine.stream_chat([{"role": "user", "content": "hi"}])
+        ]
+
+        assert [o.text for o in outputs] == ["Hel", "lo", "!"]
+        assert [o.new_text for o in outputs] == ["Hel", "lo", "!"]
+        assert [o.finished for o in outputs] == [False, False, True]
+        assert outputs[-1].finish_reason == "stop"
+        assert outputs[0].tokens == [7]
+
+    async def test_thinking_kwarg_reaches_encode_messages(self, engine, fake_runtime):
+        await engine.chat(
+            [{"role": "user", "content": "hi"}],
+            chat_template_kwargs={"enable_thinking": True},
+        )
+        fake_runtime.encode_messages.assert_called_once_with(
+            [{"role": "user", "content": "hi"}], thinking=True
+        )
+
+        fake_runtime.encode_messages.reset_mock()
+        await engine.chat([{"role": "user", "content": "hi"}])
+        fake_runtime.encode_messages.assert_called_once_with(
+            [{"role": "user", "content": "hi"}], thinking=False
+        )
+
+    async def test_stream_tokens_error_surfaces(self, engine, fake_runtime):
+        fake_runtime.stream_tokens.side_effect = ValueError("boom")
+        with pytest.raises(ValueError, match="boom"):
+            async for _ in engine.stream_chat(
+                [{"role": "user", "content": "hi"}]
+            ):
+                pass
+
+    async def test_get_stats_reports_last_request(self, engine):
+        await engine.chat([{"role": "user", "content": "hi"}])
+        stats = engine.get_stats()
+        assert stats["loaded"] is True
+        assert stats["last_request"] == {
+            "prompt_tps": 11.0,
+            "generation_tps": 22.0,
+            "tokens_per_check": 3.0,
+        }
