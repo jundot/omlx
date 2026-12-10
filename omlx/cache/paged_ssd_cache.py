@@ -4442,6 +4442,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Update access time
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -4650,6 +4652,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Update access time
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
