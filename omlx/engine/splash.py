@@ -56,12 +56,30 @@ from .base import BaseEngine, GenerationOutput
 
 logger = logging.getLogger(__name__)
 
+SSD_CACHE_FILES = (
+    "kv.slots",
+    "kv.records",
+    "kv-window.slots",
+    "kv-window.records",
+    "state.slots",
+    "state.records",
+)
+
+
+class SSDCacheInUseError(RuntimeError):
+    pass
+
 
 def scan_ssd_cache(
-    root: Path, *, clear: bool = False, exclude: Iterable[Path] = ()
+    root: Path,
+    *,
+    clear: bool = False,
+    exclude: Iterable[Path] = (),
+    only: Path | None = None,
 ) -> tuple[int, int]:
     """Count or remove Splash's cache data, keeping its lock files in place."""
     excluded = {path.resolve() for path in exclude}
+    selected = only.resolve() if only is not None else None
     try:
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -75,6 +93,7 @@ def scan_ssd_cache(
                     name
                     for name in directories
                     if (root / name).resolve() not in excluded
+                    and (selected is None or (root / name).resolve() == selected)
                 ]
                 continue
             if len(parts) == 1:
@@ -97,10 +116,10 @@ def scan_ssd_cache(
                     try:
                         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError as exc:
-                        raise RuntimeError(
+                        raise SSDCacheInUseError(
                             "Splash SSD cache is in use by another process; stop it and retry"
                         ) from exc
-                for name in ("kv.slots", "kv.records", "state.slots", "state.records"):
+                for name in SSD_CACHE_FILES:
                     try:
                         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                         if not stat.S_ISREG(info.st_mode):
@@ -117,6 +136,74 @@ def scan_ssd_cache(
     finally:
         os.close(root_fd)
     return count, size
+
+
+def _last_write(folder: Path) -> float:
+    return max(
+        (
+            path.lstat().st_mtime
+            for path in folder.glob("*/*")
+            if path.name in SSD_CACHE_FILES
+        ),
+        default=0.0,
+    )
+
+
+def fit_ssd_cache(
+    root: Path, model_dir: Path, budget: int, held: Iterable[Path] = ()
+) -> int:
+    """Return the SSD quota left for ``model_dir`` under ``budget`` bytes.
+
+    Each Splash process enforces its quota on its own folder only, so the
+    caches of models that are not running are cleared here, least recently
+    written first, until they and ``model_dir``'s cache fit the budget.
+    ``held`` are the folders of running Splash models; the caller budgets
+    them by their own quota.
+    """
+    try:
+        entries = list(root.iterdir())
+    except FileNotFoundError:
+        return budget
+
+    def size(folder: Path, clear: bool = False) -> int:
+        return scan_ssd_cache(root, clear=clear, only=folder)[1]
+
+    skipped = {path.resolve() for path in (*held, model_dir)}
+    own = size(model_dir)
+    sizes = {
+        folder: size(folder) for folder in entries if folder.resolve() not in skipped
+    }
+    used = sum(sizes.values())
+    for folder in sorted(sizes, key=_last_write):
+        if used + own <= budget:
+            break
+        try:
+            size(folder, clear=True)
+        except SSDCacheInUseError:
+            logger.warning(
+                "Splash: the SSD cache of %s is in use by another process; "
+                "its %.1fGB stays counted against %.1fGB",
+                folder.name,
+                sizes[folder] / 1024**3,
+                budget / 1024**3,
+            )
+            continue
+        logger.info(
+            "Splash: cleared the %.1fGB SSD cache of %s to stay within %.1fGB",
+            sizes[folder] / 1024**3,
+            folder.name,
+            budget / 1024**3,
+        )
+        used -= sizes[folder]
+    quota = max(budget - used, 0)
+    if quota == 0 and own:
+        size(model_dir, clear=True)
+        logger.info(
+            "Splash: cleared the %.1fGB SSD cache of %s, which gets no quota",
+            own / 1024**3,
+            model_dir.name,
+        )
+    return quota
 
 
 # External engines a model can be served by, as model settings name them.
@@ -1425,6 +1512,10 @@ class SplashEngine(BaseEngine):
     @property
     def ssd_cache_dir(self) -> Path | None:
         return self._options.cache_dir if self._options.cache_disk_bytes > 0 else None
+
+    @property
+    def ssd_cache_bytes(self) -> int:
+        return self._options.cache_disk_bytes
 
     @property
     def runtime_failed_reason(self) -> str | None:

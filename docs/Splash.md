@@ -59,14 +59,14 @@ Unloading the model stops the Splash process. Splash runs in its own process gro
 | Integrations → Memory limit (empty: enough for the model's context window) | `--max-memory`, never more than the oMLX memory limit leaves free |
 | Integrations → KV cache precision | `--kv-format` |
 | Integrations → Activation precision (Splash 1.6.1+) | `--activations`; `auto` is left implicit, `bf16` pins attention to bf16 on M5 and later |
-| Integrations → SSD cache, per Splash model (empty: the oMLX SSD cache size, 0: off) | `--max-cache-disk` with `--persistent-cache` under `<SSD cache dir>/splash/<model>/`; `--max-cache-disk 0` when it is 0 or the oMLX SSD cache is off (cache disabled or hot cache only) |
+| Integrations → SSD cache, one total for all Splash models (empty: the oMLX SSD cache size, 0: off) | `--max-cache-disk` (what the total leaves for the model) with `--persistent-cache` under `<SSD cache dir>/splash/<model>/`; `--max-cache-disk 0` when it is 0 or the oMLX SSD cache is off (cache disabled or hot cache only) |
 | Integrations → Neural Engine prefill | off adds `--disable-ane` |
 | Integrations → Concurrent requests (Splash 1.7.1+; Auto: Splash's default of 4) | `--max-concurrent-requests`; requests beyond it wait in Splash's queue |
 | `reasoning_effort`, `enable_thinking: false` | `reasoning_effort` (`enable_thinking: false` becomes `none`); Flint and Inkling-2-Mini can still reason with thinking off |
 | Anthropic `output_config.effort` | `reasoning_effort`, only at the levels Splash knows (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and their aliases; a numeric effort is ignored, and `thinking: disabled` or `enable_thinking: false` makes it `none` |
 | `response_format` (JSON object / JSON schema) | enforced by Splash itself, no prompt injection |
 
-The SSD cache size is a limit for each Splash model, not a shared total. Each Splash process enforces it on its own folder, and a model's folder stays after the model unloads. Three Splash models with a 100 GB limit can therefore hold up to 300 GB, in addition to oMLX's own SSD cache. Left empty, every Splash model may use the whole oMLX SSD cache size (with `auto`, about half the free disk space), so set a size when you use more than one Splash model. The dashboard's SSD cache Delete button clears these folders too.
+The SSD cache size is one total for the Splash cache folders of all models, in addition to oMLX's own SSD cache. Each Splash process enforces its quota on its own folder, and a model's folder stays after the model unloads. When a Splash model loads, oMLX gives it what the total leaves after the quotas of running Splash models and the folders of unloaded ones, and clears unloaded models' folders, least recently written first, until the new model's existing cache fits. A running model keeps its quota until it loads again, so a lower total takes full effect as models reload. Cache namespaces another process holds (locked) are counted and kept. A model that gets no room has its own old cache cleared. Left empty, the total is the oMLX SSD cache size (with `auto`, about half the free disk space). The dashboard's SSD cache Delete button clears these folders too.
 
 oMLX unloads idle models itself, so Splash starts with `--idle-release off`.
 
