@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -6977,6 +6978,7 @@ async def get_logs(
 # =============================================================================
 
 
+@functools.cache
 def _get_engine_info() -> dict:
     """Get commit SHA and GitHub URL for engine packages.
 
