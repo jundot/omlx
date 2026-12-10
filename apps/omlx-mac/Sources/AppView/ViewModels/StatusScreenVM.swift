@@ -6,10 +6,6 @@ final class StatusScreenVM {
     var scope: String = "session"
     var stats: StatsDTO?
     var lastError: String?
-    /// Loaded once on appear from `scheduler.max_concurrent_requests`.
-    /// 8 is the server's default — used as the divisor before settings load
-    /// so the % column doesn't read 0/0 on first paint.
-    var maxConcurrent: Int = 8
     var metrics = SystemMetricsPoller()
 
     @ObservationIgnored
@@ -52,27 +48,13 @@ final class StatusScreenVM {
         return "\(host):\(port)"
     }
 
-    var gpuUtilizationPercent: Double {
-        let active = Double(stats?.activeModels.totalActiveRequests ?? 0)
-        let cap = Double(max(1, maxConcurrent))
-        return min(100.0, active / cap * 100.0)
-    }
-
     var gpuUtilizationText: String {
-        // Trailing "%" looks better tight against the number; the value
-        // is rounded to int so the row doesn't jitter at 12.499 → 12.500.
-        String(format: "%d%%", Int(gpuUtilizationPercent.rounded()))
+        StatsFormat.percent(metrics.gpuUsage)
     }
 
     func start(client: OMLXClient) async {
         self.client = client
         metrics.start()
-        // Load the scheduler cap once; failing silently is fine — the
-        // default keeps the % column readable until the server responds.
-        if let settings = try? await client.getGlobalSettings(),
-           let max = settings.scheduler?.maxConcurrentRequests {
-            self.maxConcurrent = max
-        }
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {

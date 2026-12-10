@@ -218,7 +218,7 @@ final class SystemStatsSampler {
     /// IOKit registry, no entitlements). Apple Silicon exposes one AGX
     /// service conforming to IOAccelerator with "Device Utilization %" and
     /// "In use system memory".
-    nonisolated private static func readGPUStatistics()
+    nonisolated static func readGPUStatistics()
         -> (usage: Double?, memoryInUseBytes: UInt64?)?
     {
         var iterator: io_iterator_t = 0
