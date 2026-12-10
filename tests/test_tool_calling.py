@@ -2101,6 +2101,51 @@ class TestParseToolCallsSyntaxError:
         assert args == {"action": "disable", "job_id": "JOB-1"}
         assert cleaned == ""
 
+    def test_function_header_newline_drift_recovers_call(self):
+        """A function header whose '>' became a newline + stray </parameter>
+        recovers with the clean name and typed args (Qwen4 drift replay,
+        #6004 reporter's second variant)."""
+
+        def failing_parser(text, tools):
+            raise ValueError("No function provided.")
+
+        tok = self._qwen_tok(failing_parser)
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "add",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "a": {"type": "integer"},
+                            "b": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+        text = (
+            "<tool_call>\n"
+            "<function=add\n"
+            "</parameter>\n"
+            "<parameter=a>\n"
+            "17\n"
+            "</parameter>\n"
+            "<parameter=b>\n"
+            "25\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        cleaned, tool_calls = parse_tool_calls(text, tok, tools)
+        assert tool_calls is not None
+        assert len(tool_calls) == 1
+        assert tool_calls[0].function.name == "add"
+        args = json.loads(tool_calls[0].function.arguments)
+        assert args == {"a": 17, "b": 25}
+        assert cleaned == ""
+
     def test_invoke_dialect_inside_tool_call_recovers_call(self):
         """function_calls><invoke ...> inside <tool_call> is recoverable (#5972)."""
 

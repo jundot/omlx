@@ -750,8 +750,22 @@ _PARAMETER_OPEN_LOST_GT_RE = re.compile(
 )
 
 
+_FUNCTION_OPEN_LOST_GT_RE = re.compile(
+    r"<function=([\w.-]+)\n\s*</parameter>\n?"
+)
+
+
 def repair_parameter_open_tags(text: str) -> str:
-    """Restore ``<parameter=name>`` for empty parameters that lost their ``>``."""
+    """Restore ``<parameter=name>`` for empty parameters that lost their ``>``.
+
+    Also restores a function header whose ``>`` was replaced by a newline
+    followed by the stray ``</parameter>`` of the next element (Qwen4
+    dialect drift: ``<function=add\n</parameter>`` -> ``<function=add>``).
+    Without this, the native parser's name capture runs to the next ``>``
+    and returns ``name\n</parameter`` as a successful parse (#6004
+    reporter replay).
+    """
+    text = _FUNCTION_OPEN_LOST_GT_RE.sub(r"<function=\1>", text)
     return _PARAMETER_OPEN_LOST_GT_RE.sub(r"<parameter=\1>", text)
 
 
@@ -995,6 +1009,7 @@ def _parse_xml_tool_calls(
         # native parser rejects outright (#5972).
         if content.startswith("function="):
             content = "<" + content
+        content = repair_parameter_open_tags(content)
 
         # Qwen/Llama format: <function=name><parameter=key>value</parameter></function>
         # Bounded by rfind rather than a non-greedy match: the payload is already
