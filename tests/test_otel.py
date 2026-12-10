@@ -127,8 +127,42 @@ def test_record_usage_attrs_exact_values(exporter):
     assert attrs["gen_ai.usage.input_tokens"] == 120
     assert attrs["gen_ai.usage.output_tokens"] == 45
     assert attrs["gen_ai.usage.cache_read.input_tokens"] == 30
+    assert attrs["omlx.usage.input_tokens_uncached"] == 90
     assert attrs["gen_ai.usage.reasoning.output_tokens"] == 10
     assert attrs["gen_ai.response.finish_reasons"] == ("stop",)
+
+
+def test_usage_absent_not_zero_on_unreported_counts(exporter):
+    """Missing usage stays absent; a reported 0 stays 0."""
+    span = trace.get_tracer("t").start_span("chat")
+    record_genai_usage_attrs(span, output_tokens=5)
+    span.end()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert "gen_ai.usage.input_tokens" not in attrs
+    assert attrs["gen_ai.usage.output_tokens"] == 5
+
+    span2 = trace.get_tracer("t").start_span("chat2")
+    record_genai_usage_attrs(span2, input_tokens=0, output_tokens=0)
+    span2.end()
+    attrs = exporter.get_finished_spans()[1].attributes
+    assert attrs["gen_ai.usage.input_tokens"] == 0
+    assert attrs["gen_ai.usage.output_tokens"] == 0
+
+
+def test_usage_payload_fresh_input_tokens_no_double_count(exporter):
+    """cache_read is a subset of input_tokens; the fresh portion is explicit."""
+    from omlx.otel import record_genai_usage_payload
+
+    span = trace.get_tracer("t").start_span("server")
+    record_genai_usage_payload(
+        span, {"usage": {"prompt_tokens": 1200, "completion_tokens": 250,
+                         "prompt_tokens_details": {"cached_tokens": 400}}}
+    )
+    span.end()
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert attrs["gen_ai.usage.input_tokens"] == 1200
+    assert attrs["gen_ai.usage.cache_read.input_tokens"] == 400
+    assert attrs["omlx.usage.input_tokens_uncached"] == 800
 
 
 def test_record_content_gated_by_capture_setting(exporter):
@@ -397,6 +431,43 @@ async def test_engine_span_stream_closed_early_ends_span_with_error(
     attrs = spans[0].attributes
     assert attrs["gen_ai.usage.output_tokens"] == 1
     assert attrs["gen_ai.request.stream"] is True
+
+
+@pytest.mark.asyncio
+async def test_engine_span_abort_without_usage_stays_absent(exporter, otel_on):
+    """An aborted stream whose last chunk carries no token fields must not
+    report zeros: absent usage != confirmed zero cost."""
+    from contextlib import aclosing
+
+    from omlx.otel import genai_engine_span
+
+    class _Chunk:
+        # Present-but-null token counts: must stay absent, not be coerced to 0.
+        prompt_tokens = None
+        completion_tokens = None
+
+        def __init__(self, text):
+            self.text = text
+
+    class _Engine:
+        @property
+        def model_name(self):
+            return "fake-model"
+
+        @genai_engine_span("chat", stream=True)
+        async def stream_chat(self, messages, **kwargs):
+            for _ in range(5):
+                yield _Chunk("tok")
+
+    engine = _Engine()
+    stream = engine.stream_chat([{"role": "user", "content": "hi"}])
+    await anext(stream)
+    async with aclosing(stream):
+        pass
+
+    attrs = exporter.get_finished_spans()[0].attributes
+    assert "gen_ai.usage.input_tokens" not in attrs
+    assert "gen_ai.usage.output_tokens" not in attrs
 
 
 

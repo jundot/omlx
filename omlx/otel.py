@@ -270,18 +270,33 @@ def record_genai_request_attrs(
 def record_genai_usage_attrs(
     span: Span,
     *,
-    input_tokens: int,
-    output_tokens: int,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
     cached_tokens: int = 0,
     reasoning_tokens: int = 0,
     finish_reasons: list[str] | tuple[str, ...] = (),
     ttft_s: float | None = None,
 ) -> None:
-    """Write usage and response attributes."""
-    span.set_attribute(genai.GEN_AI_USAGE_INPUT_TOKENS, input_tokens)
-    span.set_attribute(genai.GEN_AI_USAGE_OUTPUT_TOKENS, output_tokens)
+    """Write usage and response attributes.
+
+    A ``None`` token count means the provider never reported it (an aborted
+    stream, a failed call) and the attribute stays absent: a collector reads
+    an emitted ``0`` as confirmed zero cost and under-bills. An explicit
+    ``0`` in the payload is present-and-zero and is recorded as ``0``.
+    ``cache_read.input_tokens`` is a subset of ``input_tokens``, never an
+    addition to it; the fresh portion is made explicit as
+    ``omlx.usage.input_tokens_uncached`` so reconciliation cannot double-count.
+    """
+    if input_tokens is not None:
+        span.set_attribute(genai.GEN_AI_USAGE_INPUT_TOKENS, input_tokens)
+    if output_tokens is not None:
+        span.set_attribute(genai.GEN_AI_USAGE_OUTPUT_TOKENS, output_tokens)
     if cached_tokens:
         span.set_attribute(genai.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cached_tokens)
+        if input_tokens is not None:
+            span.set_attribute(
+                "omlx.usage.input_tokens_uncached", max(input_tokens - cached_tokens, 0)
+            )
     if reasoning_tokens:
         span.set_attribute(genai.GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, reasoning_tokens)
     if finish_reasons:
@@ -322,10 +337,12 @@ def record_genai_usage_payload(span: Span, payload: dict[str, Any]) -> None:
         if not isinstance(details, dict):
             details = usage.get("prompt_tokens_details")
         if isinstance(details, dict) and details.get("cached_tokens"):
-            span.set_attribute(
-                genai.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
-                int(details["cached_tokens"]),
-            )
+            cached = int(details["cached_tokens"])
+            span.set_attribute(genai.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS, cached)
+            if input_tokens is not None:
+                span.set_attribute(
+                    "omlx.usage.input_tokens_uncached", max(int(input_tokens) - cached, 0)
+                )
         output_details = usage.get("output_tokens_details")
         if not isinstance(output_details, dict):
             output_details = usage.get("completion_tokens_details")
@@ -516,23 +533,28 @@ def _record_engine_output(span: Span, output: Any, ttft_s: float | None) -> None
     if isinstance(output, dict):
         if "prompt_tokens" not in output and "generation_tokens" not in output:
             return
-        input_tokens = int(output.get("prompt_tokens") or 0)
-        output_tokens = int(output.get("generation_tokens") or 0)
+        prompt = output.get("prompt_tokens")
+        generation = output.get("generation_tokens")
+        input_tokens = int(prompt) if prompt is not None else None
+        output_tokens = int(generation) if generation is not None else None
         text = output.get("text")
         finish_reason = None
         cached_tokens = 0
     else:
-        input_tokens = int(getattr(output, "prompt_tokens", 0) or 0)
+        prompt = getattr(output, "prompt_tokens", None)
+        input_tokens = int(prompt) if prompt is not None else None
         completion = getattr(output, "completion_tokens", None)
         if completion is None:
-            total = int(getattr(output, "total_tokens", 0) or 0)
+            # Embed/rerank shape: a single token total, no split.
+            total = getattr(output, "total_tokens", None)
             if total:
-                record_genai_usage_attrs(span, input_tokens=total, output_tokens=0)
+                record_genai_usage_attrs(span, input_tokens=int(total), output_tokens=0)
             return
         output_tokens = int(completion)
         text = getattr(output, "text", None)
         finish_reason = getattr(output, "finish_reason", None)
-        cached_tokens = int(getattr(output, "cached_tokens", 0) or 0)
+        cached = getattr(output, "cached_tokens", None)
+        cached_tokens = int(cached) if cached is not None else 0
     record_genai_usage_attrs(
         span,
         input_tokens=input_tokens,
