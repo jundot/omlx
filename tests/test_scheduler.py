@@ -7478,6 +7478,72 @@ class TestOutputParserSmoke:
             assert [alt.token_id for alt in entry.top][0] == entry.token_id
             assert len(entry.top) == 2
 
+    def test_float32_head_preserves_logprob_precision_while_active(self):
+        import mlx.nn as nn
+
+        from omlx.utils.sampling import select_logprobs
+
+        class _Lang(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = nn.Linear(4, 16, bias=False)
+
+        class _Vlm(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.language_model = _Lang()
+
+        model = _Vlm()
+        orig_head = model.language_model.lm_head
+        # Split 20.0 and small offsets across columns so the dot product in
+        # float32 keeps precision that bf16 output rounds to 0.125 steps.
+        weights = mx.zeros((16, 4), dtype=mx.bfloat16)
+        weights = weights.at[:, 0].add(mx.full((16,), 20.0, dtype=mx.bfloat16))
+        weights = weights.at[:, 1].add(
+            mx.array([i * 0.05 for i in range(16)], dtype=mx.bfloat16)
+        )
+        orig_head.weight = weights
+        hidden = mx.array([[1.0, 1.0, 0.0, 0.0]], dtype=mx.bfloat16)
+
+        ref_logits = orig_head(hidden.astype(mx.float32))[0]
+        ref_lp = ref_logits - mx.logsumexp(ref_logits)
+        mx.eval(ref_lp)
+        ref_chosen, _ = select_logprobs(ref_lp, 1, 0)
+
+        bf16_logits = orig_head(hidden)[0]
+        bf16_lp = bf16_logits - mx.logsumexp(bf16_logits)
+        mx.eval(bf16_lp)
+        bf16_chosen, _ = select_logprobs(bf16_lp, 1, 0)
+        assert abs(bf16_chosen - ref_chosen) > 0.04
+
+        scheduler = Scheduler(
+            model=model,
+            tokenizer=self._GemmaTokenizer({}),
+            config=SchedulerConfig(model_name="test-vlm"),
+        )
+        req = Request(
+            request_id="lp-req",
+            prompt="hi",
+            sampling_params=SamplingParams(max_tokens=4, logprobs=True),
+            prompt_token_ids=[1],
+            num_prompt_tokens=1,
+        )
+
+        scheduler._sync_float32_head((req,))
+        wrapped_head = model.language_model.lm_head
+        assert wrapped_head is not orig_head
+        assert wrapped_head.weight is orig_head.weight
+        active_logits = wrapped_head(hidden)[0]
+        assert active_logits.dtype == mx.float32
+        active_lp = active_logits - mx.logsumexp(active_logits)
+        mx.eval(active_lp)
+        active_chosen, _ = select_logprobs(active_lp, 1, 0)
+        assert active_chosen == pytest.approx(ref_chosen, abs=1e-5)
+
+        scheduler._sync_float32_head()
+        assert model.language_model.lm_head is orig_head
+        assert model.language_model.lm_head(hidden).dtype == mx.bfloat16
+
     def test_gemma4_prefilled_thought_after_tool_response(self, mock_model):
         """Tool continuations open the thought channel in the prompt.
 

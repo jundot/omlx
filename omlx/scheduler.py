@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 import mlx.core as mx
+import mlx.nn as nn
 from mlx.utils import tree_flatten
 from mlx_lm.generate import (
     BatchGenerator,
@@ -146,6 +147,52 @@ from .utils.sampling import (
 from .utils.sampling import make_sampler as omlx_make_sampler
 from .utils.sampling import make_shared_sampler as omlx_make_shared_sampler
 from .utils.tokenizer import create_streaming_detokenizer
+
+
+class _Float32Head(nn.Module):
+    """Run lm_head on float32 inputs so reported logprobs avoid bf16 rounding."""
+
+    def __init__(self, base: nn.Module):
+        super().__init__()
+        self.base = base
+        self.freeze()
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.base(x.astype(mx.float32))
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            base = dict.get(self, "base")
+            if base is not None:
+                return getattr(base, name)
+            raise
+
+
+def _use_float32_head(model: Any, on: bool) -> None:
+    """Wrap or unwrap lm_head to score in float32 while logprobs are active."""
+    seen = 0
+    while (
+        model is not None
+        and seen < 4
+        and not isinstance(getattr(model, "lm_head", None), nn.Module)
+    ):
+        model = getattr(model, "_vlm_model", None) or getattr(
+            model, "language_model", None
+        )
+        seen += 1
+    head = getattr(model, "lm_head", None) if model is not None else None
+    if not isinstance(head, nn.Module) or isinstance(head, _Float32Head) == on:
+        return
+    model.update_modules({"lm_head": _Float32Head(head) if on else head.base})
+
+
+def _wants_float32_head(sampling_params: Any) -> bool:
+    return bool(
+        getattr(sampling_params, "logprobs", False)
+        or getattr(sampling_params, "logits_observer", None) is not None
+    )
 
 
 def _token_bytes(detokenizer: Any, tokenizer: Any, token_id: int) -> bytes:
@@ -3941,6 +3988,13 @@ class Scheduler:
             detok.reset()
             self._request_detokenizers[request_id] = detok
         return self._request_detokenizers[request_id]
+
+    def _sync_float32_head(self, extra: tuple[Request, ...] = ()) -> None:
+        want = any(
+            _wants_float32_head(r.sampling_params)
+            for r in (*extra, *self.running.values(), *self.prefilling)
+        )
+        _use_float32_head(self.model, want)
 
     def _token_logprob(self, response: Any, top_n: int) -> TokenLogprob:
         if self._logprob_detokenizer is None:
@@ -13362,6 +13416,7 @@ class Scheduler:
         # when step() raises, the last published snapshot still lists the
         # failed requests, so the dashboard and the macOS app keep showing
         # them as "generating" until the next successful step (#2126).
+        self._sync_float32_head()
         self._publish_admin_snapshot()
         return failed_ids
 
@@ -13983,6 +14038,7 @@ class Scheduler:
             self._cache_freshness_waits.pop(request.request_id, None)
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
+            self._sync_float32_head((request, *scheduled))
 
             # Ensure we have a batch generator
             self._ensure_batch_generator(request.sampling_params)
@@ -16698,6 +16754,7 @@ class Scheduler:
         ):
             gc.collect()
 
+        self._sync_float32_head()
         self._publish_admin_snapshot()
 
         output.ran_prefill_chunk = (

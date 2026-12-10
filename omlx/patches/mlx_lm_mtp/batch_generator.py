@@ -1945,7 +1945,7 @@ class _CoarseDraftHead:
 
         from omlx.utils.sampling import top_k_indices
 
-        head = self.lang.lm_head
+        head = getattr(self.lang.lm_head, "base", self.lang.lm_head)
         h_row = h[:, -1, :]
         approx = self.coarse(h_row).astype(mx.float32)
         ids = top_k_indices(approx, _COARSE_CANDIDATES)
