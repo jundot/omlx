@@ -32,6 +32,7 @@ except ImportError:
     HAS_MLX = False
 
 import omlx.oq as oq
+from omlx.custom_kernels.oqh import fast
 from omlx.model_discovery import discover_models
 from omlx.oq import (
     _LEVEL_BITS,
@@ -10508,6 +10509,7 @@ class TestInkling2OQ:
             expected = forward.switch_gram(name, 0, experts)
             assert mx.allclose(gram, expected, rtol=1e-3, atol=1e-3).item(), name
 
+    @pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
     def test_looped_oqh_output_runs_on_trellis_experts(
         self, inkling2_loop_trellis_source, tmp_path, monkeypatch
     ):
