@@ -5155,73 +5155,105 @@ async def test_recoverable_quoted_marker_without_qwen_parser():
     assert _chat_finish_reasons(events) == ["stop"]
 
 
+_QUOTED_FN_PROSE = (
+    "The body starts with `<function=...` because the encoder emits it.",
+    "Tags are <function=, </function>, and <parameter= in XML.",
+    "The prefix is `<function=` in Qwen XML.",
+    "The prefix is <function= here.",
+)
+_QUOTED_FN_BEFORE_PROSE = (
+    "The body starts with `<function=...` "
+    "(and `<function=, </function>, <parameter=`) "
+    "because the encoder emits it."
+)
+_FN_PAYLOAD = 'TOOL_CLOSE = "</function>"'
+_QUOTED_FN_WRAPPERS = (
+    ("<tool_call>", "</tool_call>"),
+    ("<|tool_call|>", "<|/tool_call|>"),
+)
+_QUOTED_FN_TAIL_CALL = (
+    "<|tool_call|>\n<function=write>\n<parameter=content>hi</parameter>\n"
+    "</function>\n<|/tool_call|>\nAfter <function=... tail."
+)
+_QUOTED_FN_P = "The tag <function=... is it. Now calling: "
+_MALFORMED_FN_CASES = [
+    ('<function=write>{"content": "hi"}</function>', ""),
+    ('<function=write>{"content": "hi"}', ""),
+    ("<function=run><|im_start|>code", ""),
+    ("Saving now <function=wri", "Saving now "),
+    ("<function=", ""),
+    *[
+        (_QUOTED_FN_P + tail, "The tag ")
+        for tail in (
+            _RECOVERY_TRUNCATED_JSON,
+            '<tool_call>write(content="hel',
+            "<tool_call>write\n<arg_key>content</arg_key><arg_value>cut",
+            '<function name="write"><param name="content">cut',
+            '<minimax:tool_call><invoke name="write"><parameter name="content">cut',
+        )
+    ],
+]
+
+
+def _quoted_fn_wrapped(open_m, close_m):
+    return (
+        f"{_QUOTED_FN_BEFORE_PROSE}\n\n{open_m}\n<function=write>\n"
+        f"<parameter=content>\n{_FN_PAYLOAD}\n</parameter>\n</function>\n{close_m}"
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
 @pytest.mark.parametrize(
-    "wrapper",
-    [("<tool_call>", "</tool_call>"), ("<|tool_call|>", "<|/tool_call|>")],
+    "raw,expected,wrapper,n_calls,chunk_size",
+    [
+        *(
+            (_quoted_fn_wrapped(o, c), _QUOTED_FN_BEFORE_PROSE + "\n\n", (o, c), 1, cs)
+            for o, c in _QUOTED_FN_WRAPPERS
+            for cs in (1, 4096)
+        ),
+        (
+            "Intro <function=... before.\n\n" + _QUOTED_FN_TAIL_CALL,
+            "Intro <function=... before.\n\n\nAfter <function=... tail.",
+            ("<|tool_call|>", "<|/tool_call|>"),
+            1,
+            1,
+        ),
+        (
+            _QUOTED_FN_TAIL_CALL,
+            "\nAfter <function=... tail.",
+            ("<|tool_call|>", "<|/tool_call|>"),
+            1,
+            1,
+        ),
+        (
+            "<function=search><parameter=query>omlx</parameter></function>",
+            "",
+            ("<tool_call>", "</tool_call>"),
+            1,
+            1,
+        ),
+        *(
+            (raw, raw, ("<tool_call>", "</tool_call>"), 0, 1)
+            for raw in _QUOTED_FN_PROSE
+        ),
+    ],
 )
-@pytest.mark.parametrize("chunk_size", [1, 4096])
-async def test_quoted_function_prefix_before_wrapped_call_delivers_prose_and_call(
-    api, wrapper, chunk_size
+async def test_quoted_function_and_undeclared_naked_streams(
+    api, raw, expected, wrapper, n_calls, chunk_size
 ):
     open_m, close_m = wrapper
-    prose = (
-        "The body starts with `<function=...` "
-        "(and `<function=, </function>, <parameter=`) "
-        "because the encoder emits it.\n\n"
-    )
-    envelope = (
-        f"{open_m}\n<function=write>\n<parameter=content>\n"
-        'TOOL_CLOSE = "</function>"\n</parameter>\n</function>\n'
-        f"{close_m}"
-    )
     events = await _recovery_stream(
-        prose + envelope,
+        raw,
         api,
         chunk_size=chunk_size,
         tool_call_start=open_m,
         tool_call_end=close_m,
     )
-
-    assert _recovery_error_codes(events, api) == []
-    assert _recovery_text(events, api) == prose
-    assert len(_recovery_calls(events, api)) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        (
-            "Intro <function=... before.\n\n"
-            "<|tool_call|>\n<function=write>\n<parameter=content>hi</parameter>\n"
-            "</function>\n<|/tool_call|>\nAfter <function=... tail.",
-            "Intro <function=... before.\n\n\nAfter <function=... tail.",
-        ),
-        (
-            "<|tool_call|>\n<function=write>\n<parameter=content>hi</parameter>\n"
-            "</function>\n<|/tool_call|>\nAfter <function=... tail.",
-            "\nAfter <function=... tail.",
-        ),
-    ],
-)
-async def test_quoted_function_prefix_after_wrapped_call_delivers_tail(
-    api, raw, expected
-):
-    events = await _recovery_stream(
-        raw,
-        api,
-        chunk_size=1,
-        tool_call_start="<|tool_call|>",
-        tool_call_end="<|/tool_call|>",
-    )
-
     assert _recovery_error_codes(events, api) == []
     expected_text = expected.lstrip("\n") if api == "anthropic" else expected
     assert _recovery_text(events, api) == expected_text
-    assert len(_recovery_calls(events, api)) == 1
+    assert len(_recovery_calls(events, api)) == n_calls
 
 
 @pytest.mark.asyncio
@@ -5235,40 +5267,9 @@ async def test_truncated_custom_wrapper_after_quoted_function_prefix_fails(api):
         tool_call_start="<|tool_call|>",
         tool_call_end="<|/tool_call|>",
     )
-
     assert _recovery_error_codes(events, api) == ["incomplete_tool_call"]
     assert not _recovery_calls(events, api)
     assert _recovery_text(events, api) == "The tag "
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
-@pytest.mark.parametrize(
-    "raw",
-    [
-        "The body starts with `<function=...` because the encoder emits it.",
-        "Tags are <function=, </function>, and <parameter= in XML.",
-        "The prefix is `<function=` in Qwen XML.",
-        "The prefix is <function= here.",
-    ],
-)
-async def test_quoted_function_prefix_without_call_recovers_at_eof(api, raw):
-    events = await _recovery_stream(raw, api, chunk_size=1)
-
-    assert _recovery_error_codes(events, api) == []
-    assert _recovery_text(events, api) == raw
-    assert not _recovery_calls(events, api)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
-async def test_undeclared_naked_function_still_streams_as_tool_call(api):
-    raw = "<function=search><parameter=query>omlx</parameter></function>"
-    events = await _recovery_stream(raw, api, chunk_size=1)
-
-    assert _recovery_error_codes(events, api) == []
-    assert _recovery_text(events, api) == ""
-    assert len(_recovery_calls(events, api)) == 1
 
 
 @pytest.mark.asyncio
@@ -5278,37 +5279,10 @@ async def test_undeclared_naked_function_still_streams_as_tool_call(api):
     [
         (_RECOVERY_TRUNCATED_JSON, ""),
         ("<function=write><parameter=content>cut", ""),
-        ('<function=write>{"content": "hi"}</function>', ""),
-        ('<function=write>{"content": "hi"}', ""),
-        ("<function=run><|im_start|>code", ""),
-        ("Saving now <function=wri", "Saving now "),
-        ("<function=", ""),
+        *_MALFORMED_FN_CASES,
         ("<tool_call>", ""),
         (
             "The tag <tool_call> is it. Now calling: " + _RECOVERY_TRUNCATED_JSON,
-            "The tag ",
-        ),
-        (
-            "The tag <function=... is it. Now calling: " + _RECOVERY_TRUNCATED_JSON,
-            "The tag ",
-        ),
-        (
-            'The tag <function=... is it. Now calling: <tool_call>write(content="hel',
-            "The tag ",
-        ),
-        (
-            "The tag <function=... is it. Now calling: "
-            "<tool_call>write\n<arg_key>content</arg_key><arg_value>cut",
-            "The tag ",
-        ),
-        (
-            "The tag <function=... is it. Now calling: "
-            '<function name="write"><param name="content">cut',
-            "The tag ",
-        ),
-        (
-            "The tag <function=... is it. Now calling: "
-            '<minimax:tool_call><invoke name="write"><parameter name="content">cut',
             "The tag ",
         ),
         (_RECOVERY_MALFORMED_CLOSED + " The tag <tool_call> is it. END", " The tag "),
@@ -5488,6 +5462,7 @@ _NONSTREAM_RECOVERY_REQUESTS = {
     [
         (_RECOVERY_PROSE, True),
         (_RECOVERY_PROSE_REPEAT, True),
+        *[(raw, True) for raw in _QUOTED_FN_PROSE],
         # Markup is filtered only for tool requests, like the stream path.
         (_RECOVERY_TRUNCATED_JSON, False),
     ],
@@ -5522,22 +5497,10 @@ def test_nonstream_quoted_marker_is_delivered(monkeypatch, path, raw, tools):
     [
         _RECOVERY_TRUNCATED_JSON,
         "The tag <tool_call> is it. Now calling: " + _RECOVERY_TRUNCATED_JSON,
-        "The tag <function=... is it. Now calling: " + _RECOVERY_TRUNCATED_JSON,
-        'The tag <function=... is it. Now calling: <tool_call>write(content="hel',
-        "The tag <function=... is it. Now calling: "
-        "<tool_call>write\n<arg_key>content</arg_key><arg_value>cut",
-        "The tag <function=... is it. Now calling: "
-        '<function name="write"><param name="content">cut',
-        "The tag <function=... is it. Now calling: "
-        '<minimax:tool_call><invoke name="write"><parameter name="content">cut',
         _RECOVERY_MALFORMED_CLOSED + " The tag <tool_call> is it. END",
         'Saving now. <tool_call>write(content="hel',
         "<tool_call>\n<|im_start|>function: run>\n<parameter=code>cut",
-        '<function=write>{"content": "hi"}</function>',
-        '<function=write>{"content": "hi"}',
-        "<function=run><|im_start|>code",
-        "Saving now <function=wri",
-        "<function=",
+        *[raw for raw, _ in _MALFORMED_FN_CASES],
     ],
 )
 def test_nonstream_truncated_or_malformed_call_still_fails(monkeypatch, raw):
@@ -5552,57 +5515,41 @@ def test_nonstream_truncated_or_malformed_call_still_fails(monkeypatch, raw):
     assert response.json()["error"]["code"] == "incomplete_tool_call"
 
 
-@pytest.mark.parametrize("path", list(_NONSTREAM_RECOVERY_REQUESTS))
 @pytest.mark.parametrize(
-    "raw",
+    "raw,wrapper,qwen_parser,expected_content,expected_name,expected_args",
     [
-        "The body starts with `<function=...` because the encoder emits it.",
-        "Tags are <function=, </function>, and <parameter= in XML.",
-        "The prefix is `<function=` in Qwen XML.",
-        "The prefix is <function= here.",
+        *(
+            (
+                _quoted_fn_wrapped(o, c),
+                (o, c),
+                qwen_parser,
+                _QUOTED_FN_BEFORE_PROSE,
+                "write",
+                {"content": _FN_PAYLOAD},
+            )
+            for o, c in _QUOTED_FN_WRAPPERS
+            for qwen_parser in (True, False)
+        ),
+        (
+            "<function=search><parameter=query>omlx</parameter></function>",
+            ("<tool_call>", "</tool_call>"),
+            True,
+            None,
+            "search",
+            {"query": "omlx"},
+        ),
     ],
 )
-def test_nonstream_quoted_function_prefix_is_delivered(monkeypatch, path, raw):
-    client = _nonstream_tool_call_client(monkeypatch, raw)
-    response = client.post(path, json=_NONSTREAM_RECOVERY_REQUESTS[path])
-    client.close()
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    if path == "/v1/chat/completions":
-        assert body["choices"][0]["message"]["content"] == raw
-        assert body["choices"][0]["finish_reason"] == "stop"
-    elif path == "/v1/messages":
-        assert body["content"][0]["text"] == raw
-    else:
-        texts = [
-            part["text"]
-            for item in body["output"]
-            if item["type"] == "message"
-            for part in item["content"]
-        ]
-        assert texts == [raw]
-
-
-@pytest.mark.parametrize(
-    "wrapper",
-    [("<tool_call>", "</tool_call>"), ("<|tool_call|>", "<|/tool_call|>")],
-)
-@pytest.mark.parametrize("qwen_parser", [True, False], ids=["qwen3_coder", "fallback"])
-def test_nonstream_quoted_function_prefix_with_wrapped_call(
-    monkeypatch, wrapper, qwen_parser
+def test_nonstream_quoted_function_and_undeclared_calls(
+    monkeypatch,
+    raw,
+    wrapper,
+    qwen_parser,
+    expected_content,
+    expected_name,
+    expected_args,
 ):
     open_m, close_m = wrapper
-    prose = (
-        "The body starts with `<function=...` "
-        "(and `<function=, </function>, <parameter=`) "
-        "because the encoder emits it."
-    )
-    payload = 'TOOL_CLOSE = "</function>"'
-    raw = (
-        f"{prose}\n\n{open_m}\n<function=write>\n<parameter=content>\n"
-        f"{payload}\n</parameter>\n</function>\n{close_m}"
-    )
     client = _nonstream_tool_call_client(
         monkeypatch,
         raw,
@@ -5619,31 +5566,14 @@ def test_nonstream_quoted_function_prefix_with_wrapped_call(
     assert response.status_code == 200, response.text
     choice = response.json()["choices"][0]
     assert choice["finish_reason"] == "tool_calls"
-    assert choice["message"]["content"] == prose
-    assert open_m not in choice["message"]["content"]
-    assert close_m not in choice["message"]["content"]
+    if expected_content is not None:
+        assert choice["message"]["content"] == expected_content
+        assert open_m not in choice["message"]["content"]
+        assert close_m not in choice["message"]["content"]
     calls = choice["message"]["tool_calls"]
     assert len(calls) == 1
-    assert calls[0]["function"]["name"] == "write"
-    assert json.loads(calls[0]["function"]["arguments"]) == {"content": payload}
-
-
-def test_nonstream_undeclared_naked_function_parses_as_tool_call(monkeypatch):
-    raw = "<function=search><parameter=query>omlx</parameter></function>"
-    client = _nonstream_tool_call_client(monkeypatch, raw)
-    response = client.post(
-        "/v1/chat/completions",
-        json=_NONSTREAM_RECOVERY_REQUESTS["/v1/chat/completions"],
-    )
-    client.close()
-
-    assert response.status_code == 200, response.text
-    choice = response.json()["choices"][0]
-    assert choice["finish_reason"] == "tool_calls"
-    calls = choice["message"]["tool_calls"]
-    assert len(calls) == 1
-    assert calls[0]["function"]["name"] == "search"
-    assert json.loads(calls[0]["function"]["arguments"]) == {"query": "omlx"}
+    assert calls[0]["function"]["name"] == expected_name
+    assert json.loads(calls[0]["function"]["arguments"]) == expected_args
 
 
 @pytest.mark.parametrize(
