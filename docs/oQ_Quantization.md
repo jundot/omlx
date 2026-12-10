@@ -92,6 +92,7 @@ The code types follow the FITQ specification.
 - **Other models:** oQh stops with an error that names the model type.
 - **What changes:** every decoder linear the kernels can take, attention and experts alike.
 - **What stays:** embeddings, the output head, routers, norms, MTP heads and a few odd-shaped tensors.
+- **Levels:** oQh goes up to oQ6h. At oQ8 every target would take affine 8-bit anyway, so oQ8 builds use oQe.
 - **FP4 sources:** DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only.
 - **Not supported:** mlx-lm, mlx-vlm, Splash, A8 prefill, ANE prefill, cluster tensor parallel and MoE expert offload.
 - **Older builds:** oQh version 1 models still load.

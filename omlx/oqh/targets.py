@@ -139,8 +139,7 @@ class Scheme:
 
     roles: dict
     tensor_parallel: bool
-    # oQh levels must stay below this one, if set.
-    max_level: float | None = None
+    max_level: float = 8
     # Whether levels from fmt.AFFINE_LEVEL keep group scales; the fused MoE
     # kernels of the other families read row scales only.
     group_scales: bool = False

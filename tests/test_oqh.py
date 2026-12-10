@@ -461,6 +461,9 @@ def test_oqh_refuses_unsupported_models_and_levels(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "deepseek_v41"}))
     with pytest.raises(ValueError, match="below oQ4"):
         oq.quantize_oq_streaming(str(tmp_path), str(tmp_path / "out"), 4, hadamard=True)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+    with pytest.raises(ValueError, match="below oQ8"):
+        oq.quantize_oq_streaming(str(tmp_path), str(tmp_path / "out"), 8, hadamard=True)
     v2 = {"model_type": "llama", fmt.CONFIG_KEY: {"version": fmt.TRELLIS_VERSION}}
     with pytest.raises(ValueError, match="'llama'"):
         require_native(v2)
