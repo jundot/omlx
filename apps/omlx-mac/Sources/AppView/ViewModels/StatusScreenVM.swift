@@ -49,7 +49,7 @@ final class StatusScreenVM {
     }
 
     var gpuUtilizationText: String {
-        guard let gpuUsage = metrics.gpuUsage else { return "–" }
+        let gpuUsage = metrics.gpuUsage ?? 0
         // Trailing "%" looks better tight against the number; the value
         // is rounded to int so the row doesn't jitter at 12.499 → 12.500.
         return String(format: "%d%%", Int((gpuUsage * 100).rounded()))

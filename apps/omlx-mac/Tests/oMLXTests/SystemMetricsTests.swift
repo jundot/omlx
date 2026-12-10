@@ -65,7 +65,7 @@ final class SystemMetricsTests: XCTestCase {
 
         vm.metrics.gpuUsage = nil
 
-        XCTAssertEqual(vm.gpuUtilizationText, "–")
+        XCTAssertEqual(vm.gpuUtilizationText, "0%")
     }
 
     // MARK: - Byte formatters
