@@ -49,7 +49,8 @@ final class StatusScreenVM {
     }
 
     var gpuUtilizationText: String {
-        StatsFormat.percent(metrics.gpuUsage)
+        guard let gpuUsage = metrics.gpuUsage else { return "–" }
+        return String(format: "%d%%", Int((gpuUsage * 100).rounded()))
     }
 
     func start(client: OMLXClient) async {

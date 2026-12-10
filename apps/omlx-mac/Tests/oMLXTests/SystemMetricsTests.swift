@@ -59,7 +59,7 @@ final class SystemMetricsTests: XCTestCase {
     func testStatusGPUUtilizationDisplaysHardwareReadingWithOneActiveRequest() {
         let vm = StatusScreenVM()
         vm.stats = makeStats(active: 1)
-        vm.metrics.gpuUsage = 0.98
+        vm.metrics.gpuUsage = 0.976
 
         XCTAssertEqual(vm.gpuUtilizationText, "98%")
 
