@@ -2,6 +2,7 @@ import gc
 import hashlib
 import json
 import shutil
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1613,6 +1614,37 @@ def test_deepseek_v41_tensor_split_keeps_oqh_blocks():
         tensor_slice(f"{down}.oqh_signs", signs, 0, 2, TensorSplit((1, 1), (15, 1)))
 
 
+def test_affine_blocks_buy_whole_blocks_mixers_first():
+    attn = {
+        f"model.layers.{i}.self_attn.{p}_proj": (256, 256)
+        for i in (0, 1)
+        for p in ("q", "k", "v", "o")
+    }
+    mlp = {
+        f"model.layers.{i}.mlp.{p}_proj": shape
+        for i in (0, 1)
+        for p, shape in (("gate", (512, 256)), ("up", (512, 256)), ("down", (256, 512)))
+    }
+    shapes = {**attn, **mlp}
+    tensors = {p: {"kind": "trellis", "code": "t6"} for p in shapes}
+    tensors["model.layers.1.self_attn.k_proj"]["code"] = "t5"
+    affine = dict.fromkeys(shapes, {"bits": 8, "group_size": 64, "mode": "affine"})
+
+    def cost(paths):
+        return sum(
+            targets._affine_bytes(shapes[p], affine[p])
+            - targets.trellis_bytes(shapes[p], "t6", True)
+            for p in paths
+        )
+
+    layer0_attn = [p for p in attn if ".layers.0." in p]
+    layer1_mlp = [p for p in mlp if ".layers.1." in p]
+    left = cost(layer0_attn) + cost(layer1_mlp) * 3 // 2
+    plan = {"tensors": tensors, "groups": {"attn": {"budget": left, "bytes": 0}}}
+    moved = targets.affine_blocks(plan, shapes, {"0": 0.1, "1": 0.2}, affine)
+    assert sorted(moved) == sorted(layer0_attn + layer1_mlp)
+
+
 def test_trellis_plan_keeps_each_group_within_its_planned_bytes():
     layer = "model.layers.0"
     shapes = {
@@ -1978,6 +2010,17 @@ def test_oqh_build_resumes_from_its_finished_shards(tmp_path, monkeypatch):
     assert configs[0][fmt.CONFIG_KEY] == configs[1][fmt.CONFIG_KEY]
     with pytest.raises(ValueError, match="already exists"):
         build(out)
+
+
+def test_oqh_resume_stops_on_a_unit_the_plan_dropped(tmp_path):
+    unit = "model.layers.0.self_attn.q_proj"
+    mx.save_safetensors(
+        str(tmp_path / "model-00002-of-PLACEHOLDER.safetensors"),
+        {f"{unit}.{part}": mx.zeros((8,)) for part in writer._PARTS},
+    )
+    refine = SimpleNamespace(output=tmp_path, weight_map={})
+    with pytest.raises(RuntimeError, match=f"holds {unit}, which the plan no longer"):
+        writer.OqhWriter(refine, {"tensors": {}}, {}, None, 1, None, resume=True)
 
 
 def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
