@@ -910,6 +910,9 @@ class LoggingSettings:
 
     log_dir: str | None = None  # None means {base_path}/logs
     retention_days: int = 7  # Number of days to keep rotated log files
+    # Off: no log files, and stdout/stderr go to /dev/null unless a terminal
+    # shows them. Read at server start.
+    save_to_disk: bool = True
 
     def get_log_dir(self, base_path: Path) -> Path:
         """
@@ -930,6 +933,7 @@ class LoggingSettings:
         return {
             "log_dir": self.log_dir,
             "retention_days": self.retention_days,
+            "save_to_disk": self.save_to_disk,
         }
 
     @classmethod
@@ -938,6 +942,7 @@ class LoggingSettings:
         return cls(
             log_dir=data.get("log_dir"),
             retention_days=data.get("retention_days", 7),
+            save_to_disk=data.get("save_to_disk", True),
         )
 
 
