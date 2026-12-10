@@ -370,13 +370,12 @@ def gate_predictor(monkeypatch):
     monkeypatch.setattr(predictor, "ON", True)
     monkeypatch.setattr(predictor, "SOURCE", "gate")
     monkeypatch.setattr(predictor, "Q", 3)
+    monkeypatch.setattr(predictor, "K", 3)
     return predictor
 
 
 def _guess(block, x, q):
-    return set(
-        mx.argpartition(block.gate(x), kth=-q, axis=-1)[..., -q:].reshape(-1).tolist()
-    )
+    return set(mx.argsort(-block.gate(x), axis=-1)[..., :q].reshape(-1).tolist())
 
 
 @needs_mlx
@@ -475,3 +474,23 @@ class TestRoutePrefetch:
             f"cancelled {cache.prefetch_cancelled} + kept {kept} vs guessed {guess}"
         )
         assert not cache.inflight and not cache.discarded
+
+    def test_guesses_never_evict_residents_ranked_within_k(
+        self, tmp_path, gate_predictor, monkeypatch
+    ):
+        monkeypatch.setattr(gate_predictor, "K", 8)
+        model = _wrapped(tmp_path, n_layers=2, routers=True)
+        first, second = (layer.experts for layer in model.layers)
+        cache = second.switch_glu.cache
+        x = mx.random.normal((1, 1, D))
+        ranked = mx.argsort(-second.gate(x), axis=-1)[..., :8].reshape(-1).tolist()
+        shielded = ranked[3:8]
+        filler = [e for e in range(E) if e not in ranked]
+        for e in shielded + filler[: cache.capacity - len(shielded)]:
+            cache._install(e, protected=frozenset())
+        mx.eval(first.switch_glu(x, mx.array([[[0, 1]]], dtype=mx.int32)))
+        cache._settle(wait_all=True)
+        assert set(shielded) <= set(cache.slot_of), (
+            f"evicted {set(shielded) - set(cache.slot_of)} ranked within K"
+        )
+        assert set(ranked[:3]) <= set(cache.slot_of), "the top-q guesses must be read"

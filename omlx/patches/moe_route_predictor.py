@@ -12,6 +12,10 @@ layer ``L + 1``'s experts from its own MoE input ``x_L``:
 
 ``OMLX_MOE_ROUTE_PREDICTOR_Q`` (default 10) is how many experts each token
 names; the union over the call's tokens is prefetched. Off when unset.
+``OMLX_MOE_ROUTE_PREDICTOR_K`` (default Q, at least Q) is how many of each
+token's top-ranked experts a guess may not evict: a resident ranked below Q
+but within K is still likely to be routed (an offline replay of the 12-09
+capture found 30% of rank 10-15 and 5.5% of rank 20-30 evictions routed).
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import numpy as np
 SOURCE = os.environ.get("OMLX_MOE_ROUTE_PREDICTOR")
 ON = bool(SOURCE)
 Q = int(os.environ.get("OMLX_MOE_ROUTE_PREDICTOR_Q", "10"))
+K = max(Q, int(os.environ.get("OMLX_MOE_ROUTE_PREDICTOR_K", str(Q))))
 
 
 def scorers(gates: list) -> list[Callable[[mx.array], mx.array] | None]:

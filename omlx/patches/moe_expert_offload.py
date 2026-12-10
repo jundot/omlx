@@ -720,8 +720,12 @@ class ExpertCache:
         self.fetched_bytes += self.expert_bytes
         self.warm = len(self.slot_of) == self.n_experts
 
-    def prefetch(self, ids) -> None:
-        """Start reading predicted experts straight into slots, without waiting.
+    def prefetch(self, ranked: list[list[int]], q: int) -> None:
+        """Start reading each token's top ``q`` predicted experts straight into slots, without waiting.
+
+        ``ranked`` holds each token's predicted experts, best first; every
+        expert in it is protected from eviction by the guesses, and guesses
+        are read best rank first across the tokens.
 
         Called from the previous layer's decode step, after its routing
         readback: this layer's routes for the step depend on that step's
@@ -736,7 +740,8 @@ class ExpertCache:
         if pool is None:
             return
         self._settle()
-        guessed = dict.fromkeys(int(e) for e in ids)
+        guessed = dict.fromkeys(int(row[r]) for r in range(q) for row in ranked)
+        protected = {int(e) for row in ranked for e in row}
         for e in guessed:
             if e in self.slot_of or e in self.inflight:
                 continue
@@ -744,9 +749,9 @@ class ExpertCache:
             # never have to wait for guesses to land.
             if len(self.inflight) >= self.capacity // 2:
                 break
-            # A guess never evicts a resident expert that is itself guessed,
-            # and never waits for a slot.
-            slot = self._reserve(guessed.keys(), wait=False)
+            # A guess never evicts a resident expert ranked within K for any
+            # token, and never waits for a slot.
+            slot = self._reserve(protected, wait=False)
             if slot < 0:
                 break
             self.slot_expert[slot] = e
@@ -1092,9 +1097,7 @@ class OffloadSwitchGLU(nn.Module):
         guess = None
         if self.predict_next is not None and not self.next_cache.warm:
             scores = self.predict_next(x)
-            guess = mx.argpartition(scores, kth=-_predictor.Q, axis=-1)[
-                ..., -_predictor.Q :
-            ]
+            guess = mx.argsort(-scores, axis=-1)[..., : _predictor.K]
             mx.async_eval(guess)
         flat = c._routes(indices)  # the sync
         hit = [e in c.slot_of for e in flat]  # residency before any install
@@ -1145,7 +1148,9 @@ class OffloadSwitchGLU(nn.Module):
             # its misses, and after its output is dispatched, so submitting
             # them overlaps the GPU instead of delaying it. The next layer
             # cancels the queued guesses it does not route to.
-            self.next_cache.prefetch(guess.reshape(-1).tolist())
+            self.next_cache.prefetch(
+                guess.reshape(-1, _predictor.K).tolist(), _predictor.Q
+            )
         return out
 
     def _forward(self, x: mx.array, indices: mx.array) -> mx.array:
