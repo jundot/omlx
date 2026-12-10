@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -26,22 +26,33 @@ from . import quantize
 
 logger = logging.getLogger(__name__)
 
-_LOCAL = "local"
-_HELPER_PRIOR = 10000.0
 _RETRY_DELAYS = (5.0, 30.0, 120.0)
+_CHUNK_TILES = 2048
+_MIN_CHUNK_TILES = 256
 
 
 def _open_helper(node_id: str) -> agent.TrellisSearch:
     return agent.open_trellis_search(agent.resolve_target(node_id))
 
 
+class _Chunks:
+    def __init__(self, rows: np.ndarray, size: int):
+        count = -(-len(rows) // size)
+        self._parts = deque(np.array_split(rows, count)) if count else deque()
+        self._lock = threading.Lock()
+
+    def take(self) -> np.ndarray | None:
+        with self._lock:
+            return self._parts.popleft() if self._parts else None
+
+
 class SplitSearch:
     """``quantize.search_tiles`` spread over this Mac and open helper sessions.
 
-    A step splits the nonzero tiles of a code by the tiles/s each endpoint last
-    showed for it. A code starts on this Mac alone, and the first answer of a
-    helper session for a code is not measured. ``warnings`` collects one line
-    per helper that was skipped or left the build.
+    A round cuts the nonzero tiles of a code into chunks that this Mac and
+    every helper take until none are left, so a faster endpoint takes more.
+    Chunks a failed helper held go to the next round. ``warnings`` collects
+    one line per helper that was skipped or left the build.
     """
 
     def __init__(
@@ -52,11 +63,9 @@ class SplitSearch:
     ):
         self.helpers: list[agent.TrellisSearch] = []
         self.warnings: list[str] = []
-        self.rates: dict[tuple[object, str], float] = {}
         self._open_helper = open_helper
         self._delays = delays
         self._attempts: dict[tuple[str, str], int] = {}
-        self._sampled: set[tuple[agent.TrellisSearch, str]] = set()
         self._lock = threading.Lock()
         self._closed = threading.Event()
         self._pool = ThreadPoolExecutor(max_helpers)
@@ -70,14 +79,6 @@ class SplitSearch:
             rows = self._round(x, rows, live, code, states, fine)
         return mx.array(states), mx.array(fine)
 
-    def _weights(self, code: str, helpers: list) -> list[float]:
-        local = self.rates.get((_LOCAL, code))
-        if local is None:
-            return [1.0] + [0.0] * len(helpers)
-        return [local] + [
-            self.rates.get((h, code), _HELPER_PRIOR * h.gpus) for h in helpers
-        ]
-
     def _round(self, x, rows, live, code, states, fine) -> np.ndarray:
         with self._lock:
             helpers = [h for h in self.helpers if code in h.codes]
@@ -87,36 +88,56 @@ class SplitSearch:
             if note not in self.warnings:
                 _warn(self.warnings, note)
         searched = rows[live[rows]]
-        cuts = np.cumsum([0.0, *self._weights(code, helpers)])
-        bounds = np.round(cuts / cuts[-1] * len(searched)).astype(int)
+        # Two chunks per in-flight slot, so a short round still reaches every endpoint.
+        slots = 1 + agent._SEARCH_DEPTH * len(helpers)
+        size = -(-len(searched) // (2 * slots)) if len(searched) else 1
+        chunks = _Chunks(searched, max(_MIN_CHUNK_TILES, min(_CHUNK_TILES, size)))
         sent = []
-        for helper, a, b in zip(helpers, bounds[1:-1], bounds[2:]):
-            part = searched[a:b]
-            if len(part):
-                tiles = np.array(x[mx.array(part)])
-                future = self._pool.submit(_timed, helper.search, tiles, code)
-                sent.append((future, helper, part))
-        mine = np.concatenate([rows[~live[rows]], searched[: bounds[1]]])
-        if len(mine):
-            started = time.perf_counter()
-            st, fi = quantize.search_tiles(x[mx.array(mine)], code)
-            states[mine], fine[mine] = np.array(st), np.array(fi)
-            if bounds[1]:
-                self.rates[_LOCAL, code] = bounds[1] / (time.perf_counter() - started)
+        if helpers and len(searched):
+            host = np.array(x)
+            for helper in helpers:
+                future = self._pool.submit(
+                    self._serve, helper, chunks, host, code, states, fine
+                )
+                sent.append((future, helper))
+        dead = rows[~live[rows]]
+        if len(dead):
+            self._search_here(x, dead, code, states, fine)
+        while (part := chunks.take()) is not None:
+            self._search_here(x, part, code, states, fine)
         failed = [np.empty(0, int)]
-        for future, helper, part in sent:
-            try:
-                (st, fi), seconds = future.result()
-            except LaunchError as error:
+        for future, helper in sent:
+            unfinished, error = future.result()
+            if error is not None:
                 self._reopen_later(helper, code, error)
-                failed.append(part)
-                continue
-            states[part], fine[part] = st, fi
-            self._attempts[helper.node_id, code] = 0
-            if (helper, code) in self._sampled:
-                self.rates[helper, code] = len(part) / seconds
-            self._sampled.add((helper, code))
+                failed.append(unfinished)
+            else:
+                self._attempts[helper.node_id, code] = 0
         return np.concatenate(failed)
+
+    @staticmethod
+    def _search_here(x, part, code, states, fine) -> None:
+        st, fi = quantize.search_tiles(x[mx.array(part)], code)
+        states[part], fine[part] = np.array(st), np.array(fi)
+
+    @staticmethod
+    def _serve(helper, chunks, host, code, states, fine):
+        pending: deque = deque()
+
+        def take():
+            part = chunks.take()
+            if part is None:
+                return None
+            pending.append(part)
+            return part, host[part]
+
+        try:
+            for part, st, fi in helper.search_stream(take, code):
+                pending.popleft()
+                states[part], fine[part] = st, fi
+        except LaunchError as error:
+            return np.concatenate([np.empty(0, int), *pending]), error
+        return np.empty(0, int), None
 
     def _reopen_later(
         self, helper: agent.TrellisSearch, code: str, error: LaunchError
@@ -159,11 +180,6 @@ class SplitSearch:
         for helper in helpers:
             helper.close()
         self._pool.shutdown()
-
-
-def _timed(fn, *args):
-    started = time.perf_counter()
-    return fn(*args), time.perf_counter() - started
 
 
 def progress_detail(detail: str, search: SplitSearch | None) -> str:

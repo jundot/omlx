@@ -20,7 +20,7 @@ import numpy as np
 from .. import oq
 from . import quantize, targets
 
-_MIN_TILES = 16384
+_MIN_TILES = 65536
 _RANGE_FLOAT32_BYTES = 8 << 30
 _PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
 

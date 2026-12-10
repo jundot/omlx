@@ -15,8 +15,10 @@ import hmac
 import ipaddress
 import json
 import os
+import queue
 import secrets
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -52,7 +54,8 @@ _READY_TIMEOUT_S = 900.0
 _STOP_TIMEOUT_S = 15.0
 # mlx: a CUDA kernel compiles on its first launch.
 _SEARCH_TIMEOUT_S = 300.0
-_SEARCH_TILES = 16384
+# oQh search chunks on the wire per helper; enough to cover a WAN round trip.
+_SEARCH_DEPTH = 4
 _CHUNK_BYTES = 16 << 20
 # A probe of a link the helper may not be on ends this fast.
 _LINK_PROBE_TIMEOUT_S = 2.0
@@ -294,6 +297,13 @@ def _call(
 ) -> dict[str, Any]:
     try:
         wire.send(sock, meta, arrays)
+    except (OSError, KeyError, TypeError, ValueError, wire.ProtocolError) as error:
+        raise LaunchError(f"The helper connection was lost: {error}") from error
+    return _reply(sock)
+
+
+def _reply(sock: socket.socket) -> dict[str, Any]:
+    try:
         reply, data = wire.recv(sock)
     except (OSError, KeyError, TypeError, ValueError, wire.ProtocolError) as error:
         raise LaunchError(f"The helper connection was lost: {error}") from error
@@ -505,22 +515,64 @@ class TrellisSearch:
     gpus: int
     codes: tuple[str, ...]
 
-    def search(self, tiles: np.ndarray, code: str) -> tuple[np.ndarray, np.ndarray]:
-        """``(states, fine)`` uint32 ``[n, 64]`` of float32 ``tiles [n, 64, 4]``."""
-        states, fine = [], []
-        for i, start in enumerate(range(0, len(tiles), _SEARCH_TILES)):
-            part = tiles[start : start + _SEARCH_TILES]
-            reply = _call(
-                self.sock,
-                {"op": "trellis_search", "id": i, "code": code},
-                {"tiles": (part, "float32")},
-            )
-            n = len(part)
-            if _reply_array(reply, "status", (n,), np.int32).any():
-                raise LaunchError(f"{self.name} left {code} tiles unfinished.")
-            states.append(_reply_array(reply, "states", (n, 64), np.uint32))
-            fine.append(_reply_array(reply, "fine", (n, 64), np.uint32))
-        return np.concatenate(states), np.concatenate(fine)
+    def search_stream(
+        self,
+        take: Callable[[], tuple[Any, np.ndarray] | None],
+        code: str,
+        depth: int = _SEARCH_DEPTH,
+    ) -> Iterator[tuple[Any, np.ndarray, np.ndarray]]:
+        """Search float32 ``(key, tiles [n, 64, 4])`` chunks from *take* until it
+        returns None, with up to *depth* chunks on the wire at once.
+
+        Yields ``(key, states, fine)`` per chunk in the order taken, with
+        ``states`` and ``fine`` uint32 ``[n, 64]``.
+        """
+        slots = threading.Semaphore(depth)
+        sent: queue.Queue = queue.Queue()
+        stop = threading.Event()
+        lost: list[BaseException] = []
+
+        def feed() -> None:
+            i = 0
+            try:
+                while True:
+                    slots.acquire()
+                    item = None if stop.is_set() else take()
+                    if item is None:
+                        return
+                    key, tiles = item
+                    wire.send(
+                        self.sock,
+                        {"op": "trellis_search", "id": i, "code": code},
+                        {"tiles": (tiles, "float32")},
+                    )
+                    sent.put((i, key, len(tiles)))
+                    i += 1
+            except (OSError, TypeError, ValueError, wire.ProtocolError) as error:
+                lost.append(error)
+            finally:
+                sent.put(None)
+
+        feeder = threading.Thread(target=feed, name=f"oqh-feed-{self.name}", daemon=True)
+        feeder.start()
+        try:
+            while (item := sent.get()) is not None:
+                i, key, n = item
+                reply = _reply(self.sock)
+                if reply.get("id") != i:
+                    raise LaunchError(f"{self.name} answered search {reply.get('id')} for {i}.")
+                if _reply_array(reply, "status", (n,), np.int32).any():
+                    raise LaunchError(f"{self.name} left {code} tiles unfinished.")
+                states = _reply_array(reply, "states", (n, 64), np.uint32)
+                fine = _reply_array(reply, "fine", (n, 64), np.uint32)
+                slots.release()
+                yield key, states, fine
+            if lost:
+                raise LaunchError(f"The helper connection was lost: {lost[0]}")
+        finally:
+            stop.set()
+            for _ in range(depth):
+                slots.release()
 
     def close(self) -> None:
         with suppress(OSError):
