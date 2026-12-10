@@ -6694,6 +6694,18 @@ def _imatrix_expert_coverage_sufficient(
     )
 
 
+def _imatrix_coverage_stalled(rounds: list[dict[str, Any]]) -> bool:
+    if len(rounds) < 2:
+        return False
+    before, after = (r["coverage"] for r in rounds[-2:])
+    zero = "zero_count_experts"
+    return after.get(zero, 0) == before.get(zero, 0) and (
+        _imatrix_expert_coverage_sufficient(
+            {**after, zero: 0}, require_expert_counts=True
+        )
+    )
+
+
 def _lookup_imatrix_importance(
     imatrix: OQImatrixData | None,
     tensor_name: str,
@@ -10624,7 +10636,7 @@ def _collect_imatrix_from_model(
                     "coverage": coverage,
                 }
             )
-            if collection_sufficient:
+            if collection_sufficient or _imatrix_coverage_stalled(rounds):
                 break
             mx.synchronize()
             mx.clear_cache()
@@ -11969,7 +11981,7 @@ def _collect_imatrix_streaming(
             float(coverage.get("p05_count", 0.0)),
             collection_sufficient,
         )
-        if collection_sufficient:
+        if collection_sufficient or _imatrix_coverage_stalled(rounds):
             break
 
     if require_expert_counts and not coverage.get("has_expert_counts", False):

@@ -2360,6 +2360,50 @@ class TestGemma4StatefulLayerForward:
         )
         assert set(sensitivity) == {0, 1}
 
+    def test_imatrix_stops_when_a_round_reaches_no_new_expert(self, monkeypatch):
+        model = self._tiny_model("mlx_vlm")
+        tokens = mx.array([[1, 2, 3]] * 8)
+        monkeypatch.setattr(
+            oq, "_load_calibration_data", lambda *_args, **_kwargs: tokens
+        )
+        unseen = {0: 8, 1: 5, 2: 3}
+
+        def coverage(entries):
+            entry = entries.get("layers.0.self_attn.q_proj")
+            rows = 0 if entry is None else int(np.sum(entry.counts)) // 3
+            return {
+                "has_expert_counts": True,
+                "zero_count_experts": unseen.get(rows, 2),
+                "p05_count": 100.0,
+            }
+
+        monkeypatch.setattr(oq, "_imatrix_expert_coverage_stats", coverage)
+        config = {
+            "model_type": "gemma4",
+            "text_config": {
+                "model_type": "gemma4_text",
+                "hidden_size": 16,
+                "num_hidden_layers": 2,
+                "num_key_value_heads": 1,
+                "num_kv_shared_layers": 1,
+                "hidden_size_per_layer_input": 4,
+                "head_dim": 8,
+                "global_head_dim": 8,
+                "layer_types": ["sliding_attention", "sliding_attention"],
+            },
+        }
+        _, metadata = _collect_imatrix_from_model(
+            model,
+            tokenizer=None,
+            config=config,
+            calib_dataset="test",
+            num_samples=1,
+            seq_length=3,
+        )
+
+        assert metadata["adaptive_max_samples"] == 8
+        assert metadata["processed_samples"] == 4
+
     def test_vlm_wrapper_uses_nested_text_model_as_layer_owner(self):
         text_model = self._tiny_model("mlx_vlm")
 
