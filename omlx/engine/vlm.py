@@ -5199,10 +5199,15 @@ class VLMBatchedEngine(BaseEngine):
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
+            raw_output=bool(kwargs.get("raw_output", False)),
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = (
+            output.output_text
+            if kwargs.get("raw_output")
+            else clean_special_tokens(output.output_text)
+        )
 
         return GenerationOutput(
             text=text,
@@ -5309,6 +5314,7 @@ class VLMBatchedEngine(BaseEngine):
         # SpecPrefill: pass per-request overrides
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
+        raw_output = bool(kwargs.get("raw_output", False))
 
         engine = self._engine
         request_id = await engine.add_request(
@@ -5322,6 +5328,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
+            raw_output=raw_output,
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(
                 kwargs.get("benchmark_ane_sequence_length", 0) or 0
@@ -5333,7 +5340,11 @@ class VLMBatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = (
+                    output.output_text
+                    if raw_output
+                    else clean_special_tokens(output.output_text)
+                )
 
                 if output.finished:
                     finished_normally = True

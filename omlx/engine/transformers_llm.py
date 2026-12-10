@@ -614,7 +614,7 @@ class _TorchRunner:
         seq.generator = torch.Generator(device=self.model.device).manual_seed(
             secrets.randbits(63) if params.seed is None else params.seed
         )
-        if self._parser is not None:
+        if self._parser is not None and not request.raw_output:
             create = self._parser.create_session_with_tools
             seq.parser = (
                 create(self._tokenizer, request.tools)
@@ -923,7 +923,11 @@ class _TorchRunner:
             finish_reason = "stop"
         elif len(seq.sampled) >= params.max_tokens:
             finish_reason = "length"
-        if request.needs_think_prefix and not request.think_prefix_sent:
+        if (
+            request.needs_think_prefix
+            and not request.think_prefix_sent
+            and not request.raw_output
+        ):
             text = self._think_prefix + text
             if seq.parser is not None:
                 request.output_text = self._think_prefix + request.output_text
@@ -1211,6 +1215,7 @@ class TransformersEngineCore(EngineCore):
         tools: list[dict[str, Any]] | None = None,
         skip_cache_store: bool = False,
         preserve_reasoning: bool = False,
+        raw_output: bool = False,
         generation_prompt_text: str | None = None,
         generation_prompt_persists: bool = False,
         system_prefix_ids: list[int] | None = None,
@@ -1225,6 +1230,7 @@ class TransformersEngineCore(EngineCore):
             tools=tools,
             skip_cache_store=skip_cache_store,
             preserve_reasoning=preserve_reasoning,
+            raw_output=raw_output,
             generation_prompt_text=generation_prompt_text,
             generation_prompt_persists=bool(generation_prompt_persists),
             system_prefix_ids=system_prefix_ids,

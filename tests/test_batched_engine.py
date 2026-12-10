@@ -1033,6 +1033,28 @@ class TestBatchedEngineSpecPrefillForwarding:
         assert params.ignore_eos is ignore_eos
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_output", [False, True])
+    async def test_generate_forwards_raw_output_and_preserves_special_tokens(
+        self, raw_output
+    ):
+        from omlx.engine.batched import BatchedEngine
+
+        raw_text = "  <|im_start|>assistant\nhi<|im_end|>  "
+        fake_output = self._fake_output()
+        fake_output.output_text = raw_text
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._engine = SimpleNamespace(generate=AsyncMock(return_value=fake_output))
+
+        result = await engine.generate("a prompt", raw_output=raw_output)
+
+        assert engine._engine.generate.call_args.kwargs["raw_output"] is raw_output
+        if raw_output:
+            assert result.text == raw_text
+        else:
+            assert result.text == "assistant\nhi"
+
+    @pytest.mark.asyncio
     async def test_generate_forwards_tools(self):
         from omlx.engine.batched import BatchedEngine
 
