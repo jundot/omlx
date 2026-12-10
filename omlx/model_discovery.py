@@ -35,7 +35,8 @@ ModelType = Literal[
     "llm", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
 ]
 EngineType = Literal[
-    "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
+    "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision",
+    "lookatmyquant"
 ]
 DecisionKind = Literal["clef", "openjev", "d3", "d1"]
 
@@ -1766,6 +1767,21 @@ def _gemma4_text_only_prefers_llm_engine(config: dict) -> bool:
     return not _has_merged_mtp_head(config)
 
 
+_LOOKATMYQUANT_FORMATS = ("qwen4-packed", "inkling2-packed", "turbo4-packed")
+
+
+def _detect_lookatmyquant_format(model_path: Path) -> bool:
+    """True when manifest.json marks a LookAtMyQuant packed checkpoint."""
+    try:
+        manifest = json.loads((model_path / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(manifest, dict)
+        and str(manifest.get("format", "")).startswith(_LOOKATMYQUANT_FORMATS)
+    )
+
+
 def _register_model(
     models: dict[str, DiscoveredModel],
     model_dir: Path,
@@ -1799,8 +1815,12 @@ def _register_model(
             return
 
         model_type = detect_model_type(model_dir)
-        if model_type == "embedding":
-            engine_type: EngineType = "embedding"
+        # Only the LookAtMyQuant runtime can load packed weights.
+        if _detect_lookatmyquant_format(model_dir):
+            engine_type: EngineType = "lookatmyquant"
+            logger.info(f"{model_id} is a LookAtMyQuant packed model")
+        elif model_type == "embedding":
+            engine_type = "embedding"
         elif model_type == "reranker":
             engine_type = "reranker"
         elif model_type == "vlm":

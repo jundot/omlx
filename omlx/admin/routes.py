@@ -3271,13 +3271,14 @@ async def update_model_settings(
             entry.engine_type = type_to_engine.get(override_value, "batched")
         else:
             # Reset to auto-detected type
-            from pathlib import Path
-
-            from ..model_discovery import detect_model_type
+            from ..model_discovery import _detect_lookatmyquant_format, detect_model_type
 
             detected_type = detect_model_type(Path(entry.model_path))
             entry.model_type = detected_type
-            entry.engine_type = type_to_engine.get(detected_type, "batched")
+            if _detect_lookatmyquant_format(Path(entry.model_path)):
+                entry.engine_type = "lookatmyquant"
+            else:
+                entry.engine_type = type_to_engine.get(detected_type, "batched")
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:

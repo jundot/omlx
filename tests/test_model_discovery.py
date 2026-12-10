@@ -1062,6 +1062,51 @@ class TestDiscoverModels:
         # The head is resident too, so it counts toward the memory estimate.
         assert model.estimated_size == int(1100 * 1.05)
 
+    @pytest.mark.parametrize(
+        "fmt", ["qwen4-packed-1", "inkling2-packed-2", "turbo4-packed-1"]
+    )
+    def test_register_model_packed_dir_routes_to_lookatmyquant(self, tmp_path, fmt):
+        model = tmp_path / "qwen4-35b-packed"
+        model.mkdir()
+        (model / "config.json").write_text(
+            json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]})
+        )
+        (model / "model.safetensors").write_bytes(b"0" * 1000)
+        (model / "manifest.json").write_text(json.dumps({"format": fmt}))
+
+        models: dict = {}
+        _register_model(models, model, model.name)
+        assert models[model.name].engine_type == "lookatmyquant"
+
+    def test_register_model_qwen4_moe_packed_dir_routes_to_lookatmyquant(self, tmp_path):
+        """qwen4_moe detects as vlm, but a packed manifest wins."""
+        model = tmp_path / "qwen4-packed-real"
+        model.mkdir()
+        (model / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen4_moe",
+                    "architectures": ["Qwen4MoeForConditionalGeneration"],
+                }
+            )
+        )
+        (model / "model.safetensors").write_bytes(b"0" * 1000)
+        (model / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1"}))
+
+        models: dict = {}
+        _register_model(models, model, model.name)
+        assert models[model.name].engine_type == "lookatmyquant"
+
+    def test_register_model_without_manifest_stays_batched(self, tmp_path):
+        model = tmp_path / "plain"
+        model.mkdir()
+        (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        (model / "model.safetensors").write_bytes(b"0" * 1000)
+
+        models: dict = {}
+        _register_model(models, model, model.name)
+        assert models[model.name].engine_type == "batched"
+
     def test_register_model_skips_duplicate_id(self, tmp_path, caplog):
         """Collision guard: a second model with an already-registered model_id is
         skipped (first registration kept), not silently overwritten, and the

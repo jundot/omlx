@@ -1212,3 +1212,29 @@ async def test_deleting_a_model_releases_its_helper():
         await asyncio.get_running_loop().shutdown_default_executor()
     manager.delete_settings.assert_called_once_with("ling")
     assert released == ["m5"]
+
+
+@pytest.mark.asyncio
+async def test_clearing_override_on_packed_dir_keeps_lookatmyquant_engine(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe_config"})
+    )
+    (tmp_path / "manifest.json").write_text(json.dumps({"format": "qwen4-packed-1"}))
+    entry = EngineEntry(
+        model_id="ling",
+        model_path=str(tmp_path),
+        model_type="lookatmyquant",
+        engine_type="lookatmyquant",
+        estimated_size=1,
+    )
+    pool = EnginePool()
+    pool._entries["ling"] = entry
+    settings = ModelSettings(model_type_override="vlm")
+    request = admin_routes.ModelSettingsRequest.model_validate(
+        {"model_type_override": None}
+    )
+
+    await _update_settings(pool, settings, request)
+
+    assert entry.model_type != "vlm"
+    assert entry.engine_type == "lookatmyquant"

@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import threading
-from typing import Any, AsyncIterator, Dict, List, Optional
+from collections.abc import AsyncIterator
+from typing import Any
 
 from .base import ActivityTrackingMixin, BaseEngine, GenerationOutput
 
@@ -20,14 +22,14 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         super().__init__()
         self._model_name = model_name
         self._runtime: Any = None
-        self._last_stats: Dict[str, Any] = {}
+        self._last_stats: dict[str, Any] = {}
 
     @property
     def model_name(self) -> str:
         return self._model_name
 
     @property
-    def model_type(self) -> Optional[str]:
+    def model_type(self) -> str | None:
         return "lookatmyquant"
 
     @property
@@ -49,7 +51,10 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         logger.info(f"LookAtMyQuant engine started: {self._model_name}")
 
     async def stop(self) -> None:
+        if self._runtime is None:
+            return
         self._runtime = None
+        gc.collect()
         from ..engine_core import get_mlx_executor
 
         def release() -> None:
@@ -58,11 +63,9 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
             mx.synchronize()
             mx.clear_cache()
 
-        await asyncio.get_running_loop().run_in_executor(
-            get_mlx_executor(), release
-        )
+        await asyncio.get_running_loop().run_in_executor(get_mlx_executor(), release)
 
-    def _warn_unsupported(self, tools: Optional[List[dict]]) -> None:
+    def _warn_unsupported(self, tools: list[dict] | None) -> None:
         if tools:
             logger.warning(
                 "%s: the LookAtMyQuant runtime does not support tool calling; "
@@ -70,18 +73,19 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
                 self._model_name,
             )
 
-    def _encode(self, messages: List[Dict[str, Any]], thinking: Any) -> List[int]:
+    def _encode(self, messages: list[dict[str, Any]], thinking: Any) -> list[int]:
         return self._runtime.encode_messages(messages, thinking=bool(thinking))
 
     def _thinking_flag(self, kwargs: dict) -> bool:
         return bool((kwargs.get("chat_template_kwargs") or {}).get("enable_thinking"))
 
     def _chunk_output(self, chunk: Any) -> GenerationOutput:
-        self._last_stats = {
-            "prompt_tps": chunk.prompt_tps,
-            "generation_tps": chunk.generation_tps,
-            "tokens_per_check": chunk.tokens_per_check,
-        }
+        if chunk.finish_reason is not None:
+            self._last_stats = {
+                "prompt_tps": chunk.prompt_tps,
+                "generation_tps": chunk.generation_tps,
+                "tokens_per_check": chunk.tokens_per_check,
+            }
         return GenerationOutput(
             text=chunk.text,
             tokens=list(chunk.token_ids),
@@ -96,7 +100,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
 
     async def _stream_chunks(
         self,
-        prompt_ids: List[int],
+        prompt_ids: list[int],
         max_tokens: int,
         temperature: float,
         top_p: float,
@@ -133,7 +137,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
 
     async def stream_chat(
         self,
-        messages: List[Dict[str, Any]],
+        messages: list[dict[str, Any]],
         max_tokens: int = 256,
         temperature: float = 0.7,
         top_p: float = 0.9,
@@ -141,7 +145,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         min_p: float = 0.0,
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
-        tools: Optional[List[dict]] = None,
+        tools: list[dict] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         self._warn_unsupported(tools)
@@ -165,7 +169,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         min_p: float = 0.0,
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
-        stop: Optional[List[str]] = None,
+        stop: list[str] | None = None,
         **kwargs,
     ) -> AsyncIterator[GenerationOutput]:
         if isinstance(prompt, list):
@@ -185,7 +189,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
 
     async def chat(
         self,
-        messages: List[Dict[str, Any]],
+        messages: list[dict[str, Any]],
         max_tokens: int = 256,
         temperature: float = 0.7,
         top_p: float = 0.9,
@@ -193,7 +197,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         min_p: float = 0.0,
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
-        tools: Optional[List[dict]] = None,
+        tools: list[dict] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         self._warn_unsupported(tools)
@@ -210,7 +214,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         min_p: float = 0.0,
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
-        stop: Optional[List[str]] = None,
+        stop: list[str] | None = None,
         **kwargs,
     ) -> GenerationOutput:
         if isinstance(prompt, list):
@@ -223,7 +227,7 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
 
     async def _collect(
         self,
-        prompt_ids: List[int],
+        prompt_ids: list[int],
         max_tokens: int,
         temperature: float,
         top_p: float,
@@ -251,14 +255,14 @@ class LookAtMyQuantEngine(ActivityTrackingMixin, BaseEngine):
         finally:
             self._end_activity(activity_id)
 
-    def get_stats(self) -> Dict[str, Any]:
+    def get_stats(self) -> dict[str, Any]:
         return {
             "model_name": self._model_name,
             "loaded": self._runtime is not None,
             "last_request": self._last_stats,
         }
 
-    def get_cache_stats(self) -> Optional[Dict[str, Any]]:
+    def get_cache_stats(self) -> dict[str, Any] | None:
         return None
 
     def __repr__(self) -> str:

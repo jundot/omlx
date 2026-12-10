@@ -112,6 +112,24 @@ class TestEnginePoolInit:
         assert "model-a" in pool.get_model_ids()
         assert "model-b" in pool.get_model_ids()
 
+    def test_discover_packed_model_routes_to_lookatmyquant(self, tmp_path):
+        model_dir = tmp_path / "qwen4-packed-model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "llama"})
+        )
+        (model_dir / "model.safetensors").write_bytes(b"0" * 1024)
+        (model_dir / "manifest.json").write_text(
+            json.dumps({"format": "qwen4-packed-1"})
+        )
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(tmp_path))
+
+        entry = pool.get_entry("qwen4-packed-model")
+        assert entry is not None
+        assert entry.engine_type == "lookatmyquant"
+
     def test_discover_models_missing_sole_dir(self, tmp_path):
         """A sole unavailable model dir is skipped instead of failing startup."""
         pool = _make_pool(ceiling=10 * 1024**3)
@@ -1126,6 +1144,33 @@ class TestApplySettingsOverrides:
 
         assert pool.get_entry("model-a").model_type == "decision"
         assert pool.get_entry("model-a").engine_type == "decision"
+
+    def test_packed_override_keeps_lookatmyquant_engine(self, tmp_path):
+        model_dir = tmp_path / "qwen4-packed-model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen4_moe_config"})
+        )
+        (model_dir / "model.safetensors").write_bytes(b"0" * 1024)
+        (model_dir / "manifest.json").write_text(
+            json.dumps({"format": "qwen4-packed-1"})
+        )
+
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(tmp_path))
+        assert pool.get_entry("qwen4-packed-model").engine_type == "lookatmyquant"
+
+        from omlx.model_settings import ModelSettings
+
+        settings_manager = MagicMock()
+        settings_manager.get_settings.return_value = ModelSettings(
+            model_type_override="llm"
+        )
+        pool.apply_settings_overrides(settings_manager)
+
+        entry = pool.get_entry("qwen4-packed-model")
+        assert entry.model_type == "llm"
+        assert entry.engine_type == "lookatmyquant"
 
     def test_no_override_leaves_entry_unchanged(self, small_mock_model_dir):
         """Test that None override doesn't change entry types."""

@@ -75,6 +75,7 @@ from .exceptions import (
 from .lora_adapters import adapter_info
 from .model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
+    _detect_lookatmyquant_format,
     detect_model_type,
     format_size,
     is_realtime_stt_model,
@@ -373,6 +374,7 @@ class EngineEntry:
         "audio_tts",
         "audio_sts",
         "decision",
+        "lookatmyquant",
     ]  # Engine type to use
     estimated_size: int  # Pre-calculated from safetensors (bytes)
     text_only_size: int = 0  # Language-only estimate for VLM checkpoints (0 = n/a)
@@ -1744,9 +1746,12 @@ class EnginePool:
             settings = settings_manager.get_settings(model_id)
             if settings.model_type_override:
                 entry.model_type = settings.model_type_override
-                entry.engine_type = self._MODEL_TYPE_TO_ENGINE.get(
-                    settings.model_type_override, "batched"
-                )
+                if _detect_lookatmyquant_format(Path(entry.model_path)):
+                    entry.engine_type = "lookatmyquant"
+                else:
+                    entry.engine_type = self._MODEL_TYPE_TO_ENGINE.get(
+                        settings.model_type_override, "batched"
+                    )
                 logger.info(
                     f"Applied model_type override for {model_id}: "
                     f"type={entry.model_type}, engine={entry.engine_type}"
@@ -4494,6 +4499,10 @@ class EnginePool:
                         trust_remote_code=trc,
                         scheduler_config=self._scheduler_config,
                     )
+                elif effective_type == "lookatmyquant":
+                    from .engine.lookatmyquant import LookAtMyQuantEngine
+
+                    engine = LookAtMyQuantEngine(model_name=entry.model_path)
                 elif effective_type == "embedding":
                     engine = EmbeddingEngine(
                         model_name=entry.model_path,

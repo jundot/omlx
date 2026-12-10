@@ -88,9 +88,7 @@ class TestGeneration:
         assert out.finish_reason == "stop"
         assert out.prompt_tokens == 5
         assert out.completion_tokens == 2
-        fake_runtime.encode_messages.assert_called_once_with(
-            messages, thinking=False
-        )
+        fake_runtime.encode_messages.assert_called_once_with(messages, thinking=False)
         fake_runtime.stream_tokens.assert_called_once_with(
             [1, 2, 3], max_tokens=10, temp=0.5, top_p=0.9
         )
@@ -124,10 +122,19 @@ class TestGeneration:
     async def test_stream_tokens_error_surfaces(self, engine, fake_runtime):
         fake_runtime.stream_tokens.side_effect = ValueError("boom")
         with pytest.raises(ValueError, match="boom"):
-            async for _ in engine.stream_chat(
-                [{"role": "user", "content": "hi"}]
-            ):
+            async for _ in engine.stream_chat([{"role": "user", "content": "hi"}]):
                 pass
+
+    async def test_stop_on_idle_engine_is_a_noop(self, engine, monkeypatch):
+        import omlx.engine_core
+
+        calls = []
+        engine._runtime = None
+        monkeypatch.setattr(
+            omlx.engine_core, "get_mlx_executor", lambda: calls.append(True)
+        )
+        await engine.stop()
+        assert calls == []
 
     async def test_get_stats_reports_last_request(self, engine):
         await engine.chat([{"role": "user", "content": "hi"}])
