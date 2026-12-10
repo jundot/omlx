@@ -300,7 +300,7 @@ SPLASH_DRAFT_REPOS = {
     "Qwen3.5-122B-A10B": "incoai/Ornith-1.5-122B-DFlash2",
     "Flint": "incoai/Flint-DFlash2",
     _INKLING2_FAMILY: "incoai/Inkling-2-Mini-DFlash2",
-    _QWEN4_FAMILY: "RadixArk/Qwen4-35B-A3B-Dflash2",
+    _QWEN4_FAMILY: "incoai/Qwen4-35B-A3B-DFlash2",
 }
 
 # Splash quantizes the BF16 DFlash2 draft to 4 bits when it loads it.

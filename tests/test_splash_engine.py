@@ -435,7 +435,7 @@ class TestBinary:
 
 class TestCompatibility:
 
-    def test_qwen4_uses_radixark_draft_and_native_1m_context_on_splash_1_7_6(
+    def test_qwen4_uses_its_dflash2_draft_and_native_1m_context_on_splash_1_7_6(
         self, tmp_path, launchers
     ):
         text = {
@@ -444,7 +444,7 @@ class TestCompatibility:
         }
         model = _write_model(tmp_path / "Qwen4-35B-A3B", text)
         qwen36 = _write_draft(tmp_path / "Qwen3.6-draft", text)
-        draft = _write_draft(tmp_path / "RadixArk-draft", text)
+        draft = _write_draft(tmp_path / "Qwen4-draft", text)
         config = json.loads((draft / "config.json").read_text())
         (draft / "config.json").write_text(
             json.dumps({**config, "num_target_layers": None})
@@ -458,7 +458,7 @@ class TestCompatibility:
 
         launchers("splash", version="1.7.6")
         assert splash_mod.splash_draft_to_download(model, None, [str(qwen36)]) == (
-            "RadixArk/Qwen4-35B-A3B-Dflash2"
+            "incoai/Qwen4-35B-A3B-DFlash2"
         )
         target, reason = resolve_splash_target(model, None, [str(qwen36), str(draft)])
         assert reason == ""
