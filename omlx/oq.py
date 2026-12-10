@@ -6492,6 +6492,11 @@ def _source_imatrix_signature(
         in _NEMOTRON_H_MODEL_TYPES
     ):
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
+    elif model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE):
+        # Ling's nextn head is calibrated on the trunk hidden after the final
+        # norm, as serving feeds it. Older caches hold head and lm_head stats
+        # from the raw last layer output.
+        signature["layer_walk"] = "ling_mtp_normed_hidden_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
         # parameter name, boolean and sliding-window masks, per-row position
@@ -10369,11 +10374,11 @@ def _collect_mtp_head_imatrix(
         if isinstance(mtp, (list, tuple)):
             # DeepSeek-V4 style: MTPBlock stack consuming the raw (4D)
             # trunk hidden; Model.mtp_forward wires mask/cache/embedding.
-            out = inner.mtp_forward(
-                hidden[:, :-1],
-                batch[:, 1:],
-                inner.make_mtp_cache(),
-            )
+            # Serving feeds a head marked this way the post-norm trunk hidden.
+            h = hidden[:, :-1]
+            if getattr(inner, "_omlx_mtp_head_hidden_normed", False):
+                h = inner.model.norm(h)
+            out = inner.mtp_forward(h, batch[:, 1:], inner.make_mtp_cache())
             mx.eval(out)
             return True
         core = getattr(inner, "model", None) or inner

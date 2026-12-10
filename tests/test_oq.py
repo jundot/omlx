@@ -1437,6 +1437,28 @@ class TestStreamingHelpers:
 
         assert not _oqe_cache_matches(cache, signature)
 
+    @pytest.mark.parametrize("model_type", ["bailing_hybrid", "bailing_moe_v3_vl"])
+    def test_ling_cache_from_the_unnormed_head_walk_is_recollected(
+        self, tmp_path, model_type
+    ):
+        from omlx.oq import OQImatrixData, _oqe_cache_matches
+
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {"model_type": model_type},
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "native_inputs_v1"},
+            path="unused.npz",
+        )
+
+        assert signature["layer_walk"] == "ling_mtp_normed_hidden_v1"
+        assert not _oqe_cache_matches(cache, signature)
+
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
         from omlx.oq import OQImatrixData, _lookup_imatrix_importance
 
