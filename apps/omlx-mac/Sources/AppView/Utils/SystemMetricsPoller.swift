@@ -1,3 +1,12 @@
+// PR 15 — System metrics for the Status screen.
+//
+// The redesign's System block exposes live RAM usage, thermal state, and
+// hardware GPU utilization alongside the existing uptime and version rows.
+// We poll Mach (`host_statistics64`) every 5 seconds on-screen — cheap,
+// kernel-resident, no entitlements required. `ProcessInfo.thermalState`
+// changes infrequently but we re-read it on the same tick to avoid a
+// second timer.
+
 import Foundation
 import Darwin.Mach
 
@@ -37,7 +46,7 @@ final class SystemMetricsPoller {
     }
 
     private func tick() {
-        gpuUsage = SystemStatsSampler.readGPUStatistics()?.usage
+        gpuUsage = SystemStatsSampler.GPUStatistics()?.usage
         thermalState = ProcessInfo.processInfo.thermalState
         ramTotalBytes = ProcessInfo.processInfo.physicalMemory
         if let used = Self.readRamUsedBytes() {

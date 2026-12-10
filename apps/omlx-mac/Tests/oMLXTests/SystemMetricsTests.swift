@@ -1,3 +1,9 @@
+// The Status screen's System block surfaces three derived values that
+// each have a single point of failure: the thermal-state → severity
+// mapping, the GPU-utilization display, and the bytes → GB formatter used
+// in both row labels. These tests pin those mappings so an SDK roll or
+// a stray locale tweak can't change what the UI prints.
+
 import XCTest
 @testable import oMLX
 
@@ -46,6 +52,8 @@ final class SystemMetricsTests: XCTestCase {
         XCTAssertEqual(SystemMetricsPoller.label(for: .serious),  Self.localized("metrics.thermal.serious", "Serious"))
         XCTAssertEqual(SystemMetricsPoller.label(for: .critical), Self.localized("metrics.thermal.critical", "Critical"))
     }
+
+    // MARK: - GPU utilization
 
     @MainActor
     func testStatusGPUUtilizationDisplaysHardwareReadingWithOneActiveRequest() {

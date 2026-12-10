@@ -70,6 +70,19 @@ final class SystemStatsSampler {
         var total: UInt64
     }
 
+    struct GPUStatistics {
+        let usage: Double?
+        let memoryInUseBytes: UInt64?
+
+        init?() {
+            guard let statistics = SystemStatsSampler.readGPUStatistics() else {
+                return nil
+            }
+            usage = statistics.usage.map { min(1, max(0, $0.doubleValue / 100)) }
+            memoryInUseBytes = statistics.memory.map { UInt64(truncating: $0) }
+        }
+    }
+
     private var previousTicks: [CPUTicks]?
     private var eHistory: [Double] = []
     private var pHistory: [Double] = []
@@ -93,7 +106,7 @@ final class SystemStatsSampler {
             previousTicks = ticks
         }
 
-        if let gpu = Self.readGPUStatistics() {
+        if let gpu = GPUStatistics() {
             snapshot.gpuUsage = gpu.usage
             snapshot.gpuMemoryInUseBytes = gpu.memoryInUseBytes
             if let usage = gpu.usage {
@@ -218,8 +231,8 @@ final class SystemStatsSampler {
     /// IOKit registry, no entitlements). Apple Silicon exposes one AGX
     /// service conforming to IOAccelerator with "Device Utilization %" and
     /// "In use system memory".
-    nonisolated static func readGPUStatistics()
-        -> (usage: Double?, memoryInUseBytes: UInt64?)?
+    nonisolated private static func readGPUStatistics()
+        -> (usage: NSNumber?, memory: NSNumber?)?
     {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
@@ -246,12 +259,10 @@ final class SystemStatsSampler {
                 continue
             }
 
-            let usage = (statistics["Device Utilization %"] as? NSNumber)
-                .map { min(1, max(0, $0.doubleValue / 100)) }
-            let memory = (statistics["In use system memory"] as? NSNumber)
-                .map { UInt64(truncating: $0) }
+            let usage = statistics["Device Utilization %"] as? NSNumber
+            let memory = statistics["In use system memory"] as? NSNumber
             if usage != nil || memory != nil {
-                return (usage: usage, memoryInUseBytes: memory)
+                return (usage: usage, memory: memory)
             }
         }
         return nil
