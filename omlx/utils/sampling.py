@@ -531,6 +531,26 @@ def make_no_repeat_ngram_processor(
     return no_repeat_ngram_processor
 
 
+def make_logit_bias_processor(
+    logit_bias: dict[int, float],
+) -> Callable[[mx.array, mx.array], mx.array]:
+    """Add per-token biases before sampling (-100 bans a token)."""
+    bias_vec: mx.array | None = None
+
+    def logit_bias_processor(tokens: mx.array, logits: mx.array) -> mx.array:
+        nonlocal bias_vec
+        vocab = logits.shape[-1]
+        if bias_vec is None or bias_vec.shape[-1] != vocab:
+            added = np.zeros(vocab, dtype=np.float32)
+            for token_id, value in logit_bias.items():
+                if 0 <= token_id < vocab:
+                    added[token_id] = -math.inf if value <= -100.0 else float(value)
+            bias_vec = mx.array(added)
+        return (logits.astype(mx.float32) + bias_vec).astype(logits.dtype)
+
+    return logit_bias_processor
+
+
 _FUSED_TOPK_SAMPLE_SOURCE = """
     uint lane = thread_position_in_threadgroup.x;
     uint row = threadgroup_position_in_grid.y;

@@ -139,6 +139,7 @@ from .utils.proc_memory import (
     get_phys_footprint,
 )
 from .utils.sampling import (
+    make_logit_bias_processor,
     make_no_repeat_ngram_processor,
     seed_request_stream,
     select_logprobs,
@@ -9003,6 +9004,11 @@ class Scheduler:
                     sampling_params.no_repeat_ngram_size,
                     sampling_params.ngram_window,
                 )
+            )
+
+        if sampling_params.logit_bias:
+            logits_processors.append(
+                make_logit_bias_processor(sampling_params.logit_bias)
             )
 
         suppress_processor = _make_suppress_logits_processor(
