@@ -115,6 +115,8 @@ _RUNTIME_PATCHES_BY_TYPE: dict[str, tuple[str, ...]] = {
     # Hy4 hosts its DFly2 drafter itself.
     "hy_v4_vl": (),
     "hy_v4_flash": (),
+    # Ling 3.2 Flash drafts with the vendored Ling 3.x nextn layer.
+    "bailing_moe_v3_vl": (),
 }
 
 

@@ -191,6 +191,17 @@ class MLP(nn.Module):
 _ABSORBED_MAX_L = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1
 
 
+# (cos, sin) of each token's angles, or each row's first position.
+Rotary = Union[mx.array, Tuple[mx.array, mx.array]]
+
+
+def rotate_interleaved(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    """Rotate adjacent channel pairs, as ``mx.fast.rope(traditional=True)`` does."""
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    rotated = mx.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+    return rotated.reshape(x.shape).astype(x.dtype)
+
+
 class MultiLatentAttention(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -270,6 +281,7 @@ class MultiLatentAttention(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
+        rotary: Optional[Rotary] = None,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -286,9 +298,15 @@ class MultiLatentAttention(nn.Module):
         k_pe = k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
         kv_latent = self.kv_a_layernorm(compressed_kv)
 
-        offset = cache.offset if cache is not None else 0
-        q_pe = self.rope(q_pe, offset)
-        k_pe = self.rope(k_pe, offset)
+        if isinstance(rotary, tuple):
+            q_pe = rotate_interleaved(q_pe, *rotary)
+            k_pe = rotate_interleaved(k_pe, *rotary)
+        else:
+            offset = rotary
+            if offset is None:
+                offset = cache.offset if cache is not None else 0
+            q_pe = self.rope(q_pe, offset)
+            k_pe = self.rope(k_pe, offset)
 
         kv_latent = mx.expand_dims(kv_latent, axis=1)
 
@@ -700,9 +718,10 @@ class DecoderLayer(nn.Module):
         cache: Optional[Any] = None,
         offset: int = 0,
         n_confirmed: int = 0,
+        rotary: Optional[Rotary] = None,
     ) -> mx.array:
         if self.is_global:
-            r = self.attention(self.input_layernorm(x), mask, cache)
+            r = self.attention(self.input_layernorm(x), mask, cache, rotary)
         else:
             r = self.attention(
                 self.input_layernorm(x),
@@ -734,9 +753,10 @@ class MTPLayer(DecoderLayer):
         embeds: mx.array,
         mask: Optional[mx.array],
         cache: Optional[Any],
+        rotary: Optional[Rotary] = None,
     ) -> mx.array:
         x = self.eh_proj(mx.concatenate([self.enorm(embeds), self.hnorm(h)], axis=-1))
-        return self.final_layernorm(super().__call__(x, mask, cache))
+        return self.final_layernorm(super().__call__(x, mask, cache, rotary=rotary))
 
 
 class LanguageModel(nn.Module):
@@ -761,8 +781,10 @@ class LanguageModel(nn.Module):
         inputs: mx.array,
         cache: Optional[Any] = None,
         n_confirmed: int = 0,
+        inputs_embeds: Optional[mx.array] = None,
+        rotary: Optional[Rotary] = None,
     ) -> mx.array:
-        h = self.word_embeddings(inputs)
+        h = self.word_embeddings(inputs) if inputs_embeds is None else inputs_embeds
 
         if cache is None:
             cache = [None] * len(self.layers)
@@ -777,7 +799,7 @@ class LanguageModel(nn.Module):
 
         for layer, c in zip(self.layers, cache):
             mask = attn_mask if layer.is_global else gla_mask
-            h = layer(h, mask, c, offset=offset, n_confirmed=n_confirmed)
+            h = layer(h, mask, c, offset=offset, n_confirmed=n_confirmed, rotary=rotary)
 
         return self.norm(h)
 
@@ -812,13 +834,22 @@ class Model(nn.Module):
         cache: Optional[Any] = None,
         return_hidden: bool = False,
         n_confirmed: int = 0,
+        inputs_embeds: Optional[mx.array] = None,
+        rotary: Optional[Rotary] = None,
+        rope_deltas: Optional[mx.array] = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, n_confirmed=n_confirmed)
+        out = self.model(
+            inputs,
+            cache,
+            n_confirmed=n_confirmed,
+            inputs_embeds=inputs_embeds,
+            rotary=rotary,
+        )
         if return_hidden:
             return self._logits(out), out
         if not n_confirmed and hasattr(self, "mtp"):
             try:
-                prompt_priming.maybe_capture(self, inputs, out, cache)
+                prompt_priming.maybe_capture(self, inputs, out, cache, rope_deltas)
             except Exception:
                 logger.debug("MTP prompt-priming capture failed", exc_info=True)
         return self._logits(out)
@@ -833,11 +864,14 @@ class Model(nn.Module):
         cache: Optional[Any] = None,
         return_hidden: bool = False,
         logits_keep: int = 0,
+        rotary: Optional[Rotary] = None,
     ):
         """``h`` is the normed trunk hidden, or the head's own output when chaining."""
         layer_cache = cache[0] if cache else None
         mask = create_attention_mask(h, layer_cache, return_array=True)
-        out = self.mtp[0](h, self.model.word_embeddings(input_ids), mask, layer_cache)
+        out = self.mtp[0](
+            h, self.model.word_embeddings(input_ids), mask, layer_cache, rotary
+        )
         source = out
         if logits_keep and source.shape[1] > logits_keep:
             source = source[:, -logits_keep:]

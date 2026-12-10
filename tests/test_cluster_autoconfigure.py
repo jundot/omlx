@@ -1579,6 +1579,19 @@ def test_a_minimax_rank_needs_mlx_vlm_even_though_a_rank_is_an_mlx_lm_server(tmp
     assert "mlx_vlm" in modules
 
 
+def test_a_ling_vl_rank_needs_mlx_vlm(tmp_path):
+    from omlx.cluster.autoconfigure import required_imports
+
+    modules = {
+        requirement.module
+        for requirement in required_imports(
+            _model_dir(tmp_path, model_type="bailing_moe_v3_vl")
+        )
+    }
+
+    assert "mlx_vlm" in modules
+
+
 def test_a_plain_llama_is_not_asked_to_bring_mlx_vlm(tmp_path):
     """Over-asking blocks a cluster that would have worked."""
 

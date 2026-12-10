@@ -90,6 +90,8 @@ class _PrimeCtx:
     # Head-input hidden of the newest seen token, (1, 1, ..., H) — pairs
     # with the first token of the next chunk (or main_tok at activation).
     pending_hidden: Optional[Any] = None
+    # M-RoPE offset (3, 1, 1) of pending_hidden's row on an image prompt.
+    pending_rope_deltas: Optional[Any] = None
     # Folded (hidden, next_token) pairs == head-cache offset.
     folded: int = 0
     # Anchor cache offset observed after the last captured forward. The next
@@ -885,7 +887,7 @@ def _capture_packed(host, inputs, normed, batch: PackedBatch) -> None:
         _restore_slot(host, previous)
 
 
-def maybe_capture(host, inputs, normed, cache):
+def maybe_capture(host, inputs, normed, cache, rope_deltas=None):
     if _suppressed():
         return
     batch = packed_batch_of(cache)
@@ -948,7 +950,7 @@ def maybe_capture(host, inputs, normed, cache):
         if prefill is not None:
             prefill["consumed"] += count
         return
-    _capture_single(host, inputs, normed, cache)
+    _capture_single(host, inputs, normed, cache, rope_deltas)
     if state is not None:
         plan = _find_plan(host)
         if plan is not None and plan.request_id in state.requests:
@@ -1074,6 +1076,13 @@ def _capture_deferred_history(host, inputs, hidden, cache):
     return True
 
 
+def _head_rope_kwargs(ctx):
+    # Every text row after an image shares the pending row's M-RoPE offset.
+    if ctx.pending_rope_deltas is None:
+        return {}
+    return {"rope_deltas": ctx.pending_rope_deltas}
+
+
 def _flush_deferred_history(model, ctx, chunk_size=512):
     import mlx.core as mx
 
@@ -1088,7 +1097,11 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
     for start in range(0, count, chunk_size):
         end = min(start + chunk_size, count)
         model.mtp_forward(
-            hidden[:, start:end], tokens[:, start:end], ctx.mtp_cache, logits_keep=1
+            hidden[:, start:end],
+            tokens[:, start:end],
+            ctx.mtp_cache,
+            logits_keep=1,
+            **_head_rope_kwargs(ctx),
         )
         # Match prompt priming's asynchronous materialization: no CPU/GPU
         # barrier, and the catch-up work belongs to MTP reactivation cost.
@@ -1098,15 +1111,21 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
 
 
 def _capture_single(
-    host: Any, inputs: Any, normed: Any, cache: Optional[List[Any]]
+    host: Any,
+    inputs: Any,
+    normed: Any,
+    cache: Optional[List[Any]],
+    rope_deltas: Any = None,
 ) -> None:
     """Fold this forward's (hidden, next_token) pairs into the priming cache.
 
     ``host`` is the patched language model (mlx-lm ``TextModel`` or mlx-vlm
     ``LanguageModel``) exposing ``mtp`` / ``model.embed_tokens`` /
     ``make_mtp_cache``. ``normed`` is the trunk-normed hidden for all
-    positions of ``inputs`` (1, S, H). Host-side bookkeeping only — the head
-    forward is dispatched lazily and no GPU sync happens here.
+    positions of ``inputs`` (1, S, H). ``rope_deltas`` (3, 1, S), the M-RoPE
+    offsets of an image prompt's rows, reach the head with the hidden rows.
+    Host-side bookkeeping only: the head forward is dispatched lazily and no
+    GPU sync happens here.
 
     Call sites guard the cheap negatives (return_hidden / n_confirmed /
     inputs_embeds) before calling; everything here re-checks what is
@@ -1176,21 +1195,36 @@ def _capture_single(
         else:
             pairs_hidden = ctx.pending_hidden
         pairs_tokens = inputs
+        # A forward without offsets (the prompt's last token) still folds
+        # the pending prompt row at its own offset.
+        pairs_deltas = ctx.pending_rope_deltas
+        if rope_deltas is not None:
+            pending = ctx.pending_rope_deltas
+            if pending is None:
+                # A row folded without offsets precedes the image: plain positions.
+                pending = mx.zeros_like(rope_deltas[..., :1])
+            pairs_deltas = mx.concatenate([pending, rope_deltas[..., :-1]], axis=-1)
     else:
         if seq_len <= 1:
             ctx.pending_hidden = normed[:, -1:]
+            ctx.pending_rope_deltas = rope_deltas
             ctx.expected_offset = offset_after
             return
         pairs_hidden = normed[:, :-1]
         pairs_tokens = inputs[:, 1:]
+        pairs_deltas = None if rope_deltas is None else rope_deltas[..., :-1]
 
     # Fold through the public mtp_forward so every family's head layout
     # (module, block list, CacheList head caches) is handled by its own
     # model patch. The returned logits are never evaluated — nothing pulls
     # on them, so the lm_head tail costs nothing.
-    host.mtp_forward(pairs_hidden, pairs_tokens, ctx.mtp_cache, logits_keep=1)
+    head_kwargs = {} if pairs_deltas is None else {"rope_deltas": pairs_deltas}
+    host.mtp_forward(
+        pairs_hidden, pairs_tokens, ctx.mtp_cache, logits_keep=1, **head_kwargs
+    )
     ctx.folded += int(pairs_tokens.shape[1])
     ctx.pending_hidden = normed[:, -1:]
+    ctx.pending_rope_deltas = None if rope_deltas is None else rope_deltas[..., -1:]
     ctx.expected_offset = offset_after
     _capture_boundary_candidate(
         ctx,
@@ -1284,6 +1318,7 @@ def _take_primed(
             main_tok.reshape(1, 1),
             ctx.mtp_cache,
             logits_keep=1,
+            **_head_rope_kwargs(ctx),
         )
     except Exception as exc:
         logger.debug("MTP priming discarded: seam fold failed: %s", exc)
