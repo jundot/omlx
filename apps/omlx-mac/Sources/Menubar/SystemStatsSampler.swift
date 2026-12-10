@@ -93,7 +93,7 @@ final class SystemStatsSampler {
             previousTicks = ticks
         }
 
-        if let gpu = Self.sampleGPU() {
+        if let gpu = Self.readGPUStatistics() {
             snapshot.gpuUsage = gpu.usage
             snapshot.gpuMemoryInUseBytes = gpu.memoryInUseBytes
             if let usage = gpu.usage {
@@ -214,12 +214,8 @@ final class SystemStatsSampler {
 
     // MARK: - GPU
 
-    nonisolated static func sampleGPU() -> (usage: Double?, memoryInUseBytes: UInt64?)? {
-        guard let (usage, memory) = readGPUStatistics() else { return nil }
-        return (
-            usage: usage.map { min(1, max(0, $0.doubleValue / 100)) },
-            memoryInUseBytes: memory.map { UInt64(truncating: $0) }
-        )
+    nonisolated static var gpuUsage: Double? {
+        readGPUStatistics()?.usage
     }
 
     /// Reads the accelerator's PerformanceStatistics dictionary (public
@@ -227,7 +223,7 @@ final class SystemStatsSampler {
     /// service conforming to IOAccelerator with "Device Utilization %" and
     /// "In use system memory".
     nonisolated private static func readGPUStatistics()
-        -> (usage: NSNumber?, memory: NSNumber?)?
+        -> (usage: Double?, memoryInUseBytes: UInt64?)?
     {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(
@@ -254,10 +250,12 @@ final class SystemStatsSampler {
                 continue
             }
 
-            let usage = statistics["Device Utilization %"] as? NSNumber
-            let memory = statistics["In use system memory"] as? NSNumber
+            let usage = (statistics["Device Utilization %"] as? NSNumber)
+                .map { min(1, max(0, $0.doubleValue / 100)) }
+            let memory = (statistics["In use system memory"] as? NSNumber)
+                .map { UInt64(truncating: $0) }
             if usage != nil || memory != nil {
-                return (usage: usage, memory: memory)
+                return (usage: usage, memoryInUseBytes: memory)
             }
         }
         return nil
