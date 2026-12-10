@@ -885,7 +885,6 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     # int8 pages carry one 1-byte scale per 64 values.
     if kv_format == "int8":
         return values + values // 64
-    # NVFP4 pages carry one E4M3 scale byte per 16 E2M1 values.
     return values // 2 + values // 16
 
 

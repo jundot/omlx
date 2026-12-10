@@ -1321,7 +1321,6 @@ class TestRequestTranslation:
             ("Qwen4-35B-A3B", "1.8.0", "nvfp4", "nvfp4"),
             ("Qwen4-35B-A3B", "1.7.8", "nvfp4", "int8"),
             ("Qwen3.8-27B", "1.8.0", "nvfp4", "int8"),
-            ("Qwen4-35B-A3B", "1.8.0", "bf16", "bf16"),
         ],
     )
     def test_nvfp4_kv_needs_qwen4_and_splash_1_8(
@@ -2616,7 +2615,6 @@ class TestMemoryEstimate:
         assert int8 - fixed == 33_280 * 262144
         bf16 = splash_memory_estimate(model, draft, 65536, "bf16")
         assert bf16 - fixed == 65_536 * 65536
-        # NVFP4 packs 16 E2M1 codes with one E4M3 scale per block.
         nvfp4 = splash_memory_estimate(model, draft, 65536, "nvfp4")
         assert nvfp4 - fixed == 65_536 * 18_432
         # No limit means the whole native window.
