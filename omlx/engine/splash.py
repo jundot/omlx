@@ -1511,9 +1511,10 @@ class SplashEngine(BaseEngine):
             "--kv-format",
             options.kv_format,
         ]
-        # Splash defaults to auto; only an explicit bf16 needs the flag, and
-        # launchers before 1.6.1 would refuse to start on it.
-        if options.activations != "auto" and self._target.binary.accepts_activations:
+        # Sent for auto too: from 1.8.0 Splash defaults to the model's own
+        # precision (bf16 for Qwen4-35B-A3B and Inkling-2). Launchers before
+        # 1.6.1 refuse the flag, so they get none.
+        if self._target.binary.accepts_activations:
             command += ["--activations", options.activations]
         if model != self._repo_id:
             command += ["--served-model-name", self._repo_id]

@@ -1278,8 +1278,16 @@ class TestRequestTranslation:
 
         assert "--activations" not in engine._serve_command(9000)
 
-    def test_serve_command_leaves_auto_activations_to_splash(self, tmp_path):
-        engine = _engine(tmp_path, version="1.6.1", activations="auto")
+    def test_serve_command_sends_auto_activations(self, tmp_path):
+        # Splash 1.8.0 defaults to the model's precision, bf16 for some
+        # models, so auto must be asked for explicitly.
+        engine = _engine(tmp_path, version="1.8.0", activations="auto")
+
+        command = engine._serve_command(9000)
+        assert command[command.index("--activations") + 1] == "auto"
+
+    def test_serve_command_skips_auto_activations_for_older_launchers(self, tmp_path):
+        engine = _engine(tmp_path, version="1.6.0", activations="auto")
 
         assert "--activations" not in engine._serve_command(9000)
 
