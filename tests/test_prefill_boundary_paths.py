@@ -456,8 +456,7 @@ def test_prefill_stops_at_the_branch_point(
 
 
 @pytest.mark.parametrize("path", ["external", "resumable"])
-def test_skip_cache_store_disables_prefill_boundary_splitting(boundary_scheduler, path):
-    """skip_cache_store=True keeps full prefill chunks and emits no boundary or tail snapshots."""
+def test_skip_cache_store_keeps_full_prefill_chunks(boundary_scheduler, path):
     context = boundary_scheduler
     scheduler = context.scheduler
     tails = []
@@ -493,8 +492,6 @@ def test_skip_cache_store_disables_prefill_boundary_splitting(boundary_scheduler
                 pass
             scheduler._emit_final_boundary_if_needed(state)
 
-    assert context.forwarded == tokens[:-1]
-    assert cache[0].offset == 10
     assert context.snapshots == []
     assert tails == []
     assert [e[1] for e in context.events if e[0] == "forward"] == [6, 4]

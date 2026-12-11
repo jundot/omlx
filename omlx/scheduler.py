@@ -9520,11 +9520,6 @@ class Scheduler:
         """Record a prefill boundary or a verified terminal response snapshot."""
         if self._model_has_unreconstructible_cache():
             return
-        request = getattr(self, "requests", {}).get(request_id) or getattr(
-            self, "running", {}
-        ).get(request_id)
-        if request is not None and getattr(request, "skip_cache_store", False):
-            return
 
         block_size = self.config.paged_cache_block_size
         self._boundary_snapshot_diagnostics.record(
