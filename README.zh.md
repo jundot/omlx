@@ -60,6 +60,9 @@ brew tap jundot/omlx https://github.com/jundot/omlx
 brew install omlx --with-custom-kernel   # 包含原生自定义内核（需要完整 Xcode）
 # 没有完整 Xcode 时，用 brew install omlx 安装不含内核的版本
 
+# 结构化输出依赖 xgrammar，会连带下载约 2 GB 的 torch；不用语法/推理解析器可跳过：
+brew install omlx --without-grammar
+
 # 升级到最新版本
 brew update && brew upgrade omlx
 
