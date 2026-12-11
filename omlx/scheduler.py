@@ -170,31 +170,6 @@ class _Float32Head(nn.Module):
             raise
 
 
-def _use_float32_head(model: Any, on: bool) -> None:
-    """Wrap or unwrap lm_head to score in float32 while logprobs are active."""
-    seen = 0
-    while (
-        model is not None
-        and seen < 4
-        and not isinstance(getattr(model, "lm_head", None), nn.Module)
-    ):
-        model = getattr(model, "_vlm_model", None) or getattr(
-            model, "language_model", None
-        )
-        seen += 1
-    head = getattr(model, "lm_head", None) if model is not None else None
-    if not isinstance(head, nn.Module) or isinstance(head, _Float32Head) == on:
-        return
-    model.update_modules({"lm_head": _Float32Head(head) if on else head.base})
-
-
-def _wants_float32_head(sampling_params: Any) -> bool:
-    return bool(
-        getattr(sampling_params, "logprobs", False)
-        or getattr(sampling_params, "logits_observer", None) is not None
-    )
-
-
 def _token_bytes(detokenizer: Any, tokenizer: Any, token_id: int) -> bytes:
     """Return the bytes one token adds to the decoded text."""
     tokenmap = getattr(detokenizer, "tokenmap", None)
@@ -3990,11 +3965,22 @@ class Scheduler:
         return self._request_detokenizers[request_id]
 
     def _sync_float32_head(self, extra: tuple[Request, ...] = ()) -> None:
-        want = any(
-            _wants_float32_head(r.sampling_params)
+        on = any(
+            r.sampling_params.logprobs
+            or r.sampling_params.logits_observer is not None
             for r in (*extra, *self.running.values(), *self.prefilling)
         )
-        _use_float32_head(self.model, want)
+        model = self.model
+        for _ in range(4):
+            if model is None or isinstance(getattr(model, "lm_head", None), nn.Module):
+                break
+            model = getattr(model, "_vlm_model", None) or getattr(
+                model, "language_model", None
+            )
+        head = getattr(model, "lm_head", None) if model is not None else None
+        if not isinstance(head, nn.Module) or isinstance(head, _Float32Head) == on:
+            return
+        model.update_modules({"lm_head": _Float32Head(head) if on else head.base})
 
     def _token_logprob(self, response: Any, top_n: int) -> TokenLogprob:
         if self._logprob_detokenizer is None:
