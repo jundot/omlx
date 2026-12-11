@@ -866,12 +866,25 @@ class ExpertCache:
         self._bind_staging()
         pending = dict(pending or {})
         needed = list(dict.fromkeys(int(e) for e in ids))
+        direct = on_slow_read is not None and _io_pool() is not None and not pending
+        # Guesses the call routes to whose reads are still running. On the
+        # direct path they are waited on with the call's own misses, after
+        # those misses' reads are issued and the resident routes' GPU work is
+        # dispatched; elsewhere they are waited on here.
+        landing: dict[int, tuple[int, list]] = {}
         if self.inflight or self.discarded:
             waited = _timeline.now() if _timeline.ON else 0
             self._cancel_wrong(frozenset(needed))
-            self._settle(need=frozenset(needed))
+            if direct:
+                self._settle()
+                landing = {
+                    e: self.inflight.pop(e) for e in needed if e in self.inflight
+                }
+                self.prefetch_used += len(landing)
+            else:
+                self._settle(need=frozenset(needed))
             if _timeline.ON:
-                _timeline.record("guess_wait", self.layer, len(self.inflight), waited)
+                _timeline.record("guess_wait", self.layer, len(landing), waited)
         if self.prefetched_unused:
             used = self.prefetched_unused.intersection(needed)
             self.prefetch_used += len(used)
@@ -883,8 +896,10 @@ class ExpertCache:
         self._calls += 1
         if self._calls % _SCORE_DECAY_EVERY == 0:
             self.score *= _SCORE_DECAY
-        misses = [e for e in needed if e not in self.slot_of]
+        misses = [e for e in needed if e not in self.slot_of and e not in landing]
         self.hits += len(needed) - len(misses)
+        # Fresh misses first, so their reads are issued before any wait.
+        misses += landing
         if not misses:
             _drain(pending)
             if _timeline.ON:
@@ -896,8 +911,10 @@ class ExpertCache:
         sent = 0
         keepalive = barrier = None
         slow = False
-        direct = on_slow_read is not None and pool is not None and not pending
         loading: dict[int, int] = {}  # expert -> slot its reads land in
+        for e, (slot, group) in landing.items():
+            loading[e] = slot
+            pending[e] = group
 
         def prefetch(upto: int) -> None:
             nonlocal sent
@@ -919,7 +936,8 @@ class ExpertCache:
             prefetch(window)
             deadline = time.perf_counter() + _OVERLAP_GRACE_S
             for done, e in enumerate(misses):
-                self.misses += 1
+                if e not in landing:
+                    self.misses += 1
                 # Count the current payload in the window until its writes finish.
                 prefetch(done + window)
                 group = pending.get(e)

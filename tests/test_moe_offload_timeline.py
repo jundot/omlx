@@ -457,6 +457,53 @@ class TestRoutePrefetch:
                         f"step {step} layer {c.layer}: {owned} vs {c.slot_of}"
                     )
 
+    def test_a_routed_guess_still_loading_is_waited_on_after_the_misses_are_issued(
+        self, tmp_path, gate_predictor, monkeypatch
+    ):
+        import omlx.patches.moe_expert_offload as meo
+
+        (tmp_path / "a").mkdir()
+        (tmp_path / "b").mkdir()
+        model = _wrapped(tmp_path / "a", n_layers=2, routers=True)
+        first, second = (layer.experts for layer in model.layers)
+        cache = second.switch_glu.cache
+        x = mx.random.normal((1, 1, D))
+        guess = sorted(_guess(second, x, 3))
+        fresh = next(e for e in range(E) if e not in guess)
+        read_into = meo._pread_exact_into
+        events: list[tuple[str, int]] = []
+
+        def slow_read_into(fd, offset, dest):
+            time.sleep(0.05)
+            n = read_into(fd, offset, dest)
+            events.append(("read done", time.perf_counter_ns()))
+            return n
+
+        submit_into = meo.ExpertCache._submit_into
+
+        def logged_submit_into(self, pool, e, slot, span="read"):
+            events.append((f"submit {e}", time.perf_counter_ns()))
+            return submit_into(self, pool, e, slot, span)
+
+        monkeypatch.setattr(meo, "_pread_exact_into", slow_read_into)
+        monkeypatch.setattr(meo.ExpertCache, "_submit_into", logged_submit_into)
+        mx.eval(first.switch_glu(x, mx.array([[[0, 1]]], dtype=mx.int32)))
+        assert guess[0] in cache.inflight, "the guess must still be loading"
+        events.clear()
+        routes = mx.array([[[guess[0], fresh]]], dtype=mx.int32)
+        got = second.switch_glu(x, routes)
+        mx.eval(got)
+
+        names = [name for name, _ in events]
+        assert names.index(f"submit {fresh}") < names.index("read done"), (
+            f"the miss must be issued before any guess read is waited on: {names}"
+        )
+        assert cache.misses == 1 and cache.prefetch_used == 1
+        monkeypatch.setattr(gate_predictor, "ON", False)
+        monkeypatch.setattr(meo, "_pread_exact_into", read_into)
+        plain = _wrapped(tmp_path / "b", n_layers=2, routers=True)
+        assert mx.array_equal(got, plain.layers[1].experts.switch_glu(x, routes)).item()
+
     def test_wrong_guesses_are_cancelled_when_the_routes_arrive(
         self, tmp_path, gate_predictor
     ):
