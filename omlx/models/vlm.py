@@ -51,6 +51,15 @@ def _step_text_positions_min_context() -> float:
     return float("inf") if attn_fused.rows_available() else _GATHERED_STEP_MIN_CONTEXT
 
 
+def _qwen4_non_row_exact_verify_armed() -> bool:
+    """True while speculative verify is armed without row-exact matching."""
+    try:
+        from ..patches.qwen35_verify_qmm import _is_armed, is_row_exact_armed
+    except ImportError:
+        return False
+    return _is_armed() and not is_row_exact_armed()
+
+
 class PrefillReadyRotatingKVCache(RotatingKVCache):
     """Preserve short restored buffers while using the VLM cache API."""
 
@@ -704,11 +713,21 @@ class VLMModelAdapter(nn.Module):
                 deltas = self._batch_rope_deltas_for_size(batch_size)
                 # The step proof engages only above the context threshold; a
                 # scalar offset is the batch-one case the proof is bound to.
+                # Non-row-exact multi-row verify past the QSA token budget (2048)
+                # also uses rank-two text positions so sparse QSA engages without
+                # a rank-three broadcast check sync.
                 qwen4_text_prefill_positions = prefill_text_positions or (
                     step_text_positions
                     and is_qwen4_exp_model_type(self.model_type)
                     and isinstance(offsets, (int, float))
-                    and offsets >= _step_text_positions_min_context()
+                    and (
+                        offsets >= _step_text_positions_min_context()
+                        or (
+                            seq_len > 1
+                            and offsets + seq_len > 2048
+                            and _qwen4_non_row_exact_verify_armed()
+                        )
+                    )
                 )
                 base_offsets = None
                 if isinstance(offsets, mx.array):
