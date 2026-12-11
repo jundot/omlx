@@ -53,7 +53,7 @@ CLOSING_LINE = "Reply with only the code of the best option."
 CODE_PROBE = "Choose an option."
 MAX_OPTIONS = 255
 SCORE_LEVELS = (2, 10)
-ATTENTION_MODES = ("causal", "noncausal_full_attention")
+ATTENTION_MODES = ("causal", "noncausal_full_attention", "prefix_bidir")
 READOUT_DTYPES = {"float32": mx.float32, "bfloat16": mx.bfloat16}
 
 IMAGE_TOKEN = "<|image_pad|>"
@@ -443,6 +443,7 @@ class D3Plan:
     image_grids: np.ndarray | None = None
     video_pixels: np.ndarray | None = None
     video_grids: np.ndarray | None = None
+    state_tokens: list[int | None] = field(default_factory=list)
 
 
 class D3Model:
@@ -455,6 +456,7 @@ class D3Model:
         self.codes: list[str] = []
         self.temperature = 1.0
         self.causal = False
+        self.attention_mode = "causal"
         self._image_token_id = 0
         self._video_token_id = 0
 
@@ -489,7 +491,8 @@ class D3Model:
         mx.eval(self.readout)
         self.codes = codes
         self.temperature = float(config.get("temperature", 1.0))
-        self.causal = config.get("attention_mode", "causal") == "causal"
+        self.attention_mode = config.get("attention_mode", "causal")
+        self.causal = self.attention_mode == "causal"
         tokenizer = backbone.tokenizer
         self._image_token_id = tokenizer.convert_tokens_to_ids(IMAGE_TOKEN)
         self._video_token_id = tokenizer.convert_tokens_to_ids(VIDEO_TOKEN)
@@ -559,16 +562,49 @@ class D3Model:
                     f"questions.{item.question_id}: the state or question contains "
                     "a literal image or video placeholder token"
                 )
-            ids = np.asarray(
-                self._expand(backbone.tokenize(text), image_counts, video_ids),
-                dtype=np.int32,
-            )
+            if self.attention_mode == "prefix_bidir":
+                empty_state = state is None or (isinstance(state, str) and not state)
+                state_str = EMPTY_STATE if empty_state else describe(state)
+                marker = f"State:\n{state_str}\n\nQuestion:\n"
+                marker_pos = text.find(marker)
+                if marker_pos < 0:
+                    raise DecisionRequestError(
+                        "failed to locate state boundary for prefix_bidir"
+                    )
+                end_char = marker_pos + len("State:\n") + len(state_str)
+                enc = backbone.tokenizer(
+                    text, add_special_tokens=False, return_offsets_mapping=True
+                )
+                raw_ids = enc["input_ids"]
+                raw_state_n = 0
+                for _, stop in enc["offset_mapping"]:
+                    if stop > end_char:
+                        break
+                    raw_state_n += 1
+                if raw_state_n < 1 or raw_state_n >= len(raw_ids):
+                    raise DecisionRequestError(
+                        "invalid state boundary for prefix_bidir"
+                    )
+                state_n = len(
+                    self._expand(raw_ids[:raw_state_n], image_counts, video_ids)
+                )
+                ids = np.asarray(
+                    self._expand(raw_ids, image_counts, video_ids),
+                    dtype=np.int32,
+                )
+            else:
+                state_n = None
+                ids = np.asarray(
+                    self._expand(backbone.tokenize(text), image_counts, video_ids),
+                    dtype=np.int32,
+                )
             if limit is not None and len(ids) > limit:
                 raise DecisionContextLengthError(
                     f"question {item.question_id} needs {len(ids)} tokens; the "
                     f"limit is {limit}"
                 )
             plan.ids.append(ids)
+            plan.state_tokens.append(state_n)
             plan.positions.append(
                 mrope_positions(
                     ids,
@@ -674,8 +710,10 @@ class D3Model:
 
         answers = {}
         input_tokens = 0
-        for item, ids, positions in zip(
-            plan.items, plan.ids, plan.positions, strict=True
+        cached_state_ids: np.ndarray | None = None
+        cached_state_snap: list | None = None
+        for item, ids, positions, state_n in zip(
+            plan.items, plan.ids, plan.positions, plan.state_tokens, strict=True
         ):
             embeds = backbone.embed_tokens(ids)
             for features, token_id in (
@@ -687,14 +725,46 @@ class D3Model:
                     embeds[:, slots] = features.astype(embeds.dtype)[None]
             if positions is None:
                 positions = np.tile(np.arange(len(ids), dtype=np.int32), (3, 1))
-            hidden = yield from backbone.encode(
-                embeds, mx.array(positions)[:, None, :], chunk_size, self.causal
-            )
+            pos_arr = mx.array(positions)[:, None, :]
+            if state_n is not None:
+                prefix_ids = ids[:state_n]
+                if cached_state_snap is None or not np.array_equal(
+                    prefix_ids, cached_state_ids
+                ):
+                    state_cache = backbone.make_cache()
+                    yield from backbone.encode(
+                        embeds[:, :state_n],
+                        pos_arr[:, :, :state_n],
+                        chunk_size,
+                        False,
+                        state_cache,
+                    )
+                    cached_state_ids = prefix_ids.copy()
+                    cached_state_snap = [
+                        list(c.state) if isinstance(c.state, list) else c.state
+                        for c in state_cache
+                    ]
+                    input_tokens += state_n
+                q_cache = backbone.make_cache()
+                for qc, snap in zip(q_cache, cached_state_snap, strict=True):
+                    qc.state = list(snap) if isinstance(snap, list) else snap
+                hidden = yield from backbone.encode(
+                    embeds[:, state_n:],
+                    pos_arr[:, :, state_n:],
+                    chunk_size,
+                    False,
+                    q_cache,
+                )
+                input_tokens += len(ids) - state_n
+            else:
+                hidden = yield from backbone.encode(
+                    embeds, pos_arr, chunk_size, self.causal
+                )
+                input_tokens += len(ids)
             logits = (hidden.astype(self.readout.dtype) @ self.readout.T).astype(
                 mx.float32
             )
             count = len(item.keys)
             probabilities = mx.softmax(logits[:count] / self.temperature).tolist()
             answers[item.question_id] = format_answer(item, probabilities)
-            input_tokens += len(ids)
         return {"answers": answers, "input_tokens": input_tokens}

@@ -691,6 +691,26 @@ class _D3Tokenizer:
                 text = text[1:]
         return ids
 
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        ids = []
+        offsets = []
+        pos = 0
+        while pos < len(text):
+            for token, token_id in self.special.items():
+                if text.startswith(token, pos):
+                    ids.append(token_id)
+                    offsets.append((pos, pos + len(token)))
+                    pos += len(token)
+                    break
+            else:
+                ids.append(ord(text[pos]) % 250 + 1)
+                offsets.append((pos, pos + 1))
+                pos += 1
+        out = {"input_ids": ids}
+        if return_offsets_mapping:
+            out["offset_mapping"] = offsets
+        return out
+
     def apply_chat_template(self, conversation, **kwargs):
         content = conversation[1]["content"]
         if isinstance(content, str):
@@ -778,6 +798,89 @@ def test_d3_run_answers_every_question(tiny_d3):
     whole = _drain(tiny_d3.run(tiny_d3.encode(request), lambda: 4096))
     assert whole["answers"]["route"] == answers["route"]
     json.dumps(result)
+
+
+def test_d3_prefix_bidir_state_once_matches_single_pass(tiny_d3):
+    d3.D3Model._check_config(
+        {
+            "format_id": d3.D3_FORMAT_ID,
+            "format_version": 1,
+            "attention_mode": "prefix_bidir",
+        }
+    )
+    tiny_d3.attention_mode = "prefix_bidir"
+    tiny_d3.causal = False
+    request = {
+        "state": {"ticket": "charged twice"},
+        "questions": {
+            "route": _ROUTE,
+            "angry": {"type": "noul", "instructions": "Is the customer angry?"},
+            "urgency": {"type": "score", "criteria": ["later", "today", "now"]},
+        },
+    }
+    plan = tiny_d3.encode(request)
+    state_n = plan.state_tokens[0]
+    assert state_n is not None and 1 <= state_n < len(plan.ids[0])
+    assert plan.state_tokens == [state_n] * len(plan.ids)
+
+    batched = _drain(tiny_d3.run(plan, lambda: 16))
+    assert batched["input_tokens"] == state_n + sum(
+        len(ids) - state_n for ids in plan.ids
+    )
+
+    rev_request = {
+        "state": request["state"],
+        "questions": dict(reversed(list(request["questions"].items()))),
+    }
+    rev = _drain(tiny_d3.run(tiny_d3.encode(rev_request), lambda: 4096))
+    assert rev["answers"] == batched["answers"]
+
+    backbone = tiny_d3.backbone
+    layers = backbone._text_model.layers
+    for item, ids in zip(plan.items, plan.ids, strict=True):
+        single = _drain(
+            tiny_d3.run(
+                tiny_d3.encode(
+                    {
+                        "state": request["state"],
+                        "questions": {
+                            item.question_id: request["questions"][item.question_id]
+                        },
+                    }
+                ),
+                lambda: 4096,
+            )
+        )
+        assert (
+            single["answers"][item.question_id] == batched["answers"][item.question_id]
+        )
+
+        embeds = backbone.embed_tokens(ids)
+        positions = mx.array(np.tile(np.arange(len(ids), dtype=np.int32), (3, 1)))[
+            :, None, :
+        ]
+        rows = mx.arange(len(ids))[:, None]
+        cols = mx.arange(len(ids))[None, :]
+        mask = (rows >= state_n) | (cols < state_n)
+        hidden = embeds
+        for layer in layers:
+            hidden = layer(
+                hidden,
+                mask=None if layer.is_linear else mask,
+                cache=None,
+                position_ids=positions,
+            )
+        ref = backbone._text_model.norm(hidden[0, -1])
+        logits = (ref.astype(tiny_d3.readout.dtype) @ tiny_d3.readout.T).astype(
+            mx.float32
+        )
+        probs = mx.softmax(logits[: len(item.keys)] / tiny_d3.temperature).tolist()
+        assert batched["answers"][item.question_id] == d3.format_answer(item, probs)
+
+    empty_plan = tiny_d3.encode(
+        {"state": "", "questions": {"angry": request["questions"]["angry"]}}
+    )
+    assert empty_plan.state_tokens[0] is not None
 
 
 def test_d3_expands_media_placeholders(tiny_d3):
