@@ -468,6 +468,33 @@ def test_confirmed_losing_speculation_still_exits():
     assert exits.index(True) <= c.EXIT_STREAK + c.EXIT_CONFIRM + 2
 
 
+def test_clear_loss_parks_much_faster_than_full_streak():
+    # Qwen4 long-context + PLE SSD offload analog (#6096): verify costs are
+    # clearly slower than ordinary decode (best < 0.90 * base). The controller
+    # must confirm with a short speculative burst and exit well before the
+    # ~39-cycle full streak.
+    ms = {0: 25.0, 1: 60.0, 2: 80.0}
+    for seed in range(20):
+        c = _DepthController(2)
+        exits = _drive(c, 40, p_by_depth=[0.69, 0.50], ms_by_depth=ms, seed=seed)
+        assert any(exits)
+        # Warmup (5) + clear streak (4) + clear confirm (4) = 13 cycles.
+        assert exits.index(True) < 15
+
+
+def test_deep_stale_dip_at_depth_zero_still_recovers():
+    # Even a deep stale acceptance dip below CLEAR_LOSS at depth 0 must not
+    # fast-exit when the confirmation burst observes real winning acceptance.
+    ms = {0: 13.3, 1: 18.2, 2: 24.0, 3: 28.0}
+    parked = 0
+    for seed in range(50):
+        c = _stale_dip_at_depth_zero()
+        c.p = [0.05, 0.05, 0.05]
+        exits = _drive(c, 120, p_by_depth=[0.62, 0.6, 0.55], ms_by_depth=ms, seed=seed)
+        parked += any(exits)
+    assert parked <= 10
+
+
 def test_winning_speculation_never_exits():
     # code analogs: clear speculative wins keep the exit streak at zero.
     c = _DepthController(3)

@@ -212,3 +212,67 @@ class ParkMemory:
             rows = len(policy.uids)
             for k in [k for k in self._verdicts if k <= rows]:
                 del self._verdicts[k]
+
+
+class SingletonParkMemory:
+    """Context-length parking verdicts of one model that outlive a singleton.
+
+    Every new singleton request starts a fresh depth controller, which would
+    otherwise spend warmup and exit cycles discovering the same long-context
+    loss again. Where MTP lost at context length L, a new singleton at context
+    length >= L starts parked for what is left of that park (attention and
+    offload cost do not shrink with longer context), while shorter prompts
+    (< L) keep MTP unparked. The park runs on one clock per model, counted in
+    singleton decode tokens, so requests that come and go neither restart nor
+    extend it: once it expires, the next singleton probes MTP again, and if
+    the probe loses it parks for the doubled cooldown. A singleton where MTP
+    holds up clears verdicts at its context length or shorter.
+    """
+
+    def __init__(self):
+        self.clock = 0
+        # context_len -> (clock value the park ends at, cooldown of that park)
+        self._verdicts = {}
+
+    def has_verdicts(self) -> bool:
+        return bool(self._verdicts)
+
+    def tick(self) -> None:
+        """Count one singleton decode token (ordinary or MTP) of this model."""
+        if self._verdicts:
+            self.clock += 1
+
+    def lookup(self, context_len: int):
+        """Return ``(tokens_remaining, cooldown_tokens)`` for ``context_len``, or None."""
+        verdicts = [
+            verdict
+            for length, verdict in self._verdicts.items()
+            if length <= context_len
+        ]
+        if not verdicts:
+            return None
+        until = max(until for until, _ in verdicts)
+        cooldown = max(cooldown for _, cooldown in verdicts)
+        return max(0, until - self.clock), cooldown
+
+    def parked(
+        self, context_len: int, tokens_remaining: int, cooldown_tokens: int
+    ) -> None:
+        """Record a singleton park verdict at ``context_len``."""
+        length = max(0, int(context_len))
+        until = self.clock + max(0, int(tokens_remaining))
+        cooldown = int(cooldown_tokens)
+        # Drop strictly dominated verdicts at longer contexts.
+        for existing_len, (old_until, old_cooldown) in list(self._verdicts.items()):
+            if (
+                existing_len >= length
+                and old_until <= until
+                and old_cooldown <= cooldown
+            ):
+                del self._verdicts[existing_len]
+        self._verdicts[length] = (until, cooldown)
+
+    def held_up(self, context_len: int) -> None:
+        """Clear verdicts contradicted by a singleton that held up at ``context_len``."""
+        for length in [k for k in self._verdicts if k <= context_len]:
+            del self._verdicts[length]
