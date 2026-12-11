@@ -462,3 +462,104 @@ def test_pipelined_falls_back_for_unsupported_layouts(monkeypatch):
     v = mx.zeros((1, 8, 4, 128), dtype=mx.bfloat16)
     assert gdn.gated_delta_pipelined_supported(q, q, v)
     assert not gdn.gated_delta_pipelined_supported(q, q, v.astype(mx.float32))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+@pytest.mark.parametrize("T", [256, 301, 512])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("Hk,Hv", [(16, 32), (16, 48), (2, 2)])
+def test_nax_chunked_matches_stock_kernel(T, dtype, Hk, Hv):
+    from mlx_lm.models.gated_delta import gated_delta_kernel
+    from omlx.custom_kernels.attention import gated_delta as gdn
+
+    q, k, v, g, beta, state = _gdn_inputs(2 if Hk == 2 else 1, T, Hk, Hv, dtype, seed=T + Hv)
+    if not gdn.gated_delta_nax_chunked_supported(q, k, v):
+        pytest.skip("requires M5 NAX")
+    y_ref, s_ref = gated_delta_kernel(q, k, v, g, beta, state)
+    y, s = gdn.gated_delta_nax_chunked(q, k, v, g, beta, state)
+    mx.eval(y_ref, s_ref, y, s)
+
+    assert y.dtype == dtype and s.dtype == mx.float32
+    y_a, y_b = y.astype(mx.float32).reshape(-1), y_ref.astype(mx.float32).reshape(-1)
+    y_cos = float((y_a * y_b).sum() / (mx.sqrt((y_a * y_a).sum()) * mx.sqrt((y_b * y_b).sum()) + 1e-12))
+    s_cos = float((s * s_ref).sum() / (mx.sqrt((s * s).sum()) * mx.sqrt((s_ref * s_ref).sum()) + 1e-12))
+    assert y_cos > 0.9995 and s_cos > 0.9995
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+def test_nax_chunked_split_on_chunk_boundary_is_bitwise_equal():
+    from omlx.custom_kernels.attention import gated_delta as gdn
+
+    q, k, v, g, beta, _ = _gdn_inputs(1, 512, 16, 32, mx.bfloat16, seed=99)
+    if not gdn.gated_delta_nax_chunked_supported(q, k, v):
+        pytest.skip("requires M5 NAX")
+    y_all, s_all = gdn.gated_delta_nax_chunked(q, k, v, g, beta, None)
+    y_a, s_a = gdn.gated_delta_nax_chunked(q[:, :256], k[:, :256], v[:, :256], g[:, :256], beta[:, :256], None)
+    y_b, s_b = gdn.gated_delta_nax_chunked(q[:, 256:], k[:, 256:], v[:, 256:], g[:, 256:], beta[:, 256:], s_a)
+    mx.eval(y_all, s_all, y_a, y_b, s_b)
+    assert mx.array_equal(mx.concatenate([y_a, y_b], axis=1), y_all).item()
+    assert mx.array_equal(s_b, s_all).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+def test_pipelined_defaults_to_fp32_exact_and_only_uses_nax_in_a8_scope(monkeypatch):
+    """Default gated_delta_pipelined stays fp32-exact; NAX chunked requires A8 opt-in."""
+    import numpy as np
+
+    from omlx.custom_kernels.attention import gated_delta as gdn
+    from omlx.patches.qwen35_oq_a8 import OqA8Config, _CONFIG_ATTR, _make_patched_gdn_nax
+
+    q, k, v, g, beta, state = _gdn_inputs(1, 256, 4, 8, mx.bfloat16, seed=123)
+    if not gdn.gated_delta_nax_chunked_supported(q, k, v):
+        pytest.skip("requires M5 NAX")
+
+    nax_calls = 0
+    real_nax = gdn.gated_delta_nax_chunked
+
+    def spy_nax(*args, **kwargs):
+        nonlocal nax_calls
+        nax_calls += 1
+        return real_nax(*args, **kwargs)
+
+    monkeypatch.setattr(gdn, "gated_delta_nax_chunked", spy_nax)
+
+    # 1. Default (non-A8): must NEVER enter NAX chunked and must keep fp32 state precision.
+    y_def, s_def = gdn.gated_delta_pipelined(q, k, v, g, beta, state)
+    mx.eval(y_def, s_def)
+    assert nax_calls == 0
+    _, s_fp64 = _gdn_reference_fp64(q, k, v, g, beta, state)
+    s_rel = np.abs(np.array(s_def) - s_fp64).max() / (np.abs(s_fp64).max() + 1e-12)
+    assert s_rel < 1e-5, f"default GDN state drifted ({s_rel:.3e}); must stay fp32-exact"
+
+    # 2. A8 scope with min_tokens > T: still stays on exact pipelined kernel.
+    with gdn.gdn_nax_a8_scope(min_tokens=512):
+        y_short, s_short = gdn.gated_delta_pipelined(q, k, v, g, beta, state)
+        mx.eval(y_short, s_short)
+    assert nax_calls == 0
+
+    # 3. A8 scope with min_tokens <= T: routes to M5 NAX chunked WY kernel.
+    with gdn.gdn_nax_a8_scope(min_tokens=128):
+        y_a8, s_a8 = gdn.gated_delta_pipelined(q, k, v, g, beta, state)
+        mx.eval(y_a8, s_a8)
+    assert nax_calls == 1
+
+    # 4. Per-model module wrapper only activates gdn_nax_a8_scope for A8-tagged models.
+    seen_min_t = []
+
+    class _FakeGDN:
+        def __call__(self, x, n_confirmed=0):
+            seen_min_t.append(gdn._NAX_A8_MIN_T.get())
+            return x
+
+    wrapped = _make_patched_gdn_nax(_FakeGDN.__call__)
+    untagged, tagged = _FakeGDN(), _FakeGDN()
+    setattr(tagged, _CONFIG_ATTR, OqA8Config(min_tokens=256))
+    x256 = mx.zeros((1, 256, 16), dtype=mx.bfloat16)
+    x128 = mx.zeros((1, 128, 16), dtype=mx.bfloat16)
+    wrapped(untagged, x256)
+    wrapped(tagged, x128)
+    wrapped(tagged, x256, n_confirmed=1)
+    wrapped(tagged, x256)
+    assert seen_min_t == [None, None, None, 256]
+
+

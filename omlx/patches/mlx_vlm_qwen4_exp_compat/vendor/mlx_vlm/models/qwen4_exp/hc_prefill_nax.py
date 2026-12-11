@@ -1040,3 +1040,775 @@ def up_tail_dense(act, up, normed, rows, hc, hidden):
         output_shapes=[(rows, hidden)],
         output_dtypes=[dtype],
     )[0]
+
+
+# ---------------------------------------------------------------------------
+# Q8 A8 NAX hyper-connection prefill (opt-in via oQ A8 model tagging)
+# ---------------------------------------------------------------------------
+
+_A8_HC_HEADER = r"""
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+#define HCA8_UNROLL _Pragma("clang loop unroll(full)")
+
+inline short2 hca8_frag_coord(ushort lane) {
+  const short qid = lane >> 2;
+  const short y = (qid & 4) | ((lane >> 1) & 3);
+  const short x = ((qid & 2) | (lane & 1)) * 4;
+  return short2(x, y);
+}
+
+template <typename T>
+inline T hca8_sigmoid(T x) {
+  const float g = float(x);
+  const T e = T(1.0f + float(T(metal::precise::exp(metal::abs(g)))));
+  const T sy = T(metal::precise::divide(1.0f, float(e)));
+  return g < 0.0f ? sy : T(1.0f - float(sy));
+}
+"""
+
+_A8_NORM_INJ_SA_SRC = r"""
+    const int M = int(x_shape[0]);
+    const uint s = threadgroup_position_in_grid.y;
+    const uint row = threadgroup_position_in_grid.z;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const int hsg = int(tid) >> 4;    // 0..7 half-simdgroups
+    const int hl = int(tid) & 15;     // 0..15 -> 4 elems each = 64 = 1 GS64 group
+    constexpr int GROUPS_H = H / 64;
+    constexpr int GROUPS_W = K / 64;
+    constexpr int GPS = GROUPS_H / 8;
+
+    threadgroup float npart[4];
+    threadgroup float ipart[4][4];
+
+    const size_t base = size_t(row) * size_t(K) + size_t(s) * size_t(H);
+    const device T* xp = x + base;
+    const device T* nwp = nw + size_t(s) * size_t(H);
+
+    float4 vals[GPS];
+    float ss = 0.0f;
+    float g_s = 0.0f;
+    const device T* bp = nullptr;
+    if constexpr (HAS_WRITE) {
+      g_s = float(gate[size_t(row) * HC + s]);
+      bp = branch + size_t(row) * size_t(H);
+    }
+
+    HCA8_UNROLL for (int gi = 0; gi < GPS; ++gi) {
+      const int g_local = hsg * GPS + gi;
+      const int k0 = g_local * 64 + hl * 4;
+      const vec<T, 4> xv = *(const device vec<T, 4>*)(xp + k0);
+      if constexpr (HAS_WRITE) {
+        const vec<T, 4> bv = *(const device vec<T, 4>*)(bp + k0);
+        vec<T, 4> yv;
+        HCA8_UNROLL for (int j = 0; j < 4; ++j) {
+          yv[j] = T(float(xv[j]) + float(T(float(bv[j]) * g_s)));
+        }
+        *(device vec<T, 4>*)(y_out + base + k0) = yv;
+        vals[gi] = float4(yv);
+      } else {
+        vals[gi] = float4(xv);
+      }
+      ss = fma(vals[gi].x, vals[gi].x, ss);
+      ss = fma(vals[gi].y, vals[gi].y, ss);
+      ss = fma(vals[gi].z, vals[gi].z, ss);
+      ss = fma(vals[gi].w, vals[gi].w, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) {
+      npart[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = npart[0] + npart[1] + npart[2] + npart[3];
+    const float inv_rms = metal::rsqrt(tot / float(H) + eps[0]);
+    if (sg == 0 && lane == 0) {
+      inv[size_t(row) * HC + s] = inv_rms;
+    }
+
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    device int8_t* qr = qa + base;
+    const device uint32_t* iw32 = reinterpret_cast<const device uint32_t*>(inj_w);
+    const int k_words = K / 4;
+
+    HCA8_UNROLL for (int gi = 0; gi < GPS; ++gi) {
+      const int g_local = hsg * GPS + gi;
+      const int g_global = int(s) * GROUPS_H + g_local;
+      const int k0 = g_local * 64 + hl * 4;
+      const vec<T, 4> wv = *(const device vec<T, 4>*)(nwp + k0);
+      vec<T, 4> xnt;
+      HCA8_UNROLL for (int j = 0; j < 4; ++j) {
+        xnt[j] = T(vals[gi][j] * inv_rms * (1.0f + float(wv[j])));
+      }
+      const float4 xn = float4(xnt);
+
+      const float4 ax = abs(xn);
+      float amax = max(max(ax.x, ax.y), max(ax.z, ax.w));
+      amax = max(amax, simd_shuffle_xor(amax, 1));
+      amax = max(amax, simd_shuffle_xor(amax, 2));
+      amax = max(amax, simd_shuffle_xor(amax, 4));
+      amax = max(amax, simd_shuffle_xor(amax, 8));
+      const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+      const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      const char4 q4 = char4(int4(clamp(rint(xn * inv_sc), -127.0f, 127.0f)));
+      *reinterpret_cast<device uint32_t*>(qr + k0) = as_type<uint32_t>(q4);
+      int qsum = int(q4.x) + int(q4.y) + int(q4.z) + int(q4.w);
+      qsum += simd_shuffle_xor(qsum, 1);
+      qsum += simd_shuffle_xor(qsum, 2);
+      qsum += simd_shuffle_xor(qsum, 4);
+      qsum += simd_shuffle_xor(qsum, 8);
+      if (hl == 0) {
+        const size_t at = size_t(g_global) * size_t(M) + size_t(row);
+        sa[at] = sc;
+        ra[at] = short(qsum);
+      }
+
+      if constexpr (HAS_INJ) {
+        const int w_off = g_global * 16 + hl;
+        HCA8_UNROLL for (int c = 0; c < 4; ++c) {
+          const uint32_t pk = iw32[size_t(c) * size_t(k_words) + w_off];
+          const uchar4 b4 = as_type<uchar4>(pk);
+          const float isc = float(inj_s[size_t(c) * GROUPS_W + g_global]);
+          const float ibi = float(inj_b[size_t(c) * GROUPS_W + g_global]);
+          const float4 wf = fma(float4(b4), isc, ibi);
+          inj_acc[c] = fma(
+              xn.x,
+              wf.x,
+              fma(xn.y, wf.y, fma(xn.z, wf.z, fma(xn.w, wf.w, inj_acc[c]))));
+        }
+      }
+    }
+    if constexpr (HAS_INJ) {
+      HCA8_UNROLL for (int c = 0; c < 4; ++c) {
+        const float v = simd_sum(inj_acc[c]);
+        if (lane == 0) {
+          ipart[sg][c] = v;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 0 && lane < 4) {
+        inj_part[(size_t(row) * HC + s) * HC + lane] =
+            ipart[0][lane] + ipart[1][lane] + ipart[2][lane] + ipart[3][lane];
+      }
+    }
+"""
+
+_A8_DOWN_SK_SRC = r"""
+    constexpr int kFragM = 16;
+    constexpr int kFragN = 32;
+    constexpr int kWords64 = 16;
+    constexpr uint32_t kCenter = 0x80808080u;
+    constexpr int BM = kFragN * WM;
+    constexpr int BN = 2 * kFragM * 2;  // 64 cols = 1 GS64 group
+
+    const int M = int(qa_shape[0]);
+    const int K = int(qa_shape[1]);
+    const int N = int(w_shape[0]);
+    const int groups = K / 64;
+
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int sg_m = sg % WM;
+    const int sg_n = sg / WM;
+    const int g_out = int(threadgroup_position_in_grid.x);
+    const int tok_base = int(threadgroup_position_in_grid.y) * BM + sg_m * kFragN;
+    const int sk_idx = int(threadgroup_position_in_grid.z);
+    const int n_base = g_out * BN + sg_n * (2 * kFragM);
+
+    const int g_per_sk = (groups + SK - 1) / SK;
+    const int g_start = sk_idx * g_per_sk;
+    const int g_end = min(groups, g_start + g_per_sk);
+
+    const ushort lane = ushort(thread_index_in_simdgroup);
+    const short2 coord = hca8_frag_coord(lane);
+    const int y = int(coord.y);
+    const int x = int(coord.x);
+    const int cx = x >> 2;
+
+    constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(
+        kFragM, kFragN, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
+        kFragM, kFragN, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_acc, metal::execution_simdgroup> op_acc;
+    mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
+
+    auto ct_a =
+        op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b =
+        op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    using ta_t = metal::remove_addrspace_t<decltype(ct_a)>;
+    using tb_t = metal::remove_addrspace_t<decltype(ct_b)>;
+
+    auto acc0 = op_acc.template get_destination_cooperative_tensor<ta_t, tb_t, int32_t>();
+    auto acc1 = op_acc.template get_destination_cooperative_tensor<ta_t, tb_t, int32_t>();
+
+    float Cf[2][16];
+    HCA8_UNROLL for (int i = 0; i < 2; ++i)
+      HCA8_UNROLL for (int e = 0; e < 16; ++e) Cf[i][e] = 0.0f;
+
+    const int n_lane = n_base + y;
+    const int w_row = groups * kWords64;
+    const device uint32_t* wbase = w + size_t(n_lane) * size_t(w_row);
+    const size_t w_s8 = size_t(8) * size_t(w_row);
+    const size_t w_s16 = size_t(16) * size_t(w_row);
+    const device T* srow = scales + size_t(n_lane) * size_t(groups);
+    const device T* brow = biases + size_t(n_lane) * size_t(groups);
+    const size_t m_s8 = size_t(8) * size_t(groups);
+    const size_t m_s16 = size_t(16) * size_t(groups);
+
+    if (tok_base < M) {
+      for (int g = g_start; g < g_end; ++g) {
+        const size_t w_off = size_t(g) * kWords64;
+        const size_t k_off = size_t(g) * 64 + size_t(cx) * 16;
+        uint4 wg[4];
+        HCA8_UNROLL for (int q = 0; q < 4; ++q) {
+          const device uint32_t* wr =
+              wbase + (q & 1) * w_s8 + (q >> 1) * w_s16 + w_off;
+          wg[q] = reinterpret_cast<const device uint4*>(wr)[cx];
+        }
+        HCA8_UNROLL for (int s = 0; s < 2; ++s) {
+          HCA8_UNROLL for (int q = 0; q < 4; ++q) {
+            const int base = (q >> 1) * 8 + (q & 1) * 4;
+            const int m = min(tok_base + y + (q & 1) * 8 + (q >> 1) * 16, M - 1);
+            const uint2 pair = *reinterpret_cast<const device uint2*>(
+                qa + size_t(m) * size_t(K) + k_off + size_t(s) * 8);
+            const char4 q0 = as_type<char4>(pair.x);
+            const char4 q1 = as_type<char4>(pair.y);
+            ct_b[base + 0] = q0.x;
+            ct_b[base + 1] = q0.y;
+            ct_b[base + 2] = q0.z;
+            ct_b[base + 3] = q0.w;
+            ct_b[16 + base + 0] = q1.x;
+            ct_b[16 + base + 1] = q1.y;
+            ct_b[16 + base + 2] = q1.z;
+            ct_b[16 + base + 3] = q1.w;
+          }
+          HCA8_UNROLL for (int i = 0; i < 2; ++i) {
+            HCA8_UNROLL for (int r = 0; r < 2; ++r) {
+              const char4 q0 = as_type<char4>(wg[i * 2 + r][s * 2 + 0] ^ kCenter);
+              const char4 q1 = as_type<char4>(wg[i * 2 + r][s * 2 + 1] ^ kCenter);
+              ct_a[r * 4 + 0] = q0.x;
+              ct_a[r * 4 + 1] = q0.y;
+              ct_a[r * 4 + 2] = q0.z;
+              ct_a[r * 4 + 3] = q0.w;
+              ct_a[8 + r * 4 + 0] = q1.x;
+              ct_a[8 + r * 4 + 1] = q1.y;
+              ct_a[8 + r * 4 + 2] = q1.z;
+              ct_a[8 + r * 4 + 3] = q1.w;
+            }
+            if (s == 0) {
+              if (i == 0) op_set.run(ct_a, ct_b, acc0);
+              else op_set.run(ct_a, ct_b, acc1);
+            } else {
+              if (i == 0) op_acc.run(ct_a, ct_b, acc0);
+              else op_acc.run(ct_a, ct_b, acc1);
+            }
+          }
+        }
+        const device short* rrow = ra + size_t(g) * size_t(M);
+        const device float* arow = sa + size_t(g) * size_t(M);
+        float r_g[2][4], r_c[2][4], s_g[2][4];
+        HCA8_UNROLL for (int h = 0; h < 2; ++h) {
+          const int t0 = tok_base + h * kFragM + x;
+          if constexpr (VEC_META != 0) {
+            const short4 rv =
+                *reinterpret_cast<const device short4*>(rrow + min(t0, M - 4));
+            const float4 sv =
+                *reinterpret_cast<const device float4*>(arow + min(t0, M - 4));
+            HCA8_UNROLL for (int c = 0; c < 4; ++c) {
+              r_g[h][c] = float(rv[c]);
+              r_c[h][c] = 128.0f * r_g[h][c];
+              s_g[h][c] = sv[c];
+            }
+          } else {
+            HCA8_UNROLL for (int c = 0; c < 4; ++c) {
+              const int tm = min(t0 + c, M - 1);
+              r_g[h][c] = float(rrow[tm]);
+              r_c[h][c] = 128.0f * r_g[h][c];
+              s_g[h][c] = arow[tm];
+            }
+          }
+        }
+        float swv[2][2], bwv[2][2];
+        HCA8_UNROLL for (int i = 0; i < 2; ++i)
+          HCA8_UNROLL for (int r = 0; r < 2; ++r) {
+            const size_t off = size_t(r) * m_s8 + size_t(i) * m_s16;
+            swv[i][r] = float(srow[off + g]);
+            bwv[i][r] = float(brow[off + g]);
+          }
+        HCA8_UNROLL for (int e = 0; e < 16; ++e) {
+          const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+          Cf[0][e] = metal::fma(
+              s_g[h][c],
+              metal::fma(swv[0][r], float(acc0[e]) + r_c[h][c], bwv[0][r] * r_g[h][c]),
+              Cf[0][e]);
+          Cf[1][e] = metal::fma(
+              s_g[h][c],
+              metal::fma(swv[1][r], float(acc1[e]) + r_c[h][c], bwv[1][r] * r_g[h][c]),
+              Cf[1][e]);
+        }
+      }
+    }
+
+    threadgroup float sm_p[WM][32][64];
+    if (tok_base < M) {
+      HCA8_UNROLL for (int i = 0; i < 2; ++i) {
+        HCA8_UNROLL for (int e = 0; e < 16; ++e) {
+          const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+          const int rl = h * kFragM + x + c;
+          const int cl = sg_n * 32 + i * kFragM + y + r * 8;
+          sm_p[sg_m][rl][cl] = Cf[i][e];
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int tl = int(thread_index_in_threadgroup);
+    const int row_in_tg = tl >> 1;
+    const int half_c = tl & 1;
+    const int mr = int(threadgroup_position_in_grid.y) * BM + row_in_tg;
+    if (mr < M) {
+      const int sm_r = row_in_tg & 31;
+      const int sm_m = row_in_tg >> 5;
+      const threadgroup float4* src =
+          reinterpret_cast<const threadgroup float4*>(&sm_p[sm_m][sm_r][half_c * 32]);
+      device float4* dst = reinterpret_cast<device float4*>(
+          part_out + ((size_t(sk_idx) * size_t(M) + size_t(mr)) * size_t(N)) +
+          size_t(g_out) * 64 + size_t(half_c) * 32);
+      HCA8_UNROLL for (int u = 0; u < 8; ++u) dst[u] = src[u];
+    }
+"""
+
+_A8_SK_REDUCE_SILU_SA_SRC = r"""
+    const int M = int(part_in_shape[1]);
+    const int mr = int(threadgroup_position_in_grid.y);
+    if (mr >= M) {
+      return;
+    }
+    const int tid = int(thread_index_in_threadgroup);
+    const int total_slots = 4 * (N / 64);
+    for (int idx = tid; idx < total_slots; idx += 32) {
+      const int g_out = idx >> 2;
+      const int gl = idx & 3;
+      const int c0 = g_out * 64 + gl * 16;
+      float4 v[4];
+      HCA8_UNROLL for (int u = 0; u < 4; ++u) v[u] = float4(0.0f);
+      HCA8_UNROLL for (int sk = 0; sk < SK; ++sk) {
+        const device float4* src = reinterpret_cast<const device float4*>(
+            part_in + (size_t(sk) * size_t(M) + size_t(mr)) * size_t(N) + size_t(c0));
+        HCA8_UNROLL for (int u = 0; u < 4; ++u) v[u] += src[u];
+      }
+      float amax = 0.0f;
+      HCA8_UNROLL for (int u = 0; u < 4; ++u) {
+        const float4 q = v[u] * (1.0f / float(HC));
+        v[u] = q / (1.0f + metal::fast::exp(-q));
+        const float4 a = abs(v[u]);
+        amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
+      }
+      amax = max(amax, simd_shuffle_xor(amax, 1));
+      amax = max(amax, simd_shuffle_xor(amax, 2));
+      const float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+      const float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      uint32_t pk[4];
+      int qsum = 0;
+      HCA8_UNROLL for (int u = 0; u < 4; ++u) {
+        const char4 q4 = char4(int4(clamp(rint(v[u] * inv_sc), -127.0f, 127.0f)));
+        pk[u] = as_type<uint32_t>(q4);
+        qsum += int(q4.x) + int(q4.y) + int(q4.z) + int(q4.w);
+      }
+      qsum += simd_shuffle_xor(qsum, 1);
+      qsum += simd_shuffle_xor(qsum, 2);
+      *reinterpret_cast<device uint4*>(qa_out + size_t(mr) * size_t(N) + size_t(c0)) =
+          uint4(pk[0], pk[1], pk[2], pk[3]);
+      if (gl == 0) {
+        const size_t at = size_t(g_out) * size_t(M) + size_t(mr);
+        sa_out[at] = sc;
+        ra_out[at] = short(qsum);
+      }
+    }
+"""
+
+_A8_UP_TAIL_SRC = r"""
+    constexpr int kFragM = 16;
+    constexpr int kFragN = 32;
+    constexpr int kWords64 = 16;
+    constexpr uint32_t kCenter = 0x80808080u;
+    constexpr int BM = kFragN * WM;
+
+    const int M = int(qa_shape[0]);
+    const int R = int(qa_shape[1]);
+    const int groups = R / 64;
+
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int sg_m = sg % WM;
+    const int sg_n = sg / WM;  // 0 -> streams 0,1; 1 -> streams 2,3
+    const int h_tile = int(threadgroup_position_in_grid.x);
+    const int h_base = h_tile * 16;
+    const int tg_row0 = int(threadgroup_position_in_grid.y) * BM;
+    const int tok_base = tg_row0 + sg_m * kFragN;
+
+    const ushort lane = ushort(thread_index_in_simdgroup);
+    const short2 coord = hca8_frag_coord(lane);
+    const int y = int(coord.y);
+    const int x = int(coord.x);
+    const int cx = x >> 2;
+
+    constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(
+        kFragM, kFragN, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
+        kFragM, kFragN, 32, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_acc, metal::execution_simdgroup> op_acc;
+    mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
+
+    auto ct_a =
+        op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b =
+        op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    using ta_t = metal::remove_addrspace_t<decltype(ct_a)>;
+    using tb_t = metal::remove_addrspace_t<decltype(ct_b)>;
+
+    auto acc0 = op_acc.template get_destination_cooperative_tensor<ta_t, tb_t, int32_t>();
+    auto acc1 = op_acc.template get_destination_cooperative_tensor<ta_t, tb_t, int32_t>();
+
+    float Cf[2][16];
+    HCA8_UNROLL for (int i = 0; i < 2; ++i)
+      HCA8_UNROLL for (int e = 0; e < 16; ++e) Cf[i][e] = 0.0f;
+
+    const int s0 = sg_n * 2;
+    const int s1 = s0 + 1;
+    const int w_row = groups * kWords64;
+    const device uint32_t* wb0 = w + size_t(s0 * H + h_base + y) * size_t(w_row);
+    const device uint32_t* wb1 = w + size_t(s1 * H + h_base + y) * size_t(w_row);
+    const size_t w_s8 = size_t(8) * size_t(w_row);
+    const device T* sc0 = scales + size_t(s0 * H + h_base + y) * size_t(groups);
+    const device T* sc1 = scales + size_t(s1 * H + h_base + y) * size_t(groups);
+    const device T* bi0 = biases + size_t(s0 * H + h_base + y) * size_t(groups);
+    const device T* bi1 = biases + size_t(s1 * H + h_base + y) * size_t(groups);
+    const size_t m_s8 = size_t(8) * size_t(groups);
+
+    if (tok_base < M) {
+      for (int g = 0; g < groups; ++g) {
+        const size_t w_off = size_t(g) * kWords64;
+        const size_t k_off = size_t(g) * 64 + size_t(cx) * 16;
+        uint4 wg[4];
+        wg[0] = reinterpret_cast<const device uint4*>(wb0 + w_off)[cx];
+        wg[1] = reinterpret_cast<const device uint4*>(wb0 + w_s8 + w_off)[cx];
+        wg[2] = reinterpret_cast<const device uint4*>(wb1 + w_off)[cx];
+        wg[3] = reinterpret_cast<const device uint4*>(wb1 + w_s8 + w_off)[cx];
+
+        HCA8_UNROLL for (int s = 0; s < 2; ++s) {
+          HCA8_UNROLL for (int q = 0; q < 4; ++q) {
+            const int base = (q >> 1) * 8 + (q & 1) * 4;
+            const int m = min(tok_base + y + (q & 1) * 8 + (q >> 1) * 16, M - 1);
+            const uint2 pair = *reinterpret_cast<const device uint2*>(
+                qa + size_t(m) * size_t(R) + k_off + size_t(s) * 8);
+            const char4 q0 = as_type<char4>(pair.x);
+            const char4 q1 = as_type<char4>(pair.y);
+            ct_b[base + 0] = q0.x;
+            ct_b[base + 1] = q0.y;
+            ct_b[base + 2] = q0.z;
+            ct_b[base + 3] = q0.w;
+            ct_b[16 + base + 0] = q1.x;
+            ct_b[16 + base + 1] = q1.y;
+            ct_b[16 + base + 2] = q1.z;
+            ct_b[16 + base + 3] = q1.w;
+          }
+          HCA8_UNROLL for (int i = 0; i < 2; ++i) {
+            HCA8_UNROLL for (int r = 0; r < 2; ++r) {
+              const char4 q0 = as_type<char4>(wg[i * 2 + r][s * 2 + 0] ^ kCenter);
+              const char4 q1 = as_type<char4>(wg[i * 2 + r][s * 2 + 1] ^ kCenter);
+              ct_a[r * 4 + 0] = q0.x;
+              ct_a[r * 4 + 1] = q0.y;
+              ct_a[r * 4 + 2] = q0.z;
+              ct_a[r * 4 + 3] = q0.w;
+              ct_a[8 + r * 4 + 0] = q1.x;
+              ct_a[8 + r * 4 + 1] = q1.y;
+              ct_a[8 + r * 4 + 2] = q1.z;
+              ct_a[8 + r * 4 + 3] = q1.w;
+            }
+            if (s == 0) {
+              if (i == 0) op_set.run(ct_a, ct_b, acc0);
+              else op_set.run(ct_a, ct_b, acc1);
+            } else {
+              if (i == 0) op_acc.run(ct_a, ct_b, acc0);
+              else op_acc.run(ct_a, ct_b, acc1);
+            }
+          }
+        }
+        const device short* rrow = ra + size_t(g) * size_t(M);
+        const device float* arow = sa + size_t(g) * size_t(M);
+        float r_g[2][4], r_c[2][4], s_g[2][4];
+        HCA8_UNROLL for (int h = 0; h < 2; ++h) {
+          const int t0 = tok_base + h * kFragM + x;
+          if constexpr (VEC_META != 0) {
+            const short4 rv =
+                *reinterpret_cast<const device short4*>(rrow + min(t0, M - 4));
+            const float4 sv =
+                *reinterpret_cast<const device float4*>(arow + min(t0, M - 4));
+            HCA8_UNROLL for (int c = 0; c < 4; ++c) {
+              r_g[h][c] = float(rv[c]);
+              r_c[h][c] = 128.0f * r_g[h][c];
+              s_g[h][c] = sv[c];
+            }
+          } else {
+            HCA8_UNROLL for (int c = 0; c < 4; ++c) {
+              const int tm = min(t0 + c, M - 1);
+              r_g[h][c] = float(rrow[tm]);
+              r_c[h][c] = 128.0f * r_g[h][c];
+              s_g[h][c] = arow[tm];
+            }
+          }
+        }
+        float swv[2][2], bwv[2][2];
+        swv[0][0] = float(sc0[g]);
+        bwv[0][0] = float(bi0[g]);
+        swv[0][1] = float(sc0[m_s8 + g]);
+        bwv[0][1] = float(bi0[m_s8 + g]);
+        swv[1][0] = float(sc1[g]);
+        bwv[1][0] = float(bi1[g]);
+        swv[1][1] = float(sc1[m_s8 + g]);
+        bwv[1][1] = float(bi1[m_s8 + g]);
+        HCA8_UNROLL for (int e = 0; e < 16; ++e) {
+          const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+          Cf[0][e] = metal::fma(
+              s_g[h][c],
+              metal::fma(swv[0][r], float(acc0[e]) + r_c[h][c], bwv[0][r] * r_g[h][c]),
+              Cf[0][e]);
+          Cf[1][e] = metal::fma(
+              s_g[h][c],
+              metal::fma(swv[1][r], float(acc1[e]) + r_c[h][c], bwv[1][r] * r_g[h][c]),
+              Cf[1][e]);
+        }
+      }
+    }
+
+    threadgroup half sm_gate[BM][4][16];
+    if (tok_base < M) {
+      HCA8_UNROLL for (int e = 0; e < 16; ++e) {
+        const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+        const int rl = sg_m * 32 + h * kFragM + x + c;
+        const int cl = y + r * 8;
+        sm_gate[rl][s0][cl] = half(1.0f / (1.0f + metal::fast::exp(-Cf[0][e])));
+        sm_gate[rl][s1][cl] = half(1.0f / (1.0f + metal::fast::exp(-Cf[1][e])));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int tl = int(thread_index_in_threadgroup);
+    const int rl = tl >> 1;
+    const int h_off = (tl & 1) * 8;
+    const int mr = tg_row0 + rl;
+    if (mr < M) {
+      const float4 inv4 = *reinterpret_cast<const device float4*>(inv + size_t(mr) * HC);
+      const device T* res_row =
+          residual + size_t(mr) * size_t(HC * H) + size_t(h_base + h_off);
+      float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      HCA8_UNROLL for (int s = 0; s < 4; ++s) {
+        const vec<T, 8> rv =
+            *reinterpret_cast<const device vec<T, 8>*>(res_row + size_t(s) * size_t(H));
+        const vec<T, 8> nwv = *reinterpret_cast<const device vec<T, 8>*>(
+            nw + size_t(s) * size_t(H) + size_t(h_base + h_off));
+        const vec<half, 8> gv =
+            *reinterpret_cast<const threadgroup vec<half, 8>*>(&sm_gate[rl][s][h_off]);
+        const float is = inv4[s];
+        HCA8_UNROLL for (int j = 0; j < 8; ++j) {
+          const float xn = float(T(float(rv[j]) * is * (1.0f + float(nwv[j]))));
+          acc[j] = fma(float(gv[j]), xn, acc[j]);
+        }
+      }
+      vec<T, 8> out8;
+      HCA8_UNROLL for (int j = 0; j < 8; ++j) {
+        out8[j] = T(acc[j] * (1.0f / float(HC)));
+      }
+      *reinterpret_cast<device vec<T, 8>*>(
+          mixed + size_t(mr) * size_t(H) + size_t(h_base + h_off)) = out8;
+    }
+
+    if constexpr (HAS_INJ) {
+      if (h_tile == 0 && tl < BM) {
+        const int mr_i = tg_row0 + tl;
+        if (mr_i < M) {
+          const size_t ip_base = size_t(mr_i) * 16;
+          HCA8_UNROLL for (int c = 0; c < 4; ++c) {
+            const float s_val = inj_part[ip_base + c] +
+                inj_part[ip_base + 4 + c] + inj_part[ip_base + 8 + c] +
+                inj_part[ip_base + 12 + c];
+            const T q = T(s_val * (1.0f / float(HC)));
+            inj[size_t(mr_i) * HC + c] = T(2.0f * float(hca8_sigmoid(q)));
+          }
+        }
+      }
+    }
+"""
+
+
+def a8_prefill_supported(module, rows: int, hc: int, hidden: int, dtype, inject) -> bool:
+    """Whether the Q8 A8 NAX hyper-connection prefill kernels cover ``module``."""
+    if rows < 256 or hc != 4 or hidden % 512 != 0:
+        return False
+    if dtype not in (mx.bfloat16, mx.float16):
+        return False
+    if module.hc_lowrank < 64 or module.hc_lowrank % 64 != 0:
+        return False
+    if module.hc_norm.weight.dtype != dtype:
+        return False
+    projs = [module.input_mix_weight_down, module.input_mix_weight_up]
+    if inject is not None:
+        projs.append(inject)
+    for proj in projs:
+        if (
+            getattr(proj, "bits", None) != 8
+            or getattr(proj, "group_size", None) != GROUP_SIZE
+            or getattr(proj, "mode", None) != "affine"
+            or "bias" in proj
+        ):
+            return False
+        if proj.scales.dtype != dtype or proj.biases.dtype != dtype:
+            return False
+    return True
+
+
+def prefill_a8(
+    module,
+    flat,
+    pending,
+    rows: int,
+    hc: int,
+    hidden: int,
+    dtype,
+    eps_arr,
+    inject,
+):
+    """Q8 INT8-activation NAX hyper-connection prefill (fused norm+StageA,
+    Split-K down+SiLU+StageA, coalesced up+tail+inject).
+
+    Returns ``(mixed, written_or_None, injection_or_None)``.
+    """
+    width = hc * hidden
+    lowrank = module.hc_lowrank
+    down, up = module.input_mix_weight_down, module.input_mix_weight_up
+    nw = module.hc_norm.weight
+    has_write = pending is not None
+    has_inj = inject is not None
+    branch = pending[0] if has_write else flat
+    gate = pending[1] if has_write else flat
+    inj_w = inject.weight if has_inj else down.weight
+    inj_s = inject.scales if has_inj else down.scales
+    inj_b = inject.biases if has_inj else down.biases
+
+    k_n = _kernel(
+        "omlx_qwen4_hc_a8_norm_inj_sa",
+        ["x", "branch", "gate", "nw", "eps", "inj_w", "inj_s", "inj_b"],
+        ["y_out", "inv", "qa", "sa", "ra", "inj_part"],
+        _A8_NORM_INJ_SA_SRC,
+        _A8_HC_HEADER,
+    )
+    y_out, inv, qa_in, sa_in, ra_in, inj_part = k_n(
+        inputs=[flat, branch, gate, nw, eps_arr, inj_w, inj_s, inj_b],
+        template=[
+            ("T", dtype),
+            ("K", width),
+            ("H", hidden),
+            ("HC", hc),
+            ("HAS_WRITE", 1 if has_write else 0),
+            ("HAS_INJ", 1 if has_inj else 0),
+        ],
+        grid=(128, hc, rows),
+        threadgroup=(128, 1, 1),
+        output_shapes=[
+            (rows, width) if has_write else (1,),
+            (rows, hc),
+            (rows, width),
+            (width // GROUP_SIZE, rows),
+            (width // GROUP_SIZE, rows),
+            (rows, hc, hc) if has_inj else (1,),
+        ],
+        output_dtypes=[dtype, mx.float32, mx.int8, mx.float32, mx.int16, mx.float32],
+    )
+    residual = y_out if has_write else flat
+    vec_meta = 1 if (rows >= 4 and (rows & 3) == 0) else 0
+    sk = 4
+    wm_d, wm_u = 1, 2
+    bm_d, bm_u = 32 * wm_d, 32 * wm_u
+
+    k_d = _kernel(
+        "omlx_qwen4_hc_a8_down_sk",
+        ["qa", "sa", "ra", "w", "scales", "biases"],
+        ["part_out"],
+        _A8_DOWN_SK_SRC,
+        _A8_HC_HEADER,
+    )
+    (part,) = k_d(
+        inputs=[qa_in, sa_in, ra_in, down.weight, down.scales, down.biases],
+        template=[
+            ("T", dtype),
+            ("WM", wm_d),
+            ("HC", hc),
+            ("SK", sk),
+            ("VEC_META", vec_meta),
+        ],
+        grid=((lowrank // 64) * 32, ((rows + bm_d - 1) // bm_d) * 2, sk * wm_d),
+        threadgroup=(32, 2, wm_d),
+        output_shapes=[(sk, rows, lowrank)],
+        output_dtypes=[mx.float32],
+    )
+
+    k_sk = _kernel(
+        "omlx_qwen4_hc_a8_sk_reduce_silu_sa",
+        ["part_in"],
+        ["qa_out", "sa_out", "ra_out"],
+        _A8_SK_REDUCE_SILU_SA_SRC,
+        _A8_HC_HEADER,
+    )
+    qa_act, sa_act, ra_act = k_sk(
+        inputs=[part],
+        template=[("N", lowrank), ("SK", sk), ("HC", hc)],
+        grid=(32, rows, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (rows, lowrank),
+            (lowrank // GROUP_SIZE, rows),
+            (lowrank // GROUP_SIZE, rows),
+        ],
+        output_dtypes=[mx.int8, mx.float32, mx.int16],
+    )
+
+    k_u = _kernel(
+        "omlx_qwen4_hc_a8_up_tail",
+        ["qa", "sa", "ra", "w", "scales", "biases", "residual", "inv", "nw", "inj_part"],
+        ["mixed", "inj"],
+        _A8_UP_TAIL_SRC,
+        _A8_HC_HEADER,
+    )
+    mixed, inj_out = k_u(
+        inputs=[
+            qa_act,
+            sa_act,
+            ra_act,
+            up.weight,
+            up.scales,
+            up.biases,
+            residual,
+            inv,
+            nw,
+            inj_part if has_inj else inv,
+        ],
+        template=[
+            ("T", dtype),
+            ("WM", wm_u),
+            ("H", hidden),
+            ("HC", hc),
+            ("HAS_INJ", 1 if has_inj else 0),
+            ("VEC_META", vec_meta),
+        ],
+        grid=((hidden // UP_COLS) * 32, ((rows + bm_u - 1) // bm_u) * 2, wm_u),
+        threadgroup=(32, 2, wm_u),
+        output_shapes=[(rows, hidden), (rows, hc) if has_inj else (1,)],
+        output_dtypes=[dtype, dtype],
+    )
+    return mixed, (y_out if has_write else None), (inj_out if has_inj else None)

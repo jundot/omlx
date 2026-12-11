@@ -452,10 +452,16 @@ def oq_a8_gdn_projections(
 
 _MLP_PATCHED = False
 _GDN_REGISTERED = False
+_GDN_NAX_PATCHED = False
 _MLP_TARGETS = (
     ("mlx_vlm.models.qwen3_5.language", "Qwen3_5MLP"),
     ("mlx_vlm.models.qwen3_5_moe.language", "Qwen3_5MLP"),
     ("mlx_lm.models.qwen3_5", "MLP"),
+)
+_GDN_NAX_TARGETS = (
+    ("mlx_vlm.models.qwen3_5.language", "Qwen3_5GatedDeltaNet"),
+    ("mlx_vlm.models.qwen3_5_moe.language", "Qwen3_5GatedDeltaNet"),
+    ("mlx_lm.models.qwen3_5", "GatedDeltaNet"),
 )
 
 
@@ -561,6 +567,46 @@ def _patch_mlp_class(module_name: str, class_name: str) -> bool:
     return True
 
 
+def _make_patched_gdn_nax(orig_call):
+    """Enable M5 NAX chunked WY GDN prefill only for A8-tagged models."""
+
+    def patched(self, inputs, *args, **kwargs):
+        config = getattr(self, _CONFIG_ATTR, None)
+        if (
+            config is None
+            or not isinstance(inputs, mx.array)
+            or inputs.ndim != 3
+            or inputs.shape[1] < config.min_tokens
+            or kwargs.get("n_confirmed")
+        ):
+            return orig_call(self, inputs, *args, **kwargs)
+        from omlx.custom_kernels.attention.gated_delta import gdn_nax_a8_scope
+
+        with gdn_nax_a8_scope(config.min_tokens):
+            return orig_call(self, inputs, *args, **kwargs)
+
+    return patched
+
+
+def _patch_gdn_nax_class(module_name: str, class_name: str) -> bool:
+    import importlib
+
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError:
+        return False
+    cls = getattr(module, class_name, None)
+    if cls is None:
+        return False
+    if getattr(cls, "_omlx_oq_a8_gdn_nax_patched", False):
+        return True
+    orig = cls.__call__
+    cls.__call__ = _make_patched_gdn_nax(orig)
+    cls._omlx_oq_a8_gdn_nax_patched = True
+    cls._omlx_oq_a8_gdn_nax_original_call = orig
+    return True
+
+
 def apply_qwen35_oq_a8_patch(
     model: Any = None,
     min_tokens: int | None = None,
@@ -570,7 +616,7 @@ def apply_qwen35_oq_a8_patch(
     Reloading with the setting off creates untagged modules, so existing
     wrappers fall through. Returns False when native kernels are unavailable.
     """
-    global _MLP_PATCHED, _GDN_REGISTERED
+    global _MLP_PATCHED, _GDN_REGISTERED, _GDN_NAX_PATCHED
 
     if not _kernels_available():
         logger.debug("oq_a8: kernels unavailable; patch skipped")
@@ -604,6 +650,12 @@ def apply_qwen35_oq_a8_patch(
             _GDN_REGISTERED = True
         except Exception:
             logger.debug("oq_a8: GDN backend not registered", exc_info=True)
+
+    if not _GDN_NAX_PATCHED:
+        gdn_nax = False
+        for module_name, class_name in _GDN_NAX_TARGETS:
+            gdn_nax |= _patch_gdn_nax_class(module_name, class_name)
+        _GDN_NAX_PATCHED = gdn_nax
 
     if _MLP_PATCHED or _GDN_REGISTERED:
         logger.info(
