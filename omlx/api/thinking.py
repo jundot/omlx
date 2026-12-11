@@ -537,6 +537,8 @@ class ThinkingBudgetProcessor:
             thinking. Counting then starts at ``think_start_token_id``.
     """
 
+    _MAX_WHITESPACE_WAIT_TOKENS: int = 8
+
     def __init__(
         self,
         think_end_token_ids: List[int],
@@ -563,12 +565,15 @@ class ThinkingBudgetProcessor:
         self._in_thinking: bool = start_in_thinking
         self._forcing: bool = False
         self._waiting_utf8: bool = False
+        self._waiting_visible: bool = False
+        self._whitespace_wait_tokens: int = 0
         self._force_idx: int = 0
         self._done: bool = False
         self._first_call: bool = True
         # Sliding window for multi-token end detection
         self._recent_tokens: List[int] = []
         self._last_token_utf8_complete: bool = True
+        self._last_token_ends_whitespace: bool = False
         self._pending_utf8: bytes = b""
 
     def __call__(self, tokens, logits):
@@ -593,32 +598,46 @@ class ThinkingBudgetProcessor:
         if self._forcing:
             return self._force_next_token(logits, mx)
 
-        if self._waiting_utf8:
+        if self._waiting_utf8 or self._waiting_visible:
             return logits
 
         # Resuming a dropped decode step repeats the same sampling position.
         if self._in_thinking and is_new_position:
             self._thinking_tokens += 1
             if self._thinking_tokens >= self._budget:
-                if self._last_token_utf8_complete:
+                if (
+                    self._last_token_utf8_complete
+                    and not self._last_token_ends_whitespace
+                ):
                     self._forcing = True
                     self._force_idx = 0
                     self._recent_tokens = []
                     return self._force_next_token(logits, mx)
-                self._waiting_utf8 = True
+                if not self._last_token_utf8_complete:
+                    self._waiting_utf8 = True
+                else:
+                    self._waiting_visible = True
+                    self._whitespace_wait_tokens = 0
                 self._recent_tokens = []
 
         return logits
 
     def _update_state(self, token_id: int) -> None:
         """Update thinking state based on the last generated token."""
-        self._last_token_utf8_complete = self._is_utf8_complete(token_id)
+        (
+            self._last_token_utf8_complete,
+            self._last_token_ends_whitespace,
+        ) = self._inspect_token_piece(token_id)
 
         if self._done:
             if self._think_start_id and token_id == self._think_start_id:
                 self._in_thinking = True
                 self._done = False
                 self._thinking_tokens = 0
+                self._waiting_utf8 = False
+                self._waiting_visible = False
+                self._whitespace_wait_tokens = 0
+                self._last_token_ends_whitespace = False
                 self._recent_tokens = []
             return
 
@@ -634,6 +653,9 @@ class ThinkingBudgetProcessor:
         if len(self._think_end_ids) == 1:
             if token_id == self._think_end_ids[0]:
                 self._in_thinking = False
+                self._waiting_utf8 = False
+                self._waiting_visible = False
+                self._whitespace_wait_tokens = 0
                 self._done = True
                 return
         else:
@@ -642,12 +664,37 @@ class ThinkingBudgetProcessor:
                 self._recent_tokens.pop(0)
             if self._recent_tokens == self._think_end_ids:
                 self._in_thinking = False
+                self._waiting_utf8 = False
+                self._waiting_visible = False
+                self._whitespace_wait_tokens = 0
                 self._done = True
                 return
 
         if self._waiting_utf8:
             if self._last_token_utf8_complete:
                 self._waiting_utf8 = False
+                if (
+                    self._last_token_ends_whitespace
+                    and self._whitespace_wait_tokens < self._MAX_WHITESPACE_WAIT_TOKENS
+                ):
+                    self._waiting_visible = True
+                else:
+                    self._forcing = True
+                    self._force_idx = 0
+                    self._recent_tokens = []
+            return
+
+        if self._waiting_visible:
+            self._whitespace_wait_tokens += 1
+            if not self._last_token_utf8_complete:
+                self._waiting_visible = False
+                self._waiting_utf8 = True
+                return
+            if (
+                not self._last_token_ends_whitespace
+                or self._whitespace_wait_tokens >= self._MAX_WHITESPACE_WAIT_TOKENS
+            ):
+                self._waiting_visible = False
                 self._forcing = True
                 self._force_idx = 0
                 self._recent_tokens = []
@@ -658,33 +705,41 @@ class ThinkingBudgetProcessor:
             self._in_thinking = True
             self._done = False
             self._thinking_tokens = 0
+            self._waiting_utf8 = False
+            self._waiting_visible = False
+            self._whitespace_wait_tokens = 0
+            self._last_token_ends_whitespace = False
             self._recent_tokens = []
 
-    def _is_utf8_complete(self, token_id: int) -> bool:
-        """Best-effort UTF-8 boundary check for accepted token bytes."""
+    @staticmethod
+    def _ends_with_whitespace(text: str) -> bool:
+        return bool(text) and (text[-1].isspace() or text.endswith("\u2581"))
+
+    def _inspect_token_piece(self, token_id: int) -> tuple[bool, bool]:
+        """Return ``(utf8_complete, ends_whitespace)`` for an accepted token."""
         if self._token_to_piece is None:
-            return True
+            return True, False
         try:
             piece = self._token_to_piece(token_id)
         except Exception:
-            return True
+            return True, False
         if piece is None:
-            return True
+            return True, False
         if isinstance(piece, str):
             self._pending_utf8 = b""
-            return True
+            return True, self._ends_with_whitespace(piece)
         self._pending_utf8 += piece
         try:
-            self._pending_utf8.decode("utf-8")
+            decoded = self._pending_utf8.decode("utf-8")
             self._pending_utf8 = b""
-            return True
+            return True, self._ends_with_whitespace(decoded)
         except UnicodeDecodeError as exc:
             if exc.reason == "unexpected end of data" or exc.end == len(
                 self._pending_utf8
             ):
-                return False
+                return False, False
             self._pending_utf8 = b""
-            return True
+            return True, False
 
     def _force_next_token(self, logits, mx):
         """Force the next token in the close-think + trailing sequence."""
@@ -708,11 +763,14 @@ class ThinkingBudgetProcessor:
         "_in_thinking",
         "_forcing",
         "_waiting_utf8",
+        "_waiting_visible",
+        "_whitespace_wait_tokens",
         "_force_idx",
         "_done",
         "_first_call",
         "_recent_tokens",
         "_last_token_utf8_complete",
+        "_last_token_ends_whitespace",
         "_pending_utf8",
         "_accepted_up_to",
     )
@@ -744,7 +802,7 @@ class ThinkingBudgetProcessor:
 
     def inert_for(self, positions: int) -> bool:
         """Whether the next ``positions`` calls leave every logit unchanged."""
-        if self._forcing or self._waiting_utf8:
+        if self._forcing or self._waiting_utf8 or self._waiting_visible:
             return False
         if self._done:
             # A re-entry into thinking restarts the count at zero.
