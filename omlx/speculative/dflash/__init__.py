@@ -164,6 +164,11 @@ def quantize_drafter(model: nn.Module, *, bits: int, group_size: int) -> int:
         return True
 
     nn.quantize(model, group_size=group_size, bits=bits, class_predicate=predicate)
+    # QuantizedLinear weights are lazy until evaluated; materialize them on the
+    # loader thread so the draft executor thread can copy them ("no Stream"
+    # error otherwise). Eval the whole parameter tree here.
+    import mlx.core as _mxq
+    _mxq.eval(model.parameters())
     return quantized
 
 
