@@ -832,9 +832,9 @@ class RowsQmv:
     ``unrolled_tile_ok`` that this GPU computes bit-exactly (checked once per
     tile shape), else the rolled tile."""
 
-    __slots__ = ("_kernel", "_weights", "_k", "_n", "_dtype", "_geometry", "_launch", "_bits", "_group_size", "_unrolled")
+    __slots__ = ("_kernel", "_weights", "_k", "_n", "_dtype", "_geometry", "_launch", "_bits", "_group_size", "_unrolled", "_pad_rows")
 
-    def __init__(self, weight, scales, biases, bits, group_size, dtype, geometry, unrolled=False):
+    def __init__(self, weight, scales, biases, bits, group_size, dtype, geometry, unrolled=False, pad_rows=()):
         self._kernel = _kernel(bits, group_size, True, False)
         self._weights = (weight, scales, biases)
         self._k = int(scales.shape[-1]) * group_size
@@ -845,10 +845,18 @@ class RowsQmv:
         self._bits = bits
         self._group_size = group_size
         self._unrolled = unrolled
+        self._pad_rows = pad_rows
 
     def __call__(self, x: mx.array) -> mx.array:
         """``x`` is ``[..., K]`` of the planned dtype, row-contiguous."""
         rows = x.size // self._k
+        pad = rows in self._pad_rows
+        if pad:
+            output_shape = (*x.shape[:-1], self._n)
+            # Only the rowwise matvec sees the extra row. Its caller still
+            # receives exactly the original sequence length.
+            x = mx.pad(x.reshape(rows, self._k), ((0, 1), (0, 0)))
+            rows += 1
         launch = self._launch.get(rows)
         if launch is None:
             rps, per_group = self._geometry(rows)
@@ -887,7 +895,7 @@ class RowsQmv:
                     kernel = unrolled
             launch = self._launch[rows] = (kernel, template, grid)
         kernel, template, grid = launch
-        return kernel(
+        result = kernel(
             inputs=[x, *self._weights],
             template=template,
             grid=grid,
@@ -895,14 +903,15 @@ class RowsQmv:
             output_shapes=[(*x.shape[:-1], self._n)],
             output_dtypes=[self._dtype],
         )[0]
+        return result[:-1].reshape(output_shape) if pad else result
 
 
-def rows_qmv(weight, scales, biases, bits, group_size, mode, dtype, geometry, unrolled=False):
+def rows_qmv(weight, scales, biases, bits, group_size, mode, dtype, geometry, unrolled=False, pad_rows=()):
     """A ``RowsQmv`` on a ``_qmv_fast_layout`` (checked at one column per
     simdgroup; ``__call__`` checks the tile ``geometry`` picks), else None."""
     if not _qmv_fast_layout(weight, scales, biases, bits, group_size, mode, dtype, 1):
         return None
-    return RowsQmv(weight, scales, biases, bits, group_size, dtype, geometry, unrolled)
+    return RowsQmv(weight, scales, biases, bits, group_size, dtype, geometry, unrolled, pad_rows)
 
 
 __all__ = [
