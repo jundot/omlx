@@ -1227,6 +1227,20 @@ class TestApplyOcrPrompt:
         ]
         assert text_parts[0]["text"] == "Text Recognition:"
 
+    def test_paddleocr_vl_default_prompt_and_ocr_membership(self):
+        """paddleocr_vl gets default OCR: prompt when text is omitted and preserves user text."""
+        from omlx.engine.vlm import OCR_MODEL_GENERATION_DEFAULTS
+
+        engine = _make_loaded_engine(model_type="paddleocr_vl")
+        assert engine.is_ocr_model is True
+        assert "paddleocr_vl" in OCR_MODEL_GENERATION_DEFAULTS
+
+        injected = engine._apply_ocr_prompt(self._make_image_messages(""))
+        assert injected[0]["content"][0] == {"type": "text", "text": "OCR:"}
+
+        custom = self._make_image_messages("Table Recognition:")
+        assert engine._apply_ocr_prompt(custom) == custom
+
     @pytest.mark.parametrize(
         "sparse, expected",
         [
