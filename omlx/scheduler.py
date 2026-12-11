@@ -146,7 +146,7 @@ from .utils.sampling import (
 )
 from .utils.sampling import make_sampler as omlx_make_sampler
 from .utils.sampling import make_shared_sampler as omlx_make_shared_sampler
-from .utils.tokenizer import create_streaming_detokenizer
+from .utils.tokenizer import byte_level_piece_to_bytes, create_streaming_detokenizer
 
 
 def _token_bytes(detokenizer: Any, tokenizer: Any, token_id: int) -> bytes:
@@ -9208,7 +9208,10 @@ class Scheduler:
             except (KeyError, TypeError, ValueError):
                 pass
 
-        return None
+        # mlx-lm's wrapper and HF fast tokenizers expose no byte_decoder, so
+        # a byte-level BPE piece would stay "Ċ"/"Ġ" and never read as
+        # whitespace or an incomplete UTF-8 sequence (#6282).
+        return byte_level_piece_to_bytes(self.tokenizer, token)
 
     def _resolve_output_parser_thinking_trailing_ids(self) -> list[int] | None:
         """Resolve parser-provided tokens that should follow a forced close."""

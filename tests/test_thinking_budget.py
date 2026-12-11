@@ -35,6 +35,26 @@ def _make_tokens(*token_ids: int):
     return mx.array(list(token_ids))
 
 
+def _byte_level_bpe_tokenizer(*, wrap: bool):
+    """A tiny Qwen-style byte-level BPE tokenizer with no ``byte_decoder``."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    pieces = ["Step", "ĠStep", "Ċ", "ĠĠĠĠ", "**Ċ", "â", "</think>"]
+    ids = {piece: index for index, piece in enumerate(pieces)}
+    backend = Tokenizer(models.BPE(vocab=dict(ids), merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<｜end｜>"]})
+    ids["<｜end｜>"] = tokenizer.convert_tokens_to_ids("<｜end｜>")
+    if wrap:
+        from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
+
+        tokenizer = TokenizerWrapper(tokenizer, BPEStreamingDetokenizer)
+    return tokenizer, ids
+
+
 # ---------------------------------------------------------------------------
 # ThinkingBudgetProcessor unit tests
 # ---------------------------------------------------------------------------
@@ -596,6 +616,48 @@ class TestParserBackedThinkingBudgetWiring:
     def test_token_piece_to_bytes_handles_sentencepiece_byte_fallback(self):
         scheduler = self._make_scheduler(None, {})
         assert scheduler._token_piece_to_bytes("<0xE2><0x82><0xAC>") == "€".encode()
+
+    @pytest.mark.parametrize("wrap", [False, True], ids=["hf_fast", "mlx_lm_wrapper"])
+    def test_byte_level_bpe_pieces_read_as_whitespace_and_partial_utf8(self, wrap):
+        """Qwen-style byte-level pieces ("Ċ", "ĠĠĠĠ") reach the budget
+        processor as raw bytes, so the whitespace wait fires (#6282)."""
+        tokenizer, ids = _byte_level_bpe_tokenizer(wrap=wrap)
+        assert getattr(tokenizer, "byte_decoder", None) is None
+        scheduler = self._make_scheduler(None, {})
+        scheduler.tokenizer = tokenizer
+        scheduler._thinking_budget_token_to_piece = (
+            Scheduler._thinking_budget_token_to_piece.__get__(scheduler, Scheduler)
+        )
+        to_piece = scheduler._thinking_budget_token_to_piece
+
+        assert to_piece(ids["Ċ"]) == b"\n"
+        assert to_piece(ids["ĠĠĠĠ"]) == b"    "
+        assert to_piece(ids["**Ċ"]) == b"**\n"
+        assert to_piece(ids["ĠStep"]) == b" Step"
+        assert to_piece(ids["â"]) == b"\xe2"
+        # An added special token outside the byte table keeps its text.
+        assert to_piece(ids["<｜end｜>"]) == "<｜end｜>"
+
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[ids["</think>"]],
+            budget=2,
+            token_to_piece=to_piece,
+        )
+        proc(_make_tokens(ids["Step"]), _make_logits(vocab_size=len(ids)))
+        proc(_make_tokens(ids["Step"], ids["**Ċ"]), _make_logits(vocab_size=len(ids)))
+        assert proc._waiting_visible
+        assert not proc._forcing
+        proc(
+            _make_tokens(ids["Step"], ids["**Ċ"], ids["ĠĠĠĠ"]),
+            _make_logits(vocab_size=len(ids)),
+        )
+        assert proc._waiting_visible
+        logits = proc(
+            _make_tokens(ids["Step"], ids["**Ċ"], ids["ĠĠĠĠ"], ids["Step"]),
+            _make_logits(vocab_size=len(ids)),
+        )
+        assert proc._forcing
+        assert logits[0, ids["</think>"]].item() == 0.0
 
     def test_parser_start_marker_reopens_budget_without_tokenizer_start_id(self):
         factory = OutputParserFactory(

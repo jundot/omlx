@@ -613,11 +613,9 @@ class ThinkingBudgetProcessor:
                     self._force_idx = 0
                     self._recent_tokens = []
                     return self._force_next_token(logits, mx)
-                if not self._last_token_utf8_complete:
-                    self._waiting_utf8 = True
-                else:
-                    self._waiting_visible = True
-                    self._whitespace_wait_tokens = 0
+                self._waiting_utf8 = not self._last_token_utf8_complete
+                self._waiting_visible = not self._waiting_utf8
+                self._whitespace_wait_tokens = 0
                 self._recent_tokens = []
 
         return logits
@@ -634,9 +632,6 @@ class ThinkingBudgetProcessor:
                 self._in_thinking = True
                 self._done = False
                 self._thinking_tokens = 0
-                self._waiting_utf8 = False
-                self._waiting_visible = False
-                self._whitespace_wait_tokens = 0
                 self._last_token_ends_whitespace = False
                 self._recent_tokens = []
             return
@@ -655,7 +650,6 @@ class ThinkingBudgetProcessor:
                 self._in_thinking = False
                 self._waiting_utf8 = False
                 self._waiting_visible = False
-                self._whitespace_wait_tokens = 0
                 self._done = True
                 return
         else:
@@ -666,7 +660,6 @@ class ThinkingBudgetProcessor:
                 self._in_thinking = False
                 self._waiting_utf8 = False
                 self._waiting_visible = False
-                self._whitespace_wait_tokens = 0
                 self._done = True
                 return
 
@@ -705,9 +698,6 @@ class ThinkingBudgetProcessor:
             self._in_thinking = True
             self._done = False
             self._thinking_tokens = 0
-            self._waiting_utf8 = False
-            self._waiting_visible = False
-            self._whitespace_wait_tokens = 0
             self._last_token_ends_whitespace = False
             self._recent_tokens = []
 
