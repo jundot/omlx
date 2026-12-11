@@ -1068,9 +1068,12 @@ def cluster_command(args) -> int:
     action = getattr(args, "cluster_action", None)
     if action == "status":
         from .cluster.probe import collect_cluster_status, format_cluster_status
+        from .settings import resolve_default_base_path
 
         try:
-            status = collect_cluster_status(route_to=args.route_to)
+            status = collect_cluster_status(
+                base_path=resolve_default_base_path(), route_to=args.route_to
+            )
         except ValueError as exc:
             print(f"Cluster status error: {exc}", file=sys.stderr)
             return 2
