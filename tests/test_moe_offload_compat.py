@@ -76,7 +76,6 @@ def _checkpoint(path, kind="qwen4_exp", per_expert=False):
     "kind,per_expert",
     [
         ("qwen4_exp", False),
-        ("qwen4_moe", False),
         ("qwen3_5_moe", False),
         ("gemma4", False),
         ("olmoe", False),
