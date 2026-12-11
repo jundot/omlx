@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 TAIL = "_omlx_tail"  # list[int] per live row
 MARK = "_omlx_tail_ok"
 REALIGN_ALL = "_omlx_realign_all"
+UNBOUNDED_TAIL = "_omlx_unbounded_tail"
 _PENDING = "_omlx_pending_tail"
 # Realign once a tail exceeds this, so the realignment shift stays within the
 # native in-place roll (16 columns) after one more verify block.
@@ -151,7 +152,10 @@ def _wrap_class(cls) -> None:
         self._right_padding = None
         prior = self.__dict__.get(TAIL) or [0] * len(pending)
         self.__dict__[TAIL] = [a + b for a, b in zip(prior, pending)]
-        if max(self.__dict__[TAIL]) > _MAX_TAIL:
+        if (
+            max(self.__dict__[TAIL]) > _MAX_TAIL
+            and not self.__dict__.get(UNBOUNDED_TAIL)
+        ):
             realign(self)
 
     def update_and_fetch(self, keys, values):
