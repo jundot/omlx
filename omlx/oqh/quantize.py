@@ -66,6 +66,7 @@ def stored_basis(w: mx.array, ineg: np.ndarray, oneg: np.ndarray) -> mx.array:
 
 
 def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    h = h.astype(np.float64)
     d = np.diagonal(h).copy()
     dead = d <= 0
     if dead.all():
@@ -77,7 +78,7 @@ def _factor(h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         h[np.diag_indices_from(h)] += _DAMP * d[~dead].mean()
         h[dead, dead] = 1.0
     upper = np.linalg.cholesky(h[::-1, ::-1])[::-1, ::-1]
-    return np.linalg.inv(upper), dead
+    return np.linalg.inv(upper).astype(np.float32), dead
 
 
 def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.ndarray]:
@@ -90,9 +91,9 @@ def factor(grams: mx.array, ineg: np.ndarray) -> tuple[mx.array, mx.array, np.nd
     k = grams.shape[-1]
     g = _rotate(grams.astype(mx.float32), ineg, rot_in_for(k))
     g = _rotate(mx.swapaxes(g, -1, -2), ineg, rot_in_for(k))
-    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5).astype(np.float64)
+    g = np.array((g + mx.swapaxes(g, -1, -2)) * 0.5)
     parts = list(_POOL.map(_factor, list(g)))
-    u = np.stack([p[0] for p in parts]).astype(np.float32)
+    u = np.stack([p[0] for p in parts])
     dead = np.stack([p[1] for p in parts])
     nb = k // 16
     blocks = u.reshape(len(u), nb, 16, nb, 16)[:, np.arange(nb), :, np.arange(nb), :]
