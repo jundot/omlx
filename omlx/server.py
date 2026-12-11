@@ -4504,7 +4504,8 @@ async def create_systemone(
 
     TypeSafe System One compatible endpoint. Every answer carries a
     probability for each option of a ``noul`` (yes/no), ``choice`` or
-    ``score`` question.
+    ``score`` question. With d1, a ``text`` question returns an extracted
+    span and a probability that the value was found.
 
     Example request:
     ```json
@@ -4529,9 +4530,12 @@ async def create_systemone(
     # request errors keep their real status codes.
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease()
+    reads_text = any(question.type == "text" for question in request.questions.values())
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if reads_text and engine.kind != "d1":
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 plan = await engine.encode(
                     request.model_dump(), truncate=request.truncate
@@ -4552,6 +4556,8 @@ async def create_systemone(
                 )
 
         else:
+            if reads_text:
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 decision_request = decisions_request(request)
             except DecisionsRequestError as e:
