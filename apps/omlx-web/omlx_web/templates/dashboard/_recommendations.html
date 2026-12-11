@@ -178,7 +178,15 @@
                                    x-text="window.t('models.recommend.table_on_ssd').replace('{size}', recGB(item.table_bytes))"></p>
                             </div>
                             <div class="flex items-center justify-between gap-2 pt-3 border-t border-neutral-100 mt-auto">
-                                <span class="text-xs text-neutral-500" x-text="window.t('models.recommend.download_size').replace('{size}', recGB(item.download_bytes))"></span>
+                                <div class="flex flex-col items-start gap-1.5">
+                                    <span class="text-xs text-neutral-500" x-text="window.t('models.recommend.download_size').replace('{size}', recGB(item.download_bytes))"></span>
+                                    <a x-show="recState(item.repo_id) === 'downloaded'" x-cloak
+                                       :href="'https://huggingface.co/' + item.repo_id" target="_blank" rel="noopener noreferrer"
+                                       class="text-xs text-neutral-700 underline hover:text-neutral-900 flex items-center gap-1.5 transition-colors">
+                                        <i data-lucide="external-link" class="w-3.5 h-3.5 shrink-0"></i>
+                                        {{ t('models.detail.view_on_hf') }}
+                                    </a>
+                                </div>
                                 {{ download_action('item', False) }}
                             </div>
                         </div>
