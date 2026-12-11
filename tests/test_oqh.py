@@ -2,7 +2,9 @@ import gc
 import hashlib
 import json
 import shutil
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -1771,7 +1773,10 @@ def test_trellis_rounding_gives_dead_inputs_near_zero_weights(code):
 
 
 @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
-def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
+@pytest.mark.parametrize("helper_search", [False, True], ids=["metal", "helpers"])
+def test_oqh_build_writes_trellis_tensors_that_load(
+    tmp_path, monkeypatch, moe, helper_search
+):
     config = {
         "model_type": "qwen3_5_moe" if moe else "qwen3_5",
         "hidden_size": 512,
@@ -1809,6 +1814,9 @@ def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
     tokens = mx.array([[(7 * i + 3 + 5 * r) % 64 for i in range(48)] for r in range(4)])
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
     monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    if helper_search:
+        search = Mock(wraps=quantize.search_tiles, warnings=[])
+        monkeypatch.setattr(oq.remote_search, "helper_search", lambda _: nullcontext(search))
     batches = []
     ranges = []
     factor = quantize.factor
