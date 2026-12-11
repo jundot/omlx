@@ -99,7 +99,7 @@ def _patch_vlm_outer_model_load_weights() -> None:
     if getattr(cls, "_omlx_mtp_norm_repair_patched", False):
         return
 
-    original_load_weights = cls.load_weights
+    own_load_weights = cls.__dict__.get("load_weights")
 
     def load_weights(self, weights, strict=True):
         from ..mlx_lm_mtp.norm_repair import repair_legacy_head_norms
@@ -109,7 +109,12 @@ def _patch_vlm_outer_model_load_weights() -> None:
             weights, _ = repair_legacy_head_norms(weights)
         except Exception:
             logger.warning("MTP head-norm repair failed", exc_info=True)
-        return original_load_weights(self, weights, strict=strict)
+        if own_load_weights is not None:
+            return own_load_weights(self, weights, strict=strict)
+        # Resolve inherited load_weights dynamically so process-wide
+        # nn.Module.load_weights hooks installed later (e.g. oQh, bonsai_t5,
+        # or VLM load-time remappers) are not bypassed (#6332).
+        return super(cls, self).load_weights(weights, strict=strict)
 
     cls.load_weights = load_weights
     cls._omlx_mtp_norm_repair_patched = True

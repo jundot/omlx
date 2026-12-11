@@ -983,6 +983,40 @@ def test_qwen35_moe_mtp_head_uses_mtp_expert_counts():
         assert (args.num_experts, args.num_experts_per_tok) == (2, 1)
 
 
+def test_mtp_load_weights_wrappers_dispatch_to_later_module_hooks(monkeypatch):
+    """MTP load_weights wrappers must resolve nn.Module.load_weights dynamically
+    so hooks installed later (e.g. oQh) are not bypassed (#6332)."""
+    import mlx.nn as nn
+    from mlx_lm.models import qwen3_5 as lm_q35
+    from mlx_vlm.models import qwen3_5 as vlm_q35
+    from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
+
+    from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+    from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
+
+    apply_mlx_lm_mtp_patch()
+    apply_mlx_vlm_mtp_runtime_patch("qwen3_5_moe")
+
+    seen: list[tuple[type, bool]] = []
+
+    def spy_load_weights(self, weights, strict=True):
+        seen.append((type(self), strict))
+        return self
+
+    monkeypatch.setattr(nn.Module, "load_weights", spy_load_weights)
+
+    for model_cls in (lm_q35.Model, vlm_q35.Model, vlm_q35_moe.Model):
+        instance = model_cls.__new__(model_cls)
+        nn.Module.__init__(instance)
+        assert instance.load_weights([], strict=False) is instance
+
+    assert seen == [
+        (lm_q35.Model, False),
+        (vlm_q35.Model, False),
+        (vlm_q35_moe.Model, False),
+    ]
+
+
 def test_moe_vlm_sanitize_stacks_per_expert_mtp_quantized(monkeypatch):
     """A per-expert *quantized* MTP head also carries .scales/.biases.
     The model-level VLM sanitize path must keep parity with the runtime
