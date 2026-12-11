@@ -1809,6 +1809,31 @@ def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
     tokens = mx.array([[(7 * i + 3 + 5 * r) % 64 for i in range(48)] for r in range(4)])
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
     monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    batches = []
+    ranges = []
+    factor = quantize.factor
+    switch_gram = oq._OQGramCollector.switch_gram
+    emit = writer.OqhWriter._emit
+
+    def record_factor(grams, signs):
+        batches.append(grams.shape[0])
+        return factor(grams, signs)
+
+    def record_gram(self, name, first, stop):
+        base, role = targets.expert_projection(name)
+        projection = "down_proj" if role == "down" else "gate_up_proj"
+        ranges.append(("capture", f"{base}.{projection}", first))
+        return switch_gram(self, name, first, stop)
+
+    def record_emit(self, path, code, experts, shared_isign, total, first, tensors):
+        if experts:
+            ranges.append(("finish", path, first))
+        return emit(self, path, code, experts, shared_isign, total, first, tensors)
+
+    monkeypatch.setattr(oq, "_OQE_REFINE_EXPERT_BYTES", 1)
+    monkeypatch.setattr(quantize, "factor", record_factor)
+    monkeypatch.setattr(oq._OQGramCollector, "switch_gram", record_gram)
+    monkeypatch.setattr(writer.OqhWriter, "_emit", record_emit)
     oq.quantize_oq_streaming(
         str(src),
         str(out),
@@ -1818,6 +1843,11 @@ def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
         imatrix_seq_length=48,
         sensitivity_map_override={0: 1.0, 1: 2.0},
     )
+    assert set(batches) == {1}
+    assert bool(ranges) == moe
+    for begin, end in zip(ranges[::2], ranges[1::2], strict=True):
+        assert begin == ("capture", *end[1:])
+        assert end[0] == "finish"
     built = json.loads((out / "config.json").read_text())
     assert built[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
     install_load_hook()
