@@ -493,6 +493,10 @@ class ExpertCache:
         self.discarded: dict[int, list] = {}
         self.prefetch_issued = self.prefetch_used = self.prefetch_evicted_unused = 0
         self.prefetch_cancelled = 0
+        # The last call's routes, over all its rows: a decode shrink keeps
+        # them, since the next step's routes overlap them most. Kept as the
+        # device array, since a warm cache never reads its routes back.
+        self.last_routes: mx.array | None = None
         self._allocate(self.full_capacity)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
 
@@ -513,7 +517,7 @@ class ExpertCache:
         self.warm = False
 
     def _resize(self, capacity: int) -> None:
-        """Change the slot count, keeping the hottest resident experts that fit.
+        """Resize, keeping the last call's routes first, then the hottest experts.
 
         Kept experts move to the first slots in slot order, so growing a full
         cache keeps every expert in its slot. A failed eval leaves the old state.
@@ -522,6 +526,9 @@ class ExpertCache:
         slots = np.flatnonzero(self.slot_expert >= 0)
         if len(slots) > capacity:
             counts = self.score[self.slot_expert[slots]]
+            if self.last_routes is not None:
+                routed = np.array(self.last_routes).reshape(-1)
+                counts[np.isin(self.slot_expert[slots], routed)] = np.inf
             slots = np.sort(slots[np.argsort(-counts, kind="stable")[:capacity]])
         experts = self.slot_expert[slots]
         n = len(slots)
@@ -1321,6 +1328,7 @@ class OffloadSwitchGLU(nn.Module):
         # one readback to decide, and go expert-major only when the distinct
         # working set genuinely exceeds capacity.
         c = self.cache
+        c.last_routes = indices
         flat_i = indices.reshape(-1, indices.shape[-1])
         n_tok, k = flat_i.shape
         if k > c.capacity:
@@ -1843,6 +1851,11 @@ def moe_offload_caches(model) -> list:
 # slots above its floor whose bytes cover the shortfall.
 _RELEASE_STEPS = (0.25, 0.5, 0.75, 1.0)
 
+# Slots per cache a fit moves at least: every resize copies each layer's
+# slots, so the caches move in steps of about 1 GB (48 layers of 5.2 MB
+# experts) rather than following every token's KV growth.
+_FIT_STEP = 4
+
 
 def release_moe_offload_slots(caches, need_bytes=None, reclaim=None) -> int:
     """Shrink the caches for a prefill; return the bytes given up.
@@ -1859,7 +1872,7 @@ def release_moe_offload_slots(caches, need_bytes=None, reclaim=None) -> int:
     else:
         for step in _RELEASE_STEPS:
             targets = [
-                c.full_capacity - math.ceil(step * (c.full_capacity - c.floor))
+                c.capacity - math.ceil(step * (c.capacity - c.floor))
                 for c in caches
             ]
             covered = sum(
@@ -1906,6 +1919,40 @@ def restore_moe_offload_slots(caches, reclaim=None, budget=None) -> None:
     for c in short:
         target = None if per_cache is None else c.capacity + per_cache
         if c.restore_slots(target) and reclaim is not None:
+            reclaim()
+
+
+def fit_moe_offload_slots(caches, budget: int, reclaim=None) -> None:
+    """Resize every cache by the same slot count toward ``budget`` bytes of room.
+
+    For the decode steps of a model whose slots fill the memory left beside
+    the KV cache: ``budget`` is the memory limit minus the usage after the
+    last step, MLX's buffer pool included, so the pool holding that step's
+    transients stays reserved. A negative budget shrinks every cache by at
+    least :data:`_FIT_STEP` slots, keeping each layer's last routes; room for
+    :data:`_FIT_STEP` slots or more grows them, keeping room for the largest
+    layer's new slots, which coexist with its old ones during the copy. Each
+    cache stays within its floor and its expert count. ``reclaim`` runs after
+    each cache that changed, so its old slots go back before the next copy.
+    """
+    caches = [c for c in caches if hasattr(c, "last_routes")]
+    if not caches:
+        return
+    per_slot = sum(c.expert_bytes for c in caches)
+    if budget < 0:
+        step = -max(_FIT_STEP, math.ceil(-budget / per_slot))
+    else:
+        widest = max(c.expert_bytes for c in caches)
+        copy = max(c.capacity for c in caches) * widest
+        step = (budget - copy) // (per_slot + widest)
+        if step < _FIT_STEP:
+            return
+    for c in caches:
+        target = min(c.n_experts, max(c.floor, c.capacity + step))
+        if target == c.capacity:
+            continue
+        c._resize(target)
+        if reclaim is not None:
             reclaim()
 
 
@@ -1958,6 +2005,7 @@ __all__ = [
     "CheckpointExpertStore",
     "OffloadSwitchGLU",
     "apply_moe_expert_offload",
+    "fit_moe_offload_slots",
     "materialize_offload_state",
     "moe_offload_caches",
     "moe_offload_stats",

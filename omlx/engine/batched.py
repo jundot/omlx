@@ -390,10 +390,11 @@ class BatchedEngine(BaseEngine):
         # resident slot tensors (#1304).
         moe_offload_wrapped = 0
         offload_stats = offload_release = offload_restore = None
-        offload_releasable = None
+        offload_releasable = offload_fill = None
         if getattr(self._model_settings, "moe_expert_offload_enabled", False):
             from ..patches.moe_expert_offload import (
                 apply_moe_expert_offload,
+                fit_moe_offload_slots,
                 materialize_offload_state,
                 moe_offload_caches,
                 moe_offload_stats,
@@ -444,6 +445,10 @@ class BatchedEngine(BaseEngine):
                 offload_releasable = functools.partial(
                     releasable_moe_offload_bytes, caches
                 )
+                if getattr(
+                    self._model_settings, "moe_expert_offload_fill_memory", False
+                ):
+                    offload_fill = functools.partial(fit_moe_offload_slots, caches)
 
         # Materialize lazy buffers on the loader thread so per-engine
         # inference threads can read them (#1304).
@@ -796,6 +801,7 @@ class BatchedEngine(BaseEngine):
         scheduler.moe_offload_stats = offload_stats
         scheduler.moe_offload_release = offload_release
         scheduler.moe_offload_restore = offload_restore
+        scheduler.moe_offload_fill = offload_fill
         scheduler.moe_offload_releasable = offload_releasable
         if ane_prefill_sequence_length:
             from ..patches.qwen35_ane_prefill import (

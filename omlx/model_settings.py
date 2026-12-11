@@ -445,6 +445,9 @@ class ModelSettings:
             models larger than memory; costs decode speed). Requires reload.
         moe_expert_offload_resident_fraction: Fraction of each layer's experts
             kept resident (0 < f <= 1, default 0.25).
+        moe_expert_offload_fill_memory: Let the resident slots grow past the
+            resident fraction into the memory the KV cache leaves, up to every
+            expert, and shrink as the KV cache grows during decode.
         moe_expert_offload_mirrors: Directories holding byte-identical copies
             of the checkpoint on other disks. Expert reads are spread over the
             model directory and these copies. Requires reload.
@@ -606,6 +609,7 @@ class ModelSettings:
     # MoE expert offload (stream non-resident experts from the checkpoint)
     moe_expert_offload_enabled: bool = False
     moe_expert_offload_resident_fraction: float = 0.25  # 0 < fraction <= 1
+    moe_expert_offload_fill_memory: bool = False
     moe_expert_offload_mirrors: Optional[list[str]] = None
 
     # SpecPrefill (experimental: attention-based sparse prefill for MoE models)

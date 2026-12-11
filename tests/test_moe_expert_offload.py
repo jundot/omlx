@@ -41,6 +41,7 @@ if HAS_MLX:
         _shutdown_io_pool,
         apply_moe_expert_offload,
         estimate_offload_admission_bytes,
+        fit_moe_offload_slots,
         moe_offload_caches,
         moe_offload_stats,
         releasable_moe_offload_bytes,
@@ -803,8 +804,8 @@ class TestSlotRelease:
         _assert_slot_state(cache, glu)
 
     def test_sized_release_steps_cover_the_shortfall(self, tmp_path):
-        """Each sized release takes the smallest quarter step of the slots above
-        the floor that covers the shortfall, counting what was already given up."""
+        """Each sized release takes the smallest quarter step of the slots the
+        caches hold above their floors that covers the shortfall."""
         model, _ = self._switch(tmp_path, seed=43, n_layers=2)
         caches = moe_offload_caches(model)
         for c in caches:
@@ -820,16 +821,60 @@ class TestSlotRelease:
         assert releasable_moe_offload_bytes(caches) == 2 * 16 * b
         assert release(1) == (2 * 4 * b, [20, 20])  # 1/4 of the 16 above the floor
         assert len(reclaims) == 2  # once per cache that shrank
-        assert release(2 * 4 * b + 1) == (2 * 8 * b, [12, 12])  # 3/4: 1/2 is short
-        assert release(1) == (2 * 4 * b, [8, 8])  # 1/2 frees nothing more
+        # 1/2 of the 12 above the floor: 1/4 is short
+        assert release(2 * 4 * b + 1) == (2 * 6 * b, [14, 14])
+        assert release(1) == (2 * 2 * b, [12, 12])
+        assert release(10**12) == (2 * 4 * b, [8, 8])  # past every step: floor
         assert releasable_moe_offload_bytes(caches) == 0
         assert release(10**12) == (0, [8, 8])
         restore_moe_offload_slots(caches, lambda: reclaims.append(1))
         assert [c.capacity for c in caches] == [24, 24]
-        assert len(reclaims) == 2 + 2 + 2 + 2
+        assert len(reclaims) == 2 + 2 + 2 + 2 + 2
         assert release(10**12) == (2 * 16 * b, [8, 8])  # past every step: floor
         restore_moe_offload_slots(caches)
         assert release_moe_offload_slots(caches) == 2 * 16 * b  # unsized: floor
+
+    def test_shrink_keeps_the_last_calls_routes_over_hotter_experts(self, tmp_path):
+        model, (glu,) = self._switch(tmp_path, seed=46)
+        switch = model.layers[0].experts.switch_glu
+        cache = switch.cache
+        cache.ensure(mx.arange(24))
+        hot = [1, 4, 6, 9, 13, 17, 20, 22, 23, 2, 11, 15]
+        for _ in range(3):
+            cache.ensure(mx.array(hot))
+        last = [[0, 3], [5, 7]]  # two rows, as a decode step with a draft token
+        mx.eval(switch(mx.random.normal((1, 2, D)), mx.array([last], dtype=mx.int32)))
+        cache.release_slots(8)
+        kept = set(cache.slot_of)
+        assert {0, 3, 5, 7} <= kept, f"kept {sorted(kept)}"
+        assert len(kept - {0, 3, 5, 7}) == 4 and kept - {0, 3, 5, 7} <= set(hot)
+        _assert_slot_state(cache, glu)
+
+    def test_fit_moves_every_cache_in_steps_between_floor_and_expert_count(
+        self, tmp_path
+    ):
+        model, glus = self._switch(tmp_path, seed=47, n_layers=2)
+        caches = moe_offload_caches(model)
+        b = caches[0].expert_bytes
+        reclaims = []
+
+        def fit(budget):
+            fit_moe_offload_slots(caches, budget, lambda: reclaims.append(1))
+            return [c.capacity for c in caches]
+
+        assert fit(-1) == [20, 20], "a shortfall moves at least _FIT_STEP slots"
+        assert fit(-5 * 2 * b) == [15, 15]
+        # Growing n slots needs n per cache plus the widest layer's new slots.
+        assert fit(15 * b + 3 * b * 3) == [15, 15], "under _FIT_STEP: no change"
+        assert fit(15 * b + 3 * b * 6) == [21, 21]
+        assert fit(10**12) == [E, E], "fills up to every expert, past full_capacity"
+        for c in caches:
+            c.ensure(mx.arange(E))
+            assert c.warm
+            _assert_slot_state(c, glus[c.layer])
+        assert fit(-(10**12)) == [8, 8]
+        assert len(reclaims) == 5 * 2
+        assert fit(0) == [8, 8]
 
     def test_random_release_restore_matches_resident(self, tmp_path):
         """Releases and restores interleaved with decode and prefill calls keep

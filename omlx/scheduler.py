@@ -3115,6 +3115,9 @@ class Scheduler:
         self.moe_offload_stats: Callable[[], dict] | None = None
         self.moe_offload_release: Callable[..., int] | None = None
         self.moe_offload_restore: Callable[..., None] | None = None
+        # Set when the offload slots fill the memory beside the KV cache
+        # (moe_expert_offload_fill_memory): resizes them every decode step.
+        self.moe_offload_fill: Callable[..., None] | None = None
         self.moe_offload_releasable: Callable[[], int] | None = None
         self._moe_offload_slots_released = False
 
@@ -16567,7 +16570,13 @@ class Scheduler:
             if (
                 self.batch_generator is not None or self._vlm_mtp_active
             ) and self.running:
-                if self._moe_offload_slots_released:
+                if self.moe_offload_fill is not None and self._memory_limit_bytes > 0:
+                    self._moe_offload_slots_released = False
+                    self.moe_offload_fill(
+                        self._memory_limit_bytes - Scheduler._current_usage_bytes(self),
+                        lambda: Scheduler._clear_cache(self),
+                    )
+                elif self._moe_offload_slots_released:
                     self._moe_offload_slots_released = False
                     # Grow back only into the room the prefill's KV cache left.
                     budget = None
