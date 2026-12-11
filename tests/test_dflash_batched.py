@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -36,7 +38,8 @@ from omlx.model_settings import ModelSettings
 from omlx.request import Request, RequestStatus, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.speculative import dflash as dd
-from omlx.speculative.dflash import kernels, selection, variants
+from omlx.speculative.dflash import kernels, selection, variants, vocabulary
+from omlx.utils.sampling import make_sampler
 
 VOCAB = 64
 HIDDEN = 32
@@ -456,6 +459,39 @@ def test_causal_dflash2_grows_short_ring_and_rejoins_a_full_batch():
             assert single._cohort.pos[0, :132].tolist() == list(range(132))
         else:
             assert single._cohort.pos[0].tolist() == reference._cohort.pos[0].tolist()
+
+
+def test_detach_releases_target_while_drafter_is_still_held():
+    class Language(SimpleNamespace):
+        def speculative_argmax_from_hidden(self, hidden):
+            return mx.argmax(self.lm_head(hidden), axis=-1)
+
+    target = _tiny_target()
+    target.language_model = Language(**vars(target.language_model))
+    model = DFlash2DraftModel(_tiny_config()).bind(target)
+    drafter = dd.DFlashDrafter(model, block_size=BLOCK, source_path="tiny")
+    host = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_decode_enabled=True)
+    target_ref = weakref.ref(target.language_model)
+    del target
+
+    assert dd.detach_drafter(host) is drafter
+    gc.collect()
+
+    assert target_ref() is None
+
+
+def test_detach_drops_the_draft_vocabulary():
+    target = _tiny_target()
+    model = DFlash2DraftModel(_tiny_config()).bind(target)
+    vocab = SimpleNamespace(head=target.language_model.lm_head)
+    drafter = dd.DFlashDrafter(
+        model, block_size=BLOCK, source_path="tiny", vocabulary=vocab
+    )
+    host = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_decode_enabled=True)
+
+    dd.detach_drafter(host)
+
+    assert drafter.vocabulary is None
 
 
 def test_release_detaches_rows_and_new_cohort_reuses_ring():
@@ -952,6 +988,158 @@ def test_fused_selector_matches_candidate_sampling():
                 previous = tokens[position]
 
 
+def _scattered_scripts():
+    scripts = ["latin"] * 20000 + ["cjk"] * 10000
+    scripts[5000] = "cyrillic"
+    scripts[19990:20000] = ["common"] * 10
+    scripts += ["hangul", "latin", "latin", "thai"] * 2250
+    scripts += ["greek"] * 40 + [None] * 600
+    return scripts, len(scripts) - 600
+
+
+def test_draft_vocabulary_plans_ranges_groups_and_added_tail(monkeypatch):
+    monkeypatch.setattr(vocabulary, "_GROUP_MAX_ROWS", 3000)
+    scripts, first_added = _scattered_scripts()
+    segments, segment_of, always = vocabulary.plan_segments(scripts, first_added)
+    by_name = {segment.name.split("[")[0]: segment for segment in segments}
+
+    assert (by_name["latin"].start, by_name["latin"].stop) == (0, 20032)
+    assert (by_name["cjk"].start, by_name["cjk"].stop) == (20032, 30016)
+    assert segment_of[5000] == 0
+    assert by_name["hangul"].ids.tolist() == list(range(30016, 39000, 4))
+    assert by_name["other"].ids.tolist() == list(range(39000, 39040))
+    assert (segment_of[30017:39000:4] == -1).all()
+    tail = segments[always[-1]]
+    assert always[0] == 0 and (tail.start, tail.stop) == (39040, len(scripts))
+    assert (segment_of[first_added:] == always[-1]).all()
+
+    scripts[:1024] = ["hangul", "latin"] * 512
+    assert vocabulary.plan_segments(scripts, first_added)[0] == []
+
+
+def test_draft_vocabulary_scores_the_selected_rows_of_the_head(monkeypatch):
+    monkeypatch.setattr(vocabulary, "_GROUP_MAX_ROWS", 3000)
+    monkeypatch.setattr(vocabulary, "_LOGIT_WIDTH_STEP", 4096)
+    mx.random.seed(5)
+    scripts, first_added = _scattered_scripts()
+    head = nn.QuantizedLinear(64, len(scripts), bias=False, group_size=64, bits=8)
+    mx.eval(head.parameters())
+    vocab = vocabulary.DraftVocabulary(
+        head, *vocabulary.plan_segments(scripts, first_added)
+    )
+    hidden = mx.random.normal((2, 3, 64)).astype(mx.bfloat16)
+    whole = head(hidden)
+
+    rows = vocab.select([[7, 19995], [30016]])
+    expected = [*range(20032), *range(30016, 39000, 4), *range(39040, len(scripts))]
+    assert rows.rows == len(expected) and rows.vocab == len(scripts)
+    assert rows.ids[: rows.rows].tolist() == expected
+    assert rows.pad and (rows.rows + rows.pad) % 4096 == 0
+    logits = vocab.logits(hidden, rows)
+    assert mx.allclose(
+        logits[..., : rows.rows], whole[..., rows.ids[: rows.rows]], atol=1e-4
+    )
+    assert mx.all(logits[..., rows.rows :] == -float("inf")).item()
+    assert vocab.select([[7], [30020]]) is rows
+
+    assert vocab.select([[7, 30017]]) is None
+    assert vocab.select([[7, 25000]]) is None
+    assert vocab.select([[], []]) is None
+
+
+def test_fused_selector_maps_selected_rows_back_to_token_ids():
+    mx.random.seed(9)
+    vocab, rank, hidden, length = 4096, 64, 32, BLOCK - 1
+    selector = _Selector(vocab, rank, hidden)
+    selector.update(
+        nn.utils.tree_map(lambda p: (p * 3).astype(mx.bfloat16), selector.parameters())
+    )
+    states = mx.random.normal((1, length, hidden)).astype(mx.bfloat16)
+    logits = (mx.random.normal((1, length, vocab)) * 4).astype(mx.bfloat16)
+    anchors = mx.array([3], dtype=mx.int32)
+    ids = mx.array(np.r_[0:1024, 2048:3072].astype(np.int32))
+    outside = mx.ones((vocab,), dtype=mx.bool_)
+    outside[ids] = False
+    masked = mx.where(outside, -float("inf"), logits)
+
+    ((expected, _),) = selection.select_fused(selector, states, masked, anchors, [None])
+    rows = vocabulary.Selection(operands=[], ids=ids, rows=2048, pad=0, vocab=vocab)
+    ((tokens, _),) = selection.select_fused(
+        selector, states, logits[..., ids], anchors, [None], rows=rows
+    )
+    assert tokens.tolist() == expected.tolist()
+
+    sampler = make_sampler(temp=1.0, top_p=0.9, top_k=12)
+    ((tokens, accept),) = selection.select_fused(
+        selector, states, logits[..., ids], anchors, [sampler], rows=rows
+    )
+    assert accept.vocab == vocab
+    assert mx.all(~outside[accept.ids]).item()
+    assert all(token in ids.tolist() for token in tokens.reshape(-1).tolist())
+
+
+def test_fused_selection_reports_each_position_confidence():
+    vocab, hidden, length = 600, 32, BLOCK - 1
+    selector = _Selector(vocab, 64, hidden)
+    selector.update(nn.utils.tree_map(lambda p: p * 0, selector.parameters()))
+    states = mx.zeros((1, length, hidden))
+    anchors = mx.array([3], dtype=mx.int32)
+    flat = mx.zeros((1, length, vocab))
+    peaked = mx.zeros((1, length, vocab))
+    peaked[..., 7] = 40.0
+    sampler = SimpleNamespace(temp=1.0, top_p=1.0, top_k=0, min_p=0.0)
+
+    for samplers in ([None], [sampler]):
+        ((_, unsure),) = selection.select_fused(
+            selector, states, flat, anchors, samplers
+        )
+        ((tokens, sure),) = selection.select_fused(
+            selector, states, peaked, anchors, samplers
+        )
+        assert unsure.conf.shape == (length,)
+        assert np.allclose(np.array(unsure.conf), 1 / 16, atol=1e-3)
+        assert np.allclose(np.array(sure.conf), 1.0, atol=1e-3)
+        assert tokens.reshape(-1).tolist() == [7] * length
+        assert selection.q_arrays(sure)[-1] is sure.conf
+
+
+def test_wide_block_is_drafted_only_with_the_default_block_size():
+    model = SimpleNamespace(
+        config=SimpleNamespace(block_size=8, is_causal=True),
+        candidate_selector=SimpleNamespace(top_k=16),
+    )
+    assert dd.reports_confidence(model)
+    model.candidate_selector.top_k = 4
+    assert not dd.reports_confidence(model)
+    model.candidate_selector.top_k = 16
+    model.markov_head = object()
+    assert not dd.reports_confidence(model)
+
+    drafter = _tiny_drafter()
+    gen_batch = SimpleNamespace(
+        samplers=[None], fallback_sampler=None, prompt_cache=[]
+    )
+    assert drafter.fixed_block == drafter.block_size == BLOCK
+    assert drafter.depth_sizer(gen_batch, drafter.depth) is None
+
+    wide = dd.DFlashDrafter(
+        drafter.model, block_size=BLOCK - 2, sized_block=BLOCK, source_path="tiny"
+    )
+    assert (wide.fixed_block, wide.block_size, wide.depth) == (
+        BLOCK - 2,
+        BLOCK,
+        BLOCK - 1,
+    )
+    sizer = wide.depth_sizer(gen_batch, wide.depth)
+    assert (sizer.max_depth, sizer.base_depth) == (BLOCK - 1, BLOCK - 3)
+    assert wide.depth_sizer(gen_batch, wide.depth).stats is sizer.stats
+    state = SimpleNamespace(depth=wide.depth, controller=SimpleNamespace(cur=2))
+    assert wide._proposal_count(state) == 2
+    state.depth_sizer = sizer
+    sizer.sizes_next = True
+    assert wide._proposal_count(state) == wide.depth
+
+
 def test_conv_kernel_matches_grouped_dynamic_convolve():
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import (
         GroupedDynamicCausalConv,
@@ -971,6 +1159,56 @@ def test_conv_kernel_matches_grouped_dynamic_convolve():
     assert mx.array_equal(
         kernels.conv_finish(conv, y, packed), conv.finish(y, dynamic)
     ).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("ring, block", [(2055, 8), (384, 5), (128, 2)])
+def test_block_attention_kernel_matches_the_stock_op(ring, block):
+    mx.random.seed(ring + block)
+    heads, kv_heads, dim = 16, 2, 128
+
+    def draw(*shape):
+        return mx.random.normal(shape).astype(mx.bfloat16)
+
+    queries = draw(1, heads, block, dim)
+    ring_keys, ring_values = draw(1, kv_heads, ring, dim), draw(1, kv_heads, ring, dim)
+    block_keys, block_values = draw(1, kv_heads, block, dim), draw(1, kv_heads, block, dim)
+    slots = mx.arange(ring)
+    history = mx.broadcast_to(((slots >= 9) & (slots < ring - 13))[None], (block, ring))
+    steps = mx.arange(block)
+    mask = mx.concatenate([history, steps[None, :] <= steps[:, None]], axis=1)[None, None]
+    assert kernels.block_attention_eligible(queries, mask)
+    got = kernels.block_attention(
+        queries, ring_keys, ring_values, block_keys, block_values, mask[0, 0], dim**-0.5
+    )
+    want = mx.fast.scaled_dot_product_attention(
+        queries,
+        mx.concatenate([ring_keys, block_keys], axis=2),
+        mx.concatenate([ring_values, block_values], axis=2),
+        scale=dim**-0.5,
+        mask=mask,
+    )
+    error = mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item()
+    assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item()
+
+
+def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
+    monkeypatch.setattr(kernels, "_FASTER", {})
+    calls = []
+
+    def build(name, array):
+        def run():
+            calls.append(name)
+            return array
+
+        return run
+
+    one = mx.ones((4,))
+    first = kernels.faster_on_this_gpu("key", build("candidate", one), build("stock", one))
+    timed = len(calls)
+    assert timed > 0 and isinstance(first, bool)
+    assert kernels.faster_on_this_gpu("key", build("candidate", one), build("stock", one)) is first
+    assert len(calls) == timed
 
 
 def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():

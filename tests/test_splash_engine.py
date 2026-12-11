@@ -61,6 +61,7 @@ from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import InvalidRequestError, ModelLoadingError
 from omlx.model_discovery import discover_models
 from omlx.model_settings import ModelSettings
+from omlx.prefill_progress import get_prefill_tracker
 from omlx.settings import GlobalSettings
 from omlx.utils.proc_memory import list_process_group_pids
 
@@ -168,7 +169,7 @@ def _binary(version="1.3.1", path="/opt/homebrew/bin/splash") -> SplashBinary:
     return SplashBinary(Path(path), version, auto_detected=True)
 
 
-def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
+def _engine(tmp_path, version="1.3.1", *, logs=True, **options) -> SplashEngine:
     model = tmp_path / "models" / "Qwen3.8-27B-4bit"
     target = SplashTarget(_binary(version), "Qwen3.8-27B", tmp_path / "draft")
     return SplashEngine(
@@ -176,7 +177,7 @@ def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
         model_id="Qwen3.8-27B-4bit",
         target=target,
         hub_dir=tmp_path / "hub",
-        log_dir=tmp_path / "logs",
+        log_dir=tmp_path / "logs" if logs else None,
         options=SplashOptions(**options),
     )
 
@@ -434,7 +435,7 @@ class TestBinary:
 
 class TestCompatibility:
 
-    def test_qwen4_uses_radixark_draft_and_native_1m_context_on_splash_1_7_6(
+    def test_qwen4_uses_its_dflash2_draft_and_native_1m_context_on_splash_1_7_6(
         self, tmp_path, launchers
     ):
         text = {
@@ -443,7 +444,7 @@ class TestCompatibility:
         }
         model = _write_model(tmp_path / "Qwen4-35B-A3B", text)
         qwen36 = _write_draft(tmp_path / "Qwen3.6-draft", text)
-        draft = _write_draft(tmp_path / "RadixArk-draft", text)
+        draft = _write_draft(tmp_path / "Qwen4-draft", text)
         config = json.loads((draft / "config.json").read_text())
         (draft / "config.json").write_text(
             json.dumps({**config, "num_target_layers": None})
@@ -457,7 +458,7 @@ class TestCompatibility:
 
         launchers("splash", version="1.7.6")
         assert splash_mod.splash_draft_to_download(model, None, [str(qwen36)]) == (
-            "RadixArk/Qwen4-35B-A3B-Dflash2"
+            "incoai/Qwen4-35B-A3B-DFlash2"
         )
         target, reason = resolve_splash_target(model, None, [str(qwen36), str(draft)])
         assert reason == ""
@@ -1277,10 +1278,11 @@ class TestRequestTranslation:
 
         assert "--activations" not in engine._serve_command(9000)
 
-    def test_serve_command_leaves_auto_activations_to_splash(self, tmp_path):
-        engine = _engine(tmp_path, version="1.6.1", activations="auto")
+    def test_serve_command_sends_auto_activations(self, tmp_path):
+        engine = _engine(tmp_path, version="1.8.0", activations="auto")
 
-        assert "--activations" not in engine._serve_command(9000)
+        command = engine._serve_command(9000)
+        assert command[command.index("--activations") + 1] == "auto"
 
     def test_default_activation_precision_keeps_bf16(self):
         assert SplashOptions().activations == "bf16"
@@ -1298,6 +1300,46 @@ class TestRequestTranslation:
 
         flag = "--max-concurrent-requests"
         assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
+    @pytest.mark.parametrize(
+        ("version", "size", "sent"),
+        [
+            ("1.4.0", 4 * GIB, str(4 * GIB)),
+            ("1.3.2", 4 * GIB, None),
+            ("1.4.0", 0, None),
+        ],
+    )
+    def test_serve_command_sparse_kv_memory(self, tmp_path, version, size, sent):
+        engine = _engine(tmp_path, version=version, sparse_kv_memory_bytes=size)
+
+        command = engine._serve_command(9000)
+
+        flag = "--sparse-kv-memory"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
+    @pytest.mark.parametrize(
+        ("family", "version", "requested", "sent"),
+        [
+            ("Qwen4-35B-A3B", "1.8.0", "nvfp4", "nvfp4"),
+            ("Qwen4-35B-A3B", "1.7.8", "nvfp4", "int8"),
+            ("Qwen3.8-27B", "1.8.0", "nvfp4", "int8"),
+        ],
+    )
+    def test_nvfp4_kv_needs_qwen4_and_splash_1_8(
+        self, tmp_path, family, version, requested, sent
+    ):
+        target = SplashTarget(_binary(version), family, tmp_path / "draft")
+
+        assert target.kv_format_for(requested) == sent
+
+    @pytest.mark.parametrize(
+        ("version", "strict", "sent"),
+        [("1.7.8", True, True), ("1.7.7", True, False), ("1.7.8", False, False)],
+    )
+    def test_serve_command_strict_thinking(self, tmp_path, version, strict, sent):
+        engine = _engine(tmp_path, version=version, strict_thinking=strict)
+
+        assert ("--strict-thinking" in engine._serve_command(9000)) == sent
 
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
@@ -1558,19 +1600,68 @@ class TestStreaming:
                 row = live["generating"][0]
                 assert row["generated_tokens"] > 0
                 assert (row["prompt_tokens"], row["max_tokens"]) == (100, 128)
+                assert get_prefill_tracker().get("req-1") is None
                 checked["generating"] = True
 
         assert checked == {"prefill": True, "generating": True}
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
 
+        progress = {"total": 100, "cache": 0, "processed": 50, "time_ms": 1.0}
+        body = _sse({"choices": [], "prompt_progress": progress}, {"error": "boom"})
         engine._client = httpx.AsyncClient(
             base_url="http://splash",
-            transport=httpx.MockTransport(lambda r: httpx.Response(500, text="boom")),
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, content=body)),
         )
         with pytest.raises(RuntimeError):
-            async for _ in engine.stream_chat([{"role": "user", "content": "hi"}]):
+            async for _ in engine.stream_chat(
+                [{"role": "user", "content": "hi"}], _request_id="req-2"
+            ):
                 pass
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
+        assert get_prefill_tracker().get("req-2") is None
+
+    @pytest.mark.parametrize(
+        "prefill_s, expected, min_last_ms",
+        [(0.0, [20, 100], 0), (0.05, [20, 60, 100], 3000)],
+    )
+    async def test_return_progress_streams_prompt_progress(
+        self, tmp_path, monkeypatch, prefill_s, expected, min_last_ms
+    ):
+        monkeypatch.setattr(srv, "_PROMPT_PROGRESS_POLL_S", 0.005)
+
+        class StreamingBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for processed, time_ms in ((60, 3000.0), (100, 3050.0)):
+                    progress = {
+                        "total": 100,
+                        "cache": 20,
+                        "processed": processed,
+                        "time_ms": time_ms,
+                    }
+                    yield f"data: {json.dumps({'choices': [], 'prompt_progress': progress})}\n\n".encode()
+                    await asyncio.sleep(prefill_s)
+                chunk = {"choices": [{"delta": {"content": "Hello"}}]}
+                yield f"data: {json.dumps(chunk)}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+
+        engine = _engine_with_transport(
+            tmp_path, lambda request: httpx.Response(200, stream=StreamingBody())
+        )
+        messages = [{"role": "user", "content": "hi"}]
+        request = ChatCompletionRequest(
+            model="model", messages=messages, stream=True, return_progress=True
+        )
+        frames = []
+        async for chunk in srv.stream_chat_completion(
+            engine, messages, request, response_id="cc-1"
+        ):
+            body = chunk.removeprefix("data: ").strip()
+            if body != "[DONE]" and "prompt_progress" in body:
+                frames.append(json.loads(body)["prompt_progress"])
+
+        assert [f["processed"] for f in frames] == expected
+        assert {(f["total"], f["cache"]) for f in frames} == {(100, 20)}
+        assert frames[-1]["time_ms"] >= min_last_ms
 
     async def test_text_completions_go_to_splash_completions(self, tmp_path):
         seen = {}
@@ -1671,9 +1762,9 @@ def lifecycle(tmp_path, monkeypatch, launchers):
     )
     _write_model(tmp_path / "models" / "Qwen3.8-27B-4bit")
 
-    def install(body: str) -> SplashEngine:
+    def install(body: str, logs: bool = True) -> SplashEngine:
         launcher = launchers("splash", body=body)
-        engine = _engine(tmp_path)
+        engine = _engine(tmp_path, logs=logs)
         engine._target = SplashTarget(
             SplashBinary(launcher, "1.3.1", True), "Qwen3.8-27B", tmp_path / "draft"
         )
@@ -1715,6 +1806,18 @@ class TestLifecycle:
         assert not _group_alive(group)
         assert engine.get_stats()["running"] is False
 
+    async def test_start_reaches_splash_past_a_proxy(
+        self, tmp_path, lifecycle, monkeypatch
+    ):
+        monkeypatch.setattr(splash_mod, "STARTUP_TIMEOUT_SECONDS", 5)
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{splash_mod._free_port()}")
+        script = tmp_path / "server.py"
+        script.write_text(FAKE_SERVER)
+        engine = lifecycle(f'exec "{sys.executable}" "{script}" "$@"\n')
+
+        await engine.start()
+        await engine.stop()
+
     async def test_exit_during_start_reports_the_log(self, tmp_path, lifecycle):
         engine = lifecycle(
             'echo "Installing collected packages: numpy"\n'
@@ -1725,6 +1828,18 @@ class TestLifecycle:
             await engine.start()
         assert "Installing" not in str(error.value)
         assert engine._process is None
+
+    async def test_exit_during_start_without_a_log_dir_writes_no_log(
+        self, tmp_path, lifecycle
+    ):
+        engine = lifecycle("echo \"error: device check failed\" >&2\nexit 1\n", logs=False)
+
+        with pytest.raises(
+            RuntimeError, match=r"exited with code 1 .*\(logs are not saved to disk\)"
+        ):
+            await engine.start()
+        assert not (tmp_path / "logs").exists()
+        assert engine.get_stats()["log_path"] is None
 
     async def test_stop_waits_for_splash_and_kills_a_stuck_one(
         self, tmp_path, monkeypatch
@@ -1934,6 +2049,20 @@ class TestEnginePool:
         with pytest.raises(ModelLoadingError, match="DFlash2 draft"):
             await pool.get_engine(entry.model_id)
 
+    def test_nvfp4_kv_stays_int8_for_a_model_splash_did_not_train_with(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash", version="1.8.0")
+        pool, entry = _pool(tmp_path)
+        global_settings.integrations.splash_kv_format = "nvfp4"
+
+        engine = pool._external_engine_for(
+            entry, ModelSettings(external_engine="splash"), "vlm"
+        )
+
+        command = engine._serve_command(9000)
+        assert command[command.index("--kv-format") + 1] == "int8"
+
     def test_options_follow_omlx_settings(self, tmp_path, launchers, global_settings):
         launchers("splash")
         pool, entry = _pool(tmp_path)
@@ -1962,11 +2091,13 @@ class TestEnginePool:
 
         global_settings.integrations.splash_max_memory_gb = 24
         global_settings.integrations.splash_ssd_cache_gb = 0
+        global_settings.integrations.splash_sparse_kv_memory_gb = 1.5
         global_settings.sampling.max_context_window_policy = 131072
         engine = pool._external_engine_for(
             entry, ModelSettings(external_engine="splash"), "vlm"
         )
         assert engine._options.max_memory_bytes == 24 * GIB
+        assert engine._options.sparse_kv_memory_bytes == int(1.5 * GIB)
         assert engine._options.cache_disk_bytes == 0
         # No explicit limit: Splash fits the context to its budget.
         assert engine._options.max_context is None
@@ -2243,6 +2374,8 @@ class TestAdminAPI:
             splash_ane_prefill=False,
             splash_activations="auto",
             splash_max_concurrent_requests=6,
+            splash_sparse_kv_memory_gb=4,
+            splash_strict_thinking=True,
         )
 
         assert "integrations" in result["runtime_applied"]
@@ -2254,12 +2387,15 @@ class TestAdminAPI:
         assert (restored.splash_ssd_cache_gb, restored.splash_ane_prefill) == (0, False)
         assert restored.splash_activations == "auto"
         assert restored.splash_max_concurrent_requests == 6
+        assert restored.splash_sparse_kv_memory_gb == 4
+        assert restored.splash_strict_thinking is True
         for fields in (
             {"splash_kv_format": "fp8"},
             {"splash_activations": "fp8"},
             {"splash_max_memory_gb": 0},
             {"splash_ssd_cache_gb": -1},
             {"splash_max_concurrent_requests": 9},
+            {"splash_sparse_kv_memory_gb": 0},
         ):
             with pytest.raises(HTTPException):
                 await _post_global(settings, **fields)
@@ -2554,6 +2690,8 @@ class TestMemoryEstimate:
         assert int8 - fixed == 33_280 * 262144
         bf16 = splash_memory_estimate(model, draft, 65536, "bf16")
         assert bf16 - fixed == 65_536 * 65536
+        nvfp4 = splash_memory_estimate(model, draft, 65536, "nvfp4")
+        assert nvfp4 - fixed == 65_536 * 18_432
         # No limit means the whole native window.
         assert splash_memory_estimate(model, draft, None, "int8") == int8
 

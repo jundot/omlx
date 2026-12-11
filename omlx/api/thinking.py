@@ -104,6 +104,31 @@ def _think_end_token_ids(tokenizer) -> list[int] | None:
     return None
 
 
+_TURN_START_TAGS = (
+    "<|im_start|>",
+    "<|start_header_id|>",
+    "<start_of_turn>",
+    "<｜Assistant｜>",
+)
+
+
+def final_turn_start(tokenizer, prompt_token_ids: Sequence[int]) -> int | None:
+    """Return the index of the last chat turn marker, or None."""
+    markers = {
+        token_id
+        for token_id in (
+            _convert_token_to_id(tokenizer, tag) for tag in _TURN_START_TAGS
+        )
+        if token_id is not None
+    }
+    if not markers:
+        return None
+    for index in range(len(prompt_token_ids) - 1, -1, -1):
+        if prompt_token_ids[index] in markers:
+            return index
+    return None
+
+
 def leading_thinking_only(tokenizer) -> bool:
     """Whether the model only thinks in one block at the start of its output.
 
@@ -154,7 +179,12 @@ def prompt_opens_thinking(
     if not prompt_ids or not think_start_id:
         return False, think_tag
 
-    last_tokens = list(prompt_ids[-3:])
+    turn_start = final_turn_start(tokenizer, prompt_ids)
+    last_tokens = (
+        list(prompt_ids[turn_start:])
+        if turn_start is not None
+        else list(prompt_ids[-3:])
+    )
     if think_start_id not in last_tokens:
         return False, think_tag
 

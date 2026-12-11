@@ -2546,6 +2546,24 @@ class TestPrepareSystemMessagesForTemplate:
 
         assert [m["role"] for m in result] == ["user", "system", "assistant"]
 
+    def test_preserves_system_between_assistant_and_user_turns(self):
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "system", "content": "Output style changed"},
+            {"role": "user", "content": "Continue"},
+        ]
+
+        assert (
+            prepare_system_messages_for_template(messages, self.PreserveTokenizer())
+            == messages
+        )
+
+        fallback = prepare_system_messages_for_template(
+            messages, self.UserOnlyMidSystemTokenizer()
+        )
+        assert [m["role"] for m in fallback] == ["system", "user", "assistant", "user"]
+
     def test_preserves_between_system_after_tool_when_exact_probe_passes(self):
         messages = [
             {"role": "user", "content": "Use the lookup tool"},

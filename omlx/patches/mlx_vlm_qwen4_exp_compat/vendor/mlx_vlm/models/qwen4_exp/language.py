@@ -29,10 +29,11 @@ from omlx.memory_monitor import (
     qwen4_text_mrope_broadcast as _broadcast_text_mrope_position_ids,
 )
 
+from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
-from omlx.patches import row_exact_gemv, row_exact_qmv
+from omlx.patches import live_rows, row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
@@ -530,6 +531,25 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         super().trim(n)
         self._trim_indexer(self.offset)
         return n
+
+    def _omlx_clone_prefix(self, length):
+        keys, values, index_keys, positions = self.state
+        clone = type(self)()
+        clone.state = (
+            keys[..., :length, :] + 0,
+            values[..., :length, :] + 0,
+            index_keys[:, :length] + 0 if index_keys is not None else None,
+            positions[..., :length] + 0 if positions is not None else None,
+        )
+        if self._pooled_index_keys is not None:
+            pooled = min(
+                self._pooled_index_offset, length // self._pooled_index_ratio
+            )
+            clone._pooled_index_keys = self._pooled_index_keys[:, :pooled] + 0
+            clone._pooled_index_offset = pooled
+            clone._pooled_index_tag = self._pooled_index_tag
+            clone._pooled_index_ratio = self._pooled_index_ratio
+        return clone
 
     def extract(self, idx):
         cache = QSAKVCache()
@@ -3042,6 +3062,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return False
         if not self._prep_ready(x, 3 if position_ids is None else position_ids.ndim):
             return False
+        if all(isinstance(proj, TrellisLinear) for proj in projs):
+            return True
         if all(isinstance(proj, nn.QuantizedLinear) for proj in projs):
             return (
                 row_exact_qmv._group_plan(
@@ -3075,7 +3097,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         rows = x.shape[1]
         indexer = self.indexer
         projs = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
-        if isinstance(self.q_proj, nn.QuantizedLinear):
+        if isinstance(self.q_proj, TrellisLinear):
+            q_out, k_out, v_out, index_out = (proj(x) for proj in projs)
+        elif isinstance(self.q_proj, nn.QuantizedLinear):
             q_out, k_out, v_out, index_out = row_exact_qmv.quantized_linears_tiled(
                 projs,
                 x,
@@ -5214,33 +5238,40 @@ def _depthwise_conv1d(conv: nn.Conv1d, x: mx.array) -> mx.array:
         return conv(x)
     try:
         if state["kernel"] is None:
-            state["kernel"] = mx.fast.metal_kernel(
+            state["kernel"] = live_rows.kernel(
                 name="omlx_qwen4_depthwise_conv1d",
                 input_names=["x", "w"],
                 output_names=["y"],
                 source=_DEPTHWISE_CONV_SOURCE,
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
             )
-        output = state["kernel"](
-            inputs=[x, weight],
-            template=[
-                ("T", x.dtype),
-                ("C", channels),
-                ("K", taps),
-                ("DIL", conv.dilation),
-            ],
-            grid=(channels, out_rows, batch),
-            threadgroup=(min(256, channels), 1, 1),
-            output_shapes=[(batch, out_rows, channels)],
-            output_dtypes=[x.dtype],
-        )[0]
-        if not state["validated"]:
+
+        def launch():
+            return state["kernel"](
+                inputs=[x, weight],
+                template=[
+                    ("T", x.dtype),
+                    ("C", channels),
+                    ("K", taps),
+                    ("DIL", conv.dilation),
+                ],
+                grid=(channels, out_rows, batch),
+                threadgroup=(min(256, channels), 1, 1),
+                output_shapes=[(batch, out_rows, channels)],
+                output_dtypes=[x.dtype],
+            )[0]
+
+        if state["validated"]:
+            return launch()
+        with live_rows.paused():
+            output = launch()
             reference = conv(x)
             mx.eval(output, reference)
             if not mx.array_equal(output, reference).item():
                 raise RuntimeError("depthwise conv kernel differs from mx.conv1d")
             state["validated"] = True
             return reference
-        return output
     except Exception as exc:  # noqa: BLE001 - optional fast path
         state["enabled"] = False
         logger.warning("Qwen4 PLE depthwise conv kernel disabled: %s", exc)

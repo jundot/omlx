@@ -355,7 +355,11 @@ def _verify_qmm_may_route(g5_lang: Any, attn: Any, inputs: mx.array) -> bool:
     A row-exact verify keeps the fused step, whose grouped projections then
     run every row with its decode step's arithmetic.
     """
-    if getattr(attn, "_fused_ready", False) or g5_lang._row_exact_armed():
+    if (
+        getattr(attn, "_fused_ready", False)
+        or getattr(attn, "_trellis_in", None) is not None
+        or g5_lang._row_exact_armed()
+    ):
         return False
     return g5_lang.verify_qmm_routed(inputs.shape[0] * inputs.shape[1])
 

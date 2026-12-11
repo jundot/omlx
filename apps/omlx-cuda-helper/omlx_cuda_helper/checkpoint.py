@@ -8,6 +8,7 @@ plan which layers fit on which GPU before any worker starts.
 from __future__ import annotations
 
 import json
+import math
 import re
 import struct
 from collections.abc import Callable
@@ -114,3 +115,18 @@ def oqh_version(config: dict[str, Any]) -> int | None:
     if block is None:
         return None
     return int(block.get("version", 0)) if isinstance(block, dict) else 0
+
+
+TRELLIS_PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
+
+
+def trellis_growth(index: dict[str, Tensor], name: str) -> int | None:
+    """Bytes a trellis matrix grows by when a stage unpacks it to bf16, for its
+    ``tq_words`` tensor; None for every other tensor and for expert banks,
+    which stay coded."""
+    if not name.endswith(".tq_words") or len(index[name].shape) != 2:
+        return None
+    base = name.removesuffix(".tq_words")
+    inputs = math.prod(index[f"{base}.tq_isign"].shape) * 32
+    coded = sum(index[f"{base}.{part}"].nbytes for part in TRELLIS_PARTS)
+    return index[name].shape[0] * inputs * 2 - coded

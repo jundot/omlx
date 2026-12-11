@@ -58,6 +58,11 @@ def plan(model_dir: str | Path, packed_weights: bool = False) -> tuple[int, list
     for name, weight in index.items():
         base = name.removesuffix(".weight")
         layer = checkpoint.layer_of(name)
+        growth = checkpoint.trellis_growth(index, name)
+        if growth is not None:
+            if layer is not None and resident(name) and not packed_weights:
+                layers[layer] += growth
+            continue
         if base == name or layer is None or not resident(name):
             continue
         signs = index.get(f"{base}.{checkpoint.OQH_SIGNS}")
