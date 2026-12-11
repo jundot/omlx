@@ -390,6 +390,27 @@ def test_nax_attention_matches_native_and_fp64_reference(
 
 
 @needs_nax
+@pytest.mark.parametrize("pv_mode", ["half2", "bf16x3"])
+@pytest.mark.parametrize(("lq", "q_offset"), [(37, 2100), (33, 0), (6, 70000), (101, 9000)])
+def test_query_groups_are_bit_identical_to_one_query_per_group(monkeypatch, pv_mode, lq, q_offset):
+    monkeypatch.setattr(qsa_nax, "PV_MODE", pv_mode)
+    rng = np.random.default_rng(11 + lq)
+    mx.random.seed(lq)
+    kl = q_offset + lq
+    q = mx.random.normal((1, 16, lq, 256)).astype(mx.bfloat16)
+    k = mx.random.normal((1, 2, kl, 256)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, kl, 256)).astype(mx.bfloat16)
+    sel = mx.array(_selections(rng, lq, q_offset))[None]
+    outs = {}
+    for group in (1, 2, 3, 4, 8):
+        monkeypatch.setattr(qsa_nax, "QUERIES_PER_GROUP", group)
+        outs[group] = qsa_nax.sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
+    mx.eval(list(outs.values()))
+    for group in (2, 3, 4, 8):
+        assert mx.array_equal(outs[group].view(mx.uint16), outs[1].view(mx.uint16)).item(), group
+
+
+@needs_nax
 @needs_native
 @pytest.mark.parametrize("kl_mod", [1, 2, 3])
 def test_rows_past_kl_are_never_consumed(kl_mod):
