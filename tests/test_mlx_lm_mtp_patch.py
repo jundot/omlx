@@ -7247,6 +7247,129 @@ def test_batch_park_backoff_survives_cohort_changes():
     fresh.park()
     assert fresh.remaining == 128
 
+
+def test_singleton_park_memory_monotonic_backoff_and_clear():
+    """A singleton park at context length L applies to >= L and spares < L."""
+    from omlx.patches.mlx_lm_mtp.batch_policy import SingletonParkMemory
+
+    memory = SingletonParkMemory()
+    memory.parked(108_393, tokens_remaining=128, cooldown_tokens=128)
+    for _ in range(28):
+        memory.tick()
+    # Exact retry and longer follow-up inherit the remaining park; short
+    # prompts stay unparked.
+    assert memory.lookup(108_393) == (100, 128)
+    assert memory.lookup(108_515) == (100, 128)
+    assert memory.lookup(500) is None
+    assert memory.lookup(2_048) is None
+
+    # After the remaining 100 steps expire, the next long request probes and
+    # carries the cooldown so a failed probe backs off across requests.
+    for _ in range(100):
+        memory.tick()
+    assert memory.lookup(108_515) == (0, 128)
+    memory.parked(108_515, tokens_remaining=256, cooldown_tokens=256)
+    assert memory.lookup(108_600) == (256, 256)
+    assert memory.lookup(500) is None
+
+    # Holding up at >= L clears verdicts at <= L.
+    memory.held_up(108_600)
+    assert not memory.has_verdicts()
+    assert memory.lookup(108_600) is None
+
+
+def test_singleton_park_verdict_outlives_request_for_long_context(monkeypatch):
+    """Follow-up long-context requests start parked without repeating warmup;
+    short prompts on the same model remain eligible (#6096)."""
+    import mlx.core as mx
+
+    class _WeakModel:
+        _omlx_mtp_decode_enabled = True
+
+        def __init__(self):
+            self.mtp = object()
+
+        def mtp_forward(self, *args, **kwargs):
+            return None
+
+    model = _WeakModel()
+
+    def _make_batch(uid, context_len):
+        return SimpleNamespace(
+            model=model,
+            uids=[uid],
+            logits_processors=None,
+            prompt_cache=[SimpleNamespace(offset=context_len)],
+        )
+
+    monkeypatch.setattr(bg, "_feed_next_main_to_standard", lambda *a, **k: True)
+    monkeypatch.setattr(bg, "_arm_std_tax_probe", lambda *a, **k: None)
+    monkeypatch.setattr(bg, "_prefill_activity_recent", lambda: False)
+    monkeypatch.setattr(bg, "_set_singleton_mrope_delta", lambda _: None)
+
+    # Request 1 parks at ~108k context.
+    req1 = _make_batch(1, 108_413)
+    state1 = bg._MtpState(
+        uid=1,
+        next_main=mx.array([7], dtype=mx.uint32),
+        park_context_len=108_393,
+    )
+    req1._omlx_mtp_state = state1
+    assert bg._park_mtp_to_standard(req1, state1) is True
+    for _ in range(28):
+        bg._record_parked_standard_step(req1)
+
+    # Follow-up request 2 at 108.5k starts parked with 100 tokens left.
+    req2 = _make_batch(2, 108_515)
+    assert not bg._mtp_common_eligible(req2)
+    assert req2._omlx_mtp_park_state.uid == 2
+    assert req2._omlx_mtp_park_state.tokens_remaining == 100
+
+    # A short prompt on the same model stays completely unparked.
+    short_req = _make_batch(3, 500)
+    assert bg._mtp_common_eligible(short_req)
+    assert not hasattr(short_req, "_omlx_mtp_park_state")
+
+    # Once the 100 remaining steps elapse, request 4 probes and doubles the
+    # cooldown if it parks again.
+    for _ in range(100):
+        bg._record_parked_standard_step(req2)
+    req4 = _make_batch(4, 108_600)
+    assert bg._mtp_common_eligible(req4)
+
+    def _fake_post_init(batch):
+        batch._omlx_mtp_state = bg._MtpState(
+            uid=batch.uids[0],
+            next_main=mx.array([7], dtype=mx.uint32),
+            park_context_len=108_600,
+            context_len=108_601,
+        )
+
+    monkeypatch.setattr(bg, "_post_init_mtp", _fake_post_init)
+    probe4 = bg._prepare_mtp_state_for_next(req4)
+    assert probe4 is not None and probe4.reentry_probe is True
+    assert bg._park_mtp_to_standard(req4, probe4) is True
+    assert req4._omlx_mtp_park_state.tokens_remaining == 256
+
+    # Request 5 inherits the doubled 256-token cooldown until it expires, and
+    # a winning re-entry probe clears the stored verdict.
+    req5 = _make_batch(5, 108_700)
+    assert not bg._mtp_common_eligible(req5)
+    assert req5._omlx_mtp_park_state.tokens_remaining == 256
+    for _ in range(256):
+        bg._record_parked_standard_step(req5)
+    assert bg._mtp_common_eligible(req5)
+    probe5 = bg._prepare_mtp_state_for_next(req5)
+    assert probe5 is not None and probe5.reentry_probe is True
+    probe5.controller = bg._DepthController(2)
+    probe5.controller._warmup = []
+    probe5.controller.exit_streak = 0
+    assert bg._maybe_finish_mtp_reentry_probe(req5, probe5, was_warmup=False)
+
+    req6 = _make_batch(6, 108_800)
+    assert bg._mtp_common_eligible(req6)
+    assert not hasattr(req6, "_omlx_mtp_park_state")
+
 def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     """A fallback rebuilds rows that draft deeper than the lowered policy depth."""
     advance = fused_batch.advance

@@ -257,8 +257,12 @@ def apply() -> bool:
                     )
                 if park_state is not None:
                     _record_parked_standard_step(self)
+                else:
+                    _tick_singleton_park_memory(self)
                 return result
-            return original_next(self, *args, **kwargs)
+            result = original_next(self, *args, **kwargs)
+            _tick_singleton_park_memory(self)
+            return result
 
         def patched_extend(self, batch, *args, **kwargs):
             # Reconcile before adding rows without MTP state so the drained
@@ -903,6 +907,15 @@ class _MtpState:
     # handoff. Correctness fallbacks and late-join handoffs do not set it.
     reentry_probe: bool = False
 
+    # Context-length tracking for SingletonParkMemory: ``park_context_len``
+    # freezes at the context length when a losing streak begins so a retry at
+    # the same prompt length hits the recorded verdict, while a request that
+    # only starts losing after generating thousands of tokens does not poison
+    # short prompts.
+    context_len: Optional[int] = None
+    park_context_len: Optional[int] = None
+    held_up_cycles: int = 0
+
     # Boundary tokens need a one-row forward on a private cache.
     boundary_emit_pending: bool = False
 
@@ -971,24 +984,138 @@ class _MtpParkState:
         self.tokens_remaining = 0
 
 
+# One SingletonParkMemory per live model object (same weakref pattern as
+# _BATCH_PARK_MEMORY).
+_SINGLETON_PARK_MEMORY: Dict[int, Tuple[Any, Any]] = {}
+
+
+def _singleton_park_memory(model: Any):
+    from .batch_policy import SingletonParkMemory
+
+    key = id(model)
+    entry = _SINGLETON_PARK_MEMORY.get(key)
+    if entry is None or entry[0]() is not model:
+        try:
+            ref = weakref.ref(
+                model,
+                lambda r, k=key: (
+                    _SINGLETON_PARK_MEMORY.pop(k, None)
+                    if _SINGLETON_PARK_MEMORY.get(k, (None,))[0] is r
+                    else None
+                ),
+            )
+        except TypeError:
+            return None
+        entry = _SINGLETON_PARK_MEMORY[key] = (ref, SingletonParkMemory())
+    return entry[1]
+
+
+def _existing_singleton_park_memory(model: Any):
+    if not _SINGLETON_PARK_MEMORY or model is None:
+        return None
+    entry = _SINGLETON_PARK_MEMORY.get(id(model))
+    return entry[1] if entry is not None and entry[0]() is model else None
+
+
+def _singleton_context_len(gen_batch: Any) -> Optional[int]:
+    """Current KV context length of a singleton batch, or None if unknown."""
+    best: Optional[int] = None
+    for entry in getattr(gen_batch, "prompt_cache", None) or ():
+        for part in (entry, *(getattr(entry, "caches", ()) or ())):
+            offset = getattr(part, "offset", None)
+            if offset is None:
+                continue
+            if isinstance(offset, int):
+                val = offset
+            else:
+                try:
+                    if (
+                        getattr(offset, "ndim", 0) == 1
+                        and getattr(offset, "size", 0) == 1
+                    ):
+                        val = int(offset[0].item())
+                    else:
+                        continue
+                except Exception:
+                    continue
+            if best is None or val > best:
+                best = val
+    if best is not None:
+        return best
+    tokens = getattr(gen_batch, "tokens", None)
+    if tokens and len(tokens) == 1:
+        try:
+            return len(tokens[0])
+        except TypeError:
+            pass
+    return None
+
+
+def _tick_singleton_park_memory(gen_batch: Any) -> None:
+    uids = getattr(gen_batch, "uids", None)
+    if not uids or len(uids) != 1:
+        return
+    memory = _existing_singleton_park_memory(getattr(gen_batch, "model", None))
+    if memory is not None:
+        memory.tick()
+
+
+def _seed_singleton_park_state(gen_batch: Any, uid: Any) -> Optional[_MtpParkState]:
+    if getattr(gen_batch, "_omlx_mtp_park_seeded_uid", None) == uid:
+        return None
+    model = getattr(gen_batch, "model", None)
+    memory = _existing_singleton_park_memory(model)
+    if (
+        memory is None
+        or not memory.has_verdicts()
+        or _mtp_depth_fixed(model)
+        or _cluster_mtp(model) is not None
+    ):
+        return None
+    context_len = _singleton_context_len(gen_batch)
+    if context_len is None:
+        return None
+    gen_batch._omlx_mtp_park_seeded_uid = uid
+    verdict = memory.lookup(context_len)
+    if verdict is None:
+        return None
+    remaining, cooldown = verdict
+    park_state = _MtpParkState(
+        uid=uid,
+        cooldown_tokens=cooldown,
+        tokens_remaining=remaining,
+    )
+    gen_batch._omlx_mtp_park_state = park_state
+    if remaining > 0:
+        logger.info(
+            "MTP[%s] starting parked for %d standard tokens (context=%d)",
+            uid,
+            remaining,
+            context_len,
+        )
+    return park_state
+
+
 def _mtp_park_state_for_batch(gen_batch: Any) -> Optional[_MtpParkState]:
     state = getattr(gen_batch, "_omlx_mtp_park_state", None)
-    if state is None:
-        return None
     uids = getattr(gen_batch, "uids", None) or ()
-    if state.uid in uids:
-        return state
-    try:
-        delattr(gen_batch, "_omlx_mtp_park_state")
-    except AttributeError:
-        pass
-    return None
+    if state is not None:
+        if state.uid in uids:
+            return state
+        try:
+            delattr(gen_batch, "_omlx_mtp_park_state")
+        except AttributeError:
+            pass
+    if len(uids) != 1:
+        return None
+    return _seed_singleton_park_state(gen_batch, uids[0])
 
 
 def _record_parked_standard_step(gen_batch: Any) -> None:
     state = _mtp_park_state_for_batch(gen_batch)
     if state is not None:
         state.observe_standard()
+    _tick_singleton_park_memory(gen_batch)
 
 
 def _maybe_finish_mtp_reentry_probe(
@@ -1012,6 +1139,15 @@ def _maybe_finish_mtp_reentry_probe(
     except AttributeError:
         pass
     state.reentry_probe = False
+    memory = _existing_singleton_park_memory(getattr(gen_batch, "model", None))
+    if memory is not None:
+        context_len = (
+            state.context_len
+            if state.context_len is not None
+            else _singleton_context_len(gen_batch)
+        )
+        if context_len is not None:
+            memory.held_up(context_len)
     logger.info("MTP[%s] re-entry probe succeeded", state.uid)
     return True
 
@@ -1393,6 +1529,8 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
     if hasattr(gen_batch, "_omlx_mtp_park_state"):
         # A singleton timing decision does not describe shared verification.
         del gen_batch._omlx_mtp_park_state
+    if hasattr(gen_batch, "_omlx_mtp_park_seeded_uid"):
+        del gen_batch._omlx_mtp_park_seeded_uid
     logger.info(
         "Lightning MTP batch activated for %d sequences",
         len(gen_batch.uids),
@@ -2854,6 +2992,13 @@ class _DepthController:
     # parked ~40% of stale dips, 16 parks ~6%, and truly losing content
     # exits by cycle ~37 (24 before this gate).
     EXIT_CONFIRM = 16
+    # Fast hand-off when every speculative depth clearly loses to the in-loop
+    # baseline (matches BatchPolicy._CLEAR_LOSS / clear_losing >= 4). Still
+    # confirms with CLEAR_EXIT_CONFIRM speculative cycles so a stale
+    # acceptance dip at depth 0 cannot bypass re-measurement.
+    CLEAR_LOSS = 0.90
+    CLEAR_EXIT_STREAK = 4
+    CLEAR_EXIT_CONFIRM = 4
 
     def __init__(
         self,
@@ -2880,6 +3025,10 @@ class _DepthController:
         self.probe_left = 0
         self.exit_streak = 0
         self._streak_spec = 0  # speculative cycles in the current losing streak
+        self.clear_exit_streak = 0
+        self._clear_spec = 0  # speculative cycles in the current clear-loss streak
+        self._clear_reached: List[int] = [0] * self.max_depth
+        self._clear_hits: List[int] = [0] * self.max_depth
         self._ms_probe = 0.0  # wall-time since any probe burst
         self._ms_explore = 0.0  # wall-time since a staleness-exploration burst
         # Measure each depth once (max..1), then the depth-0 plain step
@@ -2944,6 +3093,22 @@ class _DepthController:
             self.exit_streak = 0
             self._streak_spec = 0
 
+        if self._speculation_losing(self.CLEAR_LOSS):
+            self.clear_exit_streak += 1
+            if used > 0 and time_sample:
+                self._clear_spec += 1
+                for j in range(used):
+                    self._clear_reached[j] += 1
+                    if j < accepted:
+                        self._clear_hits[j] += 1
+                    else:
+                        break
+        else:
+            self.clear_exit_streak = 0
+            self._clear_spec = 0
+            self._clear_reached = [0] * self.max_depth
+            self._clear_hits = [0] * self.max_depth
+
         # Warmup sweep: keep walking max..1 until every depth is measured once.
         if self._warmup:
             if not time_sample:
@@ -2958,14 +3123,22 @@ class _DepthController:
                 logger.debug("MTP controller warmup done: %s", self.describe())
             return
 
-        # Confirm a losing verdict before it can hand off (EXIT_CONFIRM).
+        # Confirm a losing verdict before it can hand off (EXIT_CONFIRM /
+        # CLEAR_EXIT_CONFIRM).
+        confirm_needed = 0
         if (
-            self.probe_left == 0
-            and self.exit_streak >= self.EXIT_STREAK
+            self.exit_streak >= self.EXIT_STREAK
             and self._streak_spec < self.EXIT_CONFIRM
         ):
+            confirm_needed = self.EXIT_CONFIRM - self._streak_spec
+        elif (
+            self.clear_exit_streak >= self.CLEAR_EXIT_STREAK
+            and self._clear_spec < self.CLEAR_EXIT_CONFIRM
+        ):
+            confirm_needed = self.CLEAR_EXIT_CONFIRM - self._clear_spec
+        if self.probe_left == 0 and confirm_needed > 0:
             self.cur = max(range(1, self.max_depth + 1), key=self._score)
-            self.probe_left = self.EXIT_CONFIRM - self._streak_spec
+            self.probe_left = confirm_needed
             self._ms_probe = 0.0
             return
 
@@ -3075,25 +3248,56 @@ class _DepthController:
             expected += run
         return expected / max(1e-6, self._t_est(d))
 
-    def _speculation_losing(self) -> bool:
+    def _speculation_losing(self, margin: Optional[float] = None) -> bool:
         # True when the best speculative depth cannot beat the (taxed)
-        # in-loop baseline by EXIT_MARGIN. Only meaningful once the warmup
-        # sweep has measured t[0].
+        # in-loop baseline by ``margin`` (defaults to EXIT_MARGIN). Only
+        # meaningful once the warmup sweep has measured t[0].
         if self._warmup or 0 not in self.t:
             return False
         base = self._score(0)
         if base <= 0.0:
             return False
         best = max(self._score(d) for d in range(1, self.max_depth + 1))
-        return best < base * self.EXIT_MARGIN
+        return best < base * (self.EXIT_MARGIN if margin is None else margin)
+
+    def _clear_burst_losing(self) -> bool:
+        """True when the clear loss still holds under optimistic burst acceptance."""
+        if self._warmup or 0 not in self.t:
+            return False
+        base = self._score(0)
+        if base <= 0.0:
+            return False
+        p_opt: List[float] = []
+        for j in range(self.max_depth):
+            p_j = self._p_eff(j)
+            if self._clear_reached[j] > 0:
+                p_j = max(p_j, self._clear_hits[j] / self._clear_reached[j])
+            p_opt.append(p_j)
+        best = 0.0
+        for d in range(1, self.max_depth + 1):
+            expected = 1.0
+            run = 1.0
+            for j in range(d):
+                run *= p_opt[j]
+                expected += run
+            score = expected / max(1e-6, self._t_est(d))
+            if score > best:
+                best = score
+        return best < base * self.CLEAR_LOSS
 
     def should_exit(self) -> bool:
         """Sustained losing speculation: hand the sequence back to the
-        standard decoder. The streak must include EXIT_CONFIRM speculative
+        standard decoder. The streak must include speculative confirmation
         cycles, so the verdict is not just the estimate that led to depth 0."""
-        return (
+        if (
             self.exit_streak >= self.EXIT_STREAK
             and self._streak_spec >= self.EXIT_CONFIRM
+        ):
+            return True
+        return (
+            self.clear_exit_streak >= self.CLEAR_EXIT_STREAK
+            and self._clear_spec >= self.CLEAR_EXIT_CONFIRM
+            and self._clear_burst_losing()
         )
 
     def describe(self) -> str:
@@ -3683,6 +3887,7 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
     # 1-token backbone forward at main_tok with hidden state. No draft yet,
     # so no rollback is possible — discard gdn_states.
     # Inherits the per-engine stream from the enclosing BatchGenerator context.
+    start_context_len = _singleton_context_len(gen_batch) if verify_result is None else None
     drafter = _drafter_for(gen_batch.model)
     if verify_result is None:
         verify_result = _call_backbone_captured(
@@ -3716,6 +3921,9 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
         state.chain = True
         state.depth = depth
         state.head_clone = head_clone
+        if start_context_len is not None:
+            state.park_context_len = start_context_len
+            state.context_len = start_context_len + 1
         if sync is not None and not sync.is_leader:
             # Rank zero sends the drafts at each cycle.
             state.next_main = _ensure_uint32(next_main_tok)
@@ -4188,6 +4396,25 @@ def _park_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     else:
         park_state = _MtpParkState(uid=state.uid)
         gen_batch._omlx_mtp_park_state = park_state
+    model = getattr(gen_batch, "model", None)
+    if (
+        model is not None
+        and not _mtp_depth_fixed(model)
+        and _cluster_mtp(model) is None
+    ):
+        park_context_len = (
+            state.park_context_len
+            if state.park_context_len is not None
+            else _singleton_context_len(gen_batch)
+        )
+        if park_context_len is not None:
+            memory = _singleton_park_memory(model)
+            if memory is not None:
+                memory.parked(
+                    park_context_len,
+                    park_state.tokens_remaining,
+                    park_state.cooldown_tokens,
+                )
     if state.controller is not None:
         describe = getattr(state.controller, "describe", None)
         if describe is not None and logger.isEnabledFor(logging.DEBUG):
@@ -4248,6 +4475,7 @@ def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
     if state.queue:
         token_id, logprobs_1d, source = state.queue.popleft()
         _bump_emit_stat(state, source)
+        _tick_singleton_park_memory(gen_batch)
         return _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
 
     # Another request's prefill may have cleared the shared adapter state.
@@ -4261,6 +4489,7 @@ def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
 
     token_id, logprobs_1d, source = state.queue.popleft()
     _bump_emit_stat(state, source)
+    _tick_singleton_park_memory(gen_batch)
     result = _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
     if (
         state.chain
@@ -5303,6 +5532,8 @@ def _run_verify_cycle_chain(
             state.boundary_emit_pending = False
         untimed = state.copy_untimed or state.draft_untimed
         state.copy_untimed = state.draft_untimed = False
+        if state.context_len is not None:
+            state.context_len += 1 + m
         if state.controller is not None and not copy_cycle:
             was_warmup = bool(state.controller._warmup)
             keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))
@@ -5323,6 +5554,25 @@ def _run_verify_cycle_chain(
                 state,
                 was_warmup=was_warmup,
             )
+            if (
+                not defer_commit
+                and not was_warmup
+                and not state.controller._warmup
+                and state.controller.exit_streak == 0
+            ):
+                if state.context_len is not None:
+                    state.park_context_len = state.context_len
+                state.held_up_cycles += 1
+                if (
+                    state.held_up_cycles >= 32
+                    and state.held_up_cycles % 32 == 0
+                    and state.context_len is not None
+                ):
+                    memory = _existing_singleton_park_memory(
+                        getattr(gen_batch, "model", None)
+                    )
+                    if memory is not None:
+                        memory.held_up(state.context_len)
         if seed is not None:
             mx.random.seed(seed)
 
