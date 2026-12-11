@@ -40,6 +40,7 @@ def _module(
     hidden: int = HIDDEN,
     group_size: int = 64,
     dtype=mx.bfloat16,
+    lowrank: int = LOWRANK,
 ):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual, Qwen4ExpRMSNorm
@@ -47,14 +48,14 @@ def _module(
     width = HC * hidden
     module = Qwen4ExpGatedResidual.__new__(Qwen4ExpGatedResidual)
     nn.Module.__init__(module)
-    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, LOWRANK
+    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, lowrank
     module.hc_norm = Qwen4ExpRMSNorm(width, group_size=hidden, eps=1e-6)
     module.hc_norm.weight = (mx.random.normal((width,)) * 0.05).astype(dtype)
     module.input_mix_weight_down = nn.QuantizedLinear(
-        width, LOWRANK, bias=False, group_size=group_size, bits=bits
+        width, lowrank, bias=False, group_size=group_size, bits=bits
     )
     module.input_mix_weight_up = nn.QuantizedLinear(
-        LOWRANK, width, bias=False, group_size=group_size, bits=bits
+        lowrank, width, bias=False, group_size=group_size, bits=bits
     )
     if use_combine:
         module.block_inject_weight = nn.QuantizedLinear(
@@ -1332,7 +1333,7 @@ def _assert_same_bits(outputs):
 def _two_launch_fits(hc_fused, monkeypatch, module, rows):
     monkeypatch.setattr(hc_fused, "_DECODE_V2", True)
     monkeypatch.setattr(hc_fused, "_V2_MAX_ROWS", hc_fused.MAX_ROWS)
-    return hc_fused._decode_v2(
+    return hc_fused._decode_v2_tile(
         rows,
         HC,
         module.hidden_size,
@@ -1340,6 +1341,47 @@ def _two_launch_fits(hc_fused, monkeypatch, module, rows):
         module.input_mix_weight_up.bits,
         "block_inject_weight" in module,
     )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [2, 3])
+def test_m5_pro_verify_tile_preserves_output_bits(monkeypatch, rows):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    monkeypatch.setattr(hc_fused, "_device_name", lambda: "Apple M5 Pro")
+    hidden, lowrank = 2048, 256
+    assert hc_fused._decode_v2_tile(rows, HC, hidden, lowrank, 8, True) == (4, 256)
+    module = _module(8, hidden=hidden, lowrank=lowrank)
+    x = mx.random.normal((1, rows, HC * hidden)).astype(mx.bfloat16)
+    branch = mx.random.normal((1, rows, hidden)).astype(mx.bfloat16)
+    gate = mx.random.normal((1, rows, HC)).astype(mx.bfloat16)
+    for write in (None, (branch, gate)):
+        _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, module, x, write))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("inject", [False, True])
+@pytest.mark.parametrize("pending_write", [False, True])
+def test_m5_pro_ten_row_q8_verify_matches_original_bits(monkeypatch, inject, pending_write):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    mx.random.seed(726)
+    module = _module(8, use_combine=inject, hidden=2048, lowrank=256)
+    hyper = mx.random.normal((1, 10, 8192)).astype(mx.bfloat16)
+    write = (
+        (mx.random.normal((1, 10, 2048)).astype(mx.bfloat16),
+         mx.random.normal((1, 10, 4)).astype(mx.bfloat16))
+        if pending_write else None
+    )
+    outputs = []
+    for device in ("Apple M4", "Apple M5 Pro"):
+        monkeypatch.setattr(hc_fused, "_device_name", lambda: device)
+        out = hc_fused.fused_forward(module, hyper, write)
+        assert out is not None
+        outputs.append(out if isinstance(out, tuple) else (out,))
+    assert "omlx_qwen4_hc_verify_q8_down" in hc_fused._KERNELS
+    assert "omlx_qwen4_hc_verify_q8_up" in hc_fused._KERNELS
+    _assert_same_bits(outputs)
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
@@ -1478,10 +1520,10 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
     flat = (mx.random.normal((rows, WIDTH)) * 2).astype(mx.bfloat16)
     norm_inputs = [flat, module.hc_norm.weight, hc_fused._eps_array(module)]
 
-    _, normed, parts = hc_fused._kernel_norm_down(
-        module, flat, None, rows, HC, HIDDEN, LOWRANK, mx.bfloat16, down, inject
-    )
     rps = hc_fused._down_rps(rows)
+    _, normed, parts = hc_fused._kernel_norm_down(
+        module, flat, None, rows, HC, HIDDEN, LOWRANK, mx.bfloat16, down, inject, rps
+    )
     new_tots = mx.fast.metal_kernel(
         name="test_hc_norm_down_sums",
         input_names=["x", "w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
