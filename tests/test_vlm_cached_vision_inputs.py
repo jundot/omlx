@@ -267,3 +267,154 @@ def test_guard_stale_grid_rejected(cache, monkeypatch):
     assert seen == [1]
     assert out["image_grid_thw"].tolist() == [[1, 4, 4], [1, 2, 2]]
     assert cache.get_grid(hashes[1], _MODEL) == [1, 2, 2]
+
+
+def test_deepseek_v41_vision_cache_cold_partial_full_and_stale(cache, monkeypatch):
+    import omlx.patches.deepseek_v41.processing as v41_proc
+    from omlx.patches.deepseek_v41.config import ModelConfig
+    from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER
+    from omlx.patches.deepseek_v41.model import Model
+    from omlx.patches.deepseek_v41.processing import Processor
+
+    config = ModelConfig(
+        vocab_size=64,
+        dim=32,
+        moe_inter_dim=32,
+        n_layers=2,
+        n_heads=2,
+        q_lora_rank=32,
+        head_dim=32,
+        rope_head_dim=8,
+        o_groups=2,
+        o_lora_rank=16,
+        index_n_heads=8,
+        index_head_dim=32,
+        index_topk=3,
+        n_routed_experts=4,
+        dtype="bf16",
+        n_mtp_layers=0,
+        max_seq_len=64,
+        index_source_layers=(1,),
+        image_token_id=63,
+        vision_n_layers=1,
+        vision_dim=32,
+        vision_n_heads=4,
+        vision_inter_dim=32,
+        vision_patch_size=2,
+        vision_min_pixels=64,
+        vision_max_n_token=32,
+    )
+    model = Model(config)
+    vision_calls = []
+    real_vision = model.vision
+
+    def counting_vision(patches, h, w):
+        vision_calls.append((int(patches.shape[0]), h, w))
+        return real_vision(patches, h, w)
+
+    model.vision = counting_vision
+
+    patch_calls = []
+    real_image_patches = v41_proc.image_patches
+
+    def counting_patches(img, cfg):
+        patch_calls.append(img.size)
+        return real_image_patches(img, cfg)
+
+    monkeypatch.setattr(v41_proc, "image_patches", counting_patches)
+
+    class _V41Tokenizer:
+        def encode(self, text, add_special_tokens=False):
+            ids = []
+            parts = text.split(IMAGE_PLACEHOLDER)
+            for idx, part in enumerate(parts):
+                ids.extend((ord(c) % 60) + 1 for c in part)
+                if idx < len(parts) - 1:
+                    ids.append(config.image_token_id)
+            return ids
+
+    processor = Processor(_V41Tokenizer(), config)
+    monkeypatch.setattr(
+        "mlx_vlm.utils.prepare_inputs",
+        lambda proc, images=None, prompts=None, **kw: proc(
+            text=prompts, images=images
+        ),
+    )
+
+    eng = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    eng._vlm_model = model
+    eng._processor = processor
+    eng._model_name = _MODEL
+    eng._vision_cache = cache
+    eng._vision_cache_enabled = True
+    eng._enable_thinking = False
+    eng._config_model_type = "deepseek_v41"
+
+    img0 = Image.new("RGB", (8, 8), color=(10, 20, 30))
+    img1 = Image.new("RGB", (12, 8), color=(40, 50, 60))
+    img2 = Image.new("RGB", (8, 12), color=(70, 80, 90))
+
+    def _msgs(n):
+        return [
+            {
+                "role": "user",
+                "content": [
+                    *({"type": "image"} for _ in range(n)),
+                    {"type": "text", "text": "hi"},
+                ],
+            }
+        ]
+
+    def _uncached_embeds(imgs):
+        eng._vision_cache_enabled = False
+        try:
+            tokens, embeds, *_ = eng._prepare_vision_inputs(_msgs(len(imgs)), imgs)
+            mx.eval(embeds)
+            return tokens, embeds
+        finally:
+            eng._vision_cache_enabled = True
+
+    ref_t2, ref_e2 = _uncached_embeds([img0, img1])
+    ref_t3, ref_e3 = _uncached_embeds([img0, img1, img2])
+    vision_calls.clear()
+    patch_calls.clear()
+
+    # 1. Cold turn (2 misses): encodes both images once and seeds the SSD cache.
+    t1, e1, *_ = eng._prepare_vision_inputs(_msgs(2), [img0, img1])
+    mx.eval(e1)
+    assert t1 == ref_t2
+    assert mx.array_equal(e1, ref_e2).item()
+    assert len(vision_calls) == 2
+    assert len(patch_calls) == 2
+
+    # 2. Partial hit (2 hits + 1 new image): encodes and patches only the new image.
+    vision_calls.clear()
+    patch_calls.clear()
+    t2, e2, *_ = eng._prepare_vision_inputs(_msgs(3), [img0, img1, img2])
+    mx.eval(e2)
+    assert t2 == ref_t3
+    assert mx.array_equal(e2, ref_e3).item()
+    assert len(vision_calls) == 1
+    assert len(patch_calls) == 1
+
+    # 3. Full hit (3 hits): zero vision forwards and zero image_patches calls.
+    vision_calls.clear()
+    patch_calls.clear()
+    t3, e3, *_ = eng._prepare_vision_inputs(_msgs(3), [img0, img1, img2])
+    mx.eval(e3)
+    assert t3 == ref_t3
+    assert mx.array_equal(e3, ref_e3).item()
+    assert vision_calls == []
+    assert patch_calls == []
+
+    # 4. Stale cached shape (wrong row count) is re-encoded without failing.
+    hashes = compute_per_image_hashes([img0, img1, img2])
+    cache.put(hashes[1], _MODEL, mx.zeros((1, config.dim), dtype=mx.bfloat16))
+    vision_calls.clear()
+    patch_calls.clear()
+    t4, e4, *_ = eng._prepare_vision_inputs(_msgs(3), [img0, img1, img2])
+    mx.eval(e4)
+    assert t4 == ref_t3
+    assert mx.array_equal(e4, ref_e3).item()
+    assert len(vision_calls) == 1
+    assert len(patch_calls) == 1

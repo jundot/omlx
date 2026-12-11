@@ -3608,6 +3608,11 @@ class VLMBatchedEngine(BaseEngine):
         if model_type == "deepseek_v4":
             features = model.encode_images(pixel_values, **extra_model_inputs)
             return mx.concatenate(features, axis=0)
+        if model_type == "deepseek_v41":
+            features = model.encode_images(
+                pixel_values, extra_model_inputs["image_grids"]
+            )
+            return mx.concatenate(features, axis=0)
 
         # Strategy 1: upstream encode_image (gemma4 and future models)
         if hasattr(model, "encode_image"):
@@ -3818,11 +3823,16 @@ class VLMBatchedEngine(BaseEngine):
         """
         model_type = self.model_type or ""
         if (
-            model_type not in _CACHED_INPUT_FAST_PREPARE_MODEL_TYPES
-            or self._vision_cache is None
+            self._vision_cache is None
             or not self._vision_cache_enabled
             or not images
             or not isinstance(prompt, str)
+        ):
+            return None
+        if model_type == "deepseek_v41":
+            return self._try_build_deepseek_v41_cached_vision_inputs(prompt, images)
+        if (
+            model_type not in _CACHED_INPUT_FAST_PREPARE_MODEL_TYPES
             or hasattr(self._vlm_model, "encode_image")
         ):
             return None
@@ -3963,6 +3973,106 @@ class VLMBatchedEngine(BaseEngine):
             )
             return None
 
+    def _try_build_deepseek_v41_cached_vision_inputs(
+        self,
+        prompt: str,
+        images: List[Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Build DeepSeek V4.1 inputs, preprocessing and encoding only cache misses."""
+        try:
+            from ..patches.deepseek_v41.processing import (
+                image_patches,
+                plan_image_grid,
+            )
+
+            tokenizer = getattr(self._processor, "tokenizer", None)
+            config = getattr(self._vlm_model, "config", None)
+            if (
+                tokenizer is None
+                or config is None
+                or not all(hasattr(img, "width") and hasattr(img, "height") for img in images)
+            ):
+                return None
+            ids = tokenizer.encode(prompt, add_special_tokens=False)
+            if ids.count(config.image_token_id) != len(images):
+                return None
+
+            per_hashes = compute_per_image_hashes(images)
+            patch_size = config.vision_patch_size
+            feats: List[Optional[mx.array]] = []
+            grids: List[Tuple[int, int]] = []
+            types: List[List[int]] = []
+            for img, h in zip(images, per_hashes):
+                nh, nw, height, width = plan_image_grid(img.width, img.height, config)
+                gh, gw = height // patch_size, width // patch_size
+                grids.append((gh, gw))
+                types.append([0] + ([1] * nw + [2]) * nh + [3])
+                feat = self._vision_cache.get(h, self._model_name)
+                grid = self._vision_cache.get_grid(h, self._model_name)
+                if (
+                    feat is not None
+                    and feat.ndim == 2
+                    and feat.shape[0] == nh * nw
+                    and grid in (None, [1, gh, gw])
+                ):
+                    feats.append(feat)
+                else:
+                    feats.append(None)
+
+            miss_idx = [i for i, f in enumerate(feats) if f is None]
+            if len(miss_idx) == len(images):
+                return None  # Nothing cached; the full path seeds every image.
+
+            if miss_idx:
+                miss_pixels = []
+                miss_grids = []
+                for i in miss_idx:
+                    patch, gh, gw, _ = image_patches(images[i], config)
+                    miss_pixels.append(patch)
+                    miss_grids.append((gh, gw))
+                miss_features = self._vlm_model.encode_images(
+                    mx.concatenate(miss_pixels), miss_grids
+                )
+                mx.eval(miss_features)
+                for i, feat, (gh, gw) in zip(miss_idx, miss_features, miss_grids):
+                    feats[i] = feat
+                    self._vision_cache.put(
+                        per_hashes[i], self._model_name, feat, grid=[1, gh, gw]
+                    )
+
+            expanded: List[int] = []
+            spans: List[Tuple[int, int]] = []
+            image_index = 0
+            for token in ids:
+                if token != config.image_token_id:
+                    expanded.append(token)
+                    continue
+                kinds = types[image_index]
+                image_index += 1
+                spans.append((len(expanded), len(kinds)))
+                expanded.extend([token] * len(kinds))
+
+            logger.debug(
+                "Vision cache (deepseek_v41): %d hit / %d miss",
+                len(images) - len(miss_idx),
+                len(miss_idx),
+            )
+            return {
+                "input_ids": mx.array([expanded]),
+                "attention_mask": mx.ones((1, len(expanded)), dtype=mx.int32),
+                "pixel_values": mx.zeros((0, 1), dtype=mx.float32),
+                "image_grids": grids,
+                "image_spans": spans,
+                "image_types": types,
+                "cached_image_features": mx.concatenate(feats, axis=0),
+            }
+        except Exception:
+            logger.debug(
+                "DeepSeek V4.1 cached-input fast path failed; falling back to full preprocessing",
+                exc_info=True,
+            )
+            return None
+
     def _split_vision_features(
         self,
         features: mx.array,
@@ -3974,8 +4084,12 @@ class VLMBatchedEngine(BaseEngine):
         Returns a list of per-image feature tensors, or None if the model
         architecture does not support splitting.
         """
-        if self.model_type == "deepseek_v4":
-            grid = extra_model_inputs["image_grid_hw"].tolist()
+        if self.model_type in ("deepseek_v4", "deepseek_v41"):
+            grid = (
+                extra_model_inputs["image_grids"]
+                if self.model_type == "deepseek_v41"
+                else extra_model_inputs["image_grid_hw"].tolist()
+            )
             ratio = self._vlm_model.config.vision_downsample_ratio
             counts = [
                 ((h + ratio - 1) // ratio) * ((w + ratio - 1) // ratio)
@@ -4691,7 +4805,12 @@ class VLMBatchedEngine(BaseEngine):
             image_token_count = None
             if num_images > 0:
                 image_hash = cumulative_hashes[-1]
-                image_token_count = self._image_token_count(input_ids)
+                image_token_count = (
+                    sum(kinds.count(1) for kinds in extra_model_inputs["image_types"])
+                    if model_type == "deepseek_v41"
+                    and "image_types" in extra_model_inputs
+                    else self._image_token_count(input_ids)
+                )
             elif has_video:
                 image_cache_key_ranges = self._video_cache_key_ranges(
                     token_ids,
@@ -4735,6 +4854,16 @@ class VLMBatchedEngine(BaseEngine):
                 per_image_usable = (
                     all(f is not None for f in cached_per_image)
                     and len({f.shape[1:] for f in cached_per_image}) == 1
+                    and (
+                        model_type != "deepseek_v41"
+                        or "image_types" not in extra_model_inputs
+                        or all(
+                            f.shape[0] == kinds.count(1)
+                            for f, kinds in zip(
+                                cached_per_image, extra_model_inputs["image_types"]
+                            )
+                        )
+                    )
                 )
 
                 cached_whole = None
@@ -4802,10 +4931,15 @@ class VLMBatchedEngine(BaseEngine):
                             )
                             if per_features is not None:
                                 grid_thw = extra_model_inputs.get("image_grid_thw")
+                                v41_grids = extra_model_inputs.get("image_grids")
                                 for j, (h, f) in enumerate(
                                     zip(per_hashes, per_features)
                                 ):
-                                    grid = _grid_row(grid_thw, j)
+                                    grid = (
+                                        [1, *v41_grids[j]]
+                                        if model_type == "deepseek_v41" and v41_grids
+                                        else _grid_row(grid_thw, j)
+                                    )
                                     self._vision_cache.put(
                                         h, self._model_name, f, grid=grid
                                     )
@@ -4829,7 +4963,7 @@ class VLMBatchedEngine(BaseEngine):
                         )
 
             if (
-                self.model_type == "deepseek_v4"
+                self.model_type in ("deepseek_v4", "deepseek_v41")
                 and "cached_image_features" in call_kwargs
             ):
                 call_kwargs["cached_image_features"] = self._split_vision_features(
