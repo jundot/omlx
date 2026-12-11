@@ -62,6 +62,10 @@ final class AppServices: NSObject {
     /// while the panel is hidden.
     let askAI = AskAIController()
 
+    /// Native Chat screen. Lives for the whole app so an answer keeps
+    /// streaming while another section is shown.
+    let chat = ChatScreenVM()
+
     @ObservationIgnored
     private weak var server: ServerProcess?
 
