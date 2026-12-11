@@ -21,8 +21,8 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantFor
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
+from omlx.patches import live_rows, qwen35_verify_qmm
 from omlx.patches import qwen35_gdn_prework as prework_mod
-from omlx.patches import qwen35_verify_qmm
 from omlx.utils.hardware import get_apple_gpu_generation
 from tests.test_qwen4_hc_fused import _trellis_linear
 
@@ -1950,3 +1950,33 @@ def test_qwen4_batch_verify_routes_in_projection_on_ultra_without_nax(
         outputs.append(out.astype(mx.float32))
         assert (stacked in routed) is ultra
     assert float(mx.abs(outputs[1] - outputs[0]).max().item()) < 0.05
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+def test_qwen4_verify_step_in_a_live_window_stops_after_the_live_rows(live):
+    dtype = mx.bfloat16
+    mx.random.seed(live)
+    conv_w = (mx.random.normal((C, 4, 1)) * 0.3).astype(dtype)
+    q_scale = mx.array(DK**-0.5, dtype=dtype)
+    a_log = (mx.random.normal((HV,)) * 0.5).astype(dtype)
+    dt_bias = (mx.random.normal((HV,)) * 0.5).astype(dtype)
+    norm_w = (1 + mx.random.normal((DV,)) * 0.1).astype(dtype)
+    eps = mx.array(1e-6, dtype=mx.float32)
+    conv_state = (mx.random.normal((1, 3, C)) * 0.5).astype(dtype)
+    state = mx.random.normal((1, HV, DV, DK)) * 0.1
+    proj = (mx.random.normal((1, 8, P)) * 0.8).astype(dtype)
+
+    def step(rows):
+        return prework_mod.qwen4_verify_step_fused(
+            rows, conv_state, conv_w, q_scale, a_log, dt_bias, state, norm_w, eps,
+            HK, HV, DK, DV,
+        )
+
+    _, _, want_history, want_final, want_out = step(proj[:, :live])
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        _, _, history, final, out = step(proj)
+    assert _same(out[:, :live], want_out)
+    assert _same(final, want_final)
+    if live > 1:
+        assert _same(history[:, : live - 1], want_history)

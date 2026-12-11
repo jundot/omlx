@@ -14,7 +14,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from omlx.patches import qwen35_verify_qmm, row_exact_gemv, row_exact_qmv
+from omlx.patches import live_rows, qwen35_verify_qmm, row_exact_gemv, row_exact_qmv
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -430,3 +430,29 @@ def test_shared_row_plan_unrolls_and_falls_back_when_miscompiled(monkeypatch):
     monkeypatch.setattr(row_exact_qmv, "_kernel", _miscompiled(row_exact_qmv._kernel))
     assert _bit_equal(row_exact_qmv.quantized_linear(linear2, x), expected2)
     assert list(row_exact_qmv._UNROLLED_VERDICTS.values()) == [False]
+
+
+def _live(count):
+    return mx.array([count], dtype=mx.uint32)
+
+
+@pytest.mark.parametrize("live", [1, 2, 4, 5, 8])
+@pytest.mark.parametrize("k, n, bits", [(2560, 16384, 8), (2560, 1024, 4)])
+def test_live_window_rows_equal_one_row_quantized_matmul(live, k, n, bits):
+    linear = _linear(k, n, bits, 64, seed=live + n)
+    x = mx.random.normal((1, 8, k)).astype(mx.bfloat16)
+    with live_rows.window(_live(live), 8):
+        got = row_exact_qmv.quantized_linear(linear, x)
+    assert _bit_equal(got[:, :live], _serial(linear, x[:, :live]))
+
+
+def test_live_window_of_another_size_or_paused_runs_every_row():
+    linear = _linear(2560, 1024, 8, 64, seed=3)
+    x = mx.random.normal((1, 8, 2560)).astype(mx.bfloat16)
+    want = _serial(linear, x)
+    with live_rows.window(_live(2), 4):
+        assert not live_rows.active(8)
+        assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), want)
+    with live_rows.window(_live(2), 8), live_rows.paused():
+        assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), want)
+    assert not live_rows.active(8)
