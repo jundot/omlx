@@ -1839,6 +1839,22 @@ def test_thinking_close_pattern_and_utf8_piece_match_scheduler_rules():
     assert inference_worker._thinking_budget_token_to_piece(tokenizer, 2) == "ordinary"
 
 
+def test_thinking_budget_piece_decodes_byte_level_bpe_without_byte_decoder():
+    """Byte-level BPE pieces become raw bytes, as on the scheduler (#6282)."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.BPE(vocab={"Ċ": 0, "ĠĠĠĠ": 1, "ĠStep": 2}, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+
+    piece = inference_worker._thinking_budget_token_to_piece
+    assert piece(tokenizer, 0) == b"\n"
+    assert piece(tokenizer, 1) == b"    "
+    assert piece(tokenizer, 2) == b" Step"
+
+
 def test_install_thinking_budget_support_is_noop_without_think_tokens():
     class Tokenizer:
         @property

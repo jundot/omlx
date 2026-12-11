@@ -673,3 +673,30 @@ def apply_qwen3_fix(
         logger.debug("Qwen3 detected: setting eos_token to <|im_end|>")
 
     return tokenizer_config
+
+
+def byte_level_piece_to_bytes(tokenizer: Any, piece: str) -> bytes | None:
+    """Raw bytes of a byte-level BPE piece (``"Ċ"`` -> ``b"\\n"``), else None.
+
+    ``convert_ids_to_tokens`` returns these pieces in their byte-level
+    spelling, so ``"\\n"`` reads as ``"Ċ"`` and a space as ``"Ġ"``. Callers that
+    need the token's real bytes (UTF-8 boundaries, trailing whitespace) map
+    them back through the GPT-2 byte table. Returns None for any other
+    tokenizer, or for a piece outside that table (an added special token).
+    The check is the HF fast tokenizer's ``ByteLevel`` decoder, which is also
+    what makes mlx-lm pick its BPE detokenizer; its wrapper forwards the
+    attribute.
+    """
+    try:
+        decoder = tokenizer.backend_tokenizer.decoder
+    except Exception:
+        return None
+    if not piece or type(decoder).__name__ != "ByteLevel":
+        return None
+    from mlx_lm.tokenizer_utils import _byte_decoder
+
+    table = _byte_decoder()
+    try:
+        return bytes(table[character] for character in piece)
+    except KeyError:
+        return None

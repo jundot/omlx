@@ -35,6 +35,26 @@ def _make_tokens(*token_ids: int):
     return mx.array(list(token_ids))
 
 
+def _byte_level_bpe_tokenizer(*, wrap: bool):
+    """A tiny Qwen-style byte-level BPE tokenizer with no ``byte_decoder``."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    pieces = ["Step", "ĠStep", "Ċ", "ĠĠĠĠ", "**Ċ", "â", "</think>"]
+    ids = {piece: index for index, piece in enumerate(pieces)}
+    backend = Tokenizer(models.BPE(vocab=dict(ids), merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<｜end｜>"]})
+    ids["<｜end｜>"] = tokenizer.convert_tokens_to_ids("<｜end｜>")
+    if wrap:
+        from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, TokenizerWrapper
+
+        tokenizer = TokenizerWrapper(tokenizer, BPEStreamingDetokenizer)
+    return tokenizer, ids
+
+
 # ---------------------------------------------------------------------------
 # ThinkingBudgetProcessor unit tests
 # ---------------------------------------------------------------------------
@@ -212,6 +232,127 @@ class TestThinkingBudgetProcessor:
         assert mx.array_equal(logits, _make_logits())
 
         logits = proc(_make_tokens(10, 20, 21, 22), _make_logits())
+        assert proc._forcing
+        assert logits[0, self.THINK_END_ID].item() == 0.0
+
+    def test_waits_for_visible_token_after_newline_and_indentation(self):
+        """Budget exhaustion after whitespace waits so forced \\n</think> keeps turn-2 prefix cache."""
+        nl_id = 30
+        pieces = {
+            20: b"Prompt:**\n",
+            21: b"    ",
+            22: b"Step",
+            nl_id: b"\n",
+        }
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=2,
+            think_start_token_id=self.THINK_START_ID,
+            leading_token_ids=[nl_id],
+            token_to_piece=lambda token_id: pieces.get(token_id, b"x"),
+        )
+
+        # Call 1 (prompt): thinking_tokens=1
+        proc(_make_tokens(10), _make_logits())
+        # Call 2 (after trailing-newline token 20): budget hit, waits for visible token
+        logits = proc(_make_tokens(10, 20), _make_logits())
+        assert proc._waiting_visible
+        assert not proc._forcing
+        assert not proc.inert_for(1)
+        assert mx.array_equal(logits, _make_logits())
+
+        # Call 3 (after indentation token 21): still whitespace, keeps waiting
+        logits = proc(_make_tokens(10, 20, 21), _make_logits())
+        assert proc._waiting_visible
+        assert not proc._forcing
+        assert mx.array_equal(logits, _make_logits())
+
+        # Call 4 (after visible token 22): forces leading \n then </think>
+        logits = proc(_make_tokens(10, 20, 21, 22), _make_logits())
+        assert proc._forcing
+        assert not proc._waiting_visible
+        assert logits[0, nl_id].item() == 0.0
+
+        logits = proc(_make_tokens(10, 20, 21, 22, nl_id), _make_logits())
+        assert logits[0, self.THINK_END_ID].item() == 0.0
+
+        # Emitted reasoning has no trailing whitespace before \n</think>, so
+        # chat-template .strip() on the next turn preserves exact prefix tokens.
+        reasoning = b"".join(pieces[tid] for tid in (20, 21, 22)).decode("utf-8")
+        assert reasoning == reasoning.rstrip()
+
+    def test_does_not_wait_for_leading_space_token(self):
+        """A token like ' word' ends with a visible character and closes immediately."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=2,
+            token_to_piece=lambda tid: {20: " word", 21: "\u2581"}.get(tid, "x"),
+        )
+        proc(_make_tokens(10), _make_logits())
+        logits = proc(_make_tokens(10, 20), _make_logits())
+        assert proc._forcing
+        assert logits[0, self.THINK_END_ID].item() == 0.0
+
+    def test_waits_for_sentencepiece_space_and_caps_whitespace_loop(self):
+        """Standalone SentencePiece space waits, but an all-whitespace loop is bounded."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=2,
+            token_to_piece=lambda tid: "\u2581" if tid == 20 else "\n",
+        )
+        history = [10]
+        proc(_make_tokens(*history), _make_logits())
+        history.append(20)
+        proc(_make_tokens(*history), _make_logits())
+        assert proc._waiting_visible
+
+        for step in range(proc._MAX_WHITESPACE_WAIT_TOKENS - 1):
+            history.append(21 + step)
+            logits = proc(_make_tokens(*history), _make_logits())
+            assert proc._waiting_visible
+            assert mx.array_equal(logits, _make_logits())
+
+        history.append(99)
+        logits = proc(_make_tokens(*history), _make_logits())
+        assert proc._forcing
+        assert not proc._waiting_visible
+        assert logits[0, self.THINK_END_ID].item() == 0.0
+
+    def test_waiting_visible_handles_natural_close_utf8_handoff_and_snapshot_rewind(self):
+        """Natural close, UTF-8 handoff, and speculative rewind preserve exact state."""
+        pieces = {
+            20: b"\n",
+            21: b"\xe2",
+            22: b"\x82",
+            23: b"\xac",
+        }
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=2,
+            token_to_piece=lambda tid: pieces.get(tid, b"x"),
+        )
+        proc(_make_tokens(10), _make_logits())
+        proc(_make_tokens(10, 20), _make_logits())
+        assert proc._waiting_visible
+        saved = proc.snapshot_state()
+
+        # Path A: natural </think> while waiting closes without forcing.
+        logits = proc(_make_tokens(10, 20, self.THINK_END_ID), _make_logits())
+        assert proc._done
+        assert not proc._waiting_visible
+        assert not proc._forcing
+        assert mx.array_equal(logits, _make_logits())
+
+        # Path B: rewind to _waiting_visible and emit a multi-byte UTF-8 visible char.
+        proc.restore_state(saved)
+        assert proc._waiting_visible
+        assert not proc._done
+        proc(_make_tokens(10, 20, 21), _make_logits())
+        assert proc._waiting_utf8
+        assert not proc._waiting_visible
+        proc(_make_tokens(10, 20, 21, 22), _make_logits())
+        assert proc._waiting_utf8
+        logits = proc(_make_tokens(10, 20, 21, 22, 23), _make_logits())
         assert proc._forcing
         assert logits[0, self.THINK_END_ID].item() == 0.0
 
@@ -475,6 +616,48 @@ class TestParserBackedThinkingBudgetWiring:
     def test_token_piece_to_bytes_handles_sentencepiece_byte_fallback(self):
         scheduler = self._make_scheduler(None, {})
         assert scheduler._token_piece_to_bytes("<0xE2><0x82><0xAC>") == "€".encode()
+
+    @pytest.mark.parametrize("wrap", [False, True], ids=["hf_fast", "mlx_lm_wrapper"])
+    def test_byte_level_bpe_pieces_read_as_whitespace_and_partial_utf8(self, wrap):
+        """Qwen-style byte-level pieces ("Ċ", "ĠĠĠĠ") reach the budget
+        processor as raw bytes, so the whitespace wait fires (#6282)."""
+        tokenizer, ids = _byte_level_bpe_tokenizer(wrap=wrap)
+        assert getattr(tokenizer, "byte_decoder", None) is None
+        scheduler = self._make_scheduler(None, {})
+        scheduler.tokenizer = tokenizer
+        scheduler._thinking_budget_token_to_piece = (
+            Scheduler._thinking_budget_token_to_piece.__get__(scheduler, Scheduler)
+        )
+        to_piece = scheduler._thinking_budget_token_to_piece
+
+        assert to_piece(ids["Ċ"]) == b"\n"
+        assert to_piece(ids["ĠĠĠĠ"]) == b"    "
+        assert to_piece(ids["**Ċ"]) == b"**\n"
+        assert to_piece(ids["ĠStep"]) == b" Step"
+        assert to_piece(ids["â"]) == b"\xe2"
+        # An added special token outside the byte table keeps its text.
+        assert to_piece(ids["<｜end｜>"]) == "<｜end｜>"
+
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[ids["</think>"]],
+            budget=2,
+            token_to_piece=to_piece,
+        )
+        proc(_make_tokens(ids["Step"]), _make_logits(vocab_size=len(ids)))
+        proc(_make_tokens(ids["Step"], ids["**Ċ"]), _make_logits(vocab_size=len(ids)))
+        assert proc._waiting_visible
+        assert not proc._forcing
+        proc(
+            _make_tokens(ids["Step"], ids["**Ċ"], ids["ĠĠĠĠ"]),
+            _make_logits(vocab_size=len(ids)),
+        )
+        assert proc._waiting_visible
+        logits = proc(
+            _make_tokens(ids["Step"], ids["**Ċ"], ids["ĠĠĠĠ"], ids["Step"]),
+            _make_logits(vocab_size=len(ids)),
+        )
+        assert proc._forcing
+        assert logits[0, ids["</think>"]].item() == 0.0
 
     def test_parser_start_marker_reopens_budget_without_tokenizer_start_id(self):
         factory = OutputParserFactory(
