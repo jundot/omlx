@@ -3399,6 +3399,39 @@ class TestQuantizeChunked:
         assert scales.shape == (4, 2, 1)
         assert biases.shape == (4, 2, 1)
 
+    @pytest.mark.parametrize("shape", [(13, 128), (3, 5, 128)])
+    @pytest.mark.parametrize("bits", [3, 6, 8])
+    def test_weighted_workspace_chunks_preserve_packed_output(
+        self, monkeypatch, shape, bits
+    ):
+        rng = np.random.default_rng(42)
+        w = mx.array(rng.normal(size=shape), dtype=mx.bfloat16)
+        imp_shape = (shape[0], shape[-1]) if len(shape) == 3 else (shape[-1],)
+        importance = mx.array(rng.uniform(0.1, 4.0, size=imp_shape), dtype=mx.float32)
+        reference = oq._weighted_affine_quantize(w, 64, bits, importance)
+        mx.eval(reference)
+        limit = 5 * 128
+        monkeypatch.setattr(oq, "_WEIGHTED_QUANTIZE_CHUNK_ELEMS", limit)
+        original = oq._weighted_affine_quantize
+        seen = []
+
+        def record(chunk, *args, **kwargs):
+            seen.append(chunk.size)
+            return original(chunk, *args, **kwargs)
+
+        monkeypatch.setattr(oq, "_weighted_affine_quantize", record)
+        result = oq._quantize_chunked(w, 64, bits, "affine", importance)
+        mx.eval(result)
+        assert len(seen) == 3
+        assert max(seen) <= limit
+        assert sum(seen) == w.size
+        for actual, expected in zip(result, reference):
+            assert actual.dtype == expected.dtype
+            assert actual.shape == expected.shape
+            np.testing.assert_array_equal(
+                np.array(actual.view(mx.uint8)), np.array(expected.view(mx.uint8))
+            )
+
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 class TestOQImatrixCollector:

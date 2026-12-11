@@ -5659,6 +5659,7 @@ def _metal_max_buffer_bytes() -> int:
 
 _METAL_MAX_BUFFER = _metal_max_buffer_bytes()
 _QUANTIZE_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 4)
+_WEIGHTED_QUANTIZE_CHUNK_ELEMS = (32 << 20) // 4
 _LOAD_CHUNK_BYTES = max(1 << 20, _METAL_MAX_BUFFER // 2)
 
 
@@ -7287,6 +7288,7 @@ def _quantize_chunked(w, group_size, bits, mode, importance=None):
     if importance is not None and _importance_is_uniform(importance):
         importance = None
     if importance is not None and mode == "affine":
+        max_elems = min(max_elems, max(group_size, _WEIGHTED_QUANTIZE_CHUNK_ELEMS))
         if not isinstance(w, _LazyTensor) and w.size <= max_elems:
             return _weighted_affine_quantize(w, group_size, bits, importance)
         orig = tuple(w.shape)
