@@ -262,6 +262,7 @@ from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
+from .utils.tokenizer import encode_text
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -8660,8 +8661,11 @@ def _embedding_tokenizer(engine: EmbeddingEngine, model: str | None):
 
 
 def _encode_prompt(tokenizer, request) -> tuple[list[int], list[str] | None]:
-    token_ids = list(
-        tokenizer.encode(request.prompt, add_special_tokens=request.add_special_tokens)
+    token_ids = encode_text(
+        tokenizer,
+        request.prompt,
+        add_special_tokens=request.add_special_tokens,
+        split_special_tokens=request.split_special_tokens,
     )
     if not request.return_token_strs:
         return token_ids, None
