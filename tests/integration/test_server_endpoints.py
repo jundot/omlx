@@ -2431,101 +2431,58 @@ class TestTokenizeEndpoints:
         assert response.json()["tokens"] == [100, 101]
         assert response.json()["token_strs"] is None
 
-    def test_prompt_split_special_tokens_hf_tokenizer(self, client, mock_llm_engine):
-        vocab = {chr(i): i for i in range(32, 127)}
-        vocab["<|im_end|>"] = 200
-        backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
-        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-        backend.decoder = decoders.ByteLevel()
-        backend.add_special_tokens([AddedToken("<|im_end|>", special=True)])
-        mock_llm_engine._tokenizer = PreTrainedTokenizerFast(
-            tokenizer_object=backend, eos_token="<|im_end|>"
-        )
+    @pytest.mark.parametrize("kind", ["hf", "segment"])
+    def test_prompt_split_special_tokens(self, client, mock_llm_engine, kind):
+        if kind == "hf":
+            vocab = {chr(i): i for i in range(32, 127)}
+            vocab["<|im_end|>"] = 200
+            backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+            backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+            backend.decoder = decoders.ByteLevel()
+            backend.add_special_tokens([AddedToken("<|im_end|>", special=True)])
+            mock_llm_engine._tokenizer = PreTrainedTokenizerFast(
+                tokenizer_object=backend, eos_token="<|im_end|>"
+            )
+            expected_default = [200]
+            expected_split = [60, 124, 105, 109, 95, 101, 110, 100, 124, 62]
+        else:
+            class _SegmentTokenizer:
+                def encode(
+                    self,
+                    text: str,
+                    add_special_tokens: bool = True,
+                    split_special_tokens: bool = False,
+                ) -> list[int]:
+                    return [248046] if text == "<|im_end|>" else [1]
 
-        default_resp = client.post(
-            "/tokenize",
-            json={
-                "model": "test-model",
-                "prompt": "<|im_end|>",
-                "add_special_tokens": False,
-            },
-        )
+                def tokenize_segment(
+                    self, text: str, *, allow_special: bool = False
+                ) -> list[int]:
+                    if allow_special and text == "<|im_end|>":
+                        return [248046]
+                    return [27, 91, 316, 6018, 91, 29]
+
+            inner = _SegmentTokenizer()
+            mock_llm_engine._tokenizer = SimpleNamespace(
+                _tokenizer=inner, encode=inner.encode
+            )
+            expected_default = [248046]
+            expected_split = [27, 91, 316, 6018, 91, 29]
+
+        base = {
+            "model": "test-model",
+            "prompt": "<|im_end|>",
+            "add_special_tokens": False,
+        }
+        default_resp = client.post("/tokenize", json=base)
         split_resp = client.post(
-            "/tokenize",
-            json={
-                "model": "test-model",
-                "prompt": "<|im_end|>",
-                "add_special_tokens": False,
-                "split_special_tokens": True,
-            },
+            "/tokenize", json={**base, "split_special_tokens": True}
         )
 
         assert default_resp.status_code == 200
-        assert default_resp.json()["tokens"] == [200]
+        assert default_resp.json()["tokens"] == expected_default
         assert split_resp.status_code == 200
-        assert split_resp.json()["tokens"] == [
-            60,
-            124,
-            105,
-            109,
-            95,
-            101,
-            110,
-            100,
-            124,
-            62,
-        ]
-
-    def test_prompt_split_special_tokens_segment_tokenizer(
-        self, client, mock_llm_engine
-    ):
-        class _SegmentTokenizer:
-            def encode(
-                self,
-                text: str,
-                add_special_tokens: bool = True,
-                split_special_tokens: bool = False,
-            ) -> list[int]:
-                return [248046] if text == "<|im_end|>" else [1]
-
-            def tokenize_segment(
-                self, text: str, *, allow_special: bool = False
-            ) -> list[int]:
-                if allow_special and text == "<|im_end|>":
-                    return [248046]
-                return [27, 91, 316, 6018, 91, 29]
-
-        class _WrappedTokenizer:
-            def __init__(self, inner):
-                self._tokenizer = inner
-
-            def __getattr__(self, name):
-                return getattr(self._tokenizer, name)
-
-        mock_llm_engine._tokenizer = _WrappedTokenizer(_SegmentTokenizer())
-
-        default_resp = client.post(
-            "/tokenize",
-            json={
-                "model": "test-model",
-                "prompt": "<|im_end|>",
-                "add_special_tokens": False,
-            },
-        )
-        split_resp = client.post(
-            "/tokenize",
-            json={
-                "model": "test-model",
-                "prompt": "<|im_end|>",
-                "add_special_tokens": False,
-                "split_special_tokens": True,
-            },
-        )
-
-        assert default_resp.status_code == 200
-        assert default_resp.json()["tokens"] == [248046]
-        assert split_resp.status_code == 200
-        assert split_resp.json()["tokens"] == [27, 91, 316, 6018, 91, 29]
+        assert split_resp.json()["tokens"] == expected_split
 
     def test_chat_goes_through_engine_rendering(self, client, mock_llm_engine):
         response = client.post(
