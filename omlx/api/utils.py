@@ -396,6 +396,11 @@ def _chat_template_supports_tool_role(tokenizer: Any) -> bool:
     """
     if getattr(tokenizer, "has_tool_calling", False):
         return True
+    # An engine that renders the chat itself (Splash) takes OpenAI tool
+    # messages whatever its template looks like: Gemma 4's tests
+    # ``role != 'tool'`` and would be flattened by the probe below.
+    if getattr(tokenizer, "renders_tool_messages", False):
+        return True
     chat_template = getattr(tokenizer, "chat_template", None)
     if not isinstance(chat_template, str):
         return False

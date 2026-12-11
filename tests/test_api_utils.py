@@ -4078,6 +4078,49 @@ class TestChatTemplateSupportsToolRole:
 
         assert _chat_template_supports_tool_role(_Tok()) is False
 
+    def test_engine_that_renders_tool_messages_keeps_them(self):
+        """Gemma 4's template tests ``role != 'tool'``; an engine that renders
+        the chat itself must still get tool calls and results unflattened."""
+        template = (
+            "{%- for msg in messages %}"
+            "{%- if msg.role != 'tool' %}{{ msg.content }}{{ msg.tool_calls }}"
+            "{%- endif %}"
+            "{%- endfor %}"
+        )
+
+        class _Flat:
+            has_tool_calling = False
+            chat_template = template
+
+        class _Renders(_Flat):
+            renders_tool_messages = True
+
+        assert _chat_template_supports_tool_role(_Flat()) is False
+        assert _chat_template_supports_tool_role(_Renders()) is True
+
+        messages = [
+            Message(role="user", content="list files"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "ls", "arguments": "{}"},
+                    }
+                ],
+            ),
+            Message(role="tool", tool_call_id="c1", content="a.txt"),
+        ]
+        kept = extract_text_content(messages, tokenizer=_Renders())
+        assert [m["role"] for m in kept] == ["user", "assistant", "tool"]
+        assert kept[1]["tool_calls"][0]["function"]["name"] == "ls"
+        assert "[Calling tool" not in str(kept)
+
+        flat = extract_text_content(messages, tokenizer=_Flat())
+        assert "tool" not in [m["role"] for m in flat]
+
     def test_returns_false_when_only_tool_role_present(self):
         """Both the tool-role check and tool_calls must appear (false-positive guard)."""
         template = '{%- if msg.role == "tool" %}{{ msg.content }}{%- endif %}'
