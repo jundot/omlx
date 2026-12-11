@@ -1852,6 +1852,43 @@ class TestTwoLevelDiscovery:
             tmp_path / "mlx-community" / "llama-3b"
         )
 
+    def test_same_name_in_two_org_folders_registers_both(self, tmp_path):
+        """Two orgs' folders with one name both register, by org-qualified id."""
+        self._make_model(tmp_path / "strikke" / "Qwen4-mtp")
+        self._make_model(tmp_path / "mlx-community" / "Qwen4-mtp")
+        self._make_model(tmp_path / "mlx-community" / "llama-3b")
+
+        models = discover_models(tmp_path)
+        assert {mid: m.model_path for mid, m in models.items()} == {
+            "mlx-community--Qwen4-mtp": str(tmp_path / "mlx-community" / "Qwen4-mtp"),
+            "strikke--Qwen4-mtp": str(tmp_path / "strikke" / "Qwen4-mtp"),
+            "llama-3b": str(tmp_path / "mlx-community" / "llama-3b"),
+        }
+
+    def test_org_folder_model_named_like_a_flat_model(self, tmp_path):
+        """A flat folder keeps the bare id; the org folder's model is qualified."""
+        self._make_model(tmp_path / "Qwen4-mtp")
+        self._make_model(tmp_path / "mlx-community" / "Qwen4-mtp")
+
+        models = discover_models(tmp_path)
+        assert {mid: m.model_path for mid, m in models.items()} == {
+            "Qwen4-mtp": str(tmp_path / "Qwen4-mtp"),
+            "mlx-community--Qwen4-mtp": str(tmp_path / "mlx-community" / "Qwen4-mtp"),
+        }
+
+    def test_incomplete_same_name_folder_keeps_the_bare_id(self, tmp_path):
+        """A same-name folder that cannot register does not rename the model."""
+        self._make_model(tmp_path / "mlx-community" / "Qwen4-mtp")
+        partial = tmp_path / "strikke" / "Qwen4-mtp"
+        partial.mkdir(parents=True)
+        (partial / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        (partial / "model-00001-of-00002.safetensors").write_bytes(b"0" * 1000)
+
+        models = discover_models(tmp_path)
+        assert {mid: m.model_path for mid, m in models.items()} == {
+            "Qwen4-mtp": str(tmp_path / "mlx-community" / "Qwen4-mtp"),
+        }
+
 
 class TestDiscoverModelsFromDirs:
     """Tests for discover_models_from_dirs function."""
