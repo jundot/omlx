@@ -1911,6 +1911,88 @@ def contiguous_causal_gathered_qsa_decode(
     return output.transpose(0, 2, 1, 3)
 
 
+def contiguous_causal_gathered_qsa_decode_paged(
+    queries: mx.array,
+    tail_keys: mx.array | None,
+    tail_values: mx.array | None,
+    index_queries: mx.array,
+    pooled_index_keys: mx.array,
+    *,
+    pager: Any,
+    session_id: int,
+    layer_idx: int,
+    key_tokens: int,
+    num_query_heads: int,
+    num_key_value_heads: int,
+    head_dim: int,
+    indexer_head_dim: int,
+    compress_ratio: int,
+    token_budget: int,
+    head_scores: mx.array | None = None,
+) -> mx.array:
+    """Exact batch-one QSA decode backed by ``SparseKVSlabPager`` on SSD.
+
+    Runs the exact same indexer scoring and chronological block selection over
+    the 100%-UMA-resident ``pooled_index_keys``, then gathers ONLY the selected
+    KV blocks from ``pager`` (hitting the UMA LRU slot pool for ~98% of blocks
+    and parallel-fetching cold super-blocks via F_NOCACHE pread), appending any
+    incomplete tail rows before running ``_decode_qsa_sdpa``.
+    """
+    max_blocks = key_tokens // compress_ratio
+    block_budget = token_budget // compress_ratio
+    if max_blocks <= block_budget:
+        raise ValueError("paged QSA decode requires a sparse block crossover")
+
+    block_scores = None
+    if head_scores is None:
+        block_scores = _native_indexer_scores(
+            index_queries,
+            pooled_index_keys,
+            head_dim=indexer_head_dim,
+            compress_ratio=compress_ratio,
+            mask_q_offset=key_tokens - 1,
+        )
+    if block_scores is None:
+        if head_scores is None:
+            head_scores = _portable_indexer_head_scores(
+                index_queries, pooled_index_keys, indexer_head_dim
+            )
+        block_scores = mx.sum(mx.maximum(head_scores, 0), axis=-2) / math.sqrt(
+            indexer_head_dim
+        )
+
+    selected_blocks = _native_topk_indices(block_scores, block_budget)
+    if selected_blocks is None:
+        selected_blocks = mx.argpartition(
+            block_scores,
+            kth=-block_budget,
+            axis=-1,
+        )[..., -block_budget:].astype(mx.int32)
+    selected_blocks = mx.sort(selected_blocks, axis=-1)
+    mx.eval(selected_blocks)
+    selected_block_ids = selected_blocks.reshape(-1).tolist()
+
+    # Optional zero-error lookahead for downstream shared-indexer layers.
+    downstream = pager.geometry.shared_indexer_map.get(layer_idx, ())
+    if downstream:
+        pager.prefetch_logical_blocks_async(session_id, downstream, selected_block_ids)
+
+    selected_keys, selected_values = pager.gather_logical_blocks(
+        session_id, layer_idx, selected_block_ids
+    )
+    if tail_keys is not None and tail_values is not None and int(tail_keys.shape[2]) > 0:
+        selected_keys = mx.concatenate((selected_keys, tail_keys), axis=2)
+        selected_values = mx.concatenate((selected_values, tail_values), axis=2)
+
+    output = _decode_qsa_sdpa(
+        queries,
+        selected_keys,
+        selected_values,
+        head_dim**-0.5,
+    )
+    return output.transpose(0, 2, 1, 3)
+
+
 def contiguous_causal_gathered_qsa(
     queries: mx.array,
     keys: mx.array,
