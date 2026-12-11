@@ -1511,9 +1511,6 @@ class SplashEngine(BaseEngine):
             "--kv-format",
             options.kv_format,
         ]
-        # Sent for auto too: from 1.8.0 Splash defaults to the model's own
-        # precision (bf16 for Qwen4-35B-A3B and Inkling-2). Launchers before
-        # 1.6.1 refuse the flag, so they get none.
         if self._target.binary.accepts_activations:
             command += ["--activations", options.activations]
         if model != self._repo_id:
