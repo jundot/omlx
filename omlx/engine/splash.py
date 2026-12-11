@@ -1383,7 +1383,7 @@ class SplashEngine(BaseEngine):
         model_id: str,
         target: SplashTarget,
         hub_dir: Path,
-        log_dir: Path,
+        log_dir: Path | None,
         options: SplashOptions,
     ) -> None:
         self._path = Path(model_name)
@@ -1396,7 +1396,9 @@ class SplashEngine(BaseEngine):
         self._client: httpx.AsyncClient | None = None
         self._base_url = ""
         self._api_key = secrets.token_urlsafe(32)
-        self._log_path = log_dir / (self._repo_id.replace("/", "--") + ".log")
+        self._log_path = (
+            log_dir / (self._repo_id.replace("/", "--") + ".log") if log_dir else None
+        )
         self._log_offset = 0
         self._active = 0
         self._requests = 0
@@ -1429,8 +1431,16 @@ class SplashEngine(BaseEngine):
         return self._vision
 
     @property
-    def log_path(self) -> Path:
+    def log_path(self) -> Path | None:
         return self._log_path
+
+    def _log_excerpt(self) -> str:
+        if self._log_path is None:
+            return "(logs are not saved to disk)"
+        return (
+            f"{_failure_summary(self._log_path, self._log_offset)} "
+            f"(log: {self._log_path})"
+        )
 
     @property
     def max_context_tokens(self) -> int | None:
@@ -1458,11 +1468,7 @@ class SplashEngine(BaseEngine):
         process = self._process
         if process is None or process.poll() is None:
             return None
-        return (
-            f"Splash exited with code {process.returncode}: "
-            f"{_failure_summary(self._log_path, self._log_offset)} "
-            f"(log: {self._log_path})"
-        )
+        return f"Splash exited with code {process.returncode}: {self._log_excerpt()}"
 
     @contextlib.contextmanager
     def outside_requests(self, count: int = 1):
@@ -1575,10 +1581,13 @@ class SplashEngine(BaseEngine):
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
             self._options.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._log_path.parent.mkdir(parents=True, exist_ok=True)
         logger.info("Splash: starting %s (log: %s)", " ".join(command), self._log_path)
-        with open(self._log_path, "ab") as log:
-            self._log_offset = log.tell()
+        with contextlib.ExitStack() as stack:
+            log = None
+            if self._log_path is not None:
+                self._log_path.parent.mkdir(parents=True, exist_ok=True)
+                log = stack.enter_context(open(self._log_path, "ab"))
+                self._log_offset = log.tell()
             self._process = subprocess.Popen(
                 _watchdog_command(command),
                 stdout=log,
@@ -1640,9 +1649,7 @@ class SplashEngine(BaseEngine):
             if self._process.poll() is not None:
                 raise RuntimeError(
                     f"Splash exited with code {self._process.returncode} "
-                    f"while loading {self._path.name}: "
-                    f"{_failure_summary(self._log_path, self._log_offset)} "
-                    f"(log: {self._log_path})"
+                    f"while loading {self._path.name}: {self._log_excerpt()}"
                 )
             if await self._serves_model():
                 logger.info("Splash: serving %s at %s", self._repo_id, self._base_url)
@@ -1650,7 +1657,7 @@ class SplashEngine(BaseEngine):
             await asyncio.sleep(STARTUP_POLL_SECONDS)
         raise RuntimeError(
             f"Splash did not serve {self._path.name} within "
-            f"{STARTUP_TIMEOUT_SECONDS}s; see {self._log_path}"
+            f"{STARTUP_TIMEOUT_SECONDS}s; see {self._log_path or 'the server output'}"
         )
 
     async def stop(self) -> None:
@@ -1954,7 +1961,7 @@ class SplashEngine(BaseEngine):
             "splash_version": self._target.binary.version,
             "model_name": self.model_name,
             "server": self._base_url,
-            "log_path": str(self._log_path),
+            "log_path": str(self._log_path) if self._log_path else None,
             "running": self._process is not None and self._process.poll() is None,
             "requests": self._requests,
             "active_requests": self._active,

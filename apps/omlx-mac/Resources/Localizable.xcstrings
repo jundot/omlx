@@ -36160,6 +36160,30 @@
         }
       }
     },
+    "server.row.save_logs" : {
+      "comment" : "Row label for the switch that saves server logs to disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save logs to disk"
+          }
+        }
+      }
+    },
+    "server.row.save_logs.sub" : {
+      "comment" : "Sublabel explaining the switch that saves server logs to disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off: no log files are written, and server output is discarded. Existing logs are kept. Takes effect after a server restart."
+          }
+        }
+      }
+    },
     "server.row.usage_history" : {
       "comment" : "Row label for the switch that records local hourly usage history",
       "extractionState" : "manual",
