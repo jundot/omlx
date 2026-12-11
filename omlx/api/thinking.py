@@ -10,6 +10,7 @@ their chain-of-thought reasoning in <think>...</think> tags.
 """
 
 import re
+from collections import deque
 from collections.abc import Callable, Sequence
 from typing import List, Optional, Tuple
 
@@ -18,7 +19,7 @@ from ..utils.tokenizer import is_qwen3_model
 # Tags used for thinking blocks
 _OPEN_TAG = "<think>"
 _CLOSE_TAG = "</think>"
-_OPEN_LEN = len(_OPEN_TAG)   # 7
+_OPEN_LEN = len(_OPEN_TAG)  # 7
 _CLOSE_LEN = len(_CLOSE_TAG)  # 8
 _MINIMAX_OPEN_TAG = "<mm:think>"
 _MINIMAX_CLOSE_TAG = "</mm:think>"
@@ -36,10 +37,10 @@ def normalize_think_tags(text: str) -> str:
 
 
 # Regex for non-streaming extraction (complete text)
-_THINKING_PATTERN = re.compile(r'<think>(.*?)</think>', re.DOTALL)
+_THINKING_PATTERN = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 # Handle case where <think> is missing but </think> is present
 # (scheduler prepends <think>\n but the tag may be split)
-_THINKING_TAIL_PATTERN = re.compile(r'^(.*?)</think>', re.DOTALL)
+_THINKING_TAIL_PATTERN = re.compile(r"^(.*?)</think>", re.DOTALL)
 
 
 def _safe_tokenizer_attr(tokenizer, attr: str, default=None):
@@ -129,6 +130,251 @@ def final_turn_start(tokenizer, prompt_token_ids: Sequence[int]) -> int | None:
     return None
 
 
+def _think_start_token_ids(tokenizer) -> list[int] | None:
+    think_start_id = _single_token_id(_safe_tokenizer_attr(tokenizer, "think_start_id"))
+    if think_start_id is not None:
+        return [think_start_id]
+
+    think_start_tag = _safe_tokenizer_attr(tokenizer, "think_start", _OPEN_TAG)
+    encoded = _encode_prompt_ids(tokenizer, think_start_tag or _OPEN_TAG)
+    if encoded:
+        return encoded
+
+    token_id = _convert_token_to_id(tokenizer, _OPEN_TAG)
+    if token_id is not None:
+        return [token_id]
+    return None
+
+
+def _piece_decoder(tokenizer) -> Callable[[int], str | None] | None:
+    """Single-token surface text used for quoted-tag detection.
+
+    ``tokenizer.decode`` on one token is tried first because it applies the
+    model's byte fixes; ``convert_ids_to_tokens`` + ``convert_tokens_to_string``
+    is the fallback. Tag characters are ASCII, so pieces that produce
+    multi-byte replacement characters can never compose a think tag and need
+    no further handling.
+    """
+    decode = _safe_tokenizer_attr(tokenizer, "decode")
+    convert_ids = _safe_tokenizer_attr(tokenizer, "convert_ids_to_tokens")
+    convert_str = _safe_tokenizer_attr(tokenizer, "convert_tokens_to_string")
+    if not callable(decode) and not callable(convert_ids):
+        return None
+
+    def piece_of(token_id: int) -> str | None:
+        if callable(decode):
+            try:
+                text = decode([int(token_id)])
+                if isinstance(text, str):
+                    return text
+            except Exception:
+                pass
+        try:
+            piece = convert_ids([int(token_id)])[0]
+        except Exception:
+            return None
+        if callable(convert_str):
+            try:
+                text = convert_str([piece])
+                if isinstance(text, str):
+                    return text
+            except Exception:
+                return None
+        return piece if isinstance(piece, str) else None
+
+    return piece_of
+
+
+# Sentinels replace real think tags in text marked by ThinkTagMarker; a
+# literal tag the model emitted as ordinary text stays text and can no
+# longer open or close a thinking block. The sentinels contain NUL, which
+# detokenizers do not emit, so they cannot collide with model output.
+THINK_OPEN_SENTINEL = "\x00think\x00"
+THINK_CLOSE_SENTINEL = "\x00/think\x00"
+
+
+class ThinkTagMarker:
+    """Rewrites streamed text so think tags only count when they are real.
+
+    The text-level parsers cannot tell a real ``</think>`` from the same
+    characters the model emitted as ordinary text tokens (a tag quoted in a
+    code sample, for example). Token ids can: the real tag is the model's
+    think token sequence, a quoted tag is other tokens that happen to decode
+    to the same characters.
+
+    ``feed(text, token_ids)`` pairs each tag occurrence in the text with the
+    next pending event from the token stream — decode order is token order,
+    so occurrences and events stay aligned even when a detokenizer holds
+    text past the chunk that carried its ids. Real occurrences are replaced
+    by ``THINK_*_SENTINEL``; quoted occurrences stay literal.
+    """
+
+    def __init__(
+        self,
+        open_ids: Sequence[int] | None,
+        close_ids: Sequence[int] | None,
+        piece_of: Callable[[int], str | None],
+    ):
+        self._open_seq = list(open_ids or ())
+        self._close_seq = list(close_ids or ())
+        self._piece_of = piece_of
+        self._events: deque[str] = deque()  # "real" | "text"
+        self._id_tail: list[int] = []
+        self._piece_tail = ""
+        self._text_tail = ""
+        self._leading_open = False
+        self._first_text = True
+
+    def assume_leading_open(self) -> None:
+        """The prompt-side ``<think>`` prepend arrives as bare text, with no
+        token behind it; count it as a real open when it leads the stream."""
+        self._leading_open = True
+
+    def feed(self, text: str, token_ids: Sequence[int] | None) -> str:
+        self._feed_ids(token_ids)
+        return self._feed_text(text)
+
+    def finish(self) -> str:
+        tail, self._text_tail, self._piece_tail = self._text_tail, "", ""
+        return tail
+
+    def _feed_ids(self, token_ids) -> None:
+        if token_ids:
+            self._id_tail.extend(int(t) for t in token_ids)
+        tail = self._id_tail
+        i = 0
+        while i < len(tail):
+            matched = None
+            ambiguous = False
+            for seq in (self._open_seq, self._close_seq):
+                n = len(seq)
+                if not n:
+                    continue
+                window = tail[i : i + n]
+                if window == seq:
+                    matched = n
+                    break
+                if window == seq[: len(window)]:
+                    ambiguous = True
+            if ambiguous and matched is None:
+                break
+            if matched is not None:
+                self._flush_piece_events()
+                self._events.append("real")
+                i += matched
+            else:
+                piece = self._piece_of(tail[i])
+                if piece is not None:
+                    self._piece_tail += piece
+                i += 1
+        del tail[:i]
+        self._flush_piece_events()
+
+    def _flush_piece_events(self) -> None:
+        tail = self._piece_tail
+        i = 0
+        while True:
+            lt = tail.find("<", i)
+            if lt < 0:
+                self._piece_tail = ""
+                return
+            for tag in (_OPEN_TAG, _CLOSE_TAG):
+                if tail.startswith(tag, lt):
+                    self._events.append("text")
+                    i = lt + len(tag)
+                    break
+            else:
+                if _could_be_tag_prefix(tail[lt:]):
+                    self._piece_tail = tail[lt:]
+                    return
+                i = lt + 1
+
+    def _feed_text(self, text: str) -> str:
+        if self._first_text and text:
+            self._first_text = False
+            if self._leading_open and text.startswith(_OPEN_TAG):
+                self._events.appendleft("real")
+        text = self._text_tail + text
+        self._text_tail = ""
+        out = []
+        i = 0
+        while True:
+            lt = text.find("<", i)
+            if lt < 0:
+                out.append(text[i:])
+                break
+            tag = None
+            if text.startswith(_OPEN_TAG, lt):
+                tag = _OPEN_TAG
+            elif text.startswith(_CLOSE_TAG, lt):
+                tag = _CLOSE_TAG
+            if tag is None:
+                if _could_be_tag_prefix(text[lt:]):
+                    out.append(text[i:lt])
+                    self._text_tail = text[lt:]
+                    break
+                out.append(text[i : lt + 1])
+                i = lt + 1
+                continue
+            out.append(text[i:lt])
+            # An occurrence with no pending event defaults to real: engines
+            # that never forward token ids keep today's text-level behavior,
+            # and a real tag whose ids were dropped with its chunk (stop
+            # flushes) still separates channels.
+            event = self._events.popleft() if self._events else "real"
+            if event == "real":
+                out.append(
+                    THINK_OPEN_SENTINEL if tag == _OPEN_TAG else THINK_CLOSE_SENTINEL
+                )
+            else:
+                out.append(tag)
+            i = lt + len(tag)
+        return "".join(out)
+
+
+def _could_be_tag_prefix(text: str) -> bool:
+    """True when ``text`` is a proper prefix of a think tag (open or close)."""
+    length = len(text)
+    return any(
+        length < len(tag) and tag[:length] == text for tag in (_OPEN_TAG, _CLOSE_TAG)
+    )
+
+
+def think_tag_marker(
+    tokenizer, *, start_in_thinking: bool = False
+) -> ThinkTagMarker | None:
+    """Build a marker for ``tokenizer``, or None when no think ids resolve."""
+    if tokenizer is None:
+        return None
+    # The piece probe is cheap (attribute lookup); resolving ids can call
+    # tokenizer.encode twice, so only spend that when a marker can exist.
+    piece_of = _piece_decoder(tokenizer)
+    if piece_of is None:
+        return None
+    open_ids = _think_start_token_ids(tokenizer)
+    close_ids = _think_end_token_ids(tokenizer)
+    if not open_ids and not close_ids:
+        return None
+    marker = ThinkTagMarker(open_ids, close_ids, piece_of)
+    if start_in_thinking:
+        marker.assume_leading_open()
+    return marker
+
+
+def mark_think_tag_text(
+    text: str,
+    token_ids: Sequence[int] | None,
+    tokenizer,
+    *,
+    start_in_thinking: bool = False,
+) -> str:
+    """One-shot marking for complete outputs (non-streaming callers)."""
+    marker = think_tag_marker(tokenizer, start_in_thinking=start_in_thinking)
+    if marker is None:
+        return text
+    return marker.feed(text, token_ids) + marker.finish()
+
+
 def leading_thinking_only(tokenizer) -> bool:
     """Whether the model only thinks in one block at the start of its output.
 
@@ -158,15 +404,11 @@ def prompt_opens_thinking(
     in the visible tag. When the caller already has prompt ids from the same
     tokenizer path as the scheduler, those ids are authoritative.
     """
-    think_tag = (
-        _safe_tokenizer_attr(tokenizer, "think_start", _OPEN_TAG) or _OPEN_TAG
-    )
+    think_tag = _safe_tokenizer_attr(tokenizer, "think_start", _OPEN_TAG) or _OPEN_TAG
     if tokenizer is None:
         return prompt.rstrip().endswith(think_tag), think_tag
 
-    think_start_id = _single_token_id(
-        _safe_tokenizer_attr(tokenizer, "think_start_id")
-    )
+    think_start_id = _single_token_id(_safe_tokenizer_attr(tokenizer, "think_start_id"))
     if think_start_id is None:
         think_start_id = _convert_token_to_id(tokenizer, think_tag)
     if think_start_id is None:
@@ -205,6 +447,8 @@ def extract_thinking(
     truncated: bool = False,
     start_in_thinking: bool = False,
     leading_only: bool = False,
+    open_tag: str = _OPEN_TAG,
+    close_tag: str = _CLOSE_TAG,
 ) -> Tuple[str, str]:
     """Extract thinking and content from complete text.
 
@@ -240,11 +484,19 @@ def extract_thinking(
     the start of ``text`` is thinking, up to its first close tag; every later
     tag is content.
 
+    ``open_tag``/``close_tag`` default to the literal think tags; token-marked
+    callers pass the ``THINK_*_SENTINEL`` pair so only real tags separate
+    channels and literal quoted tags stay ordinary text. With custom tags the
+    MiniMax/HY3 alternates are not normalized — under token marking those
+    strings are quoted text by definition.
+
     Args:
         text: Complete model output text.
         truncated: Keep unfinished thinking in its channel on length termination.
         start_in_thinking: The prompt opened a think block before ``text``.
         leading_only: Only a block at the start of ``text`` is thinking.
+        open_tag: Marker that opens a thinking block.
+        close_tag: Marker that closes a thinking block.
 
     Returns:
         Tuple of (thinking_content, regular_content).
@@ -252,71 +504,108 @@ def extract_thinking(
     if not text:
         return ("", "")
 
-    text = normalize_think_tags(text)
+    default_tags = open_tag == _OPEN_TAG and close_tag == _CLOSE_TAG
+    if default_tags:
+        text = normalize_think_tags(text)
 
-    if start_in_thinking and not text.lstrip().startswith(_OPEN_TAG):
-        text = _OPEN_TAG + text
+    if start_in_thinking and not text.lstrip().startswith(open_tag):
+        text = open_tag + text
 
     if leading_only:
-        return _extract_leading_thinking(text, truncated, start_in_thinking)
+        return _restore_think_pair(
+            _extract_leading_thinking(
+                text, truncated, start_in_thinking, open_tag, close_tag
+            ),
+            open_tag,
+            close_tag,
+        )
+
+    open_len = len(open_tag)
+    block_pattern = re.compile(
+        re.escape(open_tag) + "(.*?)" + re.escape(close_tag), re.DOTALL
+    )
 
     thinking_parts = []
     remaining = text
 
     # Extract all <think>...</think> blocks
     while True:
-        match = _THINKING_PATTERN.search(remaining)
+        match = block_pattern.search(remaining)
         if not match:
             break
         thinking_parts.append(match.group(1))
-        remaining = remaining[:match.start()] + remaining[match.end():]
+        remaining = remaining[: match.start()] + remaining[match.end() :]
 
-    if truncated and _OPEN_TAG in remaining:
-        before, after = remaining.split(_OPEN_TAG, 1)
+    if truncated and open_tag in remaining:
+        before, after = remaining.split(open_tag, 1)
         thinking_parts.append(after)
         remaining = before
 
     if thinking_parts:
         thinking = "\n".join(thinking_parts).strip()
-        return (thinking, remaining.strip())
+        return _restore_think_pair((thinking, remaining.strip()), open_tag, close_tag)
 
     # Handle partial: content before </think> without <think> tag
-    if '</think>' in text and '<think>' not in text:
-        match = _THINKING_TAIL_PATTERN.match(text)
+    if close_tag in text and open_tag not in text:
+        match = re.match("^(.*?)" + re.escape(close_tag), text, re.DOTALL)
         if match:
             thinking = match.group(1).strip()
-            remaining = text[match.end():].strip()
-            return (thinking, remaining)
+            remaining = text[match.end() :].strip()
+            return _restore_think_pair((thinking, remaining), open_tag, close_tag)
 
     # Malformed: <think> opened but never closed. Drop the open tag and
     # treat the remainder as content so the answer body is not empty.
-    if '<think>' in text and '</think>' not in text:
-        idx = text.index('<think>')
+    if open_tag in text and close_tag not in text:
+        idx = text.index(open_tag)
         before = text[:idx]
-        after = text[idx + _OPEN_LEN:]
-        return ("", (before + after).strip())
+        after = text[idx + open_len :]
+        return _restore_think_pair(("", (before + after).strip()), open_tag, close_tag)
 
-    return ("", text)
+    return _restore_think_pair(("", text), open_tag, close_tag)
+
+
+def _restore_think_pair(
+    pair: tuple[str, str], open_tag: str, close_tag: str
+) -> tuple[str, str]:
+    """Translate unmatched custom markers in extracted channels back to the
+    literal tags they stood for.
+
+    A marker that survives extraction — the content channel passes it
+    through unmatched — is literal text for the client, not a control
+    byte."""
+    if open_tag == _OPEN_TAG and close_tag == _CLOSE_TAG:
+        return pair
+    thinking, content = pair
+    return (
+        thinking.replace(open_tag, _OPEN_TAG).replace(close_tag, _CLOSE_TAG),
+        content.replace(open_tag, _OPEN_TAG).replace(close_tag, _CLOSE_TAG),
+    )
 
 
 def _extract_leading_thinking(
-    text: str, truncated: bool, start_in_thinking: bool
+    text: str,
+    truncated: bool,
+    start_in_thinking: bool,
+    open_tag: str = _OPEN_TAG,
+    close_tag: str = _CLOSE_TAG,
 ) -> Tuple[str, str]:
+    open_len = len(open_tag)
+    close_len = len(close_tag)
     body = text.lstrip()
-    if body.startswith(_OPEN_TAG):
-        body = body[_OPEN_LEN:]
-    elif body.startswith(_CLOSE_TAG):
+    if body.startswith(open_tag):
+        body = body[open_len:]
+    elif body.startswith(close_tag):
         # The model skipped thinking and wrote only the close tag, which
         # ThinkingParser drops before the answer too.
-        return ("", body[_CLOSE_LEN:].strip())
+        return ("", body[close_len:].strip())
     elif not start_in_thinking:
         return ("", text)
-    end = body.find(_CLOSE_TAG)
+    end = body.find(close_tag)
     if end < 0:
         # Unclosed: thinking when cut off by the length limit, otherwise the
         # same recovery as extract_thinking (the body is the answer).
         return (body.strip(), "") if truncated else ("", body.strip())
-    return (body[:end].strip(), body[end + _CLOSE_LEN :].strip())
+    return (body[:end].strip(), body[end + close_len :].strip())
 
 
 class ThinkingParser:
@@ -341,9 +630,25 @@ class ThinkingParser:
         t, c = parser.finish()
     """
 
-    def __init__(self, start_in_thinking: bool = False, leading_only: bool = False):
+    def __init__(
+        self,
+        start_in_thinking: bool = False,
+        leading_only: bool = False,
+        open_tag: str = _OPEN_TAG,
+        close_tag: str = _CLOSE_TAG,
+    ):
         self._in_thinking: bool = start_in_thinking
         self._buffer: str = ""  # Buffer for potential partial tags
+        # Token-marked callers pass the THINK_*_SENTINEL pair so only real
+        # tags separate channels; literal quoted tags stay ordinary text.
+        self._open_tag = open_tag
+        self._close_tag = close_tag
+        self._open_len = len(open_tag)
+        self._close_len = len(close_tag)
+        default_tags = open_tag == _OPEN_TAG and close_tag == _CLOSE_TAG
+        self._alt_tags = (_HY3_OPEN_TAG, _HY3_CLOSE_TAG) if default_tags else ()
+        self._tags = (open_tag, close_tag) + self._alt_tags
+        self._tag_first_chars = frozenset(tag[0] for tag in self._tags)
         # Leading-only (see ``leading_thinking_only``): tags count until the
         # leading block closes or the answer starts, then all text is content.
         self._leading_only = leading_only
@@ -383,7 +688,7 @@ class ThinkingParser:
             if self._tags_done:
                 content_out.append(text[i:])
                 break
-            if text[i] == '<':
+            if text[i] in self._tag_first_chars:
                 # Check if this could be a tag start
                 remaining = text[i:]
 
@@ -391,23 +696,33 @@ class ThinkingParser:
                 # which also takes the scheduler's prefix of a prompt-opened block.
                 can_open = not self._leading_only or not self._text_seen
                 # Try to match <think>
-                if can_open and remaining.startswith(_OPEN_TAG):
+                if can_open and remaining.startswith(self._open_tag):
                     self._in_thinking = True
-                    i += _OPEN_LEN
+                    i += self._open_len
                     continue
 
-                if can_open and remaining.startswith(_HY3_OPEN_TAG):
+                if remaining.startswith(self._open_tag):
+                    # A real open marker in a state that cannot reopen —
+                    # emit it whole so _restore_tags renders the literal tag.
+                    if self._in_thinking:
+                        thinking_out.append(self._open_tag)
+                    else:
+                        content_out.append(self._open_tag)
+                    i += self._open_len
+                    continue
+
+                if self._alt_tags and can_open and remaining.startswith(_HY3_OPEN_TAG):
                     self._in_thinking = True
                     i += len(_HY3_OPEN_TAG)
                     continue
 
                 # Try to match </think>
-                if remaining.startswith(_CLOSE_TAG):
+                if remaining.startswith(self._close_tag):
                     self._close_thinking()
-                    i += _CLOSE_LEN
+                    i += self._close_len
                     continue
 
-                if remaining.startswith(_HY3_CLOSE_TAG):
+                if self._alt_tags and remaining.startswith(_HY3_CLOSE_TAG):
                     self._close_thinking()
                     i += len(_HY3_CLOSE_TAG)
                     continue
@@ -418,12 +733,12 @@ class ThinkingParser:
                     self._buffer = remaining
                     break
 
-                # Not a tag, emit the '<' as regular content
+                # Not a tag, emit the char as regular content
                 self._text_seen = True
                 if self._in_thinking:
-                    thinking_out.append('<')
+                    thinking_out.append(text[i])
                 else:
-                    content_out.append('<')
+                    content_out.append(text[i])
                     if self._leading_only:
                         self._tags_done = True
                 i += 1
@@ -438,13 +753,25 @@ class ThinkingParser:
                         self._tags_done = True
                 i += 1
 
-        thinking_delta = "".join(thinking_out)
-        content_delta = "".join(content_out)
+        thinking_delta = self._restore_tags("".join(thinking_out))
+        content_delta = self._restore_tags("".join(content_out))
         if thinking_delta:
             self._thinking_accumulated.append(thinking_delta)
         if content_delta:
             self._content_emitted = True
         return (thinking_delta, content_delta)
+
+    def _restore_tags(self, text: str) -> str:
+        """Emit unmatched markers as the literal tags they stood for.
+
+        A marker that survives to output — an unmatched sentinel the
+        content channel passes through, or a partial one in the finish
+        buffer — is literal text for the client, not control bytes."""
+        if self._open_tag == _OPEN_TAG and self._close_tag == _CLOSE_TAG:
+            return text
+        return text.replace(self._open_tag, _OPEN_TAG).replace(
+            self._close_tag, _CLOSE_TAG
+        )
 
     def _close_thinking(self) -> None:
         self._in_thinking = False
@@ -486,7 +813,7 @@ class ThinkingParser:
         ):
             recovered = "".join(self._thinking_accumulated) + partial
             self._content_emitted = True
-            return ("", recovered)
+            return ("", self._restore_tags(recovered))
 
         if not partial:
             return ("", "")
@@ -494,29 +821,25 @@ class ThinkingParser:
         # Partial tag never completed — emit it as-is in the current mode.
         if self._in_thinking:
             self._thinking_accumulated.append(partial)
-            return (partial, "")
+            return (self._restore_tags(partial), "")
         else:
             self._content_emitted = True
-            return ("", partial)
+            return ("", self._restore_tags(partial))
 
-    @staticmethod
-    def _could_be_tag(text: str) -> bool:
+    def _could_be_tag(self, text: str) -> bool:
         """Check if text could be the start of a <think> or </think> tag.
 
         Returns True if text is a proper prefix of either tag but not
         yet a complete match.
         """
         length = len(text)
-        if length >= len(_HY3_CLOSE_TAG):
+        longest = max(len(tag) for tag in self._tags)
+        if length >= longest:
             # Long enough to determine - not a partial tag
             return False
 
         # Check against all recognised tags
-        for tag in (_OPEN_TAG, _CLOSE_TAG, _HY3_OPEN_TAG, _HY3_CLOSE_TAG):
-            if length < len(tag) and tag[:length] == text:
-                return True
-
-        return False
+        return any(length < len(tag) and tag[:length] == text for tag in self._tags)
 
 
 class ThinkingBudgetProcessor:
@@ -654,7 +977,11 @@ class ThinkingBudgetProcessor:
             return
 
         # Detect re-entry into thinking (rare but possible)
-        if not self._in_thinking and self._think_start_id and token_id == self._think_start_id:
+        if (
+            not self._in_thinking
+            and self._think_start_id
+            and token_id == self._think_start_id
+        ):
             self._in_thinking = True
             self._done = False
             self._thinking_tokens = 0
