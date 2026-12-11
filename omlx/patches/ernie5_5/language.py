@@ -677,24 +677,28 @@ class Indexer(nn.Module):
         length, total = q.shape[2], k.shape[2]
         start = total - length
         keys = k.swapaxes(-1, -2)
-        weights = weights.transpose(0, 2, 1)[..., None]
-        rows = []
+        columns = weights.transpose(0, 2, 1)[..., None]
+        picks, ranked = [], []
         for r in range(length):
             size = start + r + 1
             if size <= self.topk + self.window:
-                ids = mx.arange(size)
-            else:
-                dots = mx.contiguous(q[:, :, r : r + 1]) @ keys
-                scores = _index_scores(dots, weights[:, :, r : r + 1])[0, 0, :, :size]
-                valid = mx.arange(size) <= size - 1 - self.window
-                if visible is not None:
-                    valid = valid & visible[:size]
-                ranked = mx.where(valid, scores, -mx.inf)
-                top = mx.argpartition(-ranked, kth=self.topk - 1, axis=-1)
+                picks.append(mx.arange(size))
+                continue
+            dots = mx.contiguous(q[:, :, r : r + 1]) @ keys
+            older = size - self.window
+            scores = kernels.index_scores(dots, weights[:, r], older)
+            if scores is None:
+                scores = _index_scores(dots, columns[:, :, r : r + 1])[0, 0]
+                scores = mx.where(mx.arange(total) < older, scores, -mx.inf)
+            if visible is not None:
+                scores = mx.where(visible, scores, -mx.inf)
+            ranked.append(scores)
+        if ranked:
+            tops = kernels.top_indices(mx.concatenate(ranked), self.topk)
+            for top, size in zip(tops, range(total - len(ranked) + 1, total + 1)):
                 recent = mx.arange(size - self.window, size)
-                ids = mx.concatenate([top[0, : self.topk], recent])
-            rows.append((ids, None if visible is None else visible[ids]))
-        return rows
+                picks.append(mx.concatenate([top, recent]))
+        return [(ids, None if visible is None else visible[ids]) for ids in picks]
 
     def _rank(self, q, keys, weights, start):
         weights = weights.astype(q.dtype)
