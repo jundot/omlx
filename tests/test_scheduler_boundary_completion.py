@@ -852,3 +852,23 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     finally:
         release.set()
         scheduler.shutdown()
+
+
+def test_skip_cache_store_writes_no_boundary_snapshots(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "rotating")
+    request = Request(
+        request_id="no-store",
+        prompt=list(range(3, 10)),
+        sampling_params=SamplingParams(max_tokens=3, temperature=0),
+        skip_cache_store=True,
+    )
+    try:
+        scheduler.add_request(request)
+        for _ in range(50):
+            scheduler.step()
+            if request.request_id not in scheduler.requests:
+                break
+        assert request.num_output_tokens == 3
+        assert scheduler._boundary_snapshot_diagnostics.snapshot()["captures"] == 0
+    finally:
+        scheduler.shutdown()

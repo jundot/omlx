@@ -180,13 +180,16 @@ class TestJunctionEnd:
     """A prompt that leaves a recent sequence off the grid plans a shared tail there."""
 
     @staticmethod
-    def _plan(stored, prompt, cached, *, gen_start=0, stateful=True):
+    def _plan(
+        stored, prompt, cached, *, gen_start=0, stateful=True, skip_cache_store=False
+    ):
         sched = _make_scheduler()
         sched._boundary_snapshot_required = stateful
         if stored is not None:
             sched._cache_probe_seqs.append(("req-old", stored))
         request = _request(prompt, cached_tokens=cached)
         request.generation_prompt_start = gen_start
+        request.skip_cache_store = skip_cache_store
         sched._log_prefix_divergence(request)
         sched._resolve_junction_end(request)
         return getattr(request, "junction_end", 0)
@@ -196,6 +199,9 @@ class TestJunctionEnd:
         prompt = list(range(5000)) + [-1] * 200
         # 5000 shared tokens, 4096 restorable: 904 tokens the tail saves.
         assert self._plan(stored, prompt, 4096, gen_start=5190) == 5000
+        assert (
+            self._plan(stored, prompt, 4096, gen_start=5190, skip_cache_store=True) == 0
+        )
 
     @pytest.mark.parametrize(
         "name,stored,prompt,cached,gen_start,stateful",
