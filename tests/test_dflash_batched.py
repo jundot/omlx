@@ -1478,6 +1478,25 @@ def test_drafter_kept_for_bf16_target_or_out_of_range_weights():
     assert big.weight.dtype == mx.bfloat16
 
 
+def test_drafter_kept_when_target_embedding_has_non_floating_scales_or_missing():
+    model = _bf16_drafter()
+
+    mxfp4_target = nn.Module()
+    mxfp4_target.language_model = nn.Module()
+    mxfp4_target.language_model.model = nn.Module()
+    mxfp4_target.language_model.model.embed_tokens = nn.QuantizedEmbedding(
+        8, 32, group_size=32, bits=4, mode="mxfp4"
+    )
+    assert dd._target_float_dtype(mxfp4_target) is None
+    assert dd.match_target_dtype(model, mxfp4_target) == 0
+    assert model.weight.dtype == mx.bfloat16
+
+    bare_target = nn.Module()
+    assert dd._target_float_dtype(bare_target) is None
+    assert dd.match_target_dtype(model, bare_target) == 0
+    assert model.weight.dtype == mx.bfloat16
+
+
 def _as_dtype(drafter, dtype):
     drafter.model.update(
         nn.utils.tree_map(
