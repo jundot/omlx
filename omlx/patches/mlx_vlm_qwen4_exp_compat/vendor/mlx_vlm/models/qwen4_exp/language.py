@@ -5540,38 +5540,45 @@ class Qwen4ExpModel(nn.Module):
                 self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
                     inputs, cache[index]
                 )
+        from omlx.patches.qwen35_moe_routed_decode import (
+            offload_check_resolve,
+            offload_check_scope,
+        )
+
         write = None
-        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            layer_mask = ssm_mask if layer.is_linear else fa_mask
-            hidden_states = layer(
-                hidden_states,
-                inputs,
-                mask=layer_mask,
-                cache=layer_cache,
-                position_ids=position_ids,
-                gdn_sink=gdn_sink,
-                target_verify=target_verify,
-                write=write,
-                defer_write=defer_write,
-                attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
-            )
-            if defer_write:
-                hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
-            ):
-                mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and not draft_capture and index in capture:
-                if write is None:
-                    mixed = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify
-                    )
-                else:
-                    mixed, hidden_states = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify, write=write
-                    )
-                    write = None
-                hidden_sink.append(mixed)
+        with offload_check_scope():
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                layer_mask = ssm_mask if layer.is_linear else fa_mask
+                hidden_states = layer(
+                    hidden_states,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                    attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
+                )
+                if defer_write:
+                    hidden_states, write = hidden_states[0], hidden_states[1:]
+                if eager and (
+                    index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    offload_check_resolve()
+                    mx.async_eval(hidden_states, *(write or ()))
+                if hidden_sink is not None and not draft_capture and index in capture:
+                    if write is None:
+                        mixed = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify
+                        )
+                    else:
+                        mixed, hidden_states = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    hidden_sink.append(mixed)
 
         mixed = None
         if write is not None:

@@ -196,6 +196,17 @@ class CheckpointExpertStore:
         return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
     @staticmethod
+    def read_into(plan: _ReadPlan, dest) -> None:
+        """Read the plan's bytes straight into the writable buffer ``dest``."""
+        view = memoryview(dest).cast("B")
+        got = 0
+        while got < plan.nbytes:
+            n = os.preadv(plan.fd, [view[got:]], plan.offset + got)
+            if not n:
+                raise OSError(f"short read of {plan.nbytes} bytes at {plan.offset}")
+            got += n
+
+    @staticmethod
     def to_mx(plan: _ReadPlan, raw: bytes) -> mx.array:
         """Reinterpret a plan's bytes as its array (host-side, one copy)."""
         out = mx.array(np.frombuffer(raw, dtype=plan.np_dtype).reshape(plan.shape))
@@ -290,9 +301,9 @@ def _shutdown_io_pool() -> None:
         pool.shutdown(wait=True)
 
 
-# Eviction score decay (the best setting of a replayed-trace grid).
+# Eviction score decay (every 32 calls missed 4-9% less than every 4 in replays).
 _SCORE_DECAY = 0.7
-_SCORE_DECAY_EVERY = 4
+_SCORE_DECAY_EVERY = 32
 
 # Poll interval while the overlap path waits on reads (see _GpuKeepalive).
 _KEEPALIVE_PERIOD_S = 50e-6
@@ -350,6 +361,31 @@ def _drain(pending: dict) -> None:
         wait(futures)
 
 
+class _ResidentSlots(dict):
+    """Slot arrays by projection; fused ``gate_up`` also reads as its two halves."""
+
+    def __init__(self, arrays: dict, gate_rows: int | None = None):
+        super().__init__(arrays)
+        self.gate_rows = gate_rows
+
+    def __getitem__(self, name: str) -> list:
+        if (
+            self.gate_rows is not None
+            and name in ("gate_proj", "up_proj")
+            and not dict.__contains__(self, name)
+        ):
+            rows = (
+                slice(0, self.gate_rows)
+                if name == "gate_proj"
+                else slice(self.gate_rows, None)
+            )
+            return [
+                None if a is None else a[:, rows]
+                for a in dict.__getitem__(self, "gate_up")
+            ]
+        return dict.__getitem__(self, name)
+
+
 class ExpertCache:
     """Contiguous resident slots over one layer's experts.
 
@@ -393,8 +429,27 @@ class ExpertCache:
             )
             for name in self.projs
         }
+        # One gate+up slot array (gate rows first), the fused kernels' layout.
+        self.gate_rows = None
+        g, u = self._slot_specs["gate_proj"], self._slot_specs["up_proj"]
+        if self.qparams["gate_proj"] == self.qparams["up_proj"] and all(
+            (a is None and b is None)
+            or (a is not None and b is not None and a == b)
+            for a, b in zip(g, u)
+        ):
+            self.gate_rows = g[0][0][0]
+            self._slot_specs = {
+                "gate_up": [
+                    None if spec is None else ((2 * spec[0][0],) + spec[0][1:], spec[1])
+                    for spec in g
+                ],
+                "down_proj": self._slot_specs["down_proj"],
+            }
+            self.qparams["gate_up"] = self.qparams["gate_proj"]
         self.score = np.zeros(self.n_experts, dtype=np.float32)
         self._calls = 0
+        # Set: installs write the existing buffers, so already-built graphs read them.
+        self._inplace = False
         self.hits = self.misses = 0
         self.fetched_bytes = 0
         self._allocate(self.full_capacity)
@@ -403,17 +458,21 @@ class ExpertCache:
     def _allocate(self, capacity: int) -> None:
         """Replace the slots with ``capacity`` empty ones, dropping every expert."""
         self.capacity = capacity
-        self.resident: dict[str, list] = {
-            name: [
-                None if spec is None else mx.zeros((capacity,) + spec[0], dtype=spec[1])
-                for spec in specs
-            ]
-            for name, specs in self._slot_specs.items()
-        }
+        self.resident: dict[str, list] = _ResidentSlots(
+            {
+                name: [
+                    None if spec is None else mx.zeros((capacity,) + spec[0], dtype=spec[1])
+                    for spec in specs
+                ]
+                for name, specs in self._slot_specs.items()
+            },
+            self.gate_rows,
+        )
         self.slot_of: dict[int, int] = {}  # Expert id -> slot
         self.slot_expert = np.full(capacity, -1, dtype=np.int64)
         self.free = list(range(capacity))
         self.map = mx.full((self.n_experts,), -1, dtype=mx.int32)
+        self._views = None
         self.warm = False
 
     def _resize(self, capacity: int) -> None:
@@ -439,10 +498,13 @@ class ExpertCache:
                 out[:n] = a[:n] if in_place else mx.take(a, index, axis=0)
             return out
 
-        resident = {
-            name: [None if a is None else rows(a) for a in triple]
-            for name, triple in self.resident.items()
-        }
+        resident = _ResidentSlots(
+            {
+                name: [None if a is None else rows(a) for a in triple]
+                for name, triple in self.resident.items()
+            },
+            self.gate_rows,
+        )
         slot_map = np.full(self.n_experts, -1, dtype=np.int32)
         slot_map[experts] = np.arange(n, dtype=np.int32)
         expert_map = mx.array(slot_map)
@@ -452,6 +514,7 @@ class ExpertCache:
         )
         self.resident = resident
         self.map = expert_map
+        self._views = None
         self.capacity = capacity
         self.slot_of = {int(e): s for s, e in enumerate(experts.tolist())}
         self.slot_expert = np.full(capacity, -1, dtype=np.int64)
@@ -484,7 +547,8 @@ class ExpertCache:
         """Read plans for expert ``e``'s tensors, in slot-write order."""
         out = []
         for name in self.projs:
-            rb = self.resident[name][2]
+            specs = self._slot_specs.get(name) or self._slot_specs["gate_up"]
+            rb = specs[2]
             out.append((name, 0, self.disk.plan(name, "weight", e)))
             out.append((name, 1, self.disk.plan(name, "scales", e)))
             if rb is not None and self.disk.has(name, "biases"):
@@ -512,14 +576,128 @@ class ExpertCache:
         old_e = int(self.slot_expert[slot])
         del self.slot_of[old_e]
         self.slot_expert[slot] = -1
-        self.map[old_e] = -1
+        self._set_map(old_e, -1)
         return slot
+
+    def _buffer_views(self) -> dict:
+        """Writable host views of the slot arrays and the map."""
+        if self._views is None:
+            views = {
+                (name, field): np.frombuffer(memoryview(a), dtype=np.uint8)
+                for name, triple in self.resident.items()
+                for field, a in enumerate(triple)
+                if a is not None
+            }
+            views["map"] = np.frombuffer(memoryview(self.map), dtype=np.int32)
+            self._views = views
+        return self._views
+
+    def _set_map(self, e: int, slot: int) -> None:
+        if self._inplace:
+            self._buffer_views()["map"][e] = slot
+        else:
+            self.map[e] = slot
+            self._views = None
 
     def _write(self, slot: int, payload: list) -> None:
         """Copy one expert's fetched bytes into ``slot``."""
         convert = self._staging.to_mx if self._staging else CheckpointExpertStore.to_mx
+        self._views = None
         for name, field, plan, raw in payload:
-            self.resident[name][field][slot] = convert(plan, raw)
+            if self.gate_rows is not None and name in ("gate_proj", "up_proj"):
+                lo = 0 if name == "gate_proj" else self.gate_rows
+                self.resident["gate_up"][field][slot, lo : lo + self.gate_rows] = convert(
+                    plan, raw
+                )
+            else:
+                self.resident[name][field][slot] = convert(plan, raw)
+
+    def _slot_dest(self, views: dict, name: str, field: int, slot: int):
+        """The bytes of ``slot`` that projection ``name``'s ``field`` occupies."""
+        fused = self.gate_rows is not None and name in ("gate_proj", "up_proj")
+        flat = views[("gate_up" if fused else name, field)]
+        per_slot = flat.nbytes // self.capacity
+        start = slot * per_slot
+        if fused:
+            per_slot //= 2
+            start += 0 if name == "gate_proj" else per_slot
+        return flat[start : start + per_slot]
+
+    def _unclaim(self, e: int, slot: int) -> None:
+        del self.slot_of[e]
+        self.slot_expert[slot] = -1
+        self.free.append(slot)
+
+    def _ensure_direct(self, misses, protected, pool) -> bool:
+        """Read ``misses`` straight into their slots and map them in place; no queued
+        GPU work may read this cache's slots or map (the one-layer-late check)."""
+        views = self._buffer_views()
+        slots = {}
+        for e in misses:
+            # Claimed now; the map entry stays -1 until the reads land.
+            slot = slots[e] = self._reserve(protected)
+            self.slot_of[e] = slot
+            self.slot_expert[slot] = e
+        if pool is None:
+            pending = dict(slots)
+            try:
+                for e, slot in slots.items():
+                    for name, field, plan in self._plans(e):
+                        dest = self._slot_dest(views, name, field, slot)
+                        CheckpointExpertStore.read_into(plan, dest)
+                    del pending[e]
+                    self.misses += 1
+                    views["map"][e] = slot
+                    self.fetched_bytes += self.expert_bytes
+            finally:
+                for e, slot in pending.items():
+                    self._unclaim(e, slot)
+                self.warm = len(self.slot_of) == self.n_experts
+            return False
+        reads = {
+            e: [
+                pool.submit(
+                    CheckpointExpertStore.read_into,
+                    plan,
+                    self._slot_dest(views, name, field, slot),
+                )
+                for name, field, plan in self._plans(e)
+            ]
+            for e, slot in slots.items()
+        }
+        futures = [f for fs in reads.values() for f in fs]
+        slow = bool(wait(futures, timeout=_OVERLAP_GRACE_S).not_done)
+        failed = None
+        try:
+            if slow:
+                _gpu_keepalive().wait(futures)
+            for e, fs in reads.items():
+                for f in fs:
+                    try:
+                        f.result()
+                    except BaseException as exc:  # noqa: BLE001 - re-raised below
+                        failed = failed or exc
+                        if slots[e] is not None:
+                            self._unclaim(e, slots[e])
+                            slots[e] = None
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            wait(futures)
+            for e, slot in slots.items():
+                if slot is not None:
+                    self._unclaim(e, slot)
+            raise
+        for e, slot in slots.items():
+            if slot is None:
+                continue
+            self.misses += 1
+            views["map"][e] = slot
+            self.fetched_bytes += self.expert_bytes
+        self.warm = len(self.slot_of) == self.n_experts
+        if failed is not None:
+            raise failed
+        return slow
 
     def _install(
         self, e: int, payload: list | None = None, protected=frozenset()
@@ -536,7 +714,7 @@ class ExpertCache:
             raise
         self.slot_of[e] = slot
         self.slot_expert[slot] = e
-        self.map[e] = slot
+        self._set_map(e, slot)
         self.fetched_bytes += self.expert_bytes
         self.warm = len(self.slot_of) == self.n_experts
         return slot
@@ -599,6 +777,8 @@ class ExpertCache:
             return False
         protected = frozenset(needed)
         pool = _io_pool()
+        if self._inplace and not pending:
+            return self._ensure_direct(misses, protected, pool)
         window = _io_batch()
         sent = 0
         keepalive = barrier = None
@@ -651,6 +831,17 @@ class ExpertCache:
         # at identical peak memory. Prefill's transient is bounded by the
         # per-chunk eval in __call__, which is a different mechanism.
         return slow
+
+    def glu(
+        self, x: mx.array, slots: mx.array, activation, sorted_indices: bool = False
+    ) -> mx.array:
+        """``down(activation(up, gate))`` over the slots ``slots``."""
+        if self.gate_rows is not None:
+            gate, up = mx.split(self.qmm("gate_up", x, slots, sorted_indices), 2, axis=-1)
+        else:
+            up = self.qmm("up_proj", x, slots, sorted_indices)
+            gate = self.qmm("gate_proj", x, slots, sorted_indices)
+        return self.qmm("down_proj", activation(up, gate), slots, sorted_indices)
 
     def qmm(
         self, name: str, x: mx.array, slots: mx.array, sorted_indices: bool = False
@@ -728,10 +919,7 @@ class OffloadSwitchGLU(nn.Module):
         self._overlap = True
 
     def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
-        c = self.cache
-        up = c.qmm("up_proj", x, slots)
-        gate = c.qmm("gate_proj", x, slots)
-        return c.qmm("down_proj", self.activation(up, gate), slots)
+        return self.cache.glu(x, slots, self.activation)
 
     def _glu_routes(self, flat_x: mx.array, flat: list, pos: list, k: int) -> mx.array:
         """The experts' output for the flat route positions ``pos`` only.
@@ -815,9 +1003,7 @@ class OffloadSwitchGLU(nn.Module):
         inv = None
         if do_sort:
             x, slots, inv = _gather_sort(x, slots)
-        up = c.qmm("up_proj", x, slots, do_sort)
-        gate = c.qmm("gate_proj", x, slots, do_sort)
-        out = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
+        out = c.glu(x, slots, self.activation, do_sort)
         if do_sort:
             out = _scatter_unsort(out, inv, indices.shape)
         return out.squeeze(-2)
@@ -883,9 +1069,7 @@ class OffloadSwitchGLU(nn.Module):
                 inv = None
                 if do_sort:
                     xe, slots, inv = _gather_sort(xe, slots)
-                up = c.qmm("up_proj", xe, slots, do_sort)
-                gate = c.qmm("gate_proj", xe, slots, do_sort)
-                o = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
+                o = c.glu(xe, slots, self.activation, do_sort)
                 if do_sort:
                     o = _scatter_unsort(o, inv, (padded_routes, 1))
                 o = o.squeeze(-2)[:n_routes, 0, :]
