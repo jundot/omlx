@@ -3320,6 +3320,48 @@ class TestQuantizeChunked:
         got = np.linalg.eigvalsh(np.array(collector.grams["proj"]).astype(np.float64))
         assert got[0] == pytest.approx(exact, rel=1e-3)
 
+    def test_code_refinement_survives_an_idle_input_channel(self):
+        mx.random.seed(11)
+        shape = (64, 256)
+        w = (mx.random.normal(shape) * 0.1).astype(mx.bfloat16)
+        x = mx.random.normal((512, shape[-1]))
+        x = mx.concatenate([x[:, :8] * 1e-4, x[:, 8:]], axis=-1)
+        gram = mx.broadcast_to(x.T @ x, (*shape[:-2], shape[-1], shape[-1]))
+        hessian = _shrunk_gram(gram)
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+
+        out = _refine_affine_codes(w, packed, scales, biases, hessian, 8, 64)
+
+        def plain_error(p):
+            err = mx.dequantize(p, scales, biases, group_size=64, bits=8) - w
+            return mx.sum(err.astype(mx.float32) ** 2).item()
+
+        assert out is not None
+        assert plain_error(out[0]) <= 2.0 * plain_error(packed)
+
+    def test_code_refinement_unchanged_for_unequal_channel_sizes(self):
+        mx.random.seed(7)
+        shape = (64, 256)
+        w = (mx.random.normal(shape) * 0.1).astype(mx.bfloat16)
+        x = mx.random.normal((512, shape[-1]))
+        # amplitudes span 10x in each direction; every channel is far above
+        # the idle floor, so the refinement must be bit-identical to the
+        # original H + 3 diag(H) formula.
+        x = x * (10.0 ** mx.random.uniform(low=-1.0, high=1.0, shape=(shape[-1],)))
+        gram = mx.broadcast_to(x.T @ x, (*shape[:-2], shape[-1], shape[-1]))
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=8)
+
+        in_dim = shape[-1]
+        ref = gram.reshape(-1, in_dim, in_dim).astype(mx.float32)
+        idx = mx.arange(in_dim)
+        ref = ref.at[:, idx, idx].add(3.0 * ref[:, idx, idx])
+
+        old = _refine_affine_codes(w, packed, scales, biases, ref, 8, 64)
+        new = _refine_affine_codes(w, packed, scales, biases, _shrunk_gram(gram), 8, 64)
+
+        assert old is not None and new is not None
+        assert mx.all(old[0] == new[0]).item()
+
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )
