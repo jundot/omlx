@@ -50,6 +50,7 @@ from omlx.scheduler import (
     SchedulerOutput,
     SchedulingPolicy,
     _BoundarySnapshotProvider,
+    _CacheKeys,
     _PrefillState,
     _PreflightRejection,
     _StoreCacheGate,
@@ -3614,7 +3615,7 @@ class TestSchedulerBoundarySnapshots:
         config = SchedulerConfig(paged_cache_block_size=4)
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         scheduler._cache_probe_seqs.append(
-            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8])
+            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8], _CacheKeys(None, None, None))
         )
         request = Request(
             request_id="lookup-a",
