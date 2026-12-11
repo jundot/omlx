@@ -457,6 +457,11 @@ final class ModelSettingsScreenVM {
         return type == "llm" || type == "vlm"
     }
 
+    var isAudioModel: Bool {
+        guard let type = model?.modelType, !type.isEmpty else { return false }
+        return type == "audio_stt" || type == "audio_tts" || type == "audio_sts"
+    }
+
     var showsGenerationSection: Bool { isLLMLike }
 
     /// Embedding requests without max_length truncate input to the context window.
@@ -1713,7 +1718,7 @@ final class ModelSettingsScreenVM {
                 let parser = reasoningParser.trimmingCharacters(in: .whitespaces)
                 if !parser.isEmpty { items.append(parser) }
             }
-            if isLLMLike && !chatTemplateEntries.isEmpty {
+            if (isLLMLike || isAudioModel) && !chatTemplateEntries.isEmpty {
                 items.append(String(localized: "settings.summary.kwargs",
                                     defaultValue: "\(chatTemplateEntries.count) kwargs",
                                     comment: "Chat-template kwargs in the Advanced row value; placeholder is the entry count"))

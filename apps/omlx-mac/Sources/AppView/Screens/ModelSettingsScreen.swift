@@ -1349,14 +1349,22 @@ private struct AdvancedPage: View {
         }
         .padding(.top, 14)
 
-        if vm.isLLMLike {
+        if vm.isLLMLike || vm.isAudioModel {
             SectionHeader(
-                String(localized: "settings.advanced.chat_template.section",
-                       defaultValue: "Chat Template Kwargs",
-                       comment: "Section header above the chat-template kwargs editor"),
-                subtitle: String(localized: "settings.advanced.chat_template.subtitle",
-                                 defaultValue: "Forwarded to the model's chat template. Toggle Force to override per-request values.",
-                                 comment: "Subtitle for the chat-template kwargs section")
+                vm.isAudioModel
+                    ? String(localized: "settings.advanced.audio_conditioning.section",
+                             defaultValue: "Audio Conditioning Kwargs",
+                             comment: "Section header above the audio conditioning kwargs editor")
+                    : String(localized: "settings.advanced.chat_template.section",
+                             defaultValue: "Chat Template Kwargs",
+                             comment: "Section header above the chat-template kwargs editor"),
+                subtitle: vm.isAudioModel
+                    ? String(localized: "settings.advanced.audio_conditioning.subtitle",
+                             defaultValue: "Forwarded to the model's generate() call. Toggle Force to override per-request values.",
+                             comment: "Subtitle for the audio conditioning kwargs section")
+                    : String(localized: "settings.advanced.chat_template.subtitle",
+                             defaultValue: "Forwarded to the model's chat template. Toggle Force to override per-request values.",
+                             comment: "Subtitle for the chat-template kwargs section")
             )
             ChatTemplateKwargsEditor(vm: vm, client: client)
         }
@@ -2004,9 +2012,13 @@ private struct ChatTemplateKwargsEditor: View {
             FreeRow {
                 HStack {
                     Text(vm.chatTemplateEntries.isEmpty
-                         ? String(localized: "settings.advanced.chat_template.empty",
-                                  defaultValue: "No chat-template kwargs.",
-                                  comment: "Placeholder text shown when no chat-template kwargs are configured")
+                         ? (vm.isAudioModel
+                            ? String(localized: "settings.advanced.audio_conditioning.empty",
+                                     defaultValue: "No audio conditioning kwargs.",
+                                     comment: "Placeholder shown when an audio model has no conditioning kwargs configured")
+                            : String(localized: "settings.advanced.chat_template.empty",
+                                     defaultValue: "No chat-template kwargs.",
+                                     comment: "Placeholder text shown when no chat-template kwargs are configured"))
                          : String(localized: "settings.advanced.chat_template.count",
                                   defaultValue: "kwargs: \(vm.chatTemplateEntries.count)",
                                   comment: "Count summary in the chat-template editor; placeholder is the entry count"))
@@ -2035,13 +2047,13 @@ private struct ChatTemplateKwargsEditor: View {
             // `enable_thinking` and `reasoning_effort` are server-side
             // singletons — once added, the menu hides them so the user
             // can't push duplicate keys into `chat_template_kwargs`.
-            if !vm.isDiffusionModel, !vm.thinkingForced,
+            if !vm.isDiffusionModel, !vm.isAudioModel, !vm.thinkingForced,
                !vm.chatTemplateEntries.contains(where: { $0.kind == .enableThinking }) {
                 Button("enable_thinking") {
                     vm.addKwarg(.enableThinking)
                 }
             }
-            if !vm.isDiffusionModel,
+            if !vm.isDiffusionModel, !vm.isAudioModel,
                !vm.chatTemplateEntries.contains(where: { $0.kind == .reasoningEffort }) {
                 Button("reasoning_effort") {
                     vm.addKwarg(.reasoningEffort)

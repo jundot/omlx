@@ -1553,6 +1553,8 @@
   "modal.model_settings.embedding_audio_max_seconds_hint": "Более длинное аудио обрезается до этой длины. Оставьте пустым для 30 с. Контекст модели ограничивает её примерно 5 минутами.",
   "modal.model_settings.chat_template_kwargs": "Параметры шаблона чата",
   "modal.model_settings.chat_template_kwargs_hint": "Параметры, передаваемые шаблону чата",
+  "modal.model_settings.audio_conditioning_kwargs": "Kwargs аудио-обусловливания",
+  "modal.model_settings.audio_conditioning_kwargs_hint": "Параметры, передаваемые в вызов generate() модели",
   "modal.model_settings.add_kwarg": "+ Добавить",
   "modal.model_settings.kwarg_enable_thinking": "enable_thinking",
   "modal.model_settings.kwarg_reasoning_effort": "reasoning_effort",

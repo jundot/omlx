@@ -38008,6 +38008,114 @@
         }
       }
     },
+    "settings.advanced.audio_conditioning.empty" : {
+      "comment" : "Placeholder shown when an audio model has no conditioning kwargs configured",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keine Audio-Konditionierungs-Kwargs."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No audio conditioning kwargs."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nessun kwarg di condizionamento audio."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kwargs аудио-обусловливания не настроены."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有音频条件参数。"
+          }
+        }
+      }
+    },
+    "settings.advanced.audio_conditioning.section" : {
+      "comment" : "Section header above the audio conditioning kwargs editor",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio-Konditionierungs-Kwargs"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio Conditioning Kwargs"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kwargs di Condizionamento Audio"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Аргументы аудио-обусловливания"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "音频条件参数"
+          }
+        }
+      }
+    },
+    "settings.advanced.audio_conditioning.subtitle" : {
+      "comment" : "Subtitle for the audio conditioning kwargs section",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird an den generate()-Aufruf des Modells weitergegeben. „Erzwingen“ einschalten, um Werte einzelner Anfragen zu überschreiben."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Forwarded to the model's generate() call. Toggle Force to override per-request values."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inoltrati alla chiamata generate() del modello. Attiva Forza per sovrascrivere i valori delle singole richieste."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Передается в вызов generate() модели. Включите Force, чтобы переопределять значения из запросов."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "转发到模型的 generate() 调用。切换“强制”以覆盖每次请求的值。"
+          }
+        }
+      }
+    },
     "settings.advanced.chat_template.add_custom" : {
       "comment" : "Menu item for adding a custom (free-form key/value) chat-template kwarg",
       "extractionState" : "manual",

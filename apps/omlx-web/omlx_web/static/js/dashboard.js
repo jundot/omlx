@@ -2119,6 +2119,11 @@
                 return DIFFUSION_CONFIG_MODEL_TYPES.has(modelType);
             },
 
+            isAudioModel() {
+                const modelType = this.selectedModel?.model_type;
+                return modelType === 'audio_stt' || modelType === 'audio_tts' || modelType === 'audio_sts';
+            },
+
             isDiffusionUnsupportedProfileField(field) {
                 return DIFFUSION_UNSUPPORTED_PROFILE_FIELDS.has(field);
             },

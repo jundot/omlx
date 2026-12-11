@@ -402,6 +402,170 @@ class TestAudioUploadLimitSettings:
         assert "Invalid max_audio_upload_size" in caplog.text
 
 
+class TestSTTConditioningKwargs:
+    """Per-model conditioning kwargs reach engine.transcribe()."""
+
+    def test_conditioning_kwargs_reach_transcribe(self, server_audio_client):
+        """Saved chat_template_kwargs are forwarded to engine.transcribe()."""
+        client, mock_pool = server_audio_client
+        engine = mock_pool.get_engine.return_value
+        captured: dict = {}
+
+        async def capture(path, **kwargs):
+            captured.update(kwargs)
+            return {"text": "ok", "language": "en", "segments": [], "duration": 0.0}
+
+        engine.transcribe = AsyncMock(side_effect=capture)
+        fake_settings = SimpleNamespace(
+            max_tokens=None,
+            chat_template_kwargs={"temperature": 0.3, "language": "fr"},
+            forced_ct_kwargs=None,
+        )
+        fake_manager = MagicMock()
+        fake_manager.get_settings_for_request.return_value = fake_settings
+
+        with patch(
+            "omlx.api.audio_routes._get_settings_manager",
+            return_value=fake_manager,
+        ):
+            response = client.post(
+                "/v1/audio/transcriptions",
+                files={"file": ("audio.wav", TINY_WAV, "audio/wav")},
+                data={"model": "whisper-tiny"},
+            )
+
+        assert response.status_code == 200
+        assert captured["temperature"] == 0.3
+        assert captured["language"] == "fr"
+
+    def test_request_language_overrides_conditioning_kwargs(self, server_audio_client):
+        """An explicit request field beats the model's conditioning kwargs."""
+        client, mock_pool = server_audio_client
+        engine = mock_pool.get_engine.return_value
+        captured: dict = {}
+
+        async def capture(path, **kwargs):
+            captured.update(kwargs)
+            return {"text": "ok", "language": "en", "segments": [], "duration": 0.0}
+
+        engine.transcribe = AsyncMock(side_effect=capture)
+        fake_settings = SimpleNamespace(
+            max_tokens=None,
+            chat_template_kwargs={"language": "fr"},
+            forced_ct_kwargs=None,
+        )
+        fake_manager = MagicMock()
+        fake_manager.get_settings_for_request.return_value = fake_settings
+
+        with patch(
+            "omlx.api.audio_routes._get_settings_manager",
+            return_value=fake_manager,
+        ):
+            response = client.post(
+                "/v1/audio/transcriptions",
+                files={"file": ("audio.wav", TINY_WAV, "audio/wav")},
+                data={"model": "whisper-tiny", "language": "en"},
+            )
+
+        assert response.status_code == 200
+        assert captured["language"] == "en"
+
+    def test_forced_language_blocks_request_override(self, server_audio_client):
+        """A forced key keeps the model's value against the request field."""
+        client, mock_pool = server_audio_client
+        engine = mock_pool.get_engine.return_value
+        captured: dict = {}
+
+        async def capture(path, **kwargs):
+            captured.update(kwargs)
+            return {"text": "ok", "language": "en", "segments": [], "duration": 0.0}
+
+        engine.transcribe = AsyncMock(side_effect=capture)
+        fake_settings = SimpleNamespace(
+            max_tokens=None,
+            chat_template_kwargs={"language": "fr"},
+            forced_ct_kwargs=["language"],
+        )
+        fake_manager = MagicMock()
+        fake_manager.get_settings_for_request.return_value = fake_settings
+
+        with patch(
+            "omlx.api.audio_routes._get_settings_manager",
+            return_value=fake_manager,
+        ):
+            response = client.post(
+                "/v1/audio/transcriptions",
+                files={"file": ("audio.wav", TINY_WAV, "audio/wav")},
+                data={"model": "whisper-tiny", "language": "en"},
+            )
+
+        assert response.status_code == 200
+        assert captured["language"] == "fr"
+
+    def test_conditioning_max_tokens_reaches_transcribe(self, server_audio_client):
+        """Conditioning max_tokens applies when request and setting omit it."""
+        client, mock_pool = server_audio_client
+        engine = mock_pool.get_engine.return_value
+        captured: dict = {}
+
+        async def capture(path, **kwargs):
+            captured.update(kwargs)
+            return {"text": "ok", "language": "en", "segments": [], "duration": 0.0}
+
+        engine.transcribe = AsyncMock(side_effect=capture)
+        fake_settings = SimpleNamespace(
+            max_tokens=None,
+            chat_template_kwargs={"max_tokens": 1000},
+            forced_ct_kwargs=None,
+        )
+        fake_manager = MagicMock()
+        fake_manager.get_settings_for_request.return_value = fake_settings
+
+        with patch(
+            "omlx.api.audio_routes._get_settings_manager",
+            return_value=fake_manager,
+        ):
+            response = client.post(
+                "/v1/audio/transcriptions",
+                files={"file": ("audio.wav", TINY_WAV, "audio/wav")},
+                data={"model": "whisper-tiny"},
+            )
+
+        assert response.status_code == 200
+        assert captured["max_tokens"] == 1000
+
+    def test_profile_suffix_reaches_settings_resolver(self, server_audio_client):
+        """The request's model:profile string drives profile matching."""
+        client, mock_pool = server_audio_client
+        engine = mock_pool.get_engine.return_value
+        engine.transcribe = AsyncMock(return_value={
+            "text": "ok", "language": "en", "segments": [], "duration": 0.0,
+        })
+        fake_settings = SimpleNamespace(
+            max_tokens=None,
+            chat_template_kwargs={"temperature": 0.7},
+            forced_ct_kwargs=None,
+        )
+        fake_manager = MagicMock()
+        fake_manager.get_settings_for_request.return_value = fake_settings
+
+        with patch(
+            "omlx.api.audio_routes._get_settings_manager",
+            return_value=fake_manager,
+        ):
+            response = client.post(
+                "/v1/audio/transcriptions",
+                files={"file": ("audio.wav", TINY_WAV, "audio/wav")},
+                data={"model": "whisper-tiny:balanced"},
+            )
+
+        assert response.status_code == 200
+        fake_manager.get_settings_for_request.assert_called_with(
+            "whisper-tiny:balanced", resolved_model_id="whisper-tiny:balanced"
+        )
+        assert engine.transcribe.call_args.kwargs["temperature"] == 0.7
+
+
 class TestSTTEndpointBasic:
     """Core STT endpoint behaviour."""
 
@@ -561,7 +725,7 @@ class TestSTTEndpointBasic:
         # for any model id.
         fake_settings = MagicMock(max_tokens=65536)
         fake_manager = MagicMock()
-        fake_manager.get_settings.return_value = fake_settings
+        fake_manager.get_settings_for_request.return_value = fake_settings
 
         with patch(
             "omlx.api.audio_routes._get_settings_manager",
@@ -593,7 +757,7 @@ class TestSTTEndpointBasic:
 
         fake_settings = MagicMock(max_tokens=65536)
         fake_manager = MagicMock()
-        fake_manager.get_settings.return_value = fake_settings
+        fake_manager.get_settings_for_request.return_value = fake_settings
 
         with patch(
             "omlx.api.audio_routes._get_settings_manager",

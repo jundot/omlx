@@ -312,6 +312,59 @@ class TestTTSCfgScale:
         assert captured == [expected, expected]
 
 
+class TestTTSConditioningKwargs:
+    """Per-model conditioning kwargs reach engine.synthesize()."""
+
+    def _post_speech(self, client, fake_settings, **extra):
+        fake_manager = MagicMock()
+        fake_manager.get_settings_for_request.return_value = fake_settings
+        with patch(
+            "omlx.api.audio_routes._get_settings_manager",
+            return_value=fake_manager,
+        ):
+            return client.post(
+                "/v1/audio/speech",
+                json={"model": "qwen3-tts", "input": "Hi", **extra},
+            )
+
+    def test_conditioning_kwargs_reach_synthesize(self, server_tts_client):
+        """Saved chat_template_kwargs are forwarded to synthesize()."""
+        client, mock_pool = server_tts_client
+        fake_settings = SimpleNamespace(
+            chat_template_kwargs={"cfg_scale": 3.5, "audio_top_k": 40},
+            forced_ct_kwargs=None,
+        )
+        response = self._post_speech(client, fake_settings)
+        assert response.status_code == 200
+        synthesize: AsyncMock = mock_pool.get_engine.return_value.synthesize
+        assert synthesize.call_args.kwargs["cfg_scale"] == 3.5
+        assert synthesize.call_args.kwargs["audio_top_k"] == 40
+
+    def test_request_voice_overrides_conditioning_voice(self, server_tts_client):
+        """An explicit request field beats the model's conditioning kwargs."""
+        client, mock_pool = server_tts_client
+        fake_settings = SimpleNamespace(
+            chat_template_kwargs={"voice": "alba"},
+            forced_ct_kwargs=None,
+        )
+        response = self._post_speech(client, fake_settings, voice="nova")
+        assert response.status_code == 200
+        synthesize: AsyncMock = mock_pool.get_engine.return_value.synthesize
+        assert synthesize.call_args.kwargs["voice"] == "nova"
+
+    def test_forced_voice_blocks_request_override(self, server_tts_client):
+        """A forced key keeps the model's value against the request field."""
+        client, mock_pool = server_tts_client
+        fake_settings = SimpleNamespace(
+            chat_template_kwargs={"voice": "alba"},
+            forced_ct_kwargs=["voice"],
+        )
+        response = self._post_speech(client, fake_settings, voice="nova")
+        assert response.status_code == 200
+        synthesize: AsyncMock = mock_pool.get_engine.return_value.synthesize
+        assert synthesize.call_args.kwargs["voice"] == "alba"
+
+
 class TestTTSEndpointBasic:
     """Core TTS endpoint behaviour."""
 

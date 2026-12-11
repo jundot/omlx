@@ -1553,6 +1553,8 @@
   "modal.model_settings.embedding_audio_max_seconds_hint": "Delší zvuk se ořízne na tuto délku. Ponechte prázdné pro 30 s. Kontext modelu ji omezuje přibližně na 5 minut.",
   "modal.model_settings.chat_template_kwargs": "Parametry šablony chatu",
   "modal.model_settings.chat_template_kwargs_hint": "Parametry předávané šabloně chatu",
+  "modal.model_settings.audio_conditioning_kwargs": "Kwargs pro audio conditioning",
+  "modal.model_settings.audio_conditioning_kwargs_hint": "Parametry předávané voláním generate() modelu",
   "modal.model_settings.add_kwarg": "+ Přidat",
   "modal.model_settings.kwarg_enable_thinking": "enable_thinking",
   "modal.model_settings.kwarg_reasoning_effort": "reasoning_effort",

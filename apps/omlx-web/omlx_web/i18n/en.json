@@ -1553,6 +1553,8 @@
   "modal.model_settings.embedding_audio_max_seconds_hint": "Longer audio is cut at this length. Leave empty for 30 s. The model context caps it at about 5 minutes.",
   "modal.model_settings.chat_template_kwargs": "Chat Template Kwargs",
   "modal.model_settings.chat_template_kwargs_hint": "Parameters passed to chat template",
+  "modal.model_settings.audio_conditioning_kwargs": "Audio Conditioning Kwargs",
+  "modal.model_settings.audio_conditioning_kwargs_hint": "Parameters passed to the model's generate() call",
   "modal.model_settings.add_kwarg": "+ Add",
   "modal.model_settings.kwarg_enable_thinking": "enable_thinking",
   "modal.model_settings.kwarg_reasoning_effort": "reasoning_effort",

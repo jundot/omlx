@@ -180,6 +180,8 @@ def test_model_settings_feature_i18n_keys_exist_in_every_locale():
     root = Path(__file__).resolve().parents[1]
     i18n_dir = root / "omlx_web/i18n"
     keys = {
+        "modal.model_settings.audio_conditioning_kwargs",
+        "modal.model_settings.audio_conditioning_kwargs_hint",
         "modal.model_settings.reasoning_parser",
         "modal.model_settings.specprefill",
         "modal.model_settings.dflash",
@@ -424,7 +426,8 @@ def test_embedding_audio_toggle_is_outside_the_llm_only_list():
     finder = _GateFinder("Embedding audio input")
     finder.feed(html)
     assert finder.gates == [
-        "{{ ms_llm }} || selectedModel?.embedding_audio_supported"
+        "{{ ms_llm }} || {{ ms_audio }}"
+        " || selectedModel?.embedding_audio_supported"
         " || modelSettings.external_engines.length"
     ]
 
@@ -435,6 +438,36 @@ def test_embedding_audio_toggle_is_outside_the_llm_only_list():
     )
     assert 'x-show="selectedModel?.embedding_audio_supported"' in section
     assert 'x-show="modelSettings.embedding_audio_enabled"' in section
+
+
+def test_conditioning_kwargs_block_covers_audio_models():
+    """Audio models have no chat template, but the block carries their backend kwargs."""
+    html = _model_settings_template()
+    block = _section(html, "<!-- Conditioning kwargs:", "<!-- Embedding audio input")
+    assert 'x-show="{{ ms_llm }} || {{ ms_audio }}"' in block
+    assert (
+        'x-show="!modelSettings.is_diffusion_model && !isAudioModel()'
+        " && !selectedModel?.thinking_forced" in block
+    )
+
+
+def test_out_of_scope_advanced_rows_stay_llm_only():
+    """Audio models see the conditioning kwargs block, not the other advanced rows."""
+    html = _model_settings_template()
+    markers = (
+        "External engine",
+        "Trust Remote Code",
+        "Thinking Budget",
+        "Limit Tool Result Tokens",
+        "Guided Grammar",
+        "Reasoning Parser",
+    )
+    for marker in markers:
+        finder = _GateFinder(marker)
+        finder.feed(html)
+        assert finder.gates, marker
+        # The row lists sit in the LLM-only wrapper inside the section gate.
+        assert finder.gates[-1] == "{{ ms_llm }}", marker
 
 
 def test_embedding_context_window_is_in_basic_settings():
