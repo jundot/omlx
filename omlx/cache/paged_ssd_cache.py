@@ -33,7 +33,7 @@ import weakref
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -178,14 +178,25 @@ _MAX_INLINE_UNLINKS_PER_SAVE = 32
 #   zero-padded to max_size, which after the fix would leak zero positions
 #   into attention. Treat such blocks as a cache miss instead of migrating.
 _CACHE_FORMAT_VERSION = "3"
+_DEDUP_CACHE_FORMAT_VERSION = "6"
+_TENSOR_ALIASES_METADATA_KEY = "omlx_tensor_aliases"
+_MISSING = object()
+_T = TypeVar("_T")
 
 # Versions whose blocks the current code can read. V3 polyfills V2 blocks
 # whose layer data was stored as the legacy 2-tuple `(keys, values)` —
 # they are upgraded to N-tuple markers on read so the rest of omlx core
 # sees a uniform shape. New writes use V3 unless a PoolingCache block carries
-# the V4 append-only delta representation.
+# the V4 append-only delta representation, V5 split recurrent layout, or V6
+# cross-layer tensor aliases.
 _READABLE_CACHE_FORMAT_VERSIONS = frozenset(
-    {"2", "3", "5", POOLING_CACHE_DELTA_FORMAT_VERSION}
+    {
+        "2",
+        "3",
+        "5",
+        _DEDUP_CACHE_FORMAT_VERSION,
+        POOLING_CACHE_DELTA_FORMAT_VERSION,
+    }
 )
 
 _GDN_STATE_CODEC_BY_DTYPE = {
@@ -1006,6 +1017,150 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     else:
         raw = bytes(memoryview(arr))
     return raw, dtype_str, shape
+
+
+def _layer_index(name: str) -> int | None:
+    if not name.startswith("layer_"):
+        return None
+    end = name.find("_", 6)
+    if end == -1:
+        return None
+    raw_idx = name[6:end]
+    return int(raw_idx) if raw_idx.isdigit() else None
+
+
+def _tensor_sample(raw: bytes) -> tuple[bytes, bytes, bytes]:
+    n = len(raw)
+    if n <= 192:
+        return (raw, b"", b"")
+    mid = (n >> 1) - 32
+    return (raw[:64], raw[mid : mid + 64], raw[-64:])
+
+
+def _extract_deduplicated_tensors_raw(
+    arrays: dict[str, Any],
+    layer_cache_types: list[str] | None = None,
+) -> tuple[dict[str, tuple[bytes, str, list[int]]], dict[str, str]]:
+    tensors_raw: dict[str, tuple[bytes, str, list[int]]] = {}
+    aliases: dict[str, str] = {}
+    by_obj: dict[int, tuple[bytes, str, list[int]]] = {}
+    by_obj_type: dict[tuple[int, str], tuple[str, int]] = {}
+    by_sample: dict[
+        tuple[str, str, tuple[int, ...], int, tuple[bytes, bytes, bytes]],
+        tuple[str, int] | None,
+    ] = {}
+    by_digest: dict[
+        tuple[str, str, tuple[int, ...], int, bytes],
+        list[tuple[str, int]],
+    ] = {}
+
+    def _alias_or_share(
+        name: str, layer_idx: int, cand_name: str, cand_idx: int
+    ) -> None:
+        cand_entry = tensors_raw[cand_name]
+        # Skip tensors no larger than their JSON alias entry `"alias":"target",`
+        # (such as 1-element split-layout placeholders).
+        if (
+            layer_idx != cand_idx
+            and len(cand_entry[0]) > len(name) + len(cand_name) + 6
+        ):
+            aliases[name] = cand_name
+        else:
+            tensors_raw[name] = cand_entry
+
+    for name, arr in arrays.items():
+        layer_idx = _layer_index(name)
+        layer_type = (
+            layer_cache_types[layer_idx]
+            if layer_cache_types is not None
+            and layer_idx is not None
+            and layer_idx < len(layer_cache_types)
+            else ""
+        )
+        obj_id = id(arr)
+        if layer_idx is not None:
+            prev_same = by_obj_type.get((obj_id, layer_type))
+            if prev_same is not None:
+                _alias_or_share(name, layer_idx, prev_same[0], prev_same[1])
+                continue
+
+        entry = by_obj.get(obj_id)
+        if entry is None:
+            entry = _extract_tensor_bytes(arr)
+            by_obj[obj_id] = entry
+
+        raw, dtype_str, shape = entry
+        if layer_idx is None or len(raw) <= len(name) + 6:
+            tensors_raw[name] = entry
+            if layer_idx is not None:
+                by_obj_type[(obj_id, layer_type)] = (name, layer_idx)
+            continue
+
+        shape_key = tuple(shape)
+        sig = (layer_type, dtype_str, shape_key, len(raw), _tensor_sample(raw))
+        first = by_sample.get(sig, _MISSING)
+        if first is _MISSING:
+            tensors_raw[name] = entry
+            by_obj_type[(obj_id, layer_type)] = (name, layer_idx)
+            by_sample[sig] = (name, layer_idx)
+            continue
+
+        if first is not None:
+            first_name, first_idx = first
+            first_raw = tensors_raw[first_name][0]
+            if raw == first_raw:
+                _alias_or_share(name, layer_idx, first_name, first_idx)
+                by_obj_type[(obj_id, layer_type)] = (first_name, first_idx)
+                by_obj[obj_id] = tensors_raw[first_name]
+                continue
+            first_dig = hashlib.blake2b(first_raw, digest_size=16).digest()
+            by_digest[(layer_type, dtype_str, shape_key, len(raw), first_dig)] = [first]
+            by_sample[sig] = None
+
+        cur_dig = hashlib.blake2b(raw, digest_size=16).digest()
+        dbucket = by_digest.setdefault(
+            (layer_type, dtype_str, shape_key, len(raw), cur_dig), []
+        )
+        match = next(
+            ((cn, ci) for cn, ci in dbucket if raw == tensors_raw[cn][0]),
+            None,
+        )
+        if match is not None:
+            _alias_or_share(name, layer_idx, match[0], match[1])
+            by_obj_type[(obj_id, layer_type)] = match
+            by_obj[obj_id] = tensors_raw[match[0]]
+        else:
+            tensors_raw[name] = entry
+            by_obj_type[(obj_id, layer_type)] = (name, layer_idx)
+            dbucket.append((name, layer_idx))
+
+    return tensors_raw, aliases
+
+
+def _expand_tensor_aliases(
+    tensors: dict[str, _T],
+    metadata: dict[str, str] | None,
+) -> dict[str, _T] | None:
+    if not metadata:
+        return tensors
+    raw_aliases = metadata.get(_TENSOR_ALIASES_METADATA_KEY)
+    if not raw_aliases:
+        return tensors
+    try:
+        aliases = json.loads(raw_aliases)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(aliases, dict):
+        return None
+    expanded = dict(tensors)
+    for alias, target in aliases.items():
+        if not isinstance(alias, str) or not isinstance(target, str):
+            return None
+        # Resolve only against direct stored tensors and never shadow one.
+        if alias in tensors or target not in tensors:
+            return None
+        expanded[alias] = tensors[target]
+    return expanded
 
 
 def _restore_tensor_from_bytes(
@@ -3935,9 +4090,14 @@ class PagedSSDCacheManager(CacheManager):
             # derived arrays before memoryview() so the buffer protocol never
             # becomes the first MLX eval site on the store-cache worker thread.
             # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = {}
-            for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+            tensors_raw, tensor_aliases = _extract_deduplicated_tensors_raw(
+                arrays, layer_cache_types
+            )
+            if tensor_aliases:
+                metadata[_TENSOR_ALIASES_METADATA_KEY] = json.dumps(
+                    tensor_aliases, separators=(",", ":")
+                )
+                metadata["omlx_cache_format_version"] = _DEDUP_CACHE_FORMAT_VERSION
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +
@@ -4112,6 +4272,11 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Reconstructed cache_data list, or None on error.
         """
+        expanded = _expand_tensor_aliases(arrays, file_metadata)
+        if expanded is None:
+            return None
+        arrays = expanded
+
         cache_data: list[Any] = []
 
         # When the on-disk state has exactly two elements (which covers all
