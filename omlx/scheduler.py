@@ -14820,8 +14820,7 @@ class Scheduler:
                         detokenizer.add_token(response.token)
                         new_text = detokenizer.last_segment
                     except IndexError:
-                        # Padded vocab slots (lm_head rows >= len(tokenizer)) have no
-                        # entry in SPMStreamingDetokenizer.tokenmap (#6319).
+                        # mlx-lm: SPMStreamingDetokenizer.add_token has no bounds check
                         new_text = ""
                 else:
                     # Fallback to single-token decode

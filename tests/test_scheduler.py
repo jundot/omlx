@@ -8245,7 +8245,6 @@ class TestStopStringOutputBuffer:
     """Regression coverage for partially emitted multi-token stops (#2386)."""
 
     def test_out_of_range_detokenizer_token_does_not_crash_batch(self, mock_model):
-        """Padded vocab token IDs past SPM tokenmap must not raise IndexError (#6319)."""
         scheduler = self._setup(mock_model)
 
         class _BoundedDetokenizer(_StopSequenceDetokenizer):
