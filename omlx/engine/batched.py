@@ -857,23 +857,28 @@ class BatchedEngine(BaseEngine):
     async def stop(self) -> None:
         """Stop the engine and cleanup resources."""
         cancelled = False
-        if self._engine:
-            await self._engine.stop()
-            if hasattr(self._engine, "engine") and self._engine.engine is not None:
-                try:
-                    cancelled = await _close_engine_core(self._engine.engine)
-                except Exception as e:
-                    logger.warning(f"Error closing engine: {e}")
+        engine = self._engine
+        if engine:
+            try:
+                await engine.stop()
+            except asyncio.CancelledError:
+                cancelled = True
 
         # ANE procedure banks retain native mapped weights and IOSurfaces on
         # the model modules. Release them after the engine has stopped, but
         # before dropping the wrapper's model reference, so unload does not
-        # depend on a later GC pass to reclaim the ANE allocation.
+        # depend on a later GC pass to reclaim the ANE allocation. Run it on
+        # the engine thread: engine.stop() only cancels the await on a step
+        # still running there, which could rebuild the state mid-release.
         if self._model is not None:
             try:
                 from ..patches.qwen35_ane_prefill import release_qwen35_ane_prefill
 
-                released, programs = release_qwen35_ane_prefill(self._model)
+                released, programs = await asyncio.get_running_loop().run_in_executor(
+                    getattr(getattr(engine, "engine", None), "_mlx_executor", None),
+                    release_qwen35_ane_prefill,
+                    self._model,
+                )
                 if released:
                     logger.info(
                         "Released %d ANE prefill module state(s) (%d program(s)) "
@@ -881,6 +886,9 @@ class BatchedEngine(BaseEngine):
                         released,
                         programs,
                     )
+            except asyncio.CancelledError:
+                # Finish teardown and close first, as _close_engine_core does.
+                cancelled = True
             except Exception:
                 # ANE is optional; a release failure must not prevent the
                 # normal wrapper teardown from clearing all other references.
@@ -904,6 +912,15 @@ class BatchedEngine(BaseEngine):
             false_attrs=("_grammar_compiler_init_attempted",),
         )
         self._loaded = False
+
+        # Close after the wrapper drops its model reference: EngineCore.close()
+        # runs the final MLX reclaim on the engine thread, and weights this
+        # wrapper still held would survive it (same order as VLMBatchedEngine).
+        if engine and getattr(engine, "engine", None) is not None:
+            try:
+                cancelled = await _close_engine_core(engine.engine) or cancelled
+            except Exception as e:
+                logger.warning(f"Error closing engine: {e}")
         logger.info("BatchedEngine stopped")
         if cancelled:
             raise asyncio.CancelledError
