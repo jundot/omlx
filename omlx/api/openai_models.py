@@ -383,6 +383,8 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: Optional[Union[str, int, float]] = None
     # Thinking budget (max thinking tokens, None = unlimited)
     thinking_budget: Optional[int] = Field(default=None, ge=0)
+    # Temperature applied inside the thinking phase (None = use `temperature`)
+    thinking_temperature: Optional[float] = Field(default=None, ge=0)
     # System-wide GPU power cap in watts while this request runs. The lower of
     # this and the model setting applies.
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
@@ -561,6 +563,8 @@ class CompletionRequest(BaseModel):
     seed: Optional[int] = None
     # Cap reasoning/thinking tokens (parity with /v1/chat/completions)
     thinking_budget: Optional[int] = Field(default=None, ge=0)
+    # Temperature inside the thinking phase (parity with /v1/chat/completions)
+    thinking_temperature: Optional[float] = Field(default=None, ge=0)
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
     logprobs: Optional[int] = None
     echo: Optional[bool] = None
