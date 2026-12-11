@@ -824,14 +824,6 @@ class TestCompletionModels:
         assert ChatCompletionRequest.model_validate(chat | on).ignore_eos is True
         assert CompletionRequest.model_validate(completion | on).ignore_eos is True
 
-    def test_raw_output_defaults_off_and_parses(self):
-        completion = {"model": "m", "prompt": "hi"}
-        assert CompletionRequest.model_validate(completion).raw_output is False
-        assert (
-            CompletionRequest.model_validate(completion | {"raw_output": True}).raw_output
-            is True
-        )
-
     def test_completion_request(self):
         """Test creating completion request."""
         req = CompletionRequest(

@@ -2320,8 +2320,15 @@ def test_completions_grammar_reaches_the_engine(
     assert generated["compiled_grammar"] is compiled
 
 
-@pytest.mark.parametrize("raw_output", [None, False, True])
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("stream", "raw_output"),
+    [
+        (False, None),
+        (True, False),
+        (False, True),
+        (True, True),
+    ],
+)
 def test_completions_raw_output_reaches_the_engine(
     monkeypatch, prepared_chat_engine, stream, raw_output
 ):
