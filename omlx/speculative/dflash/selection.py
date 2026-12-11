@@ -170,7 +170,7 @@ def select_fused(
         dtype=mx.float32,
     )
     pcb = selector.predecessor_codebook.weight
-    tokens, logq = select_kernel()(
+    tokens, logq, conf = select_kernel()(
         inputs=[
             candidates,
             unary,
@@ -184,26 +184,46 @@ def select_fused(
         template=[("P", length), ("R", pcb.shape[-1])],
         grid=(32 * selector.top_k * batch, 1, 1),
         threadgroup=(32 * selector.top_k, 1, 1),
-        output_shapes=[(batch, length), (batch, length, selector.top_k)],
-        output_dtypes=[mx.int32, mx.float32],
+        output_shapes=[
+            (batch, length),
+            (batch, length, selector.top_k),
+            (batch, length),
+        ],
+        output_dtypes=[mx.int32, mx.float32, mx.float32],
     )
     return [
         (
             tokens[index : index + 1],
             (
-                []
+                GreedyDraft(conf[index])
                 if sampler is None
-                else bg.SparseDraftQ(candidates[index], logq[index], vocab)
+                else _sparse_q(candidates[index], logq[index], vocab, conf[index])
             ),
         )
         for index, sampler in enumerate(samplers)
     ]
 
 
+class GreedyDraft(list):
+    """The empty q of a greedy block, with the block's confidence per position."""
+
+    def __init__(self, conf: mx.array):
+        super().__init__()
+        self.conf = conf
+
+
+def _sparse_q(candidates, logq, vocab, conf):
+    q = bg.SparseDraftQ(candidates, logq, vocab)
+    q.conf = conf
+    return q
+
+
 def q_arrays(accept_lps) -> list:
+    conf = getattr(accept_lps, "conf", None)
+    extra = [] if conf is None else [conf]
     if isinstance(accept_lps, bg.SparseDraftQ):
-        return accept_lps.arrays()
-    return list(accept_lps)
+        return accept_lps.arrays() + extra
+    return list(accept_lps) + extra
 
 
 def select_sampled(

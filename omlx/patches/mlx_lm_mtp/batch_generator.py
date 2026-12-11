@@ -911,6 +911,10 @@ class _MtpState:
     # the window's).
     context_copy: Optional[Any] = None
     copy_drafts: bool = False
+    depth_sizer: Any = None
+    verify_sized: bool = False
+    verifies_alone: bool = True
+    earlier_conf: Any = None
     copy_untimed: bool = False
     draft_untimed: bool = False
 
@@ -3727,6 +3731,11 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             )
             if factory is None and hasattr(drafter, "depth_controller_factory"):
                 factory = drafter.depth_controller_factory(gen_batch)
+            maker = getattr(drafter, "depth_sizer", None)
+            if maker is not None:
+                state.depth_sizer = maker(gen_batch, depth)
+            if state.depth_sizer is not None:
+                depth = state.depth_sizer.base_depth
             if factory is not None:
                 state.controller = factory(depth)
             else:
@@ -3877,6 +3886,9 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
+            state.verifies_alone = len(states) == 1
+            if state.verifies_alone and state.depth_sizer is not None:
+                continue
             if state.chain:
                 _clip_block_drafts(
                     state,
@@ -4393,6 +4405,10 @@ def _clip_block_drafts(state: _MtpState, limit: int) -> None:
     q = state.draft_accept_lps
     if isinstance(q, SparseDraftQ):
         state.draft_accept_lps = SparseDraftQ(q.ids[:limit], q.logq[:limit], q.vocab)
+        conf = getattr(q, "conf", None)
+        if conf is not None:
+            # mlx: a slice is a new op that waits behind everything queued.
+            state.draft_accept_lps.conf = conf
     elif q:
         state.draft_accept_lps = list(q)[:limit]
 
@@ -4783,6 +4799,7 @@ def _run_verify_cycle_chain(
     procs = _proc_list(gen_batch)
     is_greedy = _is_greedy(gen_batch)
     drafter = _drafter_for(gen_batch.model)
+    state.verify_sized = False
     if (
         drafter is not None
         and verify_result is None
@@ -4790,10 +4807,30 @@ def _run_verify_cycle_chain(
     ):
         # A shared verify was already built from the drafts it was given. A
         # copy longer than the block is not the drafter's block to clip.
-        _clip_block_drafts(
-            state,
-            state.controller.cur if state.controller is not None else state.depth,
-        )
+        limit = state.controller.cur if state.controller is not None else state.depth
+        sizer = state.depth_sizer
+        if sizer is not None:
+            conf = getattr(state.draft_accept_lps, "conf", None)
+            if (
+                conf is None
+                or state.copy_drafts
+                or sync is not None
+                or limit < 1
+                or not state.verifies_alone
+            ):
+                sizer.interrupt()
+                state.earlier_conf = None
+            else:
+                earlier, state.earlier_conf = state.earlier_conf, conf
+                if sizer.begin_cycle(
+                    None if earlier is None else earlier.tolist(), limit
+                ):
+                    limit = sizer.choose(conf.tolist())
+                    state.verify_sized = True
+        _clip_block_drafts(state, limit)
+    elif state.depth_sizer is not None:
+        state.depth_sizer.interrupt()
+        state.earlier_conf = None
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
@@ -5166,8 +5203,13 @@ def _run_verify_cycle_chain(
 
     def finish(shared_commit_ms=0.0):
         finish_t0 = time.perf_counter()
+        if state.depth_sizer is not None:
+            if copy_cycle:
+                state.depth_sizer.interrupt()
+            else:
+                state.depth_sizer.note(k, m)
         note_block = getattr(state.controller, "note_block", None)
-        if note_block is not None and not copy_cycle:
+        if note_block is not None and not copy_cycle and not state.verify_sized:
             note_block(state, k, m_gpu if m == m_gpu else None, emit_last_id)
         # --- commit: queue emits + cache rollback ---
         for j in range(m):
@@ -5186,12 +5228,12 @@ def _run_verify_cycle_chain(
             and commit_cache is None
             and _drafts_before_commit(gen_batch.model)
         )
-        observed = (
+        observed = state.verify_sized or (
             state.controller is not None
             and not copy_cycle
             and getattr(state.controller, "observe_before_draft", False)
         )
-        if observed:
+        if observed and not state.verify_sized:
             state.controller.observe(k, m, 0.0, time_sample=False)
         if draft_first:
             draft_next()
