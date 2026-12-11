@@ -60,6 +60,7 @@ class TestServerSettings:
         assert settings.max_audio_upload_bytes() == 100 * 1024 * 1024
         assert settings.max_image_upload_size == "50MB"
         assert settings.max_image_upload_bytes() == 50 * 1024 * 1024
+        assert settings.max_prompt_embed_tokens == 4096
         assert settings.max_image_side_length == 2048
 
     def test_custom_values(self):
@@ -93,6 +94,7 @@ class TestServerSettings:
             "max_audio_upload_size": "100MB",
             "max_image_upload_size": "50MB",
             "max_request_body_size": "512MB",
+            "max_prompt_embed_tokens": 4096,
             "max_image_side_length": 2048,
             "gpu_keep_warm_interval": 0.5,
             "gpu_keep_warm_idle_window": 300.0,
@@ -106,6 +108,11 @@ class TestServerSettings:
             ).distributed_inference_enabled
             is True
         )
+
+    def test_from_dict_prompt_embed_limit(self):
+        settings = ServerSettings.from_dict({"max_prompt_embed_tokens": 32})
+
+        assert settings.max_prompt_embed_tokens == 32
 
     def test_from_dict_sse_keepalive_mode(self):
         """sse_keepalive_mode round-trips through from_dict / to_dict."""

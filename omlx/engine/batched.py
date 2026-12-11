@@ -27,6 +27,11 @@ from ..model_settings import (
 )
 from ..oqh.format import is_oqh_checkpoint
 from ..patches.mlx_lm_mtp import drafter_target
+from ..prompt_embeds import (
+    prompt_embedding_argument,
+    prompt_embedding_hidden_size,
+    prompt_embedding_layer,
+)
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
@@ -187,6 +192,24 @@ class BatchedEngine(BaseEngine):
         except Exception as e:
             logger.debug(f"Error getting model_type: {e}")
         return None
+
+    @property
+    def supports_prompt_embeds(self) -> bool:
+        """Whether the loaded text model can consume a prompt embedding prefix."""
+        model = getattr(self, "_model", None)
+        if model is None or self.model_type == "deepseek_v41":
+            return False
+        return (
+            prompt_embedding_layer(model) is not None
+            and prompt_embedding_argument(model) is not None
+            and prompt_embedding_hidden_size(model) is not None
+        )
+
+    @property
+    def prompt_embed_hidden_size(self) -> int | None:
+        if not self.supports_prompt_embeds:
+            return None
+        return prompt_embedding_hidden_size(self._model)
 
     @property
     def message_extractor(self):
@@ -1204,6 +1227,10 @@ class BatchedEngine(BaseEngine):
         # stream_generate so the non-streaming path is not silently ignored.
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
+        prompt_embeds = kwargs.pop("prompt_embeds", None)
+        prompt_embed_kwargs = (
+            {"prompt_embeds": prompt_embeds} if prompt_embeds is not None else {}
+        )
 
         output = await self._engine.generate(
             prompt=prompt,
@@ -1212,6 +1239,7 @@ class BatchedEngine(BaseEngine):
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
+            **prompt_embed_kwargs,
             **specprefill_kwargs,
         )
 
@@ -1294,6 +1322,10 @@ class BatchedEngine(BaseEngine):
         # SpecPrefill: pass per-request overrides to engine
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
+        prompt_embeds = kwargs.pop("prompt_embeds", None)
+        prompt_embed_kwargs = (
+            {"prompt_embeds": prompt_embeds} if prompt_embeds is not None else {}
+        )
 
         engine = self._engine
         request_id = await engine.add_request(
@@ -1307,6 +1339,7 @@ class BatchedEngine(BaseEngine):
             benchmark_ane_sequence_length=int(
                 kwargs.get("benchmark_ane_sequence_length", 0) or 0
             ),
+            **prompt_embed_kwargs,
             **specprefill_kwargs,
         )
 
@@ -1502,6 +1535,9 @@ class BatchedEngine(BaseEngine):
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_chat")
             return
+        prompt_embeds = kwargs.get("prompt_embeds")
+        if prompt_embeds is not None:
+            num_tokens += int(prompt_embeds.shape[0])
         await self._preflight_or_raise_with_eviction(
             scheduler, num_prompt_tokens=num_tokens, request_id=request_id
         )
