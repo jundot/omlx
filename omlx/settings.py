@@ -702,6 +702,19 @@ class SubKeyEntry:
         )
 
 
+SESSION_COOKIE_SECURE_MODES = frozenset({"auto", "always", "never"})
+
+
+def normalize_session_cookie_secure(value: Any) -> str:
+    """Validate and normalize the session-cookie transport policy."""
+    if not isinstance(value, str):
+        raise ValueError("session_cookie_secure must be a string")
+    normalized = value.strip().lower()
+    if normalized not in SESSION_COOKIE_SECURE_MODES:
+        raise ValueError("session_cookie_secure must be auto, always or never")
+    return normalized
+
+
 @dataclass
 class AuthSettings:
     """Authentication configuration settings."""
@@ -711,6 +724,10 @@ class AuthSettings:
     skip_api_key_verification: bool = False
     allow_unauthenticated_inference: bool = False
     sub_keys: list[SubKeyEntry] = field(default_factory=list)
+    # "auto": set Secure only when the ASGI request scheme is HTTPS;
+    # "always": required behind a TLS tunnel/proxy whose upstream hop is
+    # plain HTTP; "never": explicit plain HTTP on a trusted local network.
+    session_cookie_secure: str = "auto"
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -720,6 +737,7 @@ class AuthSettings:
             "skip_api_key_verification": self.skip_api_key_verification,
             "allow_unauthenticated_inference": self.allow_unauthenticated_inference,
             "sub_keys": [sk.to_dict() for sk in self.sub_keys],
+            "session_cookie_secure": self.session_cookie_secure,
         }
 
     @classmethod
@@ -733,6 +751,9 @@ class AuthSettings:
                 "allow_unauthenticated_inference", False
             ),
             sub_keys=[SubKeyEntry.from_dict(sk) for sk in data.get("sub_keys", [])],
+            session_cookie_secure=normalize_session_cookie_secure(
+                data.get("session_cookie_secure", "auto")
+            ),
         )
 
 
@@ -1835,6 +1856,13 @@ class GlobalSettings:
 
         if type(self.auth.allow_unauthenticated_inference) is not bool:
             errors.append("auth.allow_unauthenticated_inference must be a boolean")
+
+        try:
+            self.auth.session_cookie_secure = normalize_session_cookie_secure(
+                self.auth.session_cookie_secure
+            )
+        except ValueError as exc:
+            errors.append(f"auth.{exc}")
 
         # Server validation
         if not 1 <= self.server.port <= 65535:
