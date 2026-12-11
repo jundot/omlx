@@ -207,6 +207,7 @@ def _contains_pooling_cache(snapshot_cache: list[Any]) -> bool:
 
 def _apply_suppress_token_ids(logits: Any, suppress_token_ids: tuple[int, ...]) -> Any:
     if suppress_token_ids:
+        logits = mx.array(logits)
         logits[..., list(suppress_token_ids)] = mx.array(float("-inf"))
     return logits
 
@@ -232,15 +233,73 @@ def _make_suppress_logits_processor(
 def _make_suppressing_sampler(
     sampler: Callable[[Any], Any],
     suppress_token_ids: set[int],
+    *,
+    renormalize: bool = True,
 ) -> Callable[[Any], Any]:
     suppress_tuple = tuple(sorted(int(t) for t in suppress_token_ids))
     if not suppress_tuple:
         return sampler
 
     def _sample(logits: Any) -> Any:
-        return sampler(_apply_suppress_token_ids(logits, suppress_tuple))
+        masked = _apply_suppress_token_ids(logits, suppress_tuple)
+        if renormalize:
+            # mlx-vlm passes raw logits for the first bonus and normalized
+            # log-probs on verify walks. Renormalize after masking so the
+            # fused top-p/top-k threshold sees the remaining mass.
+            # Accumulate in FP32 so BF16 logits that differ by one ULP do
+            # not collapse to the same normalized value before top-k.
+            normalized_dtype = (
+                mx.float32 if masked.dtype == mx.bfloat16 else masked.dtype
+            )
+            masked = masked.astype(normalized_dtype)
+            masked = masked - mx.logsumexp(masked, axis=-1, keepdims=True)
+        return sampler(masked)
 
     return _sample
+
+
+def _request_suppress_tokens(
+    sampling_params: SamplingParams,
+    model_suppress_tokens: set[int],
+    demoted_pad_ids: set[int],
+    tokenizer: Any = None,
+) -> set[int]:
+    """Model suppressions minus pads this request explicitly stops on.
+
+    ``ignore_eos`` asks for forced-length generation, so it restores demoted
+    pads as ordinary tokens. An explicit ``stop_token_ids`` entry or a
+    single-token ``stop`` string is likewise a request-level decision to make
+    that token a stop.
+    """
+    suppressed = set(model_suppress_tokens)
+    if not demoted_pad_ids:
+        return suppressed
+    if getattr(sampling_params, "ignore_eos", False):
+        return suppressed - demoted_pad_ids
+    explicit_stops = {
+        int(token) for token in (sampling_params.stop_token_ids or ())
+    }
+    stop_strings = getattr(sampling_params, "stop", None)
+    if isinstance(stop_strings, str):
+        stop_strings = [stop_strings]
+    if tokenizer is not None and stop_strings:
+        for stop_str in stop_strings:
+            if not isinstance(stop_str, str) or not stop_str:
+                continue
+            try:
+                try:
+                    seq = tokenizer.encode(stop_str, add_special_tokens=False)
+                except TypeError:
+                    seq = tokenizer.encode(stop_str)
+            except Exception:
+                logger.debug(
+                    "Could not encode stop string for pad-token override",
+                    exc_info=True,
+                )
+                continue
+            if len(seq) == 1:
+                explicit_stops.add(int(seq[0]))
+    return suppressed - (demoted_pad_ids & explicit_stops)
 
 
 @dataclass
@@ -3805,6 +3864,7 @@ class Scheduler:
 
     def _load_generation_config_eos(self) -> set[int] | None:
         """Load EOS token IDs from generation_config.json if available."""
+        self._generation_config_pad_ids: set[int] = set()
         try:
             model_ref = getattr(self.tokenizer, "name_or_path", None) or getattr(
                 self.config, "model_name", None
@@ -3815,6 +3875,8 @@ class Scheduler:
             result = load_generation_config_token_ids(model_ref, "eos_token_id")
             if result is None:
                 return None
+
+            result = self._drop_pad_token_from_eos(result, model_ref)
 
             # Only return if there are tokens beyond what tokenizer already provides
             tokenizer_eos = getattr(self.tokenizer, "eos_token_id", None)
@@ -3836,6 +3898,38 @@ class Scheduler:
             logger.debug(f"Could not load generation_config.json: {e}")
             return None
 
+    def _drop_pad_token_from_eos(self, eos_ids: set[int], model_ref: str) -> set[int]:
+        # Qwen4's generation_config lists its pad token (<|endoftext|>) in
+        # eos_token_id, which ends long reasoning turns mid-thought (#6141).
+        pad_ids = set(load_generation_config_token_ids(model_ref, "pad_token_id") or ())
+        tokenizer_pad = getattr(self.tokenizer, "pad_token_id", None)
+        if isinstance(tokenizer_pad, int):
+            pad_ids.add(tokenizer_pad)
+        tokenizer_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(tokenizer_eos, int):
+            pad_ids.discard(tokenizer_eos)
+        dropped = eos_ids & pad_ids
+        if not dropped:
+            return eos_ids
+        self._generation_config_pad_ids = dropped
+        logger.info(
+            "Dropping pad token(s) %s from generation_config EOS and suppressing "
+            "them instead (tokenizer EOS: %s)",
+            sorted(dropped),
+            tokenizer_eos,
+        )
+        return eos_ids - dropped
+
+    def _request_suppress_tokens(
+        self, sampling_params: SamplingParams
+    ) -> set[int]:
+        return _request_suppress_tokens(
+            sampling_params,
+            getattr(self, "_model_suppress_tokens", set()),
+            getattr(self, "_generation_config_pad_ids", set()),
+            getattr(self, "tokenizer", None),
+        )
+
     def _load_model_suppress_tokens(self) -> set[int]:
         """Load suppress_tokens from generation_config.json if available.
 
@@ -3850,12 +3944,13 @@ class Scheduler:
             if not model_ref:
                 return set()
 
-            result = load_generation_config_token_ids(model_ref, "suppress_tokens")
+            configured = load_generation_config_token_ids(model_ref, "suppress_tokens")
+            result = set(configured or ()) | self._generation_config_pad_ids
             if not result:
                 return set()
             logger.info(
                 f"Loaded {len(result)} suppress token(s) from "
-                f"generation_config.json: {result}"
+                f"generation_config.json: {sorted(result)}"
             )
             return result
         except Exception as e:
@@ -4053,7 +4148,7 @@ class Scheduler:
         )
 
         suppress_processor = _make_suppress_logits_processor(
-            self._model_suppress_tokens
+            self._request_suppress_tokens(sampling_params)
         )
         if suppress_processor is not None:
             logits_processors.append(suppress_processor)
@@ -9009,7 +9104,7 @@ class Scheduler:
             )
 
         suppress_processor = _make_suppress_logits_processor(
-            self._model_suppress_tokens
+            self._request_suppress_tokens(sampling_params)
         )
         if suppress_processor is not None:
             logits_processors.append(suppress_processor)
@@ -12246,7 +12341,21 @@ class Scheduler:
             )
             return None
 
-        mtp_sampler = _make_suppressing_sampler(sampler, self._model_suppress_tokens)
+        sampling_params = request.sampling_params
+        mtp_sampler = _make_suppressing_sampler(
+            sampler,
+            _request_suppress_tokens(
+                sampling_params,
+                getattr(self, "_model_suppress_tokens", set()),
+                getattr(self, "_generation_config_pad_ids", set()),
+                getattr(self, "tokenizer", None),
+            ),
+            renormalize=(
+                getattr(sampling_params, "temperature", 0.0) > 0
+                and 0 < getattr(sampling_params, "top_p", 1.0) < 1.0
+                and getattr(sampling_params, "top_k", 0) > 0
+            ),
+        )
         proc_sampler: MTPProcessingSampler | None = None
         if mtp_processors:
             proc_sampler = MTPProcessingSampler(

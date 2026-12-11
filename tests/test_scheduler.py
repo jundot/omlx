@@ -19,6 +19,7 @@ import concurrent.futures
 import copy
 import gc
 import json
+import math
 import sys
 import threading
 import weakref
@@ -2850,6 +2851,224 @@ class TestSchedulerSuppressTokens:
 
         assert scheduler._model_suppress_tokens == {258883, 258882}
 
+    def test_pad_token_listed_as_eos_is_suppressed_not_a_stop(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        """#6141: an EOS entry that is really the PAD token must not stop a turn."""
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [2, 0], "pad_token_id": 0}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+
+        assert scheduler._generation_config_eos == {2}
+        assert 0 not in scheduler._get_stop_tokens()
+        assert 2 in scheduler._get_stop_tokens()
+        assert scheduler._model_suppress_tokens == {0}
+
+    def test_pad_token_equal_to_tokenizer_eos_stays_a_stop(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        """Base models that legitimately stop on the pad id keep their stop set."""
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [2], "pad_token_id": 2}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+
+        assert scheduler._generation_config_eos == {2}
+        assert 2 in scheduler._get_stop_tokens()
+        assert scheduler._model_suppress_tokens == set()
+
+    def test_only_pad_eos_leaves_no_extra_eos(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        """A generation_config EOS set made only of the pad token adds nothing."""
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [0], "pad_token_id": 0}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+
+        assert scheduler._generation_config_eos == set()
+        assert scheduler._get_stop_tokens() == {2}
+        assert scheduler._model_suppress_tokens == {0}
+
+    def test_pad_demotion_merges_into_existing_suppress_tokens(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        """Pad demotion does not replace configured suppress_tokens."""
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps(
+                {
+                    "eos_token_id": [2, 0],
+                    "pad_token_id": 0,
+                    "suppress_tokens": [258883],
+                }
+            ),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+
+        assert scheduler._model_suppress_tokens == {0, 258883}
+
+    def test_tokenizer_pad_demoted_when_generation_config_omits_pad(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        """Pad demotion also works when only the tokenizer declares the pad id."""
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [2, 0]}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)  # eos_token_id=2, pad_token_id=0
+
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+
+        assert scheduler._generation_config_eos == {2}
+        assert 0 not in scheduler._get_stop_tokens()
+        assert scheduler._model_suppress_tokens == {0}
+
+    def test_demoted_pad_token_is_masked_in_sampling(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        """The demoted pad token is forced to -inf so it can never be sampled."""
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [2, 0], "pad_token_id": 0}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        _, processors = scheduler._build_sampler_and_processors(SamplingParams())
+
+        suppressors = [
+            p for p in processors if getattr(p, "_omlx_suppress_processor", False)
+        ]
+        assert suppressors
+
+        logits = mx.array([[0.0, 4.0, 100.0]])
+        masked = suppressors[-1](mx.array([1]), logits)
+        mx.eval(masked)
+
+        assert float(masked[0, 0].item()) == float("-inf")
+        assert float(masked[0, 2].item()) == 100.0
+
+    def test_ignore_eos_reinstates_demoted_pad_and_allows_sampling(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [2, 0], "pad_token_id": 0}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        params = SamplingParams(ignore_eos=True)
+        request = SimpleNamespace(sampling_params=params)
+
+        _, processors = scheduler._build_sampler_and_processors(params, request)
+        stop_sequences = scheduler._build_state_machine(request)
+
+        assert all(
+            not getattr(p, "_omlx_suppress_processor", False) for p in processors
+        )
+        assert stop_sequences._root == {}  # no model EOS, no explicit stops
+
+    def test_explicit_pad_stop_overrides_demotion_and_allows_sampling(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [2, 0], "pad_token_id": 0}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        params = SamplingParams(stop_token_ids=[0])
+        request = SimpleNamespace(sampling_params=params)
+
+        _, processors = scheduler._build_sampler_and_processors(params, request)
+        matcher = scheduler._build_state_machine(request).matcher()
+
+        suppressors = [
+            p for p in processors if getattr(p, "_omlx_suppress_processor", False)
+        ]
+        assert not suppressors
+        assert matcher.advance(0) is True
+
+    def test_explicit_pad_stop_string_overrides_demotion(
+        self, mock_model, mock_tokenizer, tmp_path, monkeypatch
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [2, 0], "pad_token_id": 0}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        monkeypatch.setattr(
+            mock_tokenizer,
+            "encode",
+            lambda text, add_special_tokens=True: (
+                [0] if text == "<|endoftext|>" else [7]
+            ),
+        )
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        params = SamplingParams(stop=["<|endoftext|>"])
+        request = SimpleNamespace(sampling_params=params)
+
+        _, processors = scheduler._build_sampler_and_processors(params, request)
+
+        assert all(
+            not getattr(p, "_omlx_suppress_processor", False) for p in processors
+        )
+        assert scheduler._build_state_machine(request).matcher().advance(0) is True
+
+    def test_ignore_eos_keeps_non_pad_model_suppressions(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps(
+                {
+                    "eos_token_id": [2, 0],
+                    "pad_token_id": 0,
+                    "suppress_tokens": [258883],
+                }
+            ),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+
+        assert scheduler._request_suppress_tokens(
+            SamplingParams(ignore_eos=True)
+        ) == {258883}
+
+    def test_explicit_other_stop_keeps_demoted_pad_suppressed(
+        self, mock_model, mock_tokenizer, tmp_path
+    ):
+        (tmp_path / "generation_config.json").write_text(
+            json.dumps({"eos_token_id": [2, 0], "pad_token_id": 0}),
+            encoding="utf-8",
+        )
+        mock_tokenizer.name_or_path = str(tmp_path)
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        params = SamplingParams(stop_token_ids=[7])
+        request = SimpleNamespace(sampling_params=params)
+
+        _, processors = scheduler._build_sampler_and_processors(params, request)
+
+        suppressors = [
+            p for p in processors if getattr(p, "_omlx_suppress_processor", False)
+        ]
+        assert suppressors
+        logits = suppressors[-1](mx.array([1]), mx.array([[0.0, 4.0, 100.0]]))
+        assert float(logits[0, 0].item()) == float("-inf")
+
     def test_suppress_logits_processor_masks_configured_ids(
         self, mock_model, mock_tokenizer
     ):
@@ -2860,9 +3079,11 @@ class TestSchedulerSuppressTokens:
 
         assert processors
         logits = mx.array([[0.0, 4.0, 100.0, 2.0]])
+        original = logits.tolist()
         masked = processors[-1](mx.array([1]), logits)
         mx.eval(masked)
 
+        assert logits.tolist() == original
         assert float(masked[0, 2].item()) == float("-inf")
         assert float(masked[0, 1].item()) == 4.0
 
@@ -2948,6 +3169,85 @@ class TestSchedulerSuppressTokens:
         round_token = captured["sampler"](round_logits)
         mx.eval(round_token)
         assert int(round_token.item()) == 2
+
+    def test_vlm_mtp_suppressing_sampler_renormalizes_masked_logits(self):
+        seen = []
+
+        def base_sampler(logprobs):
+            seen.append(logprobs)
+            return mx.argmax(logprobs, axis=-1)
+
+        sampler = scheduler_module._make_suppressing_sampler(
+            base_sampler, {1}, renormalize=True
+        )
+        raw = mx.array([[0.0, 30.0, 3.0, 2.0]])
+
+        assert int(sampler(raw).item()) == 2
+        normalized = seen[0]
+        assert float(normalized[0, 1].item()) == float("-inf")
+        remaining = mx.array([normalized[0, i] for i in (0, 2, 3)])
+        assert abs(float(mx.logsumexp(remaining).item())) < 1e-5
+
+    def test_vlm_mtp_suppressing_sampler_top_p_matches_normalized_filter(self):
+        from omlx.utils.sampling import apply_top_p_top_k
+
+        seen = []
+
+        def base_sampler(logprobs):
+            seen.append(logprobs)
+            return mx.argmax(logprobs, axis=-1)
+
+        sampler = scheduler_module._make_suppressing_sampler(
+            base_sampler, {0}, renormalize=True
+        )
+        raw = mx.full((1, 32), -10.0, dtype=mx.float32)
+        raw[0, 0] = 5.0
+        for token in range(1, 12):
+            raw[0, token] = -1.5 - 0.18 * token
+
+        sampler(raw)
+        filtered = apply_top_p_top_k(seen[0], 0.95, 20)
+
+        assert [i for i in range(32) if math.isfinite(float(filtered[0, i]))] == list(
+            range(1, 11)
+        )
+
+    def test_vlm_mtp_suppressing_sampler_fp32_avoids_bf16_tie(self):
+        def base_sampler(logprobs):
+            from omlx.utils.sampling import apply_top_p_top_k
+
+            return mx.argmax(apply_top_p_top_k(logprobs, 0.95, 1), axis=-1)
+
+        sampler = scheduler_module._make_suppressing_sampler(
+            base_sampler, {4}, renormalize=True
+        )
+        raw = mx.zeros((1, 4096), dtype=mx.bfloat16)
+        raw[0, 2] = mx.array(0.0390625, dtype=mx.bfloat16)
+        raw[0, 3] = mx.array(0.046875, dtype=mx.bfloat16)
+        raw[0, 4] = 99.0
+
+        token = sampler(raw)
+        mx.eval(token)
+
+        assert int(token.item()) == 3
+
+    def test_vlm_mtp_suppressing_sampler_keeps_logprobs_normalized(self):
+        seen = []
+
+        def base_sampler(logprobs):
+            seen.append(logprobs)
+            return mx.argmax(logprobs, axis=-1)
+
+        sampler = scheduler_module._make_suppressing_sampler(
+            base_sampler, {1}, renormalize=True
+        )
+        raw = mx.array([[0.0, 3.0, 2.0, 1.0]])
+        logprobs = raw - mx.logsumexp(raw, axis=-1, keepdims=True)
+
+        sampler(logprobs)
+
+        remaining = mx.array([seen[0][0, i] for i in (0, 2, 3)])
+        assert abs(float(mx.logsumexp(remaining).item())) < 1e-5
 
 
 class TestSchedulerNoRepeatNgram:
