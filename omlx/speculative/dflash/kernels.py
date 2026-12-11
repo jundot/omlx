@@ -114,8 +114,10 @@ _SELECT_SOURCE = """
             float m = simd_max(s);
             int pick;
             float q = -INFINITY;
+            float sure = 0.0f;
             if (temp <= 0.0f) {
                 pick = simd_min((live && s == m) ? int(lane) : C);
+                sure = 1.0f / simd_sum(live ? exp(s - m) : 0.0f);
             } else {
                 float lp = s - m - log(simd_sum(live ? exp(s - m) : 0.0f));
                 if (!live)
@@ -147,6 +149,7 @@ _SELECT_SOURCE = """
                 float e = scaled == -INFINITY ? 0.0f : exp(scaled - sm);
                 float total = simd_sum(e);
                 q = scaled == -INFINITY ? -INFINITY : scaled - sm - log(total);
+                sure = 1.0f / total;
                 float cdf = simd_prefix_inclusive_sum(e) / total;
                 float u = uniforms[row];
                 int first = simd_min((e > 0.0f && cdf > u) ? int(lane) : C);
@@ -158,6 +161,7 @@ _SELECT_SOURCE = """
             if (lane == 0) {
                 int token = cand[row * C + pick];
                 tokens[row] = token;
+                conf[row] = sure;
                 pred_tg = token;
             }
         }
@@ -182,7 +186,7 @@ def select_kernel():
                 "params",
                 "uniforms",
             ],
-            output_names=["tokens", "logq"],
+            output_names=["tokens", "logq", "conf"],
             source=_SELECT_SOURCE,
         )
     return _SELECT_KERNEL
