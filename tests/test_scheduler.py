@@ -361,6 +361,47 @@ class TestSchedulerInitialization:
 
         assert scheduler._effective_max_num_seqs() == 1
 
+    def test_memory_requeue_cap_ends_once_each_request_decodes_again(
+        self, mock_model, mock_tokenizer
+    ):
+        """Requeued requests re-enter one at a time and stop narrowing
+        admission once each decodes again, not when it finishes (#6303)."""
+        scheduler = Scheduler(
+            model=mock_model,
+            tokenizer=mock_tokenizer,
+            config=SchedulerConfig(max_num_seqs=4),
+        )
+        first, second = (
+            Request(
+                request_id=request_id,
+                prompt=[1, 2, 3],
+                sampling_params=SamplingParams(max_tokens=8),
+            )
+            for request_id in ("a", "b")
+        )
+        for request in (first, second):
+            request.output_token_ids = [5, 6]
+            request.requeued_output_tokens = 2
+            scheduler.waiting.append(request)
+        scheduler._memory_requeue_ids.update({"a", "b"})
+        assert scheduler._effective_max_num_seqs() == 1
+
+        scheduler.waiting.popleft()
+        scheduler.running["a"] = first
+        assert scheduler._effective_max_num_seqs() == 1
+
+        first.output_token_ids.append(7)
+        assert scheduler._effective_max_num_seqs() == 2
+        assert scheduler._memory_requeue_ids == {"b"}
+
+        scheduler.waiting.popleft()
+        scheduler.running["b"] = second
+        assert scheduler._effective_max_num_seqs() == 2
+
+        second.output_token_ids.append(7)
+        assert scheduler._effective_max_num_seqs() == 4
+        assert scheduler._memory_requeue_ids == set()
+
     def test_serial_model_type_reads_module_attributes(self):
         """nn.Module subclasses dict, so model_type is read as an attribute."""
         import mlx.nn as nn
