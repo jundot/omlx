@@ -2826,6 +2826,7 @@
     const MAX_CHAT_HISTORY_SIZE = 100;
     const CHAT_HISTORY_STORAGE_KEY = 'omlx_chat_history';
     const API_KEY_STORAGE_KEY = 'omlx_chat_api_key';
+    const AUTH_STORAGE_MIGRATION_KEY = 'omlx_chat_session_auth_v1';
     const THEME_STORAGE_KEY = 'omlx-chat-theme';
     const ALLOW_SVG_STORAGE_KEY = 'omlx-chat-allow-svg';
     const SYSTEM_PROMPT_STORAGE_KEY = 'omlx_chat_system_prompt';
@@ -4325,15 +4326,21 @@
         this.resetProfileParamsDraft();
         this.$watch('activePromptProfile', () => this.resetProfileParamsDraft());
 
-                const serverApiKey = {{ api_key | tojson }};
-
-        if (serverApiKey) {
-            localStorage.setItem(API_KEY_STORAGE_KEY, serverApiKey);
+        // Clear a credential persisted by older releases exactly once. Those
+        // releases stored the server's main key under API_KEY_STORAGE_KEY;
+        // after this marker exists, any value there was entered by the user.
+        if (localStorage.getItem(AUTH_STORAGE_MIGRATION_KEY) !== '1') {
+            localStorage.removeItem(API_KEY_STORAGE_KEY);
+            localStorage.setItem(AUTH_STORAGE_MIGRATION_KEY, '1');
         }
 
+        // This page is behind require_admin, so the session cookie already
+        // authenticates /v1/* (verify_inference_api_key). The main key is never
+        // sent to the browser; a key in localStorage is only the user's own
+        // (e.g. a sub-key they typed in) and takes precedence if present.
         const storedKey = localStorage.getItem(API_KEY_STORAGE_KEY);
-        if (storedKey) {
-            this.apiKeySet = true;
+        this.apiKeySet = true;
+        {
             await this.loadModels();
             if (this.currentModel) {
                 await this.loadModelCapabilities(this.currentModel);
@@ -4411,16 +4418,29 @@
 
             async fetchModelTypes() {
         try {
-            const resp = await fetch('/v1/models/status', {
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` }
-            });
-            if (!resp.ok) return;
-            const data = await resp.json();
+            // Primary source: /admin/api/models, already fetched with the
+            // session cookie (loadModels fills _adminModelsList). It carries
+            // model_type and realtime_stt for every loaded/discovered model.
             const map = {};
             const rtMap = {};
-            for (const m of (data.models || [])) {
+            for (const m of (this._adminModelsList || [])) {
                 map[m.id] = m.model_type || 'llm';
                 rtMap[m.id] = Boolean(m.realtime_stt);
+            }
+            // Secondary: the management status endpoint, only when the user
+            // has entered their own key (the session cookie is not accepted
+            // there). Adds anything the admin list does not know about.
+            if (this.getApiKey()) {
+                const resp = await fetch('/v1/models/status', {
+                    headers: this.authHeaders()
+                });
+                if (resp.ok) {
+                    const data = await resp.json();
+                    for (const m of (data.models || [])) {
+                        if (!(m.id in map)) map[m.id] = m.model_type || 'llm';
+                        if (m.realtime_stt) rtMap[m.id] = true;
+                    }
+                }
             }
             this.modelTypeMap = map;
             this.realtimeSttMap = rtMap;
@@ -4475,7 +4495,8 @@
             async fetchMcpTools() {
         try {
             const resp = await fetch('/v1/mcp/tools', {
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` }
+                credentials: 'same-origin',
+                headers: this.authHeaders()
             });
             if (!resp.ok) return;
             const data = await resp.json();
@@ -5150,6 +5171,13 @@
         return localStorage.getItem(API_KEY_STORAGE_KEY) || '';
     },
 
+    // Request headers for /v1/* calls. The admin session cookie does the
+    // authentication; a user-entered key (if any) is sent on top of it.
+    authHeaders(extra = {}) {
+        const key = this.getApiKey();
+        return key ? { ...extra, 'Authorization': `Bearer ${key}` } : { ...extra };
+    },
+
     combineAbortSignals(signals) {
         const valid = (signals || []).filter(Boolean);
         if (!valid.length) return { signal: undefined, dispose() {} };
@@ -5187,9 +5215,7 @@
             async loadModels() {
         try {
             this._adminModelsList = null;
-            const apiHeaders = this.getApiKey()
-                ? { 'Authorization': `Bearer ${this.getApiKey()}` }
-                : {};
+            const apiHeaders = this.authHeaders();
             // Fetch models, admin model list, active cluster handles, server
             // health, and integration settings in parallel.
             const [
@@ -5211,9 +5237,15 @@
 
             if (!modelsResponse.ok) {
                 if (modelsResponse.status === 401) {
-                    alert(window.t('chat.error.incorrect_api_key'));
-                    localStorage.removeItem(API_KEY_STORAGE_KEY);
-                    this.apiKeySet = false;
+                    if (this.getApiKey()) {
+                        // The user's own key was rejected: drop it, keep the session.
+                        alert(window.t('chat.error.incorrect_api_key'));
+                        localStorage.removeItem(API_KEY_STORAGE_KEY);
+                    } else {
+                        // No user key: the admin session itself has expired.
+                        window.location.href = '/admin/login';
+                        return;
+                    }
                     this.messages = [];
                     this.currentChatId = null;
                     return;
@@ -5221,11 +5253,8 @@
                 throw new Error('Failed to load models');
             }
 
-            // Fetch model types first (needed for filtering and VLM detection)
-            await this.fetchModelTypes();
-
-            // Build alias → gateway id mapping from admin API
-            // (admin/api/models returns directory names as model.id, with alias in settings)
+            // Admin model list first: it feeds the alias map and (with the
+            // session cookie, no key needed) the model-type / VLM detection.
             this.aliasToGateway = {};
             if (adminModelsResponse.ok) {
                 const adminData = await adminModelsResponse.json();
@@ -5237,6 +5266,8 @@
                     }
                 }
             }
+            // Fetch model types (needed for filtering and VLM detection)
+            await this.fetchModelTypes();
             if (clusterDeploymentsResponse.ok) {
                 const clusterData = await clusterDeploymentsResponse.json();
                 const gatewayByPath = new Map(
@@ -6280,7 +6311,7 @@
             const response = await fetch('/v1/audio/transcriptions', {
                 method: 'POST',
                 // No Content-Type header: the browser must set the multipart boundary
-                headers: { 'Authorization': `Bearer ${this.getApiKey()}` },
+                headers: this.authHeaders(),
                 body: form,
                 signal: stream.abortController.signal,
             });
@@ -6782,10 +6813,7 @@
         try {
             const response = await fetch('/v1/chat/completions', {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${this.getApiKey()}`
-                },
+                headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(requestBody),
                 signal: stream.abortController.signal
             });
@@ -7047,7 +7075,7 @@
                         try {
                             execResp = await fetch(webRoute || '/v1/mcp/execute', {
                                 method: 'POST',
-                                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.getApiKey()}` },
+                                headers: this.authHeaders({ 'Content-Type': 'application/json' }),
                                 body: JSON.stringify(webRoute ? args : { tool_name: toolName, arguments: args }),
                                 signal: combinedSignal,
                             });
