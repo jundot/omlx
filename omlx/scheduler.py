@@ -3977,6 +3977,8 @@ class Scheduler:
         """Get or create a protocol-specific output parser session."""
         if self._output_parser_factory is None:
             return None
+        if getattr(self.requests.get(request_id), "raw_output", False):
+            return None
 
         if request_id not in self._output_parser_sessions:
             request = self.requests.get(request_id)
@@ -14857,7 +14859,9 @@ class Scheduler:
             # Protocol parsers may expose a normalized prefix when their prompt
             # uses a model-specific open-think marker (e.g. MiniMax <mm:think>).
             if getattr(request, "needs_think_prefix", False):
-                if not getattr(request, "think_prefix_sent", False):
+                if not getattr(request, "think_prefix_sent", False) and not getattr(
+                    request, "raw_output", False
+                ):
                     if parser_session is None:
                         think_tag = getattr(self.tokenizer, "think_start", "<think>")
                         prefix_text = think_tag + "\n"

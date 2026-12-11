@@ -304,6 +304,7 @@ class Request:
     # Reasoning model support (for models with <think> tags)
     needs_think_prefix: bool = False  # True if prompt ends with <think> token
     preserve_reasoning: bool = False  # history keeps the <think> output, so output tokens are cacheable
+    raw_output: bool = False
     think_prefix_sent: bool = False  # Track if prefix already sent
     # Engine burst loop: set once a chunk with client-visible text is released.
     first_text_released: bool = False

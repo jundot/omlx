@@ -546,6 +546,7 @@ class CompletionRequest(BaseModel):
         default=None,
         validation_alias=AliasChoices("grammar", "guided_grammar"),
     )
+    raw_output: bool = False
     max_tokens: Optional[int] = Field(default=None, gt=0)
     stream: bool = False
     stream_options: Optional[StreamOptions] = None

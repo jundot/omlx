@@ -2318,3 +2318,58 @@ def test_completions_grammar_reaches_the_engine(
     assert response.status_code == 200, response.text
     generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
     assert generated["compiled_grammar"] is compiled
+
+
+@pytest.mark.parametrize(
+    ("stream", "raw_output"),
+    [
+        (False, None),
+        (True, False),
+        (False, True),
+        (True, True),
+    ],
+)
+def test_completions_raw_output_reaches_the_engine(
+    monkeypatch, prepared_chat_engine, stream, raw_output
+):
+    engine = prepared_chat_engine
+    output = GenerationOutput(
+        text="<|content_text|>Hello<|end_message|>",
+        new_text="<|content_text|>Hello<|end_message|>",
+        finished=True,
+        finish_reason="stop",
+    )
+    engine.generate = AsyncMock(return_value=output)
+    streamed_kwargs = []
+
+    async def streamed(**kwargs):
+        streamed_kwargs.append(kwargs)
+        yield output
+
+    engine.stream_generate = streamed
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {"model": "test-model", "prompt": "Hello", "stream": stream, "max_tokens": 16}
+    if raw_output is not None:
+        body["raw_output"] = raw_output
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/completions", json=body)
+
+    assert response.status_code == 200, response.text
+    generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
+    assert generated.get("raw_output", False) is bool(raw_output)
+    assert generated.get("preserve_reasoning", False) is bool(raw_output)

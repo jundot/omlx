@@ -2168,6 +2168,12 @@ def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
 
+def _raw_output_kwargs(request) -> dict[str, bool]:
+    if getattr(request, "raw_output", False):
+        return {"raw_output": True, "preserve_reasoning": True}
+    return {}
+
+
 def _specprefill_kwargs(
     engine: BaseEngine, model_id: str, resolved_model: str
 ) -> dict[str, bool | float]:
@@ -4869,6 +4875,7 @@ async def create_completion(
             gen_kwargs.update(_ignore_eos_kwargs(request))
             if compiled_grammar is not None:
                 gen_kwargs["compiled_grammar"] = compiled_grammar
+            gen_kwargs.update(_raw_output_kwargs(request))
             gen_kwargs.update(_cache_store_kwargs(http_request))
             gen_kwargs.update(
                 _specprefill_kwargs(engine, request.model, resolved_model)
@@ -6327,8 +6334,14 @@ async def stream_completion(
     # Parity with the non-streaming path: when the prompt opens a thinking
     # block, the first chunk carries the scheduler's synthetic think opener;
     # strip it once so the stream is a pure continuation of the prompt.
-    pending_think_prefix_strip, think_tag = prompt_opens_thinking(
-        getattr(engine, "tokenizer", None), prompt, prompt_token_ids=prompt_token_ids
+    pending_think_prefix_strip, think_tag = (
+        (False, None)
+        if request.raw_output
+        else prompt_opens_thinking(
+            getattr(engine, "tokenizer", None),
+            prompt,
+            prompt_token_ids=prompt_token_ids,
+        )
     )
 
     (
@@ -6376,6 +6389,7 @@ async def stream_completion(
     gen_kwargs.update(_ignore_eos_kwargs(request))
     if compiled_grammar is not None:
         gen_kwargs["compiled_grammar"] = compiled_grammar
+    gen_kwargs.update(_raw_output_kwargs(request))
     if skip_cache_store:
         gen_kwargs["skip_cache_store"] = True
     gen_kwargs.update(

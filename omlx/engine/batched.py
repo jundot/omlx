@@ -1203,6 +1203,7 @@ class BatchedEngine(BaseEngine):
         # stream_generate so the non-streaming path is not silently ignored.
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
+        raw_output = bool(kwargs.get("raw_output", False))
 
         output = await self._engine.generate(
             prompt=prompt,
@@ -1211,10 +1212,15 @@ class BatchedEngine(BaseEngine):
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
+            raw_output=raw_output,
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = (
+            output.output_text
+            if raw_output
+            else clean_special_tokens(output.output_text)
+        )
 
         return GenerationOutput(
             text=text,
@@ -1292,6 +1298,7 @@ class BatchedEngine(BaseEngine):
         # SpecPrefill: pass per-request overrides to engine
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
+        raw_output = bool(kwargs.get("raw_output", False))
 
         engine = self._engine
         request_id = await engine.add_request(
@@ -1301,6 +1308,7 @@ class BatchedEngine(BaseEngine):
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
+            raw_output=raw_output,
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(
                 kwargs.get("benchmark_ane_sequence_length", 0) or 0
@@ -1311,7 +1319,11 @@ class BatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = (
+                    output.output_text
+                    if raw_output
+                    else clean_special_tokens(output.output_text)
+                )
 
                 # Set finished_normally BEFORE yield, because the consumer
                 # may stop iterating after receiving the final output,

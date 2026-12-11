@@ -807,6 +807,7 @@ class EngineCore:
         system_prefix_ids: Optional[List[int]] = None,
         skip_cache_store: bool = False,
         preserve_reasoning: bool = False,
+        raw_output: bool = False,
         benchmark_trace: bool = False,
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
@@ -850,6 +851,7 @@ class EngineCore:
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             skip_cache_store=skip_cache_store,
             preserve_reasoning=preserve_reasoning,
+            raw_output=raw_output,
             benchmark_trace=benchmark_trace,
             benchmark_ane_sequence_length=benchmark_ane_sequence_length,
         )

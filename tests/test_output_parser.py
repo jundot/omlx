@@ -18,6 +18,8 @@ from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.tool_calling import parse_tool_calls
 from omlx.api.utils import _chat_template_supports_tool_role
 from omlx.patches.ernie5_5.processing import Processor
+from omlx.request import Request, SamplingParams
+from omlx.scheduler import Scheduler
 
 
 class FakeDetokenizer:
@@ -1780,3 +1782,34 @@ class TestMuseGlimmerOutputParserSession:
             {"model_type": "llama"},
         )
         assert factory is None
+
+
+def test_scheduler_bypasses_output_parser_for_raw_output():
+    tokenizer = InklingTokenizer({})
+    factory = detect_output_parser(
+        "Inkling-2-Mini-4bit",
+        tokenizer,
+        {"model_type": "inkling2_loop"},
+    )
+    assert factory is not None
+    raw_req = Request(
+        request_id="raw",
+        prompt="hi",
+        sampling_params=SamplingParams(),
+        raw_output=True,
+    )
+    parsed_req = Request(
+        request_id="parsed",
+        prompt="hi",
+        sampling_params=SamplingParams(),
+        raw_output=False,
+    )
+    scheduler = SimpleNamespace(
+        _output_parser_factory=factory,
+        _output_parser_sessions={},
+        requests={"raw": raw_req, "parsed": parsed_req},
+        tokenizer=tokenizer,
+    )
+
+    assert Scheduler._get_output_parser_session(scheduler, "raw") is None
+    assert Scheduler._get_output_parser_session(scheduler, "parsed") is not None
