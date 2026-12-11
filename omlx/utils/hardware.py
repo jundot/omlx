@@ -11,6 +11,7 @@ Single source of truth for:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import platform
@@ -252,6 +253,7 @@ def get_mlx_vlm_version() -> str:
 _OWNER_HASH_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
+@functools.cache
 def get_gpu_core_count() -> Optional[int]:
     """Get GPU core count via system_profiler."""
     try:

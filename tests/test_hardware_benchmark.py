@@ -67,12 +67,25 @@ class TestSystemToolsUseAbsolutePath:
             assert self._cmd_of(mock_run)[0] == "/usr/sbin/sysctl"
 
     def test_get_gpu_core_count_absolute_path(self):
+        get_gpu_core_count.cache_clear()
         with patch("omlx.utils.hardware.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(
                 stdout="      Total Number of Cores: 40\n"
             )
             assert get_gpu_core_count() == 40
             assert self._cmd_of(mock_run)[0] == "/usr/sbin/system_profiler"
+        get_gpu_core_count.cache_clear()
+
+    def test_get_gpu_core_count_runs_system_profiler_once(self):
+        get_gpu_core_count.cache_clear()
+        with patch("omlx.utils.hardware.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(
+                stdout="      Total Number of Cores: 40\n"
+            )
+            assert get_gpu_core_count() == 40
+            assert get_gpu_core_count() == 40
+            assert mock_run.call_count == 1
+        get_gpu_core_count.cache_clear()
 
     def test_get_io_platform_uuid_absolute_path(self):
         with patch("omlx.utils.hardware.subprocess.run") as mock_run:
