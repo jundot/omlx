@@ -2687,7 +2687,7 @@ class Scheduler:
         self._generation_overflow_recovery_ids: set[str] = set()
         # Memory-pressure requeue. ProcessMemoryEnforcer sets the flag on the
         # asyncio thread and step() drains it; requeued ids are re-admitted one
-        # at a time until they leave the scheduler.
+        # at a time until each decodes again.
         self._pending_memory_requeue = False
         self._memory_requeue_ids: set[str] = set()
 
@@ -13223,7 +13223,12 @@ class Scheduler:
         return self._current_usage_bytes()
 
     def _refresh_generation_overflow_recovery_ids(self) -> None:
-        """Drop serial-retry markers once the affected requests leave the scheduler."""
+        """Drop serial-retry markers once the affected requests leave the scheduler.
+
+        A memory-requeued request also drops its marker once it decodes again:
+        its restore is done, and holding the marker until the request finished
+        kept the model at one request for the whole answer (#6303).
+        """
         if not (self._generation_overflow_recovery_ids or self._memory_requeue_ids):
             return
         active_ids = set(self.running)
@@ -13231,17 +13236,29 @@ class Scheduler:
         active_ids.update(request.request_id for request in self.prefilling)
         self._generation_overflow_recovery_ids.intersection_update(active_ids)
         self._memory_requeue_ids.intersection_update(active_ids)
+        self._memory_requeue_ids.difference_update(
+            [
+                request_id
+                for request_id in self._memory_requeue_ids
+                if (request := self.running.get(request_id)) is not None
+                and request.num_output_tokens > request.requeued_output_tokens
+            ]
+        )
 
     def _effective_max_num_seqs(self) -> int:
         """Current admission cap, narrowed for models that require serial decode."""
         self._refresh_generation_overflow_recovery_ids()
-        if (
-            self._serialize_requests
-            or self._generation_overflow_recovery_ids
-            or self._memory_requeue_ids
-        ):
+        if self._serialize_requests or self._generation_overflow_recovery_ids:
             return 1
-        return max(1, self.config.max_num_seqs)
+        limit = max(1, self.config.max_num_seqs)
+        if self._memory_requeue_ids:
+            # Requeued requests re-enter one at a time: at most one restore in
+            # flight, on top of the rows that already decode again.
+            restoring = len(self.prefilling) + sum(
+                1 for request_id in self.running if request_id in self._memory_requeue_ids
+            )
+            return min(limit, self._num_admitted_requests() - restoring + 1)
+        return limit
 
     def _drop_boundary_snapshots_for_request(self, request_id: str) -> None:
         """Release a failed request's boundary snapshots (RAM and SSD).
