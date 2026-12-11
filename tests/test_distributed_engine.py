@@ -948,6 +948,19 @@ async def test_distributed_engine_rejects_unimplemented_grammar():
 
 
 @pytest.mark.asyncio
+async def test_distributed_engine_rejects_logit_bias_as_invalid_request():
+    def handler(request):
+        raise AssertionError("backend should not be called")
+
+    engine = _ready_engine(handler)
+    try:
+        with pytest.raises(InvalidRequestError, match="logit_bias"):
+            await engine.generate("hello", logit_bias={5: 1.0})
+    finally:
+        await engine._client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_experimental_token_only_output_rejects_seeded_single_request():
     deployment = replace(
         _deployment(),
