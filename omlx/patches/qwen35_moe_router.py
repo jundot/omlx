@@ -787,6 +787,30 @@ def apply_qwen35_moe_router_patch() -> bool:
         vcls.__call__ = vlm_patched_call
         vcls._omlx_router_fused = True
 
+    try:
+        from mlx_lm.models import qwen3_moe as q3m
+    except ImportError:
+        q3m = None
+    mcls = getattr(q3m, "Qwen3MoeSparseMoeBlock", None) if q3m else None
+    if mcls is not None and not getattr(mcls, "_omlx_router_fused", False):
+        mlm_orig = mcls.__call__
+
+        def mlm_patched_call(self, x):
+            if (
+                self.sharding_group is not None
+                or not self.norm_topk_prob
+                or not router_eligible(x, self.num_experts)
+            ):
+                return mlm_orig(self, x)
+            # Children by item: this runs for every MoE layer of every decode step.
+            gates = mx.softmax(self["gate"](x), axis=-1, precise=True)
+            inds, scores = fused_router_topk(gates, self.top_k)
+            y = self["switch_mlp"](x, inds)
+            return (y * scores[..., None]).sum(axis=-2).astype(y.dtype)
+
+        mcls.__call__ = mlm_patched_call
+        mcls._omlx_router_fused = True
+
     if not _ENGAGED_LOGGED:
         _ENGAGED_LOGGED = True
         logger.info("Qwen MoE fused router top-k patch applied")

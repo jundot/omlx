@@ -503,6 +503,19 @@ _GATE_UP_ROUTED = r"""
     swiglu_store<T, RPS>(result, y + size_t(slot) * NI + out_row, simd_lid);
 """
 
+# The same launch on mlx-lm's split SwitchGLU weights: gate rows come from
+# ``gw``, up rows from ``uw`` instead of one packed gate+up tensor.
+_GATE_UP_ROUTED_SPLIT = r"""
+    const int slot = b / (NI / ROWS);
+    const int out_row = (b % (NI / ROWS)) * ROWS + int(simd_gid) * RPS;
+    const size_t expert = size_t(rhs[slot]);
+    rt::qmv_rows<T, K, RPS, RPS>(
+        (const device uint8_t*)gw, gs, gb, expert * NI + out_row,
+        (const device uint8_t*)uw, us, ub, expert * NI + out_row,
+        x, simd_lid, result);
+    swiglu_store<T, RPS>(result, y + size_t(slot) * NI + out_row, simd_lid);
+"""
+
 # Threadgroup (32, NPART): simdgroup j < TOPK computes RPS rows of selected
 # expert j (simdgroup TOPK the shared expert's), then simdgroup 0 combines.
 # Output is [N].
@@ -699,6 +712,19 @@ def _gate_up_kernel(routed: _Format, shared: _Format | None, gate: _Format | Non
         output_names=["y"],
         header=header,
         source=source + _GATE_UP_ROUTED,
+    )
+
+
+@cache
+def _gate_up_kernel_split(routed: _Format):
+    """The gate+up/SwiGLU launch on mlx-lm's split gate_proj/up_proj."""
+    header = _COMMON + _format_header("rt", routed)
+    return mx.fast.metal_kernel(
+        name=f"omlx_qwen35_moe_gate_up_decode_{_name(routed)}_split",
+        input_names=["x", "gw", "gs", "gb", "uw", "us", "ub", "rhs"],
+        output_names=["y"],
+        header=header,
+        source=_GATE_UP_HEAD + _GATE_UP_ROUTED_SPLIT,
     )
 
 
@@ -979,6 +1005,80 @@ def _shared_formats(block, hidden: int, dtype: mx.Dtype, *, allow_dense: bool = 
     )
 
 
+def _build_plan_split(block, switch_mlp) -> _Plan | None:
+    """The fold=False plan on mlx-lm's split ``gate_proj``/``up_proj``
+    SwitchGLU (``mlx_lm.models.qwen3_moe`` and siblings)."""
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
+
+    gate_proj = switch_mlp.get("gate_proj")
+    up_proj = switch_mlp.get("up_proj")
+    down = switch_mlp.get("down_proj")
+    if not (
+        type(switch_mlp.get("activation")) is SwiGLU
+        and _quantized_ok(gate_proj, QuantizedSwitchLinear)
+        and _quantized_ok(up_proj, QuantizedSwitchLinear)
+        and _quantized_ok(down, QuantizedSwitchLinear)
+    ):
+        return None
+    hidden = down["weight"].shape[1]
+    inter = down["weight"].shape[-1] * 32 // down.bits
+    gu_fmt = _mlx_format(gate_proj, hidden, inter)
+    d_fmt = _mlx_format(down, inter, hidden)
+    if (
+        gu_fmt is None
+        or d_fmt is None
+        or not gu_fmt.fast
+        or _mlx_format(up_proj, hidden, inter) != gu_fmt
+        or gate_proj["weight"].shape[0] != down["weight"].shape[0]
+        or down["scales"].dtype != gate_proj["scales"].dtype
+        or inter % (_GATE_UP_ROWS * _GATE_UP_SIMDGROUPS)
+    ):
+        return None
+    dtype, top_k = gate_proj["scales"].dtype, block.top_k
+    operands = lambda layer: tuple(
+        _expert_view(layer[k]) for k in ("weight", "scales", "biases")
+    )
+    gate = block.get("gate")
+    router_logits = None
+    if (
+        type(gate) is nn.Linear
+        and "bias" not in gate
+        and gate["weight"].shape[-1] == hidden
+        and gate["weight"].dtype == dtype
+    ):
+        router_logits = router_gemv(gate["weight"])
+    rows = _GATE_UP_ROWS * _GATE_UP_SIMDGROUPS
+    return _Plan(
+        hidden=hidden,
+        dtype=dtype,
+        top_k=top_k,
+        router_logits=router_logits,
+        fold=False,
+        gate_up_kernel=_gate_up_kernel_split(gu_fmt),
+        gate_up_operands=operands(gate_proj) + operands(up_proj),
+        gate_up_template=[
+            ("T", dtype),
+            ("K", hidden),
+            ("NI", inter),
+            ("RPS", _GATE_UP_ROWS),
+            ("NSG", _GATE_UP_SIMDGROUPS),
+            ("TOPK", top_k),
+        ],
+        gate_up_grid=(32, _GATE_UP_SIMDGROUPS * top_k * inter // rows, 1),
+        gate_up_output=(top_k, inter),
+        down_kernel=_down_kernel(d_fmt, None),
+        down_operands=operands(down),
+        down_template=[
+            ("T", dtype),
+            ("K", inter),
+            ("N", hidden),
+            ("TOPK", top_k),
+            ("NPART", top_k),
+        ],
+        down_threadgroup=(32, top_k, 1),
+    )
+
+
 def _build_plan(block) -> _Plan | None:
     """Kernels and operands for one MoE block, or None outside the layout."""
     from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
@@ -986,6 +1086,8 @@ def _build_plan(block) -> _Plan | None:
     switch_mlp = block.get("switch_mlp")
     if block.training or switch_mlp is None or block.top_k not in TOP_KS:
         return None
+    if switch_mlp.get("gate_up_proj") is None:
+        return _build_plan_split(block, switch_mlp)
     if type(switch_mlp.get("activation")) is not SwiGLU:
         return None
     gate_up = switch_mlp.get("gate_up_proj")
@@ -1380,4 +1482,62 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
     cls._omlx_routed_decode = True
     _ensure_verify_window_patch(cls)
     logger.info("Qwen MoE fused routed-expert decode patch applied")
+
+    # mlx-lm's split-projection SwitchGLU (qwen3_moe and siblings): the same
+    # two-launch decode without a shared expert. The no-shared down kernel
+    # still reads a composed shared output and gate; zeros fold them out
+    # (sigmoid(0) * 0 adds +0.0 to every lane).
+    try:
+        from mlx_lm.models import qwen3_moe as q3m
+    except ImportError:
+        return True
+    mcls = getattr(q3m, "Qwen3MoeSparseMoeBlock", None)
+    if mcls is None or not getattr(mcls, "_omlx_router_fused", False):
+        return True
+    if getattr(mcls, "_omlx_routed_decode", False):
+        return True
+    m_orig_call = mcls.__call__
+
+    def patched_mlm_call(self, x):
+        global _DISABLED, _PROVEN
+        plan = routed_decode_plan(self, x)
+        if (
+            plan is None
+            or not router_eligible(x, self.num_experts)
+            or not self.norm_topk_prob
+        ):
+            return m_orig_call(self, x)
+        if plan.router_logits is not None:
+            logits = plan.router_logits(x)
+        else:
+            logits = self["gate"](x)
+        routing = softmax_topk_row(logits, self.top_k)
+        if routing is None:
+            routing = fused_router_topk(
+                mx.softmax(logits, axis=-1, precise=True), self.top_k
+            )
+        inds, scores = routing
+        if scores.dtype != x.dtype:
+            return m_orig_call(self, x)
+        shared = mx.zeros((plan.hidden,), x.dtype)
+        shared_gate = mx.zeros((1,), x.dtype)
+        try:
+            y = routed_decode(plan, x, inds, scores, shared, shared_gate)
+            if not _PROVEN:
+                mx.eval(y)
+                _PROVEN = True
+                logger.info("Qwen MoE fused routed-expert decode engaged")
+        except Exception:
+            _DISABLED = True
+            logger.warning(
+                "fused routed-expert decode failed; composed fallback",
+                exc_info=True,
+            )
+            return m_orig_call(self, x)
+        return y
+
+    patched_mlm_call._omlx_routed_decode_original = m_orig_call
+    mcls.__call__ = patched_mlm_call
+    mcls._omlx_routed_decode = True
+    logger.info("Qwen MoE fused routed-expert decode patch applied (mlx-lm)")
     return True
