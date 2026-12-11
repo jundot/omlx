@@ -80,6 +80,7 @@ install_capacity_methods(BatchKVCache)
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
+_LOOP_CONFIG: dict | None = None
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 
 
@@ -204,6 +205,72 @@ def configure_ple_runtime(model_path: str | Path, mode: str | None = None) -> st
 
 def get_ple_runtime_mode() -> str:
     return _PLE_RUNTIME_MODE
+
+
+def configure_loop_runtime(
+    model_path: str | Path,
+    *,
+    num_passes: int | None = None,
+) -> dict | None:
+    """Detect and bind a Looped-Qwen4 recurrent-depth sidecar before construction.
+
+    Looks for ``loop/loop_adapter_mlx.json`` + ``loop/loop_adapter_mlx.safetensors``
+    (or ``mlx/default_t{2,3}/`` variants) under *model_path*. When found, returns
+    the loop_config dict to merge into TextConfig; when absent, returns None and
+    the model runs stock single-pass.
+    """
+    global _LOOP_CONFIG
+    base = Path(model_path).expanduser().resolve()
+    candidates = [
+        base / "loop" / "loop_adapter_mlx.json",
+        base / "mlx" / "default_t3" / "loop_adapter_mlx.json",
+        base / "mlx" / "default_t2" / "loop_adapter_mlx.json",
+        base / "sushi" / "default_t3" / "loop_adapter_mlx.json",
+        base / "sushi" / "default_t2" / "loop_adapter_mlx.json",
+    ]
+    manifest_path = next((p for p in candidates if p.is_file()), None)
+    if manifest_path is None:
+        _LOOP_CONFIG = None
+        return None
+
+    import json as _json
+    manifest = _json.loads(manifest_path.read_text())
+    fmt = manifest.get("format", "")
+    if fmt not in ("mlx_serve_looped_qwen4_exp_v1",):
+        logger.warning("Unknown loop sidecar format %r at %s — skipping", fmt, manifest_path)
+        _LOOP_CONFIG = None
+        return None
+
+    core_start = int(manifest["core_start"])
+    core_end = int(manifest["core_end"])
+    passes = int(manifest.get("num_passes", manifest.get("max_trained_passes", 3)))
+    if num_passes is not None:
+        passes = min(passes, int(num_passes))
+
+    # Verify sidecar safetensors exists alongside the manifest.
+    stem_path = manifest_path.with_suffix(".safetensors")
+    if not stem_path.is_file():
+        logger.warning("Loop sidecar manifest found but %s missing — skipping", stem_path)
+        _LOOP_CONFIG = None
+        return None
+
+    _LOOP_CONFIG = {
+        "core_start": core_start,
+        "core_end": core_end,
+        "num_passes": passes,
+        "manifest_path": str(manifest_path),
+        "safetensors_path": str(stem_path),
+        "manifest": manifest,
+    }
+    logger.info(
+        "Looped-Qwen4 sidecar: core [%d, %d), T=%d (%s)",
+        core_start, core_end, passes, manifest_path.name,
+    )
+    return _LOOP_CONFIG
+
+
+def get_loop_runtime() -> dict | None:
+    return _LOOP_CONFIG
 
 
 def _append_indexer_positions(
@@ -5485,6 +5552,16 @@ class Qwen4ExpModel(nn.Module):
         self._ple_layer_ids = tuple(
             i for i, layer in enumerate(self.layers) if "ple" in layer
         )
+        # Looped recurrent-depth: schedule and bridge (None = stock single-pass).
+        self._loop_bridge = None
+        self._loop_schedule = None
+        if config.loop_config is not None:
+            from omlx.patches.mlx_vlm_qwen4_exp_compat.loop_bridge import LoopBridge
+
+            bridge = LoopBridge(config, config.loop_config)
+            bridge.set_num_layers(config.num_hidden_layers)
+            self._loop_bridge = bridge
+            self._loop_schedule = bridge.layer_schedule()
 
     def __call__(
         self,
@@ -5508,11 +5585,31 @@ class Qwen4ExpModel(nn.Module):
         )
         hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
         if cache is None:
-            cache = [None] * len(self.layers)
+            if self._loop_schedule is not None:
+                cache = [None] * len(self._loop_schedule)
+            else:
+                cache = [None] * len(self.layers)
 
-        fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[self.fa_idx])
+        # fa_idx/ssm_idx name the first QSA/GDN layer. With a loop schedule the
+        # cache is visit-ordered, so resolve the first visit of each kind.
+        if self._loop_schedule is not None:
+            fa_visit = next(
+                (v for v, (idx, _) in enumerate(self._loop_schedule)
+                 if not self.layers[idx].is_linear),
+                self.fa_idx,
+            )
+            ssm_visit = next(
+                (v for v, (idx, _) in enumerate(self._loop_schedule)
+                 if self.layers[idx].is_linear),
+                self.ssm_idx,
+            )
+        else:
+            fa_visit = self.fa_idx
+            ssm_visit = self.ssm_idx
+
+        fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[fa_visit])
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(
-            hidden_states, cache[self.ssm_idx]
+            hidden_states, cache[ssm_visit]
         )
         if mask is not None and isinstance(mask, mx.array) and mask.ndim == 2:
             ssm_mask = mask
@@ -5524,6 +5621,12 @@ class Qwen4ExpModel(nn.Module):
         if capture and self.args.model_type == "qwen4_moe_text":
             owner = getattr(self, "_omlx_mtp_prime_host", None)
             draft_capture = owner is not None and getattr(owner(), "_omlx_drafter", None) is not None
+        if draft_capture and self._loop_schedule is not None:
+            # Looped checkpoints change the visit count, so the drafter's
+            # layer-index taps no longer name stable features. Fail safe to
+            # stock behaviour: no draft capture, drafter stays disabled.
+            draft_capture = False
+            capture = set()
         target_verify = gdn_sink is not None
         # Each layer's tail residual write stays pending and is applied inside
         # the next hyper-connection norm; ``hidden_states`` is the residual
@@ -5541,37 +5644,111 @@ class Qwen4ExpModel(nn.Module):
                     inputs, cache[index]
                 )
         write = None
-        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            layer_mask = ssm_mask if layer.is_linear else fa_mask
-            hidden_states = layer(
-                hidden_states,
-                inputs,
-                mask=layer_mask,
-                cache=layer_cache,
-                position_ids=position_ids,
-                gdn_sink=gdn_sink,
-                target_verify=target_verify,
-                write=write,
-                defer_write=defer_write,
-                attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
-            )
-            if defer_write:
-                hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
-            ):
-                mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and not draft_capture and index in capture:
-                if write is None:
-                    mixed = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify
+        if self._loop_schedule is not None:
+            # Looped recurrent-depth: iterate over the layer schedule (visits).
+            # Each visit maps to (layer_idx, pass_idx). The bridge applies
+            # cross-pass mixing at core boundaries and mixer layers.
+            # Cache is visit-aware: one entry per visit (make_cache builds it
+            # in schedule order).
+            loop_bridge = self._loop_bridge
+            prelude_output = None  # hidden state at core_start of pass 0
+            prev_pass_state = None  # hidden state from the previous pass
+            for visit_idx, (layer_idx, pass_idx) in enumerate(self._loop_schedule):
+                layer = self.layers[layer_idx]
+                layer_cache = cache[visit_idx] if visit_idx < len(cache) else None
+                layer_mask = ssm_mask if layer.is_linear else fa_mask
+
+                # At the start of each pass after the first, blend the previous
+                # pass output into the current hidden state via workspace entry.
+                if pass_idx > 0 and layer_idx == loop_bridge.core_start:
+                    if prev_pass_state is not None and prelude_output is not None:
+                        hidden_states = loop_bridge.apply_workspace_entry(
+                            prelude_output, prev_pass_state, pass_idx
+                        )
+
+                hidden_states = layer(
+                    hidden_states,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                    attention_sink=hidden_sink if draft_capture and layer_idx - 1 in capture else None,
+                )
+                if defer_write:
+                    hidden_states, write = hidden_states[0], hidden_states[1:]
+
+                # Apply cross-pass mixer at mixer layers (L15/19/23/27) for
+                # passes after the first.
+                if (
+                    pass_idx > 0
+                    and layer_idx in loop_bridge.mixer_layers
+                ):
+                    hidden_states = loop_bridge.apply_mixer(
+                        hidden_states, layer_idx, pass_idx
                     )
-                else:
-                    mixed, hidden_states = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify, write=write
-                    )
-                    write = None
-                hidden_sink.append(mixed)
+
+                # Record the hidden state at core_start for workspace entry blending.
+                if layer_idx == loop_bridge.core_start and pass_idx == 0:
+                    prelude_output = hidden_states
+
+                if eager and (
+                    visit_idx < _EAGER_DISPATCH_WARMUP
+                    or visit_idx % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    mx.async_eval(hidden_states, *(write or ()))
+
+                if hidden_sink is not None and not draft_capture and layer_idx in capture:
+                    if write is None:
+                        mixed = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify
+                        )
+                    else:
+                        mixed, hidden_states = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    hidden_sink.append(mixed)
+
+                # Save the state at core_end for the next pass's workspace entry.
+                if layer_idx == loop_bridge.core_end - 1:
+                    prev_pass_state = hidden_states
+        else:
+            # Stock single-pass: iterate layers linearly.
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                layer_mask = ssm_mask if layer.is_linear else fa_mask
+                hidden_states = layer(
+                    hidden_states,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                    attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
+                )
+                if defer_write:
+                    hidden_states, write = hidden_states[0], hidden_states[1:]
+                if eager and (
+                    index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    mx.async_eval(hidden_states, *(write or ()))
+                if hidden_sink is not None and not draft_capture and index in capture:
+                    if write is None:
+                        mixed = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify
+                        )
+                    else:
+                        mixed, hidden_states = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    hidden_sink.append(mixed)
 
         mixed = None
         if write is not None:
@@ -5918,11 +6095,24 @@ class LanguageModel(Qwen3_5LanguageModel):
 
     def make_cache(self):
         caches = []
-        for layer in self.layers:
-            if layer.is_linear:
-                caches.append(ArraysCache(size=4 if "ple" in layer else 2))
-            else:
-                caches.append(QSAKVCache())
+        if self.model._loop_schedule is not None:
+            # Looped: every layer visit gets its own cache entry.
+            # GDN layers need ArraysCache (conv + recurrent state),
+            # QSA layers need QSAKVCache. The bridge manages per-pass
+            # state externally; the cache holds one entry per visit.
+            for layer_idx, _pass_idx in self.model._loop_schedule:
+                layer = self.layers[layer_idx]
+                if layer.is_linear:
+                    caches.append(ArraysCache(size=4 if "ple" in layer else 2))
+                else:
+                    caches.append(QSAKVCache())
+        else:
+            # Stock: one cache entry per layer.
+            for layer in self.layers:
+                if layer.is_linear:
+                    caches.append(ArraysCache(size=4 if "ple" in layer else 2))
+                else:
+                    caches.append(QSAKVCache())
         return caches
 
     @staticmethod
