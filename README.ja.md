@@ -278,7 +278,7 @@ mlx-lmで利用可能なすべての関数呼び出し形式、JSONスキーマ�
 | LLM | [mlx-lm](https://github.com/ml-explore/mlx-lm)がサポートするすべてのモデル |
 | VLM | Qwen3.5シリーズ、GLM-4V、Pixtralおよびその他の[mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm)モデル |
 | OCR | DeepSeek-OCR、DOTS-OCR、GLM-OCR |
-| エンベディング | BERT、BGE-M3、ModernBERT、EmbeddingGemma 2 |
+| エンベディング | BERT、BGE-M3、ModernBERT、EmbeddingGemma 2、QZhou-Embedding-Zh |
 | リランカー | ModernBERT、XLM-RoBERTa |
 | Decision | Clef、Clef-Flash、OpenJev、Decision 3.0 (d3, d3-flash, d3-mini, d3-nano, d3-lite, d3-edge) |
 

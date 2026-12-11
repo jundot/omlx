@@ -446,6 +446,8 @@ class MLXEmbeddingModel:
             "Qwen2ForCausalLM": "qwen2_embedding",
         }
         module_name = native_arch_modules.get(arch)
+        if arch == "QZhouModel" and config_dict.get("model_type") == "qwen3":
+            module_name = "qzhou_embedding"
         if module_name is None:
             logger.debug(
                 f"Architecture '{arch}' not natively supported for embedding, "
