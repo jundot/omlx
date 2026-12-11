@@ -1557,7 +1557,6 @@ class TestSchedulerAddRequest:
     def test_async_store_cache_worker_drops_paged_block_table(
         self, mock_model, mock_tokenizer
     ):
-        """A finished store leaves no table in the paged manager."""
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
         paged = PagedCacheManager(
             block_size=4, max_blocks=10, model_name="test-model", initial_blocks=10
