@@ -154,18 +154,11 @@ def _is_spark_target(model: Any) -> bool:
 def apply(model: Any) -> bool:
     """Install the drafter hooks on ``model``'s classes. Idempotent.
 
-    Positive selection: a DFlash target is either a *generic* target
-    (Qwen3, Laguna, MiMo, Muse Glimmer, ...) that gains the standard
-    ``_Sink``/``_wrap_layer`` capture plus ``_patch_model`` hooks, or a
-    *specific* target. Spark X2.5/X2.6 is one such specific target: it
-    carries its own inline capture + ``mtp_partial_rollback`` via
-    ``load_spark_dspark_drafter``, so the generic hooks must not be
-    layered on top. This is inclusion (Spark is a DFlash target), not
-    exclusion (skip non-targets).
+    Spark X2.5/X2.6 carries its own inline capture + ``mtp_partial_rollback``
+    via ``load_spark_dspark_drafter``, so the generic hooks must not be layered
+    on top; this is inclusion (Spark is a DFlash target), not exclusion.
     """
     if _is_spark_target(model):
-        # Spark supplies a self-contained capture+rollback path; the
-        # generic hooks would be dead code on its inline decode loop.
         return False
     layers = getattr(getattr(model, "model", None), "layers", None)
     if not layers:

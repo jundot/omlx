@@ -566,4 +566,21 @@ def _patch_spark2_5_capture() -> bool:
     return True
 
 
+def dspark_anchor(model) -> bool:
+    """True when ``model`` is a DSpark anchor model.
+
+    DSpark anchors the block (``sample_from_anchor``) so every slot is a
+    proposal: the block is not shrunk (``depth = block_size``), the anchor
+    is the newest committed token (``query_offsets = totals - 1``) and the
+    attention runs in float32 for the anchor/proposal precision.
+
+    This is the single hook the stock drafter consults; the DSpark-specific
+    semantics live here instead of being inlined upstream.
+    """
+    return bool(
+        getattr(model, "markov_head", None) is not None
+        and bool(getattr(model.config, "sample_from_anchor", False))
+    )
+
+
 
