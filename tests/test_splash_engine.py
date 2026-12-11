@@ -89,6 +89,28 @@ INKLING2_TEXT = {
     "num_key_value_heads": 8,
     "head_dim": 128,
 }
+# The text_config of Jundot/gemma-4-26B-A4B-it-oQ3e-mtp, less the MTP
+# assistant's and the rope fields.
+GEMMA4_TEXT = {
+    "model_type": "gemma4_text",
+    "max_position_embeddings": 262144,
+    "hidden_size": 2816,
+    "num_hidden_layers": 30,
+    "vocab_size": 262144,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 8,
+    "num_global_key_value_heads": 2,
+    "head_dim": 256,
+    "global_head_dim": 512,
+    "attention_k_eq_v": True,
+    "num_experts": 128,
+    "top_k_experts": 8,
+    "intermediate_size": 2112,
+    "moe_intermediate_size": 704,
+    "sliding_window": 1024,
+    "layer_types": (["sliding_attention"] * 5 + ["full_attention"]) * 5,
+    "mtp_num_hidden_layers": 4,
+}
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
 GIB = 1024**3
@@ -106,6 +128,23 @@ def _write_model(path: Path, text_config=None, quantization=None) -> Path:
     (path / "tokenizer_config.json").write_text("{}")
     (path / "model.safetensors").write_bytes(b"0" * 1024)
     return path
+
+
+def _write_gemma4(path: Path) -> Path:
+    """An oQ3e Gemma 4 checkpoint: mixed-bit, with a vision tower and its
+    processor file."""
+    quantization = {
+        "group_size": 64,
+        "bits": 3,
+        "mode": "affine",
+        "embed_vision.embedding_projection": {"bits": 6, "group_size": 64},
+    }
+    model = _write_model(path, GEMMA4_TEXT, quantization)
+    config = json.loads((model / "config.json").read_text())
+    config.update(model_type="gemma4", vision_config={"model_type": "gemma4_vision"})
+    (model / "config.json").write_text(json.dumps(config))
+    (model / "processor_config.json").write_text("{}")
+    return model
 
 
 def _write_draft(path: Path, text=None, *, target_layers=None) -> Path:
@@ -419,6 +458,15 @@ class TestBinary:
         assert find_splash_binary(None)[0].path == launcher
         assert len(calls) == 2
 
+    def test_source_checkout_counts_as_newer_than_every_release(self, launchers):
+        launchers("splash", version="(source checkout)")
+
+        binary, reason = find_splash_binary(None)
+
+        assert reason == ""
+        assert binary.version == "source checkout"
+        assert binary.accepts_max_concurrent_requests is True
+
     def test_unusable_binaries_explain_why(self, launchers, tmp_path):
         assert find_splash_binary(None) == (None, splash_mod.SPLASH_INSTALL_HINT)
 
@@ -465,6 +513,28 @@ class TestCompatibility:
         assert target.family == "Qwen4-35B-A3B"
         assert target.draft_path == draft
         assert target.max_context == target.native_context == 1048576
+
+    def test_gemma4_runs_without_a_draft_on_a_source_checkout_only(
+        self, tmp_path, launchers
+    ):
+        model = _write_gemma4(tmp_path / "gemma-4-26B-A4B-it-oQ3e-mtp")
+
+        launchers("splash", version="1.8.0")
+        assert resolve_splash_target(model, None, []) == (
+            None,
+            "no Splash release serves Gemma-4-26B-A4B, Splash 1.8.0 included; "
+            "set the Splash path to a source checkout that does",
+        )
+
+        launchers("splash", version="(source checkout)")
+        target, reason = resolve_splash_target(model, None, [])
+        assert reason == ""
+        assert target.family == "Gemma-4-26B-A4B"
+        assert target.draft_path is None
+        assert target.max_context == 262144
+        assert splash_mod.splash_draft_to_download(model, None, []) is None
+        config = json.loads((model / "config.json").read_text())
+        assert not splash_mod.splash_has_vision(config)
 
     def test_inkling2_uses_its_loop_draft_on_splash_1_7_3(self, tmp_path, launchers):
         model = _write_model(tmp_path / "Inkling-2-Mini", INKLING2_TEXT)
@@ -1265,6 +1335,60 @@ class TestRequestTranslation:
         assert value("--max-cache-disk") == str(5 * GIB)
         assert value("--cache-dir") == str(tmp_path / "ssd")
 
+    @pytest.mark.parametrize("version", ["1.8.0", "source checkout"])
+    def test_qwen4_serve_command_keeps_its_draft_and_vision(self, tmp_path, version):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "Qwen4-35B-A3B-oQ2.5e-mtp", text)
+        config = json.loads((model / "config.json").read_text())
+        (model / "config.json").write_text(json.dumps({**config, "vision_config": {}}))
+        engine = SplashEngine(
+            model_name=str(model),
+            model_id="Qwen4-35B-A3B-oQ2.5e-mtp",
+            target=SplashTarget(_binary(version), "Qwen4-35B-A3B", tmp_path / "draft"),
+            hub_dir=tmp_path / "hub",
+            log_dir=tmp_path / "logs",
+            options=SplashOptions(
+                max_context=350000,
+                max_memory_bytes=22399318158,
+                activations="auto",
+                cache_disk_bytes=10 * GIB,
+                cache_dir=tmp_path / "ssd",
+            ),
+        )
+
+        assert engine._serve_command(64585) == [
+            "/opt/homebrew/bin/splash",
+            "serve",
+            "--model",
+            splash_repo_id("Qwen4-35B-A3B-oQ2.5e-mtp"),
+            "--offline",
+            "--draft-model",
+            str((tmp_path / "draft").resolve()),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "64585",
+            "--no-webui",
+            "--idle-release",
+            "off",
+            "--kv-format",
+            "int8",
+            "--activations",
+            "auto",
+            "--max-context",
+            "350000",
+            "--max-memory",
+            "22399318158",
+            "--max-cache-disk",
+            str(10 * GIB),
+            "--persistent-cache",
+            "--cache-dir",
+            str(tmp_path / "ssd"),
+        ]
+
     def test_serve_command_sends_activations_when_supported(self, tmp_path):
         engine = _engine(tmp_path, version="1.6.1", activations="bf16")
 
@@ -2004,6 +2128,44 @@ class TestEnginePool:
             finish_readiness.set()
             await asyncio.gather(loading, return_exceptions=True)
             await engine.stop()
+
+    def test_gemma4_serves_text_only_without_a_draft(
+        self, tmp_path, launchers, global_settings
+    ):
+        launcher = launchers("splash", version="(source checkout)")
+        model = _write_gemma4(tmp_path / "models" / "gemma-4-26B-A4B-it-oQ3e-mtp")
+        pool = EnginePool()
+        entry = EngineEntry(
+            model_id=model.name,
+            model_path=str(model),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=16 * GIB,
+            model_context_length=262144,
+        )
+        pool._entries[entry.model_id] = entry
+
+        engine = pool._external_engine_for(
+            entry, ModelSettings(external_engine="splash"), "vlm"
+        )
+
+        command = engine._serve_command(9000)
+        assert command[:6] == [
+            str(launcher),
+            "serve",
+            "--model",
+            splash_repo_id(model.name),
+            "--offline",
+            "--host",
+        ]
+        assert "--language-only" in command
+        assert "--draft-model" not in command
+        assert engine.accepts_image_input is False
+        # The weights, scratch, and int8 KV of 5 full-attention layers.
+        kv_per_token = 5 * 2 * 8 * 256 * 65 // 64
+        assert engine._options.max_memory_bytes == 1024 + 3 * GIB + (
+            kv_per_token * 262144
+        )
 
     def test_models_without_the_setting_stay_in_process(self, tmp_path):
         pool, entry = _pool(tmp_path)
