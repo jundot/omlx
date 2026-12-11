@@ -33,7 +33,18 @@ class Omlx < Formula
   end
 
   service do
-    run [opt_bin/"omlx", "serve"]
+    # launchd cannot log a failed exec of bin/omlx (e.g. its venv python was removed),
+    # so the shell checks the shebang interpreter and reports into error_log_path.
+    bin_path = opt_bin/"omlx"
+    run ["/bin/sh", "-c", <<~SH]
+      BIN='#{bin_path}'
+      IF=$(head -n 1 "$BIN" 2>/dev/null | sed -e 's/^#!//' -e 's/ .*//')
+      if [ -n "$IF" ] && [ ! -x "$IF" ]; then
+        echo "omlx: interpreter '$IF' is missing - a brew python was upgraded or removed under the keg. Reinstall the formula: brew reinstall omlx" >&2
+        exit 1
+      fi
+      exec "$BIN" serve
+    SH
     keep_alive true
     working_dir var
     process_type :interactive
