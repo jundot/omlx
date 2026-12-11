@@ -1887,6 +1887,90 @@ def test_chat_completion_returns_token_logprobs(
     ]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_completion_returns_token_logprobs(
+    monkeypatch, prepared_chat_engine, stream
+):
+    def entry(text):
+        alt = TokenLogprob(token_id=9, text="x", token_bytes=[120], logprob=-3.0)
+        return TokenLogprob(1, text, list(text.encode()), -0.5, top=[alt])
+
+    chunks = [("Hel", [entry("Hel")]), ("lo", [entry("lo")])]
+    engine = prepared_chat_engine
+    engine.preflight_completion = AsyncMock()
+    engine.generate = AsyncMock(
+        return_value=GenerationOutput(
+            text="Hello", logprobs=[e for _, lps in chunks for e in lps]
+        )
+    )
+    streamed_kwargs = []
+
+    async def stream_generate(**kwargs):
+        streamed_kwargs.append(kwargs)
+        for i, (text, lps) in enumerate(chunks):
+            done = i == len(chunks) - 1
+            yield GenerationOutput(
+                text=text, new_text=text, logprobs=lps, finished=done
+            )
+
+    engine.stream_generate = stream_generate
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "model": "test-model",
+        "prompt": "Hi",
+        "stream": stream,
+        "logprobs": 1,
+    }
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/completions", json=body)
+
+    assert response.status_code == 200, response.text
+    generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
+    assert (generated["logprobs"], generated["top_logprobs"]) == (True, 1)
+    if stream:
+        choices = [
+            json.loads(line.removeprefix("data: "))["choices"][0]
+            for line in response.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        assert [c["logprobs"] for c in choices if c.get("logprobs")] == [
+            {
+                "tokens": ["Hel"],
+                "token_logprobs": [-0.5],
+                "top_logprobs": [{"x": -3.0}],
+                "text_offset": [0],
+            },
+            {
+                "tokens": ["lo"],
+                "token_logprobs": [-0.5],
+                "top_logprobs": [{"x": -3.0}],
+                "text_offset": [3],
+            },
+        ]
+    else:
+        assert response.json()["choices"][0]["logprobs"] == {
+            "tokens": ["Hel", "lo"],
+            "token_logprobs": [-0.5, -0.5],
+            "top_logprobs": [{"x": -3.0}, {"x": -3.0}],
+            "text_offset": [0, 3],
+        }
+
+
 @pytest.mark.parametrize(
     "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions"]
 )
