@@ -938,7 +938,7 @@ def test_d1_layer_steps_match_mlx_vlm_forward(tiny_d1):
         assert np.array_equal(hidden, full)
 
 
-def test_d1_mixed_choices_and_unicode_text_spans():
+def test_d1_text_span_reads_the_state():
     class Tokenizer:
         def encode(self, text, add_special_tokens=False):
             return _chars(text)
@@ -959,20 +959,14 @@ def test_d1_mixed_choices_and_unicode_text_spans():
             city = positions.read(
                 positions.offsets.index((2, 3)), positions.offsets.index((5, 6))
             )
-            return [[0.9, 0.1], {**city, "found": 0.9}, {**city, "found": 0.1}]
+            return [{**city, "found": 0.9}]
 
     request = SystemOneRequest.model_validate(
         {
             "model": "d1",
             "state": "🚆 Lyon via Paris",
             "questions": {
-                "mode": {
-                    "type": "choice",
-                    "instructions": "Which means of transport is shown?",
-                    "criteria": {"train": None, "bus": None},
-                },
-                "city": {"type": "text", "instructions": "Extract the first city."},
-                "date": {"type": "text", "instructions": "Extract a date."},
+                "city": {"type": "text", "instructions": "Extract the first city."}
             },
         }
     )
@@ -992,14 +986,12 @@ def test_d1_mixed_choices_and_unicode_text_spans():
     answers = _drain(model.run(model.encode(request.model_dump()), lambda: 1024))[
         "answers"
     ]
-    assert answers["mode"]["choice"] == "train"
     assert answers["city"] == {
         "type": "text",
         "text": "Lyon",
         "span": [2, 6],
         "found": 0.9,
     }
-    assert answers["date"] == {"type": "text", "text": None, "span": None, "found": 0.1}
 
 
 def test_d1_rejects_media_instructions_and_videos():

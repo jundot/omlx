@@ -149,30 +149,18 @@ class D1Model:
             group = slice(start, start + engine.set_size)
             suffixes = [text for text, _ in layouts[group]]
             text = prefix + suffixes[0]
-            reads = any(isinstance(item, Read) for item in items[group])
-            if reads:
-                encoded = tokenizer(
-                    text, add_special_tokens=False, return_offsets_mapping=True
-                )
-                first_ids = encoded["input_ids"]
+            positions = None
+            if any(isinstance(item, Read) for item in items[group]):
                 positions = state_positions(
-                    tokenizer,
-                    plan.state,
-                    prefix,
-                    text,
-                    engine.state_style,
-                    encoded=encoded,
+                    tokenizer, plan.state, prefix, text, engine.state_style
                 )
-            else:
-                first_ids = tokenizer.encode(text, add_special_tokens=False)
-                positions = None
             ids, state_length, question, ends = pack_set(
                 tokenizer,
                 prefix,
                 suffixes,
                 header,
                 [offsets for _, offsets in layouts[group]],
-                first_ids,
+                tokenizer.encode(text, add_special_tokens=False),
             )
             if self.limit is not None and len(ids) > self.limit:
                 raise DecisionContextLengthError(
