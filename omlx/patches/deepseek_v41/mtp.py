@@ -6,6 +6,9 @@ import mlx.core as mx
 from . import decode_fused, growth
 from .head import project_logits
 
+_DRAFT_KEEP_FIT = (0.5819, 1.1944, -0.6339)
+_DRAFT_KEEP_MIN = 0.25
+
 
 class AcceptanceDepthController:
     """Choose verification shapes from token acceptance, never wall-clock time.
@@ -108,6 +111,13 @@ class DSparkMixin:
         for stage, items in zip(self.mtp, by_stage):
             stage.attn.append_context_rows(parts, items)
         return proposal_hidden(self, mx.concatenate(anchor_ids, axis=0), by_stage, draft_length)
+
+    def dspark_draft_keep(self, top_logprobs):
+        """Leading draft count worth a verify row, given each position's top log-probability."""
+        b0, b1, b2 = _DRAFT_KEEP_FIT
+        lp = mx.minimum(top_logprobs, -1e-6)
+        accept = mx.sigmoid(b0 + b1 * lp + b2 * mx.log1p(-mx.exp(lp)))
+        return (mx.cumprod(accept) >= _DRAFT_KEEP_MIN).sum()
 
     def dspark_logits(self, hidden):
         """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
