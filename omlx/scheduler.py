@@ -1453,8 +1453,11 @@ _TURBOQUANT_KV_CACHE_TYPES = frozenset(
 )
 
 
-# The one snapshot source allowed off the block grid.
+# Snapshot sources allowed off the block grid: the prefill tail and a
+# finished request's decode-end state.
 _TAIL_SNAPSHOT_SOURCE = "prefill_tail"
+_DECODE_END_SNAPSHOT_SOURCE = "decode_end"
+_TAIL_SNAPSHOT_SOURCES = (_TAIL_SNAPSHOT_SOURCE, _DECODE_END_SNAPSHOT_SOURCE)
 
 
 def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
@@ -9543,7 +9546,7 @@ class Scheduler:
         if (
             block_size <= 0
             or token_count <= 0
-            or (token_count % block_size != 0 and source != _TAIL_SNAPSHOT_SOURCE)
+            or (token_count % block_size != 0 and source not in _TAIL_SNAPSHOT_SOURCES)
         ):
             self._boundary_snapshot_diagnostics.record(
                 "capture_skipped",
@@ -10074,6 +10077,79 @@ class Scheduler:
         logger.debug(
             f"Captured boundary cache snapshot for {request.request_id} at "
             f"{total_tokens} tokens ({storage})"
+        )
+
+    def _maybe_capture_decode_end_snapshot(self, request: Request, uid: int) -> None:
+        """Capture the finished request's decode-end state as a tail snapshot.
+
+        In-flight decode emits snapshots only at block-grid positions, so a
+        finished reply's exact end is never captured: the store can then only
+        reach the last in-reply boundary (or the prefill tail) and the next
+        turn re-prefills the reply tail. A grid-aligned ``num_tokens`` records
+        as an ordinary boundary and also covers a finish that lands exactly
+        on the grid; off-grid it records as a tail that
+        ``select_boundary_terminal`` can pick as the store's terminal.
+        """
+        if self._model_has_unreconstructible_cache():
+            return
+
+        if self.block_aware_cache is None:
+            return
+
+        block_size = self.config.paged_cache_block_size
+        if block_size <= 0:
+            return
+
+        # Output the next turn strips (<think>) can never prefix-match, so the
+        # store truncates to the prompt and this snapshot would sit unused.
+        if not _output_tokens_cacheable(request):
+            return
+        if getattr(request, "specprefill_indices", None) is not None:
+            return
+
+        total_tokens = request.num_tokens
+        if total_tokens <= 0:
+            return
+
+        # The store stops at the generation prompt unless that suffix
+        # persists, so a tail past it can never be selected.
+        gen_start = getattr(request, "generation_prompt_start", 0) or 0
+        if (
+            0 < gen_start < total_tokens
+            and not getattr(request, "generation_prompt_persists", False)
+        ):
+            return
+
+        if not self._detect_boundary_snapshot_need():
+            return
+
+        snapshot_cache = self._extract_boundary_snapshot(
+            uid,
+            expected_tokens=total_tokens,
+            request_id=request.request_id,
+        )
+        if not snapshot_cache:
+            # A finish token that was never fed back leaves the live cache
+            # one token short; that position still stores a valid prefix.
+            total_tokens -= 1
+            if total_tokens <= 0:
+                return
+            snapshot_cache = self._extract_boundary_snapshot(
+                uid,
+                expected_tokens=total_tokens,
+                request_id=request.request_id,
+            )
+            if not snapshot_cache:
+                return
+
+        self._on_prefill_boundary_snapshot(
+            request.request_id,
+            snapshot_cache,
+            total_tokens,
+            source=_DECODE_END_SNAPSHOT_SOURCE,
+            snapshot_block_size=self._boundary_snapshot_block_size(
+                request, total_tokens
+            ),
         )
 
     def _get_boundary_store_override(
@@ -14929,6 +15005,8 @@ class Scheduler:
 
             if not is_finished:
                 self._maybe_capture_boundary_snapshot(request, response.uid)
+            else:
+                self._maybe_capture_decode_end_snapshot(request, response.uid)
 
             # Handle finished requests
             if is_finished:
