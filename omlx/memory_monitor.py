@@ -2050,7 +2050,12 @@ _ROTATING_CACHE_CLASS_NAMES = frozenset(
 # Scheduler._cache_tree_has_arrays_cache plus mlx-lm's MambaCache.
 _ARRAYS_CACHE_CLASS_NAMES = frozenset({"ArraysCache", "SizedArraysCache", "MambaCache"})
 _FULL_KV_CACHE_CLASS_NAMES = frozenset(
-    {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+    {
+        "QSAKVCache",
+        "QSAQuantizedKVCache",
+        "BatchQSAKVCache",
+        "BatchQSAQuantizedKVCache",
+    }
 )
 
 
@@ -2138,16 +2143,14 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     if cache_list is None:
         return None
 
+    qsa_caches = []
     try:
-        qsa_layers = sum(
-            1
-            for cache in cache_list
-            if type(cache).__name__
-            in {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
-        )
+        for cache in cache_list:
+            if type(cache).__name__ in _FULL_KV_CACHE_CLASS_NAMES:
+                qsa_caches.append(cache)
     except Exception:
         return None
-    if qsa_layers <= 0:
+    if not qsa_caches:
         return None
 
     num_kv_heads = _cfg_get(config, "num_key_value_heads")
@@ -2158,15 +2161,21 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     if not isinstance(dtype_size, (int, float)) or dtype_size <= 0:
         return None
 
-    # QSA keeps ordinary K/V, one raw index-key vector, and up to three int64
-    # MRoPE coordinates for every cached token. Text-only positions use one
-    # coordinate, but charging all three keeps image requests conservative.
-    per_layer = (
-        2 * num_kv_heads * head_dim * float(dtype_size)
-        + indexer_head_dim * float(dtype_size)
-        + 3 * 8
-    )
-    return float(qsa_layers * per_layer)
+    # QSA keeps K/V (float or affine-quantized), one BF16 raw index-key vector,
+    # and up to three int64 MRoPE coordinates for every cached token. Text-only
+    # positions use one coordinate, but charging all three keeps image requests
+    # conservative.
+    aux_per_layer = indexer_head_dim * float(dtype_size) + 3 * 8
+    total = 0.0
+    for cache in qsa_caches:
+        if type(cache).__name__ in {"QSAQuantizedKVCache", "BatchQSAQuantizedKVCache"}:
+            bits = int(getattr(cache, "bits", 8) or 8)
+            group_size = int(getattr(cache, "group_size", 64) or 64)
+            kv_elem_bytes = (bits / 8.0) + (2.0 * float(dtype_size)) / float(group_size)
+        else:
+            kv_elem_bytes = float(dtype_size)
+        total += 2 * num_kv_heads * head_dim * kv_elem_bytes + aux_per_layer
+    return float(total)
 
 
 # Per-layer caches that hold recurrent state instead of attention KV.

@@ -368,6 +368,404 @@ def _attn_kernel():
     )
 
 
+_ATTN_Q8_SOURCE = r"""
+    // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
+    // On-chip affine 8-bit (group_size=64) dequantization of packed K/V:
+    //   w: [1, KVH, kL, 64] uint32 (= [1, KVH, kL, 256] uchar little-endian)
+    //   s, b: [1, KVH, kL, 4] bfloat16 (4 groups of 64 dims)
+    // Each lane's 8-element fragment load (fcol = 2 * fn in {0, 8, 16, 24})
+    // lies entirely inside a single 64-dim quantization group.
+    constexpr int D = 256;
+    constexpr int TDH = 8;      // 16-wide head-dim fragments per half
+    constexpr int SB = 8;       // blocks (4 tokens each) per step: 32 keys
+    constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
+    threadgroup float xchg[2][8 * 32];
+
+    const int tq = int(threadgroup_position_in_grid.x);
+    const int kvh = int(threadgroup_position_in_grid.y);
+    const ushort dh = simdgroup_index_in_threadgroup;
+    const ushort lane = thread_index_in_simdgroup;
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+
+    const int q_offset = params[0];
+    const int kL = params[1];
+    const float scale2 = scale[0] * 1.44269504089f;
+    const int p = q_offset + tq;
+    const int complete = (p + 1) >> 2;
+    const int nsel = min(TOPK, complete);        // valid selected blocks
+    const int ntail = p + 1 - (complete << 2);   // 0..3 tail tokens
+    const int U = nsel + (ntail > 0 ? 1 : 0);    // blocks: selection, then tail
+    const int nsteps = (U + SB - 1) / SB;
+    const bool r1_ok = fm + 8 < GQA;             // row fm + 8 is a real head
+    const int h0 = kvh * GQA + fm;
+    const int h1 = kvh * GQA + (r1_ok ? fm + 8 : fm);
+
+    const int64_t sqh = int64_t(q_strides[1]), sql = int64_t(q_strides[2]);
+    const int64_t kw_row_bytes = int64_t(k_w_strides[2]) * 4;
+    const int64_t vw_row_bytes = int64_t(v_w_strides[2]) * 4;
+    const int64_t sks = int64_t(k_s_strides[2]), skb = int64_t(k_b_strides[2]);
+    const int64_t svs = int64_t(v_s_strides[2]), svb = int64_t(v_b_strides[2]);
+    const short fcol = 2 * fn;
+
+    const device uchar* kw_base = (const device uchar*)k_w
+        + int64_t(kvh) * int64_t(k_w_strides[1]) * 4 + dh * 128 + fcol;
+    const device uchar* vw_base = (const device uchar*)v_w
+        + int64_t(kvh) * int64_t(v_w_strides[1]) * 4 + dh * 128 + fcol;
+    const device bfloat* ks_base = (const device bfloat*)k_s + int64_t(kvh) * int64_t(k_s_strides[1]);
+    const device bfloat* kb_base = (const device bfloat*)k_b + int64_t(kvh) * int64_t(k_b_strides[1]);
+    const device bfloat* vs_base = (const device bfloat*)v_s + int64_t(kvh) * int64_t(v_s_strides[1]);
+    const device bfloat* vb_base = (const device bfloat*)v_b + int64_t(kvh) * int64_t(v_b_strides[1]);
+    const device bfloat* qp0 = (const device bfloat*)q + int64_t(h0) * sqh + int64_t(tq) * sql + dh * 128 + fcol;
+    const device bfloat* qp1 = (const device bfloat*)q + int64_t(h1) * sqh + int64_t(tq) * sql + dh * 128 + fcol;
+    const device int* blk = sel + size_t(tq) * TOPK;
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, PV_K, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
+    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
+    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<PT, bfloat, float>();
+    auto vb_ct = pv_op.template get_right_input_cooperative_tensor<PT, bfloat, float>();
+    using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
+    using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    UNROLL for (short i = 0; i < 16; ++i) {
+      of0[i] = 0.0f;
+      of1[i] = 0.0f;
+      of2[i] = 0.0f;
+      of3[i] = 0.0f;
+    }
+    float max_s[2] = {-FLT_MAX, -FLT_MAX};
+    float sum_s[2] = {0.0f, 0.0f};
+
+    auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
+    int nrow_b[4];
+    int ncol_n[2];
+    auto fetch = [&](int u0) {
+      UNROLL for (short r = 0; r < 4; ++r) {
+        const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
+        nrow_b[r] = u < U ? blk_at(u) : 0;
+      }
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const int u = u0 + 4 * f + (fn >> 2);
+        ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
+      }
+    };
+    fetch(0);
+
+    for (int step = 0; step < nsteps; ++step) {
+      int64_t krow[4];
+      UNROLL for (short r = 0; r < 4; ++r) {
+        krow[r] = int64_t(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
+      }
+      int nvis[2];
+      UNROLL for (short f = 0; f < 2; ++f) {
+        nvis[f] = ncol_n[f];
+      }
+      if (step + 1 < nsteps) {
+        fetch((step + 1) * SB);
+      }
+
+      // S = Q K^T over this half of D with on-chip Q8 dequantization.
+      auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+      UNROLL for (short i = 0; i < 16; ++i) {
+        s_ct[i] = 0.0f;
+      }
+      float ks[4], kbias[4];
+      UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
+        const short g = dh * 2 + (jj >> 1);
+        if ((jj & 1) == 0) {
+          UNROLL for (short r = 0; r < 4; ++r) {
+            ks[r] = float(ks_base[krow[r] * sks + g]);
+            kbias[r] = float(kb_base[krow[r] * skb + g]);
+          }
+        }
+        const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
+        const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
+        const vec<uchar, 8> q0 = *(const device vec<uchar, 8>*)(kw_base + krow[0] * kw_row_bytes + 32 * jj);
+        const vec<uchar, 8> q1 = *(const device vec<uchar, 8>*)(kw_base + krow[1] * kw_row_bytes + 32 * jj);
+        const vec<uchar, 8> q2 = *(const device vec<uchar, 8>*)(kw_base + krow[2] * kw_row_bytes + 32 * jj);
+        const vec<uchar, 8> q3 = *(const device vec<uchar, 8>*)(kw_base + krow[3] * kw_row_bytes + 32 * jj);
+        UNROLL for (short j = 0; j < 4; ++j) {
+          qa_ct[j] = qa[j];
+          qa_ct[4 + j] = qb[j];
+          qa_ct[8 + j] = qa[4 + j];
+          qa_ct[12 + j] = qb[4 + j];
+          kb_ct[j] = bfloat(float(q0[j]) * ks[0] + kbias[0]);
+          kb_ct[4 + j] = bfloat(float(q1[j]) * ks[1] + kbias[1]);
+          kb_ct[8 + j] = bfloat(float(q2[j]) * ks[2] + kbias[2]);
+          kb_ct[12 + j] = bfloat(float(q3[j]) * ks[3] + kbias[3]);
+          kb_ct[16 + j] = bfloat(float(q0[4 + j]) * ks[0] + kbias[0]);
+          kb_ct[20 + j] = bfloat(float(q1[4 + j]) * ks[1] + kbias[1]);
+          kb_ct[24 + j] = bfloat(float(q2[4 + j]) * ks[2] + kbias[2]);
+          kb_ct[28 + j] = bfloat(float(q3[4 + j]) * ks[3] + kbias[3]);
+        }
+        qk_op.run(qa_ct, kb_ct, s_ct);
+      }
+      vec<float, 8> s[2];
+      UNROLL for (short i = 0; i < 8; ++i) {
+        s[0][i] = s_ct[i];
+        s[1][i] = s_ct[8 + i];
+      }
+
+      UNROLL for (short f = 0; f < 2; ++f) {
+        threadgroup float* mine = xchg[dh];
+        const threadgroup float* peer = xchg[1 - dh];
+        UNROLL for (short i = 0; i < 8; ++i) {
+          mine[lane * 8 + i] = s[f][i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (short i = 0; i < 8; ++i) {
+          s[f][i] += peer[lane * 8 + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short j = 0; j < 4; ++j) {
+          const bool ok = j < nvis[f];
+          s[f][j] = ok ? s[f][j] * scale2 : -INFINITY;
+          s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY;
+        }
+      }
+      float factor[2];
+      UNROLL for (short i = 0; i < 2; ++i) {
+        float m = -INFINITY;
+        UNROLL for (short f = 0; f < 2; ++f) {
+          m = max(m, max(max(s[f][4 * i], s[f][4 * i + 1]), max(s[f][4 * i + 2], s[f][4 * i + 3])));
+        }
+        m = max(m, simd_shuffle_xor(m, ushort(1)));
+        m = max(m, simd_shuffle_xor(m, ushort(8)));
+        const float new_max = max(max_s[i], m);
+        float rs = 0.0f;
+        UNROLL for (short f = 0; f < 2; ++f) {
+          UNROLL for (short j = 0; j < 4; ++j) {
+            s[f][4 * i + j] = fast::exp2(s[f][4 * i + j] - new_max);
+            rs += s[f][4 * i + j];
+          }
+        }
+        rs += simd_shuffle_xor(rs, ushort(1));
+        rs += simd_shuffle_xor(rs, ushort(8));
+        factor[i] = fast::exp2(max_s[i] - new_max);
+        max_s[i] = new_max;
+        sum_s[i] = sum_s[i] * factor[i] + rs;
+      }
+      if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
+        UNROLL for (short h = 0; h < 2; ++h) {
+          UNROLL for (short j = 0; j < 4; ++j) {
+            of0[8 * h + j] *= factor[0];
+            of0[8 * h + 4 + j] *= factor[1];
+            of1[8 * h + j] *= factor[0];
+            of1[8 * h + 4 + j] *= factor[1];
+            of2[8 * h + j] *= factor[0];
+            of2[8 * h + 4 + j] *= factor[1];
+            of3[8 * h + j] *= factor[0];
+            of3[8 * h + 4 + j] *= factor[1];
+          }
+        }
+      }
+      UNROLL for (short f = 0; f < 2; ++f) {
+        vec<PT, 8> pc[PV_TERMS];
+        {
+          vec<float, 8> rest = s[f];
+          UNROLL for (short tt = 0; tt < PV_TERMS; ++tt) {
+            UNROLL for (short i = 0; i < 8; ++i) {
+              const PT piece = PT(rest[i]);
+              pc[tt][i] = piece;
+              rest[i] -= float(piece);
+            }
+          }
+        }
+        float vs0, vbias0, vs1, vbias1;
+        UNROLL for (short id = 0; id < TDH; id += 2) {
+          const short g = dh * 2 + (id >> 2);
+          if ((id & 2) == 0) {
+            vs0 = float(vs_base[krow[2 * f] * svs + g]);
+            vbias0 = float(vb_base[krow[2 * f] * svb + g]);
+            vs1 = float(vs_base[krow[2 * f + 1] * svs + g]);
+            vbias1 = float(vb_base[krow[2 * f + 1] * svb + g]);
+          }
+          const vec<uchar, 8> qa_v = *(const device vec<uchar, 8>*)(vw_base + krow[2 * f] * vw_row_bytes + 16 * id);
+          const vec<uchar, 8> qb_v = *(const device vec<uchar, 8>*)(vw_base + krow[2 * f + 1] * vw_row_bytes + 16 * id);
+          UNROLL for (short j = 0; j < 4; ++j) {
+            const bfloat ra_lo = bfloat(float(qa_v[j]) * vs0 + vbias0);
+            const bfloat rb_lo = bfloat(float(qb_v[j]) * vs1 + vbias1);
+            const bfloat ra_hi = bfloat(float(qa_v[4 + j]) * vs0 + vbias0);
+            const bfloat rb_hi = bfloat(float(qb_v[4 + j]) * vs1 + vbias1);
+            vb_ct[j] = ra_lo;
+            vb_ct[4 + j] = rb_lo;
+            vb_ct[8 + j] = ra_hi;
+            vb_ct[12 + j] = rb_hi;
+            if (PV_K == 32) {
+              vb_ct[16 + j] = ra_lo;
+              vb_ct[20 + j] = rb_lo;
+              vb_ct[24 + j] = ra_hi;
+              vb_ct[28 + j] = rb_hi;
+            }
+          }
+          UNROLL for (short tt = 0; tt < PV_TERMS; tt += PV_K / 16) {
+            UNROLL for (short i = 0; i < 8; ++i) {
+              pa_ct[i] = pc[tt][i];
+              if (PV_K == 32) {
+                pa_ct[8 + i] = pc[tt + 1][i];
+              }
+            }
+            if (id == 0) {
+              pv_op.run(pa_ct, vb_ct, of0);
+            } else if (id == 2) {
+              pv_op.run(pa_ct, vb_ct, of1);
+            } else if (id == 4) {
+              pv_op.run(pa_ct, vb_ct, of2);
+            } else {
+              pv_op.run(pa_ct, vb_ct, of3);
+            }
+          }
+        }
+      }
+    }
+
+    UNROLL for (short i = 0; i < 2; ++i) {
+      if (i == 1 && !r1_ok) {
+        continue;
+      }
+      const float rr = 1.0f / sum_s[i];
+      device bfloat* o = (device bfloat*)out + (size_t(tq) * (2 * GQA) + (i == 0 ? h0 : h1)) * D + dh * 128 + fcol;
+      UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
+        vec<bfloat, 8> w;
+        UNROLL for (short j = 0; j < 4; ++j) {
+          float e0, e1;
+          if (jj == 0) {
+            e0 = of0[4 * i + j];
+            e1 = of0[8 + 4 * i + j];
+          } else if (jj == 1) {
+            e0 = of1[4 * i + j];
+            e1 = of1[8 + 4 * i + j];
+          } else if (jj == 2) {
+            e0 = of2[4 * i + j];
+            e1 = of2[8 + 4 * i + j];
+          } else {
+            e0 = of3[4 * i + j];
+            e1 = of3[8 + 4 * i + j];
+          }
+          w[j] = bfloat(e0 * rr);
+          w[4 + j] = bfloat(e1 * rr);
+        }
+        *(device vec<bfloat, 8>*)(o + 32 * jj) = w;
+      }
+    }
+"""
+
+
+@functools.cache
+def _attn_q8_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen4_qsa_nax_query_attention_q8",
+        input_names=[
+            "q",
+            "k_w",
+            "k_s",
+            "k_b",
+            "v_w",
+            "v_s",
+            "v_b",
+            "sel",
+            "params",
+            "scale",
+        ],
+        output_names=["out"],
+        source=_ATTN_Q8_SOURCE,
+        header=_ATTN_HEADER,
+        ensure_row_contiguous=False,
+    )
+
+
+def sparse_gqa_attention_q8(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array, mx.array],
+    values: tuple[mx.array, mx.array, mx.array],
+    selected_blocks: mx.array,
+    *,
+    q_offset: int,
+    scale: float | None = None,
+) -> mx.array:
+    """QSA main attention with on-chip affine 8-bit (group_size=64) K/V dequantization.
+
+    ``queries`` [1, H, Lq, 256] (bf16), ``keys``/``values`` are 3-tuples
+    ``(w [1, 2, kL, 64] uint32, s [1, 2, kL, 4] bf16, b [1, 2, kL, 4] bf16)``,
+    chronological ``selected_blocks`` [1, Lq, 512]. Returns [1, Lq, H, 256].
+    """
+
+    k_w, k_s, k_b = keys
+    v_w, v_s, v_b = values
+    lq = queries.shape[2]
+    kvh = k_w.shape[1]
+    kl = k_w.shape[2]
+    if kvh != 2 or k_w.shape[-1] != 64 or k_s.shape[-1] != 4 or k_b.shape[-1] != 4:
+        raise ValueError("sparse_gqa_attention_q8 requires KVH=2, HEAD_DIM=256, group_size=64, bits=8")
+    if (
+        v_w.shape != k_w.shape
+        or v_s.shape != k_s.shape
+        or v_b.shape != k_b.shape
+        or k_s.shape[:3] != k_w.shape[:3]
+        or k_b.shape[:3] != k_w.shape[:3]
+    ):
+        raise ValueError("sparse_gqa_attention_q8 K/V packed shapes mismatch")
+    if (
+        queries.dtype != mx.bfloat16
+        or k_w.dtype != mx.uint32
+        or v_w.dtype != mx.uint32
+        or k_s.dtype != mx.bfloat16
+        or k_b.dtype != mx.bfloat16
+        or v_s.dtype != mx.bfloat16
+        or v_b.dtype != mx.bfloat16
+    ):
+        raise ValueError("sparse_gqa_attention_q8 requires bf16 queries/scales/biases and uint32 packed weights")
+    gqa = queries.shape[1] // kvh
+    if scale is None:
+        scale = HEAD_DIM**-0.5
+    sel = selected_blocks.reshape(lq, TOPK)
+    if sel.dtype != mx.int32:
+        sel = sel.astype(mx.int32)
+    sel = mx.contiguous(sel)
+    pt, terms = _PV_MODES[PV_MODE]
+    params = mx.array([q_offset, kl], dtype=mx.int32)
+    (out,) = _attn_q8_kernel()(
+        inputs=[
+            queries,
+            k_w,
+            k_s,
+            k_b,
+            v_w,
+            v_s,
+            v_b,
+            sel,
+            params,
+            mx.array([scale], dtype=mx.float32),
+        ],
+        template=[
+            ("GQA", gqa),
+            ("TOPK", TOPK),
+            ("PT", pt),
+            ("PV_TERMS", terms),
+        ],
+        grid=(lq * 64, kvh, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(1, lq, queries.shape[1], HEAD_DIM)],
+        output_dtypes=[queries.dtype],
+    )
+    return out
+
+
 def sparse_gqa_attention(
     queries: mx.array,
     keys: mx.array,

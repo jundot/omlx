@@ -285,11 +285,27 @@ def _canonicalize_layer_cache_types(
         "BatchTurboQuantKVCache": "TurboQuantKVCache",
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
+        "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
     }
     return [
         wrapper_to_canonical.get(cache_type, cache_type)
         for cache_type in layer_cache_types
     ]
+
+
+_QSA_QUANTIZED_FORMAT_VERSION = "qsa_q8_packed_v1"
+
+
+def _has_qsa_quantized_layers(
+    layer_cache_types: list[str] | tuple[str, ...] | None,
+) -> bool:
+    return bool(
+        layer_cache_types
+        and any(
+            t in ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache")
+            for t in layer_cache_types
+        )
+    )
 
 
 def _cache_compat_signature(
@@ -334,6 +350,12 @@ def _cache_compat_signature(
     # signatures stay byte-identical to the previous format.
     if numerics is not None:
         payload["numerics"] = numerics
+    # Packed 8-tensor QSAQuantizedKVCache format is incompatible with legacy
+    # 4-tensor APC-dequantized QSAQuantizedKVCache blocks; stamp only when
+    # QSAQuantizedKVCache layers are present so all other signatures stay
+    # byte-identical.
+    if _has_qsa_quantized_layers(layer_cache_types):
+        payload["qsa_quantized_format"] = _QSA_QUANTIZED_FORMAT_VERSION
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -2974,9 +2996,10 @@ class PagedSSDCacheManager(CacheManager):
         if not metadata.cache_signature:
             # Missing layout metadata is the historical embedded format. It
             # remains readable for the embedded profile, but cannot prove a
-            # split block and therefore must not enter the split index.
+            # split block or packed QSA quantized layout.
             return (
                 self._payload_layout == "embedded"
+                and not _has_qsa_quantized_layers(self._expected_layer_cache_types)
                 and self._signature_bits_match("")
                 and self._signature_numerics_match("")
             )
@@ -3045,7 +3068,10 @@ class PagedSSDCacheManager(CacheManager):
         if not self._signature_numerics_match(metadata.cache_signature):
             return False
 
-        return True
+        return not (
+            _has_qsa_quantized_layers(self._expected_layer_cache_types)
+            and payload.get("qsa_quantized_format") != _QSA_QUANTIZED_FORMAT_VERSION
+        )
 
     def _signature_numerics_match(self, cache_signature: str) -> bool:
         """True when a block was computed with the live model's numerics."""

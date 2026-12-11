@@ -177,17 +177,26 @@ def configure_qwen4_exp_runtime(
     mode: str | None = None,
     *,
     mtp_enabled: bool = False,
+    qsa_kv_bits: int | None = None,
 ) -> str:
-    """Select PLE storage and optional Lightning MTP before construction."""
+    """Select PLE storage, QSA KV bit-width, and optional Lightning MTP before construction."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
         configure_mtp_runtime,
         configure_ple_runtime,
+        configure_qsa_kv_runtime,
     )
 
     resolved = configure_ple_runtime(model_path, mode=mode)
+    resolved_kv_bits = configure_qsa_kv_runtime(qsa_kv_bits)
     mtp_runtime = configure_mtp_runtime(model_path, enabled=mtp_enabled)
     logger.info("Qwen4-Exp PLE mode for %s: %s", model_path, resolved)
+    if resolved_kv_bits is not None:
+        logger.info(
+            "Qwen4-Exp QSA KV quantization enabled for %s: affine %d-bit (group_size=64)",
+            model_path,
+            resolved_kv_bits,
+        )
     if mtp_enabled and not mtp_runtime.enabled:
         logger.warning(
             "Qwen4-Exp Lightning MTP was requested for %s, but no embedded "

@@ -535,6 +535,9 @@ class ModelSettings:
     # through mmap. The runtime may force this on when resident loading cannot
     # fit under the configured model-memory ceiling but mmap loading can.
     qwen4_ple_ssd_offload: bool = False
+    # Qwen4-Exp only: quantize QSA K/V caches to affine 8-bit (group_size=64)
+    # while keeping raw indexer keys in BF16. None = default BF16 QSAKVCache.
+    qwen4_qsa_kv_bits: int | None = None
     deepseek_v41_engram_ssd_offload: bool = False
     hy4_engram_ssd_offload: bool = False
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the
@@ -705,6 +708,13 @@ class ModelSettings:
     def __post_init__(self) -> None:
         # Profiles retain raw JSON types; engine signatures use repr().
         self.turboquant_kv_bits = normalize_turboquant_kv_bits(self.turboquant_kv_bits)
+        if self.qwen4_qsa_kv_bits is not None and (
+            isinstance(self.qwen4_qsa_kv_bits, bool) or self.qwen4_qsa_kv_bits != 8
+        ):
+            raise ValueError(
+                "qwen4_qsa_kv_bits must be None or 8, "
+                f"got {self.qwen4_qsa_kv_bits!r}"
+            )
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"

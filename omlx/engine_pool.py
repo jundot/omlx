@@ -1366,6 +1366,12 @@ class EnginePool:
         if entry is not None:
             qwen4_offload, _, _ = self._qwen4_ple_offload_status(entry, settings)
             add("qwen4_ple_ssd_offload", qwen4_offload)
+            qwen4_qsa_kv_bits = (
+                data.get("qwen4_qsa_kv_bits")
+                if is_qwen4_exp_model_type(entry.config_model_type)
+                else None
+            )
+            add("qwen4_qsa_kv_bits", qwen4_qsa_kv_bits)
             v41_offload, _, _ = self._deepseek_v41_engram_offload_status(
                 entry, settings
             )

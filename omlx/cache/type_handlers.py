@@ -45,6 +45,7 @@ class CacheType(Enum):
     QWEN4_QSA_KVCACHE = "QSAKVCache"
     QWEN4_QSA_QUANTIZED_KVCACHE = "QSAQuantizedKVCache"
     QWEN4_BATCH_QSA_KVCACHE = "BatchQSAKVCache"
+    QWEN4_BATCH_QSA_QUANTIZED_KVCACHE = "BatchQSAQuantizedKVCache"
 
 
 @dataclass
@@ -1825,22 +1826,173 @@ class Qwen4QSAKVCacheHandler(CacheTypeHandler):
 
 
 class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
-    """Store Qwen4 quantized QSA caches as dense APC-compatible blocks."""
+    """Store Qwen4 quantized QSA caches directly as 8 packed INT8 + indexer tensors."""
 
     @property
     def cache_type(self) -> CacheType:
         return CacheType.QWEN4_QSA_QUANTIZED_KVCACHE
 
-    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
-        keys, values = cache_obj.dequantize_for_apc()
-        elements = (
-            keys,
-            values,
-            cache_obj.index_keys,
-            _serialize_qsa_positions(cache_obj.index_position_ids),
+    def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
+        return (
+            CacheStateAxisInfo("keys_w", 2, True),
+            CacheStateAxisInfo("keys_scales", 2, True),
+            CacheStateAxisInfo("keys_biases", 2, True),
+            CacheStateAxisInfo("values_w", 2, True),
+            CacheStateAxisInfo("values_scales", 2, True),
+            CacheStateAxisInfo("values_biases", 2, True),
+            CacheStateAxisInfo("index_keys", 1, True),
+            CacheStateAxisInfo("index_position_ids", 2, True),
         )
+
+    @staticmethod
+    def _validate_serialized_state(elements: tuple[Any, ...]) -> int:
+        if len(elements) != 8:
+            raise ValueError(
+                "Serialized packed QSAQuantizedKVCache state requires 8 tensors "
+                "(keys_w/scales/biases, values_w/scales/biases, index_keys, index_position_ids)"
+            )
+
+        present = tuple(element is not None for element in elements)
+        if not any(present):
+            return 0
+        if not all(present):
+            raise ValueError(
+                "Non-empty packed QSAQuantizedKVCache blocks require all 8 tensors"
+            )
+
+        shapes = tuple(getattr(element, "shape", None) for element in elements)
+        if any(shape is None for shape in shapes):
+            raise ValueError("Serialized packed QSAQuantizedKVCache state must contain tensors")
+
+        k_w, k_s, k_b, v_w, v_s, v_b, index_keys, position_ids = elements
+        for idx in range(6):
+            if len(shapes[idx]) != 4:
+                raise ValueError(
+                    f"Packed QSAQuantizedKVCache KV tensor {idx} must be 4-D, got {shapes[idx]}"
+                )
+        if len(shapes[6]) != 3 or len(shapes[7]) != 3:
+            raise ValueError(
+                "Packed QSAQuantizedKVCache requires 3-D index_keys and [B, C, S] positions, "
+                f"got {shapes[6:]}"
+            )
+        if HAS_MLX:
+            if k_w.dtype != mx.uint32 or v_w.dtype != mx.uint32:
+                raise ValueError(
+                    f"Packed QSAQuantizedKVCache weights must be uint32, got {k_w.dtype}, {v_w.dtype}"
+                )
+            if k_s.dtype != k_b.dtype or v_s.dtype != v_b.dtype or k_s.dtype != v_s.dtype:
+                raise ValueError("Packed QSAQuantizedKVCache scale/bias dtypes must match")
+        if (
+            int(shapes[0][3]) * 4 != int(shapes[1][3]) * 64
+            or shapes[1] != shapes[2]
+            or shapes[0] != shapes[3]
+            or shapes[1] != shapes[4]
+            or shapes[4] != shapes[5]
+        ):
+            raise ValueError(
+                "Packed QSAQuantizedKVCache shapes must match affine 8-bit group_size=64, "
+                f"got {shapes[:6]}"
+            )
+
+        channels = int(shapes[7][1])
+        if channels not in (1, 3):
+            raise ValueError(
+                f"Serialized QSA position IDs require 1 text or 3 MRoPE channels, got {shapes[7]}."
+            )
+
+        batch_sizes = tuple(int(shape[0]) for shape in shapes)
+        if len(set(batch_sizes)) != 1:
+            raise ValueError(
+                f"Serialized packed QSA state requires consistent batch dim, got {batch_sizes}."
+            )
+
+        lengths = (
+            int(shapes[0][2]),
+            int(shapes[1][2]),
+            int(shapes[2][2]),
+            int(shapes[3][2]),
+            int(shapes[4][2]),
+            int(shapes[5][2]),
+            int(shapes[6][1]),
+            int(shapes[7][2]),
+        )
+        if len(set(lengths)) != 1:
+            raise ValueError(
+                f"Serialized packed QSA tensors must share sequence length, got {lengths}."
+            )
+        return lengths[0]
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        keys, values, index_keys, position_ids = cache_obj.state
+        if keys is None or values is None:
+            elements = (None, None, None, None, None, None, None, None)
+        else:
+            if not (isinstance(keys, tuple) and len(keys) == 3 and isinstance(values, tuple) and len(values) == 3):
+                raise ValueError("QSAQuantizedKVCache state must hold (w, scales, biases) 3-tuples")
+            elements = (
+                keys[0],
+                keys[1],
+                keys[2],
+                values[0],
+                values[1],
+                values[2],
+                index_keys,
+                _serialize_qsa_positions(position_ids),
+            )
         self._validate_serialized_state(elements)
         return elements
+
+    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
+        elements = self.serialize_state(cache_obj)
+        return {
+            **{
+                info.name: value
+                for info, value in zip(self.get_state_axis_info(), elements)
+            },
+            "states": elements,
+            "offset": getattr(cache_obj, "offset", 0),
+            "cache_type": self.cache_type.value,
+        }
+
+    def get_seq_len(self, state: dict[str, Any]) -> int:
+        keys_w = state.get("keys_w")
+        if keys_w is not None:
+            return int(keys_w.shape[2])
+        elements = state.get("states")
+        if elements and elements[0] is not None:
+            return int(elements[0].shape[2])
+        return 0
+
+    def deserialize_state(
+        self,
+        elements: tuple[Any, ...],
+        meta_state: Any | None = None,
+    ) -> Any:
+        del meta_state
+        try:
+            from ..patches.mlx_vlm_qwen4_exp_compat import (
+                apply_mlx_vlm_qwen4_exp_compat_patch,
+            )
+
+            apply_mlx_vlm_qwen4_exp_compat_patch()
+            from mlx_vlm.models.qwen4_exp.language import QSAQuantizedKVCache
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Qwen4 QSAQuantizedKVCache unavailable: %s", exc)
+            return None
+
+        elements = tuple(elements)
+        seq_len = self._validate_serialized_state(elements)
+        cache = QSAQuantizedKVCache(group_size=64, bits=8)
+        if seq_len == 0:
+            return cache
+        k_w, k_s, k_b, v_w, v_s, v_b, index_keys, position_ids = elements
+        cache.state = (
+            (k_w, k_s, k_b),
+            (v_w, v_s, v_b),
+            index_keys,
+            _deserialize_qsa_positions(position_ids),
+        )
+        return cache
 
 
 class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):
@@ -1925,6 +2077,131 @@ class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):
         keys, values, offset, left_padding, index_keys, position_ids = padded[:6]
         left_padding_arg = left_padding if left_padding is not None else [0]
         cache = BatchQSAKVCache(left_padding_arg)
+        cache.state = (
+            (keys, values, offset, left_padding_arg),
+            index_keys,
+            _deserialize_qsa_positions(position_ids),
+        )
+        return cache
+
+    def reconstruct_cache(
+        self,
+        state: dict[str, Any],
+        meta_state: tuple | None = None,
+    ) -> Any:
+        elements = state.get("states")
+        if elements is None:
+            elements = tuple(
+                state.get(info.name) for info in self.get_state_axis_info()
+            )
+        return self.deserialize_state(tuple(elements), meta_state)
+
+
+class Qwen4BatchQSAQuantizedKVCacheHandler(CacheTypeHandler):
+    """Full-state handler for batched quantized Qwen4 QSA caches."""
+
+    @property
+    def cache_type(self) -> CacheType:
+        return CacheType.QWEN4_BATCH_QSA_QUANTIZED_KVCACHE
+
+    @property
+    def supports_block_slicing(self) -> bool:
+        return False
+
+    def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
+        return (
+            CacheStateAxisInfo("keys_w", 2, False),
+            CacheStateAxisInfo("keys_scales", 2, False),
+            CacheStateAxisInfo("keys_biases", 2, False),
+            CacheStateAxisInfo("values_w", 2, False),
+            CacheStateAxisInfo("values_scales", 2, False),
+            CacheStateAxisInfo("values_biases", 2, False),
+            CacheStateAxisInfo("offset", None, False),
+            CacheStateAxisInfo("left_padding", None, False),
+            CacheStateAxisInfo("index_keys", 1, False),
+            CacheStateAxisInfo("index_position_ids", 2, False),
+        )
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        kv_state, index_keys, position_ids = cache_obj.state
+        keys, values, offset, left_padding = kv_state
+        if keys is None or values is None:
+            k_parts = (None, None, None)
+            v_parts = (None, None, None)
+        else:
+            k_parts = (keys[0], keys[1], keys[2])
+            v_parts = (values[0], values[1], values[2])
+        return (
+            *k_parts,
+            *v_parts,
+            offset,
+            left_padding,
+            index_keys,
+            _serialize_qsa_positions(position_ids),
+        )
+
+    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
+        elements = self.serialize_state(cache_obj)
+        return {
+            **{
+                info.name: value
+                for info, value in zip(self.get_state_axis_info(), elements)
+            },
+            "states": elements,
+            "is_full_state": True,
+            "cache_type": self.cache_type.value,
+        }
+
+    def get_seq_len(self, state: dict[str, Any]) -> int:
+        keys_w = state.get("keys_w")
+        return int(keys_w.shape[2]) if keys_w is not None else 0
+
+    def slice_state(
+        self,
+        state: dict[str, Any],
+        start_idx: int,
+        end_idx: int,
+    ) -> dict[str, Any] | None:
+        del start_idx, end_idx
+        return {**state, "is_full_state": True}
+
+    def concatenate_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
+        return states[-1] if states else {}
+
+    def deserialize_state(
+        self,
+        elements: tuple[Any, ...],
+        meta_state: Any | None = None,
+    ) -> Any:
+        del meta_state
+        try:
+            from ..patches.mlx_vlm_qwen4_exp_compat import (
+                apply_mlx_vlm_qwen4_exp_compat_patch,
+            )
+
+            apply_mlx_vlm_qwen4_exp_compat_patch()
+            from mlx_vlm.models.qwen4_exp.language import BatchQSAQuantizedKVCache
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Qwen4 BatchQSAQuantizedKVCache unavailable: %s", exc)
+            return None
+
+        padded = tuple(elements) + (None,) * max(0, 10 - len(elements))
+        (
+            k_w,
+            k_s,
+            k_b,
+            v_w,
+            v_s,
+            v_b,
+            offset,
+            left_padding,
+            index_keys,
+            position_ids,
+        ) = padded[:10]
+        left_padding_arg = left_padding if left_padding is not None else [0]
+        cache = BatchQSAQuantizedKVCache(left_padding_arg, group_size=64, bits=8)
+        keys = None if k_w is None else (k_w, k_s, k_b)
+        values = None if v_w is None else (v_w, v_s, v_b)
         cache.state = (
             (keys, values, offset, left_padding_arg),
             index_keys,

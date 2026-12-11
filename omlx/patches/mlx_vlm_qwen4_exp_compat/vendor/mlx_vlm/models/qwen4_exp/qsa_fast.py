@@ -35,6 +35,11 @@ _NATIVE_QSA_MAIN_DISABLED = False
 _NATIVE_QSA_MAIN_PROVEN = False
 _NAX_QSA_MAIN_DISABLED = False
 _NAX_QSA_MAIN_PROVEN = False
+_NAX_QSA_MAIN_Q8_DISABLED = False
+_NAX_QSA_MAIN_Q8_PROVEN = False
+_GATHER_DEQUANT_Q8_DISABLED = False
+_GATHER_DEQUANT_Q8_KERNEL = None
+_GATHER_DEQUANT_Q8_VALIDATED: set[tuple] = set()
 
 # Query rows from which each native kernel engages. Measured on M5 (NAX) and
 # M3 Ultra alike; on M3 Ultra Flash-Next at 64k they took Lightning MTP from 48
@@ -1388,6 +1393,191 @@ _TOKEN_MAJOR_MIN_QUERIES = 32
 _TOKEN_MAJOR_MAX_TOKENS = 131072
 
 
+def _is_quantized_kv(kv) -> bool:
+    return (
+        isinstance(kv, (tuple, list))
+        and len(kv) == 3
+        and all(isinstance(part, mx.array) for part in kv)
+    )
+
+
+def _kv_seq_len(kv) -> int:
+    return int(kv[0].shape[2]) if _is_quantized_kv(kv) else int(kv.shape[2])
+
+
+def _kv_heads(kv) -> int:
+    return int(kv[0].shape[1]) if _is_quantized_kv(kv) else int(kv.shape[1])
+
+
+def _is_q8_gs64_kv(
+    kv,
+    *,
+    batch: int,
+    kv_heads: int,
+    head_dim: int,
+    scale_dtype: mx.Dtype | None = None,
+) -> bool:
+    if not _is_quantized_kv(kv) or head_dim % 64 != 0:
+        return False
+    w, s, b = kv
+    if (
+        w.ndim != 4
+        or s.ndim != 4
+        or b.ndim != 4
+        or w.dtype != mx.uint32
+        or s.dtype != b.dtype
+        or s.dtype not in (mx.bfloat16, mx.float16)
+    ):
+        return False
+    if scale_dtype is not None and s.dtype != scale_dtype:
+        return False
+    seq_len = int(w.shape[2])
+    expected_w = (batch, kv_heads, seq_len, head_dim // 4)
+    expected_sb = (batch, kv_heads, seq_len, head_dim // 64)
+    return w.shape == expected_w and s.shape == expected_sb and b.shape == expected_sb
+
+
+_GATHER_DEQUANT_Q8_SOURCE = r"""
+    const int word_idx = int(thread_position_in_grid.x);
+    const int m_idx = int(thread_position_in_grid.y);
+    const int bh = int(thread_position_in_grid.z);
+    const int kvh_count = int(w_shape[1]);
+    const int m_count = int(indices_shape[1]);
+    if (word_idx >= 64 || m_idx >= m_count) {
+        return;
+    }
+    const int b_idx = bh / kvh_count;
+    const int kvh = bh - b_idx * kvh_count;
+
+    const int64_t row = int64_t(indices[
+        int64_t(b_idx) * int64_t(indices_strides[0])
+        + int64_t(m_idx) * int64_t(indices_strides[1])
+    ]);
+    const int g = word_idx >> 4;  // 16 uint32 words = 64 elements per group
+
+    const uint32_t packed = w[
+        int64_t(b_idx) * int64_t(w_strides[0])
+        + int64_t(kvh) * int64_t(w_strides[1])
+        + row * int64_t(w_strides[2])
+        + int64_t(word_idx) * int64_t(w_strides[3])
+    ];
+    const float sc = float(s[
+        int64_t(b_idx) * int64_t(s_strides[0])
+        + int64_t(kvh) * int64_t(s_strides[1])
+        + row * int64_t(s_strides[2])
+        + int64_t(g) * int64_t(s_strides[3])
+    ]);
+    const float bi = float(b[
+        int64_t(b_idx) * int64_t(b_strides[0])
+        + int64_t(kvh) * int64_t(b_strides[1])
+        + row * int64_t(b_strides[2])
+        + int64_t(g) * int64_t(b_strides[3])
+    ]);
+
+    const int64_t out_base = (int64_t(bh) * int64_t(m_count) + int64_t(m_idx)) * 256 + int64_t(word_idx) * 4;
+    out[out_base + 0] = static_cast<OUT>(float(packed & 0xFFu) * sc + bi);
+    out[out_base + 1] = static_cast<OUT>(float((packed >> 8) & 0xFFu) * sc + bi);
+    out[out_base + 2] = static_cast<OUT>(float((packed >> 16) & 0xFFu) * sc + bi);
+    out[out_base + 3] = static_cast<OUT>(float((packed >> 24) & 0xFFu) * sc + bi);
+"""
+
+
+def _portable_gather_dequant_q8_kv_rows(
+    kv: tuple[mx.array, mx.array, mx.array],
+    indices: mx.array,
+    out_dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    w, s, b = kv
+    gathered_w = _gather_kv_rows_stored(w, indices)
+    gathered_s = _gather_kv_rows_stored(s, indices)
+    gathered_b = _gather_kv_rows_stored(b, indices)
+    deq = mx.dequantize(
+        gathered_w,
+        gathered_s,
+        gathered_b,
+        group_size=64,
+        bits=8,
+        mode="affine",
+    )
+    return deq if deq.dtype == out_dtype else deq.astype(out_dtype)
+
+
+def _gather_dequant_q8_kv_rows(
+    kv: tuple[mx.array, mx.array, mx.array],
+    indices: mx.array,
+    out_dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    """Gather and affine-dequantize (group_size=64, bits=8) rows in one Metal launch.
+
+    Accepts ``kv = (w [B, KVH, T, 64] uint32, s [B, KVH, T, 4], b [B, KVH, T, 4])``
+    (strided cache views allowed without copying) and ``indices`` shaped ``[B, M]``
+    (returns ``[B, KVH, M, 256]``) or ``[B, Q, S]`` (returns ``[B, Q, KVH, S, 256]``).
+    """
+
+    global _GATHER_DEQUANT_Q8_DISABLED, _GATHER_DEQUANT_Q8_KERNEL
+    w, s, b = kv
+    batch, kv_heads = int(w.shape[0]), int(w.shape[1])
+    if indices.ndim not in (2, 3) or int(indices.shape[0]) != batch:
+        raise ValueError("gather_dequant_q8_kv_rows requires [B, M] or [B, Q, S] indices")
+    flat = indices.astype(mx.int32).reshape(batch, -1)
+    m_count = int(flat.shape[1])
+    if m_count == 0:
+        if indices.ndim == 2:
+            return mx.zeros((batch, kv_heads, 0, int(w.shape[-1]) * 4), dtype=out_dtype)
+        return mx.zeros(
+            (batch, int(indices.shape[1]), kv_heads, int(indices.shape[2]), int(w.shape[-1]) * 4),
+            dtype=out_dtype,
+        )
+
+    can_metal = (
+        not _GATHER_DEQUANT_Q8_DISABLED
+        and mx.metal.is_available()
+        and w.ndim == 4
+        and s.ndim == 4
+        and b.ndim == 4
+        and w.shape[-1] == 64
+        and s.shape[-1] == 4
+        and b.shape[-1] == 4
+        and w.dtype == mx.uint32
+        and s.dtype == b.dtype
+        and s.dtype in (mx.bfloat16, mx.float16)
+        and out_dtype in (mx.bfloat16, mx.float16)
+    )
+    if can_metal:
+        try:
+            if _GATHER_DEQUANT_Q8_KERNEL is None:
+                _GATHER_DEQUANT_Q8_KERNEL = mx.fast.metal_kernel(
+                    name="omlx_qwen4_gather_dequant_q8_kv_rows",
+                    input_names=["w", "s", "b", "indices"],
+                    output_names=["out"],
+                    source=_GATHER_DEQUANT_Q8_SOURCE,
+                    ensure_row_contiguous=False,
+                )
+            flat_contig = mx.contiguous(flat)
+            (rows,) = _GATHER_DEQUANT_Q8_KERNEL(
+                inputs=[w, s, b, flat_contig],
+                template=[("OUT", out_dtype)],
+                grid=(64, m_count, batch * kv_heads),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(batch, kv_heads, m_count, 256)],
+                output_dtypes=[out_dtype],
+            )
+            sig = (s.dtype, out_dtype)
+            if sig not in _GATHER_DEQUANT_Q8_VALIDATED:
+                mx.eval(rows)
+                _GATHER_DEQUANT_Q8_VALIDATED.add(sig)
+            if indices.ndim == 2:
+                return rows
+            per_query, width = int(indices.shape[1]), int(indices.shape[2])
+            return rows.reshape(batch, kv_heads, per_query, width, 256).transpose(
+                0, 2, 1, 3, 4
+            )
+        except Exception:
+            _GATHER_DEQUANT_Q8_DISABLED = True
+
+    return _portable_gather_dequant_q8_kv_rows(kv, indices, out_dtype=out_dtype)
+
+
 def _gather_kv_rows(kv: mx.array, indices: mx.array) -> mx.array:
     """Gather token rows of the stored ``(B, H, N, D)`` cache: ``(B, S)`` -> ``(B, H, S, D)``,
     ``(B, T, S)`` -> ``(B, T, H, S, D)``. Prefill-width gathers copy token-major below 128k."""
@@ -1746,6 +1936,53 @@ def _nax_sparse_gqa_attention(
         return None
 
 
+def _nax_sparse_gqa_attention_q8(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array, mx.array],
+    values: tuple[mx.array, mx.array, mx.array],
+    selected_blocks: mx.array,
+    *,
+    q_offset: int,
+) -> mx.array | None:
+    """Tensor-unit QSA with on-chip Q8 (group_size=64) dequantization, or None."""
+
+    global _NAX_QSA_MAIN_Q8_DISABLED, _NAX_QSA_MAIN_Q8_PROVEN
+    if _NAX_QSA_MAIN_Q8_DISABLED:
+        return None
+    if (
+        queries.ndim != 4
+        or queries.shape[0] != 1
+        or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
+        or queries.shape[-1] != 256
+        or queries.dtype != mx.bfloat16
+        or not _is_q8_gs64_kv(keys, batch=1, kv_heads=2, head_dim=256, scale_dtype=mx.bfloat16)
+        or not _is_q8_gs64_kv(values, batch=1, kv_heads=2, head_dim=256, scale_dtype=mx.bfloat16)
+        or keys[0].shape != values[0].shape
+        or selected_blocks.ndim != 3
+        or selected_blocks.shape != (1, queries.shape[2], 512)
+        or q_offset < 0
+        or q_offset + queries.shape[2] > keys[0].shape[2]
+    ):
+        return None
+    if queries.shape[2] < _NATIVE_MAIN_MIN_ROWS or not qsa_nax.nax_available():
+        return None
+    try:
+        output = qsa_nax.sparse_gqa_attention_q8(
+            queries,
+            keys,
+            values,
+            selected_blocks,
+            q_offset=q_offset,
+        )
+        if not _NAX_QSA_MAIN_Q8_PROVEN:
+            mx.eval(output)
+            _NAX_QSA_MAIN_Q8_PROVEN = True
+        return output
+    except Exception:
+        _NAX_QSA_MAIN_Q8_DISABLED = True
+        return None
+
+
 def _decode_qsa_sdpa(
     queries: mx.array,
     keys: mx.array,
@@ -1822,14 +2059,37 @@ def contiguous_causal_gathered_qsa_decode(
         raise ValueError("gathered QSA decode requires [1, H, 1, D] queries")
     if queries.shape[-1] != head_dim:
         raise ValueError("QSA decode queries do not match the configured head dim")
-    if keys.ndim != 4 or values.shape != keys.shape:
-        raise ValueError("QSA decode K/V must be matching rank-four arrays")
-    if keys.shape[0] != 1 or keys.shape[1] != num_key_value_heads:
-        raise ValueError("QSA decode K/V do not match the configured head count")
-    if keys.shape[-1] != head_dim or keys.dtype != queries.dtype:
-        raise ValueError("QSA decode K/V dtype or head dim does not match queries")
-    if values.dtype != queries.dtype:
-        raise ValueError("QSA decode values must match the query dtype")
+    quantized = _is_quantized_kv(keys) or _is_quantized_kv(values)
+    if quantized:
+        if not (
+            _is_q8_gs64_kv(
+                keys,
+                batch=1,
+                kv_heads=num_key_value_heads,
+                head_dim=head_dim,
+                scale_dtype=queries.dtype,
+            )
+            and _is_q8_gs64_kv(
+                values,
+                batch=1,
+                kv_heads=num_key_value_heads,
+                head_dim=head_dim,
+                scale_dtype=queries.dtype,
+            )
+            and keys[0].shape == values[0].shape
+        ):
+            raise ValueError("QSA decode quantized K/V must match 8-bit group_size=64 geometry")
+        key_tokens = int(keys[0].shape[2])
+    else:
+        if keys.ndim != 4 or values.shape != keys.shape:
+            raise ValueError("QSA decode K/V must be matching rank-four arrays")
+        if keys.shape[0] != 1 or keys.shape[1] != num_key_value_heads:
+            raise ValueError("QSA decode K/V do not match the configured head count")
+        if keys.shape[-1] != head_dim or keys.dtype != queries.dtype:
+            raise ValueError("QSA decode K/V dtype or head dim does not match queries")
+        if values.dtype != queries.dtype:
+            raise ValueError("QSA decode values must match the query dtype")
+        key_tokens = int(keys.shape[2])
     if (
         index_queries.ndim != 4
         or index_queries.shape[0] != 1
@@ -1842,7 +2102,6 @@ def contiguous_causal_gathered_qsa_decode(
     if num_query_heads % num_key_value_heads:
         raise ValueError("QSA decode query heads must divide over K/V heads")
 
-    key_tokens = int(keys.shape[2])
     max_blocks = key_tokens // compress_ratio
     block_budget = token_budget // compress_ratio
     if max_blocks <= block_budget:
@@ -1900,8 +2159,16 @@ def contiguous_causal_gathered_qsa_decode(
             tail = mx.arange(complete_key_len, key_tokens, dtype=mx.int32)[None]
             selected_tokens = mx.concatenate((selected_tokens, tail), axis=-1)
 
-    selected_keys = _gather_kv_rows(keys, selected_tokens)
-    selected_values = _gather_kv_rows(values, selected_tokens)
+    if quantized:
+        selected_keys = _gather_dequant_q8_kv_rows(
+            keys, selected_tokens, out_dtype=queries.dtype
+        )
+        selected_values = _gather_dequant_q8_kv_rows(
+            values, selected_tokens, out_dtype=queries.dtype
+        )
+    else:
+        selected_keys = _gather_kv_rows(keys, selected_tokens)
+        selected_values = _gather_kv_rows(values, selected_tokens)
     output = _decode_qsa_sdpa(
         queries,
         selected_keys,
@@ -1945,15 +2212,39 @@ def contiguous_causal_gathered_qsa(
     batch, actual_query_heads, query_tokens, actual_head_dim = queries.shape
     if actual_query_heads != num_query_heads or actual_head_dim != head_dim:
         raise ValueError("QSA queries do not match the configured geometry")
-    if keys.ndim != 4 or values.shape != keys.shape:
-        raise ValueError("QSA keys and values must be matching rank-four arrays")
-    if keys.shape[0] != batch or keys.shape[1:] != (
-        num_key_value_heads,
-        keys.shape[2],
-        head_dim,
-    ):
-        raise ValueError("QSA K/V do not match the configured geometry")
-    key_tokens = keys.shape[2]
+    quantized = _is_quantized_kv(keys) or _is_quantized_kv(values)
+    if quantized:
+        if not (
+            _is_q8_gs64_kv(
+                keys,
+                batch=batch,
+                kv_heads=num_key_value_heads,
+                head_dim=head_dim,
+                scale_dtype=queries.dtype,
+            )
+            and _is_q8_gs64_kv(
+                values,
+                batch=batch,
+                kv_heads=num_key_value_heads,
+                head_dim=head_dim,
+                scale_dtype=queries.dtype,
+            )
+            and keys[0].shape == values[0].shape
+        ):
+            raise ValueError("QSA quantized K/V must match 8-bit group_size=64 geometry")
+        key_tokens = int(keys[0].shape[2])
+        kv_head_count = int(keys[0].shape[1])
+    else:
+        if keys.ndim != 4 or values.shape != keys.shape:
+            raise ValueError("QSA keys and values must be matching rank-four arrays")
+        if keys.shape[0] != batch or keys.shape[1:] != (
+            num_key_value_heads,
+            keys.shape[2],
+            head_dim,
+        ):
+            raise ValueError("QSA K/V do not match the configured geometry")
+        key_tokens = int(keys.shape[2])
+        kv_head_count = int(keys.shape[1])
     if query_tokens > key_tokens:
         raise ValueError("QSA query length cannot exceed cached key length")
     if index_queries.ndim != 4 or index_queries.shape[:2] != (
@@ -1981,10 +2272,20 @@ def contiguous_causal_gathered_qsa(
         # K/V tensor. Use wider tiles while the FP32 score sheet stays bounded
         # to 128 MiB through 64K keys, then preserve the 1,024-row long-context
         # tile (256 MiB at the model's 256K context limit).
-        if (
+        if quantized:
+            if (
+                queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
+                and queries.shape[3] == 256
+                and kv_head_count == 2
+                and queries.dtype == mx.bfloat16
+                and not _NAX_QSA_MAIN_Q8_DISABLED
+                and qsa_nax.nax_available()
+            ):
+                query_chunk = max(query_chunk, _native_causal_query_chunk(key_tokens))
+        elif (
             queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
             and queries.shape[3] == 256
-            and keys.shape[1] == 2
+            and kv_head_count == 2
             and queries.dtype in {mx.float16, mx.bfloat16}
             and not _NATIVE_QSA_MAIN_DISABLED
         ):
@@ -2107,27 +2408,39 @@ def contiguous_causal_gathered_qsa(
 
             selected_count = mx.minimum(complete_counts, block_budget)
 
-            nax_output = _nax_sparse_gqa_attention(
-                queries[:, :, start:stop],
-                keys,
-                values,
-                selected_block_rows,
-                q_offset=query_start + start,
-            )
-            if nax_output is not None:
-                outputs.append(nax_output)
-                continue
+            if quantized:
+                nax_output = _nax_sparse_gqa_attention_q8(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                )
+                if nax_output is not None:
+                    outputs.append(nax_output)
+                    continue
+            else:
+                nax_output = _nax_sparse_gqa_attention(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                )
+                if nax_output is not None:
+                    outputs.append(nax_output)
+                    continue
 
-            native_output = _native_sparse_gqa_attention(
-                queries[:, :, start:stop],
-                keys,
-                values,
-                selected_block_rows,
-                q_offset=query_start + start,
-            )
-            if native_output is not None:
-                outputs.append(native_output)
-                continue
+                native_output = _native_sparse_gqa_attention(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                )
+                if native_output is not None:
+                    outputs.append(native_output)
+                    continue
 
             selected_indices = (
                 selected_block_rows[..., None] * ratio
@@ -2158,8 +2471,16 @@ def contiguous_causal_gathered_qsa(
 
         safe_selected = mx.where(selected_valid, selected_indices, 0).astype(mx.int32)
 
-        selected_keys = _gather_kv_rows(keys, safe_selected)
-        selected_values = _gather_kv_rows(values, safe_selected)
+        if quantized:
+            selected_keys = _gather_dequant_q8_kv_rows(
+                keys, safe_selected, out_dtype=queries.dtype
+            )
+            selected_values = _gather_dequant_q8_kv_rows(
+                values, safe_selected, out_dtype=queries.dtype
+            )
+        else:
+            selected_keys = _gather_kv_rows(keys, safe_selected)
+            selected_values = _gather_kv_rows(values, safe_selected)
 
         chunk_queries = queries[:, :, start:stop].transpose(0, 2, 1, 3)
         grouped_queries = chunk_queries.reshape(
@@ -2243,6 +2564,9 @@ def batched_causal_block_selection(
 
 
 __all__ = [
+    "_gather_dequant_q8_kv_rows",
+    "_is_quantized_kv",
+    "_kv_seq_len",
     "batched_causal_block_selection",
     "contiguous_causal_gathered_qsa",
     "contiguous_causal_gathered_qsa_decode",
