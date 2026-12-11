@@ -224,6 +224,11 @@ class ServerSettings:
     # 5 minutes). A client that talks to the server less often than this pays
     # the first-command stall on every request; raise it to cover that gap.
     gpu_keep_warm_idle_window: float = 300.0
+    # Opt-in: route decode batches of 4 or 5 rows through the small-batch affine
+    # kernels on supported Apple GPUs. The rows sharing a decode step then
+    # affect each other's output, so even identical requests sent the same
+    # way may not give identical text. Off by default.
+    batched_decode_small_rows_enabled: bool = False
 
     def max_audio_upload_bytes(self) -> int:
         """Configured audio upload limit in bytes. Non-positive sizes raise ValueError."""
@@ -275,6 +280,9 @@ class ServerSettings:
             gpu_keep_warm_interval=float(data.get("gpu_keep_warm_interval", 0.5)),
             gpu_keep_warm_idle_window=float(
                 data.get("gpu_keep_warm_idle_window", 300.0)
+            ),
+            batched_decode_small_rows_enabled=bool(
+                data.get("batched_decode_small_rows_enabled", False)
             ),
         )
 
@@ -1533,6 +1541,10 @@ class GlobalSettings:
             and args.max_image_side_length is not None
         ):
             self.server.max_image_side_length = args.max_image_side_length
+        if getattr(args, "batched_decode_small_rows", None) is not None:
+            self.server.batched_decode_small_rows_enabled = bool(
+                args.batched_decode_small_rows
+            )
 
         # Model settings
         if hasattr(args, "model_dir") and args.model_dir is not None:
