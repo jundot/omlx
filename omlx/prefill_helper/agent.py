@@ -54,7 +54,6 @@ _READY_TIMEOUT_S = 900.0
 _STOP_TIMEOUT_S = 15.0
 # mlx: a CUDA kernel compiles on its first launch.
 _SEARCH_TIMEOUT_S = 300.0
-# oQh search chunks on the wire per helper; enough to cover a WAN round trip.
 _SEARCH_DEPTH = 4
 _CHUNK_BYTES = 16 << 20
 # A probe of a link the helper may not be on ends this fast.
@@ -530,6 +529,7 @@ class TrellisSearch:
         slots = threading.Semaphore(depth)
         sent: queue.Queue = queue.Queue()
         stop = threading.Event()
+        taking = threading.Lock()
         lost: list[BaseException] = []
 
         def feed() -> None:
@@ -537,7 +537,8 @@ class TrellisSearch:
             try:
                 while True:
                     slots.acquire()
-                    item = None if stop.is_set() else take()
+                    with taking:
+                        item = None if stop.is_set() else take()
                     if item is None:
                         return
                     key, tiles = item
@@ -553,14 +554,15 @@ class TrellisSearch:
             finally:
                 sent.put(None)
 
-        feeder = threading.Thread(target=feed, name=f"oqh-feed-{self.name}", daemon=True)
-        feeder.start()
+        threading.Thread(target=feed, name=f"oqh-feed-{self.name}", daemon=True).start()
         try:
             while (item := sent.get()) is not None:
                 i, key, n = item
                 reply = _reply(self.sock)
                 if reply.get("id") != i:
-                    raise LaunchError(f"{self.name} answered search {reply.get('id')} for {i}.")
+                    raise LaunchError(
+                        f"{self.name} answered search {reply.get('id')} for {i}."
+                    )
                 if _reply_array(reply, "status", (n,), np.int32).any():
                     raise LaunchError(f"{self.name} left {code} tiles unfinished.")
                 states = _reply_array(reply, "states", (n, 64), np.uint32)
@@ -570,7 +572,8 @@ class TrellisSearch:
             if lost:
                 raise LaunchError(f"The helper connection was lost: {lost[0]}")
         finally:
-            stop.set()
+            with taking:
+                stop.set()
             for _ in range(depth):
                 slots.release()
 

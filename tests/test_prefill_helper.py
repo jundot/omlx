@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1776,7 +1777,6 @@ class _FakeSearch:
             for peer in self.peers:
                 assert peer.took[code].wait(10), f"{peer.name} took no chunk"
             if code in self.fails:
-                # A second chunk is on the wire when the connection drops.
                 take()
                 raise launcher.LaunchError("worker timed out")
             yield (key, *_searched(tiles))
@@ -1815,6 +1815,40 @@ def _split_search(monkeypatch, open_helper, *helpers, local=None):
             assert np.array_equal(np.array(array), want)
 
     return split, run
+
+
+def test_oqh_split_search_returns_every_chunk_a_failed_helper_took(monkeypatch):
+    mine, theirs = socket.socketpair()
+
+    def malformed():
+        with suppress(OSError, wire.ProtocolError):
+            while True:
+                meta, _ = wire.recv(theirs)
+                wire.send(theirs, {"op": "ok", "id": meta["id"]})
+
+    threading.Thread(target=malformed, daemon=True).start()
+    helper = agent.TrellisSearch("b", "b", mine, 1, ("t2",))
+    chunks = remote_search._Chunks(np.arange(8), 4)
+    take, second, returned = chunks.take, threading.Event(), threading.Event()
+    calls = []
+
+    def take_late():
+        calls.append(len(calls))
+        if len(calls) == 2:
+            second.set()
+            returned.wait(0.5)
+        return take()
+
+    chunks.take = take_late
+    reply = agent._reply
+    monkeypatch.setattr(agent, "_reply", lambda sock: second.wait(10) and reply(sock))
+    states = np.zeros((8, 64), np.uint32)
+    unfinished, error = remote_search.SplitSearch._serve(
+        helper, chunks, np.ones((8, 64, 4), np.float32), "t2", states, states.copy()
+    )
+    returned.set()
+    helper.close()
+    assert error is not None and sorted(unfinished) == list(range(8))
 
 
 def test_oqh_split_search_shares_chunks_between_this_mac_and_helpers(monkeypatch):

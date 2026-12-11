@@ -88,7 +88,6 @@ class SplitSearch:
             if note not in self.warnings:
                 _warn(self.warnings, note)
         searched = rows[live[rows]]
-        # Two chunks per in-flight slot, so a short round still reaches every endpoint.
         slots = 1 + agent._SEARCH_DEPTH * len(helpers)
         size = -(-len(searched) // (2 * slots)) if len(searched) else 1
         chunks = _Chunks(searched, max(_MIN_CHUNK_TILES, min(_CHUNK_TILES, size)))
