@@ -12,6 +12,7 @@ import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast
+from omlx.patches import m5_gather_qmm, m5_gather_qmm_nax
 from omlx.patches.inkling2 import expert_mma, verify_experts
 from omlx.patches.inkling2 import model as inkling2
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
@@ -266,3 +267,76 @@ def test_other_prefill_chunks_keep_gather_qmm(bits, dtype, nax, monkeypatch):
     calls = _count_gathers(monkeypatch, expert_mma)
     mx.eval(mod.unreduced(x, inds, weights)[0])
     assert not calls
+
+
+def test_inkling2_nax_eligibility_thresholds(monkeypatch):
+    nv = _experts(2304, 1152, fmt="nvfp4", experts=16)
+    af = _affine_experts(4, mx.bfloat16)
+    monkeypatch.setattr(m5_gather_qmm, "_on_nax_host", lambda: True)
+    monkeypatch.setattr(mx.gather_qmm, "_omlx_m5_reroute", True, raising=False)
+
+    assert not m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.bfloat16, 63, 16)
+    assert m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.bfloat16, 64, 16)
+    assert not m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.bfloat16, 23, 16, batched=True)
+    assert m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.bfloat16, 24, 16, batched=True)
+    assert not m5_gather_qmm._inkling2_nax_eligible(nv.w13, nv.w2, mx.float16, 64, 16, batched=True)
+    assert not m5_gather_qmm._inkling2_nax_eligible(af.w13, af.w2, mx.bfloat16, 15, 16, batched=True)
+    assert m5_gather_qmm._inkling2_nax_eligible(af.w13, af.w2, mx.bfloat16, 16, 16, batched=True)
+    m5_gather_qmm.warmup_inkling2_nax(object(), mx.bfloat16, 256, batched=True)
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="requires M5 NAX")
+@pytest.mark.parametrize("fmt", ["nvfp4", "affine"])
+@pytest.mark.parametrize("rows", [6, 16])
+def test_inkling2_nax_experts_bitwise_exact_vs_unfused(fmt, rows, monkeypatch):
+    m5_gather_qmm.apply_m5_gather_qmm_workaround()
+    if fmt == "nvfp4":
+        mod = _experts(2304, 1152, fmt="nvfp4", experts=_EXPERTS)
+    else:
+        mod = _affine_experts(4, mx.bfloat16)
+    x, inds, weights = _block(rows, 2304, seed=31, dtype=mx.bfloat16, experts=_EXPERTS)
+    mx.eval(x, inds, weights)
+
+    xe = mx.expand_dims(x, (-2, -3))
+    x_tok, row_map, idxs, inv = inkling2.sort_routes(xe, inds)
+    xs = x_tok[row_map]
+    idx32 = idxs.astype(mx.uint32)
+    y = m5_gather_qmm_nax.sorted_gather_qmm(
+        xs,
+        mod.w13.weight,
+        mod.w13.scales,
+        mod.w13.get("biases"),
+        idx32,
+        group_size=mod.w13.group_size,
+        bits=mod.w13.bits,
+        mode=mod.w13.mode,
+    )
+    s13 = mod.w13.post_scale(idxs, x.dtype)
+    if s13 is not None:
+        s13 = s13[..., None, None].astype(y.dtype)
+    act = inkling2._softcapped_swiglu(
+        y[..., 0::2], y[..., 1::2], mod._gcap, mod._ucap, s13
+    )
+    z_ref_sorted = m5_gather_qmm_nax.sorted_gather_qmm(
+        act,
+        mod.w2.weight,
+        mod.w2.scales,
+        mod.w2.get("biases"),
+        idx32,
+        group_size=mod.w2.group_size,
+        bits=mod.w2.bits,
+        mode=mod.w2.mode,
+    )
+    z_ref = inkling2._scatter_unsort(z_ref_sorted, inv, inds.shape).squeeze(-2)
+
+    z_got = mod.routes(x, inds, batched=(rows < 10))
+    z_sorted, got_inv = mod.routes(x, inds, sorted_rows=True, batched=(rows < 10))
+    mx.eval(z_ref, z_ref_sorted, z_got, z_sorted, got_inv)
+    assert m5_gather_qmm_nax._bits_equal(z_got, z_ref)
+    assert m5_gather_qmm_nax._bits_equal(z_sorted, z_ref_sorted)
+    assert mx.array_equal(got_inv, inv).item()
+
+    if fmt == "nvfp4":
+        calls = _count_gathers(monkeypatch, verify_experts)
+        _armed(mod, x, inds, weights)
+        assert len(calls) == 2
