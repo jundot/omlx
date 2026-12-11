@@ -438,6 +438,34 @@ def _sample_with_stated_parameters(mlx_server: Any):
 
 
 @contextmanager
+def _accept_token_id_prompts(mlx_server: Any):
+    """Serve ``list[int]`` completion prompts without a tokenizer round trip.
+
+    The coordinator can send a pretokenized prompt to rank zero's
+    ``/v1/completions``. MLX-LM's text path calls ``tokenizer.encode`` on the
+    prompt, which rejects a list, so the ids pass through with the same shape
+    its own completions branch returns.
+    """
+    response_generator_type = mlx_server.ResponseGenerator
+    original_tokenize = response_generator_type._tokenize
+
+    @wraps(original_tokenize)
+    def tokenize_or_passthrough(
+        instance: Any, request_tokenizer: Any, request: Any, args: Any
+    ) -> Any:
+        prompt = getattr(request, "prompt", None)
+        if isinstance(prompt, list) and all(isinstance(t, int) for t in prompt):
+            return prompt, [prompt], ["assistant"], "normal", None
+        return original_tokenize(instance, request_tokenizer, request, args)
+
+    response_generator_type._tokenize = tokenize_or_passthrough
+    try:
+        yield
+    finally:
+        response_generator_type._tokenize = original_tokenize
+
+
+@contextmanager
 def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     """Make the rank honor a per-request ``thinking_budget``.
 
@@ -1789,6 +1817,7 @@ def run_worker(args: argparse.Namespace) -> int:
                         mx,
                         generation_stream,
                     ),
+                    _accept_token_id_prompts(mlx_server),
                     _install_thinking_budget_support(
                         mlx_server,
                         provider.tokenizer,
