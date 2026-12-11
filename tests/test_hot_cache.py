@@ -103,10 +103,10 @@ class TestHotCacheEnabled:
         """Create test cache data."""
         return [
             (
-                mx.zeros((1, heads, seq_len, head_dim)),
-                mx.zeros((1, heads, seq_len, head_dim)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2 + 1)),
             )
-            for _ in range(num_layers)
+            for i in range(num_layers)
         ]
 
     def _save_block(self, manager, block_hash, num_layers=4, model="test-model"):
@@ -212,10 +212,10 @@ class TestHotCacheLRU:
         """Create small test cache data."""
         return [
             (
-                mx.zeros((1, heads, seq_len, head_dim)),
-                mx.zeros((1, heads, seq_len, head_dim)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2 + 1)),
             )
-            for _ in range(num_layers)
+            for i in range(num_layers)
         ]
 
     def _entry_size(self, num_layers=2, seq_len=16, heads=2, head_dim=16):
@@ -314,10 +314,10 @@ class TestHotCachePromotion:
     def _make_cache_data(self, num_layers=4, seq_len=32, heads=4, head_dim=32):
         return [
             (
-                mx.zeros((1, heads, seq_len, head_dim)),
-                mx.zeros((1, heads, seq_len, head_dim)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2 + 1)),
             )
-            for _ in range(num_layers)
+            for i in range(num_layers)
         ]
 
     def test_ssd_load_promotes_to_hot_cache(self, tmp_path):
@@ -854,8 +854,11 @@ class TestHotCacheStatsAccuracy:
             def save(idx):
                 block_hash = f"stats_block_{idx}__".encode()
                 cache_data = [
-                    (mx.zeros((1, 2, 16, 16)), mx.zeros((1, 2, 16, 16)))
-                    for _ in range(2)
+                    (
+                        mx.full((1, 2, 16, 16), float(i * 2)),
+                        mx.full((1, 2, 16, 16), float(i * 2 + 1)),
+                    )
+                    for i in range(2)
                 ]
                 mgr.save_block(
                     block_hash=block_hash,
@@ -897,10 +900,10 @@ class TestHotCacheWriteBack:
     def _make_cache_data(self, num_layers=2, seq_len=16, heads=2, head_dim=16):
         return [
             (
-                mx.zeros((1, heads, seq_len, head_dim)),
-                mx.zeros((1, heads, seq_len, head_dim)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2 + 1)),
             )
-            for _ in range(num_layers)
+            for i in range(num_layers)
         ]
 
     def test_save_does_not_write_to_ssd(self, tmp_path):
@@ -1058,10 +1061,10 @@ class TestPendingWriteBuffer:
     def _make_cache_data(self, num_layers=2, seq_len=16, heads=2, head_dim=16):
         return [
             (
-                mx.zeros((1, heads, seq_len, head_dim)),
-                mx.zeros((1, heads, seq_len, head_dim)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2 + 1)),
             )
-            for _ in range(num_layers)
+            for i in range(num_layers)
         ]
 
     def _save_block(self, manager, block_hash, model="test-model"):
@@ -1299,10 +1302,10 @@ class TestSSDWriteBackSaturation:
     def _make_cache_data(self, num_layers=2, seq_len=16, heads=2, head_dim=16):
         return [
             (
-                mx.zeros((1, heads, seq_len, head_dim)),
-                mx.zeros((1, heads, seq_len, head_dim)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2 + 1)),
             )
-            for _ in range(num_layers)
+            for i in range(num_layers)
         ]
 
     # Mirrors TestPendingWriteBuffer._save_block — uses 2 layers, token_count=16
@@ -1562,10 +1565,10 @@ class TestHotCacheWriteThrough:
     def _make_cache_data(self, num_layers=4, seq_len=32, heads=4, head_dim=32):
         return [
             (
-                mx.zeros((1, heads, seq_len, head_dim)),
-                mx.zeros((1, heads, seq_len, head_dim)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2)),
+                mx.full((1, heads, seq_len, head_dim), float(i * 2 + 1)),
             )
-            for _ in range(num_layers)
+            for i in range(num_layers)
         ]
 
     def _make_manager(self, tmp_path, name="wt", write_through=True, **kwargs):

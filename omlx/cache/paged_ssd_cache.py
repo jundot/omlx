@@ -179,13 +179,19 @@ _MAX_INLINE_UNLINKS_PER_SAVE = 32
 #   into attention. Treat such blocks as a cache miss instead of migrating.
 _CACHE_FORMAT_VERSION = "3"
 
+# V6 marks a block whose identical cross-layer tensors were stored once and
+# recorded in ``omlx_tensor_aliases``. Emitted only when at least one alias
+# exists so unaliased blocks stay on their existing version and older builds
+# cleanly reject aliased files as a cache miss instead of reading None tensors.
+_CACHE_FORMAT_VERSION_DEDUP = "6"
+
 # Versions whose blocks the current code can read. V3 polyfills V2 blocks
 # whose layer data was stored as the legacy 2-tuple `(keys, values)` —
 # they are upgraded to N-tuple markers on read so the rest of omlx core
 # sees a uniform shape. New writes use V3 unless a PoolingCache block carries
 # the V4 append-only delta representation.
 _READABLE_CACHE_FORMAT_VERSIONS = frozenset(
-    {"2", "3", "5", POOLING_CACHE_DELTA_FORMAT_VERSION}
+    {"2", "3", "5", _CACHE_FORMAT_VERSION_DEDUP, POOLING_CACHE_DELTA_FORMAT_VERSION}
 )
 
 _GDN_STATE_CODEC_BY_DTYPE = {
@@ -1063,6 +1069,99 @@ def _unique_tmp_path(file_path: Path) -> Path:
     return file_path.with_name(
         f"{file_path.stem}_tmp_{uuid.uuid4().hex[:8]}.safetensors"
     )
+
+
+_TENSOR_ALIASES_METADATA_KEY = "omlx_tensor_aliases"
+
+# Tensors smaller than this never deduplicate: an alias JSON entry plus a
+# V6-format write costs more than these bytes are worth.
+_TENSOR_DEDUP_MIN_BYTES = 128
+
+
+def _deduplicate_tensors_raw(
+    tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+) -> tuple[dict[str, tuple[bytes, str, list[int]]], dict[str, str]]:
+    """Collapse byte-identical tensors down to one stored copy.
+
+    Looped/recurrent-depth models and per-layer constants (e.g. QSA
+    ``position_ids``) leave many layers holding identical payloads — on a
+    4K-token block that duplication is roughly half the file.
+
+    Tensors group by ``(dtype, shape)``; entries in a group compare raw
+    bytes pairwise so distinct tensors pay only the group's memcmp cost.
+    The first occurrence wins so ``layer_0_*`` names stay canonical.
+
+    Args:
+        tensors_raw: Dict of {name: (raw_bytes, dtype_str, shape)}.
+
+    Returns:
+        ``(unique_tensors, aliases)`` where ``aliases`` maps each dropped
+        tensor name to the canonical name holding its bytes.
+    """
+    groups: dict[tuple[str, tuple[int, ...]], list[tuple[str, tuple]]] = {}
+    unique: dict[str, tuple[bytes, str, list[int]]] = {}
+    aliases: dict[str, str] = {}
+    for name, entry in tensors_raw.items():
+        raw, dtype_str, shape = entry
+        # Tiny payloads (None placeholders, int64 markers) never pay for
+        # their alias metadata entry or a V6 format bump — store as-is.
+        if len(raw) < _TENSOR_DEDUP_MIN_BYTES:
+            unique[name] = entry
+            continue
+        group = groups.setdefault((dtype_str, tuple(shape)), [])
+        canonical = None
+        for canon_name, canon_entry in group:
+            if canon_entry[0] == raw:
+                canonical = canon_name
+                break
+        if canonical is None:
+            group.append((name, entry))
+            unique[name] = entry
+        else:
+            aliases[name] = canonical
+    return unique, aliases
+
+
+def _tensor_aliases_from_metadata(metadata: dict[str, str] | None) -> dict[str, str]:
+    """Parse the ``omlx_tensor_aliases`` map recorded by deduped writes."""
+    if not metadata:
+        return {}
+    raw = metadata.get(_TENSOR_ALIASES_METADATA_KEY)
+    if not raw:
+        return {}
+    try:
+        aliases = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(aliases, dict):
+        return {}
+    return {
+        alias: canon
+        for alias, canon in aliases.items()
+        if isinstance(alias, str) and isinstance(canon, str)
+    }
+
+
+def _expand_aliased_entries(entries: dict, metadata: dict[str, str] | None) -> dict:
+    """Return ``entries`` plus alias names pointing at their canonical value.
+
+    Works on both ``tensors_raw`` (name -> byte tuple) and ``arrays``
+    (name -> mx.array) dicts. Never mutates the input: callers promote the
+    unexpanded dict so hot/pending caches retain unique bytes only, while
+    reconstruct sees every name it looks up. Aliased layers share the
+    canonical ``mx.array`` instance.
+    """
+    aliases = _tensor_aliases_from_metadata(metadata)
+    if not aliases:
+        return entries
+    missing = {
+        alias: entries[canon]
+        for alias, canon in aliases.items()
+        if alias not in entries and canon in entries
+    }
+    if not missing:
+        return entries
+    return {**entries, **missing}
 
 
 def _write_safetensors_no_mx(
@@ -3936,8 +4035,32 @@ class PagedSSDCacheManager(CacheManager):
             # becomes the first MLX eval site on the store-cache worker thread.
             # Race history: #978/#1040/#1106/#1437/#1558.
             tensors_raw = {}
+            # Layers that reference the same mx.array (looped models share
+            # layer state) reuse the canonical extraction instead of paying
+            # a second memoryview copy. ids are stable while `arrays` lives.
+            extracted_by_id: dict[int, str] = {}
             for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+                canonical = extracted_by_id.get(id(arr))
+                if canonical is not None:
+                    tensors_raw[name] = tensors_raw[canonical]
+                else:
+                    tensors_raw[name] = _extract_tensor_bytes(arr)
+                    extracted_by_id[id(arr)] = name
+
+            # Collapse byte-identical cross-layer tensors so the file and
+            # the hot/pending entries store unique bytes only. Dropped names
+            # ride the block's metadata as aliases; V6 lets older builds
+            # reject the file as a miss rather than load None tensors.
+            # Pooling delta blocks keep their V4 format: aliases recorded
+            # under V4 would be invisible to older V4 readers, so deltas are
+            # never deduplicated.
+            if metadata.get("omlx_cache_format_version") != (
+                POOLING_CACHE_DELTA_FORMAT_VERSION
+            ):
+                tensors_raw, tensor_aliases = _deduplicate_tensors_raw(tensors_raw)
+                if tensor_aliases:
+                    metadata["omlx_cache_format_version"] = _CACHE_FORMAT_VERSION_DEDUP
+                    metadata[_TENSOR_ALIASES_METADATA_KEY] = json.dumps(tensor_aliases)
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +
@@ -4112,6 +4235,11 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Reconstructed cache_data list, or None on error.
         """
+        # V6 blocks record dropped duplicates as aliases; expand them into a
+        # local view so every name resolves without mutating the caller's
+        # dict (hot-cache promotion keeps canonical tensors only).
+        arrays = _expand_aliased_entries(arrays, file_metadata)
+
         cache_data: list[Any] = []
 
         # When the on-disk state has exactly two elements (which covers all

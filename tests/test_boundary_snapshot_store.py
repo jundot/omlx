@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for BoundarySnapshotSSDStore and _BoundarySnapshotProvider."""
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
@@ -48,7 +49,7 @@ def _make_extracted(num_layers: int = 4) -> List[Dict[str, Any]]:
             })
         else:
             # ArraysCache with small tensors (conv_state + recurrent_state)
-            conv_state = mx.ones((1, 3, 16), dtype=mx.float16)
+            conv_state = mx.ones((1, 3, 64), dtype=mx.float16)
             recurrent_state = mx.ones((1, 4, 8, 12), dtype=mx.bfloat16)
             result.append({
                 "state": (conv_state, recurrent_state),
@@ -110,7 +111,7 @@ class TestBoundarySnapshotSSDStore:
         assert loaded[1]["class_name"] == "ArraysCache"
         state = loaded[1]["state"]
         assert len(state) == 2
-        assert state[0].shape == (1, 3, 16)
+        assert state[0].shape == (1, 3, 64)
         assert state[1].shape == (1, 4, 8, 12)
 
     def test_has_returns_true_after_save(self):
@@ -1149,3 +1150,62 @@ class TestBoundarySnapshotProvider:
 
         assert not bool(provider)
         assert 1024 not in provider
+
+
+class TestSidecarTensorDedup:
+    """V3 sidecars: identical cross-layer tensors stored once via aliases."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, tmp_path):
+        self.base_dir = tmp_path / "ssd_cache"
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.store = BoundarySnapshotSSDStore(base_dir=self.base_dir)
+
+    def test_serialize_dedupes_identical_layer_tensors(self):
+        tensors_raw, metadata = self.store._serialize_extracted(
+            _make_extracted(), "req-1", 1024
+        )
+
+        assert metadata["gdn_sidecar_format_version"] == "3"
+        aliases = json.loads(metadata["omlx_tensor_aliases"])
+        # Layers 1 and 3 hold byte-identical states.
+        assert aliases["layer_3_state_0"] == "layer_1_state_0"
+        assert aliases["layer_3_state_1"] == "layer_1_state_1"
+        assert "layer_1_state_0" in tensors_raw
+        assert "layer_3_state_0" not in tensors_raw
+
+        result = self.store._deserialize(tensors_raw, metadata)
+        assert result is not None
+        assert result[1]["state"][0].shape == (1, 3, 64)
+        assert mx.array_equal(result[1]["state"][0], result[3]["state"][0])
+        assert mx.array_equal(result[1]["state"][1], result[3]["state"][1])
+
+    def test_serialize_distinct_tensors_keeps_v2(self):
+        extracted = _make_extracted()
+        conv = mx.full((1, 3, 64), 3.0, dtype=mx.float16)
+        rec = mx.full((1, 4, 8, 12), 4.0, dtype=mx.bfloat16)
+        extracted[3] = {
+            "state": (conv, rec),
+            "meta_state": (),
+            "class_name": "ArraysCache",
+            "cache_type": "ArraysCache",
+        }
+
+        tensors_raw, metadata = self.store._serialize_extracted(
+            extracted, "req-1", 1024
+        )
+        assert metadata["gdn_sidecar_format_version"] == "2"
+        assert "omlx_tensor_aliases" not in metadata
+        assert "layer_3_state_0" in tensors_raw
+
+    def test_save_load_deduped_sidecar_roundtrip(self):
+        ok = self.store.save(
+            "req-dup", 1024, [MagicMock()], _mock_extract_cache_states
+        )
+        assert ok
+        loaded = self.store.load("req-dup", 1024)
+        assert loaded is not None
+        assert len(loaded) == 4
+        assert loaded[1]["state"][0].shape == (1, 3, 64)
+        assert mx.array_equal(loaded[1]["state"][0], loaded[3]["state"][0])
+        assert mx.array_equal(loaded[1]["state"][1], loaded[3]["state"][1])
