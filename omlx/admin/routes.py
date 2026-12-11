@@ -953,6 +953,9 @@ class GlobalSettingsRequest(BaseModel):
     ui_dashboard_layout: DashboardLayoutRequest | None = None
     # Explicit null restores the stock colors.
     ui_custom_theme: CustomThemeRequest | None = None
+    # Explicit null restores the stock styling. Names a folder under
+    # {base_path}/themes/ that ships theme.css and its assets.
+    ui_theme_pack: str | None = None
 
     # Idle timeout settings. null/0/"" disables the global fallback.
     idle_timeout_seconds: int | None = Field(default=None, ge=60)
@@ -1946,6 +1949,21 @@ def configured_custom_theme() -> dict[str, dict[str, str]] | None:
     except Exception:
         pass
     return None
+
+
+def configured_theme_pack_dir() -> Path | None:
+    """Return the selected theme pack folder when it exists and is usable."""
+    try:
+        settings = _get_global_settings() if _get_global_settings else None
+        if settings is None:
+            return None
+        pack = settings.ui.theme_pack
+        if not pack or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", pack):
+            return None
+        folder = settings.base_path / "themes" / pack
+        return folder if folder.is_dir() else None
+    except Exception:
+        return None
 
 
 def format_size(size_bytes: int) -> str:
@@ -5375,6 +5393,7 @@ def _global_settings_response(global_settings):
             "language": global_settings.ui.language,
             "dashboard_layout": global_settings.ui.dashboard_layout,
             "custom_theme": global_settings.ui.custom_theme,
+            "theme_pack": global_settings.ui.theme_pack,
         },
         "idle_timeout": {
             "idle_timeout_seconds": global_settings.idle_timeout.idle_timeout_seconds,
@@ -6550,6 +6569,20 @@ async def update_global_settings(
             else None
         )
         runtime_applied.append("ui_custom_theme")
+
+    if "ui_theme_pack" in request.model_fields_set:
+        pack = request.ui_theme_pack
+        if pack is not None:
+            pack = pack.strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", pack):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Theme pack name may only use letters, digits, '-' and '_'",
+                )
+            if not (global_settings.base_path / "themes" / pack).is_dir():
+                raise HTTPException(status_code=400, detail=f"Theme pack not found: {pack}")
+        global_settings.ui.theme_pack = pack
+        runtime_applied.append("ui_theme_pack")
 
     # Apply idle timeout settings (Live)
     # Use model_fields_set to distinguish "explicitly sent as null" (disable)

@@ -2397,6 +2397,23 @@
 
             <!-- Custom Theme Tab -->
             <div x-show="activeTab === 'theme'" x-cloak>
+                <!-- Agent/CLI contract. Kept in the HTML on purpose: an agent that
+                     opens this page can theme oMLX without reverse-engineering it.
+                     State:   {base_path}/settings.json -> ui.custom_theme, ui.theme_pack
+                     Read:    GET  /admin/api/global-settings  (Authorization: Bearer <api_key>)
+                     Write:   POST /admin/api/global-settings
+                              {"ui_custom_theme": {"light": {"bg-primary": "#rrggbb", ...}, "dark": {...}}}
+                              {"ui_theme_pack": "<folder name under {base_path}/themes/>"}  or null
+                     Tokens:  bg-primary bg-secondary bg-tertiary text-primary text-secondary
+                              text-tertiary text-muted border-faint border-normal btn-primary
+                              btn-primary-hover btn-primary-text switch-on focus-ring-color
+                              timeline-accent link-color code-bg text-danger success warning
+                              danger info
+                     Packs:   {base_path}/themes/<name>/theme.css + assets, served at
+                              /admin/theme/<path>, selected by ui_theme_pack.
+                     Notes:   values are opaque #rrggbb; omitted tokens keep stock colours;
+                              do not edit settings.json while the server runs (it saves
+                              from memory) - use the API. Full docs: docs/web-ui-design.md -->
                 <div class="animate-fade-in-up">
                     <!-- Header -->
                     <div class="mb-8">

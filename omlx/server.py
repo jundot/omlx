@@ -866,6 +866,7 @@ from .admin.auth import (
 from .admin.routes import (
     configured_api_key,
     configured_custom_theme,
+    configured_theme_pack_dir,
     configured_ui_language,
     is_admin_request,
     reasoning_levels,
@@ -904,6 +905,7 @@ else:
             ui_language=configured_ui_language,
             main_api_key=configured_api_key,
             custom_theme=configured_custom_theme,
+            theme_pack_dir=configured_theme_pack_dir,
         )
     )
     # Before admin_router so the page routes keep their original order.
