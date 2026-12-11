@@ -1292,7 +1292,8 @@
                     this.globalResetSnapshot = previous;
                     const s = this.globalSettings;
                     for (const section of ['server', 'model', 'memory', 'scheduler', 'cache',
-                        'sampling', 'mcp', 'usage', 'huggingface', 'network', 'auth', 'idle_timeout']) {
+                        'sampling', 'mcp', 'usage', 'huggingface', 'network', 'auth', 'idle_timeout',
+                        'logging']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',

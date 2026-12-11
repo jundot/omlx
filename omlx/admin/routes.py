@@ -874,7 +874,6 @@ class GlobalSettingsRequest(BaseModel):
     # Usage history settings
     usage_history: bool | None = None
 
-    # Logging settings (requires restart)
     save_logs_to_disk: bool | None = None
 
     # HuggingFace settings

@@ -1396,7 +1396,6 @@ class SplashEngine(BaseEngine):
         self._client: httpx.AsyncClient | None = None
         self._base_url = ""
         self._api_key = secrets.token_urlsafe(32)
-        # Without a log dir, Splash writes to the server's stdout.
         self._log_path = (
             log_dir / (self._repo_id.replace("/", "--") + ".log") if log_dir else None
         )

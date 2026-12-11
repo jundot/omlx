@@ -448,7 +448,6 @@ def serve_command(args):
             lifespan="off",
         )
 
-    # Bind errors above still reach a supervisor's log; no request has arrived yet.
     if not settings.logging.save_to_disk:
         discard_unwatched_output()
 
