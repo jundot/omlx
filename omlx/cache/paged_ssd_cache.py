@@ -45,6 +45,7 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_CLASS,
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
+from .slab_store import AlignedSlabStore, LayerMajorPrefetcher, SlabBlockRecord
 from .stats import PagedSSDCacheStats
 
 logger = logging.getLogger(__name__)
@@ -1879,6 +1880,7 @@ class PagedSSDCacheManager(CacheManager):
         gdn_ssd_split_enabled: bool = False,
         gdn_sidecar_state_dtype: str = "fp32",
         auto_size: bool = False,
+        storage_backend: str = "safetensors",
     ):
         """
         Initialize the SSD cache manager.
@@ -1932,10 +1934,18 @@ class PagedSSDCacheManager(CacheManager):
                 payload layout and enable the durable-sidecar profile. The
                 file/index API itself remains available only in SSD-backed
                 mode; split blocks use format version 5.
+            storage_backend: SSD block storage layout ("safetensors" or "slab").
+                Defaults to "safetensors".
         """
         self._cache_dir = cache_dir
         self._auto_size = auto_size
         self._max_size = max_size_bytes
+        self._storage_backend = storage_backend.strip().lower()
+        if self._storage_backend not in {"safetensors", "slab"}:
+            raise ValueError(
+                f"storage_backend must be 'safetensors' or 'slab', got {self._storage_backend!r}"
+            )
+        self._slab_store: AlignedSlabStore | None = None
         # Released in close(), so a directory with no open manager is rescanned.
         self._ssd_directory: _SSDDirectory | None = _SSDDirectory(max_size_bytes)
         if cache_dir is not None and not hot_cache_only:
@@ -2055,8 +2065,13 @@ class PagedSSDCacheManager(CacheManager):
         # Initialize directory structure and scan existing files
         # Skip in hot_cache_only mode: no SSD I/O, so no directories needed.
         if self._cache_dir and not self._hot_cache_only:
-            self._init_directories()
-            self._scan_existing_files()
+            if self._storage_backend == "slab":
+                self._cache_dir.mkdir(parents=True, exist_ok=True)
+                self._slab_store = AlignedSlabStore(self._cache_dir)
+                self._scan_existing_slab_records()
+            else:
+                self._init_directories()
+                self._scan_existing_files()
 
         # --- Background writer for non-blocking saves ---
         # Recompute the pending-writes cap from THIS cache's block/model
@@ -2541,6 +2556,73 @@ class PagedSSDCacheManager(CacheManager):
     def _tracked_ssd_count(self) -> int:
         """Return the count of tracked main-KV and GDN-sidecar files."""
         return self._directory_index.count + self._gdn_sidecar_index.count
+
+    def _metadata_from_slab_record(
+        self, rec: SlabBlockRecord
+    ) -> PagedSSDBlockMetadata | None:
+        metadata = rec.file_metadata
+        cache_version = metadata.get("omlx_cache_format_version")
+        if cache_version not in _READABLE_CACHE_FORMAT_VERSIONS:
+            return None
+        layer_cache_types = None
+        layer_meta_states = None
+        if metadata.get("layer_cache_types"):
+            try:
+                layer_cache_types = json.loads(metadata["layer_cache_types"])
+            except (json.JSONDecodeError, TypeError):
+                return None
+        if metadata.get("layer_meta_states"):
+            try:
+                raw_meta_states = json.loads(metadata["layer_meta_states"])
+                layer_meta_states = [tuple(m) if m else () for m in raw_meta_states]
+            except (json.JSONDecodeError, TypeError):
+                return None
+        parent_hash_hex = metadata.get("parent_hash", "")
+        return PagedSSDBlockMetadata(
+            block_hash=rec.block_hash,
+            file_path=self._slab_store.slab_path if self._slab_store else self._get_file_path(rec.block_hash),
+            file_size=rec.slab_length,
+            token_count=int(metadata.get("token_count", 0)),
+            created_at=rec.last_access,
+            last_access=rec.last_access,
+            num_layers=int(metadata.get("num_layers", 0)),
+            model_name=metadata.get("model_name", ""),
+            block_size=int(metadata.get("block_size", 0)),
+            cache_signature=metadata.get("cache_signature", ""),
+            layer_cache_types=layer_cache_types,
+            layer_meta_states=layer_meta_states,
+            parent_hash=bytes.fromhex(parent_hash_hex) if parent_hash_hex else None,
+            tail_terminal=metadata.get("tail_terminal") == "1",
+        )
+
+    def _scan_existing_slab_records(self) -> None:
+        """Hydrate the in-memory index from SQLite WAL in O(N_rows) without mx.load()."""
+        if self._slab_store is None:
+            return
+        indexed = 0
+        skipped = 0
+        for rec in self._slab_store.all_records():
+            meta = self._metadata_from_slab_record(rec)
+            if meta is None:
+                continue
+            known = self._directory_index.get(meta.block_hash)
+            if known is not None:
+                meta.last_access = known.last_access
+            if not self._is_compatible_block(meta):
+                skipped += 1
+                if known is None:
+                    self._directory_index.add(meta)
+                continue
+            self._index.add(meta)
+            indexed += 1
+        self._scan_existing_gdn_sidecars()
+        self._directory_index.sort_lru_by_last_access()
+        self._gdn_sidecar_index.sort_lru_by_last_access()
+        logger.info(
+            "Slab index scan complete: indexed=%d, skipped_incompatible=%d",
+            indexed,
+            skipped,
+        )
 
     def _scan_existing_files(self) -> None:
         """Scan cache directory for existing files and build the compatible index.
@@ -3385,6 +3467,61 @@ class PagedSSDCacheManager(CacheManager):
                 return None
             return self._persistence_last_success
 
+    def _write_slab_batch(
+        self,
+        batch: list[tuple[bytes, dict]],
+        *,
+        source: str,
+    ) -> list[bool]:
+        """Write and commit a batch of blocks to the aligned F_NOCACHE slab store."""
+        assert self._slab_store is not None
+        with self._persistence_io():
+            active: list[tuple[int, bytes, dict]] = []
+            results = [True] * len(batch)
+            with self._write_commit_lock:
+                for i, (bh, entry) in enumerate(batch):
+                    if self._pending_write_buffer_get(bh) is entry:
+                        active.append((i, bh, entry))
+            if not active:
+                return results
+            try:
+                records = self._slab_store.write_blocks_batch(
+                    [
+                        (bh, entry["tensors_raw"], entry["file_metadata"])
+                        for _, bh, entry in active
+                    ]
+                )
+                evicted_hashes: list[bytes] = []
+                with self._write_commit_lock:
+                    for (_, bh, entry), rec in zip(active, records):
+                        if self._pending_write_buffer_get(bh) is not entry:
+                            continue
+                        self._index.update_file_size(bh, rec.slab_length)
+                        if not self._index.contains(bh):
+                            evicted_hashes.append(bh)
+                            self._directory_index.remove(bh)
+                if evicted_hashes:
+                    self._slab_store.delete_blocks(evicted_hashes)
+                self._stats["saves_persisted"] += len(active)
+                with self._persistence_progress_lock:
+                    self._persistence_last_success = time.monotonic()
+                    self._persistence_failed = False
+                return results
+            except Exception as e:
+                if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+                    with self._lock:
+                        self._disk_usage_cache = None
+                logger.error("SSD slab %s batch write failed: %s", source, e)
+                self._stats["errors"] += len(active)
+                with self._persistence_progress_lock:
+                    self._persistence_failed = True
+                with self._write_commit_lock:
+                    for i, bh, entry in active:
+                        results[i] = False
+                        if self._pending_write_buffer_get(bh) is entry:
+                            self._index.remove(bh)
+                return results
+
     def _write_block_file(
         self,
         block_hash: bytes,
@@ -3396,6 +3533,8 @@ class PagedSSDCacheManager(CacheManager):
 
         A write that a newer save or a removal superseded leaves no file.
         """
+        if self._slab_store is not None:
+            return self._write_slab_batch([(block_hash, entry)], source=source)[0]
         file_path = entry["block_metadata"].file_path
         with self._persistence_io():
             temp_path = None
@@ -3550,6 +3689,29 @@ class PagedSSDCacheManager(CacheManager):
 
             if item is None:  # Sentinel for shutdown
                 break
+
+            if self._slab_store is not None:
+                batch = [item]
+                saw_sentinel = False
+                # Drain currently queued blocks up to 32 items / 64 MiB for one batched F_FULLFSYNC + SQLite tx.
+                while len(batch) < 32:
+                    try:
+                        nxt = self._write_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        saw_sentinel = True
+                        break
+                    batch.append(nxt)
+                try:
+                    statuses = self._write_slab_batch(batch, source="background")
+                    for (bh, entry), ok in zip(batch, statuses):
+                        self._finish_write(bh, entry, ok)
+                finally:
+                    batch = item = None
+                if saw_sentinel:
+                    break
+                continue
 
             block_hash, entry = item
             try:
@@ -4384,7 +4546,7 @@ class PagedSSDCacheManager(CacheManager):
 
         file_path = metadata.file_path
 
-        if not file_path.exists():
+        if self._slab_store is None and not file_path.exists():
             logger.warning(f"SSD cache file missing: {file_path}")
             self._index.remove(block_hash)
             self._stats["misses"] += 1
@@ -4392,19 +4554,23 @@ class PagedSSDCacheManager(CacheManager):
 
         try:
             # Load directly on the inference thread (Metal-safe).
-            # SSD read for a ~10MB block takes ~2ms @ 5GB/s — negligible.
-            # Previous executor-based approach caused deadlocks when
-            # mx.load() in a worker thread contested Metal GPU resources
-            # with the main inference thread.
-            try:
-                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
-            except FileNotFoundError:
-                # Concurrent evictor unlinked the file between the
-                # exists() check above and this load. Treat as a miss
-                # and prune the stale index entry.
-                self._index.remove(block_hash)
-                self._stats["misses"] += 1
-                return None
+            if self._slab_store is not None:
+                loaded = self._slab_store.read_block(block_hash)
+                if loaded is None:
+                    self._index.remove(block_hash)
+                    self._stats["misses"] += 1
+                    return None
+                arrays, file_metadata = loaded
+            else:
+                try:
+                    arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+                except FileNotFoundError:
+                    # Concurrent evictor unlinked the file between the
+                    # exists() check above and this load. Treat as a miss
+                    # and prune the stale index entry.
+                    self._index.remove(block_hash)
+                    self._stats["misses"] += 1
+                    return None
 
             # Defensive: even if the index is stale (e.g. from a previous
             # run that pre-dates the format version field), reject blocks
@@ -4584,7 +4750,7 @@ class PagedSSDCacheManager(CacheManager):
 
         file_path = block_metadata.file_path
 
-        if not file_path.exists():
+        if self._slab_store is None and not file_path.exists():
             logger.warning(f"SSD cache file missing: {file_path}")
             self._index.remove(block_hash)
             self._stats["misses"] += 1
@@ -4593,7 +4759,15 @@ class PagedSSDCacheManager(CacheManager):
         try:
             # Load directly on the inference thread (Metal-safe).
             # See load_block() for rationale on removing the executor.
-            arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+            if self._slab_store is not None:
+                loaded = self._slab_store.read_block(block_hash)
+                if loaded is None:
+                    self._index.remove(block_hash)
+                    self._stats["misses"] += 1
+                    return None, None
+                arrays, file_metadata = loaded
+            else:
+                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
 
             # Defensive version check, mirrors load_block().
             if (
@@ -4679,6 +4853,131 @@ class PagedSSDCacheManager(CacheManager):
                 )
             return None, None
 
+    def load_blocks_batch(self, block_hashes: list[bytes]) -> list[list[Any] | None]:
+        """Load a sequence of prefix blocks with coalesced parallel F_NOCACHE I/O.
+
+        When ``storage_backend == "slab"``, contiguous on-disk extents are merged
+        up to 2 MiB and read in parallel across worker threads before MLX arrays
+        are constructed on the calling thread. Falls back to sequential
+        ``load_block`` on legacy ``safetensors`` stores.
+        """
+        if not block_hashes:
+            return []
+        if self._slab_store is None or not HAS_MLX:
+            return [self.load_block(bh) for bh in block_hashes]
+
+        results: list[list[Any] | None] = [None] * len(block_hashes)
+        disk_indices: list[int] = []
+        disk_hashes: list[bytes] = []
+        disk_metas: list[PagedSSDBlockMetadata] = []
+
+        for idx, bh in enumerate(block_hashes):
+            entry = self._hot_cache_get(bh)
+            if entry is not None:
+                arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
+                    entry["tensors_raw"]
+                )
+                cache_data = self._reconstruct_cache_data(
+                    arrays,
+                    entry["file_metadata"],
+                    entry["num_layers"],
+                    entry["layer_cache_types"],
+                )
+                if cache_data is not None:
+                    self._index.touch(bh)
+                    self._stats["loads"] += 1
+                    self._stats["hits"] += 1
+                    self._stats["hot_cache_hits"] += 1
+                    results[idx] = cache_data
+                    continue
+
+            entry = self._pending_write_buffer_get(bh)
+            if entry is not None:
+                arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
+                    entry["tensors_raw"]
+                )
+                cache_data = self._reconstruct_cache_data(
+                    arrays,
+                    entry["file_metadata"],
+                    entry["num_layers"],
+                    entry["layer_cache_types"],
+                )
+                if cache_data is not None:
+                    self._index.touch(bh)
+                    self._stats["loads"] += 1
+                    self._stats["hits"] += 1
+                    self._stats["hot_cache_hits"] += 1
+                    self._promote_pending_write_to_hot_cache(bh, entry)
+                    results[idx] = cache_data
+                    continue
+
+            meta = self._index.get(bh)
+            if meta is None:
+                self._stats["misses"] += 1
+                continue
+            disk_indices.append(idx)
+            disk_hashes.append(bh)
+            disk_metas.append(meta)
+
+        if not disk_hashes:
+            return results
+
+        loaded_list = self._slab_store.read_blocks_batch(disk_hashes)
+        for idx, bh, meta, loaded in zip(disk_indices, disk_hashes, disk_metas, loaded_list):
+            if loaded is None:
+                self._index.remove(bh)
+                self._stats["misses"] += 1
+                continue
+            arrays, file_metadata = loaded
+            if (
+                file_metadata
+                and file_metadata.get("omlx_cache_format_version")
+                not in _READABLE_CACHE_FORMAT_VERSIONS
+            ):
+                self._index.remove(bh)
+                self._stats["misses"] += 1
+                continue
+            layer_cache_types = meta.layer_cache_types
+            if (
+                not layer_cache_types
+                and file_metadata
+                and "layer_cache_types" in file_metadata
+            ):
+                try:
+                    layer_cache_types = json.loads(file_metadata["layer_cache_types"])
+                except (json.JSONDecodeError, TypeError):
+                    layer_cache_types = None
+            cache_data = self._reconstruct_cache_data(
+                arrays, file_metadata, meta.num_layers, layer_cache_types
+            )
+            if cache_data is None:
+                continue
+            self._index.touch(bh)
+            self._stats["loads"] += 1
+            self._stats["hits"] += 1
+            if self._hot_cache_enabled:
+                self._promote_to_hot_cache(bh, arrays, file_metadata, meta)
+            results[idx] = cache_data
+
+        return results
+
+    def create_layer_prefetcher(
+        self,
+        block_hashes: list[bytes],
+        num_layers: int,
+        *,
+        lookahead: int = 2,
+    ) -> LayerMajorPrefetcher | None:
+        """Create an async layer-ahead prefetcher when backed by ``AlignedSlabStore``."""
+        if self._slab_store is None:
+            return None
+        return LayerMajorPrefetcher(
+            self._slab_store,
+            block_hashes,
+            num_layers,
+            lookahead=lookahead,
+        )
+
     def prefetch_candidates(self, block_hashes: list[bytes]) -> list[tuple[Path, int]]:
         """Return (file, size) for the leading blocks that only the SSD holds.
 
@@ -4686,7 +4985,7 @@ class PagedSSDCacheManager(CacheManager):
         walk stops at the first block the index does not know, as the restore
         does. LRU order is not changed.
         """
-        if self._hot_cache_only:
+        if self._hot_cache_only or self._storage_backend == "slab":
             return []
         files: list[tuple[Path, int]] = []
         for block_hash in block_hashes:
@@ -5129,7 +5428,9 @@ class PagedSSDCacheManager(CacheManager):
                 return False
 
             try:
-                if metadata.file_path.exists():
+                if self._slab_store is not None:
+                    self._slab_store.delete_blocks([block_hash])
+                elif metadata.file_path.exists():
                     metadata.file_path.unlink()
                     logger.debug(f"Deleted SSD cache file: {metadata.file_path}")
                 return True
@@ -5354,7 +5655,10 @@ class PagedSSDCacheManager(CacheManager):
                     self._stats["evict_unlink_failures"] += 1
                     return
             else:
-                metadata.file_path.unlink(missing_ok=True)
+                if self._slab_store is not None:
+                    self._slab_store.delete_blocks([metadata.block_hash])
+                else:
+                    metadata.file_path.unlink(missing_ok=True)
             self._stats["evictions"] += 1
         except OSError as e:
             restore_index = source_index or self._directory_index
@@ -5465,9 +5769,19 @@ class PagedSSDCacheManager(CacheManager):
         """
         with self._lock:
             count = 0
-            for block_hash in self._directory_index.get_all_hashes():
-                if self.delete_block(block_hash):
-                    count += 1
+            if self._slab_store is not None:
+                for block_hash in self._directory_index.get_all_hashes():
+                    self._hot_cache_remove(block_hash)
+                    with self._write_commit_lock, self._pending_write_hashes_lock:
+                        self._pending_write_buffers.pop(block_hash, None)
+                        self._pending_write_hashes.discard(block_hash)
+                    if self._directory_index.remove(block_hash) is not None:
+                        count += 1
+                self._slab_store.clear()
+            else:
+                for block_hash in self._directory_index.get_all_hashes():
+                    if self.delete_block(block_hash):
+                        count += 1
 
             # Another manager's clear may already have deleted these files.
             with self._hot_cache_lock:
@@ -5752,6 +6066,9 @@ class PagedSSDCacheManager(CacheManager):
             with self._pending_write_hashes_lock:
                 self._pending_write_buffers.clear()
                 self._pending_write_hashes.clear()
+            if self._slab_store is not None:
+                self._slab_store.close()
+                self._slab_store = None
 
         logger.debug("PagedSSDCacheManager closed")
 
