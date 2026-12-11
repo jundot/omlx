@@ -16,6 +16,7 @@ import mlx.nn as nn
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
+from ...patches.spark_dspark import dspark_anchor
 from .depth import ConfidenceSizer, DepthStats, DraftDepthController, SizerStats
 from .vocabulary import RECENT_TOKENS, DraftVocabulary
 
@@ -140,8 +141,10 @@ class DFlashDrafter:
         ]
         self.fixed_block = int(block_size)
         self.block_size = max(self.fixed_block, int(sized_block or 0))
-        # Lightning MTP reads this as the maximum draft depth.
-        self.depth = self.block_size - 1
+        # DSpark anchors the block (sample_from_anchor) so every slot is a
+        # proposal; other drafters keep depth = block_size - 1.
+        self._anchor_block = dspark_anchor(model)
+        self.depth = self.block_size if self._anchor_block else self.block_size - 1
         # Adaptive: Lightning MTP's depth controllers choose how many drafts
         # of each block to verify. Otherwise the whole block is verified.
         self.adaptive = bool(adaptive)
@@ -882,7 +885,9 @@ class DFlashDrafter:
         anchor_slot = markov is not None and bool(
             getattr(model.config, "sample_from_anchor", False)
         )
-        if anchor_slot:
+        # DSpark keeps every block slot as a proposal, so it must NOT shrink
+        # here; the anchor flag overrides the stock shrink.
+        if anchor_slot and not self._anchor_block:
             block -= 1
         masks = mx.full(
             (batch, block - 1), int(model.config.mask_token_id), dtype=mx.int32
@@ -920,7 +925,9 @@ class DFlashDrafter:
             totals = mx.array([b + n for b, n in zip(bases, lengths)], dtype=mx.int32)
         else:
             totals = base_arr + mx.concatenate(counts).astype(mx.int32)
-        query_offsets = totals
+        # Anchor is the newest committed token (totals - 1); a totals-based
+        # offset overshoots by one and drifts every slot's RoPE.
+        query_offsets = totals - 1 if self._anchor_block else totals
         write_slots = [
             mx.array([(b + j) % capacity for j in range(n)], dtype=mx.int32)
             for b, n in zip(bases, lengths)
@@ -1008,9 +1015,22 @@ class DFlashDrafter:
                 prop_values = prop_values * self.value_scale
             queries = model.rope(queries, offset=query_offsets)
             prop_keys = model.rope(prop_keys, offset=query_offsets)
-            attended = self._block_attention(
-                attn, queries, ring_keys, ring_values, prop_keys, prop_values, mask
-            )
+            if self._anchor_block:
+                # DSpark: float32 SDPA keeps anchor/proposal precision.
+                _attn_dtype = mx.float32
+                _sinks = getattr(attn, "attention_sink_bias", None)
+                attended = mx.fast.scaled_dot_product_attention(
+                    queries.astype(_attn_dtype),
+                    mx.concatenate([ring_keys, prop_keys], axis=2).astype(_attn_dtype),
+                    mx.concatenate([ring_values, prop_values], axis=2).astype(_attn_dtype),
+                    scale=attn.scale,
+                    mask=mask,
+                    sinks=_sinks.astype(_attn_dtype) if _sinks is not None else None,
+                )
+            else:
+                attended = self._block_attention(
+                    attn, queries, ring_keys, ring_values, prop_keys, prop_values, mask
+                )
             attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
             attended = attn.o_proj(variants.gate_output(attn, x, attended))
             if attention_conv is not None:

@@ -164,6 +164,11 @@ def quantize_drafter(model: nn.Module, *, bits: int, group_size: int) -> int:
         return True
 
     nn.quantize(model, group_size=group_size, bits=bits, class_predicate=predicate)
+    # QuantizedLinear weights are lazy until evaluated; materialize them on the
+    # loader thread so the draft executor thread can copy them ("no Stream"
+    # error otherwise). Eval the whole parameter tree here.
+    import mlx.core as _mxq
+    _mxq.eval(model.parameters())
     return quantized
 
 
@@ -286,6 +291,62 @@ def load_dflash_drafter(
     checkpoint's context window.
     """
     adaptive = resolve_verify_mode(verify_mode)
+    # Spark DSpark drafts are a ``SparkDSparkDraftModel`` (or its public
+    # ``SparkDSpark`` variant) that stock mlx-vlm cannot load; route them
+    # through the bundled adapter.
+    from omlx.patches.spark_dspark import (
+        load_spark_dspark_drafter,
+    )
+    local = get_model_path(path)
+    try:
+        _spark_cfg = json.loads((local / "config.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        _spark_cfg = {}
+    _spark_arch = set(_spark_cfg.get("architectures") or ()) | set(
+        (_spark_cfg.get("text_config") or {}).get("architectures") or ()
+    )
+    if any(
+        a in _spark_arch
+        for a in (
+            "SparkDSparkDraftModel",
+            "SparkDSpark",
+            "SparkX25DSparkDraftModel",
+            "SparkX25DSpark",
+        )
+    ):
+        drafter = load_spark_dspark_drafter(
+            local,
+            target_model,
+            depth=block_size - 1 if block_size else None,
+            fixed=not adaptive,
+        )
+        # ``dflash_block_size`` is anchor+proposals; depth is proposals.
+        target_block = resolve_block_size(
+            drafter.model,
+            block_size,
+            getattr(target_model, "_omlx_mtp_max_verify_rows", None),
+        )
+        if target_block != drafter.block_size:
+            drafter.block_size = target_block
+            drafter.depth = target_block - 1
+            logger.info(
+                "Spark DFlash block overridden: block=%d depth=%d",
+                target_block,
+                drafter.depth,
+            )
+        if quant_enabled and not getattr(drafter.model.config, "quantization", None):
+            count = quantize_drafter(
+                drafter.model, bits=quant_bits, group_size=quant_group_size
+            )
+            logger.info(
+                "Spark DFlash drafter quantized: %d linear layers at %d bits "
+                "(group %d)",
+                count,
+                quant_bits,
+                quant_group_size,
+            )
+        return drafter
+
     inkling2_target = False
     local = None
     config: dict[str, Any] | None = None
