@@ -47,6 +47,7 @@ from .paged_ssd_cache import (
     _PACKED_CACHE_TYPES,
     _PM_BOUNDARY_SUB_CLASSES,
     _PM_SLICEABLE_SUB_CLASSES,
+    _QSA_QUANTIZED_CACHE_TYPES,
     PagedSSDCacheManager,
     _validate_affine_meta,
 )
@@ -1039,7 +1040,15 @@ class BlockAwarePrefixCache(CacheManager):
         layer_cache_types = None
         layer_meta_states = None
         if model_cache_config:
-            layer_cache_types = model_cache_config.get_type_names()
+            layer_cache_types = list(model_cache_config.get_type_names())
+            if is_tensor_data:
+                for i, layer_state in enumerate(cache_data):
+                    if (
+                        i < len(layer_cache_types)
+                        and layer_state.get("class_name", "")
+                        in _QSA_QUANTIZED_CACHE_TYPES
+                    ):
+                        layer_cache_types[i] = layer_state["class_name"]
             # Extract meta_states if available in cache_data
             layer_meta_states = [
                 cache_data[i].get("meta_state", ()) if i < len(cache_data) else ()
@@ -1048,14 +1057,14 @@ class BlockAwarePrefixCache(CacheManager):
         elif is_tensor_data:
             # Try to extract type info from cache_data itself
             layer_cache_types = [
-                # Prefer class_name for TurboQuant (cache_type maps to 'KVCache'),
+                # Prefer class_name for TurboQuant/QSA quantized (cache_type maps to base class),
                 # fall back to cache_type for all standard mlx-lm types.
                 (
                     layer_state.get(
                         "class_name", layer_state.get("cache_type", "KVCache")
                     )
                     if layer_state.get("class_name", "")
-                    in _PACKED_CACHE_TYPES
+                    in (*_PACKED_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
                     else layer_state.get("cache_type", "KVCache")
                 )
                 for layer_state in cache_data
@@ -1072,7 +1081,8 @@ class BlockAwarePrefixCache(CacheManager):
             block_table = self.paged_cache.create_block_table(request_id)
 
         stores_affine = any(
-            name in _AFFINE_CACHE_TYPES for name in layer_cache_types or []
+            name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+            for name in layer_cache_types or []
         )
         if stores_affine and any(
             not self._block_layer_types_match(
@@ -1592,7 +1602,8 @@ class BlockAwarePrefixCache(CacheManager):
                         for lidx in range(len(layer_meta_states)):
                             if (
                                 lidx < len(snapshot_cache_data)
-                                and layer_cache_types[lidx] not in _AFFINE_CACHE_TYPES
+                                and layer_cache_types[lidx]
+                                not in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
                                 and isinstance(snapshot_cache_data[lidx], dict)
                                 and snapshot_cache_data[lidx].get("meta_state")
                                 and snapshot_cache_data[lidx]["meta_state"] != ()
@@ -1825,7 +1836,19 @@ class BlockAwarePrefixCache(CacheManager):
         # and need no recurrent checkpoints.
         exact_layer_cache_types = None
         if model_cache_config:
-            exact_layer_cache_types = model_cache_config.get_type_names()
+            exact_layer_cache_types = list(model_cache_config.get_type_names())
+            if (
+                cache_data
+                and isinstance(cache_data[0], dict)
+                and "state" in cache_data[0]
+            ):
+                for i, layer_state in enumerate(cache_data):
+                    if (
+                        i < len(exact_layer_cache_types)
+                        and layer_state.get("class_name", "")
+                        in _QSA_QUANTIZED_CACHE_TYPES
+                    ):
+                        exact_layer_cache_types[i] = layer_state["class_name"]
         elif (
             cache_data and isinstance(cache_data[0], dict) and "state" in cache_data[0]
         ):
@@ -1835,7 +1858,7 @@ class BlockAwarePrefixCache(CacheManager):
                         "class_name", layer_state.get("cache_type", "KVCache")
                     )
                     if layer_state.get("class_name", "")
-                    in _PACKED_CACHE_TYPES
+                    in (*_PACKED_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
                     else layer_state.get("cache_type", "KVCache")
                 )
                 for layer_state in cache_data
@@ -2605,7 +2628,10 @@ class BlockAwarePrefixCache(CacheManager):
                         layer_idx
                     ].class_name
 
-                if layer_state.get("class_name") in _PACKED_CACHE_TYPES:
+                if layer_state.get("class_name") in (
+                    *_PACKED_CACHE_TYPES,
+                    *_QSA_QUANTIZED_CACHE_TYPES,
+                ):
                     cache_type_name = layer_state["class_name"]
                 handler = CacheTypeRegistry.get_handler_by_class_name(cache_type_name)
 
@@ -4726,6 +4752,15 @@ class BlockAwarePrefixCache(CacheManager):
                     and last_block_layer_data[0] == "__nstate__"
                 ):
                     marker_class = last_block_layer_data[1] or cache_type_name
+                    if (
+                        cache_type_name in _QSA_QUANTIZED_CACHE_TYPES
+                        and marker_class != cache_type_name
+                    ):
+                        logger.warning(
+                            f"Layer {layer_idx}: expected {cache_type_name}, "
+                            f"got legacy/mismatched marker {marker_class}"
+                        )
+                        return None
                     marker_handler = CacheTypeRegistry.get_handler_by_class_name(
                         marker_class
                     )
@@ -4758,8 +4793,55 @@ class BlockAwarePrefixCache(CacheManager):
                             state_dict[info.name] = elem
                         layer_states.append(state_dict)
 
-                    concat_state = marker_handler.concatenate_states(layer_states)
-                    cache = marker_handler.reconstruct_cache(concat_state, None)
+                    layer_meta_state = (
+                        first_block_meta_states[layer_idx]
+                        if first_block_meta_states
+                        and layer_idx < len(first_block_meta_states)
+                        else None
+                    )
+                    if marker_class in _QSA_QUANTIZED_CACHE_TYPES:
+                        if (
+                            not isinstance(layer_meta_state, (list, tuple))
+                            or len(layer_meta_state) < 3
+                        ):
+                            logger.warning(
+                                f"Layer {layer_idx}: missing quantization meta_state "
+                                f"for {marker_class}"
+                            )
+                            return None
+                        expected_quant = (
+                            str(layer_meta_state[1]),
+                            str(layer_meta_state[2]),
+                        )
+                        for metas in all_block_meta_states:
+                            block_meta = (
+                                metas[layer_idx]
+                                if isinstance(metas, (list, tuple))
+                                and layer_idx < len(metas)
+                                else None
+                            )
+                            if (
+                                not isinstance(block_meta, (list, tuple))
+                                or len(block_meta) < 3
+                                or (str(block_meta[1]), str(block_meta[2]))
+                                != expected_quant
+                            ):
+                                logger.warning(
+                                    f"Layer {layer_idx}: inconsistent quantization "
+                                    f"meta_state for {marker_class}"
+                                )
+                                return None
+                    try:
+                        concat_state = marker_handler.concatenate_states(layer_states)
+                        cache = marker_handler.reconstruct_cache(
+                            concat_state, layer_meta_state
+                        )
+                    except (ValueError, TypeError) as exc:
+                        logger.warning(
+                            f"Layer {layer_idx}: rejecting incompatible "
+                            f"{marker_class} block chain: {exc}"
+                        )
+                        return None
                     if cache is None:
                         logger.error(
                             f"Layer {layer_idx}: failed to reconstruct {marker_class}"
@@ -4784,6 +4866,15 @@ class BlockAwarePrefixCache(CacheManager):
                     and last_block_layer_data[0] == "__nstate__"
                 ):
                     marker_class = last_block_layer_data[1] or cache_type_name
+                    if (
+                        cache_type_name in _QSA_QUANTIZED_CACHE_TYPES
+                        and marker_class != cache_type_name
+                    ):
+                        logger.warning(
+                            f"Layer {layer_idx}: expected {cache_type_name}, "
+                            f"got legacy/mismatched marker {marker_class}"
+                        )
+                        return None
                     elements = last_block_layer_data[2]
                     marker_handler = CacheTypeRegistry.get_handler_by_class_name(
                         marker_class
@@ -4793,16 +4884,23 @@ class BlockAwarePrefixCache(CacheManager):
                         last_block_meta_states
                     ):
                         meta_state = last_block_meta_states[layer_idx]
-                    if marker_handler.is_variable_length_state():
-                        cache = marker_handler.reconstruct_cache(
-                            {"states": list(elements)},
-                            meta_state,
-                            token_count=valid_token_count,
+                    try:
+                        if marker_handler.is_variable_length_state():
+                            cache = marker_handler.reconstruct_cache(
+                                {"states": list(elements)},
+                                meta_state,
+                                token_count=valid_token_count,
+                            )
+                        else:
+                            cache = marker_handler.deserialize_state(
+                                tuple(elements), meta_state
+                            )
+                    except (ValueError, TypeError) as exc:
+                        logger.warning(
+                            f"Layer {layer_idx}: rejecting incompatible "
+                            f"{marker_class} state: {exc}"
                         )
-                    else:
-                        cache = marker_handler.deserialize_state(
-                            tuple(elements), meta_state
-                        )
+                        return None
                     if cache is None:
                         logger.error(
                             f"Layer {layer_idx}: failed to reconstruct {marker_class}"
@@ -5346,6 +5444,8 @@ class BlockAwarePrefixCache(CacheManager):
             "Affine8KVCache",
             "BatchAffine8KVCache",
             "MiniMaxM3KVCache",
+            "QSAKVCache",
+            "QSAQuantizedKVCache",
         }
         non_sliceable_types = {
             "ArraysCache",
@@ -5353,6 +5453,8 @@ class BlockAwarePrefixCache(CacheManager):
             "BatchRotatingKVCache",
             "CacheList",
             "MiniMaxM3BatchKVCache",
+            "BatchQSAKVCache",
+            "BatchQSAQuantizedKVCache",
         }
 
         expected_seq_len = None
