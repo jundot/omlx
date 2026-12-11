@@ -71,6 +71,7 @@ from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
+from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
@@ -156,6 +157,7 @@ OCR_MODEL_TYPES = {
     "unlimited-ocr",
     "dots_ocr",
     "glm_ocr",
+    "paddleocr_vl",
 }
 
 # OCR model types and their default markdown conversion prompts.
@@ -169,6 +171,7 @@ OCR_MODEL_PROMPTS: Dict[str, str] = {
     "unlimited-ocr": "document parsing.",
     "dots_ocr": "Convert this page to clean Markdown while preserving reading order.",
     "glm_ocr": "Text Recognition:",
+    "paddleocr_vl": "OCR:",
 }
 # Unlimited-OCR-2 (DASH decoder) defaults to this prompt for any page count.
 UNLIMITED_OCR_2_PROMPT = "Multi page parsing."
@@ -218,6 +221,10 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "max_tokens": 8192,
     },
     "dots_ocr": {
+        "temperature": 0.0,
+        "max_tokens": 8192,
+    },
+    "paddleocr_vl": {
         "temperature": 0.0,
         "max_tokens": 8192,
     },
@@ -4240,6 +4247,10 @@ class VLMBatchedEngine(BaseEngine):
         num_videos = len(videos) if videos else 0
 
         model_type = self.model_type or _read_config_model_type(self._model_name) or ""
+        literal_image_guard = self._inkling_literal_image_guard(messages, tools)
+        if literal_image_guard is not None:
+            messages = literal_image_guard.protect(messages)
+            tools = literal_image_guard.protect(tools)
         text_only_name = _TEXT_ONLY_MODEL_NAMES.get(model_type)
         if text_only_name and (num_images or num_audios or num_videos):
             raise InvalidRequestError(
@@ -4533,12 +4544,20 @@ class VLMBatchedEngine(BaseEngine):
         attention_mask = inputs.get("attention_mask")
 
         token_ids = input_ids[0].tolist() if input_ids.ndim > 1 else input_ids.tolist()
+        if literal_image_guard is not None:
+            token_ids = literal_image_guard.restore_ids(token_ids)
+            input_ids = mx.array([token_ids])
+            attention_mask = mx.ones_like(input_ids)
+            inputs["input_ids"] = input_ids
+            inputs["attention_mask"] = attention_mask
         image_cache_key_start = 0
         image_cache_key_ranges: list[Tuple[int, str]] = []
         if image_message_ranges:
             try:
                 image_starts = None
-                if (
+                if model_type == "deepseek_v41":
+                    image_starts = [start for start, _ in inputs["image_spans"]]
+                elif (
                     model_type in _GRID_VISION_MODELS
                     and inputs.get("image_grid_thw") is not None
                 ):
@@ -4548,11 +4567,11 @@ class VLMBatchedEngine(BaseEngine):
                         self._vlm_model.config.image_token_id,
                         self._processor.image_processor.merge_size,
                     )
-                    if (
-                        len(image_starts) != num_images
-                        or sum(count for _, count in image_message_ranges) != num_images
-                    ):
-                        raise ValueError("Image boundary count does not match images")
+                if image_starts is not None and (
+                    len(image_starts) != num_images
+                    or sum(count for _, count in image_message_ranges) != num_images
+                ):
+                    raise ValueError("Image boundary count does not match images")
                 prefix_template_kwargs = {
                     "tokenize": False,
                     "add_generation_prompt": False,
@@ -4609,6 +4628,10 @@ class VLMBatchedEngine(BaseEngine):
                             if prefix_ids.ndim > 1
                             else prefix_ids.tolist()
                         )
+                        if literal_image_guard is not None:
+                            prefix_tokens = literal_image_guard.restore_ids(
+                                prefix_tokens
+                            )
                         # Rendering a shorter conversation can retain reasoning
                         # that the full template removes. Only a matching token
                         # prefix is a valid position in the final model input.
@@ -5163,6 +5186,7 @@ class VLMBatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: forward per-request overrides to the engine, mirroring
@@ -5287,6 +5311,7 @@ class VLMBatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: pass per-request overrides
@@ -5529,6 +5554,10 @@ class VLMBatchedEngine(BaseEngine):
         if prepared is not None:
             num_tokens = len(prepared[1])
         else:
+            guard = self._inkling_literal_image_guard(text_messages, template_tools)
+            if guard is not None:
+                text_messages = guard.protect(text_messages)
+                template_tools = guard.protect(template_tools)
             prompt = self._apply_chat_template(
                 text_messages,
                 template_tools,
@@ -5542,7 +5571,10 @@ class VLMBatchedEngine(BaseEngine):
             # the real chat path surface the same error through the existing
             # handler chain.
             try:
-                num_tokens = len(self._tokenizer.encode(prompt))
+                encoded = self._tokenizer.encode(prompt)
+                if guard is not None:
+                    encoded = guard.restore_ids(encoded)
+                num_tokens = len(encoded)
             except Exception as e:
                 logger.warning(
                     "VLMBatchedEngine.preflight_chat: tokenizer.encode raised "
@@ -5810,6 +5842,20 @@ class VLMBatchedEngine(BaseEngine):
             )
         return media_messages, text_messages, images, audio, videos
 
+    def _inkling_literal_image_guard(self, messages, tools):
+        model_type = self.model_type or _read_config_model_type(self._model_name) or ""
+        if model_type not in INKLING2_MODEL_TYPES:
+            return None
+        image_token = self._processor.image_token
+        request_text = repr((messages, tools))
+        if image_token not in request_text:
+            return None
+        return Inkling2LiteralImageTokenGuard(
+            self._tokenizer,
+            image_token,
+            f"{request_text}\n{self._tokenizer.chat_template or ''}",
+        )
+
     def _process_chat_messages(
         self,
         messages: list[dict[str, Any]],
@@ -5940,6 +5986,11 @@ class VLMBatchedEngine(BaseEngine):
             raise InvalidRequestError(
                 "no_repeat_ngram_size is not supported with diffusion models.",
                 field="no_repeat_ngram_size",
+            )
+        if kwargs.get("logit_bias"):
+            raise InvalidRequestError(
+                "logit_bias is not supported with diffusion models.",
+                field="logit_bias",
             )
 
     def _diffusion_apply_chat_template(
@@ -6344,15 +6395,23 @@ class VLMBatchedEngine(BaseEngine):
         _, text_messages, _, _, _ = self._extract_request_media(messages)
 
         template_tools = convert_tools_for_template(tools) if tools else None
+        guard = self._inkling_literal_image_guard(text_messages, template_tools)
+        if guard is not None:
+            text_messages = guard.protect(text_messages)
+            template_tools = guard.protect(template_tools)
         prompt = self._apply_chat_template(
             text_messages,
             template_tools,
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
         )
-        return prompt, encode_prompt(
+        token_ids = encode_prompt(
             self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
         )
+        if guard is not None:
+            token_ids = guard.restore_ids(token_ids)
+            prompt = guard.restore_prompt(prompt)
+        return prompt, token_ids
 
     async def tokenize_chat(
         self,

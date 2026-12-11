@@ -404,8 +404,9 @@ def test_glm_loader_paths_match_offload_admission(tmp_path, layout):
     )
 
 
+@pytest.mark.parametrize("kind", ["qwen3_5_moe", "qwen4_moe"])
 @pytest.mark.parametrize("flat", [False, True])
-def test_qwen35_loader_paths_match_offload_admission(tmp_path, flat):
+def test_qwen35_loader_paths_match_offload_admission(tmp_path, kind, flat):
     import mlx.nn as nn
     from mlx.utils import tree_flatten
     from mlx_lm.models.qwen3_5_moe import Model, ModelArgs
@@ -437,12 +438,13 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, flat):
     expert_bytes = sum(v.nbytes for k, v in weights.items() if ".switch_mlp." in k)
     if flat:
         weights = {k.removeprefix("language_model."): v for k, v in weights.items()}
+    config["model_type"] = kind
     config["quantization"] = {"group_size": 32, "bits": 4}
     (tmp_path / "config.json").write_text(json.dumps(config))
     checkpoint = tmp_path / "model.safetensors"
     mx.save_safetensors(str(checkpoint), weights)
 
-    loaded, _ = load_model(tmp_path, lazy=True)
+    loaded = load_model(tmp_path, lazy=True)[0] if kind == "qwen3_5_moe" else model
     inputs = mx.array([[1, 2, 3]])
     expected = loaded(inputs)
     mx.eval(expected)
@@ -462,6 +464,8 @@ def test_qwen35_loader_paths_match_offload_admission(tmp_path, flat):
         next(k for k in weights if "layers.1.mlp.switch_mlp.gate_proj.weight" in k)
     )
     mx.save_safetensors(str(checkpoint), weights)
-    assert moe_offload_compatibility(tmp_path)[0] is False
+    ok, reason = moe_offload_compatibility(tmp_path)
+    assert ok is False
+    assert "switch_mlp.gate_proj.weight" in reason
     full = checkpoint.stat().st_size
     assert estimate_offload_admission_bytes(tmp_path, full, 0.25) == full

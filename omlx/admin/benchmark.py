@@ -27,6 +27,7 @@ from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
@@ -491,6 +492,10 @@ def _filter_uploaded_settings(
             filtered.pop("a8_prefill_min_tokens", None)
         if model_type == "deepseek_v41":
             filtered["deepseek_v41_ced_prefill_enabled"] = ced_prefill_on(
+                model_settings
+            )
+        if filtered.get("dflash_enabled"):
+            filtered["dflash_draft_quant_enabled"] = dflash_draft_quant_on(
                 model_settings
             )
 
@@ -1821,10 +1826,12 @@ def _sanitize_upload_error(resp: Any) -> str:
         or "just a moment" in body_head
         or "cf-chl" in body_head
     ):
+        ray = headers.get("cf-ray")
+        ray_note = f", Ray ID {ray}" if ray else ""
         return (
-            f"Upload blocked by Cloudflare (HTTP {status}). "
-            f"This is a server-side issue with omlx.ai — retry later or "
-            f"report it to the maintainer."
+            f"Cloudflare challenged this request to omlx.ai "
+            f"(HTTP {status}{ray_note}). The block applies to your network, "
+            f"so retrying will not help. Report it to the maintainer."
         )
 
     try:
@@ -2273,15 +2280,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
 
         chat = _ChatBenchmark.for_engine(engine, request.context_profile)
-        drafter = None
+        draft_path = None
         unattached = []
         if chat is None:
-            drafters = {
-                "dflash": getattr(engine, "dflash_drafter", None),
-                "vlm_mtp": getattr(engine, "vlm_mtp_drafter", None),
+            draft_paths = {
+                key: drafter.source_path
+                for key, drafter in (
+                    ("dflash", getattr(engine, "dflash_drafter", None)),
+                    ("vlm_mtp", getattr(engine, "vlm_mtp_drafter", None)),
+                )
+                if drafter is not None
             }
-            drafter = drafters["dflash"] or drafters["vlm_mtp"]
-            detached = {key for key, value in drafters.items() if value is None}
+            draft_path = draft_paths.get("dflash", draft_paths.get("vlm_mtp"))
+            detached = {"dflash", "vlm_mtp"} - draft_paths.keys()
             unattached = [flag for flag in run.feature_flags if flag["key"] in detached]
             run.feature_flags = [
                 flag for flag in run.feature_flags if flag["key"] not in detached
@@ -2470,8 +2481,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 "type": "features",
                 "features": run.feature_flags,
                 "drafter": (
-                    os.path.basename(drafter.source_path.rstrip("/"))
-                    if drafter is not None
+                    os.path.basename(draft_path.rstrip("/"))
+                    if draft_path is not None
                     else None
                 ),
                 "unattached": [flag["label"] for flag in unattached],

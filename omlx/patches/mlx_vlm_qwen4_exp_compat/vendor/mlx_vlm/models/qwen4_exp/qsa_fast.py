@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
+from omlx.patches import live_rows
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
@@ -657,7 +658,9 @@ def decode_block_selection_masks_rows(
     try:
         kernel = _DECODE_SELECT_KERNELS.get("mask_rows")
         if kernel is None:
-            kernel = mx.fast.metal_kernel(
+            kernel = live_rows.kernel(
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
                 name="omlx_qwen4_qsa_decode_select_mask_rows",
                 input_names=["head_scores", "divisor", "past_len"],
                 output_names=["masks"],
@@ -747,7 +750,9 @@ def decode_block_selection_scores_masks(
     try:
         kernel = _DECODE_SELECT_KERNELS.get("scores_mask_rows")
         if kernel is None:
-            kernel = mx.fast.metal_kernel(
+            kernel = live_rows.kernel(
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
                 name="omlx_qwen4_qsa_decode_score_select_masks",
                 input_names=["iq", "pk", "divisor", "past_len"],
                 output_names=["masks"],
@@ -1318,14 +1323,18 @@ def masked_decode_sdpa_rows(
             with _DECODE_SDPA_LOCK:
                 kernels = _DECODE_SDPA_ROWS_KERNELS
                 if kernels is None:
-                    pass_1 = mx.fast.metal_kernel(
+                    pass_1 = live_rows.kernel(
+                        row="int(threadgroup_position_in_grid.y) * RPB",
+                        rows=lambda launch: launch["output_shapes"][0][0],
                         name="omlx_qwen4_masked_decode_sdpa_rows_1",
                         input_names=["queries", "keys", "values", "masks", "scale"],
                         output_names=["partials", "sums", "maxs"],
                         source=_DECODE_SDPA_ROWS_PASS1_SOURCE,
                         ensure_row_contiguous=False,
                     )
-                    pass_2 = mx.fast.metal_kernel(
+                    pass_2 = live_rows.kernel(
+                        row="int(threadgroup_position_in_grid.y)",
+                        rows=live_rows.grid_rows(1),
                         name="omlx_qwen4_masked_decode_sdpa_rows_2",
                         input_names=["partials", "sums", "maxs", "gate"],
                         output_names=["out"],

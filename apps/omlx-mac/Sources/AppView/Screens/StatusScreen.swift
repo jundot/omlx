@@ -85,14 +85,9 @@ struct StatusScreen: View {
                                   comment: "Row label for system RAM")) {
                     SystemRamTrailing(metrics: vm.metrics)
                 }
-                Row(
-                    label: String(localized: "status.row.gpu_utilization",
+                Row(label: String(localized: "status.row.gpu_utilization",
                                   defaultValue: "GPU Utilization",
-                                  comment: "Row label for GPU utilization"),
-                    sublabel: String(localized: "status.row.gpu_utilization.sub",
-                                     defaultValue: "Approximate · active request load",
-                                     comment: "Sublabel for GPU utilization row")
-                ) {
+                                  comment: "Row label for GPU utilization")) {
                     Text(vm.gpuUtilizationText)
                         .font(.omlxMono(DesignTokens.FontSize.callout))
                 }

@@ -11,7 +11,7 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-from omlx_cuda_helper import families, oqh  # noqa: E402
+from omlx_cuda_helper import checkpoint, families, oqh  # noqa: E402
 from omlx_cuda_helper.families import qwen4_exp  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp import kernels  # noqa: E402
 from omlx_cuda_helper.families.qwen4_exp.attention import Attention  # noqa: E402
@@ -123,6 +123,26 @@ def test_plan_counts_only_what_a_stage_loads():
     assert not qwen4_exp.resident(
         "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight"
     )
+
+
+def test_plan_counts_the_trellis_linears_a_stage_unpacks(tmp_path):
+    layer = "language_model.model.layers.0"
+    arrays = {}
+    for prefix, lead in (
+        (f"{layer}.linear_attn.out_proj", ()),
+        (f"{layer}.mlp.switch_mlp.gate_up_proj", (4,)),
+        (f"{layer}.mlp.shared_expert.gate_up_proj", ()),
+    ):
+        arrays[f"{prefix}.tq_words"] = mx.zeros((*lead, 256, 32), mx.uint32)
+        arrays[f"{prefix}.tq_rscale"] = mx.zeros((*lead, 256), mx.float32)
+        arrays[f"{prefix}.tq_isign"] = mx.zeros((4, 4), mx.uint32)
+        arrays[f"{prefix}.tq_osign"] = mx.zeros((*lead, 2, 4), mx.uint32)
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), arrays)
+    (tmp_path / "config.json").write_text(json.dumps({"num_hidden_layers": 1}))
+    index = checkpoint.tensors(tmp_path)
+    growth = checkpoint.trellis_growth(index, f"{layer}.linear_attn.out_proj.tq_words")
+    files = checkpoint.memory_plan(tmp_path, qwen4_exp.resident)[1]
+    assert qwen4_exp.plan(tmp_path)[1] == [files[0] + growth]
 
 
 @pytest.mark.skipif(not kernels.available(), reason="CUDA kernels")

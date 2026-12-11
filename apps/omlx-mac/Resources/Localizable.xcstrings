@@ -905,6 +905,12 @@
       "comment" : "Web search settings validation",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geben Sie eine ganze Zahl zwischen 1 und 10 ein."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -929,6 +935,12 @@
       "comment" : "Web search settings validation",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geben Sie eine ganze Zahl größer als null ein."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -953,6 +965,12 @@
       "comment" : "Row label for the Claude Desktop aliases toggle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Desktop"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1137,6 +1155,12 @@
     },
     "models.updates.check" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nach Updates suchen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1159,6 +1183,12 @@
     },
     "models.updates.nothing" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keine Modelle für die Update-Prüfung."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1181,6 +1211,12 @@
     },
     "models.updates.result" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verfügbare Updates: %lld · Geprüft: %lld · Fehlgeschlagen: %lld"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1203,6 +1239,12 @@
     },
     "models.updates.available" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update verfügbar"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1225,6 +1267,12 @@
     },
     "models.updates.details" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Dateien · %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1247,6 +1295,12 @@
     },
     "models.updates.preview_label" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Update für %@ prüfen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1269,6 +1323,12 @@
     },
     "models.updates.check_failed" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Prüfung auf Modell-Updates ist fehlgeschlagen. Die vorherigen Ergebnisse sind der letzte bekannte Stand."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1291,6 +1351,12 @@
     },
     "models.updates.check_error" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Modell-Updates konnten nicht geprüft werden: %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1313,6 +1379,12 @@
     },
     "models.updates.start_error" : {
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Modell-Update konnte nicht gestartet werden: %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14883,6 +14955,12 @@
       "comment" : "Section header for the per-tool launcher grid",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anwendungen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14907,6 +14985,12 @@
       "comment" : "Subtitle for the Applications section",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modell und Launcher-Befehl für jedes Tool, das mit oMLX kommuniziert."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14931,6 +15015,12 @@
       "comment" : "Display name for the Claude Code integration",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Code"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14955,6 +15045,12 @@
       "comment" : "Hint under the tool grid while no tool is selected",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wählen Sie ein Tool aus, um seinen Launcher-Befehl zu sehen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -14979,6 +15075,12 @@
       "comment" : "Row label for the per-tool default model picker",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standardmodell"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15576,7 +15678,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "int8 holds about twice the context of bf16 in the same memory."
+            "value" : "int8 holds about twice the context of bf16 in the same memory. nvfp4 holds about 1.7 times int8's on Qwen4-35B-A3B alone, the KV that model was trained with; other Splash models stay on int8. Needs Splash 1.8.0 or later."
           }
         },
         "it" : {
@@ -15833,6 +15935,66 @@
         }
       }
     },
+    "integrations.splash.sparse_kv_memory" : {
+      "comment" : "Row label for the Splash sparse KV memory cache size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sparse-KV-Speicher"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sparse KV Memory"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Memoria KV sparsa"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "稀疏 KV 内存"
+          }
+        }
+      }
+    },
+    "integrations.splash.sparse_kv_memory.sub" : {
+      "comment" : "Sublabel for the Splash sparse KV memory cache size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arbeitsspeicher, den Qwen3.8-Flash-Next und Qwen4-35B-A3B für KV-Blöcke behalten, die sie von der SSD zurücklesen. Leer nutzt Splashs Minimum. Gilt ab Splash 1.4.0."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM that Qwen3.8-Flash-Next and Qwen4-35B-A3B keep for KV blocks they read back from the SSD. Empty uses Splash's minimum. Applies to Splash 1.4.0 and later."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "RAM che Qwen3.8-Flash-Next e Qwen4-35B-A3B riservano ai blocchi KV riletti dall'SSD. Vuoto usa il minimo di Splash. Vale da Splash 1.4.0."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Qwen3.8-Flash-Next 和 Qwen4-35B-A3B 为从 SSD 读回的 KV 块保留的内存。留空则使用 Splash 的最小值。适用于 Splash 1.4.0 及更高版本。"
+          }
+        }
+      }
+    },
     "integrations.splash.ssd_cache" : {
       "comment" : "Row label for the Splash SSD cache size",
       "extractionState" : "manual",
@@ -15919,6 +16081,66 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此大小按每个 Splash 模型分别计算，模型卸载后缓存仍会保留，因此总占用最多可达此大小乘以使用过的 Splash 模型数量。使用多个 Splash 模型时请设置一个大小。"
+          }
+        }
+      }
+    },
+    "integrations.splash.strict_thinking" : {
+      "comment" : "Row label for Splash strict thinking",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Denken abschließen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Finish Thinking"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Completa il ragionamento"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完成思考"
+          }
+        }
+      }
+    },
+    "integrations.splash.strict_thinking.sub" : {
+      "comment" : "Sublabel for Splash strict thinking",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verhindert, dass eine Antwort endet, während das Modell noch denkt. Benötigt Splash 1.7.8 oder neuer und gilt ab dem nächsten Laden des Modells."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop a reply from ending while the model is still thinking. Needs Splash 1.7.8 or later and applies the next time the model loads."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impedisce che una risposta termini mentre il modello sta ancora ragionando. Richiede Splash 1.7.8 o successivo e si applica al prossimo caricamento del modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "防止模型仍在思考时回复就结束。需要 Splash 1.7.8 或更高版本，并在下次加载模型时生效。"
           }
         }
       }
@@ -16245,6 +16467,12 @@
       "comment" : "Button that downloads the PyTorch runtime",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Herunterladen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16257,6 +16485,12 @@
       "comment" : "Row label for the Transformers engine switch",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transformers-Engine aktivieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16269,6 +16503,12 @@
       "comment" : "Sublabel for the Transformers engine switch before the runtime is downloaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Laden Sie zuerst die PyTorch-Laufzeit herunter."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16281,6 +16521,12 @@
       "comment" : "Sublabel for the Transformers engine switch",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch wird beim Serverstart geladen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16293,6 +16539,12 @@
       "comment" : "Row label for the downloadable newer transformers",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste Transformers-Version"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16305,6 +16557,12 @@
       "comment" : "Latest transformers row: the transformers version the app ships",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mitgeliefert %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16317,6 +16575,12 @@
       "comment" : "Latest transformers row while the downloaded packages are import-checked",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es wird geprüft, ob oMLX damit startet…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16329,6 +16593,12 @@
       "comment" : "Button that downloads the newest transformers from PyPI",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste Version herunterladen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16341,6 +16611,12 @@
       "comment" : "Latest transformers row: the downloaded transformers version",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ heruntergeladen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16353,6 +16629,12 @@
       "comment" : "Row label for the switch that puts the downloaded transformers in front of the bundled one",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste Transformers-Version verwenden"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16365,6 +16647,12 @@
       "comment" : "Tooltip on the disabled Remove button while the server uses the downloaded transformers",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird vom Server verwendet. Deaktivieren und den Server neu starten, um sie zu entfernen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16377,6 +16665,12 @@
       "comment" : "Sublabel for the latest transformers switch before a download",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Laden Sie zuerst eine neuere Version von Transformers herunter."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16389,6 +16683,12 @@
       "comment" : "Latest transformers row: dependencies downloaded with it",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mit %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16401,6 +16701,12 @@
       "comment" : "Latest transformers row: the newest transformers release on PyPI",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste Version auf PyPI: %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16413,6 +16719,12 @@
       "comment" : "Warning under the latest transformers switch",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimentell. Wird auch von MLX-Modellen verwendet. Neustart erforderlich."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16425,6 +16737,12 @@
       "comment" : "Button that deletes the PyTorch runtime",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16437,6 +16755,12 @@
       "comment" : "Tooltip on the disabled Remove button while the server uses the PyTorch runtime",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird vom Server verwendet. Die Engine deaktivieren und den Server neu starten, um sie zu entfernen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16449,6 +16773,12 @@
       "comment" : "Button that restarts the server to apply the Transformers engine switch",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server neu starten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16461,6 +16791,12 @@
       "comment" : "Warning after the Transformers engine switch or runtime changes",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Starten Sie den Server neu, um diese Änderung zu übernehmen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16473,6 +16809,12 @@
       "comment" : "Row label for the downloadable PyTorch runtime",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch-Laufzeit"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16485,6 +16827,12 @@
       "comment" : "PyTorch runtime download progress; placeholders are downloaded and total sizes",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ von %2$@ wird heruntergeladen…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16497,6 +16845,12 @@
       "comment" : "PyTorch runtime row when installed; placeholders are the version and disk size",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ installiert, %2$@ auf der Festplatte."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16509,6 +16863,12 @@
       "comment" : "PyTorch runtime row before download; placeholders are the version and download size",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ ist nicht in der App enthalten. Die Downloadgröße beträgt %2$@."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16521,6 +16881,12 @@
       "comment" : "PyTorch runtime row when the server already has PyTorch; placeholder is its version",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verwendet PyTorch %@ aus dieser Python-Umgebung."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -16533,6 +16899,12 @@
       "comment" : "Subtitle for the Transformers engine section",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimentell. Chat-Modelle (bei unterstützten Vision-Modellen mit Bildeingabe), Embedding-Modelle und Reranker mit Hugging Face Transformers auf PyTorch statt MLX im oMLX-Server ausführen. Die Engine wird pro Modell unter Modelleinstellungen → Erweiterte Einstellungen ausgewählt."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -22293,6 +22665,30 @@
         }
       }
     },
+    "performance.memory.single_model_mode" : {
+      "comment" : "Row label for single model mode toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep One Model Loaded"
+          }
+        }
+      }
+    },
+    "performance.memory.single_model_mode.sub" : {
+      "comment" : "Sublabel for single model mode toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded."
+          }
+        }
+      }
+    },
     "performance.scheduler.concurrent_priority" : {
       "comment" : "Row label for the concurrent request priority popup",
       "extractionState" : "manual",
@@ -25677,42 +26073,6 @@
         }
       }
     },
-    "quant.about.subtitle" : {
-      "comment" : "Subtitle of the collapsible About oQ Quantization card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Vergleich von Standard-oQ und oQe imatrix sowie Erklärung der erweiterten Quantisierung."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Compare standard oQ with oQe imatrix and how enhanced quantization works."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Confronta oQ standard con oQe imatrix e scopri come funziona la quantizzazione potenziata."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Сравните стандартный oQ с oQe imatrix и посмотрите, как работает улучшенное квантование."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "比较标准 oQ 与 oQe imatrix，以及增强量化的工作原理。"
-          }
-        }
-      }
-    },
     "quant.about.title" : {
       "comment" : "Section heading for the static About card on the Quantization screen",
       "extractionState" : "manual",
@@ -25749,1262 +26109,902 @@
         }
       }
     },
-    "quant.about.intro_title" : {
-      "comment" : "Large heading inside the expanded About oQ card",
+    "quant.about.subtitle" : {
+      "comment" : "Subtitle of the collapsible About oQ Quantization card",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ: Universelle dynamische Quantisierung von oMLX"
+            "value" : "oQ, oQe und oQh im Vergleich."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ: oMLX Universal Dynamic Quantization"
+            "value" : "oQ, oQe and oQh compared."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ: quantizzazione dinamica universale di oMLX"
+            "value" : "oQ, oQe e oQh a confronto."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ: универсальное динамическое квантование oMLX"
+            "value" : "Сравнение oQ, oQe и oQh."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ：oMLX 通用动态量化"
+            "value" : "oQ、oQe 与 oQh 对比。"
           }
         }
       }
     },
-    "quant.about.quote.exclusive" : {
-      "comment" : "Quoted line inside the About oQ card",
+    "quant.about.intro" : {
+      "comment" : "Opening line inside the expanded About oQ card",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quantisierung sollte nicht auf einen bestimmten Inferenzserver beschränkt sein."
+            "value" : "oQ macht ein Modell in voller Präzision kleiner. Es gibt drei Stufen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quantization should not be exclusive to any particular inference server."
+            "value" : "oQ makes a full-precision model smaller. It comes in three grades."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La quantizzazione non dovrebbe essere un'esclusiva di un particolare server di inferenza."
+            "value" : "oQ rende più piccolo un modello a precisione piena. Esiste in tre livelli."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Квантование не должно быть привязано к какому-либо одному серверу инференса."
+            "value" : "oQ уменьшает модель в полной точности. Есть три уровня."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "量化不应仅限于任何特定的推理服务器。"
+            "value" : "oQ 能把全精度模型变小。共有三个等级。"
           }
         }
       }
     },
-    "quant.about.quote.works_everywhere" : {
-      "comment" : "Quoted line inside the About oQ card",
+    "quant.about.table.header.grade" : {
+      "comment" : "Header cell in the oQ grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ erzeugt standardmäßige mlx-lm-Modelle, die überall funktionieren: in oMLX, mlx-lm, LM Studio und jeder App, die das MLX-safetensors-Format unterstützt."
+            "value" : "Stufe"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ produces standard mlx-lm models that work everywhere — oMLX, mlx-lm, LM Studio, and any app that supports MLX safetensors format."
+            "value" : "Grade"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ produce modelli mlx-lm standard che funzionano ovunque — oMLX, mlx-lm, LM Studio e qualsiasi app che supporti il formato safetensors di MLX."
+            "value" : "Livello"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ создаёт стандартные модели mlx-lm, которые работают везде — в oMLX, mlx-lm, LM Studio и любом приложении с поддержкой формата MLX safetensors."
+            "value" : "Уровень"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ 生成标准 mlx-lm 模型，可在任何地方运行 — oMLX、mlx-lm、LM Studio 以及任何支持 MLX safetensors 格式的应用。"
+            "value" : "等级"
           }
         }
       }
     },
-    "quant.about.quote.no_loader" : {
-      "comment" : "Quoted line inside the About oQ card",
+    "quant.about.table.header.format" : {
+      "comment" : "Header cell in the oQ grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Kein spezieller Loader erforderlich."
+            "value" : "Format"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No custom loader required."
+            "value" : "Format"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Nessun loader personalizzato richiesto."
+            "value" : "Formato"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Специальный загрузчик не требуется."
+            "value" : "Формат"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "无需自定义加载器。"
+            "value" : "格式"
           }
         }
       }
     },
-    "quant.about.mixed_precision.title" : {
-      "comment" : "Section heading in the expanded About oQ card",
+    "quant.about.table.header.runs_in" : {
+      "comment" : "Header cell in the oQ grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ und oQe: MLX-native gemischte Präzision"
+            "value" : "Läuft in"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ and oQe: MLX-native mixed precision"
+            "value" : "Runs in"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ e oQe: precisione mista nativa per MLX"
+            "value" : "Funziona in"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ и oQe: смешанная точность нативно для MLX"
+            "value" : "Где работает"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQ 和 oQe：MLX 原生混合精度"
-          }
-        }
-      }
-    },
-    "quant.about.mixed_precision.body" : {
-      "comment" : "Section body in the expanded About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Der Quantisierer liest Tensoren schrittweise aus safetensors, misst die Schichtempfindlichkeit und schreibt einen Checkpoint mit gemischter Präzision innerhalb eines Byte-Budgets. Standard-oQ konzentriert sich auf die Schichtempfindlichkeit und modellspezifische Schutzregeln. oQe behält denselben oQ-Plan bei und ergänzt imatrix-gewichtete affine Quantisierung."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "The quantizer streams tensors from safetensors, measures layer sensitivity, and writes a byte-budgeted mixed-precision checkpoint. Standard oQ focuses on layer-level sensitivity and model-aware protection rules. oQe keeps that same oQ plan and adds imatrix-weighted affine quantization."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Il quantizzatore legge i tensori in streaming da safetensors, misura la sensibilità dei layer e scrive un checkpoint a precisione mista entro un budget in byte. oQ standard si concentra sulla sensibilità a livello di layer e su regole di protezione specifiche per il modello. oQe mantiene lo stesso piano oQ e aggiunge la quantizzazione affine pesata con imatrix."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Квантователь потоково читает тензоры из safetensors, измеряет чувствительность слоёв и записывает чекпойнт смешанной точности в рамках заданного байтового бюджета. Стандартный oQ фокусируется на чувствительности отдельных слоёв и правилах защиты с учётом архитектуры модели. oQe сохраняет тот же план oQ и добавляет аффинное квантование, взвешенное через imatrix."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "量化器从 safetensors 流式传输张量，测量层敏感度，并写入字节预算的混合精度检查点。标准 oQ 关注层级敏感度和模型感知保护规则。oQe 保留相同的 oQ 计划，并添加 imatrix 加权的仿射量化。"
-          }
-        }
-      }
-    },
-    "quant.about.standard.heading" : {
-      "comment" : "Heading for the standard-oQ feature list in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Was Standard-oQ leistet"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "What standard oQ does"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cosa fa oQ standard"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Что делает стандартный oQ"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "标准 oQ 的作用"
-          }
-        }
-      }
-    },
-    "quant.about.standard.layer_sensitivity.title" : {
-      "comment" : "Standard-oQ feature title in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Schichtempfindlichkeit"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Layer sensitivity"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La sensibilità dei layer"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Чувствительность слоёв"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "层敏感度"
-          }
-        }
-      }
-    },
-    "quant.about.standard.layer_sensitivity.body" : {
-      "comment" : "Standard-oQ feature body in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "wird mit Kalibrierungs-Prompts gemessen, indem der Ausgabefehler quantisierter Schichten mit der Gleitkomma-Referenz verglichen wird."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "is measured with calibration prompts by comparing quantized-layer output error against the float baseline."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "viene misurata con prompt di calibrazione, confrontando l'errore di output dei layer quantizzati con il riferimento float."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "измеряется на калибровочных промптах: ошибка вывода квантованного слоя сравнивается с float-базой."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "通过校准提示测量，比较量化层输出误差与浮点基线。"
-          }
-        }
-      }
-    },
-    "quant.about.standard.mixed_precision.title" : {
-      "comment" : "Standard-oQ feature title in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Gemischte Präzision"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Mixed precision"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La precisione mista"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Смешанная точность"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "混合精度"
-          }
-        }
-      }
-    },
-    "quant.about.standard.mixed_precision.body" : {
-      "comment" : "Standard-oQ feature body in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "weist empfindlichen Schichten und geschützten Tensoren mehr Bits zu und hält gleichzeitig das angestrebte Budget an Bits pro Gewicht unter einer festen Obergrenze."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "allocates higher bits to sensitive layers and protected tensors while keeping the target bits-per-weight budget under a hard cap."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "assegna più bit ai layer sensibili e ai tensori protetti, mantenendo il budget di bit per peso entro un limite rigido."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "выделяет больше битов чувствительным слоям и защищённым тензорам, удерживая целевой бюджет битов на вес ниже жёсткого предела."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "为敏感层和保护张量分配更高的位宽，同时保持目标每位权重预算在硬上限之下。"
-          }
-        }
-      }
-    },
-    "quant.about.standard.architecture.title" : {
-      "comment" : "Standard-oQ feature title in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Architekturregeln"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Architecture rules"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Le regole di architettura"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Архитектурные правила"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "架构规则"
-          }
-        }
-      }
-    },
-    "quant.about.standard.architecture.body" : {
-      "comment" : "Standard-oQ feature body in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "MoE-Router in fp16 belassen, gemeinsame Experten und ausgabekritische Tensoren schützen, Bild-/Audio-Encoder unquantisiert lassen und SSM-Zustandstensoren erhalten."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "keep MoE routers in fp16, protect shared experts and output-critical tensors, leave vision/audio encoders unquantized, and preserve SSM state tensors."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "mantengono i router MoE in fp16, proteggono gli esperti condivisi e i tensori critici per l'output, lasciano non quantizzati gli encoder visione/audio e preservano i tensori di stato SSM."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "сохраняют MoE-роутеры в fp16, защищают общих экспертов и критичные для выхода тензоры, оставляют vision/audio-энкодеры неквантованными и сохраняют тензоры состояния SSM."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "保持 MoE 路由器为 fp16，保护共享专家和输出关键张量，保持视觉/音频编码器未量化，并保留 SSM 状态张量。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.heading" : {
-      "comment" : "Heading for the oQe addition section in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Was oQe ergänzt"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "What oQe adds"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cosa aggiunge oQe"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Что добавляет oQe"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe 添加的内容"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.intro" : {
-      "comment" : "oQe section body in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe verwendet denselben oQ-Empfindlichkeitsplaner und ergänzt einen Kalibrierungsschritt mit einer Wichtigkeitsmatrix. Diese Idee ist ausdrücklich von imatrix aus llama.cpp übernommen: Die Aktivierungsenergie repräsentativer Prompts wird erfasst und genutzt, damit bei den wichtigsten Eingabekanälen weniger Quantisierungsfehler entstehen."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe uses the same oQ sensitivity planner, then adds an importance-matrix calibration step. This is explicitly borrowed from the llama.cpp imatrix idea: collect activation energy from representative prompts, then use that information so quantization spends less error on the input channels that matter most."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe usa lo stesso pianificatore di sensibilità di oQ e aggiunge una fase di calibrazione con matrice di importanza. L'idea è ripresa esplicitamente da imatrix di llama.cpp: si raccoglie l'energia di attivazione da prompt rappresentativi e la si usa perché la quantizzazione concentri meno errore sui canali di input più importanti."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe использует тот же планировщик чувствительности oQ и добавляет этап калибровки матрицы важности. Идея прямо заимствована из imatrix в llama.cpp: собрать энергию активаций на репрезентативных промптах, а затем учитывать полученную матрицу, чтобы ошибка квантования меньше приходилась на самые важные входные каналы."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe 使用相同的 oQ 敏感度规划器，然后添加重要性矩阵校准步骤。这明确借鉴了 llama.cpp imatrix 的想法：从代表性提示中收集激活能量，然后使用该信息，使量化在最重要的输入通道上花费更少的误差。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.how.heading" : {
-      "comment" : "Heading for the imatrix steps in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "So funktioniert die imatrix in oQe"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "How oQe imatrix works"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Come funziona imatrix in oQe"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Как работает oQe imatrix"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe imatrix 的工作原理"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.step.collect.title" : {
-      "comment" : "oQe imatrix step title in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Aktivierungsenergie erfassen."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Collect activation energy."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Raccoglie l'energia di attivazione."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Собрать энергию активаций."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "收集激活能量。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.step.collect.body" : {
-      "comment" : "oQe imatrix step body in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe verarbeitet Kalibrierungsbeispiele mit dem Modell und erfasst für jeden quantisierten Linear-Eingabekanal den Mittelwert der quadrierten Eingabeaktivierung E[x^2]."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe runs calibration samples through the model and records average input activation squared, E[x^2], for each quantized Linear input channel."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe fa passare i campioni di calibrazione nel modello e registra la media del quadrato delle attivazioni di input, E[x^2], per ogni canale di input dei layer Linear quantizzati."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe пропускает калибровочные примеры через модель и для каждого входного канала квантуемого Linear записывает средний квадрат входной активации, E[x^2]."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe 通过模型运行校准样本，并记录每个量化 Linear 输入通道的平均输入激活平方 E[x^2]。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.step.experts.title" : {
-      "comment" : "oQe imatrix step title in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Experten getrennt erfassen."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Track experts separately."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traccia gli esperti separatamente."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Отслеживать экспертов отдельно."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "单独跟踪专家。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.step.experts.body" : {
-      "comment" : "oQe imatrix step body in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Für MoE-SwitchLinear-Schichten erfasst oQe anhand der vom Router ausgewählten Expertenindizes einen Wichtigkeitsvektor pro Experte. Dadurch werden inaktive oder selten aktive Experten im Abdeckungsbericht sichtbar."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "For MoE SwitchLinear layers, oQe records one importance vector per expert using the router-selected expert indices, so inactive or rarely active experts are visible in the coverage report."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Per i layer MoE SwitchLinear, oQe registra un vettore di importanza per ogni esperto usando gli indici degli esperti selezionati dal router, così gli esperti inattivi o raramente attivi sono visibili nel report di copertura."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Для слоёв MoE SwitchLinear oQe записывает отдельный вектор важности для каждого эксперта, используя выбранные роутером индексы экспертов. Поэтому неактивные или редко активные эксперты видны в отчёте о покрытии."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "对于 MoE SwitchLinear 层，oQe 使用路由器选择的专家索引为每个专家记录一个重要性向量，因此不活跃或很少活跃的专家在覆盖报告中可见。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.step.adapt.title" : {
-      "comment" : "oQe imatrix step title in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Anzahl der Beispiele anpassen."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Adapt sample count."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Adatta il numero di campioni."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Адаптировать число примеров."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "自适应样本数。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.step.adapt.body" : {
-      "comment" : "oQe imatrix step body in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Die Kalibrierung beginnt mit der angeforderten Anzahl an Beispielen und kann bis zum adaptiven Maximum fortgesetzt werden, wenn die MoE-Experten nicht ausreichend abgedeckt sind."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Calibration starts from the requested sample count and can continue up to the adaptive maximum when MoE expert coverage is not sufficient."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La calibrazione parte dal numero di campioni richiesto e può proseguire fino al massimo adattivo quando la copertura degli esperti MoE non è sufficiente."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Калибровка начинается с заданного числа примеров и может продолжаться до адаптивного максимума, если покрытие MoE-экспертов недостаточно."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "校准从请求的样本数开始，当 MoE 专家覆盖不足时，可以继续到自适应最大值。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.step.weight.title" : {
-      "comment" : "oQe imatrix step title in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Quantisierungsfehler gewichten."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Weight the quantization error."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pesa l'errore di quantizzazione."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Взвесить ошибку квантования."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "对量化误差加权。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.step.weight.body" : {
-      "comment" : "oQe imatrix step body in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bei der affinen Quantisierung wählt oQe Kandidaten für Skalierung und Bias aus, indem sum(importance * (weight - dequantized_weight)^2) minimiert wird, statt des einfachen ungewichteten MSE."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "During affine quantization, oQe chooses scale/bias candidates by minimizing sum(importance * (weight - dequantized_weight)^2), not plain unweighted MSE."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Durante la quantizzazione affine, oQe sceglie i candidati scale/bias minimizzando sum(importance * (weight - dequantized_weight)^2), anziché il semplice MSE non pesato."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Во время аффинного квантования oQe выбирает кандидаты масштаба/смещения, минимизируя sum(importance * (weight - dequantized_weight)^2), а не обычную невзвешенную MSE."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "在仿射量化期间，oQe 通过最小化 sum(importance * (weight - dequantized_weight)^2) 来选择 scale/bias 候选，而非普通的未加权 MSE。"
-          }
-        }
-      }
-    },
-    "quant.about.oqe.fallback" : {
-      "comment" : "Footnote under the imatrix steps in the About oQ card",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fehlt für einen Tensor ein passender imatrix-Eintrag, wird standardmäßig für diesen Tensor auf Standard-oQ zurückgegriffen. Strikte Abdeckung aktivieren, damit der Lauf stattdessen abbricht."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "If a tensor has no matching imatrix entry, the default behavior is to fall back to standard oQ for that tensor. Enable strict coverage to fail instead."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Se un tensore non ha una voce imatrix corrispondente, per impostazione predefinita viene usato oQ standard come fallback per quel tensore. Attiva la copertura rigorosa per generare invece un errore."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Если для тензора нет подходящей записи imatrix, по умолчанию для этого тензора используется стандартный oQ. Включите строгое покрытие, чтобы вместо этого завершать работу с ошибкой."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "如果张量没有匹配的 imatrix 条目，默认行为是对该张量回退到标准 oQ。启用严格覆盖以改为失败。"
-          }
-        }
-      }
-    },
-    "quant.about.table.header.path" : {
-      "comment" : "Header cell in the oQ/oQe comparison table",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pfad"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Path"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Metodo"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Вариант"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "路径"
-          }
-        }
-      }
-    },
-    "quant.about.table.header.bits" : {
-      "comment" : "Header cell in the oQ/oQe comparison table",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bit-Zuweisung"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bit allocation"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Allocazione dei bit"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Распределение битов"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "位宽分配"
-          }
-        }
-      }
-    },
-    "quant.about.table.header.affine" : {
-      "comment" : "Header cell in the oQ/oQe comparison table",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Affine Quantisierung"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Affine quantization"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Quantizzazione affine"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Аффинное квантование"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "仿射量化"
+            "value" : "可运行于"
           }
         }
       }
     },
     "quant.about.table.header.use" : {
-      "comment" : "Header cell in the oQ/oQe comparison table",
+      "comment" : "Header cell in the oQ grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Einsatzgebiet"
+            "value" : "Geeignet für"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Best use"
+            "value" : "Choose it for"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Uso ideale"
+            "value" : "Sceglilo per"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Лучше подходит для"
+            "value" : "Когда выбирать"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "最佳用途"
+            "value" : "适合"
           }
         }
       }
     },
-    "quant.about.table.oq.bits" : {
-      "comment" : "oQ row cell in the comparison table",
+    "quant.about.table.oq.format" : {
+      "comment" : "oQ row cell in the grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Gemischte Präzision nach Schichtempfindlichkeit"
+            "value" : "MLX affine"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Layer-sensitivity mixed precision"
+            "value" : "MLX affine"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Precisione mista basata sulla sensibilità dei layer"
+            "value" : "MLX affine"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Смешанная точность по чувствительности слоёв"
+            "value" : "MLX affine"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "层敏感度混合精度"
+            "value" : "MLX affine"
           }
         }
       }
     },
-    "quant.about.table.oq.affine" : {
-      "comment" : "oQ row cell in the comparison table",
+    "quant.about.table.oq.runs_in" : {
+      "comment" : "oQ row cell in the grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Standardmäßige affine Min-/Max-Quantisierung pro Gruppe"
+            "value" : "oMLX, mlx-lm, mlx-vlm, andere MLX-Apps"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Standard min/max affine per group"
+            "value" : "oMLX, mlx-lm, mlx-vlm, other MLX apps"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Affine min/max standard per gruppo"
+            "value" : "oMLX, mlx-lm, mlx-vlm, altre app MLX"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Стандартное аффинное min/max по группам"
+            "value" : "oMLX, mlx-lm, mlx-vlm, другие приложения MLX"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "每组标准最小/最大仿射"
+            "value" : "oMLX、mlx-lm、mlx-vlm 及其他 MLX 应用"
           }
         }
       }
     },
     "quant.about.table.oq.use" : {
-      "comment" : "oQ row cell in the comparison table",
+      "comment" : "oQ row cell in the grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Schnelle, deterministische Konvertierung mit hoher Ausgangsqualität"
+            "value" : "Schnelle Erstellung, breiteste Kompatibilität"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fast, deterministic conversion with strong baseline quality"
+            "value" : "Quick builds, widest compatibility"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Conversione rapida e deterministica con una solida qualità di base"
+            "value" : "Conversioni rapide, massima compatibilità"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Быстрое детерминированное преобразование с хорошим базовым качеством"
+            "value" : "Быстрое создание, максимальная совместимость"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "快速、确定性的转换，具有强基线质量"
+            "value" : "构建快，兼容性最广"
           }
         }
       }
     },
-    "quant.about.table.oqe.bits" : {
-      "comment" : "oQe row cell in the comparison table",
+    "quant.about.table.oqe.grade" : {
+      "comment" : "oQe row label in the grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Derselbe oQ-Plan"
+            "value" : "oQe (erweitert)"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Same oQ plan"
+            "value" : "oQe (enhanced)"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Stesso piano oQ"
+            "value" : "oQe (potenziato)"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Тот же план oQ"
+            "value" : "oQe (улучшенный)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "相同的 oQ 方案"
+            "value" : "oQe（增强）"
           }
         }
       }
     },
-    "quant.about.table.oqe.affine" : {
-      "comment" : "oQe row cell in the comparison table",
+    "quant.about.table.oqe.format" : {
+      "comment" : "oQe row cell in the grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "imatrix-gewichtete Begrenzung/Suche pro Gruppe"
+            "value" : "MLX affine, besseres Runden"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "imatrix-weighted clipping/search per group"
+            "value" : "MLX affine, better rounding"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Clipping/ricerca per gruppo pesati con imatrix"
+            "value" : "MLX affine, arrotondamento migliore"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Клиппинг/поиск по группам с весами imatrix"
+            "value" : "MLX affine, более точное округление"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "每组 imatrix 加权裁剪/搜索"
+            "value" : "MLX affine，舍入更精细"
+          }
+        }
+      }
+    },
+    "quant.about.table.oqe.runs_in" : {
+      "comment" : "oQe row cell in the grade comparison table",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wie oQ"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Same as oQ"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Come oQ"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Как у oQ"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同 oQ"
           }
         }
       }
     },
     "quant.about.table.oqe.use" : {
-      "comment" : "oQe row cell in the comparison table",
+      "comment" : "oQe row cell in the grade comparison table",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bessere Qualität bei wenigen Bits, besonders bei MoE und Schichten mit ungleich verteilten Aktivierungen"
+            "value" : "Bessere Qualität, weiterhin Standard-MLX"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Better low-bit retention, especially for MoE and activation-skewed layers"
+            "value" : "Better quality, still standard MLX"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Migliore tenuta a pochi bit, soprattutto per MoE e layer con attivazioni sbilanciate"
+            "value" : "Qualità migliore, sempre MLX standard"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Лучшее сохранение качества при малой битности, особенно для MoE и слоёв с неравномерными активациями"
+            "value" : "Выше качество, всё ещё стандартный MLX"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "更好的低位保留，特别是对于 MoE 和激活偏斜层"
+            "value" : "质量更好，仍是标准 MLX"
+          }
+        }
+      }
+    },
+    "quant.about.table.oqh.grade" : {
+      "comment" : "oQh row label in the grade comparison table",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh (hohe Präzision)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh (high precision)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh (alta precisione)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh (высокая точность)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh（高精度）"
+          }
+        }
+      }
+    },
+    "quant.about.table.oqh.format" : {
+      "comment" : "oQh row cell in the grade comparison table",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh-Trellis-Codes"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis codes"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Codici trellis oQh"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trellis-коды oQh"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis 编码"
+          }
+        }
+      }
+    },
+    "quant.about.table.oqh.runs_in" : {
+      "comment" : "oQh row cell in the grade comparison table",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur oMLX"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oMLX only"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo oMLX"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Только oMLX"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅 oMLX"
+          }
+        }
+      }
+    },
+    "quant.about.table.oqh.use" : {
+      "comment" : "oQh row cell in the grade comparison table",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beste Qualität pro Größe bei wenigen Bits"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Best quality per size at low bits"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Migliore qualità per dimensione con pochi bit"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Лучшее качество на размер при малом числе бит"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "低比特下同等大小质量最佳"
+          }
+        }
+      }
+    },
+    "quant.about.point.standard" : {
+      "comment" : "Key point under the grade table in the About oQ card",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ und oQe sind Standard-MLX-Modelle. Jede MLX-App kann sie laden."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ and oQe are standard MLX models. Any MLX app can load them."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ e oQe sono modelli MLX standard. Qualsiasi app MLX può caricarli."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ и oQe — стандартные модели MLX. Их загрузит любое приложение MLX."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ 和 oQe 是标准 MLX 模型。任何 MLX 应用都能加载。"
+          }
+        }
+      }
+    },
+    "quant.about.point.accuracy" : {
+      "comment" : "Key point under the grade table in the About oQ card",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh ist bei gleicher Größe genauer als oQe, vor allem bei 2 bis 3,5 Bit."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh is more accurate than oQe at the same size, most of all at 2 to 3.5 bits."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh è più preciso di oQe a parità di dimensione, soprattutto tra 2 e 3,5 bit."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При том же размере oQh точнее oQe, особенно от 2 до 3,5 бит."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "相同大小下 oQh 比 oQe 更精确，2 到 3.5 比特时尤其明显。"
+          }
+        }
+      }
+    },
+    "quant.about.point.oqh_only" : {
+      "comment" : "Key point under the grade table in the About oQ card",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur oMLX kann oQh ausführen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Only oMLX can run oQh."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo oMLX può eseguire oQh."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Запустить oQh может только oMLX."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只有 oMLX 能运行 oQh。"
+          }
+        }
+      }
+    },
+    "quant.about.how.heading" : {
+      "comment" : "Heading for the how-it-works list in the About oQ card",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "So funktioniert es"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "How it works"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Come funziona"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Как это работает"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "工作原理"
+          }
+        }
+      }
+    },
+    "quant.about.how.oq" : {
+      "comment" : "How oQ works, one line in the About oQ card",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ misst jede Schicht und gibt den Schichten, die es brauchen, mehr Bits."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ measures each layer and gives more bits to the layers that need them."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ misura ogni layer e dà più bit ai layer che ne hanno bisogno."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ измеряет каждый слой и даёт больше бит тем слоям, которым это нужно."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQ 会测量每一层，并给需要的层分配更多比特。"
+          }
+        }
+      }
+    },
+    "quant.about.how.oqe" : {
+      "comment" : "How oQe works, one line in the About oQ card",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe rundet sorgfältiger. Eine imatrix zeigt, welche Eingaben am wichtigsten sind."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe rounds more carefully. An imatrix tells it which inputs matter most."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe arrotonda con più cura. Una imatrix gli indica quali input contano di più."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe округляет аккуратнее. Imatrix подсказывает, какие входы важнее всего."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe 的舍入更精细。imatrix 会指出哪些输入最重要。"
+          }
+        }
+      }
+    },
+    "quant.about.how.oqh" : {
+      "comment" : "How oQh works, one line in the About oQ card",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh speichert Gewichte als Trellis-Codes. Die eigene Metal-Engine von oMLX kodiert und dekodiert sie."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh stores weights as trellis codes. oMLX's own Metal engine encodes and decodes them."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh salva i pesi come codici trellis. Il motore Metal di oMLX li codifica e li decodifica."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh хранит веса как trellis-коды. Их кодирует и декодирует собственный Metal-движок oMLX."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh 把权重存成 trellis 编码。由 oMLX 自己的 Metal 引擎负责编码与解码。"
+          }
+        }
+      }
+    },
+    "quant.about.guide_link" : {
+      "comment" : "Link to the full oQ guide on GitHub",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vollständige Anleitung lesen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Read the full guide"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leggi la guida completa"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Читать полное руководство"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "阅读完整指南"
           }
         }
       }
@@ -27257,6 +27257,78 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Engram 表保持 FP8，不量化为 4 位（占用更多磁盘空间）"
+          }
+        }
+      }
+    },
+    "quant.advanced.preserve_ngram_qwen4.label" : {
+      "comment" : "Toggle row label: keep the Qwen4 n-gram PLE table at full precision",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Originale PLE-Tabelle beibehalten"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep original PLE table"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantieni la tabella PLE originale"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранить исходную таблицу PLE"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保留原始 PLE 表"
+          }
+        }
+      }
+    },
+    "quant.advanced.preserve_ngram_qwen4.sub" : {
+      "comment" : "Toggle row sublabel: effect of keeping the Qwen4 PLE table",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PLE-Tabelle in Originalgenauigkeit statt quantisiert behalten (mehr Speicherplatz auf dem Datenträger)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep the n-gram PLE table at its original precision instead of quantizing it (larger on disk)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantiene la tabella PLE nella precisione originale invece di quantizzarla (più spazio su disco)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Оставить таблицу PLE в исходной точности без квантизации (больше места на диске)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PLE 表保持原始精度，不进行量化（占用更多磁盘空间）"
           }
         }
       }
@@ -27549,150 +27621,6 @@
         }
       }
     },
-    "quant.enhanced.enable.label" : {
-      "comment" : "Toggle label that enables enhanced oQe quantization",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "oQe aktivieren"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Enable oQe"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Attiva oQe"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Включить oQe"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "启用 oQe"
-          }
-        }
-      }
-    },
-    "quant.enhanced.enable.sub" : {
-      "comment" : "Toggle sublabel explaining what enabling oQe does",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Wichtigkeit der Aktivierungen erfassen und damit den Fehler der affinen Quantisierung verringern."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Collect activation importance and use it to reduce affine quantization error."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Raccoglie l'importanza delle attivazioni e la usa per ridurre l'errore della quantizzazione affine."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Собирать важность активаций и использовать её, чтобы снизить ошибку аффинного квантования."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "收集激活重要性并用于减少仿射量化误差。"
-          }
-        }
-      }
-    },
-    "quant.enhanced.hadamard.label" : {
-      "comment" : "Toggle label that builds the oQh variant of an oQe model",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Rotierte Codes (oQh)"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Rotated codes (oQh)"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Codici ruotati (oQh)"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Повёрнутые коды (oQh)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "旋转编码 (oQh)"
-          }
-        }
-      }
-    },
-    "quant.enhanced.hadamard.sub" : {
-      "comment" : "Toggle sublabel explaining the oQh variant",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Gleiche Größe wie oQe bei geringerem Fehler: Die Gewichte liegen in einer Hadamard-rotierten Basis mit einer Skala pro Zeile. Zum Ausführen werden die oQh-Kernel benötigt."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Same size as oQe with lower error: weights are stored in a Hadamard-rotated basis with one scale per row. Needs the oQh kernels to run."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Stessa dimensione di oQe con errore minore: i pesi sono salvati in una base ruotata di Hadamard con una scala per riga. Per l'esecuzione servono i kernel oQh."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Тот же размер, что у oQe, при меньшей ошибке: веса хранятся в базисе с поворотом Адамара и одним масштабом на строку. Для запуска нужны ядра oQh."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "与 oQe 大小相同但误差更低：权重以 Hadamard 旋转基存储，每行一个缩放系数。运行需要 oQh 内核。"
-          }
-        }
-      }
-    },
     "quant.enhanced.reuse.label" : {
       "comment" : "Toggle label for reusing a compatible oQe imatrix cache",
       "extractionState" : "manual",
@@ -27844,31 +27772,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Die affine Quantisierung mithilfe einer imatrix-Kalibrierung nach der Wichtigkeit der Aktivierungen gewichten."
+            "value" : "Wird von oQe und oQh verwendet."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Use imatrix calibration to weight affine quantization by activation importance."
+            "value" : "Used by oQe and oQh."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Usa la calibrazione imatrix per pesare la quantizzazione affine in base all'importanza delle attivazioni."
+            "value" : "Usata da oQe e oQh."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Использовать калибровку imatrix, чтобы взвешивать аффинное квантование по важности активаций."
+            "value" : "Используется в oQe и oQh."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "使用 imatrix 校准，按激活重要性加权仿射量化。"
+            "value" : "oQe 和 oQh 会用到。"
           }
         }
       }
@@ -27880,31 +27808,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Erweiterte Quantisierung (oQe)"
+            "value" : "Imatrix-Kalibrierung"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Enhanced quantization (oQe)"
+            "value" : "Imatrix calibration"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quantizzazione potenziata (oQe)"
+            "value" : "Calibrazione imatrix"
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Улучшенное квантование (oQe)"
+            "value" : "Калибровка imatrix"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "增强量化（oQe）"
+            "value" : "imatrix 校准"
           }
         }
       }
@@ -28681,6 +28609,330 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "更低位 = 更小、更快、准确度更低"
+          }
+        }
+      }
+    },
+    "quant.source.row.precision.label" : {
+      "comment" : "Row label for the oQ, oQe or oQh precision picker",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Präzision"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Precision"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Precisione"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Точность"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "精度"
+          }
+        }
+      }
+    },
+    "quant.precision.oqe" : {
+      "comment" : "Precision picker option for oQe",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe (erweitert)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe (enhanced)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe (potenziato)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe (улучшенный)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQe（增强）"
+          }
+        }
+      }
+    },
+    "quant.precision.oqh" : {
+      "comment" : "Precision picker option for oQh",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh (hohe Präzision)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh (high precision)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh (alta precisione)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh (высокая точность)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh（高精度）"
+          }
+        }
+      }
+    },
+    "quant.precision.oq.sub" : {
+      "comment" : "Precision row sublabel when oQ is picked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard-MLX-Modell."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard MLX model."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello MLX standard."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Стандартная модель MLX."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准 MLX 模型。"
+          }
+        }
+      }
+    },
+    "quant.precision.oqe.sub" : {
+      "comment" : "Precision row sublabel when oQe is picked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard-MLX-Modell mit besserem Runden. Empfohlen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard MLX model, better rounding. Recommended."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello MLX standard con arrotondamento migliore. Consigliato."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Стандартная модель MLX с более точным округлением. Рекомендуется."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准 MLX 模型，舍入更精细。推荐。"
+          }
+        }
+      }
+    },
+    "quant.precision.oqh.sub" : {
+      "comment" : "Precision row sublabel when oQh is picked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Am genauesten bei wenigen Bits. Läuft nur in oMLX."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Most accurate at low bits. Runs only in oMLX."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il più preciso con pochi bit. Funziona solo in oMLX."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Самый точный при малом числе бит. Работает только в oMLX."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "低比特时最精确。仅在 oMLX 中运行。"
+          }
+        }
+      }
+    },
+    "quant.source.row.search_helpers.label" : {
+      "comment" : "Row label for the checkboxes that pick paired CUDA helpers for the oQh trellis search",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf CUDA-Helfern suchen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search on CUDA helpers"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ricerca sugli helper CUDA"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Поиск на CUDA-помощниках"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 CUDA 辅助设备上搜索"
+          }
+        }
+      }
+    },
+    "quant.source.row.search_helpers.sub" : {
+      "comment" : "Row sublabel explaining what searching on CUDA helpers does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teilt die oQh-Trellis-Suche mit gekoppelten NVIDIA-Helfern. Das Ergebnis bleibt gleich, es ist nur früher fertig."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shares the oQh trellis search with paired NVIDIA helpers. The result is the same; it only finishes sooner."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Divide la ricerca trellis di oQh con gli helper NVIDIA abbinati. Il risultato è lo stesso; finisce solo prima."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Делит trellis-поиск oQh с сопряжёнными NVIDIA-помощниками. Результат тот же, просто готов быстрее."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "与已配对的 NVIDIA 辅助设备分担 oQh 的 trellis 搜索。结果相同，只是更快完成。"
+          }
+        }
+      }
+    },
+    "quant.source.row.search_helpers.gpus" : {
+      "comment" : "GPU count next to a CUDA helper name. Placeholder is the number of GPUs",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPUs: %lld"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPUs: %lld"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU: %lld"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU: %lld"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU：%lld"
           }
         }
       }
@@ -35908,6 +36160,30 @@
         }
       }
     },
+    "server.row.save_logs" : {
+      "comment" : "Row label for the switch that saves server logs to disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save logs to disk"
+          }
+        }
+      }
+    },
+    "server.row.save_logs.sub" : {
+      "comment" : "Sublabel explaining the switch that saves server logs to disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off: no log files are written, and server output is discarded. Existing logs are kept. Takes effect after a server restart."
+          }
+        }
+      }
+    },
     "server.row.usage_history" : {
       "comment" : "Row label for the switch that records local hourly usage history",
       "extractionState" : "manual",
@@ -36464,6 +36740,12 @@
       "comment" : "Layer count option that splits by measured speed",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36488,6 +36770,12 @@
       "comment" : "Warning when the helper Mac runs on battery",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ läuft im Akkubetrieb. Prefill zieht den Akku schnell leer."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36512,6 +36800,12 @@
       "comment" : "Button that copies model files to a nearly full helper Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trotzdem kopieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36536,6 +36830,12 @@
       "comment" : "Button that copies model files to the helper Mac before the model is loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dateien jetzt kopieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36560,6 +36860,12 @@
       "comment" : "Button that deletes older model copies on the helper Mac, then copies model files",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Löschen und kopieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36584,6 +36890,12 @@
       "comment" : "Picker suffix with how many layers fit on the helper Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Schichten passen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36608,6 +36920,12 @@
       "comment" : "Row label for choosing the Mac that helps prefill",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prefill-Beschleuniger"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36632,6 +36950,12 @@
       "comment" : "Row label for the number of layers the helper Mac runs",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schichten auf dem Helfer"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36656,6 +36980,12 @@
       "comment" : "Sublabel for the Prefill Accelerator layer count",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch teilt die Arbeit nach der gemessenen Geschwindigkeit beider Macs auf."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36680,6 +37010,12 @@
       "comment" : "Added to the INT8 prefill sublabel when only the Prefill Accelerator Mac can run it",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Mac hat keine INT8-Tensoreinheiten, daher verwenden nur die Schichten auf dem Prefill-Beschleuniger-Mac INT8-Aktivierungen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36704,6 +37040,12 @@
       "comment" : "Warning when the chosen helper Mac already helps another model",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ hilft %@ bei %@. Wird er hier eingesetzt, endet diese Hilfe."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36728,6 +37070,12 @@
       "comment" : "Hint when no Mac can be paired for the Prefill Accelerator",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Im Web-Dashboard auf beiden Macs unter Einstellungen > Erweitert die verteilte Inferenz aktivieren, oMLX neu starten und dann im Cluster-Tab einen Mac koppeln."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36752,6 +37100,12 @@
       "comment" : "Picker suffix for a paired Mac without room for one layer",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zu wenig Arbeitsspeicher"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36776,6 +37130,12 @@
       "comment" : "Picker option that turns the Prefill Accelerator off",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36800,6 +37160,12 @@
       "comment" : "Picker suffix for a paired Mac that does not answer",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "offline"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36824,6 +37190,12 @@
       "comment" : "Button opening the web dashboard's Cluster tab",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cluster-Tab öffnen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36848,6 +37220,12 @@
       "comment" : "Button that retries starting the helper",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneut versuchen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36872,6 +37250,12 @@
       "comment" : "Button that restarts a stopped helper",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneut starten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36896,6 +37280,12 @@
       "comment" : "Prefill Accelerator status while connecting",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbinden mit %@…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36920,6 +37310,12 @@
       "comment" : "Prefill Accelerator status while copying files",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelldateien werden auf %@ kopiert: %@ von %@"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36944,6 +37340,12 @@
       "comment" : "Prefill Accelerator copy time left, in minutes",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch ca. %lld Min."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36968,6 +37370,12 @@
       "comment" : "Prefill Accelerator copy time left, in seconds",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch ca. %lld Sek."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36992,6 +37400,12 @@
       "comment" : "Prefill Accelerator status when the helper Mac lacks model files before the model is loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ benötigt %@ an Modelldateien für %lld Schichten. Diese werden kopiert, wenn dieses Modell geladen wird, oder jetzt kopieren."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37016,6 +37430,12 @@
       "comment" : "Prefill Accelerator status after copying files before the model is loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelldateien für %lld Schichten sind auf %@ bereit. Der Prefill-Beschleuniger startet, wenn dieses Modell geladen wird."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37040,6 +37460,12 @@
       "comment" : "Prefill Accelerator status suffix with the last prompt timing",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letzter Prompt: %lld Token in %@ s"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37064,6 +37490,12 @@
       "comment" : "Prefill Accelerator status asking to copy model files to a nearly full helper Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ hat wenig Speicherplatz. Beim Kopieren von %@ an Modelldateien bleiben nur %@ frei."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37088,6 +37520,12 @@
       "comment" : "Prefill Accelerator status asking to delete older model copies on the helper Mac before copying",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ benötigt %@ an Modelldateien. Um 50 GB frei zu halten, löscht der Kopiervorgang zuerst diese älteren Modellkopien: %@. %@ bleibt frei."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37112,6 +37550,12 @@
       "comment" : "Prefill Accelerator status while the helper is unreachable",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ ist nicht erreichbar (%@). Erneuter Versuch läuft."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37136,6 +37580,12 @@
       "comment" : "Prefill Accelerator status suffix after a prompt went past the helper's GPU memory and ran on this Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein GPU-Arbeitsspeicher mehr für einen Prompt"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37160,6 +37610,12 @@
       "comment" : "Prefill Accelerator status when the helper is ready",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bereit auf %@ mit %lld Schichten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37184,6 +37640,12 @@
       "comment" : "Prefill Accelerator status while the helper loads layers",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lädt %lld Schichten auf %@…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37208,6 +37670,12 @@
       "comment" : "Prefill Accelerator status after Stop",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gestoppt."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37232,6 +37700,12 @@
       "comment" : "Prefill Accelerator status while the model is not loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Startet, wenn dieses Modell geladen wird."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37256,6 +37730,12 @@
       "comment" : "Button that stops the helper",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stoppen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37280,6 +37760,12 @@
       "comment" : "Sublabel for the Prefill Accelerator picker",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein anderer Mac übernimmt die ersten Schichten langer Prompts, damit Prefill früher fertig ist. Die Dekodierung bleibt auf diesem Mac."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37304,6 +37790,12 @@
       "comment" : "Picker suffix for a paired helper that needs an update",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "benötigt ein Update"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -37320,6 +37812,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "需要更新"
+          }
+        }
+      }
+    },
+    "settings.acceleration.prefill_helper.waits_for_search" : {
+      "comment" : "Warning when the chosen helper runs an oQh search for another Mac and helps once it ends",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ führt eine oQh-Suche für %@ aus. Sobald sie endet, hilft es hier."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ is running an oQh search for %@. It starts helping here when that ends."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ sta eseguendo una ricerca oQh per %@. Inizierà ad aiutare qui quando sarà finita."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ выполняет поиск oQh для %@. Когда он закончится, начнёт помогать здесь."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 正在为 %@ 执行 oQh 搜索。搜索结束后会开始在此协助。"
           }
         }
       }
@@ -38378,6 +38906,12 @@
       "comment" : "Sublabel for the engine toggle when the Transformers engine is picked or is the only engine",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimentell. Dieses Modell mit Hugging Face Transformers auf PyTorch statt MLX ausführen. Zuerst die Engine unter Einstellungen → Integrationen aktivieren."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -40504,294 +41038,6 @@
         }
       }
     },
-    "settings.dflash.quant.group.default" : {
-      "comment" : "DFlash draft quantization group size — use server default",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Standard"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "default"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "predefinito"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "по умолчанию"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "默认"
-          }
-        }
-      }
-    },
-    "settings.dflash.quant.weight.2" : {
-      "comment" : "DFlash draft quantization weight bits option",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2-Bit"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "2-bit"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2-bit"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2-бит"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "2 位"
-          }
-        }
-      }
-    },
-    "settings.dflash.quant.weight.4" : {
-      "comment" : "DFlash draft quantization weight bits option",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "4-Bit"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "4-bit"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "4-bit"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "4-бит"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "4 位"
-          }
-        }
-      }
-    },
-    "settings.dflash.quant.weight.8" : {
-      "comment" : "DFlash draft quantization weight bits option",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "8-Bit"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "8-bit"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "8-bit"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "8-бит"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "8 位"
-          }
-        }
-      }
-    },
-    "settings.dflash.verify_mode.adaptive" : {
-      "comment" : "DFlash verify mode: shrinks block size when acceptance drops",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "adaptiv"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "adaptive"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "adaptive"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "адаптивный"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "自适应"
-          }
-        }
-      }
-    },
-    "settings.dflash.verify_mode.default" : {
-      "comment" : "DFlash verify mode option meaning the server default is used",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Standard (adaptiv)"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "default (adaptive)"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "predefinito (adaptive)"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "по умолчанию (адаптивный)"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "默认（自适应）"
-          }
-        }
-      }
-    },
-    "settings.dflash.verify_mode.dflash" : {
-      "comment" : "DFlash verify mode: standard dflash verifier",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "dflash"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "dflash"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "dflash"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "dflash"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "dflash"
-          }
-        }
-      }
-    },
-    "settings.dflash.verify_mode.off" : {
-      "comment" : "DFlash verify mode: always verify the whole block",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "aus"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "off"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "off"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "выкл."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "关闭"
-          }
-        }
-      }
-    },
     "settings.draft_model.placeholder" : {
       "comment" : "Initial placeholder option in the SpecPrefill/DFlash draft-model picker",
       "extractionState" : "manual",
@@ -40828,146 +41074,38 @@
         }
       }
     },
-    "settings.experimental.dflash.draft_quant_group.label" : {
-      "comment" : "Row label for the DFlash draft quantization group size picker",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Gruppengröße"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Group Size"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dimensione gruppo"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Размер группы"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "分组大小"
-          }
-        }
-      }
-    },
-    "settings.experimental.dflash.draft_quant_weight.label" : {
-      "comment" : "Row label for the DFlash draft quantization weight bits picker",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bits pro Gewicht"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Weight Bits"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bit dei pesi"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Биты весов"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "权重位宽"
-          }
-        }
-      }
-    },
-    "settings.experimental.dflash.draft_quant.label" : {
-      "comment" : "Row label for the DFlash draft-quantization picker",
+    "settings.experimental.dflash.quantized_draft.label" : {
+      "comment" : "Row label for the DFlash quantized draft model switch",
       "extractionState" : "manual",
       "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Draft-Quantisierung"
-          }
-        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Draft Quantization"
+            "value" : "Use a Quantized Draft Model for Faster Decoding"
           }
         },
-        "it" : {
+        "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quantizzazione del draft"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Квантование draft-модели"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "草稿量化"
+            "value" : "빠른 디코딩을 위한 quantized draft model 사용"
           }
         }
       }
     },
-    "settings.experimental.dflash.draft_quant.sub" : {
-      "comment" : "Sublabel for the DFlash draft quantization toggle",
-      "extractionState" : "extracted_with_value",
+    "settings.experimental.dflash.quantized_draft.sub" : {
+      "comment" : "Sublabel for the DFlash quantized draft model switch",
+      "extractionState" : "manual",
       "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Quantisierung des Draft-Modells aktivieren (Bits pro Gewicht und Gruppengröße)."
-          }
-        },
         "en" : {
           "stringUnit" : {
-            "state" : "new",
-            "value" : "Enable quantization for the draft model (weight bits & group size)."
+            "state" : "translated",
+            "value" : "Loads the draft model as 4-bit. The draft also uses less memory."
           }
         },
-        "it" : {
+        "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Attiva la quantizzazione del modello draft (bit dei pesi e dimensione del gruppo)."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Включить квантование draft-модели (биты весов и размер группы)."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "为草稿模型启用量化（权重位宽和分组大小）。"
+            "value" : "드래프트 모델을 4-bit로 불러옵니다. 드래프트 메모리도 줄어듭니다."
           }
         }
       }
@@ -41076,150 +41214,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "块扩散推测性解码。"
-          }
-        }
-      }
-    },
-    "settings.experimental.dflash.verify_mode.label" : {
-      "comment" : "Row label for the DFlash verifier algorithm picker",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Prüfmodus"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Verify Mode"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Modalità di verifica"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Режим верификатора"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "验证模式"
-          }
-        }
-      }
-    },
-    "settings.experimental.dflash.verify_mode.sub" : {
-      "comment" : "Sublabel for the DFlash verify mode picker",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Algorithmus des Verifizierers. „adaptiv“ wählt anhand gemessener Kosten und Annahmequote, wie viele Entwürfe pro Zyklus geprüft werden. „dflash“ und „aus“ prüfen den gesamten Block."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Verifier algorithm. \"adaptive\" picks how many drafts to verify each cycle from measured cost and acceptance; \"dflash\" and \"off\" verify the whole block."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Algoritmo di verifica. \"adaptive\" sceglie quante bozze verificare a ogni ciclo in base a costo e accettazione misurati; \"dflash\" e \"off\" verificano l'intero blocco."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Алгоритм верификатора. \"adaptive\" выбирает, сколько черновых токенов проверять за цикл, по измеренной стоимости и доле принятых; \"dflash\" и \"off\" проверяют весь блок."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "验证器算法。“自适应”根据实测开销和接受率选择每轮验证的草稿数；“dflash”和“关闭”验证整个块。"
-          }
-        }
-      }
-    },
-    "settings.experimental.dflash.window_size.label" : {
-      "comment" : "Row label for the DFlash draft sliding-attention window size field",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Draft-Fenstergröße"
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Draft Window Size"
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Dimensione finestra draft"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Размер draft-окна"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "草稿窗口大小"
-          }
-        }
-      }
-    },
-    "settings.experimental.dflash.window_size.sub" : {
-      "comment" : "Sublabel for the DFlash draft window size field",
-      "extractionState" : "extracted_with_value",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Fenster für die Sliding-Attention des Draft-Modells. Leer = dflash-Standard (2048)."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "new",
-            "value" : "Draft model sliding-attention window. Empty = dflash default (2048)."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Finestra di attenzione scorrevole del modello draft. Vuoto = valore predefinito di dflash (2048)."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sliding-attention-окно draft-модели. Пусто = значение DFlash по умолчанию (2048)."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "草稿模型滑动注意力窗口。空 = dflash 默认（2048）。"
           }
         }
       }
@@ -46421,6 +46415,12 @@
       "comment" : "Button that stops lending this Mac to another Mac's prefill",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stoppen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -46445,6 +46445,12 @@
       "comment" : "Banner shown while this Mac runs another Mac's prefill helper",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Mac hilft %@ beim Prompt-Prefill: %lld Schichten von %@. Es endet, wenn %@ das Modell entlädt."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -46534,41 +46540,23 @@
             "state" : "translated",
             "value" : "GPU 使用率"
           }
-        }
-      }
-    },
-    "status.row.gpu_utilization.sub" : {
-      "comment" : "Sublabel for GPU utilization row",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
+        },
+        "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ungefähr · Last aktiver Anfragen"
+            "value" : "GPU使用率"
           }
         },
-        "en" : {
+        "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approximate · active request load"
+            "value" : "GPU 사용률"
           }
         },
-        "it" : {
+        "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approssimativo · carico delle richieste attive"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Приблизительно · нагрузка активных запросов"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "近似值 · 活跃请求负载"
+            "value" : "GPU 使用率"
           }
         }
       }
@@ -55315,6 +55303,12 @@
       "comment" : "Section header for choosing which oMLX server Ask AI uses",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55339,6 +55333,12 @@
       "comment" : "Row label for choosing the oMLX server Ask AI uses",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Antworten über"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55363,6 +55363,12 @@
       "comment" : "Sublabel for the Ask AI server choice",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server auf diesem Mac oder ein anderer oMLX-Server im Netzwerk, zum Beispiel ein Mac Studio."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55387,6 +55393,12 @@
       "comment" : "Segment: Ask AI uses the oMLX server on this Mac",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Mac"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55411,6 +55423,12 @@
       "comment" : "Segment: Ask AI uses an oMLX server on the network",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anderer Server"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55435,6 +55453,12 @@
       "comment" : "Row label for the other oMLX server's address",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adresse"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55459,6 +55483,12 @@
       "comment" : "Sublabel for the other oMLX server's address",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein Host, host:port oder eine https://-Adresse. Der Standardport ist 8000."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55483,6 +55513,12 @@
       "comment" : "Row label for the other oMLX server's API key",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55507,6 +55543,12 @@
       "comment" : "Sublabel for the other oMLX server's API key",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird im Schlüsselbund gespeichert, nicht in den Einstellungen von Ask AI."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55531,6 +55573,12 @@
       "comment" : "Tooltip on the eye button when the other server's API key is visible",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel ausblenden"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55555,6 +55603,12 @@
       "comment" : "Tooltip on the eye button when the other server's API key is masked",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "API-Schlüssel anzeigen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55579,6 +55633,12 @@
       "comment" : "Row label for the button that checks the other oMLX server",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbindung"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55603,6 +55663,12 @@
       "comment" : "Button that checks the other oMLX server's address and API key",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbindung testen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55627,6 +55693,12 @@
       "comment" : "Shown while Ask AI checks the other oMLX server",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird geprüft…"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55651,6 +55723,12 @@
       "comment" : "Shown when the other oMLX server answered; the argument is the number of chat models",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbunden. Verfügbare Chat-Modelle: %lld"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55675,6 +55753,12 @@
       "comment" : "Shown when the other oMLX server's address is empty or not valid",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gültige Adresse eingeben, zum Beispiel studio.local:8000."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55699,6 +55783,12 @@
       "comment" : "Shown when the other oMLX server asks for an API key and none is set",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server benötigt einen API-Schlüssel."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55723,6 +55813,12 @@
       "comment" : "Shown when the other oMLX server rejects the API key",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Server hat diesen API-Schlüssel nicht akzeptiert."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55747,6 +55843,12 @@
       "comment" : "Shown when the other oMLX server does not answer; the arguments are its host and port",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@:%lld ist nicht erreichbar."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55771,6 +55873,12 @@
       "comment" : "Warning when Ask AI is set to another server over plain http",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Diese Adresse verwendet http, deshalb werden der API-Schlüssel und Ihre Fragen im Netzwerk nicht verschlüsselt. Verwenden Sie ein Netzwerk, dem Sie vertrauen, oder eine https-Adresse."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55795,6 +55903,12 @@
       "comment" : "Hint when Ask AI uses another server and its model list could not be loaded",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der andere Server ist nicht erreichbar. Adresse und API-Schlüssel prüfen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55819,6 +55933,12 @@
       "comment" : "Hint when Ask AI uses another server and no valid address is entered yet",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adresse des anderen Servers eingeben, um aus seinen Modellen zu wählen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55843,6 +55963,12 @@
       "comment" : "Shown when Ask AI is set to use another server but its address is empty or not valid",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adresse des anderen Servers in den Einstellungen von Ask AI eingeben."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -61717,6 +61843,12 @@
       "comment" : "Sublabel explaining the Claude Desktop tier-alias toggle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "claude-opus / claude-sonnet / claude-haiku als Aliase der Stufenmodelle bereitstellen"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -61734,6 +61866,12 @@
     "common.ok" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OK"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -61752,6 +61890,12 @@
       "comment" : "Tooltip for the copy button on a shell command block",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Befehl kopieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",

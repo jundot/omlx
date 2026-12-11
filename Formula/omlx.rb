@@ -1,8 +1,8 @@
 class Omlx < Formula
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/jundot/omlx"
-  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.5.tar.gz"
-  sha256 "be5479376125065bfd290cfed398ede1ff00ed37a52f57cdb869fc21f1232002"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"
+  sha256 "29cdb943e36971bf6db9680c9b4ce5fe6d83325dcf5bc946644c641e131f30a6"
   license "Apache-2.0"
 
   head "https://github.com/jundot/omlx.git", branch: "main"
@@ -47,6 +47,8 @@ class Omlx < Formula
   end
 
   def install
+    confirm_install_without_custom_kernel if build.without?("custom-kernel") && !any_version_installed?
+
     # Create venv with pip so dependency resolution works properly
     system "python3.11", "-m", "venv", libexec
 
@@ -157,6 +159,41 @@ class Omlx < Formula
                                  "import site; print(site.getsitepackages()[0])").chomp
     patch_xgrammar(python, site) if build.with?("grammar")
     fix_custom_kernel_rpaths(python, site) if build.with?("custom-kernel")
+  end
+
+  def caveats
+    return if build.with?("custom-kernel")
+
+    <<~EOS
+      oMLX is installed without the native custom kernels.
+      GLM-5.2, MiniMax M3, Bonsai, Qwen3.5/3.6/4 and other models run on much slower
+      generic paths and use more memory. To build the kernels (needs full Xcode with
+      the Metal toolchain):
+        brew reinstall jundot/omlx/omlx --with-custom-kernel
+    EOS
+  end
+
+  def confirm_install_without_custom_kernel
+    opoo <<~EOS
+      Installing oMLX without the native custom kernels is not recommended.
+      GLM-5.2, MiniMax M3, Bonsai, Qwen3.5/3.6/4 and other models fall back to much
+      slower generic paths and use more memory (GLM-5.2 prefill is about 30x slower).
+      Install with the kernels instead (needs full Xcode with the Metal toolchain):
+        brew install jundot/omlx/omlx --with-custom-kernel
+    EOS
+    print "Install without the custom kernels and accept the slower speed? [y/N] (cancels in 30s) "
+    $stdout.flush
+    # Homebrew: builds run on a pseudo-terminal with no EOF, so an untimed read hangs unattended installs.
+    answer = $stdin.gets if $stdin.wait_readable(30)
+    puts if answer.nil?
+    return if %w[y yes].include?(answer.to_s.strip.downcase)
+
+    odie <<~EOS
+      Installation cancelled. Install with the custom kernels:
+        brew install jundot/omlx/omlx --with-custom-kernel
+      To install without them from a script, answer the prompt on stdin:
+        echo y | brew install jundot/omlx/omlx
+    EOS
   end
 
   # Patch the macOS arm64 xgrammar wheel so its native binding loads.

@@ -59,6 +59,25 @@ def n_routed_experts(config: dict) -> int:
     return int(text_config(config).get("n_routed_experts") or 0)
 
 
+def held_gram_bytes(config: dict, skip) -> int:
+    """Bytes of routed-expert Grams oQh keeps between loop passes.
+
+    A looped layer is encoded after its last pass, so until then each core
+    layer holds float32 ``[experts, in, in]`` Grams for w13 and w2.
+    """
+    text = text_config(config)
+    loop = text.get("loop_config")
+    if not loop:
+        return 0
+    widths = {"w13": int(text["hidden_size"]), "w2": int(text["intermediate_size"])}
+    return sum(
+        n_routed_experts(config) * width * width * 4
+        for layer in range(int(loop["core_start"]), int(loop["core_end"]))
+        for proj, width in widths.items()
+        if f"model.layers.{layer}.mlp.experts.{proj}" not in skip
+    )
+
+
 def is_attention_projection(config: dict, path: str) -> bool:
     """A projection of the attention layers: under 1% of the weights."""
     return is_inkling2(config) and _ATTENTION_RE.search(path) is not None
