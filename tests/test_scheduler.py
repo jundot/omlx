@@ -8244,6 +8244,25 @@ class _ThinkingStopSequenceTokenizer(_StopSequenceTokenizer):
 class TestStopStringOutputBuffer:
     """Regression coverage for partially emitted multi-token stops (#2386)."""
 
+    def test_out_of_range_detokenizer_token_does_not_crash_batch(self, mock_model):
+        scheduler = self._setup(mock_model)
+
+        class _BoundedDetokenizer(_StopSequenceDetokenizer):
+            def add_token(self, token):
+                if token >= 100000:
+                    raise IndexError("list index out of range")
+                super().add_token(token)
+
+        scheduler._request_detokenizers["stop-output"] = _BoundedDetokenizer(
+            scheduler.tokenizer
+        )
+
+        out1, _ = scheduler._process_batch_responses([self._response(103400)])
+        assert len(out1) == 1
+        assert out1[0].new_text == ""
+        out2, _ = scheduler._process_batch_responses([self._response(88)])
+        assert out2[0].new_text == "x"
+
     @staticmethod
     def _response(token, finish_reason=None, match_sequence=None):
         return SimpleNamespace(

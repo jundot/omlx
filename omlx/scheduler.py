@@ -14816,8 +14816,12 @@ class Scheduler:
                 # Decode the new token using streaming detokenizer for proper UTF-8 handling
                 detokenizer = self._get_detokenizer(request_id)
                 if detokenizer is not None:
-                    detokenizer.add_token(response.token)
-                    new_text = detokenizer.last_segment
+                    try:
+                        detokenizer.add_token(response.token)
+                        new_text = detokenizer.last_segment
+                    except IndexError:
+                        # mlx-lm: SPMStreamingDetokenizer.add_token has no bounds check
+                        new_text = ""
                 else:
                     # Fallback to single-token decode
                     new_text = self.tokenizer.decode([response.token])
