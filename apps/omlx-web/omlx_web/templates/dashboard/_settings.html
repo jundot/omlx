@@ -186,7 +186,7 @@
                                     <div>
                                         <label class="text-sm text-neutral-700">{{ t('settings.auth.skip_verification') }}</label>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.auth.skip_verification_hint') }}</p>
-                                        <p class="text-xs text-red-500 mt-0.5"
+                                        <p class="text-xs text-red-600 mt-0.5"
                                            x-show="!isLoopbackBindHost(globalSettings.server.host)" x-cloak>{{ t('settings.auth.skip_verification_warning') }}</p>
                                     </div>
                                     <button type="button"
@@ -253,7 +253,7 @@
                                                 <svg class="w-4 h-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>
                                             </button>
                                         </div>
-                                        <div x-show="subKeyError" class="text-xs text-red-500 mb-2" x-text="subKeyError"></div>
+                                        <div x-show="subKeyError" class="text-xs text-red-600 mb-2" x-text="subKeyError"></div>
                                         <button type="button" @click="createSubKey()"
                                                 class="px-4 py-1.5 text-xs font-medium text-white bg-neutral-900 rounded-full hover:bg-neutral-800 transition-colors">
                                             {{ t('settings.auth.sub_keys_create') }}
@@ -1476,7 +1476,7 @@
                                                    x-text="globalSettings.external_engines.splash.reason"></p>
                                             </div>
                                         </template>
-                                        <p x-show="splashPath.error" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="splashPath.error"></p>
+                                        <p x-show="splashPath.error" x-cloak class="text-xs text-red-600 mt-1 break-words" x-text="splashPath.error"></p>
                                     </div>
                                     <template x-if="globalSettings.external_engines.splash.available && !splashPath.editing">
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1617,7 +1617,7 @@
                                               class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
                                     </button>
                                 </div>
-                                <p x-show="splashOptionsError" x-cloak class="px-4 sm:px-6 py-3 text-xs text-red-500 break-words" x-text="splashOptionsError"></p>
+                                <p x-show="splashOptionsError" x-cloak class="px-4 sm:px-6 py-3 text-xs text-red-600 break-words" x-text="splashOptionsError"></p>
                                 <div x-show="globalSettings.external_engines.splash.models.length" x-cloak class="px-4 sm:px-6 py-4">
                                     <label class="text-sm text-neutral-700">{{ t('settings.integrations.splash.running') }}</label>
                                     <template x-for="m in globalSettings.external_engines.splash.models" :key="m.id">
@@ -1647,7 +1647,7 @@
                                             <div x-show="transformersStatus.runtime.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
                                                 <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * transformersStatus.runtime.downloaded_bytes / transformersStatus.runtime.download_bytes) + '%'"></div>
                                             </div>
-                                            <p x-show="transformersStatus.runtime.state === 'error'" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="transformersStatus.runtime.error"></p>
+                                            <p x-show="transformersStatus.runtime.state === 'error'" x-cloak class="text-xs text-red-600 mt-1 break-words" x-text="transformersStatus.runtime.error"></p>
                                             <p x-show="transformersStatus.runtime.state === 'installed' && transformersStatus.runtime.active" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.remove_in_use') }}</p>
                                         </div>
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1691,8 +1691,8 @@
                                             <div x-show="latestTransformers.state === 'installing'" x-cloak class="mt-2 h-1.5 w-full sm:w-64 rounded-full bg-neutral-200 overflow-hidden">
                                                 <div class="h-full bg-neutral-900 transition-all" :style="'width: ' + Math.round(100 * latestTransformers.downloaded_bytes / latestTransformers.download_bytes) + '%'"></div>
                                             </div>
-                                            <p x-show="latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.error || latestTransformersPypi?.error"></p>
-                                            <p x-show="latestTransformers.failure" x-cloak class="text-xs text-red-500 mt-1 break-words" x-text="latestTransformers.failure"></p>
+                                            <p x-show="latestTransformers.state !== 'installing' && (latestTransformers.error || latestTransformersPypi?.error)" x-cloak class="text-xs text-red-600 mt-1 break-words" x-text="latestTransformers.error || latestTransformersPypi?.error"></p>
+                                            <p x-show="latestTransformers.failure" x-cloak class="text-xs text-red-600 mt-1 break-words" x-text="latestTransformers.failure"></p>
                                             <p x-show="latestTransformers.state === 'installed' && latestTransformers.version === latestTransformers.active_version" x-cloak class="text-xs text-neutral-400 mt-0.5">{{ t('settings.integrations.transformers.latest_in_use') }}</p>
                                         </div>
                                         <div class="flex items-center gap-2 flex-shrink-0">
@@ -1733,7 +1733,7 @@
                                                 :disabled="restartServer.status === 'restarting' || restartServer.status === 'waiting'"
                                                 class="px-4 py-2 text-sm font-medium border border-amber-300 text-amber-800 rounded-full hover:bg-amber-100 transition-colors disabled:opacity-50 shrink-0">{{ t('settings.server.restart_button') }}</button>
                                     </div>
-                                    <p x-show="transformersError" x-cloak class="px-4 sm:px-6 py-3 text-xs text-red-500 break-words" x-text="transformersError"></p>
+                                    <p x-show="transformersError" x-cloak class="px-4 sm:px-6 py-3 text-xs text-red-600 break-words" x-text="transformersError"></p>
                                 </div>
                             </div>
                         </div>
@@ -1978,7 +1978,7 @@
                                     <div class="min-w-0">
                                         <label class="text-sm text-neutral-700">{{ t('settings.integrations.websearch.test_label') }}</label>
                                         <p x-show="webSearchTest.message"
-                                           :class="webSearchTest.ok ? 'text-emerald-600' : 'text-red-500'"
+                                           :class="webSearchTest.ok ? 'text-emerald-600' : 'text-red-600'"
                                            class="text-xs mt-0.5 break-words"
                                            x-text="webSearchTest.message"></p>
                                     </div>
