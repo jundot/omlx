@@ -1888,6 +1888,54 @@ def test_chat_completion_returns_token_logprobs(
 
 
 @pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
+        ("/v1/completions", {"prompt": "Hi"}),
+    ],
+)
+def test_logit_bias_forwarded_and_validated(
+    monkeypatch, prepared_chat_engine, path, payload
+):
+    engine = prepared_chat_engine
+    engine._model = SimpleNamespace(config=SimpleNamespace(vocab_size=100))
+    engine.preflight_chat = engine.preflight_completion = AsyncMock()
+    engine.chat = engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        ok = client.post(
+            path,
+            json={"model": "test-model", **payload, "logit_bias": {"5": 2.5, "9": -100}},
+        )
+        assert ok.status_code == 200, ok.text
+        call = engine.chat if "chat" in path else engine.generate
+        assert call.call_args.kwargs["logit_bias"] == {5: 2.5, 9: -100.0}
+
+        for bad_bias in [{"-1": 1.0}, {"5": 100.5}, {"100": 1.0}]:
+            bad = client.post(
+                path,
+                json={"model": "test-model", **payload, "logit_bias": bad_bias},
+            )
+            assert bad.status_code == 400, (bad_bias, bad.status_code, bad.text)
+            assert bad.json()["error"]["param"] == "logit_bias"
+
+
+@pytest.mark.parametrize(
     "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions"]
 )
 def test_specprefill_values_follow_the_requested_model(

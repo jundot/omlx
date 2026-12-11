@@ -88,8 +88,9 @@ import numpy as np
 
 from ..custom_kernels.oqh import fast as oqh_fast
 from ..oqh.modules import OqhAffineSwitchLinear
+from . import live_rows
 from .module_cache import cached_per_module
-from .moe_verify_gather import _GROUP_SIZES, _gate_up_pair_kernel, qmv_fast_layout
+from .moe_verify_gather import _GROUP_SIZES, _gate_up_pair_live_kernel, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
 from .qwen35_moe_router import (
     TOPK_HEADER,
@@ -773,7 +774,9 @@ def _down_kernel(routed: _Format, shared: _Format | None):
 def _down_window_rows_kernel(routed: _Format):
     """The non-folded down/combine launch for every row of a verify window."""
     tail = _DOWN_TAIL.replace("SHARED_VALUE", "shared[h]").replace("GATE_VALUE", "gate[0]")
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=f"omlx_qwen35_moe_down_combine_window_rows_{_name(routed)}",
         input_names=["shared", "gate", "x", "w", "scales", "biases", "rhs", "scores"],
         output_names=["y"],
@@ -791,7 +794,9 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
         + _format_header("st", shared)
         + _format_header("gt", gate)
     )
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=(
             f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
             f"_shared_{_name(shared)}_gate_{_name(gate)}"
@@ -813,7 +818,9 @@ def _down_window_kernel(routed: _Format, shared: _Format):
     tail = _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
         "GATE_VALUE", "x[TOPK * K + KS]"
     )
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}",
         input_names=["x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"],
         output_names=["y"],
@@ -1112,7 +1119,7 @@ def _build_oqh_plan(block, switch_mlp) -> _Plan | None:
         down_threadgroup=(32, top_k, 1),
         oqh=_OqhExperts(
             gate=gate,
-            kernel=_gate_up_pair_kernel(gate.bits, gate.group_size),
+            kernel=_gate_up_pair_live_kernel(gate.bits, gate.group_size),
             operands=operands(gate) + operands(up),
             signs=down.signs,
             block=down.block,

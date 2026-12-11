@@ -573,6 +573,7 @@ class _TorchRunner:
                 ("thinking_budget", params.thinking_budget is not None),
                 ("xtc_probability", params.xtc_probability > 0),
                 ("no_repeat_ngram_size", params.no_repeat_ngram_size > 0),
+                ("logit_bias", bool(params.logit_bias)),
                 ("logits_observer", params.logits_observer is not None),
             )
             if used

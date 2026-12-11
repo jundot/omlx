@@ -1078,6 +1078,68 @@ def test_fused_selector_maps_selected_rows_back_to_token_ids():
     assert all(token in ids.tolist() for token in tokens.reshape(-1).tolist())
 
 
+def test_fused_selection_reports_each_position_confidence():
+    vocab, hidden, length = 600, 32, BLOCK - 1
+    selector = _Selector(vocab, 64, hidden)
+    selector.update(nn.utils.tree_map(lambda p: p * 0, selector.parameters()))
+    states = mx.zeros((1, length, hidden))
+    anchors = mx.array([3], dtype=mx.int32)
+    flat = mx.zeros((1, length, vocab))
+    peaked = mx.zeros((1, length, vocab))
+    peaked[..., 7] = 40.0
+    sampler = SimpleNamespace(temp=1.0, top_p=1.0, top_k=0, min_p=0.0)
+
+    for samplers in ([None], [sampler]):
+        ((_, unsure),) = selection.select_fused(
+            selector, states, flat, anchors, samplers
+        )
+        ((tokens, sure),) = selection.select_fused(
+            selector, states, peaked, anchors, samplers
+        )
+        assert unsure.conf.shape == (length,)
+        assert np.allclose(np.array(unsure.conf), 1 / 16, atol=1e-3)
+        assert np.allclose(np.array(sure.conf), 1.0, atol=1e-3)
+        assert tokens.reshape(-1).tolist() == [7] * length
+        assert selection.q_arrays(sure)[-1] is sure.conf
+
+
+def test_wide_block_is_drafted_only_with_the_default_block_size():
+    model = SimpleNamespace(
+        config=SimpleNamespace(block_size=8, is_causal=True),
+        candidate_selector=SimpleNamespace(top_k=16),
+    )
+    assert dd.reports_confidence(model)
+    model.candidate_selector.top_k = 4
+    assert not dd.reports_confidence(model)
+    model.candidate_selector.top_k = 16
+    model.markov_head = object()
+    assert not dd.reports_confidence(model)
+
+    drafter = _tiny_drafter()
+    gen_batch = SimpleNamespace(
+        samplers=[None], fallback_sampler=None, prompt_cache=[]
+    )
+    assert drafter.fixed_block == drafter.block_size == BLOCK
+    assert drafter.depth_sizer(gen_batch, drafter.depth) is None
+
+    wide = dd.DFlashDrafter(
+        drafter.model, block_size=BLOCK - 2, sized_block=BLOCK, source_path="tiny"
+    )
+    assert (wide.fixed_block, wide.block_size, wide.depth) == (
+        BLOCK - 2,
+        BLOCK,
+        BLOCK - 1,
+    )
+    sizer = wide.depth_sizer(gen_batch, wide.depth)
+    assert (sizer.max_depth, sizer.base_depth) == (BLOCK - 1, BLOCK - 3)
+    assert wide.depth_sizer(gen_batch, wide.depth).stats is sizer.stats
+    state = SimpleNamespace(depth=wide.depth, controller=SimpleNamespace(cur=2))
+    assert wide._proposal_count(state) == 2
+    state.depth_sizer = sizer
+    sizer.sizes_next = True
+    assert wide._proposal_count(state) == wide.depth
+
+
 def test_conv_kernel_matches_grouped_dynamic_convolve():
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import (
         GroupedDynamicCausalConv,
@@ -1097,6 +1159,56 @@ def test_conv_kernel_matches_grouped_dynamic_convolve():
     assert mx.array_equal(
         kernels.conv_finish(conv, y, packed), conv.finish(y, dynamic)
     ).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("ring, block", [(2055, 8), (384, 5), (128, 2)])
+def test_block_attention_kernel_matches_the_stock_op(ring, block):
+    mx.random.seed(ring + block)
+    heads, kv_heads, dim = 16, 2, 128
+
+    def draw(*shape):
+        return mx.random.normal(shape).astype(mx.bfloat16)
+
+    queries = draw(1, heads, block, dim)
+    ring_keys, ring_values = draw(1, kv_heads, ring, dim), draw(1, kv_heads, ring, dim)
+    block_keys, block_values = draw(1, kv_heads, block, dim), draw(1, kv_heads, block, dim)
+    slots = mx.arange(ring)
+    history = mx.broadcast_to(((slots >= 9) & (slots < ring - 13))[None], (block, ring))
+    steps = mx.arange(block)
+    mask = mx.concatenate([history, steps[None, :] <= steps[:, None]], axis=1)[None, None]
+    assert kernels.block_attention_eligible(queries, mask)
+    got = kernels.block_attention(
+        queries, ring_keys, ring_values, block_keys, block_values, mask[0, 0], dim**-0.5
+    )
+    want = mx.fast.scaled_dot_product_attention(
+        queries,
+        mx.concatenate([ring_keys, block_keys], axis=2),
+        mx.concatenate([ring_values, block_values], axis=2),
+        scale=dim**-0.5,
+        mask=mask,
+    )
+    error = mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item()
+    assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item()
+
+
+def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
+    monkeypatch.setattr(kernels, "_FASTER", {})
+    calls = []
+
+    def build(name, array):
+        def run():
+            calls.append(name)
+            return array
+
+        return run
+
+    one = mx.ones((4,))
+    first = kernels.faster_on_this_gpu("key", build("candidate", one), build("stock", one))
+    timed = len(calls)
+    assert timed > 0 and isinstance(first, bool)
+    assert kernels.faster_on_this_gpu("key", build("candidate", one), build("stock", one)) is first
+    assert len(calls) == timed
 
 
 def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():

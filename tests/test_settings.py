@@ -1171,14 +1171,15 @@ class TestLoggingSettings:
         """Test conversion to dictionary."""
         settings = LoggingSettings(log_dir="/logs", retention_days=30)
         result = settings.to_dict()
-        assert result == {"log_dir": "/logs", "retention_days": 30}
+        assert result == {"log_dir": "/logs", "retention_days": 30, "save_to_disk": True}
 
     def test_from_dict(self):
         """Test creation from dictionary."""
-        data = {"log_dir": "/my/logs", "retention_days": 14}
+        data = {"log_dir": "/my/logs", "retention_days": 14, "save_to_disk": False}
         settings = LoggingSettings.from_dict(data)
         assert settings.log_dir == "/my/logs"
         assert settings.retention_days == 14
+        assert settings.save_to_disk is False
 
     def test_from_dict_with_defaults(self):
         """Test creation from partial dictionary uses defaults."""

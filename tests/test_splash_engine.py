@@ -169,7 +169,7 @@ def _binary(version="1.3.1", path="/opt/homebrew/bin/splash") -> SplashBinary:
     return SplashBinary(Path(path), version, auto_detected=True)
 
 
-def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
+def _engine(tmp_path, version="1.3.1", *, logs=True, **options) -> SplashEngine:
     model = tmp_path / "models" / "Qwen3.8-27B-4bit"
     target = SplashTarget(_binary(version), "Qwen3.8-27B", tmp_path / "draft")
     return SplashEngine(
@@ -177,7 +177,7 @@ def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
         model_id="Qwen3.8-27B-4bit",
         target=target,
         hub_dir=tmp_path / "hub",
-        log_dir=tmp_path / "logs",
+        log_dir=tmp_path / "logs" if logs else None,
         options=SplashOptions(**options),
     )
 
@@ -1278,10 +1278,11 @@ class TestRequestTranslation:
 
         assert "--activations" not in engine._serve_command(9000)
 
-    def test_serve_command_leaves_auto_activations_to_splash(self, tmp_path):
-        engine = _engine(tmp_path, version="1.6.1", activations="auto")
+    def test_serve_command_sends_auto_activations(self, tmp_path):
+        engine = _engine(tmp_path, version="1.8.0", activations="auto")
 
-        assert "--activations" not in engine._serve_command(9000)
+        command = engine._serve_command(9000)
+        assert command[command.index("--activations") + 1] == "auto"
 
     def test_default_activation_precision_keeps_bf16(self):
         assert SplashOptions().activations == "bf16"
@@ -1761,9 +1762,9 @@ def lifecycle(tmp_path, monkeypatch, launchers):
     )
     _write_model(tmp_path / "models" / "Qwen3.8-27B-4bit")
 
-    def install(body: str) -> SplashEngine:
+    def install(body: str, logs: bool = True) -> SplashEngine:
         launcher = launchers("splash", body=body)
-        engine = _engine(tmp_path)
+        engine = _engine(tmp_path, logs=logs)
         engine._target = SplashTarget(
             SplashBinary(launcher, "1.3.1", True), "Qwen3.8-27B", tmp_path / "draft"
         )
@@ -1827,6 +1828,18 @@ class TestLifecycle:
             await engine.start()
         assert "Installing" not in str(error.value)
         assert engine._process is None
+
+    async def test_exit_during_start_without_a_log_dir_writes_no_log(
+        self, tmp_path, lifecycle
+    ):
+        engine = lifecycle("echo \"error: device check failed\" >&2\nexit 1\n", logs=False)
+
+        with pytest.raises(
+            RuntimeError, match=r"exited with code 1 .*\(logs are not saved to disk\)"
+        ):
+            await engine.start()
+        assert not (tmp_path / "logs").exists()
+        assert engine.get_stats()["log_path"] is None
 
     async def test_stop_waits_for_splash_and_kills_a_stuck_one(
         self, tmp_path, monkeypatch

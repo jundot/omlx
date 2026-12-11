@@ -10,6 +10,7 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.patches import live_rows
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh.modules import OqhAffineSwitchLinear
 from omlx.oqh.runtime import _install_mlp
@@ -923,6 +924,36 @@ def test_oqh_window_with_batch_and_length_above_one():
     out = routed.routed_verify_window(moe, x)
     assert out is not None and _same_bits(ref, out.reshape(ref.shape))
     assert routed._OQH_WINDOW_PROVEN
+
+
+@needs_oqh
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+def test_oqh_live_window_rows_equal_one_token_decode(live, monkeypatch):
+    # Inside a live window the router leaves dead rows' experts unwritten, so
+    # every oQh launch that reads them must skip those rows too.
+    calls = []
+    original = live_rows._LiveKernel.__call__
+
+    def spy(self, *args, **launch):
+        if not args and self._rows(launch) == 8:
+            calls.append(self)
+        return original(self, *args, **launch)
+
+    monkeypatch.setattr(live_rows._LiveKernel, "__call__", spy)
+    moe = _oqh_block()
+    x = (mx.random.normal((1, 8, HIDDEN)) * 0.7).astype(mx.bfloat16)
+    _fusion_off(True)
+    ref = mx.concatenate([moe(x[:, r : r + 1]) for r in range(live)], axis=1)
+    mx.eval(ref)
+    _fusion_off(False)
+    calls.clear()
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        out = routed.routed_verify_window(moe, x)
+        mx.eval(out)
+    assert out is not None
+    plan = moe.__dict__["_omlx_routed_decode_plan"][-1]
+    assert plan.oqh.kernel in calls and plan.oqh.window_down_kernel in calls
+    assert _same_bits(ref, out.reshape(1, 8, HIDDEN)[:, :live])
 
 
 @needs_oqh

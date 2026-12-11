@@ -21,6 +21,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from . import live_rows
+
 MAX_ROWS = 8
 _BITS = (2, 3, 4, 5, 6, 8)
 _GROUP_SIZES = (32, 64, 128)
@@ -536,4 +538,28 @@ def _gate_up_pair_kernel(bits, group):
         output_names=["y"],
         header=header,
         source=_GATE_UP_PAIR,
+    )
+
+
+def _pair_rows(launch):
+    top = dict(launch["template"])["TOP"]
+    return launch["grid"][1] // top
+
+
+@cache
+def _gate_up_pair_live_kernel(bits, group):
+    """``_gate_up_pair_kernel`` that skips the dead rows of a live verify window."""
+    header = (
+        _HEADER.replace("__BITS__", str(bits))
+        .replace("__GS__", str(group))
+        .replace("__FAST__", "1")
+    )
+    return live_rows.kernel(
+        name=f"omlx_moe_split_gate_up_pair_b{bits}_g{group}",
+        input_names=["x", "gw", "gs", "gb", "uw", "us", "ub", "rhs", "order"],
+        output_names=["y"],
+        header=header,
+        source=_GATE_UP_PAIR,
+        row="int(order[threadgroup_position_in_grid.y]) / TOP",
+        rows=_pair_rows,
     )

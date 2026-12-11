@@ -45,6 +45,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -262,6 +263,7 @@ from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
+from .utils.tokenizer import resolve_vocab_size
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -2162,6 +2164,48 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
         return {}
     window = getattr(request, "ngram_window", None) or 0
     return {"no_repeat_ngram_size": size, "ngram_window": window}
+
+
+_MAX_LOGIT_BIAS_ENTRIES = 300
+
+
+def _parse_logit_bias(request, engine: BaseEngine) -> dict[str, dict[int, float]]:
+    raw = getattr(request, "logit_bias", None)
+    if not raw:
+        return {}
+    if len(raw) > _MAX_LOGIT_BIAS_ENTRIES:
+        raise InvalidRequestError(
+            f"logit_bias names {len(raw)} tokens; at most {_MAX_LOGIT_BIAS_ENTRIES} are allowed.",
+            field="logit_bias",
+        )
+    vocab_size = resolve_vocab_size(
+        getattr(engine, "_vlm_model", None) or getattr(engine, "_model", None)
+    )
+    bias: dict[int, float] = {}
+    for key, value in raw.items():
+        if not (key.isascii() and key.isdigit()):
+            raise InvalidRequestError(
+                f"logit_bias key {key!r} is not a non-negative integer token id.",
+                field="logit_bias",
+            )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not -100.0 <= float(value) <= 100.0
+        ):
+            raise InvalidRequestError(
+                f"logit_bias value for token {key!r} must be between -100 and 100.",
+                field="logit_bias",
+            )
+        token_id = int(key)
+        if vocab_size is not None and token_id >= vocab_size:
+            raise InvalidRequestError(
+                f"logit_bias token id {token_id} is out of range for vocabulary size {vocab_size}.",
+                field="logit_bias",
+            )
+        bias[token_id] = float(value)
+    return {"logit_bias": bias}
 
 
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
@@ -4460,7 +4504,8 @@ async def create_systemone(
 
     TypeSafe System One compatible endpoint. Every answer carries a
     probability for each option of a ``noul`` (yes/no), ``choice`` or
-    ``score`` question.
+    ``score`` question. With d1, a ``text`` question returns an extracted
+    span and a probability that the value was found.
 
     Example request:
     ```json
@@ -4485,9 +4530,12 @@ async def create_systemone(
     # request errors keep their real status codes.
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease()
+    reads_text = any(question.type == "text" for question in request.questions.values())
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if reads_text and engine.kind != "d1":
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 plan = await engine.encode(
                     request.model_dump(), truncate=request.truncate
@@ -4508,6 +4556,8 @@ async def create_systemone(
                 )
 
         else:
+            if reads_text:
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 decision_request = decisions_request(request)
             except DecisionsRequestError as e:
@@ -4747,6 +4797,7 @@ async def create_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        logit_bias_kwargs = _parse_logit_bias(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
 
@@ -4799,6 +4850,7 @@ async def create_completion(
                                 inference_request_id=inference_request_id,
                                 skip_cache_store=bool(_cache_store_kwargs(http_request)),
                                 compiled_grammar=compiled_grammar,
+                                logit_bias=logit_bias_kwargs.get("logit_bias"),
                             ),
                             http_request=http_request,
                             keepalive_chunk=keepalive,
@@ -4869,6 +4921,7 @@ async def create_completion(
             gen_kwargs.update(_ignore_eos_kwargs(request))
             if compiled_grammar is not None:
                 gen_kwargs["compiled_grammar"] = compiled_grammar
+            gen_kwargs.update(logit_bias_kwargs)
             gen_kwargs.update(_cache_store_kwargs(http_request))
             gen_kwargs.update(
                 _specprefill_kwargs(engine, request.model, resolved_model)
@@ -5263,6 +5316,7 @@ async def create_chat_completion(
             raise InvalidRequestError(
                 "logprobs is not supported for this model.", field="logprobs"
             )
+        logit_bias_kwargs = _parse_logit_bias(request, engine)
         native_response_format = _native_response_format(
             engine, response_format, structured_outputs
         )
@@ -5382,6 +5436,7 @@ async def create_chat_completion(
             chat_kwargs["repetition_context_size"] = repetition_context_size
         chat_kwargs.update(_no_repeat_ngram_kwargs(request))
         chat_kwargs.update(_ignore_eos_kwargs(request))
+        chat_kwargs.update(logit_bias_kwargs)
         chat_kwargs.update(_cache_store_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
@@ -6318,6 +6373,7 @@ async def stream_completion(
     inference_request_id: str | None = None,
     skip_cache_store: bool = False,
     compiled_grammar=None,
+    logit_bias: dict[int, float] | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6376,6 +6432,8 @@ async def stream_completion(
     gen_kwargs.update(_ignore_eos_kwargs(request))
     if compiled_grammar is not None:
         gen_kwargs["compiled_grammar"] = compiled_grammar
+    if logit_bias:
+        gen_kwargs["logit_bias"] = logit_bias
     if skip_cache_store:
         gen_kwargs["skip_cache_store"] = True
     gen_kwargs.update(

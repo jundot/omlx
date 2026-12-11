@@ -157,6 +157,7 @@ OCR_MODEL_TYPES = {
     "unlimited-ocr",
     "dots_ocr",
     "glm_ocr",
+    "paddleocr_vl",
 }
 
 # OCR model types and their default markdown conversion prompts.
@@ -170,6 +171,7 @@ OCR_MODEL_PROMPTS: Dict[str, str] = {
     "unlimited-ocr": "document parsing.",
     "dots_ocr": "Convert this page to clean Markdown while preserving reading order.",
     "glm_ocr": "Text Recognition:",
+    "paddleocr_vl": "OCR:",
 }
 # Unlimited-OCR-2 (DASH decoder) defaults to this prompt for any page count.
 UNLIMITED_OCR_2_PROMPT = "Multi page parsing."
@@ -219,6 +221,10 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "max_tokens": 8192,
     },
     "dots_ocr": {
+        "temperature": 0.0,
+        "max_tokens": 8192,
+    },
+    "paddleocr_vl": {
         "temperature": 0.0,
         "max_tokens": 8192,
     },
@@ -5180,6 +5186,7 @@ class VLMBatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: forward per-request overrides to the engine, mirroring
@@ -5304,6 +5311,7 @@ class VLMBatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: pass per-request overrides
@@ -5978,6 +5986,11 @@ class VLMBatchedEngine(BaseEngine):
             raise InvalidRequestError(
                 "no_repeat_ngram_size is not supported with diffusion models.",
                 field="no_repeat_ngram_size",
+            )
+        if kwargs.get("logit_bias"):
+            raise InvalidRequestError(
+                "logit_bias is not supported with diffusion models.",
+                field="logit_bias",
             )
 
     def _diffusion_apply_chat_template(

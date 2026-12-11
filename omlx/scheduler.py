@@ -139,6 +139,7 @@ from .utils.proc_memory import (
     get_phys_footprint,
 )
 from .utils.sampling import (
+    make_logit_bias_processor,
     make_no_repeat_ngram_processor,
     seed_request_stream,
     select_logprobs,
@@ -3332,8 +3333,11 @@ class Scheduler:
                         hot_cache_write_back,
                     )
         finally:
-            if block_table is None and self.paged_cache_manager is not None:
-                block_table = self.paged_cache_manager.get_block_table(request_id)
+            if self.paged_cache_manager is not None:
+                block_table = (
+                    self.paged_cache_manager.detach_block_table(request_id)
+                    or block_table
+                )
             if block_table and self.paged_cache_manager is not None:
                 self.paged_cache_manager.release_for_eviction(block_table.block_ids)
             if self.block_aware_cache is not None:
@@ -4711,6 +4715,7 @@ class Scheduler:
         boundary_enabled = (
             block_size > 0
             and self.block_aware_cache is not None
+            and not getattr(request, "skip_cache_store", False)
             and _prompt_cache_needs_snapshots(prompt_cache)
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
@@ -7179,6 +7184,7 @@ class Scheduler:
         boundary_enabled = (
             block_size > 0
             and self.block_aware_cache is not None
+            and not getattr(request, "skip_cache_store", False)
             and _prompt_cache_needs_snapshots(prompt_cache)
             # Unsupported layouts never store snapshots; keep full prefill chunks.
             and not self._model_has_unreconstructible_cache()
@@ -8867,6 +8873,7 @@ class Scheduler:
             block_size <= 0
             or not lookup
             or lookup.get("request_id") != request.request_id
+            or getattr(request, "skip_cache_store", False)
             or not self._detect_boundary_snapshot_need()
         ):
             return
@@ -9003,6 +9010,11 @@ class Scheduler:
                     sampling_params.no_repeat_ngram_size,
                     sampling_params.ngram_window,
                 )
+            )
+
+        if sampling_params.logit_bias:
+            logits_processors.append(
+                make_logit_bias_processor(sampling_params.logit_bias)
             )
 
         suppress_processor = _make_suppress_logits_processor(
@@ -9978,6 +9990,9 @@ class Scheduler:
     def _maybe_capture_boundary_snapshot(self, request: Request, uid: int) -> None:
         """Capture cache snapshot exactly at block boundaries for safe reuse."""
         if self._model_has_unreconstructible_cache():
+            return
+
+        if getattr(request, "skip_cache_store", False):
             return
 
         if self.block_aware_cache is None:
@@ -13013,9 +13028,10 @@ class Scheduler:
         # Release blocks for eviction (same as _cleanup_finished). A prefill
         # store in flight releases them itself when it completes.
         if self.paged_cache_manager is not None and store_future is None:
-            block_table = self.paged_cache_manager.get_block_table(request_id)
-            if block_table is None and hasattr(request, "block_table"):
-                block_table = request.block_table
+            block_table = (
+                self.paged_cache_manager.detach_block_table(request_id)
+                or request.block_table
+            )
             if block_table:
                 released = self.paged_cache_manager.release_for_eviction(
                     block_table.block_ids
@@ -14800,8 +14816,12 @@ class Scheduler:
                 # Decode the new token using streaming detokenizer for proper UTF-8 handling
                 detokenizer = self._get_detokenizer(request_id)
                 if detokenizer is not None:
-                    detokenizer.add_token(response.token)
-                    new_text = detokenizer.last_segment
+                    try:
+                        detokenizer.add_token(response.token)
+                        new_text = detokenizer.last_segment
+                    except IndexError:
+                        # mlx-lm: SPMStreamingDetokenizer.add_token has no bounds check
+                        new_text = ""
                 else:
                     # Fallback to single-token decode
                     new_text = self.tokenizer.decode([response.token])
@@ -15515,8 +15535,10 @@ class Scheduler:
                             )
                             block_table = None
                             if self.paged_cache_manager:
-                                block_table = self.paged_cache_manager.get_block_table(
-                                    request_id
+                                block_table = (
+                                    self.paged_cache_manager.detach_block_table(
+                                        request_id
+                                    )
                                 )
                             if block_table and self.paged_cache_manager:
                                 self.paged_cache_manager.release_for_eviction(
@@ -15531,11 +15553,10 @@ class Scheduler:
                         # No extracted_cache to store, but ensure block leak guard.
                         block_table = None
                         if self.paged_cache_manager:
-                            block_table = self.paged_cache_manager.get_block_table(
-                                request_id
+                            block_table = (
+                                self.paged_cache_manager.detach_block_table(request_id)
+                                or request.block_table
                             )
-                            if block_table is None and hasattr(request, "block_table"):
-                                block_table = request.block_table
                         if block_table and self.paged_cache_manager:
                             self.paged_cache_manager.release_for_eviction(
                                 block_table.block_ids
@@ -16268,8 +16289,8 @@ class Scheduler:
                 hot_cache_write_back=False,
                 _store_tail_terminal=tail_terminal == len(tokens),
             )
-        if table is None and self.paged_cache_manager is not None:
-            table = self.paged_cache_manager.get_block_table(store_id)
+        if self.paged_cache_manager is not None:
+            table = self.paged_cache_manager.detach_block_table(store_id) or table
         if table and self.paged_cache_manager is not None:
             self.paged_cache_manager.release_for_eviction(table.block_ids)
         self.block_aware_cache.clear_request_entry(store_id)

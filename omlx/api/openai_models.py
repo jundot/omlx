@@ -397,6 +397,7 @@ class ChatCompletionRequest(BaseModel):
     # Per-token log probabilities of the generated tokens
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = Field(default=None, ge=0, le=20)
+    logit_bias: dict[str, Any] | None = None
 
     @field_validator("stop", mode="before")
     @classmethod
@@ -564,6 +565,7 @@ class CompletionRequest(BaseModel):
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
     logprobs: Optional[int] = None
     echo: Optional[bool] = None
+    logit_bias: dict[str, Any] | None = None
 
     @field_validator("stop", mode="before")
     @classmethod

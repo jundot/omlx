@@ -2546,7 +2546,11 @@ class EnginePool:
             model_id=entry.model_id,
             target=target,
             hub_dir=settings.base_path / "splash" / "hub",
-            log_dir=settings.logging.get_log_dir(settings.base_path) / "splash",
+            log_dir=(
+                settings.logging.get_log_dir(settings.base_path) / "splash"
+                if settings.logging.save_to_disk
+                else None
+            ),
             options=SplashOptions(
                 max_context=requested_context,
                 max_memory_bytes=budget,
