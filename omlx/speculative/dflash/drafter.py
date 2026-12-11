@@ -230,7 +230,51 @@ class DFlashDrafter:
             return None
         greedy = bool(bg._is_greedy(gen_batch))
         stats = self._sizer_stats.setdefault(greedy, SizerStats())
-        return ConfidenceSizer(stats, depth, self.fixed_block - 1, greedy=greedy)
+        offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
+        return ConfidenceSizer(
+            stats,
+            depth,
+            self.fixed_block - 1,
+            greedy=greedy,
+            context=int(offsets[0]) if offsets else 0,
+        )
+
+    def _block_attention(
+        self, attn, queries, ring_keys, ring_values, block_keys, block_values, mask
+    ):
+        sinks = getattr(attn, "attention_sink_bias", None)
+
+        def stock():
+            return mx.fast.scaled_dot_product_attention(
+                queries,
+                mx.concatenate([ring_keys, block_keys], axis=2),
+                mx.concatenate([ring_values, block_values], axis=2),
+                scale=attn.scale,
+                mask=mask,
+                sinks=sinks,
+            )
+
+        block = int(queries.shape[2])
+        if not (
+            block > self.fixed_block
+            and sinks is None
+            and kernels.block_attention_eligible(queries, mask)
+        ):
+            return stock()
+
+        def fused():
+            return kernels.block_attention(
+                queries,
+                ring_keys,
+                ring_values,
+                block_keys,
+                block_values,
+                mask[0, 0],
+                attn.scale,
+            )
+
+        key = ("block_attention", block, int(ring_keys.shape[2]) // 512, queries.dtype)
+        return fused() if kernels.faster_on_this_gpu(key, fused, stock) else stock()
 
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
@@ -964,15 +1008,8 @@ class DFlashDrafter:
                 prop_values = prop_values * self.value_scale
             queries = model.rope(queries, offset=query_offsets)
             prop_keys = model.rope(prop_keys, offset=query_offsets)
-            keys = mx.concatenate([ring_keys, prop_keys], axis=2)
-            values = mx.concatenate([ring_values, prop_values], axis=2)
-            attended = mx.fast.scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                scale=attn.scale,
-                mask=mask,
-                sinks=getattr(attn, "attention_sink_bias", None),
+            attended = self._block_attention(
+                attn, queries, ring_keys, ring_values, prop_keys, prop_values, mask
             )
             attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
             attended = attn.o_proj(variants.gate_output(attn, x, attended))

@@ -7,6 +7,8 @@ import math
 import time
 from collections import deque
 
+import mlx.core as mx
+
 from ...patches.mlx_lm_mtp import batch_generator as bg
 
 
@@ -90,13 +92,17 @@ class DepthStats:
         self.clock_ms = 0.0
         self.acceptance = AcceptanceRates(self.positions, *self.RATES)
 
-    def table(self, context: int) -> CostTable:
-        """The cost table of ``context``'s range; each range is 4x wider."""
+    @classmethod
+    def context_range(cls, context: int) -> int:
+        """Index of ``context``'s range; each range is 4x wider."""
         index = 0
-        while (
-            index < self.CONTEXT_RANGES - 1 and context >= self.CONTEXT_STEP * 4**index
-        ):
+        while index < cls.CONTEXT_RANGES - 1 and context >= cls.CONTEXT_STEP * 4**index:
             index += 1
+        return index
+
+    def table(self, context: int) -> CostTable:
+        """The cost table of ``context``'s range."""
+        index = self.context_range(context)
         table = self.tables.get(index)
         if table is None:
             near = min(self.tables, key=lambda k: abs(k - index), default=None)
@@ -359,12 +365,16 @@ class SizerStats:
     sizing a verify from the block's confidences."""
 
     def __init__(self):
-        self.cost: tuple[dict, dict] = ({}, {})
+        self.costs: dict[int, tuple[dict, dict]] = {}
         self.sharp = 1.0
         self.expected = 0.0
         self.accepted = 0.0
         self.tokens = 0.0
         self.ms = 0.0
+
+    def table(self, context: int) -> tuple[dict, dict]:
+        """Cycle ms by depth in ``context``'s range: fixed cycles, live windows."""
+        return self.costs.setdefault(DepthStats.context_range(context), ({}, {}))
 
 
 class ConfidenceSizer:
@@ -372,134 +382,144 @@ class ConfidenceSizer:
 
     The drafter reports, per position, how sure its candidates are before the
     position's draw. Verifying only the rows that are likely to be accepted
-    spends more rows on a sure block and fewer on an unsure one. That needs a
-    block wider than the fixed depth verifies, and the verify cannot be built
-    until the block's confidences are on the host, so it only pays where
-    blocks are accepted past the fixed depth: code and other text the drafter
-    predicts well, not prose it mostly misses.
+    spends more rows on a sure block and fewer on an unsure one. The depth is
+    computed on the GPU and handed to a live verify window, so the host never
+    waits for the confidences before it builds the verify.
 
-    Text keeps its kind from one block to the next, and every block's
-    confidences are free to read one cycle later. So a verify is sized only
-    after a block that deserved more rows than the fixed depth and on which
-    going deeper would have paid: more expected tokens per ms at the depth the
-    confidences give, with the cycle times measured for sized verifies, than
-    at the fixed depth with its own. After any other block the cycle is the
-    fixed depth's own: the default block, the controller's depth, no read. The
-    cycle times are this machine's and this kind of request's, so where a row
-    is cheap and acceptance low, fewer blocks qualify.
+    That needs a block wider than the fixed depth verifies, and a window as
+    wide as that block, which cost more than the fixed cycle when few rows end
+    up live. Text keeps its kind over many blocks and the drafts a cycle
+    accepts tell the kinds apart, so the wide block is drafted while the
+    running mean of accepted drafts is high and the fixed cycle runs otherwise.
+    Where a live window at the fixed depth costs much more than the fixed
+    cycle itself, as on a target whose attention computes every row of a long
+    context, no acceptance pays for it and the fixed cycle stays.
 
     A greedy verify takes the depth with the most expected tokens per ms. A
-    sampled one takes rows while the chance that a row is reached and
-    accepted covers its measured cost at the rate the request already runs
-    at. That chance is the product of the confidences up to the row, none of
-    which depends on the row's own draw, and whether a verify is sized is
-    settled before its block is drafted, so a sampled verify's length does not
-    depend on the tokens it would cut.
+    sampled one takes rows while the chance that a row is reached and accepted
+    covers its measured cost at the rate the request already runs at. That
+    chance is the product of the confidences up to the row, none of which
+    depends on the row's own draw, and whether a block is wide is settled
+    before it is drafted, so a sampled verify's length does not depend on the
+    tokens it would cut.
     """
 
     COST_RATE = 0.05
     COST_WEIGHT = 32
     OUTLIER_RATIO = 2.0
     ROW_COST = 0.11
-    READ_COST = 0.04
     RATE_MEMORY = 0.99
     SHARP_RANGE = (0.5, 1.8)
     SHARP_RATE = 0.05
     SHARP_PRIOR = 16.0
     SHARP_MEMORY = 0.98
+    ACCEPTED_RATE = 0.15
+    ACCEPTED_START = 1.5
+    WIDE_FROM = 1.9
+    WIDE_UNTIL = 1.6
+    WIDE_OVERHEAD = 1.25
+    WIDE_SAMPLES = 8
 
     def __init__(
-        self, stats: SizerStats, max_depth: int, base_depth: int, greedy: bool = False
+        self,
+        stats: SizerStats,
+        max_depth: int,
+        base_depth: int,
+        greedy: bool = False,
+        context: int = 0,
     ):
         self.stats = stats
         self.greedy = bool(greedy)
+        self.context = int(context)
         self.max_depth = max(1, int(max_depth))
         self.base_depth = max(1, min(int(base_depth), self.max_depth))
         self.sizes_next = False
-        self._timed: tuple | None = None
-        self._depth: int | None = None
+        self._accepted = self.ACCEPTED_START
+        self._started: tuple | None = None
         self._block: tuple | None = None
-        self._baseline = self.base_depth
         self._seen: set = set()
 
-    def begin_cycle(self, earlier, baseline: int) -> bool:
-        """Start a cycle whose controller asks for ``baseline`` drafts.
+    def begin(self, earlier) -> None:
+        """Start a cycle that verifies a wide block in a live window.
 
         ``earlier`` holds the confidences of the block the cycle before this
-        one verified, or None. Returns whether this cycle sizes its verify
-        with ``choose``.
+        one verified the same way, or None.
         """
-        now = time.monotonic()
-        ms = self._close(now)
-        block, self._block = self._block, None
-        if block is not None:
-            if earlier is not None:
-                self._calibrate(self._shares(earlier), block)
-            if ms is not None:
-                stats = self.stats
-                stats.tokens = stats.tokens * self.RATE_MEMORY + min(block) + 1
-                stats.ms = stats.ms * self.RATE_MEMORY + ms
-        self._baseline = max(1, min(int(baseline), self.max_depth))
-        # Invariant: the block a cycle verifies was drafted during the cycle
-        # before, as wide as ``sizes_next`` asked then.
-        sizes, self.sizes_next = self.sizes_next, self._pays(earlier)
-        self._timed = (sizes, now)
-        self._depth = None if sizes else self._baseline
-        return sizes
+        closed = self._start(True)
+        if closed is None:
+            return
+        block, ms, was_wide = closed
+        if earlier is not None:
+            self._calibrate(self._shares(earlier), block)
+        if ms is not None and was_wide:
+            stats = self.stats
+            stats.tokens = stats.tokens * self.RATE_MEMORY + min(block) + 1
+            stats.ms = stats.ms * self.RATE_MEMORY + ms
 
-    def choose(self, conf) -> int:
-        """Verify depth for the block with the confidences ``conf``."""
-        costs = self._costs(1) or self._costs(0)
-        depth = self._baseline
-        if costs is not None:
-            depth = self._sized(self._shares(conf), costs)
-        self._depth = depth
-        self.sizes_next = self._pays(conf)
-        return depth
+    def begin_fixed(self) -> None:
+        """Start a cycle that verifies the fixed depth without a live window."""
+        self._start(False)
+
+    def _start(self, wide: bool):
+        now = time.monotonic()
+        started, self._started = self._started, (wide, now)
+        block, self._block = self._block, None
+        if started is None or block is None:
+            return None
+        was_wide, at = started
+        return block, self._timed(was_wide, block[0], (now - at) * 1000), was_wide
+
+    def depth(self, conf):
+        """Lazy ``(1,)`` verify depth for the block with the confidences ``conf``."""
+        count = self.max_depth
+        costs = self._costs()
+        shares = mx.clip(conf[:count].astype(mx.float32), 0.0, 1.0) ** self.stats.sharp
+        reach = mx.cumprod(shares)
+        if self.greedy:
+            expected = 1.0 + mx.cumsum(reach)
+            depth = mx.argmax(expected / mx.array(costs[1:])) + 1
+        else:
+            stats = self.stats
+            rate = (
+                stats.tokens / stats.ms
+                if stats.ms > 0.0
+                else 1.0 / costs[self.base_depth]
+            )
+            floors = [0.0] + [
+                rate * max(costs[j] - costs[j - 1], 1e-3) for j in range(2, count + 1)
+            ]
+            covered = (reach >= mx.array(floors)).astype(mx.int32)
+            depth = mx.cumprod(covered).sum()
+        return depth.reshape(1).astype(mx.int32)
 
     def note(self, verified: int, accepted: int) -> None:
         """The cycle verified ``verified`` drafts and accepted ``accepted``."""
         self._block = (int(verified), int(accepted))
-        if self._timed is not None and self._timed[0]:
-            self._depth = int(verified)
+        self.context += 1 + int(accepted)
+        self._accepted += self.ACCEPTED_RATE * (
+            min(int(accepted), self.base_depth) - self._accepted
+        )
+        bar = self.WIDE_UNTIL if self.sizes_next else self.WIDE_FROM
+        self.sizes_next = self._accepted >= bar and self._affordable()
+
+    def _affordable(self) -> bool:
+        fixed, wide = self.stats.table(self.context)
+        known = fixed.get(self.base_depth)
+        if known is None or sum(n for _, n in wide.values()) < self.WIDE_SAMPLES:
+            return True
+        return self._costs()[self.base_depth] <= self.WIDE_OVERHEAD * known[0]
 
     def interrupt(self) -> None:
-        """A cycle ran that the sizer did not size or time."""
-        self._timed = None
+        """A cycle ran that was not a live window over a wide block."""
+        self._started = None
         self._block = None
-        self.sizes_next = False
 
-    def _pays(self, conf) -> bool:
-        if conf is None or len(conf) < self.base_depth:
-            return False
-        fixed, sized = self._costs(0), self._costs(1)
-        if fixed is None or sized is None:
-            return False
-        shares = self._shares(conf)
-        # A block of the fixed way is narrower than a sized verify may reach.
-        shares += [min(shares)] * (self.max_depth - len(shares))
-        base = min(self._baseline, self.base_depth)
-        depth = self._sized(shares, sized)
-        # Invariant: sizing only deepens a verify; the controller already
-        # shortens the fixed depth on text the drafter misses.
-        return depth > base and (
-            self._expected(shares, depth) / sized[depth]
-            > self._expected(shares, base) / fixed[base]
-        )
-
-    def _close(self, now: float):
-        timed, self._timed = self._timed, None
-        depth = self._depth
-        if timed is None or depth is None:
+    def _timed(self, wide: bool, depth: int, ms: float):
+        if (wide, depth) not in self._seen:
+            # mlx: the first verify of a depth in a request may compile kernels.
+            self._seen.add((wide, depth))
             return None
-        sizes, started = timed
-        ms = (now - started) * 1000
-        key = (sizes, depth)
-        if key not in self._seen:
-            # mlx: the first verify of a width in a request may compile kernels.
-            self._seen.add(key)
-            return None
-        table = self.stats.cost[int(sizes)]
+        table = self.stats.table(self.context)[int(wide)]
         known = table.get(depth)
         if known is None:
             table[depth] = [ms, 1]
@@ -526,16 +546,11 @@ class ConfidenceSizer:
         sharp = self.stats.sharp
         return [min(1.0, max(0.0, float(p))) ** sharp for p in conf[: self.max_depth]]
 
-    def _costs(self, sizes: int) -> list | None:
-        points = [
-            (d, c, min(n, self.COST_WEIGHT))
-            for d, (c, n) in self.stats.cost[sizes].items()
-        ]
+    def _costs(self) -> list:
+        wide = self.stats.table(self.context)[1]
+        points = [(d, c, min(n, self.COST_WEIGHT)) for d, (c, n) in wide.items()]
         if not points:
-            if not sizes:
-                return None
-            fixed = self._costs(0)
-            return fixed and [c * (1.0 + self.READ_COST) for c in fixed]
+            return [1.0 + self.ROW_COST * (d - 1) for d in range(self.max_depth + 1)]
         weight = sum(w for _, _, w in points)
         mean_d = sum(d * w for d, _, w in points) / weight
         mean_c = sum(c * w for _, c, w in points) / weight
@@ -545,10 +560,6 @@ class ConfidenceSizer:
         if spread > 0.0 and len(points) > 1:
             slope = sum(w * (d - mean_d) * (c - mean_c) for d, c, w in points) / spread
             slope = min(3.0 * prior, max(0.3 * prior, slope))
-        elif sizes:
-            fixed = self._costs(0)
-            if fixed is not None and len(fixed) > 2:
-                slope = fixed[2] - fixed[1]
         return [
             max(1e-3, mean_c + slope * (d - mean_d)) for d in range(self.max_depth + 1)
         ]
@@ -560,30 +571,3 @@ class ConfidenceSizer:
             run *= share
             total += run
         return total
-
-    def _sized(self, shares, costs) -> int:
-        if self.greedy:
-            best, best_score, total, run = 1, -1.0, 1.0, 1.0
-            for j, share in enumerate(shares, start=1):
-                if j >= len(costs):
-                    break
-                run *= share
-                total += run
-                if total / costs[j] > best_score:
-                    best, best_score = j, total / costs[j]
-            return best
-        stats = self.stats
-        rate = (
-            stats.tokens / stats.ms
-            if stats.ms > 0.0
-            else 1.0 / costs[min(self.base_depth, len(costs) - 1)]
-        )
-        depth, run = 0, 1.0
-        for j, share in enumerate(shares, start=1):
-            if j >= len(costs):
-                break
-            run *= share
-            if j > 1 and run < rate * max(costs[j] - costs[j - 1], 1e-3):
-                break
-            depth = j
-        return max(1, depth)

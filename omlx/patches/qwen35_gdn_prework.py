@@ -44,7 +44,7 @@ from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
 from ..oqh.trellis import TrellisLinear
-from . import qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
+from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -745,9 +745,21 @@ _QWEN4_VERIFY_PREAMBLE = """
     const uint state_offset = b * uint(HV * DV * DK) + head_state_offset;
 """
 
-_QWEN4_VERIFY_STEP_SOURCE = (
-    _QWEN4_VERIFY_PREAMBLE
-    + """
+_QWEN4_LIVE_STEPS = """
+    const uint live_steps = min(uint(S), uint(live_row_count[0]));
+"""
+
+
+def _qwen4_verify_step_source(steps: str, declare: str = "") -> str:
+    return (
+        _QWEN4_VERIFY_PREAMBLE
+        + declare
+        + _QWEN4_VERIFY_STEP_BODY.replace("__PREWORK_STEPS__", steps)
+    )
+
+
+_QWEN4_VERIFY_STEP_BODY = (
+    """
     conv_out += b * 3 * uint(C);
     window += b * (3 + uint(S)) * uint(C);
     out += b * uint(S) * uint(HV) * uint(DV);
@@ -758,13 +770,12 @@ _QWEN4_VERIFY_STEP_SOURCE = (
       state[i] = static_cast<float>(state_in[state_offset + i]);
     }
 """
-    + _QWEN4_VERIFY_PREWORK_BODY.replace("__PREWORK_STEPS__", "uint(S)")
-    .replace("__CONV_WRITE__", _QWEN4_VERIFY_CONV_WRITE)
+    + _QWEN4_VERIFY_PREWORK_BODY.replace("__CONV_WRITE__", _QWEN4_VERIFY_CONV_WRITE)
     .replace("__ROW_OUT__", _QWEN4_VERIFY_ROW_OUT)
     + """
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg < uint(S)) {
+    if (sg < __PREWORK_STEPS__) {
         const uint t = sg;
         uint base = (t * uint(HV) + hv) * uint(DV) + lane * 4;
         uint z_base = t * P + z_off + hv * uint(DV) + lane * 4;
@@ -1298,23 +1309,35 @@ _QWEN4_VERIFY_PARTS_READS = (
 )
 
 
-def _qwen4_proj_kernel(name, parts, input_names, output_names, source):
-    if parts:
-        name += "_parts"
-        for old, new in _QWEN4_VERIFY_PARTS_READS:
-            source = source.replace(old, new)
-    return mx.fast.metal_kernel(
-        name=name,
+def _qwen4_proj_kernel(
+    name, parts, input_names, output_names, source, live_source=None
+):
+    def reads(text):
+        if parts:
+            for old, new in _QWEN4_VERIFY_PARTS_READS:
+                text = text.replace(old, new)
+        return text
+
+    options = dict(
+        name=name + ("_parts" if parts else ""),
         input_names=(["qkv", "zin", "ba"] if parts else ["proj"]) + input_names,
         output_names=output_names,
         header=_QWEN4_DECODE_HEADER,
-        source=source,
+        source=reads(source),
+    )
+    if live_source is None:
+        return mx.fast.metal_kernel(**options)
+    return live_rows.kernel(
+        live_source=reads(live_source),
+        rows=live_rows.template_rows("S"),
+        **options,
     )
 
 
 def _qwen4_verify_step_kernel(states: bool, parts: bool):
     kernel = _QWEN4_VERIFY_STEP_KERNELS.get((states, parts))
     if kernel is None:
+        written = _QWEN4_VERIFY_STATES_WRITE if states else ""
         kernel = _QWEN4_VERIFY_STEP_KERNELS[(states, parts)] = _qwen4_proj_kernel(
             "omlx_qwen4_gdn_verify_step" + ("_states" if states else ""),
             parts,
@@ -1331,8 +1354,9 @@ def _qwen4_verify_step_kernel(states: bool, parts: bool):
             ["conv_out", "window", "state_out"]
             + (["states"] if states else [])
             + ["out"],
-            _QWEN4_VERIFY_STEP_SOURCE.replace(
-                "__STATES__", _QWEN4_VERIFY_STATES_WRITE if states else ""
+            _qwen4_verify_step_source("uint(S)").replace("__STATES__", written),
+            _qwen4_verify_step_source("live_steps", _QWEN4_LIVE_STEPS).replace(
+                "__STATES__", written
             ),
         )
     return kernel
@@ -2055,7 +2079,7 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact=True):
             cache, 1, start, state, steps,
             functools.partial(
                 _qwen4_state_after, proj, conv_start, conv_w, q_scale, A_log, dt_bias,
-                start, state, norm_w, eps, hk, hv, dk, dv,
+                start, state, norm_w, eps, hk, hv, dk, dv, live_rows.active(steps),
             ),
         )
     else:
@@ -2069,13 +2093,16 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact=True):
 
 def _qwen4_state_after(
     proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, state_final, norm_w, eps,
-    hk, hv, dk, dv, keep,
+    hk, hv, dk, dv, live, keep,
 ):
     """The recurrent state after the first ``keep`` rows of a verify block (one
     shared int or per-row lengths): rerunning the fused step on those prefix rows
     gives the state after row ``keep - 1`` bit for bit (row t's arithmetic does
     not depend on the block length)."""
     if isinstance(keep, int):
+        # Invariant: a live window's final state is the state after its live rows.
+        if live and keep == live_rows.settled():
+            return state_final
         rows = (
             tuple(part[:, :keep] for part in proj)
             if isinstance(proj, tuple)

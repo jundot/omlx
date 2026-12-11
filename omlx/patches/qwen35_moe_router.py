@@ -50,6 +50,8 @@ from functools import wraps
 
 import mlx.core as mx
 
+from . import live_rows
+
 logger = logging.getLogger(__name__)
 
 _KERNEL = None
@@ -472,12 +474,17 @@ def router_gemv(weight):
     if not 64 < k < 16 * n or k % 128 or n % _GEMV_SIMDGROUPS:
         return None
     if _GEMV_KERNEL is None:
-        _GEMV_KERNEL = mx.fast.metal_kernel(
+        _GEMV_KERNEL = live_rows.kernel(
             name="omlx_qwen35_moe_router_gemv",
             input_names=["x", "w"],
             output_names=["y"],
             header=_GEMV_ROWS_HEADER,
             source=_GEMV_SOURCE,
+            row=(
+                "(int(threadgroup_position_in_grid.y) * NSG"
+                " + int(simdgroup_index_in_threadgroup)) % M"
+            ),
+            rows=live_rows.template_rows("M"),
         )
     kernel = _GEMV_KERNEL
 
@@ -578,12 +585,14 @@ def softmax_topk_rows(logits, top_k: int, max_rows: int = _MAX_ROWS):
     if not softmax_topk_eligible(logits, max_rows):
         return None
     if _SOFTMAX_TOPK_ROWS_KERNEL is None:
-        _SOFTMAX_TOPK_ROWS_KERNEL = mx.fast.metal_kernel(
+        _SOFTMAX_TOPK_ROWS_KERNEL = live_rows.kernel(
             name="omlx_qwen35_moe_router_softmax_topk_rows",
             input_names=["logits"],
             output_names=["indices", "scores"],
             header=TOPK_HEADER,
             source=_SOFTMAX_TOPK_ROWS_SOURCE,
+            row="int(threadgroup_position_in_grid.y)",
+            rows=live_rows.grid_rows(1),
         )
     lead = logits.shape[:-1]
     return _SOFTMAX_TOPK_ROWS_KERNEL(
