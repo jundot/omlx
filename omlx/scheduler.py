@@ -11436,7 +11436,7 @@ class Scheduler:
         )
         return True
 
-    def _promote_past_ssd_prefetch(self) -> bool:
+    def _promote_past_deferred_head(self) -> bool:
         for index in range(1, len(self.waiting)):
             request = self.waiting[index]
             if self._should_defer_for_cache_freshness(request):
@@ -13977,11 +13977,14 @@ class Scheduler:
             request = self.waiting[0]
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
-            if self._should_defer_for_cache_freshness(request):
+            if (
+                self._should_defer_for_cache_freshness(request)
+                and not self._promote_past_deferred_head()
+            ):
                 break
             if (
                 self._should_defer_for_ssd_prefetch(request)
-                and not self._promote_past_ssd_prefetch()
+                and not self._promote_past_deferred_head()
             ):
                 break
 
