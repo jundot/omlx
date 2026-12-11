@@ -9,8 +9,7 @@
 <script src="/admin/static/js/marked-highlight.umd.js"></script>
 
 <!-- Code highlighting -->
-<link rel="stylesheet" id="hljs-light-theme" href="/admin/static/css/hljs-github.min.css">
-<link rel="stylesheet" id="hljs-dark-theme" href="/admin/static/css/hljs-github-dark.min.css" disabled>
+<link rel="stylesheet" href="/admin/static/css/hljs-theme.css">
 <script src="/admin/static/js/highlight.min.js"></script>
 <script src="/admin/static/js/hljs-python.min.js"></script>
 <script src="/admin/static/js/hljs-javascript.min.js"></script>
@@ -1212,7 +1211,7 @@
 <div class="chat-shell flex overflow-hidden" x-data="chatApp()"
     @keydown.window="handleGlobalKeydown($event)">
     <!-- API Key Modal -->
-    <div class="api-key-modal fixed inset-0 bg-black/50 flex items-center justify-center z-[1000]"
+    <div class="api-key-modal fixed inset-0 modal-scrim flex items-center justify-center z-[1000]"
         :class="{ 'hidden': apiKeySet }" x-cloak>
         <div class="bg-surface rounded-2xl p-8 max-w-[400px] w-[90%] shadow-2xl">
             <h2 class="text-xl font-bold mb-2">{{ t('login.login.label_api_key') }}</h2>
@@ -2708,7 +2707,7 @@
         x-transition:enter-start="opacity-0" x-transition:enter-end="opacity-100"
         x-transition:leave="transition ease-in duration-150"
         x-transition:leave-start="opacity-100" x-transition:leave-end="opacity-0">
-        <div class="fixed inset-0 bg-black/50" @click="showChatSettingsModal = false"></div>
+        <div class="fixed inset-0 modal-scrim" @click="showChatSettingsModal = false"></div>
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-surface rounded-2xl shadow-2xl w-full max-w-md p-6" @click.stop
                 x-transition:enter="transition ease-out duration-200"
@@ -8472,13 +8471,6 @@
             this.systemThemeListener = (e) => {
                 this.activeTheme = e.matches ? 'dark' : 'light';
                 document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-                const lightTheme = document.getElementById('hljs-light-theme');
-                const darkTheme = document.getElementById('hljs-dark-theme');
-                if (lightTheme && darkTheme) {
-                    lightTheme.disabled = this.activeTheme === 'dark';
-                    darkTheme.disabled = this.activeTheme === 'light';
-                }
             };
             window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', this.systemThemeListener);
         } else {
@@ -8487,13 +8479,6 @@
         }
 
         document.documentElement.setAttribute('data-theme', this.activeTheme);
-
-        const lightTheme = document.getElementById('hljs-light-theme');
-        const darkTheme = document.getElementById('hljs-dark-theme');
-        if (lightTheme && darkTheme) {
-            lightTheme.disabled = this.activeTheme === 'dark';
-            darkTheme.disabled = this.activeTheme === 'light';
-        }
     }
         };
     }
