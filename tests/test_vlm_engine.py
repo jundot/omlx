@@ -551,6 +551,18 @@ class TestVLMDiffusionLane:
         with pytest.raises(InvalidRequestError, match="Audio input"):
             engine._validate_diffusion_request(audio=[object()])
 
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    def test_diffusion_validation_rejects_logit_bias(self):
+        from omlx.exceptions import InvalidRequestError
+
+        engine = _make_loaded_engine(model_type="diffusion_gemma")
+        engine._diffusion_family = "block"
+
+        with pytest.raises(InvalidRequestError, match="logit_bias"):
+            engine._validate_diffusion_request(kwargs={"logit_bias": {5: 1.0}})
+
     @pytest.mark.asyncio
     @pytest.mark.skipif(
         not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"

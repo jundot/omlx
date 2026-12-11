@@ -697,7 +697,10 @@ raise SystemExit(2)
                 "guided grammar is not yet supported by distributed inference"
             )
         if kwargs.get("logit_bias"):
-            raise ValueError("logit_bias is not yet supported by distributed inference")
+            raise InvalidRequestError(
+                "logit_bias is not supported by distributed inference",
+                field="logit_bias",
+            )
         if kwargs.get("specprefill") is True:
             raise ValueError("SpecPrefill is not supported by distributed inference")
         if kwargs.get("no_repeat_ngram_size"):

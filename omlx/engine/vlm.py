@@ -5981,6 +5981,11 @@ class VLMBatchedEngine(BaseEngine):
                 "no_repeat_ngram_size is not supported with diffusion models.",
                 field="no_repeat_ngram_size",
             )
+        if kwargs.get("logit_bias"):
+            raise InvalidRequestError(
+                "logit_bias is not supported with diffusion models.",
+                field="logit_bias",
+            )
 
     def _diffusion_apply_chat_template(
         self,

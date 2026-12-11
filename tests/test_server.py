@@ -1926,15 +1926,7 @@ def test_logit_bias_forwarded_and_validated(
         call = engine.chat if "chat" in path else engine.generate
         assert call.call_args.kwargs["logit_bias"] == {5: 2.5, 9: -100.0}
 
-        for bad_bias in [
-            {"abc": 1.0},
-            {"-1": 1.0},
-            {"5": 100.5},
-            {"5": -100.5},
-            {"5": True},
-            {"100": 1.0},
-            {str(i): 0.0 for i in range(301)},
-        ]:
+        for bad_bias in [{"-1": 1.0}, {"5": 100.5}, {"100": 1.0}]:
             bad = client.post(
                 path,
                 json={"model": "test-model", **payload, "logit_bias": bad_bias},

@@ -2169,7 +2169,7 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
 _MAX_LOGIT_BIAS_ENTRIES = 300
 
 
-def _parse_logit_bias(request, engine: BaseEngine | None = None) -> dict[str, dict[int, float]]:
+def _parse_logit_bias(request, engine: BaseEngine) -> dict[str, dict[int, float]]:
     raw = getattr(request, "logit_bias", None)
     if not raw:
         return {}
@@ -2178,15 +2178,12 @@ def _parse_logit_bias(request, engine: BaseEngine | None = None) -> dict[str, di
             f"logit_bias names {len(raw)} tokens; at most {_MAX_LOGIT_BIAS_ENTRIES} are allowed.",
             field="logit_bias",
         )
-    model = (
+    vocab_size = resolve_vocab_size(
         getattr(engine, "_vlm_model", None) or getattr(engine, "_model", None)
-        if engine is not None
-        else None
     )
-    vocab_size = resolve_vocab_size(model) if model is not None else None
     bias: dict[int, float] = {}
     for key, value in raw.items():
-        if not isinstance(key, str) or not (key.isascii() and key.isdigit()):
+        if not (key.isascii() and key.isdigit()):
             raise InvalidRequestError(
                 f"logit_bias key {key!r} is not a non-negative integer token id.",
                 field="logit_bias",
