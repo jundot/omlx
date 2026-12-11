@@ -83,7 +83,6 @@ from ..scheduler import (
 )
 from ..utils.image import extract_images_from_messages, image_hash_prefixes
 from ..utils.metal_sync import _mx_buffer_access_lock
-from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.tokenizer import (
     create_streaming_detokenizer,
     get_tokenizer_config,
@@ -1450,7 +1449,6 @@ class TransformersLLMEngine(BatchedEngine):
         )
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
-        self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
         auto_class = AutoModelForCausalLM
         if (
             checkpoint_config.get("model_type") in _IMAGE_MODEL_TYPES
@@ -1556,7 +1554,6 @@ class TransformersLLMEngine(BatchedEngine):
             await asyncio.to_thread(engine.engine.close)
         self._engine = None
         self._tokenizer = None
-        self._prefix_tokens = None
         self._processor = None
         await self._release_model()
         self._loaded = False

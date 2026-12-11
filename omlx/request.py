@@ -209,6 +209,12 @@ class Request:
     # (time, output tokens) checkpoints for the live decode rate, oldest first.
     decode_marks: DecodeMarks = ()
 
+    # OpenTelemetry tracing: the propagated context captured at admission,
+    # the wall-clock stamp paired with arrival_time, and the monotonic finish.
+    otel_context: Any = None
+    arrival_wall_ns: int = 0
+    finished_at: Optional[float] = None
+
     # For BatchGenerator integration
     batch_uid: Optional[int] = None  # UID assigned by BatchGenerator
 

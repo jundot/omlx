@@ -5463,6 +5463,7 @@ async def test_qwen_cancel_after_early_call_closes_model_generator():
     assert closed == [True]
 
 
+
 @pytest.mark.asyncio
 async def test_qwen_malformed_first_call_does_not_consume_later_valid_call():
     raw = (

@@ -30,6 +30,7 @@ from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
+from ..otel import genai_engine_span
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.tokenizer import get_tokenizer_config, is_mimo_tool_template
 from .base import (
@@ -1137,6 +1138,7 @@ class BatchedEngine(BaseEngine):
                 kwargs.get("compiled_grammar"),
             )
 
+    @genai_engine_span("text_completion")
     async def generate(
         self,
         prompt: str | list[int],
@@ -1228,6 +1230,7 @@ class BatchedEngine(BaseEngine):
             first_token_at=output.first_token_at,
         )
 
+    @genai_engine_span("text_completion", stream=True)
     async def stream_generate(
         self,
         prompt: str | list[int],
@@ -1369,6 +1372,7 @@ class BatchedEngine(BaseEngine):
                     f"[stream_generate] Request {request_id} finished normally"
                 )
 
+    @genai_engine_span("chat")
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -1536,6 +1540,7 @@ class BatchedEngine(BaseEngine):
             scheduler, num_prompt_tokens=num_tokens, request_id=request_id
         )
 
+    @genai_engine_span("chat", stream=True)
     async def stream_chat(
         self,
         messages: list[dict[str, Any]],
