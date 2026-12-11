@@ -1474,6 +1474,10 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
 
 
 # Model types whose engine runs DFlash as a block drafter, by engine type.
+# Model types whose engine runs Lightning MTP for SenseNova-Loop.
+_SENSENOVA_LOOP_MODEL_TYPES = ("sensenova_loop",)
+
+
 _DFLASH_BATCHED_MODEL_TYPES = {
     "vlm": (
         "qwen3_5",
@@ -1581,6 +1585,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type == "bailing_hybrid"
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
+        or model_type in _SENSENOVA_LOOP_MODEL_TYPES
     )
 
 
