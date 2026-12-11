@@ -10,10 +10,10 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
-from omlx.patches import live_rows
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh.modules import OqhAffineSwitchLinear
 from omlx.oqh.runtime import _install_mlp
+from omlx.patches import live_rows
 from omlx.patches.qwen35_moe_router import router_gemv, softmax_topk_row
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
