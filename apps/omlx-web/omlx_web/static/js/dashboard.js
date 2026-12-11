@@ -5385,16 +5385,16 @@
             },
 
             formatSizeBytes(bytes) {
-                if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
-                if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(0) + ' MB';
+                if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GiB';
+                if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(0) + ' MiB';
                 return '0';
             },
 
             formatByteCount(bytes) {
                 if (bytes == null || !Number.isFinite(bytes)) return '';
-                if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
-                if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-                if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB';
+                if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GiB';
+                if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MiB';
+                if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
                 return Math.max(0, Math.round(bytes)) + ' B';
             },
 
@@ -6227,9 +6227,9 @@
             benchFormatMemory(bytes) {
                 if (!bytes || bytes === 0) return '-';
                 const gb = bytes / (1024 * 1024 * 1024);
-                if (gb >= 1) return gb.toFixed(2) + ' GB';
+                if (gb >= 1) return gb.toFixed(2) + ' GiB';
                 const mb = bytes / (1024 * 1024);
-                return mb.toFixed(0) + ' MB';
+                return mb.toFixed(0) + ' MiB';
             },
 
             benchBuildText() {
@@ -8580,7 +8580,7 @@
                 const pct = Math.round(task.progress || 0);
                 const dlGB = (task.downloaded_size / (1024 ** 3)).toFixed(1);
                 const totalGB = (task.total_size / (1024 ** 3)).toFixed(1);
-                const base = `${pct}% \u00b7 ${dlGB} GB / ${totalGB} GB \u00b7 ${this.formatSpeed(task)}`;
+                const base = `${pct}% \u00b7 ${dlGB} GiB / ${totalGB} GiB \u00b7 ${this.formatSpeed(task)}`;
                 const eta = this.formatEta(task.eta_seconds);
                 return eta ? `${base} \u00b7 ${eta}` : base;
             },
@@ -8596,7 +8596,7 @@
 
             formatSpeed(task) {
                 const bps = task.speed_bps || 0;
-                const units = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s'];
+                const units = ['B/s', 'KiB/s', 'MiB/s', 'GiB/s', 'TiB/s'];
                 let value = bps;
                 let unit = 0;
                 while (value >= 1024 && unit < units.length - 1) {
@@ -8881,8 +8881,8 @@
                         const sensModel = this.oqAllModels.find(m => m.path === this.oqSensitivityModelPath);
                         if (sensModel) {
                             const bytes = Math.round(sensModel.size * 1.5) + 5 * 1024 * 1024 * 1024;
-                            if (bytes > 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
-                            return (bytes / (1024 * 1024)).toFixed(0) + ' MB';
+                            if (bytes > 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GiB';
+                            return (bytes / (1024 * 1024)).toFixed(0) + ' MiB';
                         }
                     }
                     return this.oqEstimate.memory_streaming_formatted || '';
@@ -9203,7 +9203,7 @@
 
             recGB(bytes) {
                 const gb = (bytes || 0) / 1024 ** 3;
-                return (gb >= 100 ? Math.round(gb) : gb.toFixed(1)) + ' GB';
+                return (gb >= 100 ? Math.round(gb) : gb.toFixed(1)) + ' GiB';
             },
 
             recContext(tokens) {
@@ -9731,9 +9731,9 @@
             formatFileSize(bytes) {
                 if (!bytes) return '';
                 if (bytes < 1024) return bytes + ' B';
-                if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-                if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-                return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+                if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KiB';
+                if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MiB';
+                return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GiB';
             },
 
             // =================================================================

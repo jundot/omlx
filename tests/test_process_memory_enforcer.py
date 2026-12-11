@@ -2903,6 +2903,7 @@ class TestTwoWatermarkPressureLevels:
             gpf.return_value = 88 * 1024**3  # phys dominates
             status = enforcer_2wm.get_status()
         assert status["current_bytes"] == 88 * 1024**3
+        assert status["current_formatted"] == "88.0GiB"
         # Utilization computed against the max value
         assert abs(status["utilization"] - 0.88) < 0.01
 

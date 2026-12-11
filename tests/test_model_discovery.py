@@ -1588,26 +1588,26 @@ class TestFormatSize:
 
     def test_format_kilobytes(self):
         """Test formatting kilobytes."""
-        assert format_size(1024) == "1.00KB"
-        assert format_size(2048) == "2.00KB"
+        assert format_size(1024) == "1.00KiB"
+        assert format_size(2048) == "2.00KiB"
 
     def test_format_megabytes(self):
         """Test formatting megabytes."""
-        assert format_size(1024 * 1024) == "1.00MB"
-        assert format_size(5 * 1024 * 1024) == "5.00MB"
+        assert format_size(1024 * 1024) == "1.00MiB"
+        assert format_size(5 * 1024 * 1024) == "5.00MiB"
 
     def test_format_gigabytes(self):
         """Test formatting gigabytes."""
-        assert format_size(1024 * 1024 * 1024) == "1.00GB"
-        assert format_size(32 * 1024 * 1024 * 1024) == "32.00GB"
+        assert format_size(1024 * 1024 * 1024) == "1.00GiB"
+        assert format_size(32 * 1024 * 1024 * 1024) == "32.00GiB"
 
     def test_format_terabytes(self):
         """Test formatting terabytes."""
-        assert format_size(1024 * 1024 * 1024 * 1024) == "1.00TB"
+        assert format_size(1024 * 1024 * 1024 * 1024) == "1.00TiB"
 
     def test_format_petabytes(self):
         """Test formatting petabytes."""
-        assert format_size(1024 * 1024 * 1024 * 1024 * 1024) == "1.00PB"
+        assert format_size(1024 * 1024 * 1024 * 1024 * 1024) == "1.00PiB"
 
 
 class TestAdapterDetection:
