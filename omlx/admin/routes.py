@@ -4613,7 +4613,7 @@ async def list_optimal_candidates(
     picks one to apply.
     """
     _require_model(model_id)
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     chip_name = device["chip_name"]
     chip_variant = device["chip_variant"] or ""
     model_name = _upload_model_name(model_id)
@@ -10344,7 +10344,7 @@ async def get_device_info(
     is_admin: bool = Depends(require_admin),
 ):
     """Get device hardware info and owner_hash for omlx.ai integration."""
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     owner_hash = None
     io_uuid = get_io_platform_uuid()
     if io_uuid:
