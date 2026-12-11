@@ -19,6 +19,7 @@ from omlx.model_discovery import (
     _read_model_context_length,
     _register_model,
     _resolve_hf_cache_entry,
+    _unsupported_model_config_reason,
     _vision_weight_bytes,
     decision_kind,
     detect_model_type,
@@ -1047,6 +1048,35 @@ class TestDiscoverModels:
         assert models["llama-3b"].model_type == "llm"
         assert models["llama-3b"].engine_type == "batched"
 
+    def test_discover_skips_local_diffusion_model(self, tmp_path):
+        """A local org-folder diffusion checkpoint is not advertised as llm (#4381)."""
+        model_dir = tmp_path / "mlx-community" / "ltx-2.5-mlx-q8"
+        model_dir.mkdir(parents=True)
+        config = {
+            "model_type": "AudioVideo",
+            "architectures": ["LTXVideoTransformer3DModel"],
+        }
+        (model_dir / "config.json").write_text(json.dumps(config))
+        (model_dir / "model.safetensors").write_bytes(b"0" * 1000)
+
+        assert discover_models(tmp_path) == {}
+
+    def test_discover_skips_hf_cache_diffusion_with_mlx_name(self, tmp_path):
+        """The MLX repo-name heuristic must not admit a diffusion checkpoint (#4381).
+
+        ``Anes1032/...-mlx-q8`` matches ``_MLX_NAME_RE``, so this exercises the
+        HF-cache acceptance path rather than a plain local folder.
+        """
+        cache = tmp_path / "models--Anes1032--Wan2.2-TI2V-5B-mlx-q8"
+        (cache / "refs").mkdir(parents=True)
+        (cache / "refs" / "main").write_text("deadbeef")
+        snapshot = cache / "snapshots" / "deadbeef"
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text(json.dumps({"model_type": "ti2v"}))
+        (snapshot / "model.safetensors").write_bytes(b"0" * 1000)
+
+        assert discover_models(tmp_path) == {}
+
     def test_discover_clef_as_decision_model(self, tmp_path):
         model_dir = tmp_path / "clef-flash-4bit"
         model_dir.mkdir()
@@ -1974,6 +2004,116 @@ class TestUnsupportedModels:
         config = {"model_type": "florence2", "vision_config": {"model_type": "davit"}}
         (tmp_path / "config.json").write_text(json.dumps(config))
         assert _is_unsupported_model(tmp_path) is True
+
+    def test_diffusion_ti2v_is_unsupported(self, tmp_path):
+        """Wan2.2 text->image->video diffusion is not a chat LLM (#4381)."""
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "ti2v"}))
+        assert _is_unsupported_model(tmp_path) is True
+
+    def test_audiovideo_is_unsupported(self, tmp_path):
+        """LTX-2.5 audio+video diffusion is not a chat LLM (#4381)."""
+        config = {
+            "model_type": "AudioVideo",
+            "architectures": ["LTXVideoTransformer3DModel"],
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is True
+
+    def test_diffusion_architecture_is_unsupported(self, tmp_path):
+        """Known diffusion transformer architectures are skipped by class name."""
+        config = {"model_type": "custom", "architectures": ["FluxTransformer2DModel"]}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is True
+
+    def test_diffusion_gemma_still_supported(self, tmp_path):
+        """diffusion_gemma is a native mlx-vlm lane and must not be skipped."""
+        config = {
+            "model_type": "diffusion_gemma",
+            "architectures": ["DiffusionGemmaForConditionalGeneration"],
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is False
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {
+                "model_type": "zamba2",
+                "architectures": ["Zamba2ForCausalLM"],
+            },
+            {
+                "model_type": "youtu",
+                "architectures": ["YoutuForCausalLM"],
+            },
+            {
+                "model_type": "youtu",
+                "architectures": ["YoutuForCausalLM"],
+                "auto_map": {"AutoModelForCausalLM": "modeling_youtu.YoutuForCausalLM"},
+            },
+            {"model_type": "funasr"},
+        ],
+    )
+    def test_transformers_and_override_families_not_rejected(self, tmp_path, config):
+        """Absence of an mlx-lm/vlm module does not mean unsupportable (#6149)."""
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is False
+        assert _unsupported_model_config_reason(config) is None
+
+    @pytest.mark.parametrize(
+        "model_type",
+        ["flux2", "flux3", "qwen_image", "ideogram4", "llada_image", "moss_image"],
+    )
+    def test_image_generation_pipeline_types_are_unsupported(
+        self, tmp_path, model_type
+    ):
+        """These ship as generation pipelines in mlx-vlm, not chat models."""
+        config = {"model_type": model_type}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is True
+        assert _unsupported_model_config_reason(config) is not None
+
+    @pytest.mark.parametrize(
+        "model_type",
+        [
+            "step3p7",
+            "raon1_mini",
+            "k2_horizon",
+            "hy_v3",
+            "qwen4_exp",
+            "qwen4_exp_text",
+            "future_model_family",
+        ],
+    )
+    def test_unlisted_model_types_are_allowed(self, tmp_path, model_type):
+        """The deny-list must not turn unknown loaders into false rejections."""
+        config = {"model_type": model_type, "architectures": None}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is False
+
+    def test_known_generation_type_still_rejected_without_architectures(
+        self, tmp_path
+    ):
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "ti2v", "architectures": None})
+        )
+        assert _is_unsupported_model(tmp_path) is True
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"model_type": "custom", "model_file": "model.py"},
+            {"model_type": "qwen3_5", "dflash_config": {}},
+            {"model_type": "qwen3_5_mtp"},
+            {"model_type": "gemma4_assistant"},
+            {"model_type": "qwen3", "architectures": ["DFlash2DraftModel"]},
+            {"model_type": "whisper"},
+            {"model_type": "modernbert"},
+            {"model_type": "qwen3", "architectures": ["Qwen3ForSequenceClassification"]},
+        ],
+    )
+    def test_specialized_and_custom_configs_not_rejected(self, tmp_path, config):
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert _is_unsupported_model(tmp_path) is False
 
     def test_audio_models_included_in_discovery(self, tmp_path):
         """Audio models are now discovered (not skipped) with correct types."""

@@ -3892,6 +3892,110 @@ class TestXetHTTPFallback:
         fallback.assert_awaited_once()
         assert task.status == DownloadStatus.COMPLETED
 
+    @staticmethod
+    def _remote_model_info():
+        return SimpleNamespace(
+            sha="deadbeef",
+            safetensors={},
+            siblings=[SimpleNamespace(rfilename="config.json")],
+        )
+
+    @pytest.mark.asyncio
+    async def test_unsupported_remote_config_stops_before_snapshot(
+        self, model_dir, tmp_path
+    ):
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps({"model_type": "ti2v"}))
+        api = MagicMock()
+        info = self._remote_model_info()
+        api.model_info.return_value = info
+        downloader = HFDownloader(model_dir=str(model_dir))
+        task = DownloadTask(task_id="t1", repo_id="owner/wan-video")
+        downloader._tasks[task.task_id] = task
+
+        with patch(
+            "omlx.admin.hf_downloader._get_hf_api", return_value=(api, None)
+        ), patch(
+            "omlx.admin.hf_downloader.hf_hub_download", return_value=str(config_path)
+        ), patch("omlx.admin.hf_downloader.snapshot_download") as snapshot:
+            await downloader._run_download(task.task_id, "")
+
+        assert task.status == DownloadStatus.FAILED
+        assert "not supported by oMLX" in task.error
+        snapshot.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [RuntimeError("offline"), ValueError("bad json")])
+    async def test_remote_config_inspection_failure_allows_download(
+        self, model_dir, failure
+    ):
+        api = MagicMock()
+        info = self._remote_model_info()
+        api.model_info.return_value = info
+        downloader = HFDownloader(model_dir=str(model_dir))
+        task = DownloadTask(task_id="t1", repo_id="owner/llama")
+        downloader._tasks[task.task_id] = task
+
+        def fake_snapshot(**kwargs):
+            return []
+
+        with patch(
+            "omlx.admin.hf_downloader._get_hf_api", return_value=(api, None)
+        ), patch(
+            "omlx.admin.hf_downloader.hf_hub_download", side_effect=failure
+        ), patch(
+            "omlx.admin.hf_downloader.snapshot_download", side_effect=fake_snapshot
+        ):
+            await downloader._run_download(task.task_id, "")
+
+        assert task.status == DownloadStatus.COMPLETED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model_type", ["future_chat_arch", "zamba2", "youtu", "funasr"]
+    )
+    async def test_supported_remote_config_allows_download(
+        self, model_dir, tmp_path, model_type
+    ):
+        config_path = tmp_path / "config.json"
+        config_path.write_text(json.dumps({"model_type": model_type}))
+        api = MagicMock()
+        info = self._remote_model_info()
+        api.model_info.return_value = info
+        downloader = HFDownloader(model_dir=str(model_dir))
+        task = DownloadTask(task_id="t1", repo_id="owner/future")
+        downloader._tasks[task.task_id] = task
+
+        with patch(
+            "omlx.admin.hf_downloader._get_hf_api", return_value=(api, None)
+        ), patch(
+            "omlx.admin.hf_downloader.hf_hub_download", return_value=str(config_path)
+        ), patch(
+            "omlx.admin.hf_downloader.snapshot_download", return_value=[]
+        ):
+            await downloader._run_download(task.task_id, "")
+
+        assert task.status == DownloadStatus.COMPLETED
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"model_type": "custom"},
+            {"model_type": "unknown_gguf"},
+            {"model_type": "d3"},
+            {"model_type": "qwen3_vl"},
+            {"model_type": "whisper"},
+            {"model_type": "modernbert"},
+            {"model_type": "zamba2"},
+            {"model_type": "youtu"},
+            {"model_type": "funasr"},
+        ],
+    )
+    def test_remote_non_generation_configs_not_rejected(self, config):
+        from omlx.model_discovery import _unsupported_model_config_reason
+
+        assert _unsupported_model_config_reason(config) is None
+
     @pytest.mark.asyncio
     async def test_zero_byte_stall_waits_for_xet_exit_before_fallback(
         self, model_dir, monkeypatch

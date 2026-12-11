@@ -315,6 +315,55 @@ RERANKER_ARCHITECTURES = SUPPORTED_RERANKER_ARCHITECTURES | UNSUPPORTED_RERANKER
 UNSUPPORTED_ARCHITECTURES: set[str] = {"Florence2ForConditionalGeneration"}
 UNSUPPORTED_MODEL_TYPES: set[str] = {"florence2"}
 
+# Known generation checkpoints are not chat LLMs. Keep this list limited to
+# families that are positively identified: an absent mlx-lm/mlx-vlm module is
+# not evidence of incompatibility because oMLX also serves Transformers
+# engines and user-selected model-type overrides (#6149). "diffusion_gemma" is
+# intentionally absent because mlx-vlm serves it natively as a chat model.
+UNSUPPORTED_MODEL_TYPES |= {
+    "ti2v",  # Wan2.2 text->image->video
+    "audiovideo",  # LTX-2.5 audio+video transformer
+    "audio_video",
+    "flux",
+    "flux2",
+    "flux3",
+    "sd3",
+    "sd3_5",
+    "stable_diffusion",
+    "stable_diffusion_xl",
+    "hunyuan_video",
+    "cogvideox",
+    "mochi",
+    "ltx",
+    "ltx_video",
+    "wan",
+    "sana",
+    "pixart_alpha",
+    "pixart_sigma",
+    "auraflow",
+    "kolors",
+    "lumina",
+    "lumina_next",
+    "playground",
+    "qwen_image",
+    "ideogram4",
+    "llada_image",
+    "moss_image",
+}
+UNSUPPORTED_ARCHITECTURES |= {
+    "WanModel",
+    "WanTransformer3DModel",
+    "LTXVideoTransformer3DModel",
+    "FluxTransformer2DModel",
+    "SD3Transformer2DModel",
+    "HunyuanVideoTransformer3DModel",
+    "CogVideoXTransformer3DModel",
+    "MochiTransformer3DModel",
+    "PixArtTransformer2DModel",
+    "AuraFlowTransformer2DModel",
+    "SanaTransformer2DModel",
+}
+
 # ---------------------------------------------------------------------------
 # Audio model detection — dynamically loaded from mlx-audio when available
 # ---------------------------------------------------------------------------
@@ -463,17 +512,39 @@ class HfCacheEntry:
     source_repo_id: str
 
 
+def _config_architectures(config: dict) -> tuple[str, ...]:
+    architectures = config.get("architectures") or ()
+    if isinstance(architectures, str):
+        architectures = (architectures,)
+    if not isinstance(architectures, list | tuple | set):
+        return ()
+    return tuple(arch for arch in architectures if isinstance(arch, str))
+
+
+def _unsupported_model_config_reason(config: dict) -> str | None:
+    """Return the known unsupported generation family described by config."""
+    if not isinstance(config, dict):
+        return None
+    for architecture in _config_architectures(config):
+        if architecture in UNSUPPORTED_ARCHITECTURES:
+            return f"architecture {architecture!r} is not supported by oMLX"
+
+    raw_model_type = config.get("model_type", "")
+    normalized = (
+        raw_model_type.lower().replace("-", "_")
+        if isinstance(raw_model_type, str)
+        else ""
+    )
+    if (
+        normalized in UNSUPPORTED_MODEL_TYPES
+        or raw_model_type in UNSUPPORTED_MODEL_TYPES
+    ):
+        return f"model_type {raw_model_type!r} is not supported by oMLX"
+    return None
+
+
 def _is_unsupported_model(model_path: Path) -> bool:
-    """
-    Check if model is an unsupported type that should be skipped during discovery.
-
-    Audio models (STT/TTS) are NOT unsupported — they are detected as
-    "audio_stt" or "audio_tts" by detect_model_type() and served via
-    their own engine types.
-
-    Only checks top-level config fields. Multimodal models with nested
-    audio_config/tts_config (e.g., MiniCPM-o) are not affected.
-    """
+    """Return whether config positively identifies a known unsupported family."""
     config_path = model_path / "config.json"
     if not config_path.exists():
         return False
@@ -483,15 +554,7 @@ def _is_unsupported_model(model_path: Path) -> bool:
             config = json.load(f)
     except (json.JSONDecodeError, IOError):
         return False
-
-    architectures = config.get("architectures", [])
-    for arch in architectures:
-        if arch in UNSUPPORTED_ARCHITECTURES:
-            return True
-
-    model_type = config.get("model_type", "")
-    normalized = model_type.lower().replace("-", "_")
-    return normalized in UNSUPPORTED_MODEL_TYPES or model_type in UNSUPPORTED_MODEL_TYPES
+    return _unsupported_model_config_reason(config) is not None
 
 
 def _model_name_hint(model_path: Path) -> str:

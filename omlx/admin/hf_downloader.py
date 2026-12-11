@@ -44,6 +44,7 @@ from huggingface_hub.utils import tqdm as _hf_tqdm
 from huggingface_hub.utils._xet import abort_xet_session
 
 from .. import gguf
+from ..model_discovery import _unsupported_model_config_reason
 
 logger = logging.getLogger(__name__)
 
@@ -249,6 +250,42 @@ def _unsupported_repo_reason(model_info) -> str | None:
         "This is a Splash package, a prebuilt format Splash stopped loading in "
         f"1.3.1. Download {instead} instead."
     )
+
+
+def _check_remote_model_support(
+    repo_id: str, model_info, token: str | None, endpoint: str | None = None
+) -> None:
+    siblings = getattr(model_info, "siblings", None)
+    if not isinstance(siblings, (list, tuple)):
+        return
+    repo_files = {
+        getattr(sibling, "rfilename", "")
+        for sibling in siblings
+        if getattr(sibling, "rfilename", None)
+    }
+    if "config.json" not in repo_files:
+        return
+
+    try:
+        config_path = hf_hub_download(
+            repo_id=repo_id,
+            filename="config.json",
+            revision=getattr(model_info, "sha", None),
+            token=token,
+            endpoint=endpoint,
+        )
+        with open(config_path) as f:
+            config = json.load(f)
+        reason = _unsupported_model_config_reason(config)
+    except Exception as e:
+        # Metadata inspection must never turn a downloadable repo into a
+        # failed task because of a transient Hub or malformed-config error.
+        logger.debug("Could not inspect config.json for %s: %s", repo_id, e)
+        return
+    if reason:
+        raise _UnsupportedRepoError(
+            f"This repository cannot be served by oMLX: {reason}."
+        )
 
 
 def _check_selected_files(task: "DownloadTask", model_info) -> None:
@@ -2068,6 +2105,13 @@ class HFDownloader(_QueuePersistenceMixin):
                     unsupported = _unsupported_repo_reason(model_info)
                     if unsupported:
                         raise _UnsupportedRepoError(unsupported)
+                    await asyncio.to_thread(
+                        _check_remote_model_support,
+                        task.repo_id,
+                        model_info,
+                        hf_token or None,
+                        endpoint,
+                    )
                     if st_params and allow_patterns is None:
                         ignore_patterns = _SAFETENSORS_REPO_IGNORE
                     # Blob sizes of every file the snapshot fetches.
